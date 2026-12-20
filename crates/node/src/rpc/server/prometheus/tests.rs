@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
-use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::IntCounter;
@@ -17,6 +16,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::rpc::server::prometheus::{self, Progress, Route, Scrape, Socket};
+use crate::rpc::server::tests;
 
 type Pause = (Arc<Notify>, Mutex<std::sync::mpsc::Receiver<()>>);
 
@@ -41,39 +41,6 @@ impl Collector for Counted {
     }
 }
 
-struct EmptyMetricsTransport;
-
-impl crate::boundary::BoundaryTransport for EmptyMetricsTransport {
-    fn exchange(
-        &self,
-        _encoded_request: &[u8],
-        _lane: crate::boundary::CallLane,
-    ) -> Result<Vec<u8>, crate::boundary::BoundaryError> {
-        Ok(Vec::<u8>::new().encode())
-    }
-
-    fn exchange_with_fd(
-        &self,
-        _encoded_request: &[u8],
-        _lane: crate::boundary::CallLane,
-    ) -> Result<(Vec<u8>, std::os::fd::OwnedFd), crate::boundary::BoundaryError> {
-        Err(crate::boundary::BoundaryError::Unsupported)
-    }
-
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
-        Err(crate::boundary::BoundaryError::Unsupported)
-    }
-
-    fn notify_fatal(&self, _error: &crate::boundary::BoundaryError) {}
-}
-
-fn empty_boundary() -> crate::boundary::BoundaryClient {
-    crate::boundary::BoundaryClient::new(Arc::new(EmptyMetricsTransport))
-}
-
 fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc<Semaphore>) {
     let registry = Registry::new();
     let metric = IntCounter::new("collections", "Completed collections").unwrap();
@@ -81,7 +48,7 @@ fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc
     let calls = Arc::new(AtomicUsize::new(0));
     registry.register(Box::new(Counted { metric, calls: Arc::clone(&calls), pause })).unwrap();
     let serving = Arc::new(Semaphore::new(slots));
-    (Scrape::new(registry, empty_boundary(), Arc::clone(&serving)), calls, serving)
+    (Scrape::new(registry, tests::prometheus::boundary(&[]), Arc::clone(&serving)), calls, serving)
 }
 
 #[tokio::test]
@@ -131,7 +98,7 @@ async fn collection_panics_return_capacity() {
         .register(Box::new(Panics(IntCounter::new("collections", "Collections").unwrap())))
         .unwrap();
     let serving = Arc::new(Semaphore::new(1));
-    let scrape = Scrape::new(registry, empty_boundary(), Arc::clone(&serving));
+    let scrape = Scrape::new(registry, tests::prometheus::boundary(&[]), Arc::clone(&serving));
     let collecting = Arc::clone(&scrape.collecting);
     let work = tokio::spawn(async move { scrape.bytes(Route::Metrics).await });
     let error = tokio::time::timeout(Duration::from_secs(3), work).await.unwrap().unwrap_err();

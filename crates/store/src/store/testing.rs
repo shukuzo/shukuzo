@@ -138,7 +138,7 @@ impl Core {
     pub(crate) fn opened(&self, mut published: Published) -> Result<Committed, StoreError> {
         let commit = self.identifier()?;
         let read = self.db.begin_read()?;
-        self.restore_facts(&mut published, &read)?;
+        self.read_facts(&mut published, &read.open_table(crate::store::METADATA)?)?;
         self.publication(published, commit, read)
     }
 }
@@ -299,7 +299,7 @@ impl Store {
     /// as a store opened again starts without them, so its next open checks the file again.
     #[cfg(feature = "testing")]
     pub fn uncheck_test(&self, file: &file::File) {
-        self.core.checked.lock().remove(&file.hash());
+        self.core.shared.checked.lock().remove(&file.hash());
     }
 
     /// Records `block` as the first block whose files a removal kept, in the metadata row a
@@ -445,6 +445,7 @@ impl Store {
             }
             let damaged = self
                 .core
+                .shared
                 .checked
                 .lock()
                 .rows()

@@ -103,10 +103,10 @@ fn replacement_captures_partial_sources_without_retiring_them() {
     );
     held.retire();
     assert!(
-        store.core().retired.lock().as_slice().is_empty(),
+        store.core().shared.retired.lock().as_slice().is_empty(),
         "keeping a partial source never retires its identity"
     );
-    assert!(store.core().directory.join(original_file.name()).exists());
+    assert!(store.core().shared.directory.join(original_file.name()).exists());
     let held = capture();
     let changed = native_record(
         &store,
@@ -303,7 +303,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
             .collect::<Vec<_>>();
         let blocks = blocks.into_iter().map(Arc::new).collect::<Vec<_>>();
         let written = close::segment::write(store, &blocks, &parent)?;
-        close::synced(&store.core().directory, &store.core().writes);
+        close::synced(&store.core().shared.directory, &store.core().writes);
         let mut removed = Vec::new();
         for file in &written {
             close::checked(store.core(), &file.record.file);
@@ -498,7 +498,7 @@ pub(crate) fn native_record(
     let _ = output.seek(SeekFrom::End(-4)).unwrap();
     let mut crc = [0; 4];
     output.read_exact(&mut crc).unwrap();
-    let _ = fs::copy(output.path(), store.core().directory.join(file.name())).unwrap();
+    let _ = fs::copy(output.path(), store.core().shared.directory.join(file.name())).unwrap();
     file::Record {
         file,
         range,
@@ -754,7 +754,7 @@ fn closed(store: &Store) {
         );
     }
     for ((kind, from), file) in records {
-        let bytes = fs::read(store.core().directory.join(file.name())).unwrap();
+        let bytes = fs::read(store.core().shared.directory.join(file.name())).unwrap();
         assert_eq!(File::import(&mut bytes.as_slice()).unwrap(), file);
         let (found, range, rows) = selected_native(&bytes, Some((&kind, from)));
         assert_eq!(found, kind);
@@ -781,7 +781,7 @@ fn closed(store: &Store) {
     let read = store.core().db.begin_read().unwrap();
     assert_eq!(read.open_table(crate::block::BLOCKS).unwrap().len().unwrap(), 0);
     assert_eq!(crate::store::resume(&read).unwrap().committed.unwrap().number(), 31);
-    assert!(match fs::read_dir(store.core().directory.join("pending")) {
+    assert!(match fs::read_dir(store.core().shared.directory.join("pending")) {
         Ok(mut entries) => entries.next().is_none(),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     });
@@ -836,7 +836,14 @@ fn closing_records_files_after_flush() {
     let files = records(&writer);
     assert_eq!(files.len(), 13);
     assert!(files.values().all(|file| {
-        writer.core().checked.lock().rows().get(&file.hash()).is_some_and(|row| !row.damaged())
+        writer
+            .core()
+            .shared
+            .checked
+            .lock()
+            .rows()
+            .get(&file.hash())
+            .is_some_and(|row| !row.damaged())
     }));
 
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1257,7 +1264,7 @@ fn snapshot_rows(store: &Store, entry: &Entry) -> Vec<(u32, i64)> {
                 (
                     from,
                     selected_native(
-                        &fs::read(store.core().directory.join(file.name())).unwrap(),
+                        &fs::read(store.core().shared.directory.join(file.name())).unwrap(),
                         Some((&kind, from)),
                     )
                     .2
@@ -1336,8 +1343,9 @@ fn snapshot_trigger_is_deterministic() {
     let right = records(&stores[1]);
     assert_eq!(left.keys().collect::<Vec<_>>(), right.keys().collect::<Vec<_>>());
     for (key, file) in left {
-        let read =
-            |store: &Store, file: File| fs::read(store.core().directory.join(file.name())).unwrap();
+        let read = |store: &Store, file: File| {
+            fs::read(store.core().shared.directory.join(file.name())).unwrap()
+        };
         assert_eq!(read(&stores[0], file), read(&stores[1], right[&key]), "{key:?}");
     }
 }
@@ -1435,7 +1443,7 @@ fn closing_keeps_head_readers() {
         [&(Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()))), 31)];
     let kind = Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned())));
     let rows = selected_native(
-        &fs::read(store.core().directory.join(file.name())).unwrap(),
+        &fs::read(store.core().shared.directory.join(file.name())).unwrap(),
         Some((&kind, 31)),
     )
     .2;
@@ -1593,7 +1601,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
     store.commit_flushed(write, publication).unwrap();
     removed.retire();
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(store.core().directory.join(predecessor.file.name()).exists());
+    assert!(store.core().shared.directory.join(predecessor.file.name()).exists());
 
     let snapshot = native_record(&store, &kind, file::Range::Snapshot(31), merkle_rows(1, 1));
     let snapshot_file = snapshot.file;
@@ -1634,10 +1642,10 @@ pub(crate) fn observe_closing(
 ) -> crate::sync::testing::Observing {
     let writer = Arc::clone(store);
     let seen = Arc::clone(flushed);
-    let database = store.core().directory.join("store.redb");
-    let pending = store.core().directory.join("pending");
+    let database = store.core().shared.directory.join("store.redb");
+    let pending = store.core().shared.directory.join("pending");
     crate::sync::testing::observe(
-        &store.core().directory,
+        &store.core().shared.directory,
         Arc::new(move |_, path, _| {
             if path.starts_with(&pending) {
                 assert!(writer.closing().is_locked(), "closing protects proof preparation");
@@ -2003,7 +2011,7 @@ fn head_closing_packs_entries_by_kind() {
             .sum::<u64>();
         assert_eq!(
             store.bytes().unwrap(),
-            fs::metadata(store.core().directory.join("store.redb")).unwrap().len() + bytes,
+            fs::metadata(store.core().shared.directory.join("store.redb")).unwrap().len() + bytes,
             "physical files count once across catalogue aliases"
         );
     }
@@ -3019,7 +3027,8 @@ fn packed_files_are_identical_across_closings() {
             })
             .filter(|((kind, from), _)| *from >= BLOCKS_PER_FILE && !segment(&store, kind, *from))
             .map(|(key, record)| {
-                let bytes = fs::read(store.core().directory.join(record.file.name())).unwrap();
+                let bytes =
+                    fs::read(store.core().shared.directory.join(record.file.name())).unwrap();
                 (key, (record, bytes))
             })
             .collect::<BTreeMap<_, _>>()
@@ -3052,7 +3061,7 @@ fn closing_decodes_within_slice_intersections() {
             .unwrap()
             .value();
         assert_eq!(record.writes.iter().collect::<Vec<_>>(), [&(entry, 8)]);
-        let bytes = fs::read(store.core().directory.join(record.file.name())).unwrap();
+        let bytes = fs::read(store.core().shared.directory.join(record.file.name())).unwrap();
         let kind = Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(key).into_owned())));
         let (_, _, actual) = selected_native(&bytes, Some((&kind, BLOCKS_PER_FILE)));
         let expected = (BLOCKS_PER_FILE..BLOCKS_PER_FILE + 8)

@@ -247,14 +247,14 @@ mod tests {
             vec![(entry.clone(), rows.len() as u64)]
         })
         .unwrap();
-        store.core().checked.lock().insert(&record.file.hash());
+        store.core().shared.checked.lock().insert(&record.file.hash());
         (kind, record)
     }
 
     fn install(store: &crate::Store, entry: &Entry, range: Range, rows: &[u32]) {
         let from = *range.blocks().start();
         let (kind, record) = written(store, entry, range, rows);
-        store.core().checked.lock().insert(&record.file.hash());
+        store.core().shared.checked.lock().insert(&record.file.hash());
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
         {

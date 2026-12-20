@@ -61,7 +61,6 @@ pub(crate) enum Reply {
     Native(Answer),
     Subscription { bytes: bytes::Bytes, success: bool },
     Batch(bytes::Bytes),
-    Refused(ErrorObjectOwned),
 }
 
 impl Reply {
@@ -69,9 +68,12 @@ impl Reply {
         match self {
             Self::Call(answer) => bytes::Bytes::from(answer.into_result().into_bytes()),
             Self::Native(answer) => answer.into_bytes(),
-            Self::Refused(_) => unreachable!("a refusal is encoded before output"),
             Self::Batch(answers) | Self::Subscription { bytes: answers, success: _ } => answers,
         }
+    }
+
+    fn outcome(&self) -> Outcome {
+        if self.is_success() { Outcome::Success } else { Outcome::Error }
     }
 
     fn is_success(&self) -> bool {
@@ -79,19 +81,17 @@ impl Reply {
             Self::Call(answer) => answer.is_success(),
             Self::Native(answer) => answer.is_success(),
             Self::Batch(_) => true,
-            Self::Refused(_) => false,
             Self::Subscription { success, bytes: _ } => *success,
         }
     }
 }
 
-impl From<Result<Answer, RpcError>> for Reply {
-    fn from(answer: Result<Answer, RpcError>) -> Self {
-        match answer {
-            Ok(answer) => Self::Native(answer),
-            Err(failure) => Self::Refused(ErrorObjectOwned::from(failure)),
-        }
-    }
+async fn refuse(
+    request: &Request,
+    id: &Id<'_>,
+    error: ErrorObjectOwned,
+) -> Result<Reply, RpcError> {
+    request.error(crate::rpc::answer::borrowed_id(id), error).await.map(Reply::Native)
 }
 
 /// Why a subscription message is not delivered.
@@ -322,37 +322,29 @@ impl Calls {
         let answer = match shape {
             Shape::Single => match envelope {
                 Some(envelope) => {
-                    Some(self.single(&request, envelope, method.as_ref(), limiter, input).await)
+                    self.single(&request, envelope, method.as_ref(), limiter, input).await
                 }
-                None => match Self::refused(body) {
-                    Some((id, code)) => {
-                        Some(Reply::from(request.error(id, ErrorObjectOwned::from(code)).await))
-                    }
-                    None => None,
-                },
+                None => {
+                    let (id, code) = Self::refused(body)?;
+                    refuse(&request, &id, ErrorObjectOwned::from(code)).await
+                }
             },
-            Shape::Batch => self.batch(&request, body, limiter, input.as_deref()).await,
+            Shape::Batch => return self.batch(&request, body, limiter, input.as_deref()).await,
         };
-        match answer {
-            Some(Reply::Refused(error)) => {
-                // Recover only the refusal's ID; normal dispatch releases decoded fields
-                // at the landed input-ownership boundary without retaining another copy.
-                let id = match shape {
-                    Shape::Single => match envelope::invalid(body) {
-                        Some(id) => id,
-                        None => Id::Null,
-                    },
-                    Shape::Batch => Id::Null,
-                };
-                Some(Reply::Native(
-                    request
-                        .error(id, error)
-                        .await
-                        .expect("released output leaves the request's refusal credit"),
-                ))
+        Some(match answer {
+            Ok(reply) => reply,
+            Err(error) => {
+                // The SDK consumed the decoded id. Recover it only on failed output admission.
+                let id = envelope::invalid(body).unwrap_or(Id::Null);
+                match refuse(&request, &id, ErrorObjectOwned::from(error)).await {
+                    Ok(reply) => reply,
+                    Err(fallback) => Reply::Call(MethodResponse::error(
+                        Id::Null,
+                        ErrorObjectOwned::from(fallback),
+                    )),
+                }
             }
-            _ => answer,
-        }
+        })
     }
 
     /// The answer to a single request that needs no wait: a refusal, a point entry, or a `Sync`
@@ -423,19 +415,7 @@ impl Calls {
         }
         let started = self.started(name);
         let answer = self.ready(&id, Params::new(params), callback, extensions);
-        let answer = match request.returned(answer) {
-            Ok(answer) => answer,
-            Err(error) => request
-                .error(id, ErrorObjectOwned::from(error))
-                .now_or_never()
-                .expect("an inline callback has admitted refusal credit")
-                .expect("the inline refusal fits its credit"),
-        };
-        if let Some(started) = started {
-            let outcome = if answer.is_success() { Outcome::Success } else { Outcome::Error };
-            started.finished(outcome, Limit::Passed);
-        }
-        Inline::Answered(Some(Reply::Native(answer)))
+        inline_answer(request, &id, started, request.returned(answer))
     }
 
     /// The answer to one parsed single call, once its input credit is split from the body's.
@@ -446,7 +426,7 @@ impl Calls {
         found: Option<&Method<'_>>,
         limiter: Option<&Limiter>,
         mut input: Option<&mut Arc<Charge>>,
-    ) -> Reply {
+    ) -> Result<Reply, RpcError> {
         let subscription = self.subscriptions.is_some()
             && matches!(
                 found,
@@ -624,35 +604,23 @@ impl Calls {
         {
             let started = self.started(name);
             self.connection.ready().await;
-            let (output, error) = {
-                let _node_guard = self.node.enter();
-                written(self.max_response, &envelope.id, envelope.params, point)
-            };
-            if let Some(started) = started {
-                let outcome = if error.is_some() { Outcome::Error } else { Outcome::Success };
-                started.finished(outcome, Limit::Passed);
-            }
+            let (output, error) = self.point_output(&envelope.id, envelope.params, point);
+            let outcome = if error.is_none() { Outcome::Success } else { Outcome::Error };
+            finished(started, outcome, Limit::Passed);
             return Ok(bytes::Bytes::from(output));
         }
         let Envelope { id, method, params } = envelope;
         drop(method);
-        match self
-            .call(
-                request,
-                InputId { value: id, decoded: None },
-                Params::new(params),
-                found.as_ref(),
-                limiter,
-                input,
-            )
-            .await
-        {
-            Reply::Refused(error) => Err(RpcError::Refuse(Box::new(error))),
-            answer @ (Reply::Call(_)
-            | Reply::Native(_)
-            | Reply::Subscription { bytes: _, success: _ }
-            | Reply::Batch(_)) => Ok(answer.into_bytes()),
-        }
+        self.call(
+            request,
+            InputId { value: id, decoded: None },
+            Params::new(params),
+            found.as_ref(),
+            limiter,
+            input,
+        )
+        .await
+        .map(Reply::into_bytes)
     }
 
     /// Defers a call whose extensions are built. A `Sync` callback holds the connection's own,
@@ -669,10 +637,8 @@ impl Calls {
     fn unknown(&self, request: &Request, id: Id<'_>, limiter: Option<&Limiter>) -> Inline {
         let error = ErrorObjectOwned::from(ErrorCode::MethodNotFound);
         let answer = Self::error(request, id, error, limiter);
-        if matches!(answer, Inline::Answered(_))
-            && let Some(started) = self.started(metrics::UNKNOWN)
-        {
-            started.finished(Outcome::Error, Limit::Passed);
+        if matches!(answer, Inline::Answered(_)) {
+            finished(self.started(metrics::UNKNOWN), Outcome::Error, Limit::Passed);
         }
         answer
     }
@@ -711,23 +677,18 @@ impl Calls {
             return Inline::Deferred;
         }
         let started = self.started(name);
-        let (output, error) = {
-            let _node_guard = self.node.enter();
-            written(self.max_response, &envelope.id, envelope.params, point)
-        };
-        let answer = match request.kept(output, error, None) {
-            Ok(answer) => answer,
-            Err(error) => request
-                .error(crate::rpc::answer::borrowed_id(&envelope.id), ErrorObjectOwned::from(error))
-                .now_or_never()
-                .expect("an inline point call has admitted refusal credit")
-                .expect("the inline refusal fits its credit"),
-        };
-        if let Some(started) = started {
-            let outcome = if answer.is_success() { Outcome::Success } else { Outcome::Error };
-            started.finished(outcome, Limit::Passed);
-        }
-        Inline::Answered(Some(Reply::Native(answer)))
+        let (output, error) = self.point_output(&envelope.id, envelope.params, point);
+        inline_answer(request, &envelope.id, started, request.kept(output, error, None))
+    }
+
+    fn point_output(
+        &self,
+        id: &Id<'_>,
+        params: Option<&str>,
+        point: &Point,
+    ) -> (Vec<u8>, Option<i32>) {
+        let _node_guard = self.node.enter();
+        written(self.max_response, id, params, point)
     }
 
     /// The SDK's call metrics: a call starts.
@@ -831,43 +792,28 @@ impl Calls {
         method: Option<&Method<'_>>,
         limiter: Option<&Limiter>,
         input: Option<&Arc<Charge>>,
-    ) -> Reply {
+    ) -> Result<Reply, RpcError> {
         let started = self.started(method.map(Method::name).unwrap_or(metrics::UNKNOWN));
         let limited = match limiter {
             Some(limiter) => match limiter.admit().await {
                 Ok(limited) => limited,
                 Err(refused) => {
-                    return Reply::from(
-                        request
-                            .error(
-                                crate::rpc::answer::borrowed_id(&id.value),
-                                ErrorObjectOwned::from(refused),
-                            )
-                            .await,
-                    );
+                    return refuse(request, &id.value, ErrorObjectOwned::from(refused)).await;
                 }
             },
             None => false,
         };
         let mut answer = match method {
             Some(method) => self.dispatch(request, id, params, method, input).await,
-            None => Reply::from(
-                request
-                    .error(
-                        crate::rpc::answer::borrowed_id(&id.value),
-                        ErrorObjectOwned::from(ErrorCode::MethodNotFound),
-                    )
-                    .await,
-            ),
+            None => {
+                refuse(request, &id.value, ErrorObjectOwned::from(ErrorCode::MethodNotFound)).await
+            }
         };
-        if let Reply::Call(answer) = &mut answer {
+        if let Ok(Reply::Call(answer)) = &mut answer {
             drop(answer.extensions_mut().remove::<Arc<Charge>>());
         }
-        if let Some(started) = started {
-            let outcome = if answer.is_success() { Outcome::Success } else { Outcome::Error };
-            let limit = if limited { Limit::Refused } else { Limit::Passed };
-            started.finished(outcome, limit);
-        }
+        let limit = if limited { Limit::Refused } else { Limit::Passed };
+        finished(started, answer.as_ref().map(Reply::outcome).unwrap_or(Outcome::Error), limit);
         answer
     }
 
@@ -879,7 +825,7 @@ impl Calls {
         params: Params<'_>,
         method: &Method<'_>,
         input: Option<&Arc<Charge>>,
-    ) -> Reply {
+    ) -> Result<Reply, RpcError> {
         let (callback, admission) = match *method {
             Method::Sdk {
                 name: _,
@@ -900,14 +846,7 @@ impl Calls {
                 match self.extensions(request, permits, &id.value, Called::Sdk(callback), input) {
                     Ok(extensions) => extensions,
                     Err(error) => {
-                        return Reply::from(
-                            request
-                                .error(
-                                    crate::rpc::answer::borrowed_id(&id.value),
-                                    ErrorObjectOwned::from(error),
-                                )
-                                .await,
-                        );
+                        return refuse(request, &id.value, ErrorObjectOwned::from(error)).await;
                     }
                 };
             let future = {
@@ -932,18 +871,11 @@ impl Calls {
                 }
                 Err(error) => {
                     drop(permits);
-                    return Reply::from(
-                        request
-                            .error(
-                                crate::rpc::answer::borrowed_id(&id.value),
-                                ErrorObjectOwned::from(error),
-                            )
-                            .await,
-                    );
+                    return refuse(request, &id.value, ErrorObjectOwned::from(error)).await;
                 }
             }
         };
-        Reply::from(request.returned(answer))
+        request.returned(answer).map(Reply::Native)
     }
 
     /// A point read's call that waited: answered in place as a single call is, except a list of
@@ -955,7 +887,7 @@ impl Calls {
         id: InputId<'_>,
         params: Params<'_>,
         point: &Point,
-    ) -> Reply {
+    ) -> Result<Reply, RpcError> {
         let maximum = self.max_response;
         let (output, error) = if listed(params.as_str()) {
             let permits = self.connection.acquire().await;
@@ -971,22 +903,19 @@ impl Calls {
             })
             .await;
             let Ok(answer) = joined else {
-                return Reply::from(
-                    request
-                        .error(
-                            crate::rpc::answer::borrowed_id(&id.value),
-                            ErrorObjectOwned::from(ErrorCode::InternalError),
-                        )
-                        .await,
-                );
+                return refuse(
+                    request,
+                    &id.value,
+                    ErrorObjectOwned::from(ErrorCode::InternalError),
+                )
+                .await;
             };
             answer
         } else {
             self.connection.ready().await;
-            let _node_guard = self.node.enter();
-            written(maximum, &id.value, params.as_str(), point)
+            self.point_output(&id.value, params.as_str(), point)
         };
-        Reply::from(request.kept(output, error, None))
+        request.kept(output, error, None).map(Reply::Native)
     }
 
     /// A native method's call, holding its permits.
@@ -997,19 +926,12 @@ impl Calls {
         params: Params<'_>,
         producer: &Arc<Producer>,
         input: Option<&Arc<Charge>>,
-    ) -> Reply {
+    ) -> Result<Reply, RpcError> {
         let permits = Some(self.connection.acquire().await);
         let extensions = match self.extensions(request, permits, &id.value, Called::Native, input) {
             Ok(extensions) => extensions,
             Err(error) => {
-                return Reply::from(
-                    request
-                        .error(
-                            crate::rpc::answer::borrowed_id(&id.value),
-                            ErrorObjectOwned::from(error),
-                        )
-                        .await,
-                );
+                return refuse(request, &id.value, ErrorObjectOwned::from(error)).await;
             }
         };
         let response = extensions
@@ -1026,7 +948,7 @@ impl Calls {
                 extensions,
             )
         };
-        Reply::from(Entered { node: &self.node, future }.await)
+        Entered { node: &self.node, future }.await.map(Reply::Native)
     }
 
     /// One call of a subscription method: its sink, the SDK's constructor and the completed answer.
@@ -1037,39 +959,24 @@ impl Calls {
         params: Params<'_>,
         subscribe: &SubscriptionMethod<'static>,
         input: Option<&Arc<Charge>>,
-    ) -> Reply {
+    ) -> Result<Reply, RpcError> {
         let Some(subscriptions) = &self.subscriptions else {
-            return Reply::from(
-                request
-                    .error(
-                        crate::rpc::answer::borrowed_id(&id.value),
-                        ErrorObjectOwned::from(ErrorCode::InternalError),
-                    )
-                    .await,
-            );
+            return refuse(request, &id.value, ErrorObjectOwned::from(ErrorCode::InternalError))
+                .await;
         };
         let Some(permit) = subscriptions.bounded.acquire() else {
-            return Reply::from(
-                request
-                    .error(
-                        crate::rpc::answer::borrowed_id(&id.value),
-                        error::reject_too_many_subscriptions(subscriptions.bounded.max()),
-                    )
-                    .await,
-            );
+            return refuse(
+                request,
+                &id.value,
+                error::reject_too_many_subscriptions(subscriptions.bounded.max()),
+            )
+            .await;
         };
         let prepared = self.prepare_subscription(request, &id.value, input).await;
         let (reservation, extensions) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                return Reply::from(
-                    request
-                        .error(
-                            crate::rpc::answer::borrowed_id(&id.value),
-                            ErrorObjectOwned::from(error),
-                        )
-                        .await,
-                );
+                return refuse(request, &id.value, ErrorObjectOwned::from(error)).await;
             }
         };
         let permits = self.connection.acquire().await;
@@ -1093,7 +1000,7 @@ impl Calls {
             future: SubscriptionResponse { future: Some(future), node: self.node.clone() },
         }
         .await;
-        subscriptions.completed(&reservation, answer, self.max_response)
+        Ok(subscriptions.completed(&reservation, answer, self.max_response))
     }
 
     async fn prepare_subscription(
@@ -1115,9 +1022,37 @@ impl Calls {
     }
 }
 
+fn inline_answer(
+    request: &Request,
+    id: &Id<'_>,
+    started: Option<metrics::Call<'_>>,
+    answer: Result<Answer, RpcError>,
+) -> Inline {
+    let answer = match answer {
+        Ok(answer) => Reply::Native(answer),
+        Err(error) => refuse(request, id, ErrorObjectOwned::from(error))
+            .now_or_never()
+            .expect("an inline call has admitted refusal credit")
+            .expect("the inline refusal fits its credit"),
+    };
+    finished(started, answer.outcome(), Limit::Passed);
+    Inline::Answered(Some(answer))
+}
+
+fn finished(started: Option<metrics::Call<'_>>, outcome: Outcome, limit: Limit) {
+    if let Some(started) = started {
+        started.finished(outcome, limit);
+    }
+}
+
 /// The answer that refuses a whole batch with `error`.
 async fn refused_batch(request: &Request, error: ErrorObjectOwned) -> Option<Reply> {
-    Some(Reply::from(request.error(Id::Null, error).await))
+    Some(match refuse(request, &Id::Null, error).await {
+        Ok(reply) => reply,
+        Err(fallback) => {
+            Reply::Call(MethodResponse::error(Id::Null, ErrorObjectOwned::from(fallback)))
+        }
+    })
 }
 
 /// The one answer a method name reaches.
@@ -1165,7 +1100,7 @@ fn written(
     point: &Point,
 ) -> (Vec<u8>, Option<i32>) {
     let mut output = Vec::new();
-    output.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    output.extend_from_slice(crate::rpc::answer::PREFIX.as_bytes());
     // reason: an id serializes to memory without failing.
     serde_json::to_writer(&mut output, id).expect("an id serializes to memory without failing");
     output.extend_from_slice(br#","result":"#);
@@ -1178,11 +1113,7 @@ fn written(
         }
         Ok(()) => MethodResponse::error(
             crate::rpc::answer::borrowed_id(id),
-            ErrorObject::owned(
-                error::OVERSIZED_RESPONSE_CODE,
-                error::OVERSIZED_RESPONSE_MSG,
-                Some(format!("Exceeded max limit of {maximum}")),
-            ),
+            RpcError::Exceeded { maximum },
         ),
         Err(error) => MethodResponse::response(
             crate::rpc::answer::borrowed_id(id),
@@ -2743,7 +2674,11 @@ pub(crate) mod tests {
             method: "large".to_owned(),
             arguments: Vec::new(),
         };
-        drop(memo.call(key(), None, |_| Ok(vec![7; VALUE_BYTES].into())).await.unwrap());
+        drop(
+            memo.call(key(), crate::rpc::memo::Output::Direct, |_| Ok(vec![7; VALUE_BYTES].into()))
+                .await
+                .unwrap(),
+        );
         assert!(memo.resident_bytes() >= VALUE_BYTES);
         assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
         let charged = Arc::new(AtomicUsize::new(usize::MAX));
@@ -2758,7 +2693,7 @@ pub(crate) mod tests {
                     let response = extensions.get::<Response>().unwrap().clone();
                     sent.send(Arc::clone(response.budget())).await.unwrap();
                     let answer = memo
-                        .call(key(), Some(crate::rpc::memo::Output::Json(&response)), |_| {
+                        .call(key(), crate::rpc::memo::Output::Json(&response), |_| {
                             panic!("a kept answer executed")
                         })
                         .await

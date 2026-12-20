@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(applied(&store), (open - 1, open - 1));
         // reason: the close's files are written under `pending`, which a file in its place
         // refuses.
-        let pending = store.core().directory.join("pending");
+        let pending = store.core().shared.directory.join("pending");
         let blocked = pending.clone();
         store.inject(Site::Applied, move || {
             if blocked.exists() {
@@ -443,7 +443,7 @@ mod tests {
         crate::store::drain::tests::drain_frozen(&store);
         // reason: the close's files are written under `pending`, which a file in its place
         // refuses.
-        let pending = store.core().directory.join("pending");
+        let pending = store.core().shared.directory.join("pending");
         let blocked = pending.clone();
         store.inject(Site::Applied, move || {
             if blocked.exists() {
@@ -454,7 +454,7 @@ mod tests {
         assert!(store.close().is_err(), "the close's file write fails");
         std::fs::remove_file(&pending).unwrap();
         assert_eq!(View::try_new(&store.core().state).unwrap().applied, 2 * N - 1);
-        let path = store.core().directory.clone();
+        let path = store.core().shared.directory.clone();
         let History { store: held, states: _, chain, sdk: _, authorities: _, directory } = history;
         drop((store, held));
         (path, chain, directory)
@@ -582,7 +582,9 @@ mod tests {
             }
         }
         let length =
-            std::fs::metadata(store.core().directory.join(crate::store::view::FILE)).unwrap().len();
+            std::fs::metadata(store.core().shared.directory.join(crate::store::view::FILE))
+                .unwrap()
+                .len();
         let write = store.core().state.begin_write().unwrap();
         let stats = write.stats().unwrap();
         write.abort().unwrap();

@@ -190,22 +190,6 @@ impl Store {
         self.decoded(hash).map(|decoded| Header::clone(&decoded.header))
     }
 
-    /// The number of the finalized block `hash` above genesis that a decoded finalized header
-    /// names as its parent, which a descending walk reads next; genesis is read by its own hash.
-    fn decoded_parent(&self, hash: &H256) -> Option<u32> {
-        let headers = self.headers.lock();
-        for (_, decoded) in headers.iter() {
-            let Some(parent) = decoded.header.number.checked_sub(1).filter(|&parent| parent > 0)
-            else {
-                continue;
-            };
-            if decoded.header.parent_hash == *hash {
-                return Some(parent);
-            }
-        }
-        None
-    }
-
     /// The hash of block `number`: genesis's, a held canonical block's from the tree, or else
     /// `finalized`'s, the committed block's. One tree guard decides and reads the tree, as a commit
     /// installs its head under the tree's write guard: a block above the guard's base is in its
@@ -410,28 +394,13 @@ impl<'read> Read<'read> {
                             (&*found.0, found.1)
                         }
                     };
-                    let pin = kept.held(&genesis, kind);
-                    let workspace = pin.region_bytes(region)?;
-                    let mut pages = pin.into_region(region, reads, workspace)?;
-                    crate::block::file_body(
-                        &mut pages,
-                        &mut crate::file::raw::paged::Decoding::default(),
-                        number,
-                        read,
-                    )?
+                    read_file_body(kept.held(&genesis, kind), region, reads, number, read)?
                 }
                 either::Either::Left(FiledBody::Snapshot(record)) => {
                     let kind = Kind::Storage(crate::file::Storage::Snapshot(Entry::Extrinsics));
                     let pin = record.held(&chain.genesis_hash(), &kind);
                     let (region, reads) = pin.region()?;
-                    let workspace = pin.region_bytes(&region)?;
-                    let mut pages = pin.into_region(&region, reads, workspace)?;
-                    crate::block::file_body(
-                        &mut pages,
-                        &mut crate::file::raw::paged::Decoding::default(),
-                        number,
-                        read,
-                    )?
+                    read_file_body(pin, &region, reads, number, read)?
                 }
                 either::Either::Right(row) => read(row.value(), crate::block::damaged)?,
             };
@@ -477,15 +446,29 @@ impl<'read> Read<'read> {
     }
 }
 
+/// Reads block `number`'s body from `region` of `pin` with `read`.
+fn read_file_body<T, F: FnOnce(&[u8], crate::block::Refuse) -> Result<T, StoreError>>(
+    pin: crate::pin::Pin<'_>,
+    region: &crate::pin::CheckedRegion,
+    reads: crate::file::raw::Reads,
+    number: u32,
+    read: F,
+) -> Result<T, StoreError> {
+    let workspace = pin.region_bytes(region)?;
+    let mut pages = pin.into_region(region, reads, workspace)?;
+    crate::block::file_body(
+        &mut pages,
+        &mut crate::file::raw::paged::Decoding::default(),
+        number,
+        read,
+    )
+}
+
 impl Read<'_> {
     /// The header of `hash` past the tree and the decoded cache, which the caller checked.
     fn stored_header(&self, hash: &H256) -> Result<Option<Header>, StoreError> {
         let published = self.store.core.published.load_full();
-        let number = match self.store.decoded_parent(hash) {
-            Some(number) => Some(number),
-            None => published.finalized_number(hash)?,
-        };
-        if let Some(number) = number {
+        if let Some(number) = published.finalized_number(hash)? {
             return Ok(self
                 .finalized_header(&published, number, hash)?
                 .map(|header| Header::clone(&header)));

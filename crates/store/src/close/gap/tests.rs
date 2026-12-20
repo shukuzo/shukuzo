@@ -224,11 +224,11 @@ fn sql_capture_preserves_its_header_identity() {
     let range = headers[0].number..=headers[1].number;
     let head = store.authority_set().head().unwrap().clone();
     let (_, old) = block_file(&store, headers[0].number);
-    let identity = store.core().pins.lock().get(&old.hash()).unwrap().clone();
+    let identity = store.core().shared.pins.lock().get(&old.hash()).unwrap().clone();
     let owners = identity.strong_count();
     let captured = store.blocks(&head, range.clone(), None).unwrap();
     assert_eq!(identity.strong_count(), owners, "the capture shares the existing owner");
-    let old_path = store.core().directory.join(old.name());
+    let old_path = store.core().shared.directory.join(old.name());
     store
         .append_justification(
             headers[0].hash(),
@@ -549,9 +549,9 @@ fn pruning_preserves_closed_proofs_without_header_rows() {
     let (_, file) = block_file(&store, headers[0].number);
     let kind = Kind::Storage(file::Storage::Changes(Entry::Child(b"old".as_slice().into())));
     let removed = crate::prune::tests::file(&store, &kind, 1..=1);
-    let bytes = std::fs::read(store.core().directory.join(file.name())).unwrap();
+    let bytes = std::fs::read(store.core().shared.directory.join(file.name())).unwrap();
     assert!(store.core().published.load().published.catalogue.contains_key(&(kind.clone(), 1)));
-    assert!(store.core().directory.join(removed.name()).is_file());
+    assert!(store.core().shared.directory.join(removed.name()).is_file());
     store.pin_block(headers[0].hash()).unwrap();
     for pinned in [true, false] {
         if !pinned {
@@ -570,13 +570,13 @@ fn pruning_preserves_closed_proofs_without_header_rows() {
     }
     drop(captured);
     let _ = crate::prune::prune(&store).unwrap();
-    assert!(store.core().directory.join(file.name()).exists());
+    assert!(store.core().shared.directory.join(file.name()).exists());
     kept(&store, &headers, None, &proof);
 
     assert!(!store.core().published.load().published.catalogue.contains_key(&(kind, 1)));
-    assert!(!store.core().directory.join(removed.name()).exists());
+    assert!(!store.core().shared.directory.join(removed.name()).exists());
     assert_eq!(block_file(&store, headers[0].number).1, file);
-    assert_eq!(std::fs::read(store.core().directory.join(file.name())).unwrap(), bytes);
+    assert_eq!(std::fs::read(store.core().shared.directory.join(file.name())).unwrap(), bytes);
     kept(&store, &headers, None, &proof);
 }
 
@@ -701,7 +701,7 @@ pub(crate) fn warped_later_proof()
 fn header_capture_excludes_replacement_before_pinning() {
     let (_directory, store, headers, captured, proof) = proof_source();
     let (blocks, old) = block_file(&store, headers[0].number);
-    let old_path = store.core().directory.join(old.name());
+    let old_path = store.core().shared.directory.join(old.name());
     let pin = store.pin(&Kind::Chain(file::Chain::Block), *blocks.start()).unwrap();
     store
         .append_justification(

@@ -557,7 +557,7 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
             11,
             Some(&budget),
             Arc::new(lease),
@@ -602,7 +602,7 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
             11,
             Some(&budget),
             Arc::new(lease),
@@ -652,7 +652,7 @@ pub(crate) mod tests {
             let mut ordered = RunBuilder::new_in(
                 Scratch {
                     directory: store.pending().unwrap(),
-                    fan_in: store.core().scratch_fan_in,
+                    fan_in: crate::store::SCRATCH_FAN_IN,
                 },
                 11,
                 Some(&budget),
@@ -688,7 +688,7 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
             11,
             Some(&budget),
             Arc::new(lease),
@@ -738,7 +738,7 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
             11,
             Some(&budget),
             Arc::new(lease),
@@ -772,7 +772,7 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
             11,
             Some(&normal),
             Arc::new(lease),

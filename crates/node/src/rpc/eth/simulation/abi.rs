@@ -5,6 +5,7 @@ use sp_runtime::DispatchError;
 
 use crate::rpc::RpcError;
 use crate::rpc::eth::runtime::{self, Execution};
+use crate::rpc::eth::simulation::Abi;
 use crate::rpc::eth::wire::TransactionRequest;
 
 /// The fee fields passed to the runtime and used to cap gas estimates.
@@ -129,12 +130,9 @@ fn revert_reason(data: &[u8]) -> Option<&str> {
 
 pub(crate) struct Invocation<'request> {
     pub request: &'request TransactionRequest,
-    pub version: u32,
+    pub version: Abi,
     pub fees: Fees,
 }
-
-const EFFECTIVE_GAS: u32 = 5;
-const AUTHORIZATION_LIST: u32 = 6;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
@@ -153,7 +151,7 @@ impl Invocation<'_> {
         gas: &U256,
         mode: Mode,
     ) -> Result<Outcome, RpcError> {
-        let input = self.arguments(gas, mode)?;
+        let input = self.arguments(gas, mode);
         if self.request.to.is_some() {
             let (reason, data, used) =
                 self.execute::<Vec<u8>>(state, "EthereumRuntimeRPCApi_call", &input)?;
@@ -173,7 +171,7 @@ impl Invocation<'_> {
         }
     }
 
-    fn arguments(&self, gas: &U256, mode: Mode) -> Result<Vec<u8>, RpcError> {
+    fn arguments(&self, gas: &U256, mode: Mode) -> Vec<u8> {
         let request = self.request;
         let mut input = Vec::new();
         let zero_address = H160::zero();
@@ -183,24 +181,20 @@ impl Invocation<'_> {
         }
         let zero = U256::zero();
         (&request.data, request.value.unwrap_or(zero), gas).encode_to(&mut input);
-        match self.version {
-            1 => self.fees.legacy.encode_to(&mut input),
-            2..=6 => (self.fees.max, self.fees.priority).encode_to(&mut input),
-            version => {
-                return Err(runtime::error(format!(
-                    "Unsupported EthereumRuntimeRPCApi version: {version}"
-                )));
-            }
+        if self.version == Abi::Legacy {
+            self.fees.legacy.encode_to(&mut input);
+        } else {
+            (self.fees.max, self.fees.priority).encode_to(&mut input);
         }
         let nonce = if matches!(mode, Mode::Execute) { request.nonce } else { None };
         (nonce, false).encode_to(&mut input);
-        if self.version >= crate::rpc::eth::simulation::ACCESS_LIST {
+        if self.version >= Abi::AccessList {
             Some(request.access_list.as_deref().unwrap_or(&[])).encode_to(&mut input);
         }
-        if self.version == AUTHORIZATION_LIST {
+        if self.version == Abi::Authorization {
             Some(request.authorization_list.as_deref().unwrap_or(&[])).encode_to(&mut input);
         }
-        Ok(input)
+        input
     }
 
     fn execute<V: Decode>(
@@ -209,7 +203,7 @@ impl Invocation<'_> {
         method: &str,
         input: &[u8],
     ) -> Result<(ExitReason, V, U256), RpcError> {
-        let result = if self.version >= EFFECTIVE_GAS {
+        let result = if self.version >= Abi::EffectiveGas {
             state
                 .execute::<Result<Current<V>, DispatchError>>(method, input)?
                 .map(|outcome| (outcome.reason, outcome.value, outcome.gas.1))

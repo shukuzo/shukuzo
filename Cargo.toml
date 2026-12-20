@@ -24,6 +24,8 @@ members = [
     "crates/test-utils",
 ]
 default-members = [
+    "crates/allocator",
+    "crates/workers",
     "crates/wasm-form",
     "crates/wasm-memory",
     "crates/kernel",
@@ -70,7 +72,7 @@ schnellru = { version = "=0.2.4", default-features = false }
 foldhash = { version = "=0.1.5", default-features = false }
 smallvec = { version = "=1.15.2", default-features = false }
 log = { version = "=0.4.34", default-features = false }
-parking_lot = { version = "=0.12.5", features = ["arc_lock", "send_guard"] }
+parking_lot = { version = "=0.12.5", default-features = false, features = ["send_guard"] }
 sc-consensus-grandpa = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-consensus-manual-seal = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 sc-consensus-slots = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }

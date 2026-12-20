@@ -673,28 +673,23 @@ impl Store {
     }
 
     /// The head, the first block of the hard fork span that holds the lowest kept block, and the
-    /// index of that fork in the chain's list.
+    /// suffix of the chain's hard fork list starting at that fork.
     fn derivation_bounds(
         &self,
         read: &redb::ReadTransaction,
         floor: u32,
-    ) -> Result<(u32, u32, usize), StoreError> {
+    ) -> Result<(u32, u32, &[crate::chain::AuthoritySetHardFork]), StoreError> {
         let Some(last) = crate::store::resume(read)?.committed.map(|head| head.number()) else {
             return Err(StoreError::MissingHead);
         };
-        let Some(lowest) = crate::store::metadata_row(
-            &read.open_table(crate::store::METADATA)?,
-            crate::store::LOWEST,
-        )?
-        else {
+        let metadata = read.open_table(crate::store::METADATA)?;
+        let Some(lowest) = crate::store::metadata_row(&metadata, crate::store::LOWEST)? else {
             return Err(StoreError::MissingAncestry);
         };
         let lowest = lowest.max(floor);
         let forks = self.chain().extension().hard_forks();
-        let Some(recorded) = crate::store::metadata_row(
-            &read.open_table(crate::store::METADATA)?,
-            crate::store::JUSTIFICATION_FLOOR,
-        )?
+        let Some(recorded) =
+            crate::store::metadata_row(&metadata, crate::store::JUSTIFICATION_FLOOR)?
         else {
             return Err(StoreError::MissingAuthoritySet);
         };
@@ -706,7 +701,7 @@ impl Store {
         if first < lowest {
             return Err(StoreError::MissingAncestry);
         }
-        Ok((last, first, at))
+        Ok((last, first, fork_list))
     }
 
     /// The derived sets kept from an earlier derivation, where they still hold at `last`.
@@ -750,10 +745,8 @@ impl Store {
         floor: u32,
     ) -> Result<Derived, StoreError> {
         let read = &published.read;
-        let (last, first, at) = self.derivation_bounds(read, floor)?;
+        let (last, first, fork_list) = self.derivation_bounds(read, floor)?;
         let forks = self.chain().extension().hard_forks();
-        // reason: `derivation_bounds` found the fork at `at` in this list.
-        let fork_list = forks.get(at..).expect("the hard fork list reaches its first fork");
         let signals = read.open_table(crate::finality::SIGNALS)?;
         let signal = signals
             .range((first, [0; size_of::<H256>()])..=(last, [u8::MAX; size_of::<H256>()]))?
@@ -791,8 +784,7 @@ impl Store {
                     .filter(|(expected, _)| *expected == hash)
                     .map(|(_, proof)| *proof),
             };
-            let before = fold.verifying(number);
-            let before_voters = fold.verifying_voters(number);
+            let (before, before_voters) = fold.verifying(number);
             let anchored = recovery
                 .filter(|height| number < *height)
                 .map(|height| crate::finality::Recovery::at(&forced, number, height));
@@ -809,37 +801,30 @@ impl Store {
             {
                 kept.push(Proved { hash, header: header.clone(), proof });
             }
-            let fork_start =
-                number != first && fork_list.iter().any(|hard_fork| hard_fork.block.1 == number);
-            let starts = Starts { fork: fork_start, previous_end };
-            push_spans(&mut spans, &fold, number, before, before_voters, starts)?;
+            let fork_start = if number != first
+                && fork_list.iter().any(|hard_fork| hard_fork.block.1 == number)
+            {
+                Some((before, before_voters))
+            } else {
+                None
+            };
+            push_spans(&mut spans, &fold, number, fork_start, previous_end)?;
         }
         let sets = Arc::new(Sets { first, signal, fork, until, spans });
         Ok(Derived::Complete { sets, kept })
     }
 }
 
-/// Where spans begin at a block.
-#[derive(Debug, Clone, Copy)]
-struct Starts {
-    /// A hard fork starts at the block.
-    fork: bool,
-    /// The previous set's end, the median for a forced change.
-    previous_end: Option<u32>,
-}
-
-/// Adds the spans that begin at block `number`, which set `set_id` of `voters` verified: one
-/// where a hard fork starts, one after an enactment.
+/// Adds the spans that begin at block `number`: one where a hard fork starts (with the set that
+/// verified it), and one after an enactment.
 fn push_spans(
     spans: &mut Vec<Span>,
     fold: &crate::finality::AuthoritySet,
     number: u32,
-    set_id: u64,
-    voters: Arc<Authorities>,
-    starts: Starts,
+    fork_start: Option<(u64, Arc<Authorities>)>,
+    previous_end: Option<u32>,
 ) -> Result<(), StoreError> {
-    let Starts { fork: fork_start, previous_end } = starts;
-    if fork_start {
+    if let Some((set_id, voters)) = fork_start {
         spans.push(Span { first: number, set_id, voters, enacted: false });
     }
     if let Some(end) = previous_end {
@@ -1006,15 +991,20 @@ impl Store {
         }
         let kind = Kind::Chain(Chain::Block);
         let (end, pins, maximum) = self.adjacent(files, &kind, first, end, maximum, ceiling)?;
-        let written =
-            crate::close::gap::write_rows(self, &self.core.directory, kind, first..=end, || {
+        let written = crate::close::gap::write_rows(
+            self,
+            &self.core.shared.directory,
+            kind,
+            first..=end,
+            || {
                 Ok(crate::close::block::merge(
                     rows.iter().cloned().map(Ok),
                     &pins,
                     first..=end,
                     maximum,
                 ))
-            })?;
+            },
+        )?;
         Ok((end, written))
     }
 
@@ -1050,7 +1040,7 @@ impl Store {
                 self.adjacent(files, &body_kind, body_first, body_last, row_maximum, ceiling)?;
             written.push(crate::close::gap::write_rows(
                 self,
-                &self.core.directory,
+                &self.core.shared.directory,
                 body_kind,
                 body_first..=body_end,
                 || {
@@ -1258,7 +1248,7 @@ mod tests {
                     ) && record.record().range.blocks().contains(&block.number)
                 })
                 .unwrap();
-            let file = store.core.directory.join(record.record().file.name());
+            let file = store.core.shared.directory.join(record.record().file.name());
             let (_, _, rows) = crate::close::tests::native(&std::fs::read(file).unwrap());
             rows.into_iter().find(|row| row.block == block.number).unwrap().payload().to_vec()
         };
@@ -1665,8 +1655,7 @@ mod tests {
         let mut contiguous = store.chain().authority_set();
         for finalized in &states {
             let number = finalized.header().number;
-            let id = contiguous.verifying(number);
-            let voters = contiguous.verifying_voters(number);
+            let (id, voters) = contiguous.verifying(number);
             assert_eq!(sets.at(number, head), Some((id, &*voters)), "block {number}");
             let _ = contiguous.append(finalized).unwrap();
         }
@@ -1759,10 +1748,11 @@ mod tests {
         let mut pending = store.ancestry(root.number).unwrap();
         pending.push(vec![(child.clone(), Vec::new())]).unwrap();
         pending.push(vec![(parent.clone(), body), (root.clone(), Vec::new())]).unwrap();
-        let initial = std::fs::metadata(store.core.directory.join("paused.redb")).unwrap().len();
+        let initial =
+            std::fs::metadata(store.core.shared.directory.join("paused.redb")).unwrap().len();
         let syncs = Arc::new(parking_lot::Mutex::new(([0_usize; 3], initial, 0_usize)));
         let observed = Arc::clone(&syncs);
-        let directory = store.core.directory.clone();
+        let directory = store.core.shared.directory.clone();
         let observer: crate::sync::testing::Observer = Arc::new(move |file, path, _| {
             if path.starts_with(&directory) {
                 let index = if file.metadata().unwrap().is_dir() {
@@ -1783,7 +1773,7 @@ mod tests {
                 }
             }
         });
-        let observing = crate::sync::testing::observe(&store.core.directory, observer);
+        let observing = crate::sync::testing::observe(&store.core.shared.directory, observer);
         let recorded = pending.record();
         drop(observing);
         let _ = recorded.unwrap();
@@ -1815,7 +1805,9 @@ mod tests {
         let reported: u64 = files.iter().map(crate::file::File::bytes).sum();
         let written: u64 = files
             .iter()
-            .map(|file| std::fs::metadata(store.core.directory.join(file.name())).unwrap().len())
+            .map(|file| {
+                std::fs::metadata(store.core.shared.directory.join(file.name())).unwrap().len()
+            })
             .sum();
         let (syncs, _, growths) = *syncs.lock();
         assert_eq!((syncs, files.len(), reported), ([1, 2 + growths, 2], 2, written));

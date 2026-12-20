@@ -2624,7 +2624,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     assert!(error.contains("no history is kept at block 1"), "{error}");
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&target.hash()), before);
 
-    assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
+    assert!(!store.read_view().write_ranges(&at).iter().any(|range| range.contains(&2)));
     let (_, batches) = server.execute(None, "SELECT Example.read(block => 2)").await.unwrap();
     let [row] = batches.try_into().unwrap();
     assert_eq!(text(&row, 0), "7");

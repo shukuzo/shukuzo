@@ -1,43 +1,33 @@
-use either::Either;
+use std::sync::Arc;
+
 use ethereum::{BlockV3, EnvelopedEncodable as _};
 use jsonrpsee::Extensions;
 use rlp::Encodable;
+use serde_json::{Map, Value, json};
+use shukuzo_core::block::Header;
 use shukuzo_core::block::ethereum::Log;
 use shukuzo_store::ethereum::{Lookup, Scope, Target};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H256, U256};
 
 use crate::boundary::wire::EthLookupRequest;
-use crate::rpc::concurrency::Connection;
-use crate::rpc::eth::read::block;
+use crate::rpc::concurrency::{Connection, Subscription};
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, stored};
 use crate::rpc::{RpcError, RuntimeCalls};
 
-pub(crate) mod digest;
 pub(crate) mod format;
 pub(crate) mod methods;
 
 /// The message of a request's first read, which a refused state carries.
 pub(crate) const VERSION_FAILED: &str = "Fetch runtime version failed";
 
-pub(crate) fn transaction_count(
-    calls: &RuntimeCalls,
-    selector: &BlockNumberOrHash,
-) -> Result<Option<U256>, RpcError> {
-    let (at, complete) = selected(calls, selector)?;
-    count_at(calls, &at, complete)
-}
-
-pub(crate) fn count_at(
-    calls: &RuntimeCalls,
-    at: &H256,
-    complete: Option<digest::Block>,
-) -> Result<Option<U256>, RpcError> {
-    Ok(match complete {
-        Some(Either::Left(count)) => Some(count),
-        Some(Either::Right(block)) => Some(count(&block)),
-        None => stored::block(calls, at)?.map(|block| count(&block)),
+pub(crate) fn count_at(calls: &RuntimeCalls, at: &H256) -> Result<Option<U256>, RpcError> {
+    let header = native_header(calls, at)?;
+    Ok(match source(&header)? {
+        Some(Log::Hashes { block: _, transactions }) => Some(U256::from(transactions.len())),
+        Some(Log::Block(block) | Log::PreBlock(block)) => Some(count(&block)),
+        Some(Log::Hash(_)) | None => stored::block(calls, at)?.map(|block| count(&block)),
     })
 }
 
@@ -56,11 +46,7 @@ pub(crate) fn raw_header(
     if matches!(selector, BlockNumberOrHash::Pending) {
         return Ok(None);
     }
-    let (at, complete) = selected(calls, selector)?;
-    let header = match complete {
-        Some(Either::Right(block)) => Some(block.header),
-        Some(Either::Left(_)) | None => stored::header(calls, &at)?,
-    };
+    let header = header_at(calls, &hash(calls, selector)?)?;
     Ok(header.as_ref().map(encode))
 }
 
@@ -71,7 +57,7 @@ pub(crate) fn raw(
     if matches!(selector, BlockNumberOrHash::Pending) {
         return Ok(None);
     }
-    Ok(included(calls, selector)?.as_ref().map(encode))
+    Ok(included(calls, &hash(calls, selector)?)?.as_ref().map(encode))
 }
 
 pub(crate) fn raw_receipts(
@@ -85,49 +71,54 @@ pub(crate) fn raw_receipts(
     Ok(receipts.iter().map(|receipt| Bytes(Vec::from(receipt.encode()))).collect())
 }
 
-fn included(
-    calls: &RuntimeCalls,
-    selector: &BlockNumberOrHash,
-) -> Result<Option<BlockV3>, RpcError> {
-    let (at, complete) = selected(calls, selector)?;
-    match complete {
-        Some(Either::Right(block)) => Ok(Some(block)),
-        Some(Either::Left(_)) | None => stored::block(calls, &at),
+fn native_header(calls: &RuntimeCalls, at: &H256) -> Result<Header, RpcError> {
+    Ok(calls
+        .client
+        .header(*at)
+        .map_err(|source| EthError::Read {
+            message: "Fetch native header failed",
+            source: Box::new(source),
+        })?
+        .ok_or(EthError::Internal("native header is unavailable"))?)
+}
+
+pub(crate) fn source(header: &Header) -> Result<Option<Log<'_>>, EthError> {
+    shukuzo_core::block::ethereum::log(&header.digest).map_err(EthError::DecodeDigest)
+}
+
+/// A pre-runtime block supplies envelopes, but its header precedes execution.
+pub(crate) fn included(calls: &RuntimeCalls, at: &H256) -> Result<Option<BlockV3>, RpcError> {
+    match source(&native_header(calls, at)?)? {
+        Some(Log::Block(block)) => Ok(Some(*block)),
+        Some(Log::PreBlock(_) | Log::Hashes { block: _, transactions: _ } | Log::Hash(_))
+        | None => stored::block(calls, at),
     }
 }
 
-pub(crate) fn selected(
-    calls: &RuntimeCalls,
-    selector: &BlockNumberOrHash,
-) -> Result<(H256, Option<digest::Block>), RpcError> {
-    let at = hash(calls, selector)?;
-    Ok((at, digest_at(calls, &at)?))
+fn header_at(calls: &RuntimeCalls, at: &H256) -> Result<Option<ethereum::Header>, RpcError> {
+    match source(&native_header(calls, at)?)? {
+        Some(Log::Block(block)) => Ok(Some(block.header)),
+        Some(Log::PreBlock(_) | Log::Hashes { block: _, transactions: _ } | Log::Hash(_))
+        | None => stored::header(calls, at),
+    }
 }
 
-/// The digest projection at an already resolved native identity.
-pub(crate) fn digest_at(
-    calls: &RuntimeCalls,
-    at: &H256,
-) -> Result<Option<digest::Block>, RpcError> {
-    let header = calls.client.header(*at).map_err(|source| EthError::Read {
-        message: "Fetch native header failed",
-        source: Box::new(source),
-    })?;
-    let Some(header) = header else {
-        return Err(RpcError::from(EthError::Internal("native header is unavailable")));
-    };
-    Ok(digest::read(&header.digest).map_err(EthError::DecodeDigest)?)
+pub(crate) fn height(number: u64) -> Result<u32, EthError> {
+    let Ok(number) = u32::try_from(number) else { return Err(EthError::BlockNumberOverflow) };
+    Ok(number)
 }
 
-fn hash(calls: &RuntimeCalls, selector: &BlockNumberOrHash) -> Result<H256, RpcError> {
-    let id = block(calls, Some(selector))?;
-    let found = calls.client.block_hash_from_id(&id).map_err(|source| EthError::Read {
-        message: "Fetch native block hash failed",
-        source: Box::new(source),
-    })?;
-    match found {
-        Some(found) => Ok(found),
-        None => Err(RpcError::from(EthError::UnknownBlock { id })),
+pub(crate) fn hash(calls: &RuntimeCalls, selector: &BlockNumberOrHash) -> Result<H256, RpcError> {
+    let found = optional(calls, selector)?;
+    match (found, selector) {
+        (Some(hash), _) => Ok(hash),
+        (None, BlockNumberOrHash::Number(number)) => {
+            let number = height(*number)?;
+            Err(RpcError::from(EthError::UnknownBlock {
+                id: sp_runtime::generic::BlockId::Number(number),
+            }))
+        }
+        (None, _) => Err(RpcError::from(EthError::MissingHeader)),
     }
 }
 
@@ -157,6 +148,14 @@ pub(crate) fn occurrence(
     }
 }
 
+pub(crate) fn selected(
+    calls: &RuntimeCalls,
+    selector: &BlockNumberOrHash,
+) -> Result<Option<(H256, BlockV3)>, RpcError> {
+    let Some(native) = known(optional(calls, selector))? else { return Ok(None) };
+    Ok(included(calls, &native)?.map(|block| (native, block)))
+}
+
 /// The canonical native block carrying the given Ethereum header hash.
 pub(crate) fn by_hash(calls: &RuntimeCalls, hash: &H256) -> Result<Option<H256>, RpcError> {
     let found = occurrence(calls, Target::Block, hash, Scope::Canonical).map_err(RpcError::from);
@@ -178,31 +177,30 @@ pub(crate) async fn ethereum_hash(
     extensions: &Extensions,
     native: &H256,
 ) -> Result<H256, RpcError> {
-    let _guard = match extensions.get::<Connection>() {
-        Some(connection) => Some(connection.acquire().await),
-        None => None,
+    let permits = match extensions.get::<Arc<Subscription>>() {
+        Some(subscription) => subscription.admit().await,
+        None => Connection::of(extensions).acquire().await,
     };
-    let calls = calls.clone();
     let target = *native;
-    crate::rpc::concurrency::subscription_read(extensions, move || {
-        let Some(header) = calls.client.header(target).map_err(|source| EthError::Read {
-            message: "Fetch native header failed",
-            source: Box::new(source),
-        })?
-        else {
-            return Err(RpcError::from(EthError::MissingHeader));
-        };
-        match shukuzo_core::block::ethereum::log(&header.digest).map_err(EthError::DecodeDigest)? {
-            Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => Ok(block),
-            Some(Log::Block(block)) => Ok(block.header.hash()),
-            Some(Log::PreBlock(_)) | None => Ok(stored_header(&calls, &target)?.hash()),
-        }
-    })
-    .await
-}
-
-fn stored_header(calls: &RuntimeCalls, native: &H256) -> Result<ethereum::Header, RpcError> {
-    Ok(stored::header(calls, native)?.ok_or(EthError::Internal("Ethereum block is unavailable"))?)
+    calls
+        .read(move |calls| {
+            let _guard = permits;
+            let Some(header) = calls.client.header(target).map_err(|source| EthError::Read {
+                message: "Fetch native header failed",
+                source: Box::new(source),
+            })?
+            else {
+                return Err(RpcError::from(EthError::MissingHeader));
+            };
+            match source(&header)? {
+                Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => Ok(block),
+                Some(Log::Block(block)) => Ok(block.header.hash()),
+                Some(Log::PreBlock(_)) | None => Ok(stored::header(&calls, &target)?
+                    .ok_or(EthError::Internal("Ethereum block is unavailable"))?
+                    .hash()),
+            }
+        })
+        .await
 }
 
 /// The Ethereum header for a newHead notification. As in a block response, times are in seconds.
@@ -210,30 +208,45 @@ pub(crate) async fn header(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     native: &H256,
-) -> Result<serde_json::Value, RpcError> {
+) -> Result<Value, RpcError> {
     let calls = calls.clone();
     let target = *native;
     crate::rpc::concurrency::subscription_read(extensions, move || {
-        let header = match digest_at(&calls, &target)? {
-            Some(Either::Right(block)) => block.header,
-            Some(Either::Left(_)) | None => stored_header(&calls, &target)?,
-        };
+        let header = header_at(&calls, &target)?
+            .ok_or(EthError::Internal("Ethereum block is unavailable"))?;
         let encoded = rlp::encode(&header);
-        Ok(header_json(&header, &H256::from(sp_core::keccak_256(&encoded)), encoded.len()))
+        Ok(Value::Object(header_json(
+            &header,
+            &H256::from(sp_core::keccak_256(&encoded)),
+            encoded.len(),
+        )))
     })
     .await
 }
 
-fn header_json(header: &ethereum::Header, hash: &H256, size: usize) -> serde_json::Value {
-    serde_json::json!({
-        "hash":hash, "parentHash":header.parent_hash, "sha3Uncles":header.ommers_hash,
-        "author":header.beneficiary,"miner":header.beneficiary,"stateRoot":header.state_root,
-        "transactionsRoot":header.transactions_root,"receiptsRoot":header.receipts_root,
-        "number":header.number,"gasUsed":header.gas_used,"gasLimit":header.gas_limit,
-        "extraData":sp_core::bytes::to_hex(&header.extra_data,false),"logsBloom":header.logs_bloom,
-        "timestamp":U256::from(header.timestamp/1000),"difficulty":header.difficulty,"nonce":header.nonce,
-        "size":U256::from(size)
-    })
+fn header_json(header: &ethereum::Header, hash: &H256, size: usize) -> Map<String, Value> {
+    Map::from_iter([
+        (String::from("hash"), json!(hash)),
+        (String::from("parentHash"), json!(header.parent_hash)),
+        (String::from("sha3Uncles"), json!(header.ommers_hash)),
+        (String::from("author"), json!(header.beneficiary)),
+        (String::from("miner"), json!(header.beneficiary)),
+        (String::from("stateRoot"), json!(header.state_root)),
+        (String::from("transactionsRoot"), json!(header.transactions_root)),
+        (String::from("receiptsRoot"), json!(header.receipts_root)),
+        (String::from("number"), json!(header.number)),
+        (String::from("gasUsed"), json!(header.gas_used)),
+        (String::from("gasLimit"), json!(header.gas_limit)),
+        (
+            String::from("extraData"),
+            Value::String(sp_core::bytes::to_hex(&header.extra_data, false)),
+        ),
+        (String::from("logsBloom"), json!(header.logs_bloom)),
+        (String::from("timestamp"), json!(U256::from(header.timestamp / 1000))),
+        (String::from("difficulty"), json!(header.difficulty)),
+        (String::from("nonce"), json!(header.nonce)),
+        (String::from("size"), json!(U256::from(size))),
+    ])
 }
 
 /// The selected native identity. Only an absent height or conclusive hash miss returns none.
@@ -241,13 +254,33 @@ pub(crate) fn optional(
     calls: &RuntimeCalls,
     selector: &BlockNumberOrHash,
 ) -> Result<Option<H256>, RpcError> {
-    if let BlockNumberOrHash::Hash { hash, canonical } = selector {
-        let scope = if *canonical { Scope::Canonical } else { Scope::Retained };
-        return Ok(occurrence(calls, Target::Block, hash, scope)?.map(|(native, _)| native));
+    resolve(calls, Some(selector), |source| {
+        RpcError::from(EthError::Read {
+            message: "Fetch native block hash failed",
+            source: Box::new(source),
+        })
+    })
+}
+
+pub(crate) fn resolve(
+    calls: &RuntimeCalls,
+    selector: Option<&BlockNumberOrHash>,
+    read_error: fn(sp_blockchain::Error) -> RpcError,
+) -> Result<Option<H256>, RpcError> {
+    match selector {
+        None | Some(BlockNumberOrHash::Latest) => Ok(Some(calls.client.info().best_hash)),
+        Some(BlockNumberOrHash::Earliest) => Ok(Some(calls.client.info().genesis_hash)),
+        Some(BlockNumberOrHash::Safe | BlockNumberOrHash::Finalized) => {
+            Ok(Some(calls.client.info().finalized_hash))
+        }
+        Some(BlockNumberOrHash::Number(number)) => {
+            let number = height(*number)?;
+            calls.client.hash(number).map_err(read_error)
+        }
+        Some(BlockNumberOrHash::Hash { hash, canonical }) => {
+            let scope = if *canonical { Scope::Canonical } else { Scope::Retained };
+            Ok(occurrence(calls, Target::Block, hash, scope)?.map(|(native, _)| native))
+        }
+        Some(BlockNumberOrHash::Pending) => Err(RpcError::from(EthError::PendingState)),
     }
-    let id = block(calls, Some(selector))?;
-    Ok(calls.client.block_hash_from_id(&id).map_err(|source| EthError::Read {
-        message: "Fetch native block hash failed",
-        source: Box::new(source),
-    })?)
 }

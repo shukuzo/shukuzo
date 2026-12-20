@@ -294,7 +294,7 @@ pub(crate) fn record<
     also: F,
 ) -> Result<bool, StoreError> {
     if !written.is_empty() {
-        crate::close::synced(&store.core().directory, &store.core().writes);
+        crate::close::synced(&store.core().shared.directory, &store.core().writes);
     }
     let _files_guard = store.core().files.write();
     let writing = store.core().writing.lock();
@@ -354,7 +354,7 @@ pub(crate) fn write_rows<
             &directory.join("pending"),
             &declaration,
             store.chain().blocks_per_file(),
-            &store.core().checked,
+            &store.core().shared.checked,
             |packed| {
                 let (packed, facts) = packed.append(
                     file::packed::RegionKey::of(&kind, &range),
@@ -401,13 +401,13 @@ pub(crate) fn justifications<
 ) -> Result<(), StoreError> {
     let _closing_guard = store.closing().lock();
     let appended = advanced_appended(store)?;
-    let written = prepare_justifications(store, &store.core().directory, proofs, appended)?;
+    let written = prepare_justifications(store, &store.core().shared.directory, proofs, appended)?;
     let kind = Kind::Chain(file::Chain::Block);
     let _ = record(store, written, None, |transaction, next, files, rows, metadata| {
         if !proofs.is_empty() {
             let _ = metadata.insert(crate::store::APPENDED, appended)?;
         }
-        appended_to_head(next, proofs)?;
+        appended_to_head(next, proofs);
         let mut bodies = transaction.open_table(crate::block::BODIES)?;
         for Proved { hash, header, proof } in proofs {
             if !crate::close::holds(
@@ -433,16 +433,12 @@ pub(crate) fn justifications<
 
 /// Installs `proofs` on the finalized head whose block they are appended to, in the publication
 /// of the commit appending them, so the live head holds what a reopened store restores.
-pub(crate) fn appended_to_head(
-    next: &mut crate::store::Published,
-    proofs: &[Proved],
-) -> Result<(), StoreError> {
+pub(crate) fn appended_to_head(next: &mut crate::store::Published, proofs: &[Proved]) {
     let mut authorities = (*next.authorities).clone();
     for Proved { hash, header: _, proof } in proofs {
-        authorities.appended(hash, proof)?;
+        authorities.appended(hash, proof);
     }
     next.authorities = std::sync::Arc::new(authorities);
-    Ok(())
 }
 
 /// The appended count of the next commit appending proofs, which a caller holding closing

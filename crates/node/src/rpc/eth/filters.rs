@@ -15,7 +15,6 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 use tokio::sync::broadcast;
 
-use crate::rpc::answer::Response;
 use crate::rpc::eth::logs::{self, Filter};
 use crate::rpc::eth::receipt::LogInclusion;
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
@@ -50,18 +49,17 @@ struct Predicate {
     filter: Filter,
 }
 
-fn id(params: &Params<'_>) -> Result<usize, RpcError> {
+fn id(params: &Params<'_>) -> Result<u64, RpcError> {
     let selected = crate::rpc::parameters(params, |seq| {
         Ok(Selected { index: seq.next().map_err(Box::new)? })
     })?;
-    Ok(selected.index.get())
+    Ok(crate::cast::widen_usize_to_u64(selected.index.get()))
 }
 
 struct Filters {
     calls: RuntimeCalls,
     pool: Arc<RemotePool>,
     leases: Arc<registry::Registry>,
-    local: Owner,
     clock: fn() -> Instant,
 }
 
@@ -77,9 +75,9 @@ pub(crate) fn module(
         calls,
         pool,
         leases: Arc::new(registry::Registry::new(spawner, seed)),
-        local,
         clock,
     });
+    let _ = module.extensions_mut().insert(local);
     let _ = module.register_method("eth_newFilter", |params, filters, ext| {
         filters.create(ext, params.as_str().unwrap_or(""), |_| {
             let named = crate::rpc::parameters(&params, |seq| {
@@ -163,14 +161,16 @@ impl Filters {
         input: &str,
         make: F,
     ) -> Result<U256, RpcError> {
-        let owner = ext.get::<Owner>().unwrap_or(&self.local);
+        let owner = ext.get::<Owner>().ok_or(EthError::Internal("filter owner is unavailable"))?;
         let base = size_of::<registry::Lease>() + 16 * size_of::<usize>();
         let decode = Filter::decode_limit(input);
         let mut charge = owner.budget.charge(base.checked_add(decode).ok_or(RpcError::Busy)?)?;
         let (filter, progress) = make(&owner.budget)?;
         let retained = filter.as_ref().map(Filter::allocated).unwrap_or(0);
         charge.resize(base.checked_add(retained).ok_or(RpcError::Busy)?)?;
-        let client = ext.get::<ConnectionId>().copied();
+        let client = *ext
+            .get::<ConnectionId>()
+            .ok_or(EthError::Internal("filter connection is unavailable"))?;
         self.leases.create(client, owner.maximum, charge, filter, progress)
     }
 }
@@ -226,10 +226,9 @@ fn push_hash(hashes: &mut Vec<H256>, hash: &H256, maximum: usize) -> Result<(), 
 
 fn encode<S: serde::Serialize>(ext: &Extensions, result: &S) -> Result<Box<RawValue>, RpcError> {
     let raw = serde_json::value::to_raw_value(result).map_err(RpcError::Encode)?;
-    if let Some(response) = ext.get::<Response>()
-        && !response.fits(raw.get().len())
-    {
-        return Err(RpcError::Exceeded { maximum: response.maximum() });
+    let limit = logs::limit(ext);
+    if !limit.fits(raw.get().len()) {
+        return Err(RpcError::Exceeded { maximum: limit.maximum() });
     }
     Ok(raw)
 }
@@ -302,7 +301,6 @@ async fn log_changes(
     let (upper, exact, route) = calls
         .read(move |calls| {
             let tip = calls.client.info();
-            let best = Head { number: tip.best_number, hash: tip.best_hash };
             let floor = match filter_for_route.lower_bound() {
                 None | Some(BlockNumberOrHash::Earliest) => 0,
                 Some(
@@ -314,24 +312,19 @@ async fn log_changes(
                 Some(bound) => logs::bound(&calls, &tip, Some(bound))?.0,
             };
             let floor = if last_head.is_none() { floor.max(created) } else { floor };
-            let (height, selected_hash) =
-                logs::bound(&calls, &tip, filter_for_route.upper_bound())?;
-            let number = if selected_hash.is_some() { height } else { height.min(best.number) };
-            let upper = if let Some(hash) = selected_hash {
-                Head { number, hash }
-            } else if number == best.number {
-                best
-            } else {
-                let hash = calls
+            let (number, selected) = logs::upper(&calls, &tip, &filter_for_route)?;
+            let hash = match selected {
+                Some(hash) => hash,
+                None => calls
                     .client
                     .hash(number)
                     .map_err(|source| EthError::Read {
                         message: "Fetch filter upper bound failed",
                         source: Box::new(source),
                     })?
-                    .ok_or(EthError::MissingHeader)?;
-                Head { number, hash }
+                    .ok_or(EthError::MissingHeader)?,
             };
+            let upper = Head { number, hash };
             let exact = if let Some(ethereum_hash) = filter_for_route.block_hash() {
                 Some(
                     block::occurrence(&calls, Target::Block, ethereum_hash, Scope::Retained)?

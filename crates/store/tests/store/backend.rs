@@ -21,7 +21,6 @@ use sp_runtime::{Justifications, OpaqueExtrinsic};
 use sp_state_machine::{Backend as _, Ext, OverlayedChanges};
 use sp_storage::{ChildInfo, StateVersion, Storage};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::blockchain::History;
 
@@ -108,26 +107,29 @@ fn finalize<B: Backend<Block>>(
 }
 
 #[test]
-fn committed_best_heads_report_forks_and_lag() {
+fn committed_best_heads_track_forks() {
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = history.open(directory.path());
     let (root, state) = (&history.headers[0], &history.states[0]);
-    let (empty, mut updates) = store.subscribe_best_heads();
-    assert_eq!(empty, (0, H256::zero()));
+    let best = || {
+        let info = store.info();
+        (info.best_number, info.best_hash)
+    };
+    assert_eq!(best(), (0, H256::zero()));
     let _ = bootstrap(&*store, root, state);
     let tip = |header: &Header| (header.number, header.hash());
-    assert_eq!(updates.try_recv(), Ok(tip(root)));
+    assert_eq!(best(), tip(root));
 
     let (original, original_state) = (&history.headers[1], &history.states[1]);
     let body = history.bodies[1].as_deref().unwrap();
     import(&*store, original, body, state, original_state, NewBlockState::Best, &[]).unwrap();
-    assert_eq!(updates.try_recv(), Ok(tip(original)));
+    assert_eq!(best(), tip(original));
     let mut fork_state = state.clone();
     let _ = fork_state.insert(b"a".to_vec(), vec![99; 8]);
     let fork = child(root, &fork_state, &[]);
     import(&*store, &fork, &[], state, &fork_state, NewBlockState::Normal, &[]).unwrap();
-    assert_eq!(updates.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(best(), tip(original));
 
     let set_head = |hash| {
         let mut operation = store.begin_operation().unwrap();
@@ -135,29 +137,15 @@ fn committed_best_heads_report_forks_and_lag() {
         store.commit_operation(operation).map_err(Box::new)
     };
     assert!(set_head(H256::repeat_byte(99)).is_err());
-    assert_eq!(updates.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(best(), tip(original));
     set_head(fork.hash()).unwrap();
-    assert_eq!(updates.try_recv(), Ok(tip(&fork)));
+    assert_eq!(best(), tip(&fork));
     set_head(root.hash()).unwrap();
-    assert_eq!(updates.try_recv(), Ok(tip(root)));
-    set_head(root.hash()).unwrap();
-    assert_eq!(updates.try_recv(), Err(TryRecvError::Empty));
-
-    for _ in 0..9 {
-        set_head(original.hash()).unwrap();
-        set_head(fork.hash()).unwrap();
-    }
-    assert_eq!(updates.try_recv(), Err(TryRecvError::Lagged(2)));
-    assert_eq!(updates.try_recv(), Ok(tip(original)));
-    drop(updates);
-
-    let (current, mut fresh) = store.subscribe_best_heads();
-    assert_eq!(current, tip(&fork));
-    assert_eq!(fresh.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(best(), tip(root));
     set_head(original.hash()).unwrap();
-    assert_eq!(fresh.try_recv(), Ok(tip(original)));
+    assert_eq!(best(), tip(original));
     finalize(&*store, &[original.hash()], history.justification(1).unwrap(), &[]).unwrap();
-    assert_eq!(fresh.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(best(), tip(original));
 }
 
 #[test]
@@ -178,50 +166,13 @@ fn reverting_the_best_block_publishes_its_parent() {
         &[],
     )
     .unwrap();
-    let (initial, mut updates) = store.subscribe_best_heads();
-    assert_eq!(initial, (head.number, head.hash()));
+    let info = store.info();
+    assert_eq!((info.best_number, info.best_hash), (head.number, head.hash()));
 
     assert_eq!(store.revert(1, false).unwrap().0, 1);
 
-    assert_eq!(updates.try_recv(), Ok((root.number, root.hash())));
-    assert_eq!(store.info().best_hash, root.hash());
-}
-
-#[test]
-fn a_registration_racing_a_commit_observes_the_new_head_once() {
-    let history = History::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = history.open(directory.path());
-    let (root, head) = (&history.headers[0], &history.headers[1]);
-    let (root_state, head_state) = (&history.states[0], &history.states[1]);
-    let _ = bootstrap(&*store, root, root_state);
-    let start = std::sync::Barrier::new(2);
-    let (initial, mut updates) = std::thread::scope(|scope| {
-        let registration = scope.spawn(|| {
-            let _ = start.wait();
-            store.subscribe_best_heads()
-        });
-        let _ = start.wait();
-        import(
-            &*store,
-            head,
-            history.bodies[1].as_deref().unwrap(),
-            root_state,
-            head_state,
-            NewBlockState::Best,
-            &[],
-        )
-        .unwrap();
-        registration.join().unwrap()
-    });
-
-    let committed = (head.number, head.hash());
-    if initial == (root.number, root.hash()) {
-        assert_eq!(updates.try_recv(), Ok(committed));
-    } else {
-        assert_eq!(initial, committed);
-    }
-    assert_eq!(updates.try_recv(), Err(TryRecvError::Empty));
+    let after = store.info();
+    assert_eq!((after.best_number, after.best_hash), (root.number, root.hash()));
 }
 
 /// What a header-metadata answer carries, comparable across backends: an error by its variant,

@@ -75,7 +75,7 @@ async fn pending_nonce_advances_only_matching_first_ready_tags() {
     assert_eq!((status.ready, status.future), (6, 1));
     let ready: Vec<_> = simulation.pool.ready().map(|transaction| *transaction.hash()).collect();
     assert_eq!(ready, ordered[..6]);
-    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
+    let rpc = tests::reads(&simulation);
     assert_eq!(
         tests::result(&rpc, "eth_getTransactionCount", json!([account, "latest"])).await,
         "0x7"
@@ -212,7 +212,7 @@ async fn pending_runtime(
     node.maintain_best(best).await;
     submit(&simulation, best, development::extrinsic(37)).await;
     assert_eq!(simulation.pool.status().ready, 1);
-    let rpc = simulation.module().unwrap();
+    let rpc = tests::connected(simulation.module().unwrap(), &simulation);
     (node, rpc)
 }
 
@@ -392,7 +392,7 @@ async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
                 simulation.pool.ready().map(|transaction| *transaction.hash()).collect();
             assert_eq!(ready, expected);
         }
-        let rpc = crate::rpc::eth::read::module(simulation).unwrap();
+        let rpc = tests::reads(&simulation);
         let sender = H160::repeat_byte(1);
         assert_eq!(tests::result(&rpc, "eth_getBalance", json!([sender, "latest"])).await, "0x0");
         assert_eq!(
@@ -498,7 +498,7 @@ fn parity_runtime(created_code: bool) -> (Native, jsonrpsee::RpcModule<()>) {
         }
     }
     let _ = read::import_storage(&node, stored_block(runtime::checking(&exports, &cases)));
-    let rpc = simulation.module().unwrap();
+    let rpc = tests::connected(simulation.module().unwrap(), &simulation);
     (node, rpc)
 }
 
@@ -584,7 +584,8 @@ fn ordinary_upper_probe_keeps_its_verified_gas_when_used_gas_is_insufficient() {
             let node = tests::native(false);
             let code = midpoint_runtime([passed, failed], sufficient);
             let _ = read::import_storage(&node, stored_block(code));
-            let rpc = node.simulation().module().unwrap();
+            let simulation = node.simulation();
+            let rpc = tests::connected(simulation.module().unwrap(), &simulation);
             let request = json!({"to": H160::repeat_byte(1), "gas": "0x6d60"});
             assert_eq!(
                 tests::result(&rpc, "eth_estimateGas", json!([request, "latest"])).await,
@@ -697,7 +698,7 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
     let best = read::import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
     node.maintain_best(best).await;
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let filters = crate::rpc::eth::filters::module(
+    let mut filters = crate::rpc::eth::filters::module(
         node.calls(),
         Arc::clone(&simulation.pool),
         Arc::new(tasks.spawn_handle()),
@@ -709,6 +710,7 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
         [7, 19],
     )
     .unwrap();
+    let _ = filters.extensions_mut().insert(tests::response_limit());
     let id = tests::result(&filters, "eth_newPendingTransactionFilter", json!([])).await;
     let mut promoted = simulation.pool.subscribe_ready();
     let expected_count = waiting.len();

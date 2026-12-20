@@ -30,9 +30,15 @@ pub(crate) struct Owner {
 }
 
 struct Entry {
-    owner: Option<ConnectionId>,
+    owner: ConnectionId,
     touched: Instant,
     lease: Arc<Lease>,
+}
+
+impl Entry {
+    fn expired(&self, elapsed: Duration) -> bool {
+        elapsed >= IDLE && self.lease.progress.try_lock().is_ok()
+    }
 }
 
 /// A filter's fixed predicate beside its delivery progress, which polls take in turn.
@@ -54,9 +60,9 @@ impl Lease {
 }
 
 struct Entries {
-    records: BTreeMap<usize, Entry>,
-    clients: HashMap<Option<ConnectionId>, usize, BuildHasherDefault<DefaultHasher>>,
-    next: usize,
+    records: BTreeMap<u64, Entry>,
+    clients: HashMap<ConnectionId, usize, BuildHasherDefault<DefaultHasher>>,
+    next: u64,
     expiring: bool,
 }
 
@@ -82,7 +88,7 @@ impl Registry {
 
     pub(crate) fn create(
         self: &Arc<Self>,
-        client: Option<ConnectionId>,
+        client: ConnectionId,
         maximum: usize,
         charge: Charge,
         filter: Option<Filter>,
@@ -120,10 +126,10 @@ impl Registry {
         Ok(U256::from(id))
     }
 
-    pub(crate) fn lease(&self, id: usize) -> Result<Arc<Lease>, RpcError> {
+    pub(crate) fn lease(&self, id: u64) -> Result<Arc<Lease>, RpcError> {
         let mut entries = self.entries.lock();
         if let Some(entry) = entries.records.get(&id)
-            && (entry.touched.elapsed() < IDLE || entry.lease.progress.try_lock().is_err())
+            && !entry.expired(entry.touched.elapsed())
         {
             return Ok(Arc::clone(&entry.lease));
         }
@@ -131,16 +137,16 @@ impl Registry {
         Err(missing(id))
     }
 
-    pub(crate) fn renewed(&self, id: usize) {
+    pub(crate) fn renewed(&self, id: u64) {
         if let Some(entry) = self.entries.lock().records.get_mut(&id) {
             entry.touched = Instant::now();
         }
     }
 
-    pub(crate) fn uninstall(&self, id: usize) -> Result<bool, RpcError> {
+    pub(crate) fn uninstall(&self, id: u64) -> Result<bool, RpcError> {
         let mut entries = self.entries.lock();
         let Some(entry) = entries.remove(id) else { return Err(missing(id)) };
-        if entry.touched.elapsed() >= IDLE && entry.lease.progress.try_lock().is_ok() {
+        if entry.expired(entry.touched.elapsed()) {
             return Err(missing(id));
         }
         Ok(true)
@@ -172,13 +178,10 @@ impl Registry {
         let mut expired = Vec::new();
         for (id, entry) in &entries.records {
             let elapsed = entry.touched.elapsed();
-            if elapsed >= IDLE {
-                if entry.lease.progress.try_lock().is_ok() {
-                    expired.push(*id);
-                }
-            } else {
-                next = next
-                    .min(IDLE.checked_sub(elapsed).expect("elapsed is below the lease duration"));
+            if entry.expired(elapsed) {
+                expired.push(*id);
+            } else if elapsed < IDLE {
+                next = next.min(IDLE.saturating_sub(elapsed));
             }
         }
         for id in expired {
@@ -194,7 +197,7 @@ impl Registry {
 }
 
 impl Entries {
-    fn remove(&mut self, id: usize) -> Option<Entry> {
+    fn remove(&mut self, id: u64) -> Option<Entry> {
         let entry = self.records.remove(&id)?;
         if let Some(count) = self.clients.get_mut(&entry.owner) {
             *count -= 1;
@@ -206,7 +209,7 @@ impl Entries {
     }
 }
 
-fn missing(id: usize) -> RpcError {
+fn missing(id: u64) -> RpcError {
     RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
         -32603,
         format!("Filter id {id} does not exist."),
@@ -215,22 +218,17 @@ fn missing(id: usize) -> RpcError {
 }
 
 const ROUNDS: u8 = 4;
-const HALF: u32 = usize::BITS / 2;
+const HALF: u32 = u64::BITS / 2;
 /// A keyed permutation keeps the full Index width and never repeats a serial in this endpoint.
 /// A fresh key space on restart keeps old bearer IDs independent of the next process.
-fn opaque(seed: [u64; 2], serial: usize) -> usize {
-    let mask = usize::MAX >> HALF;
-    let hash_mask = u64::try_from(mask).expect("half a pointer fits a u64 hash");
+fn opaque(seed: [u64; 2], serial: u64) -> u64 {
+    let mask = u64::MAX >> HALF;
     let (mut left, mut right) = (serial >> HALF, serial & mask);
     let [seed_left, seed_right] = seed.map(u64::to_le_bytes);
     for round in 0..ROUNDS {
-        let right_word = u64::try_from(right).expect("half a pointer fits in u64");
-        let input =
-            [seed_left, seed_right, u64::from(round).to_le_bytes(), right_word.to_le_bytes()];
-        let hash =
-            u64::from_le_bytes(sp_core::hashing::blake2_64(input.as_flattened())) & hash_mask;
-        let half = usize::try_from(hash).expect("the masked hash fits half a pointer");
-        (left, right) = (right, left ^ half);
+        let input = [seed_left, seed_right, u64::from(round).to_le_bytes(), right.to_le_bytes()];
+        let hash = u64::from_le_bytes(sp_core::hashing::blake2_64(input.as_flattened())) & mask;
+        (left, right) = (right, left ^ hash);
     }
     (left << HALF) | right
 }

@@ -15,7 +15,7 @@ use substrate_prometheus_endpoint::{Gauge, U64};
 
 use crate::file::packed::{Directory, Format};
 use crate::file::{File, Kind};
-use crate::store::{Core, Lock, Pins};
+use crate::store::{Core, Pins};
 use crate::{Store, StoreError};
 
 #[cfg(any(test, feature = "testing"))]
@@ -158,11 +158,7 @@ impl Checked {
         footer: crate::file::packed::Footer,
         binding: Arc<[u8]>,
     ) {
-        let row = self.rows.entry(*hash).or_insert(CheckedFile {
-            damaged: false,
-            directory: None,
-            regions: BTreeMap::new(),
-        });
+        let row = self.row(hash);
         if !row.damaged && row.directory.is_none() {
             row.directory = Some((footer, binding));
         }
@@ -260,32 +256,50 @@ impl Retired {
     }
 }
 
+/// Store-wide handles shared by [`Core`] and every live [`Identity`], constructed once when the
+/// store opens and keeping the store directory locked until both the store and every identity drop.
+#[clippy::has_significant_drop]
+pub(crate) struct Shared {
+    pub blocks_per_file: u32,
+    /// Leaf block-cache shards; their guards never span I/O or admission callbacks.
+    pub cache: Arc<crate::cache::Cache>,
+    /// Leaf: content identities whose bytes or checksums this process admitted.
+    pub checked: Arc<Mutex<Checked>>,
+    /// The kept and spilled files whose identity holds an open descriptor.
+    pub open_files: Gauge<U64>,
+    pub directory: PathBuf,
+    /// Before `retired`; identity creation and unlink rechecks may nest that queue guard.
+    pub pins: Mutex<Pins>,
+    /// Leaf, after `pins` when nested. Pop releases this guard before an identity lookup or unlink.
+    pub retired: Arc<Mutex<Retired>>,
+    /// The directory's advisory lock descriptor, unlocked explicitly on drop.
+    pub lock_guard: fs::File,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        crate::store::unlock(&self.lock_guard);
+    }
+}
+
 /// One physical file identity shared by every logical reference and active cursor, and the one
 /// descriptor all of them read through: opened by the first read, closed with the identity.
 #[clippy::has_significant_drop]
 pub struct Identity {
     file: File,
-    blocks_per_file: u32,
-    cache: Arc<crate::cache::Cache>,
-    checked: Arc<Mutex<Checked>>,
     #[expect(
         clippy::disallowed_types,
         reason = "the first read opens the descriptor; concurrent reads share that one"
     )]
     input: std::sync::OnceLock<fs::File>,
-    /// The store's count of open history files, which this identity's descriptor is one of.
-    open_files: Gauge<U64>,
-    directory: PathBuf,
     owner: Option<(Kind, u32)>,
-    #[expect(dead_code, reason = "keeps the store locked while the file identity lives")]
-    lock_guard: Arc<Lock>,
-    pins: Arc<Mutex<Pins>>,
-    retired: Arc<Mutex<Retired>>,
     #[expect(
         clippy::disallowed_types,
         reason = "the retiring thread sets the flag that the drop of the last owner reads"
     )]
     retiring: AtomicBool,
+    /// Last, so `input` closes before the shared directory lock can drop.
+    shared: Arc<Shared>,
 }
 
 impl core::fmt::Debug for Identity {
@@ -307,7 +321,7 @@ impl Identity {
         if let Some(input) = self.input.get() {
             return Ok(input);
         }
-        let path = self.directory.join(self.file.name());
+        let path = self.shared.directory.join(self.file.name());
         let (input, metadata) = match crate::store::regular(&path, rustix::fs::OFlags::RDONLY) {
             Ok(Some(opened)) => opened,
             Ok(None) => return Err(StoreError::MistypedEntry { name: crate::store::named(&path) }),
@@ -319,20 +333,14 @@ impl Identity {
             Err(error) => return Err(error),
         };
         if metadata.len() != self.file.bytes() {
-            self.checked.lock().damaged(&self.file.hash());
+            self.shared.checked.lock().damaged(&self.file.hash());
             return Err(StoreError::FileLengthMismatch { file: self.file });
         }
         // A concurrent first read that opened too closes its own descriptor once it lost.
         Ok(self.input.get_or_init(|| {
-            self.open_files.inc();
+            self.shared.open_files.inc();
             input
         }))
-    }
-
-    /// Another owner of this identity, for a holder that outlives the publication owning it;
-    /// reads borrow instead.
-    fn share(self: &Arc<Self>) -> Arc<Self> {
-        Arc::clone(self)
     }
 }
 
@@ -341,11 +349,11 @@ impl Drop for Identity {
     /// entry, then queues its retirement once the catalogue released it.
     fn drop(&mut self) {
         if self.input.get().is_some() {
-            self.open_files.dec();
+            self.shared.open_files.dec();
         }
         let identity = core::ptr::from_ref::<Self>(self);
         {
-            let mut pins = self.pins.lock();
+            let mut pins = self.shared.pins.lock();
             if pins
                 .get(&self.file.hash())
                 .is_some_and(|entry| core::ptr::eq(entry.as_ptr(), identity))
@@ -357,7 +365,7 @@ impl Drop for Identity {
         if self.retiring.load(Ordering::Acquire) {
             // reason: kept identity construction supplies exactly one owner for its retirement.
             let owner = self.owner.take().expect("a kept identity has an owner");
-            self.retired.lock().extend([RetiredRow { hash: self.file.hash(), owner }]);
+            self.shared.retired.lock().extend([RetiredRow { hash: self.file.hash(), owner }]);
         }
     }
 }
@@ -375,6 +383,17 @@ struct Binding {
     range: crate::file::Range,
     footer_crc: u32,
     chain: H256,
+}
+
+impl Binding {
+    fn new(chain: &H256, kind: &Kind, record: &crate::file::Record) -> Self {
+        Self {
+            kind: kind.clone(),
+            range: record.range.clone(),
+            footer_crc: record.crc,
+            chain: *chain,
+        }
+    }
 }
 
 impl core::fmt::Debug for Pin<'_> {
@@ -492,7 +511,7 @@ impl<'publication> Pin<'publication> {
         if region.region.domain() != crate::file::domain(kind, range) {
             return Err(crate::file::raw::local_error(
                 &identity.file,
-                Some(&identity.checked),
+                Some(&identity.shared.checked),
                 StoreError::BindingMismatch,
             ));
         }
@@ -524,7 +543,7 @@ impl<'publication> Pin<'publication> {
     /// Keeps the file beyond the publication this pin may borrow.
     pub(crate) fn owned(self) -> Pin<'static> {
         let identity = match self.identity {
-            Cow::Borrowed(identity) => identity.share(),
+            Cow::Borrowed(identity) => Arc::clone(identity),
             Cow::Owned(identity) => identity,
         };
         Pin { identity: Cow::Owned(identity), binding: Cow::Owned(self.binding.into_owned()) }
@@ -564,8 +583,8 @@ impl<'publication> Pin<'publication> {
         }
         let (file, cache, checked) = (
             identity.as_ref().file,
-            Arc::clone(&identity.as_ref().cache),
-            Arc::clone(&identity.as_ref().checked),
+            Arc::clone(&identity.as_ref().shared.cache),
+            Arc::clone(&identity.as_ref().shared.checked),
         );
         let mut reader = crate::file::raw::Pages::open_region(
             crate::file::Input::Identity(identity),
@@ -668,7 +687,7 @@ fn dictionary(
         Format::Dictionary { domain: _, sections: _ } | Format::Paged { descriptor: _ } => {
             Err(crate::file::raw::local_error(
                 &identity.file,
-                Some(&identity.checked),
+                Some(&identity.shared.checked),
                 StoreError::BindingMismatch,
             ))
         }
@@ -686,7 +705,7 @@ fn keyed(
 ) -> Result<(Arc<CheckedRegion>, crate::file::raw::Reads), StoreError> {
     let Binding { kind, range: _, footer_crc, chain } = binding;
     let (file, checked, blocks_per_file) =
-        (identity.file, Arc::clone(&identity.checked), identity.blocks_per_file);
+        (identity.file, Arc::clone(&identity.shared.checked), identity.shared.blocks_per_file);
     let first = match *bound {
         Bound::Included(first) | Bound::Excluded(first) => Vec::from(first),
         Bound::Unbounded => Vec::new(),
@@ -763,7 +782,7 @@ pub(crate) struct Kept {
 
 impl Clone for Kept {
     fn clone(&self) -> Self {
-        Self { record: Arc::clone(&self.record), identity: self.identity.share() }
+        Self { record: Arc::clone(&self.record), identity: Arc::clone(&self.identity) }
     }
 }
 
@@ -787,12 +806,7 @@ impl Kept {
     pub(crate) fn held(&self, chain: &H256, kind: &Kind) -> Pin<'_> {
         Pin {
             identity: Cow::Borrowed(&self.identity),
-            binding: Cow::Owned(Binding {
-                kind: kind.clone(),
-                range: self.record.range.clone(),
-                footer_crc: self.record.crc,
-                chain: *chain,
-            }),
+            binding: Cow::Owned(Binding::new(chain, kind, &self.record)),
         }
     }
 
@@ -801,7 +815,7 @@ impl Kept {
     }
 
     pub(crate) fn blocks_per_file(&self) -> u32 {
-        self.identity.blocks_per_file
+        self.identity.shared.blocks_per_file
     }
 }
 
@@ -894,7 +908,7 @@ pub(crate) fn identity(
     owner: &(Kind, u32),
     file: &File,
 ) -> Result<Arc<Identity>, StoreError> {
-    let mut pins = core.pins.lock();
+    let mut pins = core.shared.pins.lock();
     if let Some(identity) = pins.get(&file.hash()).and_then(std::sync::Weak::upgrade) {
         if identity.file != *file {
             // reason: the identity may be the last owner, whose Drop takes this guard.
@@ -905,17 +919,10 @@ pub(crate) fn identity(
     }
     let identity = Arc::new(Identity {
         file: *file,
-        blocks_per_file: core.chain.blocks_per_file(),
-        cache: Arc::clone(&core.cache),
-        checked: Arc::clone(&core.checked),
         input: std::sync::OnceLock::new(),
-        open_files: core.open_files.clone(),
-        directory: core.directory.clone(),
         owner: Some(owner.clone()),
-        lock_guard: Arc::clone(&core.lock_guard),
-        pins: Arc::clone(&core.pins),
-        retired: Arc::clone(&core.retired),
         retiring: AtomicBool::new(false),
+        shared: Arc::clone(&core.shared),
     });
     let _ = pins.insert(file.hash(), Arc::downgrade(&identity));
     Ok(identity)
@@ -933,17 +940,12 @@ pub(crate) fn open_row(
     let identity = identity(core, &(kind.clone(), from), &record.file)?;
     Ok(Pin {
         identity: Cow::Owned(identity),
-        binding: Cow::Owned(Binding {
-            kind: kind.clone(),
-            range: record.range.clone(),
-            footer_crc: record.crc,
-            chain: *chain,
-        }),
+        binding: Cow::Owned(Binding::new(chain, kind, record)),
     })
 }
 
 pub(crate) fn remove(store: &Store, hash: &H256) -> Result<(), StoreError> {
-    let path = store.core().directory.join(format!("{hash:x}"));
+    let path = store.core().shared.directory.join(format!("{hash:x}"));
     if let Err(error) = fs::remove_file(&path)
         && error.kind() != io::ErrorKind::NotFound
     {
@@ -994,7 +996,7 @@ pub(crate) mod tests {
 
     fn record(store: &Store, bytes: &[u8]) -> File {
         let file = File::import(&mut &*bytes).unwrap();
-        fs::write(store.core().directory.join(file.name()), bytes).unwrap();
+        fs::write(store.core().shared.directory.join(file.name()), bytes).unwrap();
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
         {
@@ -1023,7 +1025,7 @@ pub(crate) mod tests {
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
         let file = record(&store, b"catalogued length");
         let pin = crate::pin::open(&store, &Kind::Chain(crate::file::Chain::Block), 1).unwrap();
-        fs::write(store.core().directory.join(file.name()), b"other length").unwrap();
+        fs::write(store.core().shared.directory.join(file.name()), b"other length").unwrap();
         for _ in 0..2 {
             let error = pin.reader().err().unwrap();
             assert_eq!(error.kind(), crate::ErrorKind::Damaged);
@@ -1033,7 +1035,7 @@ pub(crate) mod tests {
             );
             assert!(pin.identity().input.get().is_none());
         }
-        assert!(store.core().checked.lock().rows().get(&file.hash()).unwrap().damaged);
+        assert!(store.core().shared.checked.lock().rows().get(&file.hash()).unwrap().damaged);
     }
 
     /// An identity keeps reading the file it opened after the file is unlinked, while an identity
@@ -1048,8 +1050,8 @@ pub(crate) mod tests {
         let previous = identity(store.core(), &owner, &file).unwrap();
         let _ = previous.input().unwrap();
         remove(&store, &file.hash()).unwrap();
-        assert!(!store.core().directory.join(file.name()).exists());
-        store.core().pins.lock().clear();
+        assert!(!store.core().shared.directory.join(file.name()).exists());
+        store.core().shared.pins.lock().clear();
         let later = identity(store.core(), &owner, &file).unwrap();
         assert!(!Arc::ptr_eq(&previous, &later));
         assert!(matches!(
@@ -1093,7 +1095,7 @@ pub(crate) mod tests {
                 32 << 20,
             )
             .unwrap();
-            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
             let selected = match case {
                 3 => Kind::Chain(crate::file::Chain::Block),
                 4 => Kind::Storage(crate::file::Storage::Changes(Entry::Main(
@@ -1121,7 +1123,15 @@ pub(crate) mod tests {
                 let error = result.err().unwrap();
                 assert_eq!(error.kind(), crate::ErrorKind::Damaged, "case {case}");
                 assert!(
-                    store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged
+                    store
+                        .core()
+                        .shared
+                        .checked
+                        .lock()
+                        .rows()
+                        .get(&claim.file.hash())
+                        .unwrap()
+                        .damaged
                 );
             }
         }
@@ -1155,7 +1165,7 @@ pub(crate) mod tests {
             32 << 20,
         )
         .unwrap();
-        let path = store.core().directory.join(claim.file.name());
+        let path = store.core().shared.directory.join(claim.file.name());
         let _ = output.persist(&path).unwrap();
         let record = crate::file::Record {
             file: claim.file,
@@ -1175,13 +1185,24 @@ pub(crate) mod tests {
         };
         assert!(point(reader().unwrap()) > 0);
         let hash = claim.file.hash();
-        assert_eq!(store.core().checked.lock().rows().get(&hash).unwrap().regions.len(), 1);
+        assert_eq!(store.core().shared.checked.lock().rows().get(&hash).unwrap().regions.len(), 1);
         // An open that found the region before the first was kept receives the kept one.
         let kept = Arc::clone(
-            store.core().checked.lock().rows().get(&hash).unwrap().regions.values().next().unwrap(),
+            store
+                .core()
+                .shared
+                .checked
+                .lock()
+                .rows()
+                .get(&hash)
+                .unwrap()
+                .regions
+                .values()
+                .next()
+                .unwrap(),
         );
         let second = Arc::new(CheckedRegion::new(kept.region.clone(), None));
-        let shared = store.core().checked.lock().record_region(&hash, Arc::clone(&second));
+        let shared = store.core().shared.checked.lock().record_region(&hash, Arc::clone(&second));
         assert!(Arc::ptr_eq(&shared, &kept));
         assert!(kept.kept() && !second.kept());
         // A range file of the same row takes the kept region with no lookup until damage.
@@ -1197,15 +1218,15 @@ pub(crate) mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, &bytes).unwrap();
         assert_eq!(point(reader().unwrap()), 0);
-        store.core().checked.lock().damaged(&hash);
+        store.core().shared.checked.lock().damaged(&hash);
         assert!(file.region().is_none(), "damage drops the range file's region");
-        assert!(store.core().checked.lock().rows().get(&hash).unwrap().regions.is_empty());
+        assert!(store.core().shared.checked.lock().rows().get(&hash).unwrap().regions.is_empty());
         let error = reader().err().unwrap();
         assert_eq!(error.kind(), crate::ErrorKind::Damaged);
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, &bytes).unwrap();
         assert!(point(reader().unwrap()) > 0);
-        assert!(store.core().checked.lock().rows().get(&hash).unwrap().regions.is_empty());
+        assert!(store.core().shared.checked.lock().rows().get(&hash).unwrap().regions.is_empty());
     }
 
     #[test]
@@ -1219,7 +1240,7 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(first.identity(), second.identity()));
         let owner = Arc::downgrade(&store);
         let database = Arc::downgrade(store.core());
-        let retired = Arc::clone(&store.core().retired);
+        let retired = Arc::clone(&store.core().shared.retired);
         first.identity.as_ref().retire();
         drop(store);
         assert!(owner.upgrade().is_none());
@@ -1327,7 +1348,7 @@ pub(crate) mod tests {
             started.recv_timeout(Duration::from_secs(10)).unwrap();
             pin.identity.as_ref().retire();
             drop(pin);
-            assert_eq!(store.core().retired.lock().as_slice().len(), 1);
+            assert_eq!(store.core().shared.retired.lock().as_slice().len(), 1);
             assert!(path.exists());
             let live = identity(store.core(), &key, &file).unwrap();
             let retiring = &live.retiring;
@@ -1336,16 +1357,16 @@ pub(crate) mod tests {
             finish.recv_timeout(Duration::from_secs(10)).unwrap();
             worker.join().unwrap();
             assert!(path.exists());
-            assert_eq!(store.core().retired.lock().as_slice(), []);
+            assert_eq!(store.core().shared.retired.lock().as_slice(), []);
             assert!(retiring.load(Ordering::Acquire));
             let files = store.core().files.read();
             drop(live);
-            assert_eq!(store.core().retired.lock().as_slice().len(), 1);
+            assert_eq!(store.core().shared.retired.lock().as_slice().len(), 1);
             drop(files);
         });
         crate::prune::retired(&store, &store.core().files.write()).unwrap();
         assert!(!path.exists());
-        assert_eq!(store.core().retired.lock().as_slice(), []);
+        assert_eq!(store.core().shared.retired.lock().as_slice(), []);
     }
 
     #[test]
@@ -1367,18 +1388,18 @@ pub(crate) mod tests {
         pin.identity.as_ref().retire();
         // reason: the last cursor can drop under the file writer; Drop must only enqueue.
         drop(pin);
-        store.core().pins.lock().clear();
-        assert_eq!(store.core().retired.lock().as_slice()[0].owner, key);
+        store.core().shared.pins.lock().clear();
+        assert_eq!(store.core().shared.retired.lock().as_slice()[0].owner, key);
         let path = directory.path().join(file.name());
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(crate::prune::retired(&store, &files).is_err());
-        assert_eq!(store.core().retired.lock().as_slice().len(), 1);
+        assert_eq!(store.core().shared.retired.lock().as_slice().len(), 1);
         fs::remove_dir(&path).unwrap();
         fs::write(&path, b"queued owner").unwrap();
         crate::prune::retired(&store, &files).unwrap();
         assert!(!path.exists());
-        assert_eq!(store.core().retired.lock().as_slice(), []);
+        assert_eq!(store.core().shared.retired.lock().as_slice(), []);
     }
 
     #[derive(Debug, PartialEq)]
@@ -1428,7 +1449,7 @@ pub(crate) mod tests {
                 retiring.commit_flushed(write, next).unwrap();
                 pin.identity.as_ref().retire();
                 drop(pin);
-                assert_eq!(retiring.core().retired.lock().as_slice().len(), 1);
+                assert_eq!(retiring.core().shared.retired.lock().as_slice().len(), 1);
                 retiring.inject(crate::store::Site::Unlink, move || {
                     unlinking.send(Step::Unlinking).unwrap();
                     released.recv().unwrap();
@@ -1461,7 +1482,7 @@ pub(crate) mod tests {
             store.core().published.load_full().published.catalogue.get(&key).unwrap().record().file,
             file
         );
-        assert_eq!(store.core().retired.lock().as_slice(), []);
+        assert_eq!(store.core().shared.retired.lock().as_slice(), []);
     }
 
     #[test]
@@ -1492,8 +1513,8 @@ pub(crate) mod tests {
         store.commit_flushed(write, next).unwrap();
         pin.identity.as_ref().retire();
         drop(pin);
-        assert_eq!(store.core().retired.lock().as_slice().len(), 1);
-        store.core().pins.lock().clear();
+        assert_eq!(store.core().shared.retired.lock().as_slice().len(), 1);
+        store.core().shared.pins.lock().clear();
         let write = store.core().db.begin_write().unwrap();
         let mut next = store.core().facts();
         next.insert(store.core(), &key, &row).unwrap();
@@ -1504,7 +1525,7 @@ pub(crate) mod tests {
         store.commit_flushed(write, next).unwrap();
         crate::prune::retired(&store, &files).unwrap();
         assert!(directory.path().join(file.name()).exists());
-        assert_eq!(store.core().retired.lock().as_slice(), []);
+        assert_eq!(store.core().shared.retired.lock().as_slice(), []);
         assert_eq!(
             store.core().published.load_full().published.catalogue.get(&key).unwrap().record().file,
             file
@@ -1599,7 +1620,7 @@ pub(crate) mod tests {
             reason = "the test re-runs itself under a lower descriptor limit and the variable tells the child"
         )]
         let parent = std::env::var_os(KEPT_CHILD).is_none();
-        let limit = crate::store::DESCRIPTORS_BESIDE_FILES + 128;
+        let limit = u64::from(crate::store::DESCRIPTORS_BESIDE_FILES) + 128;
         if parent {
             let output = std::process::Command::new("/bin/sh")
                 .args(["-c", &format!("ulimit -n {limit} && exec \"$0\" \"$@\"")])
@@ -1620,7 +1641,7 @@ pub(crate) mod tests {
         let expected = b"independent kept positions";
         let _ = record(&store, expected);
         let pin = store.pin(&Kind::Chain(crate::file::Chain::Block), 1).unwrap();
-        let count = crate::store::DESCRIPTORS_BESIDE_FILES + 256;
+        let count = u64::from(crate::store::DESCRIPTORS_BESIDE_FILES) + 256;
         let mut readers: Vec<_> = (0..count).map(|_| pin.reader().unwrap()).collect();
         for reader in &mut readers {
             let mut bytes = Vec::new();
@@ -1706,7 +1727,7 @@ pub(crate) mod tests {
     /// to the hard one at start, refuses nothing.
     #[test]
     fn open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds() {
-        let hard = crate::store::DESCRIPTORS_BESIDE_FILES + FILES;
+        let hard = u64::from(crate::store::DESCRIPTORS_BESIDE_FILES) + FILES;
         #[expect(
             clippy::disallowed_methods,
             reason = "the test re-runs itself under lower descriptor limits and the variable tells the child"

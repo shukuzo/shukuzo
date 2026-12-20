@@ -117,7 +117,7 @@ fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
         }
         store.finish_import_batch(blocks as usize).unwrap();
         let flushed = store.core().writes.flushed.get();
-        let (synced, observing) = recorded(&store.core().directory);
+        let (synced, observing) = recorded(&store.core().shared.directory);
         let route: Vec<_> = headers[1..].iter().collect();
         crate::store::backend::tests::finalize(
             &store,
@@ -162,7 +162,7 @@ fn closing_a_range_syncs_its_files_and_publishes() {
         let _ = history.states.drain(..held);
     }
     let flushed = (store.core().writes.flushed.get(), store.core().state_writes.flushed.get());
-    let (synced, observing) = recorded(&store.core().directory);
+    let (synced, observing) = recorded(&store.core().shared.directory);
     assert_eq!(store.close().unwrap(), Some(2 * blocks..=3 * blocks - 1));
     drop(observing);
     let synced = core::mem::take(&mut *synced.lock());

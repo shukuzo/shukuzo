@@ -17,7 +17,7 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::rpc::server::connection::{self, Chunk, Connection, Open, Output};
 use crate::rpc::server::input::Buffer;
-use crate::rpc::server::{Cors, Endpoint, Shared, framing};
+use crate::rpc::server::{Cors, Endpoint, Shared, Thread, framing};
 use crate::sockets::{self, Sockets};
 
 const ADMISSION_MAXIMUM: usize = 64 << 10;
@@ -54,6 +54,28 @@ fn endpoint(port: u16, sockets: Sockets) -> Arc<Endpoint> {
         trust_proxy_headers: false,
         whitelist: Vec::new(),
     })
+}
+
+#[tokio::test]
+async fn lost_worker_fails_the_acceptor() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let _client = TcpStream::connect(address).await.unwrap();
+    let methods = Arc::new(Methods::default());
+    let (_stop, stopping) = watch::channel(false);
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    drop(receiver);
+    let error = crate::rpc::server::accept(
+        listener.into_std().unwrap(),
+        endpoint(address.port(), Sockets::new(1, Duration::from_secs(1))),
+        Arc::downgrade(&methods),
+        Arc::from([Thread { sender, open: Arc::default() }]),
+        None,
+        stopping,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "JSON-RPC worker stopped");
 }
 
 fn shared() -> Arc<Shared> {

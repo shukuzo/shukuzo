@@ -55,14 +55,14 @@ pub(crate) struct Writing<'store> {
 impl<'store> Writing<'store> {
     pub(crate) fn try_new(store: &'store Store) -> Result<Self, StoreError> {
         Ok(Self {
-            directory: &store.core().directory,
+            directory: &store.core().shared.directory,
             // Directory spills and staged array pages are unnamed files, so outputs share scratch.
             pending: store.pending()?,
             writes: &store.core().writes,
-            checked: &store.core().checked,
+            checked: &store.core().shared.checked,
             chain: store.chain().genesis_hash(),
             blocks_per_file: store.chain().blocks_per_file(),
-            fan_in: store.core().scratch_fan_in,
+            fan_in: crate::store::SCRATCH_FAN_IN,
         })
     }
 
@@ -347,7 +347,7 @@ fn write_files(
     let Opened { state, view } = opened;
     let written =
         written_files(store, origin, closing, &view, Typed { state, captured, entries, indices })?;
-    synced(&store.core().directory, &store.core().writes);
+    synced(&store.core().shared.directory, &store.core().writes);
     Ok(Outputs { written, view, revisions })
 }
 
@@ -1090,8 +1090,8 @@ const _: () = assert!(
 // reason: a persisted writer replacement supersedes recorded damage and the identity holding a
 // descriptor of its old inode; a holder of that identity keeps reading what it opened.
 pub(crate) fn checked(core: &crate::store::Core, file: &crate::File) {
-    let _ = core.pins.lock().remove(&file.hash());
-    core.checked.lock().insert(&file.hash());
+    let _ = core.shared.pins.lock().remove(&file.hash());
+    core.shared.checked.lock().insert(&file.hash());
 }
 
 /// The catalogue row for a finished file with its native writer's per-block counts.

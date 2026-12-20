@@ -117,16 +117,18 @@ fn warp_publishes_the_target_only_after_its_state_commits() {
     let genesis = generated::genesis();
     let headers = headers(genesis);
     let (store, storage) = open(directory.path(), &headers, None);
-    let (initial, mut updates) = store.subscribe_best_heads();
-    assert_eq!(initial, (0, H256::zero()));
+    let best = || {
+        let info = store.info();
+        (info.best_number, info.best_hash)
+    };
+    assert_eq!(best(), (0, H256::zero()));
     let _import = store.import_lock().write();
 
     let target = prove_warp(&store, &headers);
-    assert_eq!(updates.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty));
+    assert_eq!(best(), (0, H256::zero()));
     commit_warp_target(&store, target, storage);
 
-    assert_eq!(updates.try_recv(), Ok((target.number, target.hash())));
-    assert_eq!(store.subscribe_best_heads().0, (target.number, target.hash()));
+    assert_eq!(best(), (target.number, target.hash()));
 }
 
 /// `headers` from `top` down to `bottom` as a backfill response, with empty bodies.

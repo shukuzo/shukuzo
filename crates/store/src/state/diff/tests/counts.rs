@@ -94,7 +94,7 @@ fn paused_file_difference_retains_admitted_decoding_workspaces() {
                 cursor.next(&|| false).unwrap(),
                 ControlFlow::Continue(Some(keys[0].clone()))
             );
-            store.core().cache.clear();
+            store.core().shared.cache.clear();
             let mut retained =
                 cursor.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>();
             let mut pages = 0;
@@ -394,7 +394,7 @@ fn counted(changes: &Changes, cache_mib: u64, blocks: RangeInclusive<u32>, block
         ..Counted::default()
     };
     count_region(&store, &published.published, changes, &blocks, &mut counted);
-    store.core().cache.clear();
+    store.core().shared.cache.clear();
     let expected: Vec<_> = at_block.keys().cloned().collect();
     assert_eq!(scanned(&store, &published.published, block), expected);
     assert_eq!(scanned(&store, &published.published, block), expected);

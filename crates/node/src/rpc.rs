@@ -130,19 +130,18 @@ pub(crate) enum RpcError {
     Unsafe(sc_rpc_api::UnsafeRpcError),
 }
 
+fn internal<E: core::fmt::Display>(source: E) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(ErrorCode::InternalError.code(), format!("{source}"), None::<()>)
+}
+
 impl From<RpcError> for ErrorObjectOwned {
     fn from(failure: RpcError) -> Self {
         match failure {
-            RpcError::Boundary(source) => {
-                Self::owned(ErrorCode::InternalError.code(), format!("{source}"), None::<()>)
-            }
+            RpcError::Boundary(source) => internal(source),
             RpcError::AnswerTimeout | RpcError::Busy => Self::from(ErrorCode::ServerIsBusy),
             RpcError::Call(source) => call_object(source),
             RpcError::Chain(source) => Self::from(source),
-            RpcError::ChargeAnswer(source) => {
-                let source = shukuzo_store::StoreError::from(source);
-                Self::owned(ErrorCode::InternalError.code(), format!("{source}"), None::<()>)
-            }
+            RpcError::ChargeAnswer(source) => internal(shukuzo_store::StoreError::from(source)),
             RpcError::Encode(source) => {
                 // reason: the SDK answers a value that does not serialize with the bare internal error.
                 drop(source);
@@ -157,18 +156,14 @@ impl From<RpcError> for ErrorObjectOwned {
             RpcError::ExceededBatch { maximum } => {
                 jsonrpsee::types::error::reject_too_big_batch_response(maximum)
             }
-            RpcError::Measure(source) => {
-                Self::owned(ErrorCode::InternalError.code(), format!("{source}"), None::<()>)
-            }
+            RpcError::Measure(source) => internal(source),
             RpcError::NoSubscriptions => Self::from(ErrorCode::InternalError),
             RpcError::Payment(source) => Self::from(source),
             RpcError::RateLimited => Self::owned(-32999, "RPC rate limit exceeded", None::<()>),
             RpcError::Refuse(object) => *object,
             RpcError::State(source) => Self::from(*source),
             RpcError::Subtensor(source) => Self::from(source),
-            RpcError::Task(source) => {
-                Self::owned(ErrorCode::InternalError.code(), format!("{source}"), None::<()>)
-            }
+            RpcError::Task(source) => internal(source),
             RpcError::Unsafe(source) => Self::from(source),
         }
     }
@@ -182,11 +177,7 @@ fn call_object(failure: memo::Failure) -> ErrorObjectOwned {
         memo::Failure::Exceeded { maximum } => {
             ErrorObjectOwned::from(RpcError::Exceeded { maximum })
         }
-        memo::Failure::Join(source) => ErrorObjectOwned::owned(
-            ErrorCode::InternalError.code(),
-            format!("{source}"),
-            None::<()>,
-        ),
+        memo::Failure::Join(source) => internal(source),
     }
 }
 
@@ -750,6 +741,13 @@ fn replaced(
     Ok(module)
 }
 
+fn take_pool_exempt(module: &mut RpcModule<()>) -> answer::PoolExempt {
+    match module.extensions_mut().remove::<answer::PoolExempt>() {
+        Some(pool_exempt) => pool_exempt,
+        None => answer::PoolExempt::default(),
+    }
+}
+
 /// Takes from `module` every name `replacement` names, together with every other name the SDK
 /// registered for the same handler, and answers them by `replacement`: an alias, such as
 /// `state_callAt` for `state_call`, reaches the product's method under its own name, so no
@@ -759,10 +757,7 @@ pub(crate) fn replace(
     mut replacement: RpcModule<()>,
 ) -> Result<(), RegisterMethodError> {
     let names: Vec<_> = replacement.method_names().collect();
-    let mut pool_exempt = match replacement.extensions_mut().remove::<answer::PoolExempt>() {
-        Some(pool_exempt) => pool_exempt,
-        None => answer::PoolExempt::default(),
-    };
+    let mut pool_exempt = take_pool_exempt(&mut replacement);
     for name in names {
         let Some(replaced) = module.method(name).map(handler) else { continue };
         let aliases: Vec<_> = module
@@ -1055,17 +1050,10 @@ pub(crate) struct ArchiveCallSuccess {
 }
 
 /// A `state_call` answer: SCALE bytes written as the `0x` hex string `sp_core::Bytes` serializes.
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
 pub(crate) enum Answered {
-    Bytes(bytes::Bytes),
-}
-
-impl Serialize for Answered {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Bytes(bytes) => memo::serialize_hex(bytes, serializer),
-        }
-    }
+    Bytes(#[serde(serialize_with = "memo::serialize_hex")] bytes::Bytes),
 }
 
 #[derive(Clone, Serialize)]
@@ -1123,11 +1111,7 @@ struct Checkpoint {
 }
 
 fn checkpoint_error<E: core::fmt::Display>(error: E) -> RpcError {
-    RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
-        ErrorCode::InternalError.code(),
-        format!("{error}"),
-        None::<()>,
-    )))
+    RpcError::Refuse(Box::new(internal(error)))
 }
 
 impl RuntimeCalls {
@@ -1140,9 +1124,7 @@ impl RuntimeCalls {
         work: F,
     ) -> Result<T, RpcError> {
         let calls = self.clone();
-        crate::blocking::run(move || work(calls))
-            .await
-            .map_err(|cause| RpcError::Call(memo::Failure::Join(Arc::new(cause))))?
+        crate::blocking::run(move || work(calls)).await.map_err(RpcError::Task)?
     }
 
     fn checkpoint(&self, hash: &H256) -> Result<Recovery, RpcError> {
@@ -1259,13 +1241,7 @@ impl RuntimeCalls {
             Some(hash) => *hash,
             None => self.client.info().best_hash,
         };
-        self.execute_bytes(
-            ext.get::<answer::Response>().map(memo::Output::Scale),
-            method,
-            input,
-            &block,
-        )
-        .await
+        self.execute_at(ext, method, input, &block).await
     }
 
     /// `method` answered at `block` with subscription or response admission.
@@ -1277,8 +1253,11 @@ impl RuntimeCalls {
         block: &H256,
     ) -> Result<bytes::Bytes, memo::Failure> {
         let output = match ext.get::<Arc<concurrency::Subscription>>() {
-            Some(subscription) => Some(memo::Output::Subscription(subscription)),
-            None => ext.get::<answer::Response>().map(memo::Output::Scale),
+            Some(subscription) => memo::Output::Subscription(subscription),
+            None => ext
+                .get::<answer::Response>()
+                .map(memo::Output::Scale)
+                .unwrap_or(memo::Output::Direct),
         };
         self.execute_bytes(output, method, input, block).await
     }
@@ -1293,6 +1272,7 @@ impl RuntimeCalls {
         input: sp_core::Bytes,
         at: &H256,
     ) -> Result<Answered, memo::Failure> {
+        let output = response.map(memo::Output::Json).unwrap_or(memo::Output::Direct);
         if shukuzo_store::runtime::Call::parse(&method, &input).is_some() {
             let block = *at;
             let client = Arc::clone(&self.client);
@@ -1306,18 +1286,13 @@ impl RuntimeCalls {
             .map_err(|error| memo::Failure::Join(Arc::new(error)))?
             .map_err(|error| memo::Failure::Execution(Arc::from(error)))?;
             let bytes = bytes::Bytes::from(encoded.into_boxed_slice());
+            output.admit(&bytes)?;
             if let Some(response) = response {
-                let serialized = 2 + 2 + bytes.len() * 2;
-                if !response.fits(serialized) {
-                    return Err(memo::Failure::Exceeded { maximum: response.maximum() });
-                }
                 response.connection().ready().await;
             }
             return Ok(Answered::Bytes(bytes));
         }
-        self.execute_bytes(response.map(memo::Output::Json), method, input, at)
-            .await
-            .map(Answered::Bytes)
+        self.execute_bytes(output, method, input, at).await.map(Answered::Bytes)
     }
 
     /// Executes `method` at `at` through the bounded call memo; misses resolve state once inside
@@ -1325,24 +1300,24 @@ impl RuntimeCalls {
     /// reverted since memoization.
     async fn execute_bytes(
         &self,
-        response: Option<memo::Output<'_>>,
+        response: memo::Output<'_>,
         method: String,
         input: sp_core::Bytes,
         at: &H256,
     ) -> Result<bytes::Bytes, memo::Failure> {
         let block = *at;
         let key = memo::Key { block, method, arguments: input.0 };
-        if self.memo.contains(&key) {
+        let verify = async {
             let client = Arc::clone(&self.client);
-            let _ = crate::blocking::run(move || {
-                client.executor().runtime_version(block).map_err(Box::new)
+            crate::blocking::run(move || {
+                client.executor().runtime_version(block).map(|_| ()).map_err(Box::new)
             })
             .await
             .map_err(|error| memo::Failure::Join(Arc::new(error)))?
-            .map_err(|error| memo::Failure::Execution(Arc::from(error)))?;
-        }
+            .map_err(|error| memo::Failure::Execution(Arc::from(error)))
+        };
         self.memo
-            .answer(key, response, || {
+            .answer(key, response, verify, || {
                 let client = Arc::clone(&self.client);
                 move |entry: &memo::Key| {
                     client
@@ -1508,7 +1483,7 @@ fn query_storage(
     let mut changes = BTreeMap::<u32, StorageChangeSet<H256>>::new();
     let mut seen = HashSet::with_hasher(hasher);
     for key in keys {
-        if cancelled(stopped) {
+        if stopped.is_closed() {
             return Ok(Vec::new());
         }
         if !seen.insert(key) {
@@ -1518,7 +1493,7 @@ fn query_storage(
             return query_storage_values(client, hasher, stopped, &walk.hashes, keys);
         }
     }
-    if cancelled(stopped) {
+    if stopped.is_closed() {
         return Ok(Vec::new());
     }
     Ok(changes.into_values().collect())
@@ -1546,7 +1521,7 @@ fn query_key_changes(
     let mut cursor = None;
     // Bound: each `has_more` page strictly advances `cursor` within `from+1..=to`.
     loop {
-        if cancelled(stopped) {
+        if stopped.is_closed() {
             return Ok(true);
         }
         let Some(reply) = boundary
@@ -1588,7 +1563,7 @@ fn apply_storage_change_page(
     changes: &mut BTreeMap<u32, StorageChangeSet<H256>>,
 ) {
     for (number, value) in entries {
-        if cancelled(stopped) {
+        if stopped.is_closed() {
             return;
         }
         if value.as_deref() == previous.as_ref().map(|data| data.0.as_slice()) {
@@ -1648,7 +1623,7 @@ fn block_walk(
     let mut last = to_meta.clone();
     // Bound: each parent lowers the height by one until the start height or cancellation.
     while last.number > from_meta.number {
-        if cancelled(stopped) {
+        if stopped.is_closed() {
             return Ok(None);
         }
         let header = client
@@ -1683,11 +1658,6 @@ fn record_change(
         .push((key.clone(), value));
 }
 
-/// Whether the call's future was dropped and its worker must stop.
-fn cancelled(stopped: &oneshot::Sender<()>) -> bool {
-    stopped.is_closed()
-}
-
 /// The SDK's `Error::Client` over `error`.
 fn store_error(error: sp_blockchain::Error) -> RpcError {
     state_error(Error::Client(Box::new(error)))
@@ -1716,7 +1686,7 @@ fn query_storage_values(
     for &hash in hashes {
         let mut block_changes = StorageChangeSet { block: hash, changes: Vec::new() };
         for key in keys {
-            if cancelled(stopped) {
+            if stopped.is_closed() {
                 return Ok(Vec::new());
             }
             let data = boundary
@@ -1736,7 +1706,7 @@ fn query_storage_values(
             changes.push(block_changes);
         }
     }
-    if cancelled(stopped) {
+    if stopped.is_closed() {
         return Ok(Vec::new());
     }
     Ok(changes)

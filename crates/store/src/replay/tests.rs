@@ -136,7 +136,7 @@ fn a_replayed_changes_file_closes_to_the_same_file() {
     let replica = signed.open(replica_directory.path(), None);
     let range = blocks[0].header().number..=parent.number;
     let mut received = Received::open(
-        std::fs::File::open(source.core().directory.join(file.name())).unwrap(),
+        std::fs::File::open(source.core().shared.directory.join(file.name())).unwrap(),
         &file,
         range,
         replica.chain(),
@@ -189,7 +189,7 @@ fn a_replay_decodes_each_page_once() {
         let pin = kept.held(&store.chain().genesis_hash(), &kind);
         let counts = pin.sized().unwrap().descriptor().counts;
         let mut received = Received::open(
-            std::fs::File::open(store.core().directory.join(pin.file().name())).unwrap(),
+            std::fs::File::open(store.core().shared.directory.join(pin.file().name())).unwrap(),
             &pin.file(),
             range,
             store.chain(),

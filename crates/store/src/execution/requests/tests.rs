@@ -41,7 +41,7 @@ fn restart_never_reserves_a_third_identical_state_request() {
 #[test]
 fn existing_state_request_counts_are_preserved() {
     let (_directory, store) = crate::store::tests::history::starting();
-    let directory = store.core().directory.join("executions");
+    let directory = store.core().shared.directory.join("executions");
     std::fs::create_dir_all(&directory).unwrap();
     let db = redb::Database::create(directory.join("requests.redb")).unwrap();
     let block = store.chain().genesis_hash().0;
@@ -284,7 +284,7 @@ fn recovery_required_future_request_ledger_preserves_reserved_sends_and_database
         assert!(!requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
         drop(requests);
 
-        let path = store.core().directory.join("executions/requests.redb");
+        let path = store.core().shared.directory.join("executions/requests.redb");
         let db = redb::Database::open(&path).unwrap();
         let version = redb::TableDefinition::<(), u32>::new("version");
         let write = db.begin_write().unwrap();
@@ -309,7 +309,8 @@ fn recovery_required_future_request_ledger_preserves_reserved_sends_and_database
         } else {
             crate::store::admission::Roots::Opening
         };
-        let error = crate::execution::admit_directory(&store.core().directory, roots).unwrap_err();
+        let error =
+            crate::execution::admit_directory(&store.core().shared.directory, roots).unwrap_err();
         let StoreError::ExecutionEntry { path: refused, cause } = error else {
             panic!("{error}");
         };

@@ -627,11 +627,11 @@ pub(crate) mod tests {
             })
             .collect();
         rows.sort_by(|left, right| left.key().cmp(right.key()).then(left.block.cmp(&right.block)));
-        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
         let claim =
             crate::tests::write_file(output.as_file_mut(), (store, kind, &range), &rows, 32 << 20)
                 .unwrap();
-        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
         file::Record {
             file: claim.file,
             range,

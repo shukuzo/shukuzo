@@ -8,16 +8,11 @@ use serde::{Deserialize, Serialize};
 use sp_core::{Bytes, H256};
 use sp_runtime::{OpaqueExtrinsic, Weight};
 
-use crate::rpc::{RpcError, RuntimeCalls, memo};
+use crate::rpc::{RpcError, RuntimeCalls, answer};
 
 /// Reasons a payment query fails.
 #[derive(Debug)]
 pub(crate) enum PaymentError {
-    /// The query's extrinsic is longer than `u32::MAX` bytes.
-    ExtrinsicTooLong {
-        /// The SDK's message of the query.
-        message: &'static str,
-    },
     /// The query's extrinsic does not decode.
     MalformedExtrinsic {
         /// The SDK's message of the query.
@@ -41,7 +36,6 @@ pub(crate) enum PaymentError {
 impl From<PaymentError> for ErrorObjectOwned {
     fn from(failure: PaymentError) -> Self {
         match failure {
-            PaymentError::ExtrinsicTooLong { message } => Self::owned::<()>(2, message, None),
             PaymentError::MalformedExtrinsic { message, source } => {
                 Self::owned(2, message, Some(format!("{source:?}")))
             }
@@ -130,33 +124,23 @@ async fn query<R: Decode>(
     function: &'static str,
     message: &'static str,
 ) -> Result<R, RpcError> {
-    let Ok(length) = u32::try_from(encoded_xt.len()) else {
-        return Err(RpcError::from(PaymentError::ExtrinsicTooLong { message }));
-    };
+    let length = u32::try_from(encoded_xt.len()).expect("the RPC request limit fits u32");
     let extrinsic = OpaqueExtrinsic::decode(&mut &encoded_xt[..])
         .map_err(|source| PaymentError::MalformedExtrinsic { message, source: Box::new(source) })?;
     let answer = calls
         .execute(extensions, String::from(function), Bytes((extrinsic, length).encode()), at)
         .await
-        .map_err(|cause| match cause {
-            memo::Failure::Execution(source) => {
+        .map_err(|cause| {
+            answer::call_error(cause, |source| {
                 RpcError::from(PaymentError::Query { message, source })
-            }
-            failure @ (memo::Failure::Busy
-            | memo::Failure::Exceeded { maximum: _ }
-            | memo::Failure::Join(_)) => RpcError::Call(failure),
+            })
         })?;
-    match R::decode(&mut &answer[..]) {
-        Ok(decoded) => Ok(decoded),
-        Err(error) => {
-            let source = sp_api::ApiError::FailedToDecodeReturnValue {
-                function,
-                error,
-                raw: Vec::from(&answer[..]),
-            };
-            Err(RpcError::from(PaymentError::MalformedFee { message, source: Box::new(source) }))
-        }
-    }
+    R::decode(&mut &answer[..]).map_err(|error| {
+        RpcError::from(PaymentError::MalformedFee {
+            message,
+            source: Box::new(answer::malformed(function, &answer, error)),
+        })
+    })
 }
 
 #[derive(Deserialize)]

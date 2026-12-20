@@ -11,6 +11,9 @@ use crate::proof::Proof;
 use crate::proof::kind::{Kind, Merkle};
 use crate::verify::{self, Proven, Read};
 
+const HEADER_ENTRY_BYTES: usize =
+    2 * (11 * size_of::<(u32, Finalized)>() + 16 * size_of::<usize>());
+
 pub(crate) fn verify<N>(
     proof: &Proof,
     chain: &Spec<N>,
@@ -25,18 +28,15 @@ pub(crate) fn verify<N>(
     let mut headers = BTreeMap::<u32, Finalized>::new();
     let mut path = Vec::new();
     for (header, justification) in &proof.finality {
-        charge.grow(
-            crate::finality::header_allocation(header)?
-                + 3 * size_of::<shukuzo_core::block::Header>(),
-        )?;
+        charge.grow(header_allocation(header)? + 3 * size_of::<shukuzo_core::block::Header>())?;
         path.push(header.clone());
         let advanced = authorities.advance(&path, justification.as_deref())?;
         if let Some(mut finalized) = advanced {
-            charge.grow(2 * (11 * size_of::<(u32, Finalized)>() + 16 * size_of::<usize>()))?;
+            charge.grow(HEADER_ENTRY_BYTES)?;
             let _ = headers.insert(finalized.header().number, finalized.clone());
             for ancestor in core::mem::take(&mut path).into_iter().rev().skip(1) {
                 finalized = finalized.parent(ancestor)?;
-                charge.grow(2 * (11 * size_of::<(u32, Finalized)>() + 16 * size_of::<usize>()))?;
+                charge.grow(HEADER_ENTRY_BYTES)?;
                 let _ = headers.insert(finalized.header().number, finalized.clone());
             }
         }
@@ -113,6 +113,25 @@ fn interval(
 /// The finalized header the proof names at `block`.
 fn finalized(headers: &BTreeMap<u32, Finalized>, block: u32) -> Result<Finalized, StoreError> {
     headers.get(&block).cloned().ok_or(StoreError::ProofRangeMismatch)
+}
+
+fn header_allocation(header: &shukuzo_core::block::Header) -> Result<usize, StoreError> {
+    let logs = &header.digest.logs;
+    let Some(mut total) = logs.capacity().checked_mul(size_of::<sp_runtime::DigestItem>()) else {
+        return Err(StoreError::SizeOverflow);
+    };
+    for item in logs {
+        let bytes = match item {
+            sp_runtime::DigestItem::Other(bytes)
+            | sp_runtime::DigestItem::Consensus(_, bytes)
+            | sp_runtime::DigestItem::Seal(_, bytes)
+            | sp_runtime::DigestItem::PreRuntime(_, bytes) => bytes.capacity(),
+            sp_runtime::DigestItem::RuntimeEnvironmentUpdated => 0,
+        };
+        let Some(sum) = total.checked_add(bytes) else { return Err(StoreError::SizeOverflow) };
+        total = sum;
+    }
+    Ok(total)
 }
 
 /// One encoded change of a later block: the key and its value, `None` where the block removed it.

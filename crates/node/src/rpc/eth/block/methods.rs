@@ -3,7 +3,7 @@ use jsonrpsee::core::RegisterMethodError;
 use serde::Deserialize;
 use sp_core::H256;
 
-use crate::rpc::eth::block::format;
+use crate::rpc::eth::block::{self, format};
 use crate::rpc::eth::read::HashParams;
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, receipt};
@@ -36,17 +36,10 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
                 full: sequence.next().map_err(Box::new)?,
             })
         })?;
-        let found = calls
-            .read(move |calls| {
-                let Some(native) = crate::rpc::eth::block::by_hash(&calls, &request.hash)? else {
-                    return Ok(None);
-                };
-                let digest = crate::rpc::eth::block::digest_at(&calls, &native)?;
-                Ok(Some((native, digest)))
-            })
-            .await?;
-        let Some((native, digest)) = found else { return Ok(None) };
-        format::included(&calls, &ext, &native, digest, request.full).await
+        let selector = BlockNumberOrHash::Hash { hash: request.hash, canonical: true };
+        let found = calls.read(move |calls| block::selected(&calls, &selector)).await?;
+        let Some((native, included)) = found else { return Ok(None) };
+        format::included(&calls, &ext, &native, included, request.full).await
     })?;
     let _ = module.register_async_method("eth_getBlockReceipts", async |params, calls, ext| {
         let request = crate::rpc::parameters(&params, |sequence| {
@@ -56,11 +49,8 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
             return Ok(None);
         }
         let selector = request.number_or_hash;
-        let Some(native) = calls
-            .read(move |calls| {
-                crate::rpc::eth::block::known(crate::rpc::eth::block::optional(&calls, &selector))
-            })
-            .await?
+        let Some(native) =
+            calls.read(move |calls| block::known(block::optional(&calls, &selector))).await?
         else {
             return Ok(None);
         };
@@ -102,21 +92,9 @@ pub(crate) fn by_number(
                 return format::speculative(&context, &ext, request.full).await;
             }
             let selector = request.number_or_hash;
-            let found = context
-                .calls
-                .read(move |calls| {
-                    let Some(native) = crate::rpc::eth::block::known(
-                        crate::rpc::eth::block::optional(&calls, &selector),
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    let digest = crate::rpc::eth::block::digest_at(&calls, &native)?;
-                    Ok(Some((native, digest)))
-                })
-                .await?;
-            let Some((native, digest)) = found else { return Ok(None) };
-            format::included(&context.calls, &ext, &native, digest, request.full).await
+            let found = context.calls.read(move |calls| block::selected(&calls, &selector)).await?;
+            let Some((native, included)) = found else { return Ok(None) };
+            format::included(&context.calls, &ext, &native, included, request.full).await
         })?;
     Ok(())
 }

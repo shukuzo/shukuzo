@@ -523,7 +523,7 @@ impl Collector for Occupancy {
         }
         // reason: both sides are two-element arrays.
         for (gauge, bytes) in
-            self.bytes.iter().zip([store.nodes().payload(), store.core().cache.payload()])
+            self.bytes.iter().zip([store.nodes().payload(), store.core().shared.cache.payload()])
         {
             gauge.set(bytes);
         }
@@ -562,9 +562,9 @@ mod tests {
             crate::pruning::Pruning { states: None, blocks: None },
         );
 
-        assert_eq!(store.core().open_files.get(), 0);
+        assert_eq!(store.core().shared.open_files.get(), 0);
         let status = crate::metrics::Status::capture(&store);
-        assert_eq!(store.core().open_files.get(), 0);
+        assert_eq!(store.core().shared.open_files.get(), 0);
 
         assert_eq!(status.info.best_hash, chain.headers[0].hash());
         assert_eq!(status.info.finalized_hash, chain.headers[0].hash());
@@ -798,7 +798,7 @@ mod tests {
         reads(&registry, &[("shukuzo_publications", 1)]);
 
         crate::nodes::tests::clear(store.nodes());
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         reads(
             &registry,
             &[("shukuzo_cache_bytes{cache=nodes}", 0), ("shukuzo_cache_bytes{cache=files}", 0)],
@@ -809,7 +809,7 @@ mod tests {
         let file = crate::File::import(&mut b"occupancy".as_slice()).unwrap();
         let role = crate::cache::Role::Payload;
         store.nodes().insert(&sp_core::H256::repeat_byte(2), Vec::with_capacity(100));
-        store.core().cache.insert(&file, role, 1, 100, 0, &[7; 100]);
+        store.core().shared.cache.insert(&file, role, 1, 100, 0, &[7; 100]);
         reads(
             &registry,
             &[
@@ -826,12 +826,21 @@ mod tests {
         };
         for index in 0..128_u8 {
             store.nodes().insert(&node(index), vec![7; LARGE]);
-            store.core().cache.insert(&file, role, 0, LARGE as u32, u32::from(index), &[7; LARGE]);
+            store.core().shared.cache.insert(
+                &file,
+                role,
+                0,
+                LARGE as u32,
+                u32::from(index),
+                &[7; LARGE],
+            );
         }
         let nodes =
             (0..128_u8).filter(|index| store.nodes().get(&node(*index)).is_some()).count() as u64;
         let files = (0..128_u32)
-            .filter(|crc| store.core().cache.get(&file, role, 0, LARGE as u32, *crc).is_some())
+            .filter(|crc| {
+                store.core().shared.cache.get(&file, role, 0, LARGE as u32, *crc).is_some()
+            })
             .count() as u64;
         assert!((1..128).contains(&nodes) && (1..128).contains(&files), "{nodes} {files}");
         reads(

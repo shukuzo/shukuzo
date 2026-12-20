@@ -320,16 +320,10 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
     let (_directory, store, headers, justification) =
         crate::close::gap::tests::warped_later_proof();
     let published = store.core().published.load_full();
-    let read = &published.read;
     let result = crate::proof::produce::path(
         &store,
-        read,
-        crate::finality::HeaderTables {
-            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
-            published: &published.published,
-        },
+        &published,
         headers[1].number..=headers[1].number,
-        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
         &mut crate::proof::produce::allowance().unwrap(),
     );
     assert!(
@@ -342,13 +336,8 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
     // that names that header shows the justification the store read for it.
     let settled = crate::proof::produce::path(
         &store,
-        read,
-        crate::finality::HeaderTables {
-            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
-            published: &published.published,
-        },
+        &published,
         headers[0].number..=headers[0].number,
-        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
         &mut crate::proof::produce::allowance().unwrap(),
     )
     .unwrap();
@@ -429,16 +418,10 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
     }
     assert_eq!(lengths, [2, 3, 3], "the path names the hard fork, one jump and the block");
     let published = history.store.core().published.load_full();
-    let read = &published.read;
     let rows = crate::proof::produce::path(
         &history.store,
-        read,
-        crate::finality::HeaderTables {
-            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
-            published: &published.published,
-        },
+        &published,
         70..=80,
-        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
         &mut crate::proof::produce::allowance().unwrap(),
     )
     .unwrap();
@@ -592,17 +575,11 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
             }
         }
         let published = history.store.core().published.load_full();
-        let read = &published.read;
         let whole = |limit| {
             crate::proof::produce::path(
                 &history.store,
-                read,
-                crate::finality::HeaderTables {
-                    blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
-                    published: &published.published,
-                },
+                &published,
                 FORK + 1..=FORK + 64,
-                crate::store::resume(read).unwrap().committed.map(|head| head.number()),
                 &mut std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap())
                     .charge(0)
                     .unwrap(),

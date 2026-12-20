@@ -121,16 +121,19 @@ fn persisted(
     record: &file::Record,
 ) -> Result<(), StoreError> {
     let file = record.file;
-    let result =
-        crate::close::persist_at(&store.core().directory, &store.core().writes, |destination| {
+    let result = crate::close::persist_at(
+        &store.core().shared.directory,
+        &store.core().writes,
+        |destination| {
             let _ = std::io::copy(
                 &mut temporary.reopen().map_err(crate::error::access(temporary.path()))?,
                 destination,
             )
             .map_err(StoreError::Write)?;
             Ok(Some((file::raw::Claim { file, footer_crc: record.crc }, ())))
-        });
-    crate::close::synced(&store.core().directory, &store.core().writes);
+        },
+    );
+    crate::close::synced(&store.core().shared.directory, &store.core().writes);
     result.map(drop)
 }
 
@@ -258,7 +261,7 @@ pub(crate) fn produce(
     range: &file::Range,
     budget: &Arc<Budget>,
 ) -> Result<Pending, StoreError> {
-    let pending = target.core().directory.join("pending");
+    let pending = target.core().shared.directory.join("pending");
     std::fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
     let mut temporary = NamedTempFile::new_in(&pending).map_err(crate::error::access(&pending))?;
     let from = *range.blocks().start();

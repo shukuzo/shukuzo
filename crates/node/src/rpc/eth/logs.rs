@@ -39,8 +39,9 @@ pub(crate) fn module(
         let (calls, now) = context.as_ref();
         let _filter_guard = ext
             .get::<crate::rpc::eth::filters::Owner>()
-            .map(|owner| owner.budget.charge(Filter::decode_limit(params.as_str().unwrap_or(""))))
-            .transpose()?;
+            .ok_or(EthError::Internal("filter owner is unavailable"))?
+            .budget
+            .charge(Filter::decode_limit(params.as_str().unwrap_or("")))?;
         let named = crate::rpc::parameters(&params, |sequence| {
             Ok(Arguments { filter: sequence.next().map_err(Box::new)? })
         })?;
@@ -73,20 +74,25 @@ pub(crate) fn bound(
         Some(BlockNumberOrHash::Safe | BlockNumberOrHash::Finalized) => {
             Ok((tip.finalized_number, Some(tip.finalized_hash)))
         }
-        Some(BlockNumberOrHash::Number(number)) => {
-            let Ok(number) = u32::try_from(*number) else {
-                return Err(RpcError::from(EthError::BlockNumberOverflow));
-            };
-            Ok((number, None))
-        }
-        Some(BlockNumberOrHash::Hash { hash, canonical }) => {
-            let scope = if *canonical { Scope::Canonical } else { Scope::Retained };
-            let (native, _) = block::occurrence(calls, Target::Block, hash, scope)?
-                .ok_or(EthError::MissingHeader)?;
+        Some(BlockNumberOrHash::Number(number)) => Ok((block::height(*number)?, None)),
+        Some(selector @ BlockNumberOrHash::Hash { hash: _, canonical: _ }) => {
+            let native = block::hash(calls, selector)?;
             let number =
                 calls.client.number(native).map_err(read)?.ok_or(EthError::MissingHeader)?;
             Ok((number, Some(native)))
         }
+    }
+}
+
+/// Only numeric upper bounds clamp to the captured head. An explicit hash can name a fork.
+pub(crate) fn upper(
+    calls: &RuntimeCalls,
+    tip: &Info<Block>,
+    filter: &Filter,
+) -> Result<(u32, Option<H256>), RpcError> {
+    match bound(calls, tip, filter.upper_bound())? {
+        (number, None) if number >= tip.best_number => Ok((tip.best_number, Some(tip.best_hash))),
+        selected => Ok(selected),
     }
 }
 
@@ -106,23 +112,20 @@ fn range(calls: &RuntimeCalls, filter: &Filter) -> Result<Option<Range>, RpcErro
     }
     let tip = calls.client.info();
     let (from, first) = bound(calls, &tip, filter.lower_bound())?;
-    let (to, last) = bound(calls, &tip, filter.upper_bound())?;
-    let to = if last.is_some() { to } else { to.min(tip.best_number) };
+    let (to, last) = upper(calls, &tip, filter)?;
     if from > to {
         return Ok(None);
     }
-    let hash = match last {
-        Some(hash) => hash,
-        None if to == tip.best_number => tip.best_hash,
-        None => {
-            let hash = calls.client.hash(to).map_err(read)?.ok_or(EthError::MissingHeader)?;
-            if calls.client.hash(tip.best_number).map_err(read)? != Some(tip.best_hash) {
-                return Err(RpcError::from(EthError::Internal(
-                    "canonical head changed while selecting log range",
-                )));
-            }
-            hash
+    let hash = if let Some(hash) = last {
+        hash
+    } else {
+        let hash = calls.client.hash(to).map_err(read)?.ok_or(EthError::MissingHeader)?;
+        if calls.client.hash(tip.best_number).map_err(read)? != Some(tip.best_hash) {
+            return Err(RpcError::from(EthError::Internal(
+                "canonical head changed while selecting log range",
+            )));
         }
+        hash
     };
     Ok(Some(Range { tip: hash, blocks: u64::from(to) - u64::from(from) + 1, first }))
 }
@@ -135,6 +138,7 @@ pub(crate) fn query(
 ) -> Result<Vec<Box<RawValue>>, RpcError> {
     let mut output = Output::started(clock, filter);
     let Some(range) = range(calls, filter)? else { return Ok(output.rows) };
+    let response = limit(extensions);
     let mut native = range.tip;
     for remaining in (1..=range.blocks).rev() {
         timed(output.start, clock())?;
@@ -146,29 +150,20 @@ pub(crate) fn query(
         let block_start = output.rows.len();
         // The parent chain is stable even across a reorg. Reverse each block's rows here,
         // then the whole result, to return ascending blocks with their original log order.
-        native = output.block(calls, extensions, filter, &native, LogInclusion::Included)?;
-        output
-            .rows
-            .get_mut(block_start..)
-            .expect("the block appended to its starting rows")
-            .reverse();
+        native = output.block(calls, response, None, filter, &native, LogInclusion::Included)?;
+        output.rows.get_mut(block_start..).expect("a block only appends rows").reverse();
     }
     timed(output.start, clock())?;
     output.rows.reverse();
     Ok(output.rows)
 }
 
-/// The request's configured response byte limit, or the JSON-RPC default for direct callers.
+/// Subscriptions keep only the limit after releasing the request account.
 pub(crate) fn limit(extensions: &Extensions) -> ResponseLimit {
-    if let Some(response) = extensions.get::<Response>() {
-        return response.limit();
+    match extensions.get::<Response>() {
+        Some(response) => response.limit(),
+        None => *extensions.get::<ResponseLimit>().expect("dispatch installs the response limit"),
     }
-    if let Some(&limit) = extensions.get::<ResponseLimit>() {
-        return limit;
-    }
-    let maximum = usize::try_from(jsonrpsee::core::TEN_MB_SIZE_BYTES)
-        .expect("the JSON-RPC response default fits usize");
-    ResponseLimit::new(maximum, 0)
 }
 
 /// The same incremental byte, time and result bounds apply to reads and filter polls.
@@ -207,7 +202,7 @@ impl Output {
         let placeholder = Self::started(self.clock, &Filter::ALL);
         let mut output = core::mem::replace(self, placeholder);
         let (updated, parent) = crate::rpc::concurrency::subscription_read(extensions, move || {
-            let parent = output.block_with(
+            let parent = output.block(
                 &calls,
                 response,
                 subscription.as_ref(),
@@ -219,9 +214,8 @@ impl Output {
         })
         .await?;
         *self = updated;
-        let current_subscription = extensions.get::<Arc<Subscription>>();
-        if current_subscription.is_some() {
-            timed(self.start + wait_time(current_subscription), (self.clock)())?;
+        if let Some(admission) = extensions.get::<Arc<Subscription>>() {
+            timed(self.start + admission.wait_time(), (self.clock)())?;
         }
         Ok(parent)
     }
@@ -232,19 +226,6 @@ impl Output {
 
     /// Appends the logs of block `native` that `filter` matches and answers its parent.
     fn block(
-        &mut self,
-        calls: &RuntimeCalls,
-        extensions: &Extensions,
-        filter: &Filter,
-        native: &H256,
-        presence: LogInclusion,
-    ) -> Result<H256, RpcError> {
-        let response = limit(extensions);
-        let subscription = extensions.get::<Arc<Subscription>>();
-        self.block_with(calls, response, subscription, filter, native, presence)
-    }
-
-    fn block_with(
         &mut self,
         calls: &RuntimeCalls,
         response: ResponseLimit,
@@ -295,23 +276,4 @@ impl Output {
 
 fn wait_time(subscription: Option<&Arc<Subscription>>) -> Duration {
     subscription.map(|subscription| subscription.wait_time()).unwrap_or(Duration::ZERO)
-}
-
-#[cfg(test)]
-mod tests {
-    use core::time::Duration;
-
-    use jsonrpsee::types::ErrorObjectOwned;
-
-    use crate::rpc::eth::logs;
-
-    #[test]
-    fn the_log_deadline_refuses_when_the_supplied_clock_reaches_it() {
-        let start = crate::rpc::tests::clock();
-        let deadline = start + logs::TIMEOUT;
-        logs::timed(start, deadline - Duration::from_millis(1)).unwrap();
-        let refused = ErrorObjectOwned::from(logs::timed(start, deadline).unwrap_err());
-        assert_eq!(refused.code(), -32603);
-        assert_eq!(refused.message(), "query timeout of 10 seconds exceeded");
-    }
 }

@@ -37,9 +37,12 @@ fn earlier_abis_keep_the_original_arities_for_call_and_create() {
             if version == 6 {
                 Some(Vec::<(u64, H160, U256, bool, H256, H256)>::new()).encode_to(&mut expected);
             }
-            let call =
-                Invocation { request: &request, version, fees: Fees::try_new(&request).unwrap() };
-            assert_eq!(call.arguments(&gas, Mode::Verify).unwrap(), expected);
+            let call = Invocation {
+                request: &request,
+                version: abi::Abi::try_from(version).unwrap(),
+                fees: Fees::try_new(&request).unwrap(),
+            };
+            assert_eq!(call.arguments(&gas, Mode::Verify), expected);
         }
     }
 }
@@ -54,17 +57,23 @@ fn pectra_preserves_signed_authorizations_and_older_abis_omit_them() {
     })).unwrap();
     let gas = U256::from(30_000);
     let empty: TransactionRequest = serde_json::from_value(json!({})).unwrap();
-    let make =
-        |version| Invocation { request: &request, version, fees: Fees::try_new(&request).unwrap() };
+    let make = |version| Invocation {
+        request: &request,
+        version: abi::Abi::try_from(version).unwrap(),
+        fees: Fees::try_new(&request).unwrap(),
+    };
     for version in 1..6 {
-        let baseline =
-            Invocation { request: &empty, version, fees: Fees::try_new(&empty).unwrap() };
+        let baseline = Invocation {
+            request: &empty,
+            version: abi::Abi::try_from(version).unwrap(),
+            fees: Fees::try_new(&empty).unwrap(),
+        };
         assert_eq!(
-            make(version).arguments(&gas, Mode::Execute).unwrap(),
-            baseline.arguments(&gas, Mode::Execute).unwrap(),
+            make(version).arguments(&gas, Mode::Execute),
+            baseline.arguments(&gas, Mode::Execute),
         );
     }
-    let args = make(6).arguments(&gas, Mode::Execute).unwrap();
+    let args = make(6).arguments(&gas, Mode::Execute);
     assert!(args.ends_with(
         &Some(vec![(964_u64, address, U256::from(7), true, signature_r, signature_s)]).encode()
     ));
@@ -128,7 +137,11 @@ fn fee_fields_match_the_runtime_arguments_and_sender_cap() {
         for version in 1..=6 {
             let fees = Fees::try_new(&request).unwrap();
             assert_eq!(fees.cap(), U256::from(sender_cap));
-            let invocation = Invocation { request: &request, version, fees };
+            let invocation = Invocation {
+                request: &request,
+                version: abi::Abi::try_from(version).unwrap(),
+                fees,
+            };
             let mut expected = (H160::zero(), Vec::<u8>::new(), U256::zero(), gas).encode();
             if version == 1 {
                 legacy.map(U256::from).encode_to(&mut expected);
@@ -147,11 +160,7 @@ fn fee_fields_match_the_runtime_arguments_and_sender_cap() {
             if version == 6 {
                 Some(Vec::<(u64, H160, U256, bool, H256, H256)>::new()).encode_to(&mut expected);
             }
-            assert_eq!(
-                invocation.arguments(&gas, Mode::Execute).unwrap(),
-                expected,
-                "API {version}"
-            );
+            assert_eq!(invocation.arguments(&gas, Mode::Execute), expected, "API {version}");
         }
     }
 }

@@ -88,7 +88,7 @@ fn captures_without_files_keep_core() {
             None,
         )
         .unwrap();
-    assert!(store.core().pins.lock().is_empty());
+    assert!(store.core().shared.pins.lock().is_empty());
     drop(store);
     assert!(store_owner.upgrade().is_none());
     assert!(owner.upgrade().is_some());

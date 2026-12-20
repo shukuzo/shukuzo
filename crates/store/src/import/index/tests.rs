@@ -674,7 +674,7 @@ fn from_state(
         store.core().lease(10)
     };
     let builder = index::RunBuilder::new_in(
-        index::Scratch { directory: store.pending()?, fan_in: store.core().scratch_fan_in },
+        index::Scratch { directory: store.pending()?, fan_in: crate::store::SCRATCH_FAN_IN },
         10,
         Some(budget),
         Arc::new(lease),

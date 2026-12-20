@@ -2066,7 +2066,7 @@ pub(crate) mod tests {
                 "capacity {capacity} after drain"
             );
         }
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         point_value(&store.state().unwrap());
         point_value(&held);
         let reference = reference.unwrap();
@@ -2085,20 +2085,20 @@ pub(crate) mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect::<Vec<_>>();
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         let actual = below
             .pairs(args(None, Some(&prefix), None, false))
             .unwrap()
             .map(Result::unwrap)
-            .inspect(|_| store.core().cache.clear())
+            .inspect(|_| store.core().shared.cache.clear())
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         let mut after = prefix.to_vec();
         for (key, _) in &expected {
             assert_eq!(below.next_storage_key(&after).unwrap().as_ref(), Some(key));
             after.clone_from(key);
-            store.core().cache.clear();
+            store.core().shared.cache.clear();
         }
         assert_eq!(below.next_storage_key(&after).unwrap(), None);
         assert_eq!(below.next_storage_key(&[0xFF; 40]).unwrap(), None);
@@ -3960,7 +3960,7 @@ pub(crate) mod tests {
         }
 
         let sample = |store: &crate::Store, state: BlockTrie, after: Option<&[u8]>| {
-            store.core().cache.clear();
+            store.core().shared.cache.clear();
             let keys = state
                 .keys(args(None, Some(&prefix), after, true))
                 .unwrap()
@@ -4152,7 +4152,7 @@ pub(crate) mod tests {
 
         let root = |header: &Header| {
             let state = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-            store.core().cache.clear();
+            store.core().shared.cache.clear();
             assert_eq!(
                 state.storage_root(core::iter::empty(), StateVersion::V1).0,
                 header.state_root
@@ -4612,12 +4612,12 @@ pub(crate) mod tests {
         for file in files {
             std::fs::OpenOptions::new()
                 .write(true)
-                .open(store.core().directory.join(file))
+                .open(store.core().shared.directory.join(file))
                 .unwrap()
                 .set_len(0)
                 .unwrap();
         }
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         store.core().values.clear();
         let key_error = loop {
             match keys.next_key(&state).expect("a failed read ends the keys with its error") {

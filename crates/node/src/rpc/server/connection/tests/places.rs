@@ -30,7 +30,7 @@ struct Listener {
     limit: usize,
     stop: watch::Sender<bool>,
     receiver: mpsc::Receiver<Accepted>,
-    accepting: tokio::task::JoinHandle<std::io::Result<()>>,
+    accepting: tokio::task::JoinHandle<Result<(), jsonrpsee::core::BoxError>>,
 }
 
 impl Listener {

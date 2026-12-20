@@ -11,7 +11,7 @@ use serde::ser::SerializeSeq as _;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
 
-use crate::rpc::{RpcError, RuntimeCalls, memo};
+use crate::rpc::{RpcError, RuntimeCalls, answer};
 
 #[cfg(test)]
 mod tests;
@@ -470,13 +470,10 @@ impl Method {
         let answer = calls
             .execute(extensions, String::from(self.api), sp_core::Bytes(input), at.as_ref())
             .await
-            .map_err(|cause| match cause {
-                memo::Failure::Execution(source) => {
+            .map_err(|cause| {
+                answer::call_error(cause, |source| {
                     RpcError::from(SubtensorError::Query { message: self.error, source })
-                }
-                failure @ (memo::Failure::Busy
-                | memo::Failure::Exceeded { maximum: _ }
-                | memo::Failure::Join(_)) => RpcError::Call(failure),
+                })
             })?;
         self.result(answer)
     }
@@ -492,18 +489,12 @@ impl Method {
                 Vec::<(u16, u64)>::decode(&mut &bytes[..]).map(Answer::SubnetPrices)
             }
         };
-        let source = match result {
-            Ok(decoded) => return Ok(decoded),
-            Err(error) => sp_api::ApiError::FailedToDecodeReturnValue {
-                function: self.api,
-                error,
-                raw: Vec::from(&bytes[..]),
-            },
-        };
-        Err(RpcError::from(SubtensorError::Malformed {
-            message: self.error,
-            source: Box::new(source),
-        }))
+        result.map_err(|error| {
+            RpcError::from(SubtensorError::Malformed {
+                message: self.error,
+                source: Box::new(answer::malformed(self.api, &bytes, error)),
+            })
+        })
     }
 }
 
@@ -631,10 +622,6 @@ impl<'de> Visitor<'de> for Named {
             let Some(value) = value else { return Err(A::Error::missing_field(parameter.name)) };
             arguments.push(value);
         }
-        let at = match at {
-            Some(at) => at,
-            None => None,
-        };
-        Ok((arguments, at))
+        Ok((arguments, at.unwrap_or(None)))
     }
 }

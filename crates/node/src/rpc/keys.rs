@@ -263,7 +263,7 @@ impl Keys {
             }
             Method::Keys | Method::KeysPaged | Method::ChildKeys | Method::ChildKeysPaged => {
                 let count = match listing.count {
-                    Some(count) => usize::try_from(count).unwrap_or(usize::MAX),
+                    Some(count) => crate::cast::widen_u32_to_usize(count),
                     None => usize::MAX,
                 };
                 for (index, key) in state.keys(args).map_err(client_error)?.take(count).enumerate()

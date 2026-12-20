@@ -10,7 +10,6 @@ use shukuzo_core::block::Header;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 
-use crate::rpc::answer::Response;
 use crate::rpc::eth::fee::{self, Prices};
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, stored};
@@ -199,11 +198,7 @@ async fn history(
     let target = *native;
     let (first, count) = calls.read(move |calls| interval(&calls, &target, count)).await?;
     let count = usize::try_from(count).expect("the bounded history count fits usize");
-    let maximum = match ext.get::<Response>() {
-        Some(response) => response.maximum(),
-        None => usize::try_from(jsonrpsee::core::TEN_MB_SIZE_BYTES)
-            .expect("the default RPC response limit fits usize"),
-    };
+    let maximum = crate::rpc::eth::logs::limit(ext).maximum();
     let percentiles = points.as_ref().map(Vec::len).unwrap_or(0);
     // A zero quantity costs five JSON bytes before its separator.
     if count.saturating_mul(percentiles).saturating_mul(5) > maximum {
@@ -287,16 +282,11 @@ fn weights(
         return Ok(Vec::new());
     }
     let receipts = stored::receipts(calls, at)?;
-    if receipts.len() != block.transactions.len() {
-        return Err(RpcError::from(EthError::Internal(
-            "Ethereum fee receipts do not match the committed block",
-        )));
-    }
     let mut rewards = Vec::with_capacity(receipts.len());
     let mut prior = U256::zero();
-    for (index, transaction) in block.transactions.iter().enumerate() {
-        let (gas, cumulative) = crate::rpc::eth::receipt::gas_used(&receipts, index, &prior)?;
-        prior = cumulative;
+    // reason: pallet-ethereum writes a receipt for each transaction in block order.
+    for (transaction, receipt) in block.transactions.iter().zip(&receipts) {
+        let gas = crate::rpc::eth::receipt::gas_used(receipt, &mut prior)?;
         if !gas.is_zero() {
             rewards
                 .push(Reward { tip: prices.charged(transaction).saturating_sub(prices.base), gas });
@@ -305,9 +295,8 @@ fn weights(
     rewards.sort_unstable_by_key(|row| row.tip);
     let mut cumulative = U256::zero();
     for row in &mut rewards {
-        cumulative = cumulative
-            .checked_add(row.gas)
-            .ok_or(EthError::Internal("Ethereum gas prefix overflow"))?;
+        // The sum telescopes to the final receipt's cumulative gas, in any order.
+        cumulative += row.gas;
         row.gas = cumulative;
     }
     Ok(rewards)

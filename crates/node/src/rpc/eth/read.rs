@@ -6,16 +6,13 @@ use jsonrpsee::{Extensions, RpcModule};
 use parity_scale_codec::{DecodeAll, Encode as _};
 use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _};
 use serde::Deserialize;
-use shukuzo_core::block::Block;
-use shukuzo_store::ethereum::{Scope, Target};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H160, H256, U256};
-use sp_runtime::generic::BlockId;
 
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
 use crate::rpc::eth::{self, EthError, block, transaction};
-use crate::rpc::{self, RpcError, RuntimeCalls, memo};
+use crate::rpc::{self, RpcError, RuntimeCalls, answer};
 
 #[derive(Deserialize)]
 struct TransactionByNumberParams {
@@ -90,7 +87,7 @@ pub(crate) fn stored(
             })?;
             let calls = &context.calls;
             let Some(native) = block::by_hash(calls, &named.hash)? else { return Ok(None) };
-            block::count_at(calls, &native, block::digest_at(calls, &native)?)
+            block::count_at(calls, &native)
         },
     )?;
     let _ = module.register_blocking_method(
@@ -102,7 +99,8 @@ pub(crate) fn stored(
             if matches!(named.number_or_hash, BlockNumberOrHash::Pending) {
                 return Ok(Some(U256::from(context.pool.status().ready)));
             }
-            block::transaction_count(&context.calls, &named.number_or_hash)
+            let at = block::hash(&context.calls, &named.number_or_hash)?;
+            block::count_at(&context.calls, &at)
         },
     )?;
     let _ = module.register_blocking_method("debug_getRawHeader", |params, context, _| {
@@ -155,12 +153,12 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
                     let Some(native) = block::by_hash(&calls, &named.hash)? else {
                         return Ok(None);
                     };
-                    let digest = block::digest_at(&calls, &native)?;
-                    Ok(Some((native, digest)))
+                    let included = block::included(&calls, &native)?;
+                    Ok(Some((native, included)))
                 })
                 .await?;
-            let Some((native, digest)) = found else { return Ok(None) };
-            transaction::at(&calls, &ext, &native, digest, named.index.get(), None).await
+            let Some((native, included)) = found else { return Ok(None) };
+            transaction::at(&calls, &ext, &native, included, named.index.get(), None).await
         },
     )?;
     let _ = module.register_async_method(
@@ -341,32 +339,6 @@ fn account(params: &Params<'_>) -> Result<AccountParams, Box<ErrorObjectOwned>> 
     })
 }
 
-pub(crate) fn block(
-    calls: &RuntimeCalls,
-    selector: Option<&BlockNumberOrHash>,
-) -> Result<BlockId<Block>, EthError> {
-    match selector {
-        None | Some(BlockNumberOrHash::Latest) => Ok(BlockId::Hash(calls.client.info().best_hash)),
-        Some(BlockNumberOrHash::Earliest) => Ok(BlockId::Hash(calls.client.info().genesis_hash)),
-        Some(BlockNumberOrHash::Safe | BlockNumberOrHash::Finalized) => {
-            Ok(BlockId::Hash(calls.client.info().finalized_hash))
-        }
-        Some(BlockNumberOrHash::Number(number)) => {
-            let Ok(number) = u32::try_from(*number) else {
-                return Err(EthError::BlockNumberOverflow);
-            };
-            Ok(BlockId::Number(number))
-        }
-        Some(BlockNumberOrHash::Hash { hash, canonical }) => {
-            let scope = if *canonical { Scope::Canonical } else { Scope::Retained };
-            block::occurrence(calls, Target::Block, hash, scope)?
-                .map(|(native, _)| BlockId::Hash(native))
-                .ok_or(EthError::MissingHeader)
-        }
-        Some(BlockNumberOrHash::Pending) => Err(EthError::PendingState),
-    }
-}
-
 fn network_version_error(fault: RpcError, message: &'static str) -> RpcError {
     let runtime_failure = matches!(
         fault,
@@ -389,7 +361,7 @@ async fn query<R: DecodeAll>(
     let selector = selector.copied();
     let found = calls
         .read(move |calls| {
-            calls.client.block_hash_from_id(&block(&calls, selector.as_ref())?).map_err(|source| {
+            block::resolve(&calls, selector.as_ref(), |source| {
                 RpcError::from(EthError::Read {
                     message: "Fetch block hash failed",
                     source: Box::new(source),
@@ -398,11 +370,7 @@ async fn query<R: DecodeAll>(
         })
         .await?;
     let Some(at) = found else { return Err(RpcError::from(EthError::MissingHeader)) };
-    let answer = calls
-        .execute(extensions, String::from(function), Bytes(arguments), Some(&at))
-        .await
-        .map_err(|cause| failure(cause, message))?;
-    decode_bytes(function, &answer, message)
+    call(calls, extensions, function, arguments, &at, message).await
 }
 
 pub(crate) async fn call<R: DecodeAll>(
@@ -413,10 +381,10 @@ pub(crate) async fn call<R: DecodeAll>(
     at: &H256,
     message: &'static str,
 ) -> Result<R, RpcError> {
-    let answer = calls
-        .execute_at(extensions, String::from(function), Bytes(arguments), at)
-        .await
-        .map_err(|cause| failure(cause, message))?;
+    let result = calls.execute_at(extensions, String::from(function), Bytes(arguments), at).await;
+    let answer = result.map_err(|cause| {
+        answer::call_error(cause, |source| RpcError::from(EthError::Call { message, source }))
+    })?;
     decode_bytes(function, &answer, message)
 }
 
@@ -426,22 +394,10 @@ pub(crate) fn decode_bytes<R: DecodeAll>(
     message: &'static str,
 ) -> Result<R, RpcError> {
     let mut input = bytes;
-    let decoded = R::decode_all(&mut input).map_err(|error| EthError::Malformed {
-        message,
-        source: Box::new(sp_api::ApiError::FailedToDecodeReturnValue {
-            function,
-            error,
-            raw: Vec::from(bytes),
-        }),
-    })?;
-    Ok(decoded)
-}
-
-fn failure(cause: memo::Failure, message: &'static str) -> RpcError {
-    match cause {
-        memo::Failure::Execution(source) => RpcError::from(EthError::Call { message, source }),
-        failure @ (memo::Failure::Busy
-        | memo::Failure::Exceeded { maximum: _ }
-        | memo::Failure::Join(_)) => RpcError::Call(failure),
-    }
+    R::decode_all(&mut input).map_err(|error| {
+        RpcError::from(EthError::Malformed {
+            message,
+            source: Box::new(answer::malformed(function, bytes, error)),
+        })
+    })
 }

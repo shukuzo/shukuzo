@@ -860,7 +860,6 @@ fn queue(writer: &mut crate::rpc::server::connection::Output, answer: Option<Rep
             }
             return;
         }
-        Some(Reply::Refused(_)) => unreachable!("a refusal is encoded before output"),
         Some(Reply::Batch(answers)) => return frame(writer, TEXT, Chunk::from(answers)),
         Some(Reply::Subscription { bytes: _, success: _ }) | None => return,
     };
@@ -1131,7 +1130,7 @@ mod tests {
                 assert!(*success);
                 bytes.to_vec()
             }
-            Reply::Call(_) | Reply::Native(_) | Reply::Batch(_) | Reply::Refused(_) => {
+            Reply::Call(_) | Reply::Native(_) | Reply::Batch(_) => {
                 panic!("an SDK subscription response")
             }
         };

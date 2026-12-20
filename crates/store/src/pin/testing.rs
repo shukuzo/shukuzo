@@ -70,7 +70,7 @@ impl Pin<'_> {
     /// A cursor outliving this pin, which keeps a clone of its identity.
     pub fn reader(&self) -> Result<Reader, StoreError> {
         self.validate_file()?;
-        let identity = self.identity.as_ref().share();
+        let identity = Arc::clone(self.identity.as_ref());
         let length = identity.file.bytes();
         Ok(Reader { identity, position: 0, length })
     }

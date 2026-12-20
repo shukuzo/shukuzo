@@ -26,7 +26,6 @@ pub struct ReadView {
     store: Arc<Store>,
     published: Arc<Committed>,
     pin_floor: Option<u32>,
-    prepared: Option<Arc<store::Lease>>,
     limit: Option<(u32, H256)>,
 }
 
@@ -46,7 +45,6 @@ impl ReadView {
             store: Arc::clone(store),
             published: store.core.published.load_full(),
             pin_floor: store.pin_floor(),
-            prepared: None,
             limit: None,
         }
     }
@@ -125,13 +123,11 @@ impl ReadView {
         let (Some(number), Some(head)) = (number, head) else { return Ok(None) };
         availability::through(&(number..=number), head)?;
         if number == 0 {
-            return Finalized::retained(
+            return Ok(Some(Finalized::retained(
                 store.chain().genesis(),
                 &store.chain().genesis_hash(),
                 None,
-                None,
-            )
-            .map(Some);
+            )));
         }
         if let Some(header) = authorities.head().filter(|header| header.header().number == number) {
             return Ok(Some(header.clone()));
@@ -195,33 +191,27 @@ impl ReadView {
         blocks: &RangeInclusive<u32>,
         charge: &mut Charge,
     ) -> Result<Vec<crate::code::declared::Run>, StoreError> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let head = self.head().ok_or(StoreError::MissingHead)?.0;
         let mut runs = Vec::new();
         let mut working = charge.split(0);
         let mut retained = charge.split(0);
-        self.visit_runtimes(blocks, &mut working, |run, mut owner| {
-            owner.grow(size_of::<crate::code::declared::Run>())?;
-            crate::code::history::push(&mut runs, run, &mut owner)?;
-            retained.absorb(owner);
-            Ok(true)
-        })?;
+        crate::code::declared::reader::runtimes(
+            &self.published.read,
+            blocks,
+            head,
+            &mut working,
+            |run, mut owner| {
+                owner.grow(size_of::<crate::code::declared::Run>())?;
+                crate::code::history::push(&mut runs, run, &mut owner)?;
+                retained.absorb(owner);
+                Ok(true)
+            },
+        )?;
         charge.absorb(retained);
         Ok(runs)
-    }
-
-    /// Visits complete runtime intervals in block order until the reader returns false.
-    pub fn visit_runtimes<
-        F: FnMut(crate::code::declared::Run, Charge) -> Result<bool, StoreError>,
-    >(
-        &self,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut Charge,
-        visit: F,
-    ) -> Result<(), StoreError> {
-        if blocks.is_empty() {
-            return Ok(());
-        }
-        let head = self.head().ok_or(StoreError::MissingHead)?.0;
-        crate::code::declared::reader::runtimes(&self.published.read, blocks, head, charge, visit)
     }
 
     /// The post-state runtime holding at `block`, with its complete post-state interval.
@@ -685,24 +675,6 @@ impl ReadView {
         )
     }
 
-    /// A prepared reader can outlive pruning before its first poll. One lease on the
-    /// earliest requested state keeps every later one.
-    pub fn hold_state_range(
-        &mut self,
-        head: &Finalized,
-        blocks: &RangeInclusive<u32>,
-    ) -> Result<(), StoreError> {
-        self.require_state_range(head, blocks)?;
-        let first = *blocks.start();
-        if self.store.pruning().states.is_some()
-            && !blocks.is_empty()
-            && self.prepared.as_ref().is_none_or(|held| first < held.number())
-        {
-            self.prepared = Some(Arc::new(self.store.core.lease(first)));
-        }
-        Ok(())
-    }
-
     /// Caps finalized head queries on this view at `head`, matching an earlier statement head
     /// without pinning the earlier publication.
     pub const fn capped(mut self, head: &(u32, H256)) -> Self {
@@ -757,6 +729,6 @@ pub(crate) fn selected_runtime_through(
     selected.ok_or(StoreError::MissingHistory { block })
 }
 
-pub(crate) fn retained_writes(published: &Committed, head: &Finalized) -> Vec<RangeInclusive<u32>> {
+fn retained_writes(published: &Committed, head: &Finalized) -> Vec<RangeInclusive<u32>> {
     published.published.writes(head.header().number).into_iter().collect()
 }

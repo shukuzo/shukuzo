@@ -1515,7 +1515,7 @@ mod tests {
         assert_eq!(rows.first, 1);
         assert!(rows.after.is_none());
         assert!(!rows.done);
-        assert!(!store.core().directory.join(file.name()).exists());
+        assert!(!store.core().shared.directory.join(file.name()).exists());
 
         rows.capture_through(store.core().published.load_full());
         let count = rows.count_storage(
@@ -2172,7 +2172,7 @@ mod tests {
                     .unwrap();
                     let _ = std::fs::copy(
                         output.path(),
-                        store.core().directory.join(claim.file.name()),
+                        store.core().shared.directory.join(claim.file.name()),
                     )
                     .unwrap();
                     let _files = store.core().files.write();

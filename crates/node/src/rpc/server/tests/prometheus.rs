@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use futures::FutureExt as _;
 use http_body_util::BodyExt as _;
-use parity_scale_codec::Encode as _;
 use sc_service::config::PrometheusConfig;
 use shukuzo_test_utils::directory::Scratch;
 use shukuzo_test_utils::wait;
@@ -21,35 +20,6 @@ const PATHS: [&str; 6] =
     ["/metrics", "/metrics?ignored=yes", "/metrics/", "/", "/METRICS", "/metrics%2f"];
 
 /// The HTTP version a request is made with.
-struct EmptyMetricsTransport;
-
-impl crate::boundary::BoundaryTransport for EmptyMetricsTransport {
-    fn exchange(
-        &self,
-        _encoded_request: &[u8],
-        _lane: crate::boundary::CallLane,
-    ) -> Result<Vec<u8>, crate::boundary::BoundaryError> {
-        Ok(Vec::<u8>::new().encode())
-    }
-
-    fn exchange_with_fd(
-        &self,
-        _encoded_request: &[u8],
-        _lane: crate::boundary::CallLane,
-    ) -> Result<(Vec<u8>, std::os::fd::OwnedFd), crate::boundary::BoundaryError> {
-        Err(crate::boundary::BoundaryError::Unsupported)
-    }
-
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
-        Err(crate::boundary::BoundaryError::Unsupported)
-    }
-
-    fn notify_fatal(&self, _error: &crate::boundary::BoundaryError) {}
-}
-
 #[derive(Clone, Copy)]
 enum Protocol {
     Http1,
@@ -178,7 +148,7 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     let listener = listener.unwrap();
     let registry = registry.unwrap();
     let address = listener.local_addr().unwrap();
-    let boundary = crate::boundary::BoundaryClient::new(std::sync::Arc::new(EmptyMetricsTransport));
+    let boundary = boundary(&[]);
     let _ = tasks.spawn(async move {
         crate::rpc::server::prometheus::serve_remote(
             listener,
@@ -532,18 +502,20 @@ async fn http2_head_completes_without_the_sdk_protocol_error() {
     }
 }
 
-struct MockMetricsTransport {
-    payload: Vec<u8>,
+pub(crate) fn boundary(payload: &'static [u8]) -> crate::boundary::BoundaryClient {
+    crate::boundary::BoundaryClient::new(std::sync::Arc::new(Metrics(payload)))
 }
 
-impl crate::boundary::BoundaryTransport for MockMetricsTransport {
+struct Metrics(&'static [u8]);
+
+impl crate::boundary::BoundaryTransport for Metrics {
     fn exchange(
         &self,
         _encoded_request: &[u8],
         lane: crate::boundary::CallLane,
     ) -> Result<Vec<u8>, crate::boundary::BoundaryError> {
         assert_eq!(lane, crate::boundary::CallLane::Fast);
-        Ok(parity_scale_codec::Encode::encode(&self.payload))
+        Ok(parity_scale_codec::Encode::encode(self.0))
     }
 
     fn exchange_with_fd(
@@ -565,17 +537,14 @@ impl crate::boundary::BoundaryTransport for MockMetricsTransport {
 }
 
 #[tokio::test]
-async fn serve_remote_merges_node_metrics_with_local_registry() {
+async fn serve_remote_appends_local_metrics_to_node_metrics() {
     let local_registry = Registry::new();
     let local_counter = IntCounter::new("serving_rpc_calls", "Local serving counter").unwrap();
     local_counter.inc_by(11);
     local_registry.register(Box::new(local_counter)).unwrap();
 
     let node_text = b"# HELP node_blocks_imported Blocks imported\n# TYPE node_blocks_imported counter\nnode_blocks_imported 42\n";
-    let boundary =
-        crate::boundary::BoundaryClient::new(std::sync::Arc::new(MockMetricsTransport {
-            payload: node_text.to_vec(),
-        }));
+    let boundary = boundary(node_text);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -596,11 +565,8 @@ async fn serve_remote_merges_node_metrics_with_local_registry() {
     let response = answer(&address, http::Method::GET, "/metrics", Protocol::Http1).await;
     assert_eq!(response.status(), http::StatusCode::OK);
     let body = core::str::from_utf8(response.body().as_ref().unwrap()).unwrap();
-    assert!(
-        body.contains("node_blocks_imported 42"),
-        "missing node metric in merged output: {body}"
-    );
-    assert!(body.contains("serving_rpc_calls 11"), "missing local metric in merged output: {body}");
+    assert!(body.as_bytes().starts_with(node_text), "{body}");
+    assert!(body.ends_with("serving_rpc_calls 11\n"), "{body}");
 
     let head = answer(&address, http::Method::HEAD, "/metrics", Protocol::Http1).await;
     assert_eq!(head.status(), http::StatusCode::OK);

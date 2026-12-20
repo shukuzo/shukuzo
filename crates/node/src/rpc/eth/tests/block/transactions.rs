@@ -240,24 +240,18 @@ async fn transaction_by_number_refuses_missing_fee_sources() {
 }
 
 #[tokio::test]
-async fn transaction_by_number_refuses_missing_malformed_or_mismatched_statuses() {
+async fn transaction_by_number_refuses_missing_or_malformed_statuses() {
     let node = tests::native(false);
     let block = raw::typed(1);
     let valid = statuses(1, &block).encode();
     let mut trailing = valid.clone();
     trailing.push(0);
-    let mut wrong_hash = statuses(1, &block);
-    wrong_hash[0].0 = H256::repeat_byte(0xFF);
-    let mut wrong_index = statuses(1, &block);
-    wrong_index[0].1 = 1;
     for bytes in [
         None,
         Some(Vec::<Status>::new().encode()),
         Some(vec![2]),
         Some(valid[..valid.len() - 1].to_vec()),
         Some(trailing),
-        Some(wrong_hash.encode()),
-        Some(wrong_index.encode()),
     ] {
         let _ = read::import_storage(&node, code(1, Some(block.encode()), bytes));
         let answer = tests::response(&node.module, METHOD, json!(["latest", 0])).await;

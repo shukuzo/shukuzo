@@ -12,7 +12,7 @@ use sp_storage::{ChildInfo, StateVersion};
 
 use crate::Store;
 use crate::state::{BlockTrie, OverlayEvent};
-use crate::store::backend::tests::Signed;
+use crate::store::backend::tests::{self, Signed};
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -57,7 +57,7 @@ fn attempt_child(
     };
     let mut operation = store.begin_operation()?;
     store.begin_state_operation(&mut operation, header.parent_hash)?;
-    crate::store::backend::tests::update_storage(
+    tests::update_storage(
         &mut operation,
         main,
         vec![(Vec::from(child.storage_key()), rows)],
@@ -135,19 +135,13 @@ fn survive_reopen_and_forks() {
     ));
     let sibling_pairs = read_at(&store, &sibling, &child);
     drop(store);
-    let reopened = crate::store::backend::tests::reopen(&chain, &directory);
+    let reopened = chain.reopen(directory.path());
     assert_eq!(read_at(&reopened, &sibling, &child), sibling_pairs);
     let (second, _) =
         import_child(&reopened, &first, rows(5, 24), &child, rows(6, 24), NewBlockState::Best);
     assert_eq!(second.hash(), reverted.hash());
     assert_eq!(read_at(&reopened, &second, &child), reverted_pairs);
-    crate::store::backend::tests::finalize(
-        &reopened,
-        &[&first, &second],
-        chain.justify(&second),
-        Vec::new(),
-    )
-    .unwrap();
+    tests::finalize(&reopened, &[&first, &second], chain.justify(&second), Vec::new()).unwrap();
     assert!(matches!(
         Backend::state_at(&*reopened, sibling.hash(), TrieCacheContext::Untrusted).unwrap_err(),
         sp_blockchain::Error::UnknownBlock(_)
@@ -176,13 +170,7 @@ fn pinned_fork_opens_after_displacement() {
         import_child(&store, &parent, rows(11, 24), &child, rows(12, 24), NewBlockState::Normal);
     let expected = read_both(&store, [&parent, &tip], &child);
     Backend::pin_block(&*store, tip.hash()).unwrap();
-    crate::store::backend::tests::finalize(
-        &store,
-        &[&canonical],
-        chain.justify(&canonical),
-        Vec::new(),
-    )
-    .unwrap();
+    tests::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
     assert_eq!(read_both(&store, [&parent, &tip], &child), expected);
     crate::store::tests::drain(&store);
     assert_eq!(store.core.published.load().published.drained(), canonical.number);
@@ -194,8 +182,7 @@ fn pinned_fork_opens_after_displacement() {
     ));
     let (next, _) =
         import_child(&store, &canonical, rows(13, 4), &child, rows(14, 4), NewBlockState::Best);
-    crate::store::backend::tests::finalize(&store, &[&next], chain.justify(&next), Vec::new())
-        .unwrap();
+    tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
 }
 
@@ -214,13 +201,7 @@ fn a_value_read_answers_a_displaced_block_as_its_state() {
     let (displaced, _) =
         import_child(&store, &genesis, rows(9, 24), &child, rows(10, 24), NewBlockState::Normal);
     Backend::pin_block(&*store, displaced.hash()).unwrap();
-    crate::store::backend::tests::finalize(
-        &store,
-        &[&canonical],
-        chain.justify(&canonical),
-        Vec::new(),
-    )
-    .unwrap();
+    tests::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
     let keys: Vec<Vec<u8>> = rows(9, 24)
         .into_iter()
         .chain(rows(7, 16))
@@ -278,8 +259,7 @@ fn finalized_head_reads_its_tries_before_the_drain() {
         let state = opened(&store, &header);
         read(&state, &child)
     };
-    crate::store::backend::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-        .unwrap();
+    tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
     assert!(store.core.published.load().published.drained() < header.number);
     let head = store.state().unwrap().uncached();
     assert_eq!(read(&head, &child), expected);
@@ -307,8 +287,7 @@ fn read_proof_survives_base_advance() {
     for (header, tag) in [(&held, 17), (&displaced, 19)] {
         paused.push((header.state_root, tag, opened(&store, header)));
     }
-    crate::store::backend::tests::finalize(&store, &[&held], chain.justify(&held), Vec::new())
-        .unwrap();
+    tests::finalize(&store, &[&held], chain.justify(&held), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
     assert_eq!(store.core.published.load().published.drained(), held.number);
     for (root, tag, state) in paused {
@@ -389,8 +368,7 @@ fn removal_leaves_its_tries_with_its_readers() {
     .uncached();
     assert_eq!(read(&state, &child), expected);
     drop(state);
-    crate::store::backend::tests::finalize(&store, &[&best], chain.justify(&best), Vec::new())
-        .unwrap();
+    tests::finalize(&store, &[&best], chain.justify(&best), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
     drop(captured);
     assert!(removed.upgrade().is_none(), "the removed leaf's handle drops with its last reader");
@@ -421,13 +399,7 @@ fn fork_state_outlives_discard_and_unpin() {
     });
     let expected = read(&state, &child);
     assert_eq!(rows_in(&expected.0, 33), rows(33, 24));
-    crate::store::backend::tests::finalize(
-        &store,
-        &[&canonical],
-        chain.justify(&canonical),
-        Vec::new(),
-    )
-    .unwrap();
+    tests::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
     assert_eq!(store.core.published.load().published.drained(), canonical.number);
     Backend::unpin_block(&*store, tip.hash());
@@ -475,13 +447,7 @@ fn node_reads_follow_a_release_at_each_step() {
             import_child(&store, &first, rows(26, 32), &child, rows(27, 32), NewBlockState::Best);
         let state = opened(&store, &second);
         let expected = read(&state, &child);
-        crate::store::backend::tests::finalize(
-            &store,
-            &[&first, &second],
-            chain.justify(&second),
-            Vec::new(),
-        )
-        .unwrap();
+        tests::finalize(&store, &[&first, &second], chain.justify(&second), Vec::new()).unwrap();
         let (reached, reaching) = std::sync::mpsc::sync_channel(1);
         let (resume, resumed) = std::sync::mpsc::sync_channel::<()>(1);
         let resumed = parking_lot::Mutex::new(resumed);
@@ -499,7 +465,7 @@ fn node_reads_follow_a_release_at_each_step() {
         })));
         let answer = std::thread::scope(|scope| {
             if writer_paused {
-                let writer = scope.spawn(|| drain_through(&store, second.number));
+                let writer = scope.spawn(|| tests::drain_through(&store, second.number));
                 reaching.recv_timeout(ANSWER).unwrap();
                 let answer = read(&state, &child);
                 resume.send(()).unwrap();
@@ -508,21 +474,13 @@ fn node_reads_follow_a_release_at_each_step() {
             } else {
                 let reader = scope.spawn(|| read(&state, &child));
                 reaching.recv_timeout(ANSWER).unwrap();
-                drain_through(&store, second.number);
+                tests::drain_through(&store, second.number);
                 resume.send(()).unwrap();
                 reader.join().unwrap()
             }
         });
         assert_eq!(answer, expected, "{paused:?}");
         assert_eq!(read(&state, &child), expected, "{paused:?}");
-    }
-}
-
-/// Drains every generation at or below `block`.
-fn drain_through(store: &Store, block: u32) {
-    // Bound: each pass drains the oldest pending generation until it covers block.
-    while store.core.published.load().published.drained() < block {
-        crate::store::tests::drain(store);
     }
 }
 
@@ -560,8 +518,7 @@ fn old_reader_keeps_its_tries_and_frees_the_others() {
             0 => vec![&held, &header],
             _ => vec![&header],
         };
-        crate::store::backend::tests::finalize(&store, &route, chain.justify(&header), Vec::new())
-            .unwrap();
+        tests::finalize(&store, &route, chain.justify(&header), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
         assert_eq!(store.core.published.load().published.drained(), header.number);
         assert_eq!(read(&state, &child), expected, "after round {round}");
@@ -583,7 +540,7 @@ fn open_removes_scratch_files() {
     let file =
         std::fs::File::options().write(true).create(true).truncate(true).open(scratch.join("7"));
     file.unwrap().write_all(b"left by a crash").unwrap();
-    let _store_guard = crate::store::backend::tests::reopen(&chain, &directory);
+    let _store_guard = chain.reopen(directory.path());
     assert!(!scratch.exists());
 }
 

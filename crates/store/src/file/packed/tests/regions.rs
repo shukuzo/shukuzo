@@ -23,6 +23,7 @@ type Result<T> = core::result::Result<T, StoreError>;
 fn checked_footer(store: &Store, claim: &Claim) -> Footer {
     store
         .core()
+        .shared
         .checked
         .lock()
         .rows()
@@ -47,8 +48,8 @@ fn selected<'a>(
             bound: core::ops::Bound::Included(&[]),
         },
         crate::file::packed::tests::BUDGET,
-        Arc::clone(&store.core().cache),
-        Arc::clone(&store.core().checked),
+        Arc::clone(&store.core().shared.cache),
+        Arc::clone(&store.core().shared.checked),
     )
 }
 
@@ -82,9 +83,9 @@ fn key(entry: u8) -> RegionKey {
 
 /// A packed file over (1, 7) of two storage regions and an empty one, and their rows.
 fn write(store: &Store) -> (Vec<u8>, Vec<Vec<Row>>) {
-    let mut output = tempfile::tempfile_in(&store.core().directory).unwrap();
+    let mut output = tempfile::tempfile_in(&store.core().shared.directory).unwrap();
     let mut writer = Packed::try_new(
-        &store.core().directory,
+        &store.core().shared.directory,
         crate::file::packed::tests::BINDING,
         Domain { first: 1, last: 7 },
         crate::file::packed::tests::BUDGET,
@@ -112,16 +113,16 @@ fn write(store: &Store) -> (Vec<u8>, Vec<Vec<Row>>) {
 /// Keeps `bytes` in the store's directory under their identity, with their directory checked.
 fn kept(store: &Store, bytes: &[u8], binding: &[u8]) -> (Claim, Arc<Identity>) {
     let claim = claim(bytes);
-    std::fs::write(store.core().directory.join(claim.file.name()), bytes).unwrap();
-    let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
-    store.core().checked.lock().insert(&claim.file.hash());
+    std::fs::write(store.core().shared.directory.join(claim.file.name()), bytes).unwrap();
+    let input = std::fs::File::open(store.core().shared.directory.join(claim.file.name())).unwrap();
+    store.core().shared.checked.lock().insert(&claim.file.hash());
     Directory::check(
         &input,
         claim.file,
         claim.footer_crc,
         binding,
         crate::file::packed::tests::BUDGET,
-        &store.core().checked,
+        &store.core().shared.checked,
     )
     .unwrap();
     let _files = store.core().files.write();
@@ -133,9 +134,9 @@ fn kept(store: &Store, bytes: &[u8], binding: &[u8]) -> (Claim, Arc<Identity>) {
 /// A packed file over (1, 7) of 256 empty regions under `binding`, whose directory has more than
 /// one level, and its footer.
 fn wide_directory(store: &Store, binding: &[u8]) -> (Vec<u8>, Footer) {
-    let mut output = tempfile::tempfile_in(&store.core().directory).unwrap();
+    let mut output = tempfile::tempfile_in(&store.core().shared.directory).unwrap();
     let mut writer = Packed::try_new(
-        &store.core().directory,
+        &store.core().shared.directory,
         binding,
         Domain { first: 1, last: 7 },
         crate::file::packed::tests::BUDGET,
@@ -155,7 +156,7 @@ fn wide_directory(store: &Store, binding: &[u8]) -> (Vec<u8>, Footer) {
 /// A packed file over (1, 7) whose two storage regions decode with the file's trained Keys
 /// dictionary, and their rows.
 fn trained(store: &Store) -> (Vec<u8>, Vec<Vec<Row>>) {
-    let mut output = tempfile::tempfile_in(&store.core().directory).unwrap();
+    let mut output = tempfile::tempfile_in(&store.core().shared.directory).unwrap();
     let large = |entry: u8| -> Vec<Row> {
         (0_u32..1_200)
             .map(|key| {
@@ -176,7 +177,7 @@ fn trained(store: &Store) -> (Vec<u8>, Vec<Vec<Row>>) {
     let mut sample =
         |sink: &mut raw::paged::Sink<'_>| sources[0].iter().cloned().try_for_each(&mut *sink);
     let mut writer = Packed::try_new(
-        &store.core().directory,
+        &store.core().shared.directory,
         crate::file::packed::tests::BINDING,
         Domain { first: 1, last: 7 },
         crate::file::packed::tests::BUDGET,
@@ -221,7 +222,7 @@ fn a_file_dictionary_is_prepared_once_per_process() {
             },
             crate::file::packed::tests::BUDGET,
             Arc::clone(cache),
-            Arc::clone(&store.core().checked),
+            Arc::clone(&store.core().shared.checked),
         )
         .unwrap()
         .unwrap();
@@ -237,7 +238,7 @@ fn a_file_dictionary_is_prepared_once_per_process() {
     };
     let mut held = Vec::new();
     for (index, entry) in [1_u8, 1, 1, 2].into_iter().enumerate() {
-        let (reader, opened, binding) = read(&store.core().cache, entry);
+        let (reader, opened, binding) = read(&store.core().shared.cache, entry);
         if index > 0 {
             assert!(
                 opened < binding,
@@ -247,7 +248,7 @@ fn a_file_dictionary_is_prepared_once_per_process() {
         held.push(reader);
     }
     drop(held);
-    drop(read(&store.core().cache, 2));
+    drop(read(&store.core().shared.cache, 2));
     let small = Arc::new(crate::cache::Cache::new(64 << 10));
     for entry in [1_u8, 1, 2] {
         drop(read(&small, entry));
@@ -382,15 +383,16 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         (b"wrong binding".as_slice(), claim.footer_crc),
         (crate::file::packed::tests::BINDING, claim.footer_crc ^ 1),
     ] {
-        store.core().checked.lock().remove(&claim.file.hash());
-        let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
+        store.core().shared.checked.lock().remove(&claim.file.hash());
+        let input =
+            std::fs::File::open(store.core().shared.directory.join(claim.file.name())).unwrap();
         let error = Directory::check(
             &input,
             claim.file,
             crc,
             binding,
             crate::file::packed::tests::BUDGET,
-            &store.core().checked,
+            &store.core().shared.checked,
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Damaged);
@@ -398,21 +400,24 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
             matches!(error, StoreError::MalformedFile { file } if file == claim.file),
             "{error:?}"
         );
-        assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
+        assert!(
+            store.core().shared.checked.lock().rows().get(&claim.file.hash()).unwrap().damaged()
+        );
     }
     for ((first, last), budget, kind) in [
         ((2, 7), crate::file::packed::tests::BUDGET, crate::ErrorKind::Damaged),
         ((1, 7), crate::file::packed::directory::PACKED_FOOTER - 1, crate::ErrorKind::Exhausted),
     ] {
-        store.core().checked.lock().remove(&claim.file.hash());
-        let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
+        store.core().shared.checked.lock().remove(&claim.file.hash());
+        let input =
+            std::fs::File::open(store.core().shared.directory.join(claim.file.name())).unwrap();
         Directory::check(
             &input,
             claim.file,
             claim.footer_crc,
             crate::file::packed::tests::BINDING,
             crate::file::packed::tests::BUDGET,
-            &store.core().checked,
+            &store.core().shared.checked,
         )
         .unwrap();
         let footer = checked_footer(&store, &claim);
@@ -426,8 +431,8 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
                 bound: core::ops::Bound::Included(&[]),
             },
             budget,
-            Arc::clone(&store.core().cache),
-            Arc::clone(&store.core().checked),
+            Arc::clone(&store.core().shared.cache),
+            Arc::clone(&store.core().shared.checked),
         )
         .err()
         .unwrap();
@@ -437,12 +442,23 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
                 matches!(error, StoreError::MalformedFile { file } if file == claim.file),
                 "{error:?}"
             );
-            assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
+            assert!(
+                store
+                    .core()
+                    .shared
+                    .checked
+                    .lock()
+                    .rows()
+                    .get(&claim.file.hash())
+                    .unwrap()
+                    .damaged()
+            );
         } else {
             assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
             assert!(
                 store
                     .core()
+                    .shared
                     .checked
                     .lock()
                     .rows()
@@ -454,14 +470,14 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
     let mut reader = selected(&store, &identity, &claim, &key(1)).unwrap().unwrap();
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .open(store.core().directory.join(claim.file.name()))
+        .open(store.core().shared.directory.join(claim.file.name()))
         .unwrap();
     let _ = file.seek(SeekFrom::Start(crate::file::packed::tests::BINDING.len() as u64)).unwrap();
     file.write_all(&[bytes[crate::file::packed::tests::BINDING.len()] ^ 128]).unwrap();
     let error = reader.point_at(b"", 1, |_| Ok(())).unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Damaged);
     assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file), "{error:?}");
-    assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
+    assert!(store.core().shared.checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
 }
 
 #[test]
@@ -494,7 +510,7 @@ fn checked_packed_directory_checks_only_selected_damage() {
     let store = crate::store::tests::open(directory.path(), &[spec::small_genesis()]);
     let (bytes, footer) = wide_directory(&store, crate::file::packed::tests::BINDING);
     let (claim, identity) = kept(&store, &bytes, crate::file::packed::tests::BINDING);
-    let path = store.core().directory.join(claim.file.name());
+    let path = store.core().shared.directory.join(claim.file.name());
     let mut output = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     let first_page = footer.binding.0 + footer.payload;
     let _ = output.seek(SeekFrom::Start(first_page)).unwrap();
@@ -506,7 +522,7 @@ fn checked_packed_directory_checks_only_selected_damage() {
         claim.footer_crc,
         crate::file::packed::tests::BINDING,
         crate::file::packed::tests::BUDGET,
-        &store.core().checked,
+        &store.core().shared.checked,
     )
     .unwrap();
     assert!(
@@ -518,7 +534,16 @@ fn checked_packed_directory_checks_only_selected_damage() {
         selected(&store, &identity, &claim, &crate::file::packed::tests::child(0)).err().unwrap();
     assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file));
     assert!(
-        store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().directory().is_none()
+        store
+            .core()
+            .shared
+            .checked
+            .lock()
+            .rows()
+            .get(&claim.file.hash())
+            .unwrap()
+            .directory()
+            .is_none()
     );
 }
 
@@ -530,7 +555,7 @@ fn packed_directory_facts_require_full_validation() {
     let first_page = (footer.binding.0 + footer.payload) as usize;
     bytes[first_page] ^= 128;
     let claim = claim(&bytes);
-    let path = store.core().directory.join(claim.file.name());
+    let path = store.core().shared.directory.join(claim.file.name());
     std::fs::write(&path, &bytes).unwrap();
     let input = std::fs::File::open(&path).unwrap();
     let error = Directory::check(
@@ -539,12 +564,12 @@ fn packed_directory_facts_require_full_validation() {
         claim.footer_crc,
         crate::file::packed::tests::BINDING,
         crate::file::packed::tests::BUDGET,
-        &store.core().checked,
+        &store.core().shared.checked,
     )
     .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Damaged);
     assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file), "{error:?}");
-    let checked = store.core().checked.lock();
+    let checked = store.core().shared.checked.lock();
     let facts = checked.rows().get(&claim.file.hash()).unwrap();
     assert!(facts.damaged());
     assert!(facts.directory().is_none());
@@ -561,8 +586,8 @@ fn packed_binding_is_one_charged_span() {
         .unwrap()
         .unwrap();
     assert_eq!(reader.reads().span_requests, u64::from(footer.height));
-    store.core().checked.lock().remove(&claim.file.hash());
-    let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
+    store.core().shared.checked.lock().remove(&claim.file.hash());
+    let input = std::fs::File::open(store.core().shared.directory.join(claim.file.name())).unwrap();
     let error = Directory::declared(
         &input,
         &claim.file,

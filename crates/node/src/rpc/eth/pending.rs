@@ -5,9 +5,12 @@ use frame_decode::constants::ConstantTypeInfo as _;
 use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_transaction_pool_api::InPoolTransaction as _;
-use shukuzo_core::block::Header;
+use shukuzo_core::block::{Block, Header};
+use sp_api::{Core, RuntimeApiInfo};
+use sp_consensus_aura::AuraApi;
+use sp_consensus_aura::sr25519::AuthorityId;
 use sp_consensus_babe::digests::{CompatibleDigestItem as _, PreDigest, SecondaryPlainPreDigest};
-use sp_consensus_babe::{BabeConfiguration, BabeConfigurationV1, Slot, SlotDuration};
+use sp_consensus_babe::{BabeApi, BabeConfiguration, BabeConfigurationV1, Slot, SlotDuration};
 use sp_inherents::{InherentData, InherentDataProvider as _};
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
@@ -40,7 +43,10 @@ pub(crate) fn apply(
         .is_some()
     {
         ExtrinsicInclusionMode::AllExtrinsics
-    } else if state.api(b"Core").is_some_and(|version| version >= CORE_WITH_INCLUSION_MODE) {
+    } else if state
+        .api(<dyn Core<Block> as RuntimeApiInfo>::ID)
+        .is_some_and(|version| version >= CORE_WITH_INCLUSION_MODE)
+    {
         state.execute("Core_initialize_block", &header)?
     } else {
         state.execute::<()>("Core_initialize_block", &header)?;
@@ -115,7 +121,7 @@ pub(crate) fn timing(
 ) -> Result<Timing, RpcError> {
     let babe = engines::is_babe_digest(parent_header);
     let duration = if babe {
-        match state.api(b"BabeApi") {
+        match state.api(<dyn BabeApi<Block> as RuntimeApiInfo>::ID) {
             Some(1) => {
                 state.execute::<BabeConfigurationV1>("BabeApi_configuration", &[])?.slot_duration
             }
@@ -124,7 +130,7 @@ pub(crate) fn timing(
             }
             None => return Err(RpcError::from(EthError::PendingState)),
         }
-    } else if state.api(b"AuraApi").is_some() {
+    } else if state.api(<dyn AuraApi<Block, AuthorityId> as RuntimeApiInfo>::ID).is_some() {
         state.execute::<u64>("AuraApi_slot_duration", &[])?
     } else {
         return Err(RpcError::from(EthError::PendingState));

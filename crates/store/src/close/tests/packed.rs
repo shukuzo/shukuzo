@@ -33,11 +33,11 @@ impl Disturbed {
         let saved = Arc::clone(&original);
         let replaced = Arc::clone(&replacements);
         let observed = Arc::clone(store);
-        let pending = store.core().directory.join("pending");
+        let pending = store.core().shared.directory.join("pending");
         let observing = crate::sync::testing::observe(
-            &store.core().directory,
+            &store.core().shared.directory,
             Arc::new(move |_, path, _| {
-                let directory = observed.core().directory.as_path();
+                let directory = observed.core().shared.directory.as_path();
                 if path.starts_with(&pending)
                     && path != pending
                     && replaced
@@ -253,10 +253,10 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     let observe =
         |store: &crate::Store,
          directories: &Arc<parking_lot::Mutex<BTreeSet<std::ffi::OsString>>>| {
-            let pending = store.core().directory.join("pending");
+            let pending = store.core().shared.directory.join("pending");
             let directories = Arc::clone(directories);
             crate::sync::testing::observe(
-                &store.core().directory,
+                &store.core().shared.directory,
                 Arc::new(move |_, path, _| {
                     if path.parent() == Some(pending.as_path()) {
                         for entry in std::fs::read_dir(&pending).unwrap() {
@@ -360,7 +360,8 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
         let published = replayed.core().published.load_full();
         let record = published.published.catalogue.get(&(merkle.clone(), from)).unwrap();
         let bytes =
-            std::fs::read(replayed.core().directory.join(record.record().file.name())).unwrap();
+            std::fs::read(replayed.core().shared.directory.join(record.record().file.name()))
+                .unwrap();
         let (_, _, rows) = crate::close::tests::selected_native(&bytes, Some((&merkle, from)));
         assert_eq!(
             rows.iter()
@@ -434,7 +435,8 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     assert_eq!(synced, physical.len() as u64, "each physical output is synchronized once");
     if matching_snapshots {
         let rows = |store: &crate::Store, key: &(Kind, u32), record: &file::Record| {
-            let bytes = std::fs::read(store.core().directory.join(record.file.name())).unwrap();
+            let bytes =
+                std::fs::read(store.core().shared.directory.join(record.file.name())).unwrap();
             crate::close::tests::selected_native(&bytes, Some((&key.0, key.1))).2
         };
         for (key, actual) in &actual {
@@ -502,8 +504,8 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
         assert!(kinds.values().all(|files| files.len() == 1), "one file of each kind: {kinds:?}");
         for record in actual.values() {
             assert_eq!(
-                std::fs::read(replayed.core().directory.join(record.file.name())).unwrap(),
-                std::fs::read(head.core().directory.join(record.file.name())).unwrap(),
+                std::fs::read(replayed.core().shared.directory.join(record.file.name())).unwrap(),
+                std::fs::read(head.core().shared.directory.join(record.file.name())).unwrap(),
                 "{}",
                 record.file.name()
             );
@@ -535,14 +537,15 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     );
     for record in range_outputs(&actual).values() {
         assert_eq!(
-            std::fs::read(replayed.core().directory.join(record.file.name())).unwrap(),
-            std::fs::read(head.core().directory.join(record.file.name())).unwrap()
+            std::fs::read(replayed.core().shared.directory.join(record.file.name())).unwrap(),
+            std::fs::read(head.core().shared.directory.join(record.file.name())).unwrap()
         );
     }
     let snapshot_rows = |store: &crate::Store, kind: &Kind, record: &file::Record| {
         let budget = crate::store::tests::budget();
         file::read_selected_test(
-            &mut std::fs::File::open(store.core().directory.join(record.file.name())).unwrap(),
+            &mut std::fs::File::open(store.core().shared.directory.join(record.file.name()))
+                .unwrap(),
             store.chain(),
             &budget,
             (kind, last.number),
@@ -586,7 +589,8 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     actual
         .into_iter()
         .map(|(key, record)| {
-            let bytes = std::fs::read(replayed.core().directory.join(record.file.name())).unwrap();
+            let bytes =
+                std::fs::read(replayed.core().shared.directory.join(record.file.name())).unwrap();
             (key, bytes)
         })
         .collect()

@@ -14,6 +14,8 @@ use parity_scale_codec::{Compact, Decode, DecodeAll as _, Encode, Input, Output}
 use sp_consensus_grandpa::{AuthorityId, AuthorityList, LegacyAuthorityList, SessionAuthorityId};
 use sp_core::H256;
 
+pub use crate::finality::tags::DelayKind;
+
 const TAGGED: u32 = 0;
 
 /// The store's fork authorities and signal rows are nonempty. A zero count introduces
@@ -76,40 +78,6 @@ pub(crate) const BABE_EPOCH_CHANGES: &[u8] = b"babe_epoch_changes";
 pub(crate) const BABE_EPOCH_CHANGES_VERSION: &[u8] = b"babe_epoch_changes_version";
 /// The version BABE's epoch changes are encoded under (`babe/src/aux_schema.rs:36`).
 pub(crate) const BABE_EPOCH_CHANGES_CURRENT_VERSION: u32 = 3;
-
-/// `authorities::DelayKind<u32>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DelayKind {
-    /// Enacted when the signalling block's descendant at the delay is finalized.
-    Finalized,
-    /// Enacted when the signalling block's descendant at the delay is imported.
-    Best {
-        /// The block GRANDPA finalizes before the change is enacted.
-        median_last_finalized: u32,
-    },
-}
-
-impl Encode for DelayKind {
-    fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
-        match self {
-            Self::Finalized => 0_u8.encode_to(dest),
-            Self::Best { median_last_finalized } => {
-                1_u8.encode_to(dest);
-                median_last_finalized.encode_to(dest);
-            }
-        }
-    }
-}
-
-impl Decode for DelayKind {
-    fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
-        match u8::decode(input)? {
-            0 => Ok(Self::Finalized),
-            1 => Ok(Self::Best { median_last_finalized: u32::decode(input)? }),
-            _ => Err(parity_scale_codec::Error::from("unknown delay kind")),
-        }
-    }
-}
 
 /// A change with decoded voters.
 pub type PendingChange = PendingChangeOf<AuthorityList>;
@@ -275,6 +243,7 @@ impl Record {
 }
 
 /// The id and authorities of the GRANDPA set `bytes`, an encoded record, states.
+#[cfg(any(test, feature = "testing"))]
 pub fn grandpa_set(bytes: &[u8]) -> Result<(u64, AuthorityList), crate::StoreError> {
     let record = Record::read(bytes)?;
     Ok((record.set_id, record.current_authorities))
@@ -294,6 +263,7 @@ pub fn grandpa_reencoded(bytes: &[u8]) -> Result<Vec<u8>, crate::StoreError> {
 
 /// The record of GRANDPA set `set_id` of `authorities` with no pending change and the earlier
 /// sets' ends `history`, as the store writes it.
+#[cfg(any(test, feature = "testing"))]
 pub fn grandpa(set_id: u64, authorities: AuthorityList, history: Vec<(u64, u32)>) -> Vec<u8> {
     Record {
         current_authorities: authorities,
@@ -313,53 +283,12 @@ pub fn babe_block_weight_key(hash: &H256) -> Vec<u8> {
     (b"block_weight", hash).encode()
 }
 
-/// An epoch as `BabeApi_current_epoch` and `BabeApi_next_epoch` encode it, the SDK's
-/// `sp_consensus_babe::Epoch`, which `sc_consensus_babe::Epoch` encodes unchanged.
-struct Epoch<'bytes>(&'bytes [u8]);
-
-impl Encode for Epoch<'_> {
-    fn size_hint(&self) -> usize {
-        self.0.len()
-    }
-
-    fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
-        dest.write(self.0);
-    }
-}
-
-/// `sc_consensus_epochs::PersistedEpochHeader::Regular`, the slots an epoch spans.
-enum EpochHeader {
-    Regular { start_slot: u64, end_slot: u64 },
-}
-
-impl Encode for EpochHeader {
-    fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
-        let Self::Regular { start_slot, end_slot } = self;
-        1_u8.encode_to(dest);
-        start_slot.encode_to(dest);
-        end_slot.encode_to(dest);
-    }
-}
-
-/// `sc_consensus_epochs::PersistedEpoch::Regular`.
-enum PersistedEpoch<'bytes> {
-    Regular(Epoch<'bytes>),
-}
-
-impl Encode for PersistedEpoch<'_> {
-    fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
-        let Self::Regular(epoch) = self;
-        1_u8.encode_to(dest);
-        epoch.encode_to(dest);
-    }
-}
-
 /// `fork_tree::Node<H256, u32, PersistedEpochHeader>`.
 #[derive(Encode)]
 struct EpochNode {
     hash: H256,
     number: u32,
-    data: EpochHeader,
+    data: crate::finality::tags::EpochHeader,
     children: Vec<Self>,
 }
 
@@ -367,7 +296,7 @@ const _: () = assert!(
     size_of::<EpochNode>()
         == (size_of::<H256>()
             + size_of::<u32>()
-            + size_of::<EpochHeader>()
+            + size_of::<crate::finality::tags::EpochHeader>()
             + size_of::<Vec<EpochNode>>())
         .next_multiple_of(align_of::<EpochNode>()),
     "an epoch node holds its fields and no more than the padding of its alignment",
@@ -377,13 +306,13 @@ const _: () = assert!(
 /// `sc_consensus_babe::Epoch::end_slot` computes it, where `bytes` is one whole
 /// `sp_consensus_babe::Epoch` (`primitives/consensus/babe/src/lib.rs:363-376`: index, start slot,
 /// duration, sr25519 authorities with weights, randomness and `BabeEpochConfiguration`).
-fn slots(bytes: &[u8]) -> Result<EpochHeader, crate::StoreError> {
+fn slots(bytes: &[u8]) -> Result<crate::finality::tags::EpochHeader, crate::StoreError> {
     let epoch = sp_consensus_babe::Epoch::decode_all(&mut &*bytes)?;
     let start_slot = u64::from(epoch.start_slot);
     let Some(end_slot) = start_slot.checked_add(epoch.duration) else {
         return Err(crate::StoreError::SlotOverflow);
     };
-    Ok(EpochHeader::Regular { start_slot, end_slot })
+    Ok(crate::finality::tags::EpochHeader::Regular { start_slot, end_slot })
 }
 
 /// BABE's epoch changes after its state import's reset at block `number` `hash`, child of
@@ -414,8 +343,14 @@ pub(crate) fn babe_epochs(
         None::<u32>,
     );
     let mut persisted = std::collections::BTreeMap::new();
-    let _ = persisted.insert((*parent, below), PersistedEpoch::Regular(Epoch(current)));
-    let _ = persisted.insert((*hash, number), PersistedEpoch::Regular(Epoch(next)));
+    let _ = persisted.insert(
+        (*parent, below),
+        crate::finality::tags::PersistedEpoch::Regular(crate::finality::tags::Epoch::new(current)),
+    );
+    let _ = persisted.insert(
+        (*hash, number),
+        crate::finality::tags::PersistedEpoch::Regular(crate::finality::tags::Epoch::new(next)),
+    );
     Ok((tree, persisted).encode())
 }
 

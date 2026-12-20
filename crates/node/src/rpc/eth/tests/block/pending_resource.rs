@@ -214,7 +214,7 @@ fn pending_module(simulation: &Simulation, timestamp: fn() -> u64) -> RpcModule<
         shield: Arc::clone(&simulation.shield),
         timestamp,
     });
-    let mut module = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
+    let mut module = tests::reads(&simulation);
     module
         .merge(crate::rpc::eth::read::stored(simulation, crate::rpc::tests::clock).unwrap())
         .unwrap();

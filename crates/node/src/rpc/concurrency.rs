@@ -40,15 +40,17 @@ impl Connection {
         Self { calls: Arc::new(Semaphore::new(calls)), pool, paused: None }
     }
 
+    pub(crate) fn of(extensions: &Extensions) -> &Self {
+        extensions.get().expect("dispatch installs the connection")
+    }
+
     pub(crate) async fn ready(&self) {
         let Some(paused) = self.live_pause() else { return };
         if !*paused.borrow() {
             return;
         }
         let mut paused = paused.clone();
-        match paused.wait_for(|full| !*full).await {
-            Ok(_) | Err(_) => {}
-        }
+        drop(paused.wait_for(|full| !*full).await);
     }
 
     pub(crate) async fn slot(&self) -> OwnedSemaphorePermit {
@@ -60,21 +62,12 @@ impl Connection {
     pub(crate) async fn acquire(&self) -> Permits {
         // Bound: retry after each full-output pause until a slot and pool permit are acquired.
         loop {
-            if let Some(permits) = self.acquire_unpaused().await {
-                return permits;
-            }
             self.ready().await;
+            let call = self.slot().await;
+            if let Some(work) = self.take_pool().await {
+                return Arc::new((Some(call), work));
+            }
         }
-    }
-
-    /// Like `acquire`, returning `None` on full output so a memo producer can abandon its election.
-    pub(crate) async fn acquire_unpaused(&self) -> Option<Permits> {
-        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
-            return None;
-        }
-        let call = self.slot().await;
-        let work = self.take_pool().await?;
-        Some(Arc::new((Some(call), work)))
     }
 
     /// Acquires a connection slot, an off-chain runtime slot, and serving-pool weight in order,

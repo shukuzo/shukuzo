@@ -159,8 +159,15 @@ impl Admission {
         chain: crate::chain::Request,
         resources: crate::Resources,
     ) -> Result<Arc<crate::Store>, StoreError> {
-        let share = store::MERGE_DESCRIPTORS;
-        crate::Store::accepted(self, chain, resources, None, share)?.open()
+        crate::Store::accepted(
+            self,
+            chain,
+            resources,
+            crate::pruning::Request::default(),
+            None,
+            None,
+        )?
+        .open()
     }
 
     /// Accepts the inputs of a creating open of the admitted store and its resources, making and
@@ -174,9 +181,7 @@ impl Admission {
         registry: Option<&'open substrate_prometheus_endpoint::Registry>,
         randomness: &'open crate::Randomness,
     ) -> Result<crate::Accepted<'open>, StoreError> {
-        let creating = store::Creating { pruning, registry, randomness };
-        let share = store::MERGE_DESCRIPTORS;
-        crate::Store::accepted(self, chain, resources, Some(&creating), share)
+        crate::Store::accepted(self, chain, resources, pruning, registry, Some(randomness))
     }
 
     pub(crate) fn create_directory(
@@ -261,8 +266,7 @@ fn entry_metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {
 /// Synchronizes the parent of the store directory `directory`, which names it.
 fn synced_parent(directory: &Path, writes: &crate::metrics::Writes) {
     if let Some(parent) = directory.parent() {
-        crate::sync::directory(writes.effects, parent);
-        writes.directory_syncs.inc();
+        store::sync_directory(writes, parent);
     }
 }
 

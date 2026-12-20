@@ -2254,7 +2254,7 @@ fn array_indexes_drop_with_readers_after_cache_eviction() {
     let bytes = Arc::downgrade(&arrays.bytes);
     let offsets = Arc::downgrade(&arrays.offsets);
     drop(reader);
-    store.core().cache.clear();
+    store.core().shared.cache.clear();
     assert_eq!(
         (
             bytes.upgrade().map(|bytes| bytes.len()),

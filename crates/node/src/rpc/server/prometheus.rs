@@ -143,8 +143,7 @@ async fn drive<Connection: Future<Output = Result<(), BoxError>>>(
     }
 }
 
-/// Serves Prometheus metrics over an inherited listener, merging remote node exposition gathered
-/// via `MetricsGather` with the serving process's local `registry`.
+/// Serves the node's metrics followed by the serving process's local registry.
 pub async fn serve_remote(
     listener: std::net::TcpListener,
     registry: Registry,

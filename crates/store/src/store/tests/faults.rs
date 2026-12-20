@@ -566,7 +566,7 @@ fn record(
 /// Each file the files table of `store` references holds the bytes of its identity.
 fn intact(store: &Store, seed: u64) {
     for (_, file::Record { file, range: _, crc: _, writes: _ }) in rows(store) {
-        let bytes = fs::read(store.core.directory.join(file.name()));
+        let bytes = fs::read(store.core.shared.directory.join(file.name()));
         assert!(
             bytes.is_ok_and(
                 |bytes| File::import(&mut bytes.as_slice()).is_ok_and(|read| read == file)
@@ -651,7 +651,7 @@ impl Reference {
         assert!(!files.is_empty(), "native recovery retains immutable files");
         let ((kind, from), file::Record { file, range: _, crc: _, writes: _ }) =
             &files[random.within(0..=files.len() as u64 - 1) as usize];
-        let damaged = store.core.directory.join(file.name());
+        let damaged = store.core.shared.directory.join(file.name());
         let length = fs::metadata(&damaged).unwrap().len();
         drop(store);
         damage_footer(&damaged, length, &mut random);
@@ -713,7 +713,7 @@ impl Reference {
 
         let (kind, from, bytes) = &written[random.within(0..=written.len() as u64 - 1) as usize];
         let file = File::import(&mut bytes.as_slice()).unwrap();
-        let damaged = receiver.core.directory.join(file.name());
+        let damaged = receiver.core.shared.directory.join(file.name());
         drop(receiver);
         let receiver = open(recovery, path).unwrap();
         damage_footer(&damaged, bytes.len() as u64, &mut random);

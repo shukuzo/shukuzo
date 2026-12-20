@@ -20,6 +20,15 @@ pub(crate) struct Prices {
     charges_tip: bool,
 }
 
+/// Legacy and access-list transactions report their bid even when the runtime discards tips.
+pub(crate) fn fixed(transaction: &TransactionV3) -> Option<U256> {
+    match transaction {
+        TransactionV3::Legacy(bid) => Some(bid.gas_price),
+        TransactionV3::EIP2930(bid) => Some(bid.gas_price),
+        TransactionV3::EIP1559(_) | TransactionV3::EIP7702(_) => None,
+    }
+}
+
 impl Prices {
     pub(crate) fn new(base: &U256, spec: u32) -> Self {
         Self { base: *base, charges_tip: spec <= LAST_TIP_SPEC }
@@ -84,8 +93,7 @@ pub(crate) async fn producing(
                 .runtime_version(parent)
                 .map_err(error)
                 .map_err(unavailable)?;
-            if version.api_version(&sp_core::hashing::blake2_64(b"EthereumRuntimeRPCApi")).is_none()
-            {
+            if version.api_version(&crate::rpc::eth::API).is_none() {
                 return Err(unavailable(RpcError::from(EthError::Internal(
                     "Ethereum runtime API is unavailable",
                 ))));

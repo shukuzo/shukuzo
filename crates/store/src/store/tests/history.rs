@@ -375,14 +375,14 @@ fn closing_completes_beside_backfill_and_import() {
     let released = Mutex::new(released);
     let observed = core::sync::atomic::AtomicBool::new(false);
     let writer = Arc::clone(&store);
-    let path = store.core().directory.join("store.redb");
+    let path = store.core().shared.directory.join("store.redb");
     let observer: crate::sync::testing::Observer = Arc::new(move |_, syncing, _| {
         if syncing == path && !observed.swap(true, core::sync::atomic::Ordering::SeqCst) {
             entered.send(writer.closing().try_lock().is_none()).unwrap();
             released.lock().recv_timeout(timeout).unwrap();
         }
     });
-    let observing = crate::sync::testing::observe(&store.core().directory, observer);
+    let observing = crate::sync::testing::observe(&store.core().shared.directory, observer);
     let ancestors = headers[..3].iter().rev().map(|header| (header.clone(), Vec::new())).collect();
     let (backfilled, backfill) = mpsc::sync_channel(1);
     let writer = Arc::clone(&store);

@@ -58,7 +58,7 @@ pub(crate) fn authority_set_at(
 /// `authorities` with its finalized head at `header`, where a fixture places the head without
 /// folding the chain to it.
 pub(crate) fn finalized_at(mut authorities: AuthoritySet, header: &Header) -> AuthoritySet {
-    let finalized = Finalized::retained(header, &header.hash(), None, None).unwrap();
+    let finalized = Finalized::retained(header, &header.hash(), None);
     authorities.head = crate::finality::Head::Finalized(finalized);
     authorities
 }
@@ -207,7 +207,7 @@ fn selected_header_rows_keep_checks() {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
         let claim = crate::file::testing::write_test_claim(
             output.as_file_mut(),
             directory.path(),
@@ -221,7 +221,7 @@ fn selected_header_rows_keep_checks() {
             BYTES,
         )
         .unwrap();
-        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
         let pin = crate::pin::open_row(
             store.core(),
             &H256::zero(),
@@ -761,15 +761,7 @@ fn hard_fork_block_schedules_change() {
                 finalized.push(authorities.advance(&headers[..1], None).unwrap().unwrap());
                 assert_eq!(authorities.set_id(), 0);
                 assert!(authorities.advance(&headers[1..2], None).unwrap().is_none());
-                finalized.push(
-                    Finalized::retained(
-                        header(2),
-                        &header(2).hash(),
-                        None,
-                        Some(&crate::store::tests::budget()),
-                    )
-                    .unwrap(),
-                );
+                finalized.push(Finalized::retained(header(2), &header(2).hash(), None));
             }
             let start = if forks.len() == 2 { 1 } else { 2 };
             let adopted = authorities.advance(&headers[start..3], None).unwrap().unwrap();
@@ -797,15 +789,7 @@ fn hard_fork_block_schedules_change() {
                     .unwrap();
                 assert_eq!(authorities.set_id(), 6);
                 for header in &path[..path.len() - 1] {
-                    finalized.push(
-                        Finalized::retained(
-                            header,
-                            &header.hash(),
-                            None,
-                            Some(&crate::store::tests::budget()),
-                        )
-                        .unwrap(),
-                    );
+                    finalized.push(Finalized::retained(header, &header.hash(), None));
                 }
                 finalized.push(last);
             }
@@ -1296,59 +1280,6 @@ fn configured_chain_inputs_update_on_changed_reopen() {
     assert_ne!(row(&store), configured);
 }
 
-#[test]
-fn publishing_finality_releases_the_proof_budget() {
-    let (forks, states) = history(4095);
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &forks);
-    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(512 << 20).unwrap());
-    let available = budget.remaining();
-    let receive_budget = Arc::downgrade(&budget);
-    let mut authorities = authority_set(&forks).unwrap();
-    let proof =
-        justified(states[0].header(), &sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]), 0);
-    let verified = authorities
-        .advance(core::slice::from_ref(states[0].header()), Some(&proof))
-        .unwrap()
-        .unwrap();
-    let finalized = Finalized::retained(
-        verified.header(),
-        &verified.hash(),
-        verified.justification(),
-        Some(&budget),
-    )
-    .unwrap();
-    assert_eq!(finalized.justification(), Some(proof.as_slice()));
-    let remaining = budget.remaining();
-    assert!(remaining < available);
-    let received = Arc::downgrade(&finalized.0);
-    let cloned = finalized.clone();
-    let cloned_set = authorities.clone();
-    assert_eq!(budget.remaining(), remaining);
-    bootstrap(&store, core::slice::from_ref(&finalized), 0);
-    let published = store.authority_set();
-    assert!(published.head().unwrap().0.charge.budget().is_none());
-    drop((cloned, cloned_set, finalized, authorities));
-    assert!(received.upgrade().is_none());
-    assert_eq!(budget.remaining(), available);
-    drop(budget);
-    assert!(receive_budget.upgrade().is_none());
-    assert_eq!(published.head().unwrap().header(), states[0].header());
-    assert_eq!(published.head().unwrap().justification(), Some(proof.as_slice()));
-    let selected = store
-        .finalized(Some(&sp_runtime::generic::BlockId::Number(states[0].header().number)))
-        .unwrap()
-        .unwrap();
-    assert!(Arc::ptr_eq(&selected.0, &published.head().unwrap().0));
-    let owner = Arc::downgrade(&selected.0);
-    let cloned = selected.clone();
-    drop(selected);
-    drop((published, store));
-    assert!(owner.upgrade().is_some());
-    drop(cloned);
-    assert!(owner.upgrade().is_none());
-}
-
 /// A short proof cannot allocate its claimed precommit vector, and refusal leaves the fold unchanged.
 #[test]
 fn truncated_justification_allocations_are_independent_of_claimed_count() {
@@ -1423,7 +1354,7 @@ fn stored_forks_and_signals_preserve_classical_bytes_and_tag_rotated_keys() {
     let write = db.begin_write().unwrap();
     crate::finality::record_signals(&write, &header).unwrap();
     assert!(write.open_table(crate::finality::SIGNALS).unwrap().is_empty().unwrap());
-    let _ = AuthoritySet::try_new(&[]).unwrap_err();
+    let _ = AuthoritySet::with_checkpoint(&[], None).unwrap_err();
     assert!(write.open_table(crate::store::CHAIN).unwrap().get(0).unwrap().is_none());
     write.commit().unwrap();
     for tagged in [false, true] {
@@ -1657,55 +1588,6 @@ fn decoded_parts_select_the_first_grandpa_proof_the_read_holds() {
     bytes.push(0);
     let error = crate::finality::decoded_parts(&encoded, 4, Some(&bytes), &mut admit).unwrap_err();
     assert!(matches!(error, StoreError::Decode(_)), "{error:?}");
-}
-
-#[test]
-fn parent_retains_only_owned_header_bytes() {
-    let budget = crate::store::tests::budget();
-    let make_header = || {
-        let mut bytes = Vec::with_capacity(2048);
-        bytes.resize(1024, 3);
-        let payload = bytes.capacity();
-        let mut logs = Vec::with_capacity(3);
-        logs.push(DigestItem::Other(bytes));
-        let retained = payload + logs.capacity() * size_of::<DigestItem>();
-        (
-            Header {
-                number: 1,
-                parent_hash: H256::zero(),
-                state_root: H256::zero(),
-                extrinsics_root: H256::zero(),
-                digest: Digest { logs },
-            },
-            retained,
-        )
-    };
-    let (header, retained) = make_header();
-    let child = Header {
-        number: 2,
-        parent_hash: header.hash(),
-        digest: Digest::default(),
-        ..header.clone()
-    };
-    let finalized = Finalized::retained(&child, &child.hash(), None, Some(&budget)).unwrap();
-    let remaining = budget.remaining();
-    let expected =
-        retained + size_of::<crate::finality::FinalizedHeader>() + 2 * size_of::<usize>();
-    let peak = expected + header.encoded_size();
-    let held = budget.charge(remaining - (peak - 1)).unwrap();
-    let error = finalized.parent(header).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    assert_eq!(budget.remaining(), peak - 1);
-    drop(held);
-    assert_eq!(budget.remaining(), remaining);
-
-    let (header, _) = make_header();
-    let parent = finalized.parent(header).unwrap();
-    assert_eq!(remaining - budget.remaining(), expected);
-    drop(parent);
-    assert_eq!(budget.remaining(), remaining);
-    drop(finalized);
-    assert_eq!(budget.remaining(), budget.limit());
 }
 
 fn closed_headers() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Vec<Finalized>) {
@@ -1976,7 +1858,7 @@ fn forced_recovery_discards_pending_changes_and_crosses_the_ordinary_checkpoint(
         signing.previous = Some((0, 2));
         let mut changes = Vec::new();
         for header in &headers {
-            let block = Finalized::retained(header, &header.hash(), None, None).unwrap();
+            let block = Finalized::retained(header, &header.hash(), None);
             if live {
                 changes.extend(fold.follow(header, None, &signing).unwrap().1);
             } else if header.number < 5 {
@@ -1985,9 +1867,7 @@ fn forced_recovery_discards_pending_changes_and_crosses_the_ordinary_checkpoint(
                 changes.extend(fold.replay(block, None, recovery).unwrap().1);
             } else {
                 let proof = justification::justification(header, &keys[2..], 1, 1);
-                let block =
-                    Finalized::retained(header, &header.hash(), Some(&proof.encode()), None)
-                        .unwrap();
+                let block = Finalized::retained(header, &header.hash(), Some(&proof.encode()));
                 let checked = fold.append(&block).unwrap();
                 assert_eq!(checked.justification(), Some(justification::encode(proof).as_slice()));
             }
@@ -2206,7 +2086,7 @@ fn proofless_checkpoint_waits_after_six_enactments() {
     assert!(fold.advance(&headers[6..], None).unwrap().is_none());
     assert_eq!(fold.head(), before.as_ref());
     assert_eq!(fold.set_id(), 5);
-    assert_eq!(fold.verifying(6), 5);
+    assert_eq!(fold.verifying(6).0, 5);
     assert!(!fold.adopts(6));
 }
 
@@ -2227,7 +2107,7 @@ fn proofless_checkpoint_does_not_adopt() {
     let _ = fold.advance(&headers[..1], None).unwrap().unwrap();
     assert!(fold.advance(&headers[2..], None).unwrap().is_none());
     assert_eq!(fold.head().unwrap().header().number, 1);
-    assert_eq!(fold.verifying(3), 1);
+    assert_eq!(fold.verifying(3).0, 1);
 }
 
 #[test]
@@ -2520,9 +2400,7 @@ fn window_bootstrap_folds_the_warp_fragments_at_or_below_its_block() {
 
     let mut ascending = store.chain().authority_set();
     for header in &headers[..=3] {
-        let _ = ascending
-            .append(&Finalized::retained(header, &header.hash(), None, None).unwrap())
-            .unwrap();
+        let _ = ascending.append(&Finalized::retained(header, &header.hash(), None)).unwrap();
     }
     let folded = store.authority_set();
     assert_eq!(folded.set_id(), 1);

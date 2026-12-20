@@ -113,7 +113,7 @@ fn install(
     output.rewind().unwrap();
     let mut bytes = Vec::new();
     let _ = output.read_to_end(&mut bytes).unwrap();
-    fs::write(store.core().directory.join(claim.file.name()), bytes).unwrap();
+    fs::write(store.core().shared.directory.join(claim.file.name()), bytes).unwrap();
     let from = *range.blocks().start();
     let record = crate::file::Record {
         file: claim.file,

@@ -38,26 +38,30 @@ pub(crate) struct Key {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Output<'response> {
+    /// In-process SDK calls have no socket or transport response limit.
+    Direct,
     Json(&'response Response),
     Scale(&'response Response),
     Subscription(&'response Subscription),
 }
 
 impl<'response> Output<'response> {
-    const fn connection(self) -> Option<&'response concurrency::Connection> {
-        match self {
-            Self::Json(response) | Self::Scale(response) => Some(response.connection()),
-            Self::Subscription(_) => None,
-        }
-    }
-
-    fn admit(self, serialized: usize) -> Result<(), Failure> {
+    pub(crate) fn admit(self, answer: &[u8]) -> Result<(), Failure> {
+        // reason: `0x` and two digits a byte, quoted.
+        let serialized = answer.len().saturating_mul(2).saturating_add(4);
         match self {
             Self::Json(response) if !response.fits(serialized) => {
                 Err(Failure::Exceeded { maximum: response.maximum() })
             }
             // reason: a SCALE adapter determines its JSON size only after decoding.
-            Self::Json(_) | Self::Scale(_) | Self::Subscription(_) => Ok(()),
+            Self::Direct | Self::Json(_) | Self::Scale(_) | Self::Subscription(_) => Ok(()),
+        }
+    }
+
+    const fn connection(self) -> Option<&'response concurrency::Connection> {
+        match self {
+            Self::Json(response) | Self::Scale(response) => Some(response.connection()),
+            Self::Direct | Self::Subscription(_) => None,
         }
     }
 }
@@ -400,24 +404,26 @@ impl Memo {
     pub(crate) fn answer<
         Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
         Prepare: FnOnce() -> Execute + Send,
+        Verify: Future<Output = Result<(), Failure>> + Send,
     >(
         self: &Arc<Self>,
         key: Key,
-        response: Option<Output<'_>>,
+        response: Output<'_>,
+        verify: Verify,
         prepare: Prepare,
     ) -> impl Future<Output = Result<bytes::Bytes, Failure>> + Send {
         let mut entries = self.entries.lock();
         if let Some(answer) = entries.kept(&key) {
             drop(entries);
-            return Either::Left(core::future::ready(admit(response, &answer).map(|()| answer)));
+            return Either::Left(async move {
+                verify.await?;
+                response.admit(&answer)?;
+                Ok(answer)
+            });
         }
         let key = Arc::new(key);
         let entry = self.waiting(&mut entries, &key);
-        Either::Right(self.answer_waiting(key, entry, response, prepare))
-    }
-
-    pub(crate) fn contains(&self, key: &Key) -> bool {
-        self.entries.lock().kept(key).is_some()
+        Either::Right(self.answer_waiting(key, entry, response, verify, prepare))
     }
 
     pub(crate) fn serving(&self) -> &Arc<Semaphore> {
@@ -438,11 +444,13 @@ impl Memo {
     async fn answer_waiting<
         Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
         Prepare: FnOnce() -> Execute + Send,
+        Verify: Future<Output = Result<(), Failure>> + Send,
     >(
         self: &Arc<Self>,
         key: Arc<Key>,
         mut entry: Entry,
-        response: Option<Output<'_>>,
+        response: Output<'_>,
+        verify: Verify,
         prepare: Prepare,
     ) -> Result<bytes::Bytes, Failure> {
         let mut prepare = Some(prepare);
@@ -450,7 +458,8 @@ impl Memo {
         loop {
             let (receiver, producer) = match entry {
                 Entry::Kept(answer) => {
-                    admit(response, &answer)?;
+                    verify.await?;
+                    response.admit(&answer)?;
                     return Ok(answer);
                 }
                 Entry::Waiting { receiver, producer } => (receiver, producer),
@@ -458,20 +467,20 @@ impl Memo {
             let queued = self.produce(producer, response, &mut prepare).await;
             let retry_refused = match wait(receiver, queued, response).await {
                 Ok(Some(answer)) => {
-                    if let Some(connection) = response.and_then(Output::connection) {
+                    if let Some(connection) = response.connection() {
                         connection.ready().await;
                     }
                     return Ok(answer);
                 }
                 Ok(None) => false,
                 // reason: another connection's producer can refuse before starting.
-                Err(Failure::Busy) if matches!(response, Some(Output::Subscription(_))) => true,
+                Err(Failure::Busy) if matches!(response, Output::Subscription(_)) => true,
                 Err(error) => return Err(error),
             };
             if retry_refused {
                 tokio::task::consume_budget().await;
             }
-            if let Some(connection) = response.and_then(Output::connection) {
+            if let Some(connection) = response.connection() {
                 connection.ready().await;
             }
             entry = self.enter(&key);
@@ -506,21 +515,21 @@ impl Memo {
     >(
         &self,
         producer: Option<Running>,
-        response: Option<Output<'_>>,
+        response: Output<'_>,
         prepare: &mut Option<Prepare>,
     ) -> Option<Queued> {
         let mut running = producer?;
         let permits = match response {
-            Some(Output::Json(response) | Output::Scale(response)) => {
+            Output::Json(response) | Output::Scale(response) => {
                 response.connection().acquire_runtime_unpaused(&self.runtime).await?
             }
-            Some(Output::Subscription(subscription)) => self.admit_subscription(subscription).await,
-            None => match tokio::time::timeout(concurrency::TARGET, async {
-                let runtime = concurrency::owned_permit(&self.runtime).await;
-                let permit = concurrency::owned_permit(&self.pool).await;
-                (runtime, Arc::new((None, permit)))
-            })
-            .await
+            Output::Subscription(subscription) => {
+                let since = Instant::now();
+                let permits = self.acquire().await;
+                subscription.exclude_wait(since.elapsed());
+                permits
+            }
+            Output::Direct => match tokio::time::timeout(concurrency::TARGET, self.acquire()).await
             {
                 Ok(permits) => permits,
                 Err(_) => {
@@ -580,14 +589,10 @@ impl Memo {
         }));
         Some(queued)
     }
-    async fn admit_subscription(
-        &self,
-        subscription: &Subscription,
-    ) -> (OwnedSemaphorePermit, Permits) {
-        let since = Instant::now();
+
+    async fn acquire(&self) -> (OwnedSemaphorePermit, Permits) {
         let runtime = concurrency::owned_permit(&self.runtime).await;
         let permit = concurrency::owned_permit(&self.pool).await;
-        subscription.exclude_wait(since.elapsed());
         (runtime, Arc::new((None, permit)))
     }
 }
@@ -605,12 +610,6 @@ fn counts_as_execution(executed: &Result<bytes::Bytes, Box<sp_blockchain::Error>
         )
 }
 
-fn admit(response: Option<Output<'_>>, answer: &bytes::Bytes) -> Result<(), Failure> {
-    let Some(output) = response else { return Ok(()) };
-    // reason: `0x` and two digits a byte, quoted.
-    output.admit(answer.len().saturating_mul(2).saturating_add(4))
-}
-
 /// The answer of the running producer, or `None` when it was abandoned and the call must elect again.
 #[expect(
     clippy::disallowed_methods,
@@ -619,15 +618,15 @@ fn admit(response: Option<Output<'_>>, answer: &bytes::Bytes) -> Result<(), Fail
 async fn wait(
     mut receiver: watch::Receiver<Publication>,
     queued: Option<Queued>,
-    response: Option<Output<'_>>,
+    response: Output<'_>,
 ) -> Result<Option<bytes::Bytes>, Failure> {
-    let since = matches!(response, Some(Output::Subscription(_))).then(Instant::now);
+    let since = matches!(response, Output::Subscription(_)).then(Instant::now);
     // Bound: the producer publishes an answer or abandonment before its sender drops.
     loop {
         let outcome = {
             let publication = receiver.borrow_and_update();
             if !matches!(publication.outcome, Outcome::Pending)
-                && let Some(Output::Subscription(subscription)) = response
+                && let Output::Subscription(subscription) = response
                 && let (Some(since), Some(ended)) = (since, publication.admission_ended)
             {
                 subscription.exclude_wait(ended.saturating_duration_since(since));
@@ -649,7 +648,7 @@ async fn wait(
             Outcome::Answer(answer) => {
                 drop(queued);
                 let answer = answer?;
-                admit(response, &answer)?;
+                response.admit(&answer)?;
                 return Ok(Some(answer));
             }
         }
@@ -668,16 +667,19 @@ pub(crate) enum Failure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use core::sync::atomic::Ordering;
+    use core::time::Duration;
     use std::sync::Arc;
 
     use futures::FutureExt as _;
     use jsonrpsee::core::server::{MethodResponse, ResponsePayload};
-    use jsonrpsee::types::Id;
+    use jsonrpsee::types::{ErrorObjectOwned, Id};
     use parity_scale_codec::{DecodeAll as _, Encode as _};
-    use shukuzo_test_utils::allocations;
+    use shukuzo_test_utils::{allocations, wait};
     use sp_core::{H256, U256};
+    use substrate_prometheus_endpoint::Registry;
+    use tokio::sync::oneshot;
 
     use crate::rpc::answer::tests::response;
     use crate::rpc::memo::{self, Failure, Key, Memo, Output, serialize_hex};
@@ -690,10 +692,10 @@ mod tests {
         >(
             self: &Arc<Self>,
             key: Key,
-            response: Option<Output<'_>>,
+            response: Output<'_>,
             execute: F,
         ) -> Result<bytes::Bytes, Failure> {
-            self.answer(key, response, || execute).await
+            self.answer(key, response, async { Ok(()) }, || execute).await
         }
 
         pub(crate) fn resident_bytes(&self) -> usize {
@@ -733,10 +735,14 @@ mod tests {
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
-        let key = || Key { block: H256::zero(), method: "panic".to_owned(), arguments: Vec::new() };
+        let key = || key("panic");
         // reason: answer selects the producer and registers the other waiter before either polls.
-        let producer = memo.answer(key(), None, || |_| panic!("the blocking producer panicked"));
-        let waiter = memo.answer(key(), None, || |_| panic!("an existing producer was bypassed"));
+        let producer = memo.answer(key(), Output::Direct, async { Ok(()) }, || {
+            |_| panic!("the blocking producer panicked")
+        });
+        let waiter = memo.answer(key(), Output::Direct, async { Ok(()) }, || {
+            |_| panic!("an existing producer was bypassed")
+        });
         let (producer, waiter) =
             tokio::time::timeout(shukuzo_test_utils::process::PROGRESS, async {
                 tokio::join!(
@@ -749,14 +755,17 @@ mod tests {
         let producer = producer.err().unwrap().downcast::<Arc<tokio::task::JoinError>>().unwrap();
         let waiter = waiter.err().unwrap().downcast::<Arc<tokio::task::JoinError>>().unwrap();
         assert!(producer.is_panic());
+        assert!(producer.to_string().contains("the blocking producer panicked"));
         assert!(Arc::ptr_eq(&producer, &waiter));
 
-        let answer =
-            memo.call(key(), None, |_| Ok(bytes::Bytes::from_static(b"ok"))).await.unwrap();
+        let answer = memo
+            .call(key(), Output::Direct, |_| Ok(bytes::Bytes::from_static(b"ok")))
+            .await
+            .unwrap();
         assert_eq!(answer.as_ref(), b"ok");
     }
 
-    /// A producer without output refuses once the pool stays full for `TARGET`; its follower
+    /// An in-process call refuses once the pool stays full for `TARGET`; its follower
     /// shares the refusal, and a subscription produces the answer itself once weight is free.
     #[tokio::test(start_paused = true)]
     async fn a_subscription_produces_its_answer_when_the_shared_call_is_refused() {
@@ -766,22 +775,24 @@ mod tests {
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
-        let key = || Key { block: H256::zero(), method: "read".to_owned(), arguments: Vec::new() };
+        let key = || key("read");
         let held = Arc::clone(memo.serving()).try_acquire_owned().unwrap();
         let call = response(1 << 20, &Id::Number(1));
-        let refused = memo.answer(key(), None, || |_| panic!("a refused call must never execute"));
+        let refused = memo.answer(key(), Output::Direct, async { Ok(()) }, || {
+            |_| panic!("a refused call must never execute")
+        });
         let produce = async move {
             let refused = refused.await;
             drop(held);
             refused
         };
-        let follow = memo.answer(key(), Some(Output::Scale(&call)), || {
+        let follow = memo.answer(key(), Output::Scale(&call), async { Ok(()) }, || {
             |_| panic!("a call following a refused producer must receive the refusal")
         });
         let subscription =
             crate::rpc::concurrency::Subscription::new(None, Arc::clone(memo.serving()));
         let continue_subscription =
-            memo.answer(key(), Some(Output::Subscription(&subscription)), || {
+            memo.answer(key(), Output::Subscription(&subscription), async { Ok(()) }, || {
                 |_| Ok(bytes::Bytes::from_static(b"ok"))
             });
         let (produce, follow, continued) = tokio::join!(produce, follow, continue_subscription);
@@ -801,17 +812,16 @@ mod tests {
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 shukuzo_store::SeedableRandomState::fixed(),
             ));
-            let key =
-                || Key { block: H256::zero(), method: "count".to_owned(), arguments: Vec::new() };
+            let key = || key("count");
             let cold = memo
-                .call(key(), Some(Output::Scale(&response)), move |_| {
+                .call(key(), Output::Scale(&response), move |_| {
                     Ok(vec![vec![7_u8; length]].encode().into())
                 })
                 .await
                 .unwrap();
             let before = response.budget().remaining();
             let (warm, peak) = allocations::peak(|| {
-                memo.call(key(), Some(Output::Scale(&response)), |_| {
+                memo.call(key(), Output::Scale(&response), |_| {
                     panic!("a retained SCALE result executed again")
                 })
                 .now_or_never()
@@ -852,7 +862,7 @@ mod tests {
             arguments: Vec::new(),
         };
         let cold = memo
-            .call(key(), Some(Output::Scale(&response)), |_| {
+            .call(key(), Output::Scale(&response), |_| {
                 Ok((U256::zero(), U256::zero()).encode().into())
             })
             .await
@@ -861,7 +871,7 @@ mod tests {
         let key = key();
         let before = allocations::thread().unwrap();
         let warm = memo
-            .answer(key, Some(Output::Scale(&response)), || {
+            .answer(key, Output::Scale(&response), async { Ok(()) }, || {
                 prepared = true;
                 |_: &Key| panic!("a kept SCALE result executed")
             })
@@ -899,18 +909,18 @@ mod tests {
                         Arc::new(tokio::sync::Semaphore::new(1)),
                         shukuzo_store::SeedableRandomState::fixed(),
                     ));
-                    let key = |method: &str| Key {
-                        block: H256::zero(),
-                        method: method.to_owned(),
-                        arguments: Vec::new(),
-                    };
-                    let _ = memo.call(key("warm"), None, |_| Ok(vec![7].into())).await.unwrap();
+                    let _ = memo
+                        .call(key("warm"), Output::Direct, |_| Ok(vec![7].into()))
+                        .await
+                        .unwrap();
                     for (method, length) in [("ten", 10 << 20), ("twenty", 20 << 20)] {
                         let source = bytes::Bytes::from(vec![7; length]);
                         let inserted = source.clone();
                         let before = allocations::process().unwrap();
-                        let answer =
-                            memo.call(key(method), None, move |_| Ok(inserted)).await.unwrap();
+                        let answer = memo
+                            .call(key(method), Output::Direct, move |_| Ok(inserted))
+                            .await
+                            .unwrap();
                         let allocated = allocations::process().unwrap().since(before).bytes;
                         assert!(
                             allocated <= 16 * 1024,
@@ -982,15 +992,14 @@ mod tests {
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
-        let key = || Key { block: H256::zero(), method: "large".to_owned(), arguments: Vec::new() };
-        let _ = memo.call(key(), None, move |_| Ok(vec![7; length].into())).await.unwrap();
+        let key = || key("large");
+        let _ =
+            memo.call(key(), Output::Direct, move |_| Ok(vec![7; length].into())).await.unwrap();
         let response = response(1024, &Id::Null);
         let before = response.budget().remaining();
         let allocated = allocations::thread().unwrap();
         let answer = memo
-            .call(key(), Some(Output::Json(&response)), |_| {
-                panic!("a retained result executed again")
-            })
+            .call(key(), Output::Json(&response), |_| panic!("a retained result executed again"))
             .now_or_never()
             .unwrap();
         let allocated = allocations::thread().unwrap().since(allocated).bytes;
@@ -998,10 +1007,337 @@ mod tests {
             panic!("an answer beyond the response allowance must be refused")
         };
         assert_eq!(
-            jsonrpsee::types::ErrorObjectOwned::from(crate::rpc::RpcError::Call(failure)).code(),
+            ErrorObjectOwned::from(crate::rpc::RpcError::Call(failure)).code(),
             jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
         );
         assert!(allocated <= 1024, "refusal allocated {allocated} bytes");
         assert_eq!(response.budget().remaining(), before);
+    }
+
+    /// The JSON a runtime call's answer writes to its response.
+    pub(crate) fn rendered(answer: &bytes::Bytes) -> String {
+        serde_json::to_string(&crate::rpc::Answered::Bytes(answer.clone())).unwrap()
+    }
+
+    pub(crate) fn memo(bytes: usize) -> Arc<Memo> {
+        Arc::new(Memo::new(
+            bytes,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            Arc::new(tokio::sync::Semaphore::new(7)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ))
+    }
+
+    fn key(method: &str) -> Key {
+        Key { block: H256::zero(), method: method.to_owned(), arguments: Vec::new() }
+    }
+
+    /// Oversize answers execute successfully, while kept key, answer and map bytes stay bounded.
+    #[tokio::test]
+    async fn runtime_call_memo_is_bounded() {
+        let memo = memo(8192);
+        for method in ["one", "two", "three"] {
+            let _ = wait::completed(
+                "the memoized runtime call returns",
+                memo.call(key(method), Output::Direct, |_| Ok(vec![3; 1500].into())),
+            )
+            .await
+            .unwrap();
+            assert!(memo.resident_bytes() <= 8192);
+        }
+        for _ in 0..2 {
+            let _ = wait::completed(
+                "the memoized runtime call returns",
+                memo.call(key("oversize"), Output::Direct, |_| Ok(vec![3; 8192].into())),
+            )
+            .await
+            .unwrap();
+            assert!(memo.resident_bytes() <= 8192);
+        }
+    }
+
+    /// Dropping a producer queued before work lets one waiter take over with no leaked permit.
+    #[tokio::test]
+    async fn memo_abandoned_before_start_retries_once() {
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let occupied = wait::completed(
+            "the query acquires its pool permit",
+            Arc::clone(&pool).acquire_owned(),
+        )
+        .await
+        .unwrap();
+        let memo = Arc::new(Memo::new(
+            8192,
+            Arc::clone(&pool),
+            Arc::new(tokio::sync::Semaphore::new(7)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
+        let mut first =
+            Box::pin(memo.call(key("call"), Output::Direct, |_| panic!("abandoned work started")));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut second = Box::pin(
+            memo.call(key("call"), Output::Direct, |_| Ok(bytes::Bytes::from_static(&[1]))),
+        );
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(first);
+        drop(occupied);
+        assert_eq!(
+            rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
+            "\"0x01\""
+        );
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    /// The memo's gauge reads the payload its eviction counts at each gather: per answer the key's
+    /// size and owned bytes, the answer and its shared owner, through
+    /// insertion and the eviction of the least recently used answer; a dropped memo whose answers are
+    /// all released reports nothing.
+    #[tokio::test]
+    async fn memo_occupancy_follows_insertion_and_eviction() {
+        let registry = Registry::new();
+        let memo = memo(8192);
+        memo::occupancy(&registry, &memo).unwrap();
+        let gathered = || {
+            let families = registry.gather();
+            let [family] = families.as_slice() else { panic!("one memo gauge") };
+            assert_eq!(family.get_name(), "shukuzo_call_memo_bytes");
+            let [sample] = family.get_metric() else { panic!("one memo sample") };
+            assert_eq!(sample.get_label(), &[]);
+            sample.get_gauge().get_value() as u64
+        };
+        assert_eq!(gathered(), 0);
+        // reason: 8192 bytes hold two raw answers, their keys, owners and map.
+        let answer = |method: &str| memo::bytes(&key(method), &vec![7; 3000].into()) as u64;
+        for method in ["hot", "cold"] {
+            let _ = wait::completed(
+                "the memoized runtime call returns",
+                memo.call(key(method), Output::Direct, |_| Ok(vec![7; 3000].into())),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(gathered(), answer("hot") + answer("cold"));
+        let _ = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(key("hot"), Output::Direct, |_| panic!("hot answer missed")),
+        )
+        .await
+        .unwrap();
+        let _ = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(key("new"), Output::Direct, |_| Ok(vec![7; 3000].into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gathered(), answer("hot") + answer("new"));
+        drop(memo);
+        assert_eq!(registry.gather(), []);
+    }
+
+    /// A dropped producer still queued in Tokio's blocking pool is replaced before execution starts.
+    #[test]
+    fn memo_abandoned_in_blocking_queue_retries_once() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, ready) = oneshot::channel();
+            let (release, held) = std::sync::mpsc::sync_channel(1);
+            let occupied = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait::receive("the runtime call is released", &held).unwrap();
+            });
+            wait::completed("the runtime call starts", ready).await.unwrap();
+            let pool = Arc::new(tokio::sync::Semaphore::new(1));
+            let memo = Arc::new(Memo::new(
+                8192,
+                Arc::clone(&pool),
+                Arc::new(tokio::sync::Semaphore::new(7)),
+                shukuzo_store::SeedableRandomState::fixed(),
+            ));
+            let mut first = Box::pin(memo.call(key("queued"), Output::Direct, |_| {
+                panic!("abandoned queued producer executed")
+            }));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            let mut second = Box::pin(
+                memo.call(key("queued"), Output::Direct, |_| Ok(bytes::Bytes::from_static(&[7]))),
+            );
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            drop(first);
+            release.send(()).unwrap();
+            wait::completed("the occupied blocking worker stops", occupied).await.unwrap();
+            assert_eq!(
+                rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
+                "\"0x07\""
+            );
+            assert_eq!(pool.available_permits(), 1);
+        });
+    }
+
+    /// Cancelling the original caller after execution starts preserves its answer for current waiters.
+    #[tokio::test]
+    async fn memo_started_work_survives_caller_drop() {
+        let memo = memo(8192);
+        let (started, ready) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let first = {
+            let memo = Arc::clone(&memo);
+            tokio::spawn(async move {
+                wait::completed(
+                    "the memoized runtime call returns",
+                    memo.call(key("detached"), Output::Direct, move |_| {
+                        started.send(()).unwrap();
+                        wait::receive("the runtime call is released", &held).unwrap();
+                        Ok(bytes::Bytes::from_static(&[8]))
+                    }),
+                )
+                .await
+            })
+        };
+        wait::completed("the runtime call starts", ready).await.unwrap();
+        let mut second = Box::pin(
+            memo.call(key("detached"), Output::Direct, |_| panic!("started work executed twice")),
+        );
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        first.abort();
+        assert!(
+            wait::completed("the first memo caller returns", first)
+                .await
+                .unwrap_err()
+                .is_cancelled()
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
+            "\"0x08\""
+        );
+    }
+
+    #[tokio::test]
+    async fn memo_join_failure_is_an_outer_error() {
+        let task = tokio::spawn(core::future::pending::<()>());
+        task.abort();
+        let joined = wait::completed("the memo task ends", task).await.unwrap_err();
+        assert_eq!(
+            ErrorObjectOwned::from(crate::rpc::RpcError::Call(Failure::Join(Arc::new(joined))))
+                .code(),
+            -32603
+        );
+    }
+
+    #[tokio::test]
+    async fn memo_waiters_do_not_take_permits() {
+        let pool = Arc::new(tokio::sync::Semaphore::new(2));
+        let memo = Arc::new(Memo::new(
+            64 << 20,
+            Arc::clone(&pool),
+            Arc::new(tokio::sync::Semaphore::new(7)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
+        let producer = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+        let waiter = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+        let producer = crate::rpc::answer::Response::new(1 << 20, &Id::Null, producer).unwrap();
+        let response =
+            crate::rpc::answer::Response::new(1 << 20, &Id::Null, waiter.clone()).unwrap();
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let first = {
+            let memo = Arc::clone(&memo);
+            tokio::spawn(async move {
+                wait::completed(
+                    "the memoized runtime call returns",
+                    memo.call(key("wait"), Output::Json(&producer), move |_| {
+                        started.send(()).unwrap();
+                        wait::receive("the memo caller is released", &blocked).unwrap();
+                        Ok(bytes::Bytes::from_static(&[1]))
+                    }),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        wait::completed("the runtime call starts", ready).await.unwrap();
+        let mut second = Box::pin(
+            memo.call(key("wait"), Output::Json(&response), |_| panic!("waiter executed")),
+        );
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_eq!(waiter.calls().available_permits(), 1);
+        assert_eq!(pool.available_permits(), 1);
+        release.send(()).unwrap();
+        assert_eq!(
+            rendered(&wait::completed("the first memo caller returns", first).await.unwrap()),
+            rendered(&wait::completed("the second memo caller returns", second).await.unwrap())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn memo_waiters_apply_their_own_response_allowances() {
+        let pool = Arc::new(tokio::sync::Semaphore::new(2));
+        let memo = Arc::new(Memo::new(
+            1 << 20,
+            Arc::clone(&pool),
+            Arc::new(tokio::sync::Semaphore::new(7)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
+        let response = |maximum| {
+            crate::rpc::answer::Response::new(
+                maximum,
+                &Id::Number(1),
+                crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1),
+            )
+            .unwrap()
+        };
+        let small = response(1024);
+        let large = response(16 << 10);
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let first = {
+            let memo = Arc::clone(&memo);
+            let small = small.clone();
+            tokio::spawn(async move {
+                memo.call(key("sized"), Output::Json(&small), move |_| {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    Ok(vec![7; 4096].into())
+                })
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        let mut second = Box::pin(memo.call(key("sized"), Output::Json(&large), |_| {
+            panic!("a waiter must share the running call")
+        }));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        release.send(()).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), first).await.unwrap().unwrap();
+        let Err(failure @ Failure::Exceeded { maximum: _ }) = first else {
+            panic!("the small response allowance must refuse its answer")
+        };
+        assert_eq!(
+            ErrorObjectOwned::from(crate::rpc::RpcError::Call(failure)).code(),
+            jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(3), second).await.unwrap().unwrap();
+        assert_eq!(
+            rendered(&answer),
+            serde_json::to_string(&sp_core::Bytes(vec![7; 4096])).unwrap()
+        );
+        let refused = memo
+            .call(key("sized"), Output::Json(&small), |_| {
+                panic!("a refused hit must remain cached")
+            })
+            .await;
+        assert!(matches!(refused, Err(Failure::Exceeded { maximum: _ })));
+        let hit = memo
+            .call(key("sized"), Output::Json(&large), |_| {
+                panic!("an affordable hit must remain cached")
+            })
+            .await
+            .unwrap();
+        assert_eq!(rendered(&hit), rendered(&answer));
+        assert_eq!(memo.executions(), 1);
     }
 }

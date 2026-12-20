@@ -1,57 +1,19 @@
 //! Point reads answer repeats from the store's value cache, keyed by block hash, child trie and
 //! key: once per identity at the source, across States, with every outcome as the source gave it.
 
-use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
+use sc_client_api::backend::{Backend, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageCollection};
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::ChildInfo;
 
 use crate::Store;
-use crate::state::BlockTrie;
+use crate::state::{BlockTrie, versions};
 use crate::store::backend::tests::{self, Signed};
 
 fn key(tag: u8) -> Vec<u8> {
     vec![0x52, tag]
-}
-
-fn opened(store: &Store, header: &Header) -> BlockTrie {
-    Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap()
-}
-
-/// The child of `parent` writing `main` and `children`, imported as the SDK client imports it.
-fn child(
-    store: &Store,
-    parent: &Header,
-    main: StorageCollection,
-    children: ChildStorageCollection,
-    leaf: NewBlockState,
-) -> Header {
-    let infos: Vec<_> = children.iter().map(|(key, _)| ChildInfo::new_default(key)).collect();
-    // reason: `infos` holds one info per child in `children`, built from it above.
-    let root = opened(store, parent)
-        .full_storage_root(
-            main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            infos.iter().zip(&children).map(|(info, (_, rows))| {
-                (info, rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
-            }),
-            StateVersion::V1,
-        )
-        .0;
-    let header = Header {
-        number: parent.number + 1,
-        parent_hash: parent.hash(),
-        state_root: root,
-        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
-    };
-    let mut operation = store.begin_operation().unwrap();
-    store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
-    tests::update_storage(&mut operation, main, children, StateVersion::V1).unwrap();
-    operation.set_block_data(header.clone(), Some(Vec::new()), None, None, leaf).unwrap();
-    store.commit_operation(operation).unwrap();
-    header
 }
 
 /// Two sibling forks at one height and their finalized parent write one key differently in the
@@ -68,18 +30,26 @@ fn value_cache_identity_is_block_child_and_key() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let (parent_main, parent_children) = writes(&same, &[&first, &second], 1);
-    let parent =
-        child(&store, &chain.headers[0], parent_main, parent_children, NewBlockState::Best);
+    let parent = tests::import_child(
+        &store,
+        &chain.headers[0],
+        parent_main,
+        parent_children,
+        NewBlockState::Best,
+    );
     tests::finalize(&store, &[&parent], chain.justify(&parent), Vec::new()).unwrap();
     let (left_main, left_children) = writes(&same, &[&first, &second], 2);
-    let left = child(&store, &parent, left_main, left_children, NewBlockState::Best);
+    let left = tests::import_child(&store, &parent, left_main, left_children, NewBlockState::Best);
     let (right_main, right_children) = writes(&same, &[&first, &second], 4);
-    let right = child(&store, &parent, right_main, right_children, NewBlockState::Normal);
+    let right =
+        tests::import_child(&store, &parent, right_main, right_children, NewBlockState::Normal);
     assert_eq!(left.number, right.number);
     let tries = [None, Some(ChildInfo::new_default(&first)), Some(ChildInfo::new_default(&second))];
     let blocks = [(&parent, 1), (&left, 2), (&right, 4)];
-    let states: Vec<_> =
-        blocks.iter().map(|(header, tag)| (opened(&store, header), *tag)).collect();
+    let states: Vec<_> = blocks
+        .iter()
+        .map(|(header, tag)| (versions::tests::opened(&store, header), *tag))
+        .collect();
     for pass in 0_u8..2 {
         for (index, trie) in tries.iter().enumerate() {
             for (state, tag) in &states {
@@ -160,17 +130,22 @@ fn value_cache_keeps_outcomes_distinct() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
-    let block = child(
+    let block = tests::import_child(
         &store,
         &chain.headers[0],
         outcome_rows(&empty, &small, &large),
         vec![(name.clone(), outcome_rows(&empty, &small, &large))],
         NewBlockState::Best,
     );
-    let later =
-        child(&store, &block, vec![(key(0x20), Some(vec![1]))], Vec::new(), NewBlockState::Best);
+    let later = tests::import_child(
+        &store,
+        &block,
+        vec![(key(0x20), Some(vec![1]))],
+        Vec::new(),
+        NewBlockState::Best,
+    );
     tests::finalize(&store, &[&block, &later], chain.justify(&later), Vec::new()).unwrap();
-    let state = opened(&store, &block);
+    let state = versions::tests::opened(&store, &block);
     let keys = [empty.clone(), absent.clone(), small.clone(), large.clone()];
     for _ in 0_u8..2 {
         for read in &keys {
@@ -215,7 +190,7 @@ fn close_through_segment(
     };
     // Bound: each child advances one block until the segment ends.
     while tip.number % crate::limits::SEGMENT_BLOCKS != crate::limits::SEGMENT_BLOCKS - 1 {
-        tip = child(store, &tip, Vec::new(), Vec::new(), NewBlockState::Best);
+        tip = tests::import_child(store, &tip, Vec::new(), Vec::new(), NewBlockState::Best);
         headers.push(tip.clone());
     }
     let refs: Vec<&Header> = headers.iter().collect();
@@ -229,33 +204,61 @@ fn close_through_segment(
     tip
 }
 
-fn assert_matches_model(
-    state: &BlockTrie,
-    child_info: &ChildInfo,
-    keys: &[Vec<u8>],
-    main_model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
-    child_model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
-) {
-    for key in keys {
-        let expected = main_model.get(key).cloned();
-        assert_eq!(state.storage(key).unwrap(), expected, "main storage {key:?}");
-        assert_eq!(state.exists_storage(key).unwrap(), expected.is_some(), "main exists {key:?}");
-        assert_eq!(
-            state.storage_hash(key).unwrap(),
-            expected.as_deref().map(BlakeTwo256::hash),
-            "main hash {key:?}"
-        );
-        let child_expected = child_model.get(key).cloned();
-        assert_eq!(
-            state.child_storage(child_info, key).unwrap(),
-            child_expected,
-            "child storage {key:?}"
-        );
-        assert_eq!(
-            state.exists_child_storage(child_info, key).unwrap(),
-            child_expected.is_some(),
-            "child exists {key:?}"
-        );
+#[derive(Clone)]
+struct CacheModel {
+    child_info: ChildInfo,
+    child_name: Vec<u8>,
+    keys: [Vec<u8>; 5],
+    main: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    child: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl CacheModel {
+    fn import(
+        &mut self,
+        store: &Store,
+        parent: &Header,
+        main: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        child: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        state: NewBlockState,
+    ) -> Header {
+        apply_model(&mut self.main, &main);
+        apply_model(&mut self.child, &child);
+        let children =
+            if child.is_empty() { Vec::new() } else { vec![(self.child_name.clone(), child)] };
+        tests::import_child(store, parent, main, children, state)
+    }
+
+    fn assert_at(&self, store: &Store, header: &Header) {
+        self.assert_matches(&versions::tests::opened(store, header));
+    }
+
+    fn assert_matches(&self, state: &BlockTrie) {
+        for key in &self.keys {
+            let expected = self.main.get(key).cloned();
+            assert_eq!(state.storage(key).unwrap(), expected, "main storage {key:?}");
+            assert_eq!(
+                state.exists_storage(key).unwrap(),
+                expected.is_some(),
+                "main exists {key:?}"
+            );
+            assert_eq!(
+                state.storage_hash(key).unwrap(),
+                expected.as_deref().map(BlakeTwo256::hash),
+                "main hash {key:?}"
+            );
+            let child_expected = self.child.get(key).cloned();
+            assert_eq!(
+                state.child_storage(&self.child_info, key).unwrap(),
+                child_expected,
+                "child storage {key:?}"
+            );
+            assert_eq!(
+                state.exists_child_storage(&self.child_info, key).unwrap(),
+                child_expected.is_some(),
+                "child exists {key:?}"
+            );
+        }
     }
 }
 
@@ -281,59 +284,71 @@ fn apply_model(
 #[test]
 fn head_value_cache_tracks_imports_forks_reorgs_reverts_and_closes() {
     let child_name = Vec::from(b"head-child".as_slice());
-    let child_info = ChildInfo::new_default(&child_name);
     let keys =
         [map_key(0x61, 1), map_key(0x61, 2), map_key(0x62, 1), map_key(0x63, 1), map_key(0x61, 3)];
     let (chain, directory) = (Signed::new(), shukuzo_test_utils::directory::scratch());
     let store = chain.open(directory.path(), None);
-    let mut main_a = std::collections::BTreeMap::new();
-    let mut child_a = std::collections::BTreeMap::new();
-    let init_main = vec![(keys[0].clone(), Some(vec![1; 40])), (keys[1].clone(), Some(vec![2; 8]))];
-    let init_child = vec![(keys[0].clone(), Some(vec![9; 40]))];
-    apply_model(&mut main_a, &init_main);
-    apply_model(&mut child_a, &init_child);
-    let first = child(
+    let mut branch_a = CacheModel {
+        child_info: ChildInfo::new_default(&child_name),
+        child_name,
+        keys: keys.clone(),
+        main: std::collections::BTreeMap::new(),
+        child: std::collections::BTreeMap::new(),
+    };
+    let first = branch_a.import(
         &store,
         &chain.headers[0],
-        init_main,
-        vec![(child_name.clone(), init_child)],
+        vec![(keys[0].clone(), Some(vec![1; 40])), (keys[1].clone(), Some(vec![2; 8]))],
+        vec![(keys[0].clone(), Some(vec![9; 40]))],
         NewBlockState::Best,
     );
     let base = close_through_segment(&store, &chain, &chain.headers[0], vec![first.clone()]);
-    let pinned = opened(&store, &first);
-    let (base_main, base_child) = (main_a.clone(), child_a.clone());
+    let pinned = versions::tests::opened(&store, &first);
+    let base_model = branch_a.clone();
+    branch_a.assert_at(&store, &base);
 
-    assert_matches_model(&opened(&store, &base), &child_info, &keys, &main_a, &child_a);
-    let w1_main = vec![(keys[1].clone(), Some(vec![22; 40])), (keys[2].clone(), Some(vec![3; 8]))];
-    let w1_child = vec![(keys[0].clone(), Some(vec![10; 40]))];
-    apply_model(&mut main_a, &w1_main);
-    apply_model(&mut child_a, &w1_child);
-    let a1 =
-        child(&store, &base, w1_main, vec![(child_name.clone(), w1_child)], NewBlockState::Best);
-    assert_matches_model(&opened(&store, &a1), &child_info, &keys, &main_a, &child_a);
+    let a1 = branch_a.import(
+        &store,
+        &base,
+        vec![(keys[1].clone(), Some(vec![22; 40])), (keys[2].clone(), Some(vec![3; 8]))],
+        vec![(keys[0].clone(), Some(vec![10; 40]))],
+        NewBlockState::Best,
+    );
+    branch_a.assert_at(&store, &a1);
 
-    let w2_main = vec![(keys[1].clone(), None)];
-    apply_model(&mut main_a, &w2_main);
-    let a2 = child(&store, &a1, w2_main, Vec::new(), NewBlockState::Best);
-    assert_matches_model(&opened(&store, &a2), &child_info, &keys, &main_a, &child_a);
+    let a2 = branch_a.import(
+        &store,
+        &a1,
+        vec![(keys[1].clone(), None)],
+        Vec::new(),
+        NewBlockState::Best,
+    );
+    branch_a.assert_at(&store, &a2);
 
-    let (mut main_b, mut child_b) = (base_main.clone(), base_child.clone());
-    let wb1 = vec![(keys[0].clone(), Some(vec![77; 40])), (keys[3].clone(), Some(vec![88; 8]))];
-    apply_model(&mut main_b, &wb1);
-    let b1 = child(&store, &base, wb1, Vec::new(), NewBlockState::Normal);
-    assert_matches_model(&opened(&store, &b1), &child_info, &keys, &main_b, &child_b);
-    assert_matches_model(&opened(&store, &a2), &child_info, &keys, &main_a, &child_a);
+    let mut branch_b = base_model.clone();
+    let b1 = branch_b.import(
+        &store,
+        &base,
+        vec![(keys[0].clone(), Some(vec![77; 40])), (keys[3].clone(), Some(vec![88; 8]))],
+        Vec::new(),
+        NewBlockState::Normal,
+    );
+    branch_b.assert_at(&store, &b1);
+    branch_a.assert_at(&store, &a2);
 
-    let main_b1 = main_b.clone();
-    let wb2 = vec![(keys[0].clone(), None)];
-    let wb2_child = vec![(keys[0].clone(), None)];
-    apply_model(&mut main_b, &wb2);
-    apply_model(&mut child_b, &wb2_child);
-    let b2 = child(&store, &b1, wb2, vec![(child_name, wb2_child)], NewBlockState::Best);
-    assert_matches_model(&opened(&store, &b2), &child_info, &keys, &main_b, &child_b);
+    let b1_model = branch_b.clone();
+    let b2 = branch_b.import(
+        &store,
+        &b1,
+        vec![(keys[0].clone(), None)],
+        vec![(keys[0].clone(), None)],
+        NewBlockState::Best,
+    );
+    branch_b.assert_at(&store, &b2);
+
     assert_eq!(store.revert(1, false).unwrap().0, 1);
-    assert_matches_model(&opened(&store, &b1), &child_info, &keys, &main_b1, &base_child);
-    assert_matches_model(&pinned, &child_info, &keys, &base_main, &base_child);
+    b1_model.assert_at(&store, &b1);
+    base_model.assert_matches(&pinned);
 }
 
 fn head_read_samples(registry: &substrate_prometheus_endpoint::Registry) -> u64 {

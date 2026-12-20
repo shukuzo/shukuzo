@@ -3895,11 +3895,11 @@ pub(crate) mod tests {
                 file::raw::storage(key, 1, Some(StorageBytes::inline(value)), 1 << 20).unwrap()
             })
             .collect();
-        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
         let claim =
             crate::tests::write_file(output.as_file_mut(), (&store, &kind, &range), &rows, 8 << 20)
                 .unwrap();
-        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
         let mut published = store.core().facts();
         published.held = crate::state::held::tests::over(2);
         published
@@ -4008,7 +4008,8 @@ pub(crate) mod tests {
                            range: file::Range,
                            rows: &[file::Row],
                            published: &mut Published| {
-                let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+                let mut output =
+                    tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
                 let claim = crate::tests::write_file(
                     output.as_file_mut(),
                     (&store, &kind, &range),
@@ -4016,7 +4017,8 @@ pub(crate) mod tests {
                     8 << 20,
                 )
                 .unwrap();
-                let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+                let _ =
+                    output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
                 published
                     .insert(
                         store.core(),
@@ -4089,7 +4091,7 @@ pub(crate) mod tests {
                     for repeated in [false, true] {
                         let mut admit = shukuzo_core::memory::Charge::default();
                         if !repeated {
-                            store.core().cache.clear();
+                            store.core().shared.cache.clear();
                         }
 
                         let (row, reads) = exact(
@@ -4182,7 +4184,8 @@ pub(crate) mod tests {
             let rows =
                 [file::raw::storage(&key, written, Some(StorageBytes::inline(value)), 1024)
                     .unwrap()];
-            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let mut output =
+                tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
             let claim = crate::tests::write_file(
                 output.as_file_mut(),
                 (&store, &kind, &range),
@@ -4190,7 +4193,7 @@ pub(crate) mod tests {
                 8 << 20,
             )
             .unwrap();
-            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
             published
                 .insert(
                     store.core(),
@@ -4267,7 +4270,7 @@ pub(crate) mod tests {
             &mut shukuzo_core::memory::Charge::default(),
         );
         assert_eq!(row.unwrap_err().kind(), crate::ErrorKind::Damaged);
-        assert!(!store.core().directory.join(file.name()).exists());
+        assert!(!store.core().shared.directory.join(file.name()).exists());
     }
 
     /// A full fan-in read fits within one shared decoding buffer across one or multiple batches
@@ -4306,7 +4309,8 @@ pub(crate) mod tests {
                     row
                 })
                 .collect::<Vec<_>>();
-            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let mut output =
+                tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
             let claim = crate::tests::write_file(
                 output.as_file_mut(),
                 (&store, &kind, &range),
@@ -4314,7 +4318,7 @@ pub(crate) mod tests {
                 8 << 20,
             )
             .unwrap();
-            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
             let record = file::Record {
                 file: claim.file,
                 range,
@@ -4417,7 +4421,8 @@ pub(crate) mod tests {
                 })
                 .collect::<Vec<_>>();
             written.extend_from_slice(&rows);
-            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let mut output =
+                tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
             let claim = crate::tests::write_file(
                 output.as_file_mut(),
                 (&store, &kind, &range),
@@ -4425,7 +4430,7 @@ pub(crate) mod tests {
                 8 << 20,
             )
             .unwrap();
-            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
             published
                 .insert(
                     store.core(),
@@ -4541,11 +4546,11 @@ pub(crate) mod tests {
                 file::raw::storage(&key, 1, Some(StorageBytes::inline(b"value")), 1024).unwrap()
             })
             .collect::<Vec<_>>();
-        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
         let claim =
             crate::tests::write_file(output.as_file_mut(), (&store, &kind, &range), &rows, 8 << 20)
                 .unwrap();
-        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
         let mut published = store.core().facts();
         published
             .insert(
@@ -4623,7 +4628,7 @@ pub(crate) mod tests {
                     .unwrap()
             })
             .collect::<Vec<_>>();
-        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
         let claim = crate::tests::write_file(
             output.as_file_mut(),
             (&store, &kind, &range),
@@ -4631,7 +4636,7 @@ pub(crate) mod tests {
             64 << 20,
         )
         .unwrap();
-        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
         let mut published = store.core().facts();
         published
             .insert(
@@ -4691,7 +4696,8 @@ pub(crate) mod tests {
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
         let publish =
             |kind: Kind, range: file::Range, rows: &[file::Row], published: &mut Published| {
-                let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+                let mut output =
+                    tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
                 let claim = crate::tests::write_file(
                     output.as_file_mut(),
                     (&store, &kind, &range),
@@ -4699,7 +4705,8 @@ pub(crate) mod tests {
                     8 << 20,
                 )
                 .unwrap();
-                let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+                let _ =
+                    output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
                 published
                     .insert(
                         store.core(),

@@ -1,4 +1,3 @@
-use tokio::sync::broadcast::error::TryRecvError;
 use trie_db::TrieDBNodeIterator;
 use trie_db::node::{Node, Value};
 mod faults;
@@ -161,8 +160,8 @@ pub(crate) fn with_backend(
     store: Arc<Store>,
 ) -> (Arc<Store>, Arc<Io>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
     store.commit_flushed(store.core.db.begin_write().unwrap(), store.core.facts()).unwrap();
-    let path = store.core.directory.join("paused.redb");
-    let _ = fs::copy(store.core.directory.join("store.redb"), &path).unwrap();
+    let path = store.core.shared.directory.join("paused.redb");
+    let _ = fs::copy(store.core.shared.directory.join("store.redb"), &path).unwrap();
     let (entered, entering) = std::sync::mpsc::sync_channel(1);
     let (resume, resumed) = std::sync::mpsc::sync_channel(1);
     #[expect(
@@ -227,7 +226,7 @@ pub(crate) fn seed_slots(
     let mut rows = write.open_table(METADATA).unwrap();
     let _ = rows.insert(HISTORY_HEAD, history.next().unwrap()).unwrap();
     let bytes: Vec<_> = history.flat_map(|number| u64::from(number).to_le_bytes()).collect();
-    fs::write(store.core().directory.join(block_times::FILE), &bytes).unwrap();
+    fs::write(store.core().shared.directory.join(block_times::FILE), &bytes).unwrap();
     let _ = rows.insert(block_times::CRC, crc32c::crc32c(&bytes)).unwrap();
 }
 
@@ -356,7 +355,7 @@ pub(crate) fn only_published(store: &Store) -> bool {
     for record in published.published.catalogue.values() {
         *records.entry(record.record().file.hash()).or_insert(0) += 1;
     }
-    let pins = store.core.pins.lock();
+    let pins = store.core.shared.pins.lock();
     pins.iter().all(|(hash, identity)| Some(&identity.strong_count()) == records.get(hash))
         && records.keys().all(|hash| pins.contains_key(hash))
 }
@@ -1081,7 +1080,7 @@ fn capture_charge_stays_bounded_as_the_catalogue_grows() {
         previous = files;
         let mut header = genesis.clone();
         header.number = files * per_file - 1;
-        let head = Finalized::retained(&header, &header.hash(), None, None).unwrap();
+        let head = Finalized::retained(&header, &header.hash(), None);
         let publication = store
             .core
             .publication(
@@ -1173,14 +1172,15 @@ fn failed_commit_keeps_the_last_publication() {
 }
 
 #[test]
-fn failed_best_head_commit_sends_nothing() {
+fn failed_best_head_commit_keeps_previous_best() {
     let directory = shukuzo_test_utils::directory::scratch();
     let signed = Signed::bootstrapped(Vec::new());
     let store = signed.open(directory.path(), None);
     let held = backend::tests::held_chain(&signed, &store, 2);
     let (store, io, _, _) = with_backend(store);
-    let (current, mut updates) = store.subscribe_best_heads();
-    assert_eq!(current, (held[1].number, held[1].hash()));
+    let current = (held[1].number, held[1].hash());
+    let info = sp_blockchain::HeaderBackend::info(&*store);
+    assert_eq!((info.best_number, info.best_hash), current);
 
     let mut operation = store.begin_operation().unwrap();
     operation.mark_head(held[0].hash()).unwrap();
@@ -1189,8 +1189,8 @@ fn failed_best_head_commit_sends_nothing() {
         backend.file = fs::File::open(&backend.path).unwrap();
     }
     assert!(store.commit_operation(operation).is_err());
-    assert_eq!(updates.try_recv(), Err(TryRecvError::Empty));
-    assert_eq!(store.subscribe_best_heads().0, current);
+    let after = sp_blockchain::HeaderBackend::info(&*store);
+    assert_eq!((after.best_number, after.best_hash), current);
 }
 
 #[test]
@@ -1943,7 +1943,7 @@ fn a_commit_at_the_checkpoint_needs_its_justification() {
             finalized,
         )
     };
-    let unjustified = Finalized::retained(&checkpoint, &checkpoint.hash(), None, None).unwrap();
+    let unjustified = Finalized::retained(&checkpoint, &checkpoint.hash(), None);
     let error = commit(&unjustified).unwrap_err();
     assert!(matches!(error, StoreError::MissingJustification { block: 1 }), "{error:?}");
     assert_eq!(store.head(), Some((0, genesis.hash())));
@@ -2135,7 +2135,7 @@ pub(crate) fn open_pruned(
 fn dropped_store_releases_its_directory() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[spec::small_genesis()]);
-    let inherited = store.core.lock_guard.0.try_clone().unwrap();
+    let inherited = store.core.shared.lock_guard.try_clone().unwrap();
     drop(store);
     drop(open(directory.path(), &[spec::small_genesis()]));
     drop(inherited);

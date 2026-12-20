@@ -1036,7 +1036,7 @@ impl StoreError {
             Self::Decode(_) => output.write_str("SCALE bytes do not decode"),
             Self::Decompress(_) => output.write_str("runtime code does not decompress"),
             Self::DescriptorLimit { files, limit } => {
-                let beside = crate::store::DESCRIPTORS_BESIDE_FILES;
+                let beside = u64::from(crate::store::DESCRIPTORS_BESIDE_FILES);
                 let needed = files.saturating_add(beside);
                 write!(
                     output,

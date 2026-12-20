@@ -299,21 +299,26 @@ async fn wait_admitted<T, Waiting: Future<Output = Result<T, MemoryError>>>(
     granted.await.map_err(StoreError::from).map_err(std::io::Error::other)
 }
 
-/// Pause between two readiness checks of the close observer.
-const CLOSE_POLL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
-
-/// A pending call ends on EOF even with queued unread bytes. Request admission must not
-/// use this observer: a peer may finish writing its request and still await its answer.
+/// A pending call ends on EOF even with queued unread bytes. Request admission must not use this
+/// observer: a peer may finish writing its request and still await its answer. Tokio includes read-close
+/// in priority readiness on Linux. TCP streams register no urgent data interest, so
+/// ordinary pipelined input cannot wake this observer or hide the close.
 pub(crate) async fn closed(stream: &TcpStream) -> std::io::Result<()> {
-    // Bound: one readiness check per interval until EOF, error or the call ends.
-    loop {
-        let ready = stream.ready(tokio::io::Interest::READABLE).await?;
-        if ready.is_read_closed() {
-            return Ok(());
+    cfg_select! {
+        target_os = "linux" => {
+            let _ = stream.ready(tokio::io::Interest::PRIORITY).await?;
+            Ok(())
         }
-        // Unconsumed input remains readable. Yield before inspecting readiness again so
-        // that this close observer never spins while allocation admission is paused.
-        tokio::time::sleep(CLOSE_POLL_INTERVAL).await;
+        _ => {
+            // Other platforms expose EOF only together with ordinary readability.
+            // Bound: one readiness check per interval until EOF, error or the call ends.
+            loop {
+                if stream.ready(tokio::io::Interest::READABLE).await?.is_read_closed() {
+                    return Ok(());
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 

@@ -92,7 +92,7 @@ fn persisted(
         WORK,
     )
     .unwrap();
-    let _ = std::fs::copy(output.path(), store.core().directory.join(file.name())).unwrap();
+    let _ = std::fs::copy(output.path(), store.core().shared.directory.join(file.name())).unwrap();
     file
 }
 

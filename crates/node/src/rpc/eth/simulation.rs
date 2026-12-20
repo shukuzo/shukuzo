@@ -14,9 +14,8 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, U256};
 use sp_state_machine::{Backend as _, OverlayedChanges};
 
-use crate::rpc::concurrency::{Connection, Permits};
+use crate::rpc::concurrency::Connection;
 use crate::rpc::eth::pending;
-use crate::rpc::eth::read::block;
 use crate::rpc::eth::runtime::{self, Execution};
 use crate::rpc::eth::wire::{BlockNumberOrHash, TransactionRequest};
 use crate::rpc::memo::{PendingKey, PendingPrefix};
@@ -28,7 +27,30 @@ mod overrides;
 
 use abi::{Fees, Invocation, Mode};
 
-const ACCESS_LIST: u32 = 4;
+/// Versions two and three use the same call and return formats.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Abi {
+    Legacy,
+    Dynamic,
+    AccessList,
+    EffectiveGas,
+    Authorization,
+}
+
+impl TryFrom<u32> for Abi {
+    type Error = crate::rpc::eth::EthError;
+
+    fn try_from(version: u32) -> Result<Self, Self::Error> {
+        match version {
+            1 => Ok(Self::Legacy),
+            2 | 3 => Ok(Self::Dynamic),
+            4 => Ok(Self::AccessList),
+            5 => Ok(Self::EffectiveGas),
+            6 => Ok(Self::Authorization),
+            _ => Err(crate::rpc::eth::EthError::UnavailableApi { version }),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Call<'input> {
@@ -83,7 +105,9 @@ impl Simulation {
                     let limit =
                         gas_limit(state.storage(&shukuzo_core::block::ethereum::CURRENT_BLOCK)?)?;
                     let (high, _) = gas_allowances(state, &named.request, &limit)?;
-                    if is_pending && invocation.version >= ACCESS_LIST && named.request.to.is_some()
+                    if is_pending
+                        && invocation.version >= Abi::AccessList
+                        && named.request.to.is_some()
                     {
                         *state.changes() = OverlayedChanges::default();
                     }
@@ -111,14 +135,6 @@ impl Simulation {
         Ok(crate::rpc::answer::pool_exempt(module.remove_context(), &names))
     }
 
-    pub(crate) async fn permits(&self, ext: &Extensions) -> Result<Permits, RpcError> {
-        Ok(match (ext.get::<Permits>(), ext.get::<Connection>()) {
-            (Some(permits), _) => Arc::clone(permits),
-            (None, Some(connection)) => connection.acquire().await,
-            (None, None) => Arc::new((None, self.try_weight()?)),
-        })
-    }
-
     pub(crate) async fn with_state<
         T: Send + 'static,
         F: FnOnce(&mut Execution<'_>) -> Result<T, RpcError> + Send + 'static,
@@ -128,11 +144,8 @@ impl Simulation {
         selector: Option<&BlockNumberOrHash>,
         action: F,
     ) -> Result<T, RpcError> {
-        let connection = ext.get::<Connection>();
-        let slot = match connection {
-            Some(connection) => Some(connection.slot().await),
-            None => None,
-        };
+        let connection = Connection::of(ext);
+        let slot = connection.slot().await;
         let is_pending = matches!(selector, Some(BlockNumberOrHash::Pending));
         let hash = if is_pending {
             self.calls.client.info().best_hash
@@ -162,17 +175,13 @@ impl Simulation {
                 Some(key) => self.calls.memo.pending_prefix(key).await,
                 None => None,
             };
-            let Some(connection) = connection else {
-                let runtime = self.try_runtime()?;
-                break (prefix, runtime, self.try_weight()?);
-            };
             let Some(runtime) = connection.take_unpaused(self.calls.memo.runtime_slots()).await
             else {
                 drop(prefix);
                 connection.ready().await;
                 continue;
             };
-            if let Some(weight) = connection.take_pool().await {
+            if let Some(weight) = connection.take_unpaused(&self.serving).await {
                 break (prefix, runtime, weight);
             }
             drop((runtime, prefix));
@@ -198,30 +207,10 @@ impl Simulation {
         let selector = selector.copied();
         self.calls
             .read(move |calls| {
-                let Some(hash) = calls
-                    .client
-                    .block_hash_from_id(&block(&calls, selector.as_ref())?)
-                    .map_err(runtime::error)?
-                else {
-                    return Err(RpcError::from(crate::rpc::eth::EthError::MissingHeader));
-                };
-                Ok(hash)
+                Ok(crate::rpc::eth::block::resolve(&calls, selector.as_ref(), runtime::error)?
+                    .ok_or(crate::rpc::eth::EthError::MissingHeader)?)
             })
             .await
-    }
-
-    fn try_runtime(&self) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {
-        let Ok(permit) = Arc::clone(self.calls.memo.runtime_slots()).try_acquire_owned() else {
-            return Err(RpcError::Call(crate::rpc::memo::Failure::Busy));
-        };
-        Ok(permit)
-    }
-
-    fn try_weight(&self) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {
-        let Ok(weight) = Arc::clone(&self.serving).try_acquire_owned() else {
-            return Err(RpcError::Call(crate::rpc::memo::Failure::Busy));
-        };
-        Ok(weight)
     }
 }
 
@@ -261,14 +250,11 @@ fn prepare_pending(
     Ok(())
 }
 
-fn version(state: &Execution<'_>) -> Result<u32, RpcError> {
-    let Some(version) = state.api(b"EthereumRuntimeRPCApi") else {
+fn version(state: &Execution<'_>) -> Result<Abi, RpcError> {
+    let Some(version) = state.api(crate::rpc::eth::API) else {
         return Err(runtime::error("failed to retrieve Runtime Api version"));
     };
-    if !(1..=6).contains(&version) {
-        return Err(RpcError::from(crate::rpc::eth::EthError::UnavailableApi { version }));
-    }
-    Ok(version)
+    Ok(Abi::try_from(version)?)
 }
 
 /// The gas limit of the stored Ethereum `block`'s leading header, as the runtime's current block

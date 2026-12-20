@@ -1311,12 +1311,6 @@ struct Open {
 }
 
 impl Opened {
-    /// The catalogue row `row` of a file held by `kept`, unopened; its reader's workspace is the
-    /// node's own work.
-    pub(crate) fn new(row: (Kind, u32), kept: crate::pin::Kept) -> Self {
-        Self::held(Arc::new(crate::pin::RangeFile::new(row, kept)), None)
-    }
-
     /// The file's catalogue row.
     pub(crate) fn row(&self) -> (&(Kind, u32), &crate::pin::Kept) {
         self.file.row()
@@ -2756,7 +2750,7 @@ pub(crate) mod tests {
             write.abort().unwrap();
             pages
         });
-        let pins = store.core().pins.lock();
+        let pins = store.core().shared.pins.lock();
         Retained {
             generations: store.overlay().read().statuses(),
             publications: store.core().publications.load(Ordering::Relaxed),
@@ -3120,7 +3114,7 @@ pub(crate) mod tests {
             let head = headers.last().unwrap();
             let (key, value) = writes.last().unwrap();
             let held = store.state().unwrap();
-            let path = store.core().directory.join("store.redb");
+            let path = store.core().shared.directory.join("store.redb");
             let (entered, entering) = std::sync::mpsc::sync_channel(1);
             let (resume, resumed) = std::sync::mpsc::sync_channel(1);
             let resumed = parking_lot::Mutex::new(resumed);
@@ -3131,7 +3125,7 @@ pub(crate) mod tests {
                     resumed.lock().recv().unwrap();
                 }
             });
-            let observing = crate::sync::testing::observe(&store.core().directory, observer);
+            let observing = crate::sync::testing::observe(&store.core().shared.directory, observer);
             let (answered, answer) = std::sync::mpsc::sync_channel(2);
             std::thread::scope(|scope| {
                 let writing = scope.spawn(|| match writer {
@@ -3170,7 +3164,14 @@ pub(crate) mod tests {
 
     /// The identity registry: each live identity's file and the identity it names.
     fn registry(store: &crate::Store) -> BTreeMap<H256, *const crate::pin::Identity> {
-        store.core().pins.lock().iter().map(|(hash, identity)| (*hash, identity.as_ptr())).collect()
+        store
+            .core()
+            .shared
+            .pins
+            .lock()
+            .iter()
+            .map(|(hash, identity)| (*hash, identity.as_ptr()))
+            .collect()
     }
 
     /// The kept history test store with every finalized block closed into files.
@@ -3224,7 +3225,7 @@ pub(crate) mod tests {
         std::thread::scope(|scope| {
             // reason: the guard lives inside the scope, so a timed-out reader is released by the
             // unwinding guard before the scope joins it.
-            let guard = store.core().pins.lock();
+            let guard = store.core().shared.pins.lock();
             let _ = scope.spawn(move || {
                 read();
                 sent.send(()).unwrap();
@@ -3237,7 +3238,14 @@ pub(crate) mod tests {
         assert_eq!(registry(&store), before);
         // reason: the registry holds each identity weakly, so its strong count is its owners.
         let owners = |store: &crate::Store| {
-            store.core().pins.lock().values().map(std::sync::Weak::strong_count).sum::<usize>()
+            store
+                .core()
+                .shared
+                .pins
+                .lock()
+                .values()
+                .map(std::sync::Weak::strong_count)
+                .sum::<usize>()
         };
         let owned = owners(&store);
         for number in 4092..=4094 {
@@ -3629,7 +3637,7 @@ pub(crate) mod tests {
         }
         let store = &history.store;
         assert_eq!(store.core().published.load().published.drained(), start + 5);
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         let publication = Publication::current(store.core());
         let (actual, _) = merkle(&publication, start + 2, None, &chain).unwrap();
         assert_eq!(actual, expected.unwrap());

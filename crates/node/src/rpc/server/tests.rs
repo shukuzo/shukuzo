@@ -1,4 +1,4 @@
-mod prometheus;
+pub(crate) mod prometheus;
 mod splitting;
 pub(crate) mod wire;
 
@@ -11,6 +11,7 @@ use jsonrpsee::core::client::{
     ClientBuilder, ClientT as _, ReceivedMessage, SubscriptionClientT as _,
     TransportReceiverT as _, TransportSenderT as _,
 };
+use sc_rpc_server::RpcEndpoint;
 use serde_json::{Value, json};
 use shukuzo_test_utils::wait;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -62,6 +63,10 @@ impl Stopped {
 }
 
 impl Server {
+    pub(crate) fn methods(&self) -> &Arc<Methods> {
+        &self.methods
+    }
+
     pub(crate) fn handle(&self) -> &Stopped {
         &self.stop
     }
@@ -367,7 +372,7 @@ pub(crate) async fn upgraded(socket: &mut TcpStream, received: &mut Vec<u8>) -> 
 #[tokio::test]
 async fn a_request_queued_before_start_gets_its_answer() {
     let bound = bind(&configuration(), NonZero::<usize>::MIN).unwrap();
-    let address = bound.endpoints[0].address;
+    let address = bound.addresses()[0];
     let mut client = TcpStream::connect(address).await.unwrap();
     let request = wire::post(&wire::call(&json!(1), "echo", &json!([])));
     written(&mut client, &wire::hosted(&request, &address)).await;
@@ -413,7 +418,7 @@ async fn sockets_hold_the_connection_limit_from_accept() {
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let bound = bind(&config, NonZero::<usize>::MIN).unwrap();
-        let address = bound.endpoints[0].address;
+        let address = bound.addresses()[0];
         let served = start(
             &Weak::new(),
             bound,
@@ -1832,19 +1837,7 @@ fn bootstrap_configuration_round_trips_operator_flags() {
         decoded.rpc.rate_limit_trust_proxy_headers,
         original.rpc.rate_limit_trust_proxy_headers
     );
-    assert_eq!(decoded.impl_name, original.impl_name);
-    assert_eq!(decoded.impl_version, original.impl_version);
-    assert_eq!(decoded.chain_id, original.chain_id);
-    assert_eq!(decoded.chain_name, original.chain_name);
-    assert_eq!(decoded.chain_type, original.chain_type);
-    assert_eq!(decoded.chain_properties, original.chain_properties);
-    assert_eq!(decoded.pruning, original.pruning);
-    assert_eq!(decoded.warp_sync_checkpoint_rpc, original.warp_sync_checkpoint_rpc);
-    assert_eq!(decoded.service_methods, original.service_methods);
-    assert_eq!(decoded.offchain_runtime_slots, original.offchain_runtime_slots);
-    assert_eq!(decoded.log_colored, original.log_colored);
-    assert_eq!(decoded.filter_seed, original.filter_seed);
-    assert_eq!(decoded.hasher_seed, original.hasher_seed);
+    assert_eq!(decoded.encode(), encoded);
     let spec = decoded.chain_spec().unwrap();
     assert_eq!(spec.id(), "finney");
     assert_eq!(spec.name(), "Finney");

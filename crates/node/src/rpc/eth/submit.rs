@@ -15,6 +15,7 @@ use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource};
 
 use crate::rpc::eth::read::{self, HashParams};
+use crate::rpc::eth::simulation::Abi;
 use crate::rpc::eth::wire::Bytes;
 use crate::rpc::eth::{EthError, transaction};
 use crate::rpc::remote::services::RemotePool;
@@ -102,16 +103,20 @@ pub(crate) async fn filtered(
     let message = "Runtime call failed";
     let target = *at;
     let version = calls.read(move |calls| crate::rpc::eth::stored::api(&calls, &target)).await?;
-    match version {
-        1 => {
+    match Abi::try_from(version)? {
+        Abi::Legacy => {
             let legacy: Vec<LegacyTransaction> =
                 read::call(calls, extensions, method, extrinsics.encode(), at, message).await?;
             Ok(legacy.into_iter().map(TransactionV3::Legacy).collect())
         }
-        2..=6 => read::call(calls, extensions, method, extrinsics.encode(), at, message).await,
-        other => Err(RpcError::from(EthError::UnavailableApi { version: other })),
+        Abi::Dynamic | Abi::AccessList | Abi::EffectiveGas | Abi::Authorization => {
+            read::call(calls, extensions, method, extrinsics.encode(), at, message).await
+        }
     }
 }
+
+/// The runtime API identifier, `blake2_64(b"ConvertTransactionRuntimeApi")`.
+const CONVERT: sp_version::ApiId = [0xE6, 0x5B, 0x00, 0xE4, 0x6C, 0xED, 0xD0, 0xAA];
 
 /// Converts at the same best block at which the pool validates the signed transaction.
 async fn convert(
@@ -123,14 +128,7 @@ async fn convert(
 ) -> Result<OpaqueExtrinsic, RpcError> {
     let target = *at;
     let version = calls
-        .read(move |calls| {
-            crate::rpc::eth::stored::api_version(
-                &calls,
-                &target,
-                sp_core::hashing::blake2_64(b"ConvertTransactionRuntimeApi"),
-                message,
-            )
-        })
+        .read(move |calls| crate::rpc::eth::stored::api_version(&calls, &target, CONVERT, message))
         .await?;
     let arguments = match version {
         Some(2) => Encode::encode(&transaction),

@@ -15,7 +15,9 @@ use shukuzo_core::memory::Budget;
 use sp_blockchain::HeaderBackend as _;
 
 use crate::rpc::RuntimeCalls;
+use crate::rpc::concurrency::Connection;
 use crate::rpc::eth::module;
+use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::tests::RemoteFixture;
 
 const ANSWER: Duration = Duration::from_secs(3);
@@ -29,7 +31,7 @@ pub(crate) const OVERRIDE_REQUEST_MIB: u32 = 15;
 const PREFIX: &str = r#"{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0101010101010101010101010101010101010101","gas":"0x5208"},"latest","#;
 const ACCOUNT: &str = r#"{"0000000000000000000000000000000000000000":{"state":{"#;
 const SUFFIX: &str = "}}}]}";
-const SLOT_BYTES: usize = 134;
+pub(crate) const SLOT_BYTES: usize = 134;
 pub(crate) fn override_request_at_limit() -> (String, Range<usize>, usize) {
     let bytes = usize::try_from(OVERRIDE_REQUEST_MIB).unwrap() << 20;
     let slots = (bytes - PREFIX.len() - ACCOUNT.len() - SUFFIX.len() + 1) / SLOT_BYTES;
@@ -89,6 +91,15 @@ async fn invalid(module: &RpcModule<()>, method: &str, params: Value) {
     assert_eq!(response["error"]["message"], "Invalid params");
 }
 
+fn connected(mut rpc: RpcModule<()>, simulation: &Simulation) -> RpcModule<()> {
+    let _ = rpc.extensions_mut().insert(Connection::new(Arc::clone(&simulation.serving), 1));
+    rpc
+}
+
+fn reads(simulation: &Arc<Simulation>) -> RpcModule<()> {
+    connected(crate::rpc::eth::read::module(Arc::clone(simulation)).unwrap(), simulation)
+}
+
 fn stateless() -> RpcModule<()> {
     crate::rpc::eth::stateless_module().unwrap()
 }
@@ -119,7 +130,7 @@ impl Native {
     }
 
     /// A simulation over this node's calls and remote pool with the default request input budget.
-    pub(crate) fn simulation(&self) -> Arc<crate::rpc::eth::simulation::Simulation> {
+    pub(crate) fn simulation(&self) -> Arc<Simulation> {
         crate::rpc::tests::simulation(
             self.calls(),
             Arc::clone(&self.remote.pool),
@@ -175,8 +186,13 @@ pub(crate) fn native(listening: bool) -> Native {
     module
         .merge(crate::rpc::eth::submit::module(calls, Arc::clone(&simulation.pool)).unwrap())
         .unwrap();
+    let _ = module.extensions_mut().insert(crate::rpc::eth::filters::Owner {
+        maximum: 4,
+        budget: crate::rpc::server::input().unwrap(),
+    });
+    let _ = module.extensions_mut().insert(response_limit());
     Native {
-        module,
+        module: connected(module, &simulation),
         memo,
         pool,
         client,
@@ -187,35 +203,83 @@ pub(crate) fn native(listening: bool) -> Native {
     }
 }
 
-#[tokio::test]
-async fn protocol_version_is_an_integer() {
-    assert_eq!(result(&stateless(), "eth_protocolVersion", json!([])).await, 1);
-    assert_eq!(result(&stateless(), "eth_protocolVersion", json!({})).await, 1);
+fn response_limit() -> crate::rpc::answer::ResponseLimit {
+    crate::rpc::answer::ResponseLimit::new(
+        crate::cast::widen_u32_to_usize(jsonrpsee::core::TEN_MB_SIZE_BYTES),
+        0,
+    )
 }
 
 #[tokio::test]
-async fn accounts_has_no_local_signer() {
-    assert_eq!(result(&stateless(), "eth_accounts", json!([])).await, json!([]));
-    assert_eq!(result(&stateless(), "eth_accounts", json!({})).await, json!([]));
-}
-
-#[tokio::test]
-async fn uncle_count_by_hash_is_zero_after_hash_decoding() {
+async fn static_methods_decode_positional_and_named_parameters() {
     let rpc = stateless();
-    assert_eq!(
-        result(&rpc, "eth_getUncleCountByBlockHash", json!([sp_core::H256::repeat_byte(7)])).await,
-        "0x0"
-    );
-    assert_eq!(
-        result(&rpc, "eth_getUncleCountByBlockHash", json!({"hash":sp_core::H256::zero()})).await,
-        "0x0"
-    );
-    invalid(&rpc, "eth_getUncleCountByBlockHash", json!(["0x123"])).await;
-    invalid(&rpc, "eth_getUncleCountByBlockHash", json!([])).await;
+    let hash = sp_core::H256::zero();
+    for (method, positional, named, expected) in [
+        ("eth_protocolVersion", json!([]), json!({}), json!(1)),
+        ("eth_accounts", json!([]), json!({}), json!([])),
+        ("eth_mining", json!([]), json!({}), json!(false)),
+        ("eth_hashrate", json!([]), json!({}), json!("0x0")),
+        ("eth_getWork", json!([]), json!({}), json!([hash, hash, hash])),
+        ("eth_getUncleCountByBlockHash", json!([hash]), json!({"hash":hash}), json!("0x0")),
+        (
+            "eth_getUncleCountByBlockNumber",
+            json!(["latest"]),
+            json!({"numberOrHash":0}),
+            json!("0x0"),
+        ),
+        (
+            "eth_getUncleByBlockHashAndIndex",
+            json!([hash, 0]),
+            json!({"hash":hash,"index":"42"}),
+            Value::Null,
+        ),
+        (
+            "eth_getUncleByBlockNumberAndIndex",
+            json!([0, "0x2a"]),
+            json!({"numberOrHash":"safe","index":0}),
+            Value::Null,
+        ),
+        ("debug_getBadBlocks", json!([0]), json!({"number":"pending"}), json!([])),
+        (
+            "eth_submitHashrate",
+            json!([sp_core::U256::MAX, hash]),
+            json!({"hashrate":"0x0","id":hash}),
+            json!(false),
+        ),
+        (
+            "eth_submitWork",
+            json!(["0x0000000000000000", hash, hash]),
+            json!({"nonce":"0xffffffffffffffff","pow_hash":hash,"mix_digest":hash}),
+            json!(false),
+        ),
+    ] {
+        for params in [positional, named] {
+            assert_eq!(result(&rpc, method, params).await, expected, "{method}");
+        }
+    }
+    for (method, params) in [
+        ("eth_getUncleCountByBlockHash", json!(["0x123"])),
+        ("eth_getUncleCountByBlockHash", json!([])),
+        ("eth_getUncleByBlockHashAndIndex", json!([hash, -1])),
+        ("eth_getUncleByBlockHashAndIndex", json!(["0x00", 0])),
+        ("eth_getUncleByBlockHashAndIndex", json!([hash])),
+        ("eth_getUncleByBlockNumberAndIndex", json!(["latest", "0xg"])),
+        ("eth_getUncleByBlockNumberAndIndex", json!([null, 0])),
+        ("eth_submitHashrate", json!(["0xg", hash])),
+        ("eth_submitHashrate", json!(["0x0", "0x0"])),
+        ("eth_submitWork", json!(["0x0", hash, hash])),
+        ("eth_submitWork", json!(["0x0000000000000000", hash])),
+        ("debug_getBadBlocks", json!([])),
+        ("debug_getBadBlocks", json!([false])),
+    ] {
+        invalid(&rpc, method, params).await;
+    }
 }
 
-fn selectors() -> Vec<Value> {
-    vec![
+#[tokio::test]
+async fn static_block_reads_preserve_selector_forms() {
+    let rpc = stateless();
+    for selector in [
         json!("latest"),
         json!("earliest"),
         json!("safe"),
@@ -228,14 +292,14 @@ fn selectors() -> Vec<Value> {
         json!({"blockHash":sp_core::H256::repeat_byte(7), "requireCanonical":true}),
         json!({"blockHash":sp_core::H256::zero()}),
         json!(u64::MAX),
-    ]
-}
-
-#[tokio::test]
-async fn uncle_count_by_number_preserves_selector_forms() {
-    let rpc = stateless();
-    for selector in selectors() {
-        assert_eq!(result(&rpc, "eth_getUncleCountByBlockNumber", json!([selector])).await, "0x0");
+    ] {
+        for (method, params, expected) in [
+            ("eth_getUncleCountByBlockNumber", json!([selector]), json!("0x0")),
+            ("eth_getUncleByBlockNumberAndIndex", json!([selector, "0x0"]), Value::Null),
+            ("debug_getBadBlocks", json!([selector]), json!([])),
+        ] {
+            assert_eq!(result(&rpc, method, params).await, expected, "{method}");
+        }
     }
     for selector in [
         json!(null),
@@ -250,18 +314,8 @@ async fn uncle_count_by_number_preserves_selector_forms() {
 }
 
 #[tokio::test]
-async fn uncle_by_hash_and_index_is_null_after_parameter_decoding() {
+async fn uncle_queries_reject_malformed_indices_and_selectors() {
     let rpc = stateless();
-    for index in [json!(0), json!("42"), json!("0x2a")] {
-        assert_eq!(
-            result(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero(), index]))
-                .await,
-            Value::Null
-        );
-    }
-    invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero(), -1])).await;
-    invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!(["0x00", 0])).await;
-    invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero()])).await;
     let answer =
         response(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero(), "bad"]))
             .await;
@@ -274,19 +328,6 @@ async fn uncle_by_hash_and_index_is_null_after_parameter_decoding() {
             "data": "Invalid index: invalid digit found in string at line 1 column 5"
         })
     );
-}
-
-#[tokio::test]
-async fn uncle_by_number_and_index_is_null_after_parameter_decoding() {
-    let rpc = stateless();
-    for selector in selectors() {
-        assert_eq!(
-            result(&rpc, "eth_getUncleByBlockNumberAndIndex", json!([selector, "0x0"])).await,
-            Value::Null
-        );
-    }
-    invalid(&rpc, "eth_getUncleByBlockNumberAndIndex", json!(["latest", "0xg"])).await;
-    invalid(&rpc, "eth_getUncleByBlockNumberAndIndex", json!([null, 0])).await;
     for parameters in [
         r#"["latest",{"$serde_json::private::Number":"1"}]"#,
         r#"[{"$serde_json::private::Number":"1"},0]"#,
@@ -298,77 +339,6 @@ async fn uncle_by_number_and_index_is_null_after_parameter_decoding() {
         assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
         assert_eq!(answer["error"]["message"], "Invalid params");
     }
-}
-
-#[tokio::test]
-async fn mining_is_false() {
-    assert_eq!(result(&stateless(), "eth_mining", json!([])).await, false);
-    assert_eq!(result(&stateless(), "eth_mining", json!({})).await, false);
-}
-
-#[tokio::test]
-async fn hashrate_is_a_zero_quantity() {
-    assert_eq!(result(&stateless(), "eth_hashrate", json!([])).await, "0x0");
-    assert_eq!(result(&stateless(), "eth_hashrate", json!({})).await, "0x0");
-}
-
-#[tokio::test]
-async fn work_contains_exactly_three_zero_hashes() {
-    assert_eq!(
-        result(&stateless(), "eth_getWork", json!([])).await,
-        json!([sp_core::H256::zero(), sp_core::H256::zero(), sp_core::H256::zero()])
-    );
-    assert_eq!(result(&stateless(), "eth_getWork", json!({})).await.as_array().unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn submit_hashrate_decodes_quantity_and_hash_before_false() {
-    let rpc = stateless();
-    assert_eq!(
-        result(
-            &rpc,
-            "eth_submitHashrate",
-            json!([
-                "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-                sp_core::H256::zero()
-            ])
-        )
-        .await,
-        false
-    );
-    assert_eq!(
-        result(&rpc, "eth_submitHashrate", json!({"hashrate":"0x0","id":sp_core::H256::zero()}))
-            .await,
-        false
-    );
-    invalid(&rpc, "eth_submitHashrate", json!(["0xg", sp_core::H256::zero()])).await;
-    invalid(&rpc, "eth_submitHashrate", json!(["0x0", "0x0"])).await;
-}
-
-#[tokio::test]
-async fn submit_work_decodes_nonce_and_hashes_before_false() {
-    let rpc = stateless();
-    assert_eq!(
-        result(
-            &rpc,
-            "eth_submitWork",
-            json!(["0x0000000000000000", sp_core::H256::zero(), sp_core::H256::zero()])
-        )
-        .await,
-        false
-    );
-    assert_eq!(
-        result(
-            &rpc,
-            "eth_submitWork",
-            json!({"nonce":"0xffffffffffffffff", "pow_hash":sp_core::H256::zero(),"mix_digest":sp_core::H256::zero()})
-        )
-        .await,
-        false
-    );
-    invalid(&rpc, "eth_submitWork", json!(["0x0", sp_core::H256::zero(), sp_core::H256::zero()]))
-        .await;
-    invalid(&rpc, "eth_submitWork", json!(["0x0000000000000000", sp_core::H256::zero()])).await;
 }
 
 #[tokio::test]
@@ -420,16 +390,6 @@ async fn send_transaction_reports_no_signer_after_request_decoding() {
         assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
         assert_eq!(answer["error"]["message"], "Invalid params");
     }
-}
-
-#[tokio::test]
-async fn bad_blocks_requires_a_selector_and_returns_an_empty_array() {
-    let rpc = stateless();
-    for selector in selectors() {
-        assert_eq!(result(&rpc, "debug_getBadBlocks", json!([selector])).await, json!([]));
-    }
-    invalid(&rpc, "debug_getBadBlocks", json!([])).await;
-    invalid(&rpc, "debug_getBadBlocks", json!([false])).await;
 }
 
 #[tokio::test]

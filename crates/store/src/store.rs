@@ -40,7 +40,7 @@ use sp_core::traits::CallContext;
 use sp_state_machine::{StorageKey, StorageValue};
 use sp_storage::{ChildInfo, StateVersion};
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
-use substrate_prometheus_endpoint::{self, Counter, Gauge, Histogram, Registry, U64};
+use substrate_prometheus_endpoint::{self, Counter, Histogram, Registry, U64};
 
 use crate::chain::Chain;
 use crate::code::history::{Family as _, HeapPages};
@@ -569,10 +569,8 @@ impl Published {
     /// The head every finalized reader and the pruning window take: GRANDPA's, or the committed
     /// head while its fold stands at a hard fork with no header.
     pub(crate) fn finalized(&self) -> Option<FinalHead> {
-        match FinalHead::of(&self.authorities) {
-            Some(head) => Some(head),
-            None => self.committed.as_ref().map(FinalHead::at_fork),
-        }
+        Heads { committed: self.committed, finalized: FinalHead::of(&self.authorities) }
+            .final_head()
     }
 
     /// The block the held blocks extend: the committed head, or GRANDPA's before the first commit.
@@ -640,7 +638,6 @@ impl Published {
         read: &ReadTransaction,
         chain: &Chain,
         view: Arc<view::View>,
-        hasher: crate::SeedableRandomState,
     ) -> Result<Self, StoreError> {
         let revision = catalogue_revision(&read.open_table(CATALOGUE_REVISION)?)?;
         // reason: recovery restores the finalized head and its proof before `opened` reads the
@@ -649,7 +646,7 @@ impl Published {
         Ok(Self {
             occurrences: import::index::Head::default(),
             generations: Arc::default(),
-            authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
+            authorities: Arc::new(chain.authority_set()),
             committed: None,
             merkle: MerkleValues::try_new(Vec::new())?,
             drained_merkle: MerkleValues::try_new(Vec::new())?,
@@ -702,6 +699,8 @@ pub(crate) struct Committed {
     pub numbers: Mutex<
         std::collections::HashMap<[u8; blockchain::HASH_BYTES], u32, crate::SeedableRandomState>,
     >,
+    /// The hasher seed copied by scoped captures without locking `numbers`.
+    pub hasher: crate::SeedableRandomState,
     pub metadata: OnceLock<ReadOnlyTable<u8, u32>>,
     pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; blockchain::HASH_BYTES]>>>,
     /// The opening boundary derived from this publication's metadata and files.
@@ -916,13 +915,20 @@ impl Committed {
         commit: u64,
         db: &Arc<Db>,
         publications: &Arc<AtomicU64>,
+        hasher: crate::SeedableRandomState,
     ) -> Result<Self, StoreError> {
         let code = match published.committed {
             Some(head) => head_code(&read.open_table(code::history::IDENTITIES)?, head.number())?,
             None => HeadCode::Unrecorded,
         };
         let sources = undrained(&published);
-        Ok(Self::with_sources(published, sources, Arc::new(read), &code, commit, db, publications))
+        Ok(Self::with_sources(
+            published,
+            sources,
+            Snapshot { read: Arc::new(read), code, commit, hasher },
+            db,
+            publications,
+        ))
     }
 
     #[expect(
@@ -932,16 +938,14 @@ impl Committed {
     fn with_sources(
         published: Published,
         sources: IndexedRanges,
-        read: Arc<ReadTransaction>,
-        code: &HeadCode,
-        commit: u64,
+        snapshot: Snapshot,
         db: &Arc<Db>,
         publications: &Arc<AtomicU64>,
     ) -> Self {
+        let Snapshot { read, code, commit, hasher } = snapshot;
         // reason: the count is a statistic; no other memory is published through it.
         let _ = publications.fetch_add(1, Ordering::Relaxed);
-        let numbers =
-            Mutex::new(std::collections::HashMap::with_hasher(*published.authorities.hasher()));
+        let numbers = Mutex::new(std::collections::HashMap::with_hasher(hasher));
         Self {
             published,
             sources,
@@ -951,11 +955,12 @@ impl Committed {
             bodies: OnceLock::new(),
             key_lookup: OnceLock::new(),
             numbers,
+            hasher,
             metadata: OnceLock::new(),
             identities: OnceLock::new(),
             history_start: OnceLock::new(),
             clock: OnceLock::new(),
-            code: *code,
+            code,
             commit,
             source_charge: None,
             publications: Arc::clone(publications),
@@ -1001,9 +1006,12 @@ impl Committed {
         let mut captured = Self::with_sources(
             facts,
             sources,
-            Arc::clone(&self.read),
-            &self.code,
-            self.commit,
+            Snapshot {
+                read: Arc::clone(&self.read),
+                code: self.code,
+                commit: self.commit,
+                hasher: self.hasher,
+            },
             &self.db,
             &self.publications,
         );
@@ -1270,8 +1278,6 @@ pub(crate) struct Core {
     pub publications: Arc<AtomicU64>,
     /// The counts of the store's writes, which `db`'s backend shares.
     pub writes: crate::metrics::Writes,
-    /// Leaf block-cache shards; their guards never span I/O or admission callbacks.
-    pub cache: Arc<crate::cache::Cache>,
     /// Leaf storage-value shards, by block hash, child trie and key; their guards never span I/O
     /// or a callback.
     pub values: crate::cache::Values,
@@ -1280,13 +1286,8 @@ pub(crate) struct Core {
     /// paged read, takes them instead of rebuilding them. A leaf guard held only to compare and
     /// share the slot.
     pub reconstructed: Mutex<Option<Reconstructed>>,
-    /// The kept and spilled files whose identity holds an open descriptor.
-    pub open_files: Gauge<U64>,
     /// Checks at which a held import found the backlog full and waited for the drain.
     pub import_waits: Counter<U64>,
-    /// The run files one scratch merge reads at once, from the merges' share of the descriptors.
-    pub scratch_fan_in: usize,
-    pub directory: PathBuf,
     /// After Store.closing and before Core.writing. Shared while capturing readers' facts and
     /// leases and while a drain mints its file's identity; exclusive while
     /// closing and pruning record or remove files. States and per-call
@@ -1315,25 +1316,35 @@ pub(crate) struct Core {
     pub pruning: Pruning,
     /// Every held block's versions, the tree's and the generations' alike.
     pub held: Arc<crate::state::NonCanonicalOverlay>,
-    /// Before retired; identity creation and unlink rechecks may nest that queue guard.
-    pub pins: Arc<Mutex<Pins>>,
     /// Before GRANDPA's authority set and the SDK import lock. Held through one prepared import.
     pub preparing: Mutex<()>,
     /// Leaf; a publication guard clears this before preparing is released.
     pub prepared: Mutex<Option<(H256, crate::prepare::Handoff)>>,
     /// The points of this store's work where its tests run their faults.
     pub faults: crate::Faults,
-    /// Leaf: content identities whose bytes or checksums this process admitted.
-    pub checked: Arc<Mutex<pin::Checked>>,
-    /// Leaf, after pins when nested. Pop releases this guard before an identity lookup or unlink.
-    pub retired: Arc<Mutex<pin::Retired>>,
     /// Leaf, taken before any other guard except `preparing`: the blocks reads lease, and the
     /// removal claim a fresh lease waits out. A claim is taken under `files` written and
     /// `writing`, so a lease taken under either never waits.
     pub leases: Arc<Leases>,
-    pub lock_guard: Arc<Lock>,
+    /// Store-wide handles shared with every live file identity, holding the directory lock.
+    pub shared: Arc<pin::Shared>,
     /// Last, so it drops after `db` and the directory lock: its signal follows redb's close.
     pub closed: Closing,
+}
+
+/// Core handles constructed together by [`Store::open_core`].
+struct CoreHandles {
+    core: Arc<Core>,
+    nodes: Arc<SharedCache>,
+    progress: Arc<progress::Progress>,
+}
+
+/// The read snapshot, head code, commit identifier and hasher seed of one [`Committed`].
+struct Snapshot {
+    read: Arc<ReadTransaction>,
+    code: HeadCode,
+    commit: u64,
+    hasher: crate::SeedableRandomState,
 }
 
 /// The guards a commit admitted by `Store::admit` holds: closing and the files lock where a
@@ -1437,7 +1448,7 @@ impl Core {
 
     /// Reports `event` of this store through the effects it was opened with.
     pub(crate) fn report(&self, event: &crate::sync::Event) {
-        crate::sync::report(self.writes.effects, &self.directory, event);
+        crate::sync::report(self.writes.effects, &self.shared.directory, event);
     }
 
     /// Leases `number`, waiting out a claimed removal until it installs or fails; the caller then
@@ -1507,9 +1518,7 @@ impl Core {
         Ok(Committed::with_sources(
             next,
             sources,
-            read,
-            &code,
-            commit,
+            Snapshot { read, code, commit, hasher: self.hasher },
             &self.db,
             &self.publications,
         ))
@@ -1555,9 +1564,12 @@ impl Core {
         self.install(Committed::with_sources(
             published,
             current.sources.clone(),
-            Arc::clone(&current.read),
-            &current.code,
-            commit,
+            Snapshot {
+                read: Arc::clone(&current.read),
+                code: current.code,
+                commit,
+                hasher: self.hasher,
+            },
             &self.db,
             &self.publications,
         ));
@@ -1584,6 +1596,16 @@ impl Core {
         Ok(Arc::new(self.publication(viewed, commit, self.db.begin_read()?)?))
     }
 
+    /// A publication built from `published`, `commit`, and `read` against this core's database.
+    fn publication(
+        &self,
+        published: Published,
+        commit: u64,
+        read: ReadTransaction,
+    ) -> Result<Committed, StoreError> {
+        Committed::try_new(published, read, commit, &self.db, &self.publications, self.hasher)
+    }
+
     /// The finalized position committed with the committed open rows.
     fn head(&self) -> Result<Option<(u32, H256)>, StoreError> {
         Ok(resume(&self.db.begin_read()?)?.committed.map(|head| (head.number, head.hash)))
@@ -1605,25 +1627,6 @@ impl Core {
             self.publish(self.db.begin_write()?, self.facts(), Durability::Flushed)?;
         }
         Ok(())
-    }
-
-    fn restore_facts(
-        &self,
-        published: &mut Published,
-        read: &ReadTransaction,
-    ) -> Result<(), StoreError> {
-        self.read_facts(published, &read.open_table(METADATA)?)
-    }
-
-    /// The writer excludes every other commit from its commit through `read`, so `read` is
-    /// exactly the snapshot `published` was prepared from.
-    fn publication(
-        &self,
-        published: Published,
-        commit: u64,
-        read: ReadTransaction,
-    ) -> Result<Committed, StoreError> {
-        Committed::try_new(published, read, commit, &self.db, &self.publications)
     }
 
     /// The scalar publication facts of `write`, after its final mutation.
@@ -1648,9 +1651,6 @@ impl Core {
     ) -> Result<(), StoreError> {
         published.appended = self::metadata(metadata, APPENDED)?;
         published.complete = metadata_row(metadata, COMPLETE)?;
-        if published.complete.is_some() {
-            let _ = self::metadata(metadata, HISTORY_HEAD)?;
-        }
         published.lowest = metadata.get(LOWEST)?.map(|row| row.value());
         published.requested_first =
             published.finalized().map(|head| prune::first(&head, self.pruning.states, 0));
@@ -1736,16 +1736,29 @@ pub(crate) enum Site {
     Recorded,
 }
 
-/// The store directory's exclusive lock, released when it drops. A child process spawned while
-/// the lock is held refers to its open file until the child executes, so closing alone would
-/// leave the directory locked after the store drops.
+/// Releases the advisory lock held on `file`, logging any OS refusal.
+pub(crate) fn unlock(file: &fs::File) {
+    if let Err(error) = file.unlock() {
+        log::debug!("store directory cannot be unlocked: {error}");
+    }
+}
+
+/// The store directory's exclusive lock, released when it drops unless transferred into
+/// [`pin::Shared`]. A child process spawned while the lock is held refers to its open file until
+/// the child executes, so closing alone would leave the directory locked after the store drops.
 #[clippy::has_significant_drop]
-pub(crate) struct Lock(fs::File);
+pub(crate) struct Lock(Option<fs::File>);
+
+impl Lock {
+    fn into_file(mut self) -> fs::File {
+        self.0.take().expect("Lock holds its descriptor until transferred")
+    }
+}
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        if let Err(error) = self.0.unlock() {
-            log::debug!("store directory cannot be unlocked: {error}");
+        if let Some(file) = &self.0 {
+            unlock(file);
         }
     }
 }
@@ -1797,6 +1810,10 @@ macro_rules! chain_tables {
             $transaction,
             <crate::code::history::HeapPages as crate::code::history::Family>::TABLE,
         )?;
+        $required($transaction, crate::runtime::PREPARED)?;
+        $required($transaction, crate::runtime::RESPONSES)?;
+        $required($transaction, crate::runtime::DURATIONS)?;
+        $required($transaction, code::declared::DECLARATIONS)?;
     };
 }
 
@@ -1941,10 +1958,6 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     chain_tables!(held, open_required);
-    open_required(held, crate::runtime::PREPARED)?;
-    open_required(held, crate::runtime::RESPONSES)?;
-    open_required(held, crate::runtime::DURATIONS)?;
-    open_required(held, code::declared::DECLARATIONS)?;
     undeclared(read, &inventory.names)
 }
 
@@ -1967,10 +1980,6 @@ fn initialize(
     let write = db.begin_write()?;
     let created = &write;
     chain_tables!(created, create);
-    create(created, crate::runtime::PREPARED)?;
-    create(created, crate::runtime::RESPONSES)?;
-    create(created, crate::runtime::DURATIONS)?;
-    create(created, code::declared::DECLARATIONS)?;
     let _ = write.open_table(STORE_ID)?.insert((), *identity)?;
     let _ = write.open_table(CATALOGUE_REVISION)?.insert((), 0)?;
     crate::unfinalized::write_leaves(&write, &mut crate::unfinalized::Leaves::new())?;
@@ -2147,8 +2156,7 @@ fn open_database(
     // its intent in `pending`; the name is made durable before this open writes the pair, makes
     // the node directory or removes `pending`.
     if admission::present(&pending.join(admission::CREATING))? {
-        crate::sync::directory(writes.effects, directory);
-        writes.directory_syncs.inc();
+        sync_directory(writes, directory);
     }
     let db = existing(self::database(directory), database, writes.clone())?;
     let state = view::open(directory, &builder(state_cache), writes)?;
@@ -2175,17 +2183,16 @@ fn reading(
     Ok(Opened { db, state, chain, pruning, files })
 }
 
+/// Synchronizes `path` through `writes`'s effects and counts the directory sync.
+#[track_caller]
+pub(crate) fn sync_directory(writes: &crate::metrics::Writes, path: &Path) {
+    crate::sync::directory(writes.effects, path);
+    writes.directory_syncs.inc();
+}
+
 /// The name a refusal gives the entry at `path`, a text only shown to the operator.
 pub(crate) fn named(path: &Path) -> String {
     format!("{}", path.display())
-}
-
-/// What an open builds the store's databases with: the chain database's builder, the state
-/// database's cache bytes and the write counters.
-struct Databases<'open> {
-    builder: &'open redb::Builder,
-    state_cache: u64,
-    writes: &'open crate::metrics::Writes,
 }
 
 /// The databases `source` names in `directory`, with the lock the admission took: those of an
@@ -2194,18 +2201,20 @@ fn open_source(
     directory: &Path,
     source: admission::Source,
     randomness: Option<&Randomness>,
-    databases: &Databases<'_>,
+    redb_cache: u64,
+    writes: &crate::metrics::Writes,
     request: crate::chain::Request,
     requested: pruning::Request,
 ) -> Result<(Lock, Opened), StoreError> {
-    let &Databases { builder, state_cache, writes } = databases;
+    let builder = builder(redb_cache / 2);
+    let state_cache = redb_cache - redb_cache / 2;
     match source {
         admission::Source::Existing { lock, admitted } => {
             let opened = match randomness {
                 Some(_) => open_database(
                     directory,
                     admitted,
-                    builder,
+                    &builder,
                     state_cache,
                     request,
                     requested,
@@ -2221,7 +2230,7 @@ fn open_source(
             };
             let opened = create_database(
                 directory,
-                builder,
+                &builder,
                 state_cache,
                 request,
                 requested,
@@ -2264,8 +2273,7 @@ fn create_database(
         let _ = discarded(&path)?;
     }
     for path in [&pending, directory] {
-        crate::sync::directory(writes.effects, path);
-        writes.directory_syncs.inc();
+        sync_directory(writes, path);
     }
     let creating = pending.join("store.redb");
     let store_file = self::database(directory);
@@ -2280,8 +2288,7 @@ fn create_database(
     // reason: `state.redb` and `block_times` are synchronized in `directory` by `view::create`
     // before `store.redb` is named beside them.
     fs::rename(&creating, &store_file).map_err(crate::error::access(&store_file))?;
-    crate::sync::directory(writes.effects, directory);
-    writes.directory_syncs.inc();
+    sync_directory(writes, directory);
     let (db, state) = (Db::Writer(db), Db::Writer(state));
     Ok(Opened { db, state, chain, pruning, files: admission::Files::default() })
 }
@@ -2376,7 +2383,7 @@ fn lock(path: &Path) -> Result<(PathBuf, Lock), StoreError> {
         TryLockError::WouldBlock => StoreError::StoreBusy,
         TryLockError::Error(error) => crate::error::access(&directory)(error),
     })?;
-    let lock = Lock(lock);
+    let lock = Lock(Some(lock));
     Ok((directory, lock))
 }
 
@@ -2397,9 +2404,7 @@ pub(crate) fn metadata<Rows: ReadableTable<u8, u32>>(
 }
 
 pub(crate) fn catalogue_changed(revisions: &mut Table<'_, (), u64>) -> Result<(), StoreError> {
-    let Some(next) = catalogue_revision(revisions)?.checked_add(1) else {
-        return Err(StoreError::OrdinalOverflow);
-    };
+    let next = catalogue_revision(revisions)? + 1;
     let _ = revisions.insert((), next)?;
     Ok(())
 }
@@ -2543,10 +2548,7 @@ impl GenerationQueue {
     }
 
     pub(crate) fn admitted(&self, blocks: usize) -> Result<bool, StoreError> {
-        let Ok(blocks) = u32::try_from(blocks) else { return Err(StoreError::TooManyBlocks) };
-        let Some(_) = self.next.checked_add(blocks) else {
-            return Err(StoreError::OrdinalOverflow);
-        };
+        let Ok(_) = u32::try_from(blocks) else { return Err(StoreError::TooManyBlocks) };
         let (_, frozen, borrowed) = self.statuses();
         Ok(frozen + borrowed <= 1)
     }
@@ -2615,10 +2617,7 @@ impl GenerationQueue {
                 replacement = Some(Replacement { generation, candidate });
             } else {
                 let ordinal = next.next;
-                let Some(following) = next.next.checked_add(1) else {
-                    return Err(StoreError::OrdinalOverflow);
-                };
-                next.next = following;
+                next.next += 1;
                 next.generations.push_back(LiveGeneration {
                     ordinal,
                     blocks: changes.number()..=last.number(),
@@ -2849,11 +2848,6 @@ fn missing(
     }
 }
 
-fn unread_row<Error>(unread: &mut Option<Error>, error: Error) -> StoreError {
-    *unread = Some(error);
-    StoreError::InvalidSource
-}
-
 /// The transaction's four native write tables, which a state import fills together.
 struct StateTables<'tables, 'write> {
     next: &'tables mut Published,
@@ -2976,22 +2970,12 @@ struct FileRows {
 
 /// The descriptors the node holds beside one for each kept file: the databases, spilled
 /// segments, scratch merges, sockets and the SDK's own.
-pub(crate) const DESCRIPTORS_BESIDE_FILES: u64 = 4096;
+pub(crate) const DESCRIPTORS_BESIDE_FILES: u32 = 4096;
 
-/// The part of [`DESCRIPTORS_BESIDE_FILES`] the scratch merges share; the other half holds the
-/// databases, spilled segments, sockets and the SDK's own.
-pub(crate) const MERGE_DESCRIPTORS: u64 = DESCRIPTORS_BESIDE_FILES / 2;
-
-/// The descriptors a scratch merge holds beside its fan-in: the one run more that a level reads,
-/// and the run it writes.
-const MERGE_HELD_BESIDE_FAN_IN: u64 = 2;
-
-/// The runs one scratch merge reads, within the `share` of descriptors the merges have; merges
-/// run one at a time under the closing slot.
-pub(crate) fn scratch_fan_in(share: u64) -> usize {
-    usize::try_from(share - MERGE_HELD_BESIDE_FAN_IN)
-        .expect("a share of a 64-bit count fits a fan-in")
-}
+/// The runs one scratch merge reads, within half of [`DESCRIPTORS_BESIDE_FILES`] minus the one
+/// extra run a level reads and the run it writes; merges run one at a time under the closing slot.
+pub(crate) const SCRATCH_FAN_IN: usize =
+    crate::cast::widen_u32_to_usize(DESCRIPTORS_BESIDE_FILES / 2 - 2);
 
 /// Refuses a store with more kept `files` than the process's hard open-file limit holds beside the
 /// node's other descriptors, rather than failing reads once the files are open. The node raises its
@@ -2999,18 +2983,11 @@ pub(crate) fn scratch_fan_in(share: u64) -> usize {
 pub(crate) fn descriptor_limit(files: usize) -> Result<(), StoreError> {
     let files = u64::try_from(files).expect("a file count fits 64 bits");
     match rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum {
-        Some(limit) if limit < files.saturating_add(DESCRIPTORS_BESIDE_FILES) => {
+        Some(limit) if limit < files.saturating_add(u64::from(DESCRIPTORS_BESIDE_FILES)) => {
             Err(StoreError::DescriptorLimit { files, limit })
         }
         Some(_) | None => Ok(()),
     }
-}
-
-/// The inputs of an open that may create a store and record an explicit pruning policy.
-pub(crate) struct Creating<'caller> {
-    pub pruning: pruning::Request,
-    pub registry: Option<&'caller Registry>,
-    pub randomness: &'caller Randomness,
 }
 
 /// A piece of the long work the open of an existing store does before the store serves, which
@@ -3032,7 +3009,6 @@ pub struct Accepted<'open> {
     registry: Option<&'open Registry>,
     randomness: Option<&'open Randomness>,
     resources: Resources,
-    scratch_fan_in: usize,
     writes: crate::metrics::Writes,
 }
 
@@ -3119,20 +3095,13 @@ impl<'open> Accepted<'open> {
             registry,
             randomness,
             resources: Resources { hasher, effects: _, budgets: Budgets { cache_bytes } },
-            scratch_fan_in,
             writes,
         } = self;
         let (directory, source) = admission.into_parts();
         let cache = crate::cache::split(cache_bytes);
-        let builder = builder(cache.redb / 2);
-        let databases = Databases {
-            builder: &builder,
-            state_cache: cache.redb - cache.redb / 2,
-            writes: &writes,
-        };
         let importing = randomness.is_some();
         let (lock, opened) =
-            open_source(&directory, source, randomness, &databases, request, requested)?;
+            open_source(&directory, source, randomness, cache.redb, &writes, request, requested)?;
         let Opened { db, state, chain, pruning, files } = opened;
         // reason: building the head's tries admits each head row.
         let resumed = resume(&db.begin_read()?)?;
@@ -3144,17 +3113,7 @@ impl<'open> Accepted<'open> {
             remove_leftovers(&directory)?;
         }
         let store = Store::load(
-            CoreParts {
-                hasher,
-                directory,
-                lock,
-                db,
-                state,
-                writes,
-                pruning,
-                cache,
-                scratch_fan_in,
-            },
+            CoreParts { hasher, directory, lock, db, state, writes, pruning, cache },
             dense,
             files,
             chain,
@@ -3203,18 +3162,6 @@ struct CoreParts {
     pruning: Pruning,
     /// The cache budget shared by redb, nodes, files and values.
     cache: crate::cache::Shares,
-    /// The run files one scratch merge reads at once.
-    scratch_fan_in: usize,
-}
-
-/// What `Store::open_core` builds: the core, its node cache and its commit progress.
-struct OpenedCore {
-    /// The store's shared state.
-    core: Arc<Core>,
-    /// The node cache.
-    nodes: Arc<SharedCache>,
-    /// Each commit and the store's end.
-    progress: Arc<progress::Progress>,
 }
 
 /// The databases and the chain and pruning an open settled on, and the file catalogue admission
@@ -3292,13 +3239,7 @@ impl Store {
             Some(pruning) => pruning::Request::from(&pruning),
             None => pruning::Request::default(),
         };
-        Self::open_at(
-            path,
-            chain,
-            resources,
-            &Creating { pruning, registry, randomness },
-            MERGE_DESCRIPTORS,
-        )
+        Self::open_at(path, chain, resources, pruning, registry, randomness)
     }
 
     /// [`Self::open`] for a command that states each count of the pruning or leaves it out.
@@ -3311,13 +3252,7 @@ impl Store {
         registry: Option<&Registry>,
         randomness: &Randomness,
     ) -> Result<Arc<Self>, StoreError> {
-        Self::open_at(
-            path,
-            chain,
-            resources,
-            &Creating { pruning, registry, randomness },
-            MERGE_DESCRIPTORS,
-        )
+        Self::open_at(path, chain, resources, pruning, registry, randomness)
     }
 
     /// [`Admission::open_existing`] of the store at `path`.
@@ -3349,17 +3284,17 @@ impl Store {
         )
     }
 
-    /// Opens the store at `path`, its scratch merges sharing `merge_descriptors` descriptors.
+    /// Opens the store at `path`.
     pub(crate) fn open_at(
         path: &Path,
         chain: crate::chain::Request,
         resources: Resources,
-        creating: &Creating<'_>,
-        merge_descriptors: u64,
+        pruning: pruning::Request,
+        registry: Option<&Registry>,
+        randomness: &Randomness,
     ) -> Result<Arc<Self>, StoreError> {
         let admission = Self::admit_to_create(path, resources.budgets.cache_bytes)?;
-        let creating = Some(creating);
-        Self::accepted(admission, chain, resources, creating, merge_descriptors)?.open()
+        Self::accepted(admission, chain, resources, pruning, registry, Some(randomness))?.open()
     }
 
     pub(crate) fn pin_floor(&self) -> Option<u32> {
@@ -3418,25 +3353,11 @@ impl Store {
     /// fork's at the block.
     pub fn bootstrap<Stream: Iterator<Item = Result<Row, StoreError>>>(
         &self,
-        rows: Stream,
+        mut rows: Stream,
         header: &Header,
         body: Option<&[u8]>,
     ) -> Result<Proven, StoreError> {
-        self.bootstrap_reading(rows, header, body)
-    }
-
-    /// [`Self::bootstrap`] from rows whose source fails with the caller's error: the first such
-    /// error stops the import and is returned in place of the store's.
-    pub fn bootstrap_reading<
-        Error: From<StoreError>,
-        Stream: Iterator<Item = Result<Row, Error>>,
-    >(
-        &self,
-        rows: Stream,
-        header: &Header,
-        body: Option<&[u8]>,
-    ) -> Result<Proven, Error> {
-        let finalized = Finalized::retained(header, &header.hash(), None, None)?;
+        let finalized = Finalized::retained(header, &header.hash(), None);
         let warp = self.warp.lock();
         let fragments = match &*warp {
             Some(warped) => warped.history.blocks.as_slice(),
@@ -3461,9 +3382,7 @@ impl Store {
         let (_, change) =
             finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
         enacted.extend(change);
-        let mut unread = None;
-        let mut rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
-        let imported = self.import_state(
+        self.import_state(
             StateRows::Stream(&mut rows),
             StateImport {
                 finalized: &finalized,
@@ -3474,11 +3393,7 @@ impl Store {
                 aux: &[],
                 body,
             },
-        );
-        match unread {
-            Some(error) => Err(error),
-            None => imported.map_err(Error::from),
-        }
+        )
     }
 
     /// `bootstrap` with the auxiliary writes of the SDK client operation importing the state,
@@ -3577,9 +3492,13 @@ impl Store {
         let CursorBlock { blocks, authorities, change } =
             self.committing(Arc::new(block), body, justification)?;
         self.until_closable(&blocks)?;
-        self.write_store_finality(
+        self.write_blocks(
             &blocks,
-            AuthorityRecords { authorities, step: Step::Commit, recorded: change.as_slice() },
+            &[],
+            None,
+            None,
+            Some(AuthorityRecords { authorities, step: Step::Commit, recorded: change.as_slice() }),
+            None,
         )
     }
 
@@ -3606,9 +3525,13 @@ impl Store {
             return Ok(());
         };
         match blocks {
-            Some((last, prefix)) => self.write_store_finality(
+            Some((last, prefix)) => self.write_blocks(
                 &Finalization { disposition: FinalityDisposition::Held, last, prefix },
-                AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted },
+                &[],
+                None,
+                None,
+                Some(AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted }),
+                None,
             ),
             None => {
                 let records =
@@ -3693,21 +3616,6 @@ impl Store {
         self.core.publish(write, next, Durability::Flushed)
     }
 
-    /// Captures the current native best head and registers for subsequent committed changes
-    /// under the same guard. The receiver reports lag if more than 16 updates are pending.
-    pub fn subscribe_best_heads(
-        &self,
-    ) -> ((u32, H256), tokio::sync::broadcast::Receiver<(u32, H256)>) {
-        let read = self.tree.read();
-        if let Some(sender) = read.best_head_sender() {
-            return (self.best_in(&read, &self.core.published.load()), sender.subscribe());
-        }
-        drop(read);
-        let mut tree = self.tree.write();
-        let head = self.best_in(&tree, &self.core.published.load());
-        (head, tree.subscribe_best_heads())
-    }
-
     /// The next commit, or the closing worker's failure once it has failed: a waiter's loop
     /// registers with this before it checks what it waits for, and returns the failure from either.
     pub fn changed(&self) -> Result<Changed, StoreError> {
@@ -3781,6 +3689,24 @@ impl Store {
         self.core.lease(number)
     }
 
+    /// Constructs a `BlockTrie` over `view` with this store's shared caches and the chosen read
+    /// histogram.
+    pub(crate) fn trie(
+        &self,
+        view: crate::state::FinalizedView,
+        reads: fn(&Metrics) -> &Histogram,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<BlockTrie, StoreError> {
+        BlockTrie::try_new(
+            view,
+            Arc::clone(&self.chain),
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.runtimes),
+            self.reads(reads),
+            charge,
+        )
+    }
+
     /// The head state of `published`, under `hold`, which was taken before `published` loaded.
     pub(crate) fn head_state(
         &self,
@@ -3801,7 +3727,7 @@ impl Store {
             }
             None => shukuzo_core::merkle::EMPTY_TRIE_ROOT,
         };
-        BlockTrie::try_new(
+        self.trie(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(published),
@@ -3814,28 +3740,7 @@ impl Store {
                 merkle: Some(published.published.merkle.clone()),
                 code: None,
             },
-            Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
-            Arc::clone(&self.runtimes),
-            self.reads(|metrics| &metrics.head),
-            &mut shukuzo_core::memory::Charge::default(),
-        )
-    }
-
-    /// Opens the state at an already captured finalized header through the same publication.
-    pub(crate) fn state_with_header(
-        &self,
-        published: &Arc<Committed>,
-        header: &Header,
-        hold: Hold,
-        reads: fn(&Metrics) -> &Histogram,
-    ) -> Result<BlockTrie, StoreError> {
-        self.state_with_hash(
-            published,
-            header,
-            &header.hash(),
-            hold,
-            reads,
+            |metrics| &metrics.head,
             &mut shukuzo_core::memory::Charge::default(),
         )
     }
@@ -3855,7 +3760,7 @@ impl Store {
             } else {
                 None
             };
-        BlockTrie::try_new(
+        self.trie(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(published),
@@ -3865,10 +3770,7 @@ impl Store {
                 merkle,
                 code: None,
             },
-            Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
-            Arc::clone(&self.runtimes),
-            self.reads(reads),
+            reads,
             charge,
         )
     }
@@ -3924,7 +3826,7 @@ impl Store {
     /// A scratch directory under the store's `pending` directory, which the process holding the
     /// store's lock empties at open, so one a killed process leaves goes with the next open.
     pub fn pending(&self) -> Result<tempfile::TempDir, StoreError> {
-        let pending = self.core.directory.join("pending");
+        let pending = self.core.shared.directory.join("pending");
         fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
         tempfile::tempdir_in(&pending).map_err(crate::error::access(&pending))
     }
@@ -3965,11 +3867,6 @@ impl Store {
         query: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<import::History, StoreError> {
         self.read_view().history(head, inputs, query)
-    }
-
-    /// The connected ranges of retained writes through the finalized block.
-    pub fn write_ranges(&self, head: &Finalized) -> Vec<RangeInclusive<u32>> {
-        read_view::retained_writes(&self.core.published.load(), head)
     }
 
     /// Streams one bounded page of top-level and child storage mutations applied by `hash` to
@@ -4153,7 +4050,7 @@ impl Store {
 
     /// The length of the head's state database.
     pub fn state_bytes(&self) -> Result<u64, StoreError> {
-        let path = self.core.directory.join(view::FILE);
+        let path = self.core.shared.directory.join(view::FILE);
         Ok(fs::metadata(&path).map_err(crate::error::access(&path))?.len())
     }
 
@@ -4161,7 +4058,7 @@ impl Store {
     pub fn bytes(&self) -> Result<u64, StoreError> {
         let published = self.core.published.load_full();
         let mut counted = BTreeSet::new();
-        let path = self.core.directory.join("store.redb");
+        let path = self.core.shared.directory.join("store.redb");
         let mut bytes = fs::metadata(&path).map_err(crate::error::access(&path))?.len();
         for (_, record) in &published.published.catalogue {
             if !counted.insert(record.record().file.hash()) {
@@ -4254,27 +4151,12 @@ impl Store {
         admission: Admission,
         request: crate::chain::Request,
         resources: Resources,
-        creating: Option<&Creating<'open>>,
-        merge_descriptors: u64,
+        requested: pruning::Request,
+        registry: Option<&'open Registry>,
+        randomness: Option<&'open Randomness>,
     ) -> Result<Accepted<'open>, StoreError> {
-        let (requested, registry, randomness) = match creating {
-            Some(&Creating { pruning, registry, randomness }) => {
-                (pruning, registry, Some(randomness))
-            }
-            None => (pruning::Request::default(), None, None),
-        };
-        let scratch_fan_in = scratch_fan_in(merge_descriptors);
         let writes = crate::metrics::Writes::build(resources.effects)?;
-        Ok(Accepted {
-            admission,
-            request,
-            requested,
-            registry,
-            randomness,
-            resources,
-            scratch_fan_in,
-            writes,
-        })
+        Ok(Accepted { admission, request, requested, registry, randomness, resources, writes })
     }
 
     fn load(
@@ -4291,10 +4173,10 @@ impl Store {
         let load = histograms.as_ref().map(|metrics| metrics.load.start_timer());
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
-        let OpenedCore { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
+        let CoreHandles { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
         let store = Self::assemble(core, nodes, progress, chain, histograms);
         let published = store.catalogued(&read, files)?;
-        descriptor_limit(store.core.pins.lock().len())?;
+        descriptor_limit(store.core.shared.pins.lock().len())?;
         store.recover(published, read, dense)?;
         drop(load);
         Ok(store)
@@ -4308,35 +4190,36 @@ impl Store {
         read: &ReadTransaction,
         chain: &Arc<Chain>,
         parts: CoreParts,
-    ) -> Result<OpenedCore, StoreError> {
-        let CoreParts {
-            hasher,
-            directory,
-            lock,
-            db,
-            state,
-            writes,
-            pruning,
-            cache,
-            scratch_fan_in,
-        } = parts;
+    ) -> Result<CoreHandles, StoreError> {
+        let CoreParts { hasher, directory, lock, db, state, writes, pruning, cache } = parts;
         let progress = progress::Progress::start();
         let nodes = Arc::new(SharedCache::new(cache.nodes, hasher));
         let held = Arc::new(crate::state::NonCanonicalOverlay::default());
-        let lock = Arc::new(lock);
         let db = Arc::new(db);
         let state = Arc::new(state);
         let view = Arc::new(view::View::try_new(&state)?);
         let publications = Arc::new(AtomicU64::new(0));
         let opened = Committed::try_new(
-            Published::empty(read, chain, view, hasher)?,
+            Published::empty(read, chain, view)?,
             db.begin_read()?,
             0,
             &db,
             &publications,
+            hasher,
         )?;
+        let slots = block_times::Slots::open(&directory, &db, read)?;
+        let shared = Arc::new(pin::Shared {
+            blocks_per_file: chain.blocks_per_file(),
+            cache: Arc::new(crate::cache::Cache::new(cache.native)),
+            checked: Arc::new(Mutex::new(pin::Checked::default())),
+            open_files: crate::metrics::open_files()?,
+            directory,
+            pins: Mutex::new(BTreeMap::new()),
+            retired: Arc::new(Mutex::new(pin::Retired::default())),
+            lock_guard: lock.into_file(),
+        });
         let core = Arc::new(Core {
-            slots: block_times::Slots::open(&directory, &db, read)?,
+            slots,
             hasher,
             chain: Arc::clone(chain),
             db: Arc::clone(&db),
@@ -4344,13 +4227,9 @@ impl Store {
             state_writes: writes.database("state"),
             publications,
             writes,
-            cache: Arc::new(crate::cache::Cache::new(cache.native)),
             values: crate::cache::Values::new(cache.values, hasher),
             reconstructed: Mutex::new(None),
-            open_files: crate::metrics::open_files()?,
             import_waits: crate::metrics::import_waits()?,
-            scratch_fan_in,
-            directory,
             files: RwLock::new(()),
             published: ArcSwap::from_pointee(opened),
             writing: Mutex::new(()),
@@ -4358,22 +4237,19 @@ impl Store {
             commits: AtomicU64::new(0),
             pruning,
             held,
-            pins: Arc::new(Mutex::new(BTreeMap::new())),
             preparing: Mutex::new(()),
             prepared: Mutex::new(None),
             faults: crate::Faults::default(),
-            checked: Arc::new(Mutex::new(pin::Checked::default())),
-            retired: Arc::new(Mutex::new(pin::Retired::default())),
             leases: Arc::default(),
-            lock_guard: lock,
+            shared,
             closed: Closing::new(&progress),
         });
-        Ok(OpenedCore { core, nodes, progress })
+        Ok(CoreHandles { core, nodes, progress })
     }
 
     #[expect(
         clippy::disallowed_types,
-        reason = "the runtime cache holds a weak reference to the store it lives inside"
+        reason = "the runtime cache holds a weak reference to the store it lives inside, and the pin floor is an atomic u64"
     )]
     fn assemble(
         core: Arc<Core>,
@@ -4384,9 +4260,9 @@ impl Store {
     ) -> Arc<Self> {
         let overlay =
             GenerationQueue::new(Arc::clone(progress.committed()), chain.blocks_per_file());
-        let tree = Tree::new(crate::unfinalized::Leaves::new(), None, core.hasher);
+        let lowest_pin = Arc::new(AtomicU64::new(u64::MAX));
+        let tree = Tree::new(crate::unfinalized::Leaves::new(), None, Arc::clone(&lowest_pin));
         let headers = Mutex::new(LruMap::with_hasher(ByLength::new(CACHE_HEADERS), core.hasher));
-        let lowest_pin = Arc::clone(tree.lowest_bound());
         Arc::new_cyclic(|this| {
             let runtimes = Arc::new(crate::runtime::Cache::new(&chain, Weak::<Self>::clone(this)));
             Self {
@@ -4532,8 +4408,7 @@ impl Store {
         {
             return Err(StoreError::RecordMismatch);
         }
-        let authorities = Self::restored_authorities(
-            self,
+        let authorities = self.restored_authorities(
             &read,
             finality::HeaderTables { blocks: &block_rows, published: &published },
             finalized.as_ref(),
@@ -4552,7 +4427,7 @@ impl Store {
         }
         published.authorities = authorities;
         published.committed = committed;
-        self.core.restore_facts(&mut published, &read)?;
+        self.core.read_facts(&mut published, &read.open_table(METADATA)?)?;
         Ok(Reopened {
             published,
             drained: (drained, ordinal),
@@ -4566,7 +4441,7 @@ impl Store {
     /// The authority fold at `finalized`, the recorded finalized head, whose header the store
     /// keeps below `committed`; the chain's first hard fork's where none is recorded.
     fn restored_authorities(
-        store: &Self,
+        &self,
         read: &ReadTransaction,
         source: finality::HeaderTables<'_>,
         finalized: Option<&FinalHead>,
@@ -4574,7 +4449,7 @@ impl Store {
     ) -> Result<Arc<AuthoritySet>, StoreError> {
         let head = match finalized {
             Some(&FinalHead { number, hash }) => {
-                let Some(head) = finality::at(store, source, number, committed)? else {
+                let Some(head) = finality::at(self, source, number, committed)? else {
                     return Err(StoreError::MissingHeader { block: number });
                 };
                 if head.hash() != hash {
@@ -4588,7 +4463,7 @@ impl Store {
         let Some(recorded) = authority_rows.get(())? else {
             return Err(StoreError::MissingRecord);
         };
-        let mut restored = store.authority_set();
+        let mut restored = self.authority_set();
         restored.restore(recorded.value(), head)?;
         Ok(Arc::new(restored))
     }
@@ -4649,7 +4524,7 @@ impl Store {
                 metrics.export(registry)?;
             }
             self.core.writes.export(registry)?;
-            crate::metrics::descriptors(registry, &self.core.open_files)?;
+            crate::metrics::descriptors(registry, &self.core.shared.open_files)?;
             let _ =
                 substrate_prometheus_endpoint::register(self.core.import_waits.clone(), registry)?;
             crate::metrics::occupancy(registry, self)?;
@@ -4667,7 +4542,7 @@ impl Store {
         let hash = finalized.hash();
         let mut head = next.clone();
         head.committed = Some(CommittedHead::new(number, &hash));
-        BlockTrie::try_new(
+        self.trie(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: self.core.executing(head)?,
@@ -4677,10 +4552,7 @@ impl Store {
                 merkle: Some(next.merkle.clone()),
                 code: Some(proven.code_hash(number)?),
             },
-            Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
-            Arc::clone(&self.runtimes),
-            self.reads(|metrics| &metrics.head),
+            |metrics| &metrics.head,
             &mut shukuzo_core::memory::Charge::default(),
         )
     }
@@ -4730,28 +4602,21 @@ impl Store {
             &finalized.hash(),
             finalized.header(),
             body,
-            finalized.justification().map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+            finalized.justifications(),
             crate::block::FINALIZED,
         )?;
         write_metadata(&mut metadata, JUSTIFIED, Some(finalized.header().number))?;
-        {
-            let mut numbers = write.open_table(KEY_LOOKUP)?;
-            let mut occurrences = write.open_table(crate::ethereum::OCCURRENCES)?;
-            for block in kept {
-                crate::ethereum::record(&mut occurrences, block.header(), None)?;
-                crate::block::insert(
-                    &mut blocks,
-                    &mut bodies,
-                    &block.hash(),
-                    block.header(),
-                    None,
-                    block
-                        .justification()
-                        .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
-                    crate::block::FINALIZED,
-                )?;
-                let _ = numbers.insert(block.hash().0, block.header().number)?;
-            }
+        index_blocks(write, kept.iter())?;
+        for block in kept {
+            crate::block::insert(
+                &mut blocks,
+                &mut bodies,
+                &block.hash(),
+                block.header(),
+                None,
+                block.justifications(),
+                crate::block::FINALIZED,
+            )?;
         }
         finality::record_changes(write, enacted)?;
         write_metadata(&mut metadata, IMPORT_HEAD, Some(finalized.header().number))?;
@@ -4787,7 +4652,7 @@ impl Store {
             (true, proof, _) => proof,
             (false, _, _) => None,
         };
-        let finalized = Finalized::retained(&block.header, &block.hash, retained, None)?;
+        let finalized = Finalized::retained(&block.header, &block.hash, retained);
         let (_, runtime) = self.state()?.execution_version()?;
         let layout = crate::verify::body(&body, &finalized, runtime)?;
         let mut authorities = self.authority_set();
@@ -4840,8 +4705,7 @@ impl Store {
         };
         drop(published);
         let headers: Vec<_> = path.iter().map(|block| block.header.clone()).collect();
-        let declared = authorities.verifying_voters(number);
-        let declared_id = authorities.verifying(number);
+        let (declared_id, declared) = authorities.verifying(number);
         let (target, change) = finality::enacted(&mut authorities, number, |authorities| {
             for header in &committed {
                 if authorities.settle(header, None, None)?.is_break() {
@@ -4895,15 +4759,6 @@ impl Store {
         })
     }
 
-    /// Records finality from the store's own commit or a hard fork, without SDK operation writes.
-    fn write_store_finality(
-        &self,
-        blocks: &Finalization,
-        records: AuthorityRecords<'_>,
-    ) -> Result<(), StoreError> {
-        self.write_blocks(blocks, &[], None, None, Some(records), None)
-    }
-
     /// Commits `blocks`, a chain extending the head that `records` folds, in one transaction with
     /// the operation's auxiliary writes, its imported block and its best block, deleting the rows
     /// of the unfinalized blocks it finalizes and keeping only the headers of those it displaces.
@@ -4918,7 +4773,7 @@ impl Store {
         imported: Option<Imported>,
         best: Option<&H256>,
         records: Option<AuthorityRecords<'_>>,
-        mut recording: Option<backend::FinalizedReimport<'_>>,
+        recording: Option<&backend::FinalizedReimport>,
     ) -> Result<(), StoreError> {
         let last = &blocks.last;
         let step = records.as_ref().map(|records| records.step);
@@ -4935,8 +4790,8 @@ impl Store {
             }
         };
         let hashes: Vec<_> = blocks.blocks().map(|block| block.finalized.hash()).collect();
-        let WriteGuards { closing: _closing_guard, files: _files_guard, writing } =
-            self.admit(blocks.prefix.len() + 1, &mut recording)?;
+        let (WriteGuards { closing: _closing_guard, files: _files_guard, writing }, mut prepared) =
+            self.admit(blocks.prefix.len() + 1, recording)?;
         let finality = match blocks.disposition {
             FinalityDisposition::Held => Finality::Held {
                 finalized: &hashes,
@@ -4950,8 +4805,8 @@ impl Store {
         let mut update = self.tree.read().update(imported, finality, best, Some(&head))?;
         let write = self.core.db.begin_write()?;
         let mut next = self.core.facts();
-        if let Some(recording) = &mut recording {
-            recording.write(self, &write, &mut next)?;
+        if let Some(prepared) = &mut prepared {
+            prepared.write(&write, &mut next)?;
         }
         self.write_finalized(
             &write,
@@ -4966,7 +4821,7 @@ impl Store {
             Written { occurrences, write, writing, update, next },
             blocks,
             records.map(|records| (records.authorities, records.step.recorder())),
-            recording,
+            prepared,
             durability,
         )
     }
@@ -5046,9 +4901,7 @@ impl Store {
                 &finalized.hash(),
                 finalized.header(),
                 body.as_ref(),
-                finalized
-                    .justification()
-                    .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+                finalized.justifications(),
                 crate::block::FINALIZED,
             )?;
             if let Some(version) = blob {
@@ -5090,7 +4943,7 @@ impl Store {
         written: Written<'_>,
         blocks: &Finalization,
         authorities: Option<(AuthoritySet, Recorder)>,
-        recording: Option<backend::FinalizedReimport<'_>>,
+        recording: Option<backend::PreparedReimport<'_, '_>>,
         durability: Durability,
     ) -> Result<(), StoreError> {
         let Written { write, writing, update, mut next, occurrences } = written;
@@ -5150,27 +5003,31 @@ impl Store {
     /// Waits until the overlay has room for `blocks`, then holds the guards their commit takes. A
     /// finalized reimport prepares under closing, which stays held through the commit, so the
     /// sources and the catalogue revision it prepared from are the ones that commit advances.
-    fn admit<'store>(
+    fn admit<'store, 'reimport>(
         &'store self,
         blocks: usize,
-        recording: &mut Option<backend::FinalizedReimport<'_>>,
-    ) -> Result<WriteGuards<'store>, StoreError> {
+        recording: Option<&'reimport backend::FinalizedReimport>,
+    ) -> Result<
+        (WriteGuards<'store>, Option<backend::PreparedReimport<'store, 'reimport>>),
+        StoreError,
+    > {
         // Bound: Retry only if another writer took capacity before the locks. Admission under
         // the locks succeeds or the wait, preparation or admission check fails.
         loop {
             self.until_closing(|| self.overlay.read().admitted(blocks))?;
-            let closing = recording.as_ref().map(|_| self.closing.lock());
-            if let Some(recording) = recording {
-                recording.prepare(self)?;
-            }
+            let closing = recording.map(|_| self.closing.lock());
+            let prepared = recording.map(|reimport| reimport.prepare(self)).transpose()?;
             let files = closing.as_ref().map(|_| self.core.files.write());
             let writing = self.core.writing.lock();
             if self.overlay.read().admitted(blocks)? {
-                return Ok(WriteGuards { closing, files, writing });
+                return Ok((WriteGuards { closing, files, writing }, prepared));
             }
             // Drain needs closing, so a capacity wait releases every publication lock, and the
             // next attempt waits and prepares again.
-            drop((writing, files, closing));
+            drop(writing);
+            drop(files);
+            drop(prepared);
+            drop(closing);
         }
     }
 
@@ -5263,17 +5120,12 @@ impl Store {
         mut next: Published,
         durability: Durability,
     ) -> Result<Committed, StoreError> {
-        {
-            let mut numbers = write.open_table(KEY_LOOKUP)?;
-            let mut occurrences = write.open_table(crate::ethereum::OCCURRENCES)?;
-            if !finalized.is_empty() && self.core.published.load().published.committed.is_some() {
-                self.core.slots.append(&write, finalized, &self.core.writes)?;
-            }
-            for block in finalized {
-                crate::ethereum::record(&mut occurrences, block.header(), None)?;
-                let _ = numbers.insert(block.hash().0, block.header().number)?;
-                finality::record_signals(&write, block.header())?;
-            }
+        if !finalized.is_empty() && self.core.published.load().published.committed.is_some() {
+            self.core.slots.append(&write, finalized, &self.core.writes)?;
+        }
+        index_blocks(&write, finalized.iter().copied())?;
+        for block in finalized {
+            finality::record_signals(&write, block.header())?;
         }
         if let Some((authorities, recorder)) = authorities {
             authorities.write(&write, recorder)?;
@@ -5301,12 +5153,6 @@ impl Store {
         let after = self.best_in(&tree, &committed);
         self.advance_values(&tree, &before.1, &after.1, finalized);
         self.core.install(committed);
-        if before != after
-            && let Some(sender) = tree.best_head_sender()
-        {
-            // A head with no receiver left is dropped by the send.
-            let _ = sender.send(after).unwrap_or(0);
-        }
         drop(tree);
         self.core.held.displaced(&left);
         drop(left);
@@ -5459,9 +5305,7 @@ impl Store {
                 &finalized.hash(),
                 header,
                 None,
-                finalized
-                    .justification()
-                    .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+                finalized.justifications(),
                 crate::block::FINALIZED,
             )?;
             record_committed(resume, &CommittedHead::new(header.number, &finalized.hash()))?;
@@ -5591,7 +5435,7 @@ impl Store {
         // describe, so it derives none of them again.
         let base = self.core.executing(base)?;
         // reason: deriving roots runs no call, so recovery selects no code.
-        BlockTrie::try_new(
+        self.trie(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(&base),
@@ -5601,10 +5445,7 @@ impl Store {
                 merkle: Some(merkle.clone()),
                 code: None,
             },
-            Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
-            Arc::clone(&self.runtimes),
-            self.reads(|metrics| &metrics.head),
+            |metrics| &metrics.head,
             &mut shukuzo_core::memory::Charge::default(),
         )
     }
@@ -5682,14 +5523,14 @@ impl Store {
     fn opening(&self, first: &(H256, u32)) -> Result<AuthoritySet, StoreError> {
         let forks = self.chain().extension().hard_forks();
         match forks.iter().position(|fork| fork.block == *first) {
-            Some(at) => Ok(AuthoritySet::try_new(
+            Some(at) => AuthoritySet::with_checkpoint(
                 forks.get(at..).expect("a found fork lies within the forks"),
-            )?
-            .with_hasher(*self.hasher())),
+                None,
+            ),
             None if self.chain().first_hard_fork().1 == 0 => {
                 // SDK proofs without a later checkpoint begin with the first enactment, or the
                 // target, rather than repeating the genesis request's root.
-                let mut authorities = AuthoritySet::try_new(forks)?.with_hasher(*self.hasher());
+                let mut authorities = AuthoritySet::with_checkpoint(forks, None)?;
                 let _ = authorities.advance(slice::from_ref(self.chain().genesis()), None)?;
                 Ok(authorities)
             }
@@ -5763,40 +5604,20 @@ impl ChangesPage {
         self.max_bytes.saturating_sub(self.bytes)
     }
 
-    fn emit_top<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
+    fn emit<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
         &mut self,
+        child: Option<&[u8]>,
         key: &[u8],
         value: Option<&[u8]>,
         charge: &mut shukuzo_core::memory::Charge,
         receive: &mut F,
     ) -> Result<bool, StoreError> {
-        let entry_bytes = key.len()
-            + value.map(<[u8]>::len).unwrap_or(0)
-            + size_of::<(Vec<u8>, Option<Vec<u8>>)>();
-        if self.emitted && self.bytes.saturating_add(entry_bytes) > self.max_bytes {
-            self.has_more = true;
-            return Ok(false);
-        }
-        charge.grow(entry_bytes)?;
-        receive(None, key, value);
-        self.emitted = true;
-        self.bytes = self.bytes.saturating_add(entry_bytes);
-        Ok(true)
-    }
-
-    fn emit_child<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
-        &mut self,
-        child_key: &[u8],
-        key: &[u8],
-        value: Option<&[u8]>,
-        charge: &mut shukuzo_core::memory::Charge,
-        receive: &mut F,
-    ) -> Result<bool, StoreError> {
-        let same_child = self.last_child.as_deref() == Some(child_key);
-        let child_overhead = if same_child {
-            0
-        } else {
-            child_key.len() + size_of::<(Vec<u8>, sp_state_machine::StorageCollection)>()
+        let new_child = child.filter(|child_key| self.last_child.as_deref() != Some(*child_key));
+        let child_overhead = match new_child {
+            Some(child_key) => {
+                child_key.len() + size_of::<(Vec<u8>, sp_state_machine::StorageCollection)>()
+            }
+            None => 0,
         };
         let entry_bytes = child_overhead
             + key.len()
@@ -5807,14 +5628,28 @@ impl ChangesPage {
             return Ok(false);
         }
         charge.grow(entry_bytes)?;
-        if !same_child {
+        if let Some(child_key) = new_child {
             self.last_child = Some(Vec::from(child_key));
         }
-        receive(Some(child_key), key, value);
+        receive(child, key, value);
         self.emitted = true;
         self.bytes = self.bytes.saturating_add(entry_bytes);
         Ok(true)
     }
+}
+
+/// Records `KEY_LOOKUP` and Ethereum occurrence index rows for each finalized block.
+fn index_blocks<'blocks, Blocks: IntoIterator<Item = &'blocks Finalized>>(
+    write: &WriteTransaction,
+    blocks: Blocks,
+) -> Result<(), StoreError> {
+    let mut numbers = write.open_table(KEY_LOOKUP)?;
+    let mut occurrences = write.open_table(crate::ethereum::OCCURRENCES)?;
+    for block in blocks {
+        crate::ethereum::record(&mut occurrences, block.header(), None)?;
+        let _ = numbers.insert(block.hash().0, block.header().number)?;
+    }
+    Ok(())
 }
 
 fn region_sort_key(region: &shukuzo_core::merkle::Key<Box<[u8]>>) -> &[u8] {
@@ -5874,13 +5709,7 @@ fn scan_packed_block<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
         for row in batch {
             let value = file::storage(row.payload())?;
             let value_bytes = value.map(|stored| stored.bytes);
-            let fit = match child {
-                None => page.emit_top(row.key(), value_bytes, charge, receive)?,
-                Some(child_key) => {
-                    page.emit_child(child_key, row.key(), value_bytes, charge, receive)?
-                }
-            };
-            if !fit {
+            if !page.emit(child, row.key(), value_bytes, charge, receive)? {
                 return Ok(());
             }
         }
@@ -6008,7 +5837,7 @@ fn collect_changes_page<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
         };
         for index in start..main.len() {
             let (key, value) = main.row(index);
-            if !page.emit_top(key, value, charge, receive)? {
+            if !page.emit(None, key, value, charge, receive)? {
                 return Ok(page);
             }
         }
@@ -6029,7 +5858,7 @@ fn collect_changes_page<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
         };
         for index in start..rows.len() {
             let (key, value) = rows.row(index);
-            if !page.emit_child(child_key, key, value, charge, receive)? {
+            if !page.emit(Some(child_key), key, value, charge, receive)? {
                 return Ok(page);
             }
         }

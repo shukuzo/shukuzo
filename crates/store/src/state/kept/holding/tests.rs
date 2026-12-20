@@ -202,7 +202,7 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
         );
     }
     drop(read);
-    let path = history.store.core().directory.join(file.name());
+    let path = history.store.core().shared.directory.join(file.name());
     assert!(path.exists(), "the holder keeps the unreferenced file on disk");
     for _ in 0..2 {
         let (at, opened) = selected.snapshot_file().unwrap();

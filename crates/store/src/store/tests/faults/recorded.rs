@@ -79,7 +79,7 @@ fn reference(recovery: &Recovery) -> Reference {
         faults::step(recovery, &store, index).unwrap();
         let _ = expected.insert(store.head().unwrap().0, snapshot(&store));
         if written.is_none() && store.boundary().unwrap().is_none() && index > 0 {
-            written = Some(faults::closed(&store, &store.core.directory));
+            written = Some(faults::closed(&store, &store.core.shared.directory));
         }
     }
     let calls = power.calls();
@@ -845,9 +845,11 @@ fn history(
             )
             | Kind::Chain(file::Chain::Block) => None,
             _ if crate::close::tests::segment(&source, &kind, from) => None,
-            Kind::Storage(_) | Kind::Chain(file::Chain::Merkle) if from <= end => {
-                Some((kind, from, fs::read(source.core.directory.join(file.name())).unwrap()))
-            }
+            Kind::Storage(_) | Kind::Chain(file::Chain::Merkle) if from <= end => Some((
+                kind,
+                from,
+                fs::read(source.core.shared.directory.join(file.name())).unwrap(),
+            )),
             Kind::Storage(_) | Kind::Chain(file::Chain::Merkle) => None,
         })
         .collect();

@@ -302,8 +302,11 @@ fn recorded(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>, segment: bo
     let claim =
         crate::tests::write_file(output.as_file_mut(), (store, kind, &range), &rows, 64 << 20)
             .unwrap();
-    fs::write(store.core().directory.join(claim.file.name()), fs::read(output.path()).unwrap())
-        .unwrap();
+    fs::write(
+        store.core().shared.directory.join(claim.file.name()),
+        fs::read(output.path()).unwrap(),
+    )
+    .unwrap();
     if let Kind::Storage(
         file::Storage::Changes(Entry::Main(_) | Entry::Child(_))
         | file::Storage::Snapshot(Entry::Main(_) | Entry::Child(_)),
@@ -444,7 +447,7 @@ fn pruning_preserves_pins() {
         for (kind, from, file, kept) in &expected {
             let pinned = remaining != 0 && *kind == code && *from == 4000;
             assert_eq!(has(&store, kind, *from), *kept, "{kind:?} at {from}");
-            assert_eq!(store.core().directory.join(file.name()).exists(), *kept || pinned);
+            assert_eq!(store.core().shared.directory.join(file.name()).exists(), *kept || pinned);
         }
     };
     check(2);

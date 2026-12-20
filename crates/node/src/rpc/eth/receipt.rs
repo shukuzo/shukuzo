@@ -1,5 +1,5 @@
 //! The original receipt envelopes and their positions in the committed Ethereum block.
-use ethereum::{EIP658ReceiptData, EnvelopedEncodable as _, ReceiptV4};
+use ethereum::{EIP658ReceiptData, ReceiptV4};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use sp_core::{H256, U256};
@@ -19,26 +19,10 @@ pub(crate) fn data(receipt: &ReceiptV4) -> &EIP658ReceiptData {
     }
 }
 
-/// The gas the receipt at `index` used and the block's gas through it. Stored receipts carry
-/// the cumulative gas; `total` is the cumulative gas of the receipt before.
-pub(crate) fn gas_used(
-    receipts: &[ReceiptV4],
-    index: usize,
-    total: &U256,
-) -> Result<(U256, U256), EthError> {
-    let used = receipts
-        .get(index)
-        .map(|row| data(row).used_gas)
-        .ok_or(EthError::Internal("Ethereum receipt position is unavailable"))?;
-    let gas =
-        used.checked_sub(*total).ok_or(EthError::Internal("Ethereum cumulative gas decreased"))?;
-    Ok((gas, used))
-}
-
-fn fields(receipt: &ReceiptV4) -> Value {
-    let row = data(receipt);
-    json!({"status":U256::from(row.status_code), "logsBloom":row.logs_bloom,
-        "type":U256::from(receipt.type_id().unwrap_or(0))})
+pub(crate) fn gas_used(receipt: &ReceiptV4, total: &mut U256) -> Result<U256, EthError> {
+    let used = data(receipt).used_gas;
+    let previous = core::mem::replace(total, used);
+    used.checked_sub(previous).ok_or(EthError::Internal("Ethereum cumulative gas decreased"))
 }
 
 /// An original receipt log and its positions at inclusion. Filters borrow its topics and data.
@@ -90,8 +74,7 @@ pub(crate) fn logs<F: FnMut(Log<'_>) -> Result<(), RpcError>>(
     bloom: &Bloom,
     mut visit: F,
 ) -> Result<(), RpcError> {
-    let digest = shukuzo_core::block::ethereum::log(&native_header.digest)
-        .map_err(EthError::DecodeDigest)?;
+    let digest = crate::rpc::eth::block::source(native_header)?;
     let (block_hash, header, transactions) = match digest {
         // A digest without transactions answers before any state is read.
         Some(shukuzo_core::block::ethereum::Log::Hashes { block: _, transactions: [] }) => {
@@ -113,13 +96,8 @@ pub(crate) fn logs<F: FnMut(Log<'_>) -> Result<(), RpcError>>(
         return Ok(());
     }
     let receipts = stored::receipts(calls, native)?;
-    if transactions.len() != receipts.len() {
-        return Err(RpcError::from(EthError::Internal(
-            "Ethereum receipt count does not match the committed block",
-        )));
-    }
     let mut log_index: u64 = 0;
-    // reason: the count check above requires one receipt per transaction hash.
+    // reason: pallet-ethereum writes one receipt per committed transaction, in order.
     for (index, (transaction_hash, receipt)) in transactions.into_iter().zip(&receipts).enumerate()
     {
         let rows = &data(receipt).logs;

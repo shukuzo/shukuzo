@@ -352,7 +352,7 @@ mod tests {
         let published = store.core.published.load_full();
         let owners = Arc::strong_count(&published.published.generations);
         let files = || {
-            std::fs::read_dir(&store.core.directory)
+            std::fs::read_dir(&store.core.shared.directory)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .filter(|name| name.len() == 64)
@@ -733,7 +733,7 @@ mod tests {
         let head = store.head();
         let changed = store.changed().unwrap();
         // A file where closing stages its outputs fails this closing.
-        let pending = store.core.directory.join("pending");
+        let pending = store.core.shared.directory.join("pending");
         if pending.is_dir() {
             std::fs::remove_dir(&pending).unwrap();
         }
@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(store.head(), head);
         Store::close_all(&store).unwrap();
         assert!(store.overlay.read().admitted(1).unwrap());
-        assert!(store.admit(1, &mut None).is_err(), "a stopped worker cannot resume commits");
+        assert!(store.admit(1, None).is_err(), "a stopped worker cannot resume commits");
     }
 
     #[test]
@@ -1420,7 +1420,7 @@ mod tests {
             recovery.import(&store, 0, recovery.changes.len(), |_, _| {});
         }
         let _parking = park.then(|| {
-            let directory = store.core.directory.clone();
+            let directory = store.core.shared.directory.clone();
             let point = point.to_owned();
             let observer: crate::sync::testing::Observer = Arc::new(move |_, synced, _| {
                 let cut = if point == "small-close-synced" {
@@ -1436,7 +1436,7 @@ mod tests {
                     }
                 }
             });
-            crate::sync::testing::observe(&store.core.directory, observer)
+            crate::sync::testing::observe(&store.core.shared.directory, observer)
         });
         if merge {
             Recovery::settle(&store).unwrap();

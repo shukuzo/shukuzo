@@ -49,7 +49,7 @@ impl Store {
         }
         crate::close::occurrences::write(self, &published, &sources, &mut written)?;
         drop(sources);
-        crate::close::synced(&self.core.directory, &self.core.writes);
+        crate::close::synced(&self.core.shared.directory, &self.core.writes);
         let removed = self.removals(&written)?;
         // reason: minting the segments' identities needs the files lock; readers hold their
         // publications, so a drain excludes none of them.
@@ -103,10 +103,7 @@ fn record_drained(
     ordinal: u32,
     last: u32,
 ) -> Result<(), StoreError> {
-    let Some(following) = ordinal.checked_add(1) else {
-        return Err(StoreError::OrdinalOverflow);
-    };
-    let _ = write.open_table(crate::store::DRAINED)?.insert((), (last, following))?;
+    let _ = write.open_table(crate::store::DRAINED)?.insert((), (last, ordinal + 1))?;
     write.open_table(crate::import::index::OCCURRENCES)?.retain_in(..=last, |_, _| false)?;
     write.open_table(crate::changes::CHANGES)?.retain_in(
         ..=crate::block::Key {

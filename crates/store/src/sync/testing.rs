@@ -70,7 +70,7 @@ impl Counts {
 /// otherwise.
 #[must_use]
 pub fn counts(store: &crate::Store) -> Counts {
-    let directory = &store.core().directory;
+    let directory = &store.core().shared.directory;
     COUNTS
         .lock()
         .iter()

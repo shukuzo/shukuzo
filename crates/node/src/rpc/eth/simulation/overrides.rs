@@ -76,23 +76,21 @@ pub(crate) struct Accounts {
     charge: Charge,
 }
 
-// The decoder takes exactly two hex digits per key and value byte, after an optional
-// 0x. With quotes, a colon, an empty account object or a slot value, and one delimiter,
-// an account entry spans at least 46 bytes before its slots and a slot entry at least
-// 134, so the costlier of the two densities bounds every mix of them. Growing a vector
-// needs at most four slots per decoded row, including the old buffer during
-// reallocation. The decoder's string scratch, code normalization and decoded code fit in
-// four additional copies of the encoded input.
-const ACCOUNT_ENTRY_BYTES: usize = 2 * H160::len_bytes() + 6;
-const SLOT_ENTRY_BYTES: usize = 4 * H256::len_bytes() + 6;
+// Four copies cover string scratch, code normalization and decoded code. The remaining
+// sixteen cover four vector slots per entry, including the old allocation during growth.
+// An account needs at least 46 input bytes. A state field adds at least ten for its prefix.
+// Each slot's 134 bytes pay for both its vector entry and the retained overlay row.
+const ENTRY_FACTOR: usize = 16;
+const _: () = assert!(
+    4 * size_of::<(H160, usize, Account)>() <= ENTRY_FACTOR * 46
+        && PREFIX_BYTES <= ENTRY_FACTOR * 10,
+    "the shortest account funds the vector and a state field funds its storage prefix",
+);
 
 impl Accounts {
     pub(crate) fn decode(raw: &RawValue, input: &Arc<Budget>) -> Result<Self, RpcError> {
         let bytes = raw.get().len();
-        let accounts =
-            (bytes / ACCOUNT_ENTRY_BYTES).saturating_mul(4 * size_of::<(H160, usize, Account)>());
-        let slots = (bytes / SLOT_ENTRY_BYTES).saturating_mul(4 * size_of::<(H256, usize, H256)>());
-        let decoded = bytes.saturating_mul(4).saturating_add(accounts.max(slots));
+        let decoded = bytes.saturating_mul(4 + ENTRY_FACTOR);
         let charge = input.charge(decoded).map_err(EthError::OverrideMemory)?;
         let entries = serde_json::from_str(raw.get()).map_err(|source| {
             RpcError::Refuse(Box::new(jsonrpsee::types::ErrorObjectOwned::owned(
@@ -113,19 +111,27 @@ impl Accounts {
         charge
             .grow(overlay_node_bytes(state.changes().changes()) + STORAGE_KEY_BYTES)
             .map_err(EthError::OverrideMemory)?;
-        state.retain_override_input(charge);
+        let mut result = Ok(());
         for (address, _, entry) in entries.0 {
-            apply_account(state, &address, entry)?;
+            result = apply_account(state, &mut charge, &address, entry);
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(())
+        state.retain_override_input(charge);
+        result
     }
 }
 
 /// Charge the complete retained storage entries before handing them to the overlay.
-fn admit(state: &mut Execution<'_>, writes: usize, bytes: usize) -> Result<(), RpcError> {
+fn admit(
+    state: &mut Execution<'_>,
+    charge: &mut Charge,
+    writes: usize,
+    bytes: usize,
+) -> Result<(), RpcError> {
     let bytes =
         writes.saturating_mul(overlay_row_bytes(state.changes().changes())).saturating_add(bytes);
-    let charge = state.override_input();
     charge.grow(bytes).map_err(EthError::OverrideMemory)?;
     Ok(())
 }
@@ -157,8 +163,12 @@ fn append_key(result: &mut Vec<u8>, key: &[u8]) {
     result.extend_from_slice(key);
 }
 
-fn stored(state: &mut Execution<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, RpcError> {
-    let (base, changes, charge) = state.override_state();
+fn stored(
+    state: &mut Execution<'_>,
+    charge: &mut Charge,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, RpcError> {
+    let (base, changes) = state.override_state();
     if let Some(value) = changes.storage(key) {
         let Some(value) = value else { return Ok(None) };
         charge.grow(value.len()).map_err(EthError::OverrideMemory)?;
@@ -169,15 +179,16 @@ fn stored(state: &mut Execution<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, RpcE
 
 fn apply_account(
     state: &mut Execution<'_>,
+    charge: &mut Charge,
     address: &H160,
     entry: Account,
 ) -> Result<(), RpcError> {
     if entry.balance.is_some() || entry.nonce.is_some() {
-        account(state, address, entry.balance.as_ref(), entry.nonce.as_ref())?;
+        account(state, charge, address, entry.balance.as_ref(), entry.nonce.as_ref())?;
     }
     if let Some(code) = entry.code {
         let code = code.into_vec();
-        admit(state, 2, (2 * PREFIX_BYTES + 5).saturating_add(code.len()))?;
+        admit(state, charge, 2, (2 * PREFIX_BYTES + 5).saturating_add(code.len()))?;
         state
             .changes()
             .set_storage(map_key(b"EVM", b"AccountCodesMetadata", address.as_bytes()), None);
@@ -188,13 +199,9 @@ fn apply_account(
     if entry.state.is_none() && entry.state_diff.is_none() {
         return Ok(());
     }
-    let provided = entry.state.as_ref().map(|slots| slots.0.len()).unwrap_or(0)
-        + entry.state_diff.as_ref().map(|slots| slots.0.len()).unwrap_or(0);
-    let slot_write = STORAGE_KEY_BYTES + H256::len_bytes();
-    admit(state, provided, PREFIX_BYTES.saturating_add(provided.saturating_mul(slot_write)))?;
     let prefix = map_key(b"EVM", b"AccountStorages", address.as_bytes());
     if entry.state.is_some() {
-        clear_storage(state, &prefix)?;
+        clear_storage(state, charge, &prefix)?;
     }
     for (slot, _, value) in
         entry.state.into_iter().chain(entry.state_diff).flat_map(|slots| slots.0)
@@ -207,7 +214,11 @@ fn apply_account(
     Ok(())
 }
 
-fn clear_storage(state: &mut Execution<'_>, prefix: &[u8]) -> Result<(), RpcError> {
+fn clear_storage(
+    state: &mut Execution<'_>,
+    charge: &mut Charge,
+    prefix: &[u8],
+) -> Result<(), RpcError> {
     if state
         .changes()
         .changes()
@@ -218,7 +229,7 @@ fn clear_storage(state: &mut Execution<'_>, prefix: &[u8]) -> Result<(), RpcErro
     let _ = state.changes().clear_prefix(prefix);
     let mut range = IterArgs::default();
     range.prefix = Some(prefix);
-    let (base, changes, charge) = state.override_state();
+    let (base, changes) = state.override_state();
     let mut keys = base.keys(range).map_err(runtime::error)?;
     let tombstone = overlay_row_bytes(changes.changes()) + STORAGE_KEY_BYTES;
     // Bound: Scan one key at a time until the prefix or budget runs out.
@@ -280,6 +291,7 @@ fn storage<'metadata>(
 
 fn update<Registry: scale_value::scale::TypeResolver<TypeId = u32>>(
     state: &mut Execution<'_>,
+    charge: &mut Charge,
     registry: &Registry,
     info: &StorageInfo<'_, u32>,
     owner: &[u8],
@@ -290,9 +302,9 @@ fn update<Registry: scale_value::scale::TypeResolver<TypeId = u32>>(
         return Err(runtime::error("missing System.Account default"));
     };
     // A Finney System.Account write retains its complete encoded row, with one key.
-    admit(state, 1, 48 + owner.len() + default.len())?;
+    admit(state, charge, 1, 48 + owner.len() + default.len())?;
     let key = map_key(b"System", b"Account", owner);
-    let raw = stored(state, &key)?;
+    let raw = stored(state, charge, &key)?;
     let mut input = raw.as_deref().unwrap_or(default);
     let mut value = scale_value::scale::decode_as_type(&mut input, info.value_id, registry)
         .map_err(runtime::error)?;
@@ -317,6 +329,7 @@ const WEI_PER_RAO: u64 = 1_000_000_000;
 /// at the legacy backing account and may survive reaping in EVM.AccountNonces.
 fn account(
     state: &mut Execution<'_>,
+    charge: &mut Charge,
     address: &H160,
     balance: Option<&U256>,
     nonce: Option<&U256>,
@@ -338,12 +351,12 @@ fn account(
         && *target != original_nonce
     {
         let native_nonce = u32::try_from(*target).map_err(runtime::error)?;
-        update(state, registry, &info, &legacy, &["nonce"], u128::from(native_nonce))?;
+        update(state, charge, registry, &info, &legacy, &["nonce"], u128::from(native_nonce))?;
         if let Some(saved) = storage(runtime, "EVM", "AccountNonces")? {
             if !account_map(&saved) {
                 return Err(runtime::error("unrecognized EVM nonce storage"));
             }
-            admit(state, 1, 48 + legacy.len() + size_of::<u32>())?;
+            admit(state, charge, 1, 48 + legacy.len() + size_of::<u32>())?;
             state.changes().set_storage(
                 map_key(b"EVM", b"AccountNonces", &legacy),
                 Some(native_nonce.encode()),
@@ -353,17 +366,17 @@ fn account(
     if let Some(target) = balance
         && *target != original_balance
     {
-        let owner = balance_owner(state, address, &legacy, runtime)?;
+        let owner = balance_owner(state, charge, address, &legacy, runtime)?;
         // Ask the selected runtime for its actual spendable ceiling, which includes frozen
         // funds and the existential deposit. Preserve every unrelated account field.
+        let free = &["data", "free"];
         let (ceiling, _) = {
             let probe_bytes =
                 FIRST_DIRTY_BUCKETS * (size_of::<Vec<u8>>() + 1) + CONTROL_TAIL + 48 + owner.len();
-            let charge = state.override_input();
             charge.grow(probe_bytes).map_err(EthError::OverrideMemory)?;
             let _probe_guard = charge.split(probe_bytes);
             state.discard(|state| {
-                update(state, registry, &info, &owner, &["data", "free"], u128::from(u64::MAX))?;
+                update(state, charge, registry, &info, &owner, free, u128::from(u64::MAX))?;
                 account_basic(state, address)
             })?
         };
@@ -379,7 +392,7 @@ fn account(
         else {
             return Err(runtime::error("balance override overflows"));
         };
-        update(state, registry, &info, &owner, &["data", "free"], u128::from(native))?;
+        update(state, charge, registry, &info, &owner, free, u128::from(native))?;
     }
     let actual = account_basic(state, address)?;
     if actual
@@ -393,10 +406,9 @@ fn account(
 const ADDRESS_PREIMAGE: usize = 4 + H160::len_bytes();
 fn backing_account(address: &H160) -> [u8; H256::len_bytes()] {
     let mut preimage = [0; ADDRESS_PREIMAGE];
-    let (tag, tail) = preimage.split_first_chunk_mut::<4>().expect("the preimage starts with evm:");
-    *tag = *b"evm:";
-    *tail.first_chunk_mut::<{ H160::len_bytes() }>().expect("the preimage ends with its address") =
-        address.0;
+    let [first, second, third, colon, tail @ ..] = &mut preimage;
+    [*first, *second, *third, *colon] = *b"evm:";
+    *tail = address.0;
     sp_core::hashing::blake2_256(&preimage)
 }
 
@@ -406,6 +418,7 @@ fn account_map(info: &StorageInfo<'_, u32>) -> bool {
 
 fn balance_owner(
     state: &mut Execution<'_>,
+    charge: &mut Charge,
     address: &H160,
     legacy: &[u8; H256::len_bytes()],
     runtime: &RuntimeMetadata,
@@ -416,9 +429,9 @@ fn balance_owner(
     if !account_map(&aliases) {
         return Err(runtime::error("unrecognized Finney EVM alias storage"));
     }
-    admit(state, 0, 48 + H160::len_bytes())?;
+    admit(state, charge, 0, 48 + H160::len_bytes())?;
     let key = map_key(b"HashedAccounts", b"EvmAliases", address.as_bytes());
-    match stored(state, &key)? {
+    match stored(state, charge, &key)? {
         Some(raw) => {
             <[u8; H256::len_bytes()]>::decode_all(&mut raw.as_slice()).map_err(runtime::error)
         }

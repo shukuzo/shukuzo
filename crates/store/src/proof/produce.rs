@@ -33,17 +33,7 @@ pub fn point(
     let published = store.core().published.load_full();
     hold.check(&published.published, block)?;
     let admit = &mut allowance()?;
-    let finality = path(
-        store,
-        &published.read,
-        finality::HeaderTables {
-            blocks: &published.read.open_table(crate::block::BLOCKS)?,
-            published: &published.published,
-        },
-        block..=block,
-        published.published.finalized().map(|head| head.number()),
-        admit,
-    )?;
+    let finality = path(store, &published, block..=block, admit)?;
     // reason: a block whose state is not validated yet, or no longer kept, refuses each
     // requested entry as unavailable before the state is opened.
     let entries = match &child {
@@ -62,8 +52,14 @@ pub fn point(
     else {
         return Err(StoreError::MissingHistory { block });
     };
-    let state =
-        store.state_with_header(&published, &row.header, hold, |metrics| &metrics.historical)?;
+    let state = store.state_with_hash(
+        &published,
+        &row.header,
+        &row.header.hash(),
+        hold,
+        |metrics| &metrics.historical,
+        &mut shukuzo_core::memory::Charge::default(),
+    )?;
     drop(published);
     let mut rows = Vec::new();
     for key in keys {
@@ -125,18 +121,7 @@ pub fn interval(
     }
     let Gathered { files, pending: _ } = gathered;
     availability::merkle(&published.published, &catalogue, blocks.clone())?;
-    let read = &published.read;
-    let finalized_path = path(
-        store,
-        read,
-        finality::HeaderTables {
-            blocks: &read.open_table(crate::block::BLOCKS)?,
-            published: &published.published,
-        },
-        blocks.clone(),
-        published.published.finalized().map(|head| head.number()),
-        admit,
-    );
+    let finalized_path = path(store, &published, blocks.clone(), admit);
     if let Err(StoreError::MissingHeader { block }) = finalized_path {
         return Err(StoreError::MissingHistory { block });
     }
@@ -287,8 +272,8 @@ fn follow(
                 crate::code::parents(&range),
             ));
         }
-        if matches!(entry, Entry::Index(_)) {
-            index_sources(store, current, entry, point, &range, budget, pending)?;
+        if let Entry::Index(path) = entry {
+            index_sources(store, current, path, point, &range, budget, pending)?;
         }
     }
     Ok(())
@@ -309,13 +294,12 @@ fn file_point(entry: &Entry, first: u32, kind: &file::Storage, range: &RangeIncl
 fn index_sources(
     store: &Store,
     current: &std::sync::Arc<crate::store::Committed>,
-    entry: &Entry,
+    path: &scale_info::Path<scale_info::form::PortableForm>,
     point: u32,
     range: &RangeInclusive<u32>,
     budget: Option<&std::sync::Arc<shukuzo_core::memory::Budget>>,
     pending: &mut VecDeque<(Entry, RangeInclusive<u32>)>,
 ) -> Result<(), StoreError> {
-    let Entry::Index(path) = entry else { unreachable!("only index entries declare sources") };
     let span = point..=*range.end();
     let mut charge = crate::import::charge(budget, 0)?;
     reader::require(store.chain(), current, &span, &mut charge)?;
@@ -381,14 +365,14 @@ fn envelope(
 /// is refused before the proof is built.
 fn path(
     store: &Store,
-    read: &redb::ReadTransaction,
-    tables: finality::HeaderTables<'_>,
+    committed: &crate::store::Committed,
     blocks: RangeInclusive<u32>,
-    finalized: Option<u32>,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<finality::Row>, StoreError> {
     let target = *blocks.end();
-    let Some(head) = finalized.filter(|head| target <= *head) else {
+    let Some(head) =
+        committed.published.finalized().map(|head| head.number()).filter(|head| target <= *head)
+    else {
         return Err(StoreError::MissingHistory { block: target });
     };
     let forks = store.chain().extension().hard_forks();
@@ -401,15 +385,16 @@ fn path(
         .block
         .1;
     let span = Span { from, target, head };
+    let blocks_table = committed.read.open_table(crate::block::BLOCKS)?;
     let walk = &mut finality::HeaderWalk::new(
         &store.chain().genesis_hash(),
-        &tables.published.catalogue,
-        tables.blocks,
+        &committed.published.catalogue,
+        &blocks_table,
         Some(head),
-        Some(u64::from(tables.published.appended)),
+        Some(u64::from(committed.published.appended)),
         admit.budget(),
     );
-    let jumped = jumps(read, walk, span, *blocks.start(), admit)?;
+    let jumped = jumps(&committed.read, walk, span, *blocks.start(), admit)?;
     headers(store, walk, span, jumped, admit)
 }
 
@@ -521,11 +506,9 @@ fn headers(
     // other block is its block file's row.
     let mut rows = Vec::new();
     if first == 0 {
-        let genesis = store.chain().genesis();
-        let row = finality::Row { header: genesis.clone(), proof: None, encoded: genesis.encode() };
-        let complete = justified(forks, target, &row);
-        rows.push(row);
-        if complete {
+        let header = store.chain().genesis();
+        let row = finality::Row { header: header.clone(), proof: None, encoded: header.encode() };
+        if push_row(&mut rows, forks, target, row) {
             return Ok(rows);
         }
     }
@@ -536,25 +519,32 @@ fn headers(
     let adopted =
         forks.iter().map(|fork| fork.block.1).filter(|number| *number > 0 && *number <= from);
     for number in adopted {
-        let row = walk.row(number, admit, None)?;
-        let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
-        let complete = justified(forks, target, &row);
-        rows.push(row);
-        if complete {
+        let row =
+            walk.row(number, admit, None)?.ok_or(StoreError::MissingHeader { block: number })?;
+        if push_row(&mut rows, forks, target, row) {
             return Ok(rows);
         }
     }
     rows.extend(jumped);
     for number in after + 1..=head {
-        let row = walk.row(number, admit, None)?;
-        let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
-        let complete = justified(forks, target, &row);
-        rows.push(row);
-        if complete {
+        let row =
+            walk.row(number, admit, None)?.ok_or(StoreError::MissingHeader { block: number })?;
+        if push_row(&mut rows, forks, target, row) {
             return Ok(rows);
         }
     }
     Err(StoreError::UnknownJustification { block: target })
+}
+
+fn push_row(
+    rows: &mut Vec<finality::Row>,
+    forks: &[crate::chain::AuthoritySetHardFork],
+    target: u32,
+    row: finality::Row,
+) -> bool {
+    let complete = justified(forks, target, &row);
+    rows.push(row);
+    complete
 }
 
 fn justified(

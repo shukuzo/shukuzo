@@ -171,7 +171,6 @@ pub(crate) fn create(
     let _ = write.open_table(crate::store::STORE_ID)?.insert((), *identity)?;
     crate::sync::commit(write, &writes)?;
     fs::rename(&creating, &path).map_err(crate::error::access(&path))?;
-    crate::sync::directory(writes.effects, directory);
-    writes.directory_syncs.inc();
+    crate::store::sync_directory(&writes, directory);
     Ok(db)
 }

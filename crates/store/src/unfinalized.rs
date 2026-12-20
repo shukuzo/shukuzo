@@ -14,7 +14,6 @@ use sp_database::{Change, Database, MemDb, Transaction};
 use sp_runtime::Justifications;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 use sp_storage::StateVersion;
-use tokio::sync::broadcast;
 
 use crate::changes::Changes;
 use crate::state::BlockTrie;
@@ -29,6 +28,9 @@ struct Admitted {
 
 /// Values by block hash.
 type ByHash<V> = HashMap<H256, V, BuildHasherDefault<DefaultHasher>>;
+
+/// Block hashes keyed with the deterministic default hasher.
+type HashSetByHash = HashSet<H256, BuildHasherDefault<DefaultHasher>>;
 
 /// Logical writes and their optional root materialization stay under one owner.
 #[derive(Clone)]
@@ -514,7 +516,6 @@ impl TreeUpdate {
 /// The unfinalized blocks keyed by hash, the best block among them, the SDK's leaf set, and the
 /// pins the SDK client counts on any block.
 pub(crate) struct Tree {
-    hasher: crate::SeedableRandomState,
     blocks: ByHash<Arc<Imported>>,
     best: Option<H256>,
     leaves: Leaves,
@@ -530,23 +531,19 @@ pub(crate) struct Tree {
     lowest: Arc<core::sync::atomic::AtomicU64>,
     /// Blocks displaced while pinned, answered until their last unpin.
     displaced: ByHash<Arc<Imported>>,
-    /// Allocated when the first receiver registers.
-    best_heads: Option<broadcast::Sender<(u32, H256)>>,
     /// Whether the SDK client wrote the chain's genesis to a store not yet bootstrapped.
     genesis: bool,
 }
 
 impl Tree {
     /// The blocks a store holds after opening, with the leaf set and best block it kept.
+    #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
     pub(crate) fn new(
         leaves: Leaves,
         best: Option<&H256>,
-        hasher: crate::SeedableRandomState,
+        lowest: Arc<core::sync::atomic::AtomicU64>,
     ) -> Self {
-        #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
-        let lowest = Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
         Self {
-            hasher,
             blocks: ByHash::with_hasher(BuildHasherDefault::new()),
             best: best.copied(),
             leaves,
@@ -554,19 +551,8 @@ impl Tree {
             pins: ByHash::with_hasher(BuildHasherDefault::new()),
             lowest,
             displaced: ByHash::with_hasher(BuildHasherDefault::new()),
-            best_heads: None,
             genesis: false,
         }
-    }
-
-    /// The bound of the lowest pinned block, which pruning threads read.
-    #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
-    pub(crate) const fn lowest_bound(&self) -> &Arc<core::sync::atomic::AtomicU64> {
-        &self.lowest
-    }
-
-    pub(crate) fn best_head_sender(&self) -> Option<&broadcast::Sender<(u32, H256)>> {
-        self.best_heads.as_ref()
     }
 
     /// The update an operation makes over the finalized `head`: `imported` held under the next
@@ -594,7 +580,7 @@ impl Tree {
                 self.head_finality(finalized, header, &mut leaves)
             }
         };
-        let mut gone = HashSet::with_hasher(self.hasher);
+        let mut gone = HashSetByHash::with_hasher(BuildHasherDefault::new());
         gone.extend(finalized.iter().chain(&displaced).map(|block| block.hash));
         let extending = imported
             .as_ref()
@@ -694,10 +680,7 @@ impl Tree {
             if block.header.number > at.0
                 && block.header.number <= highest.0
                 && removed
-                    .get(
-                        usize::try_from(highest.0 - block.header.number)
-                            .expect("a height difference fits usize"),
-                    )
+                    .get(crate::cast::widen_u32_to_usize(highest.0 - block.header.number))
                     .expect("removed holds a block at each height above at")
                     .hash
                     != block.hash
@@ -708,10 +691,7 @@ impl Tree {
         let mut update = TreeUpdate::new(leaves, if at.1 != head.1 { Some(&at.1) } else { None });
         update.removed = removed;
         update.reverted = reverted;
-        Ok((
-            u32::try_from(update.removed.len()).expect("removed holds held blocks, at most u32"),
-            update,
-        ))
+        Ok((highest.0 - at.0, update))
     }
 
     /// The update removing leaf `hash`, whose parent becomes a leaf again when it was its last
@@ -787,8 +767,8 @@ impl Tree {
     /// `committed`.
     pub(crate) fn over_bound(&self, committed: &crate::store::CommittedHead) -> bool {
         self.best().is_some_and(|best| {
-            usize::try_from(best.header.number - committed.number())
-                .is_ok_and(|depth| depth > limits::UNFINALIZED_BLOCKS)
+            crate::cast::widen_u32_to_usize(best.header.number - committed.number())
+                > limits::UNFINALIZED_BLOCKS
         })
     }
 
@@ -804,16 +784,6 @@ impl Tree {
     /// The lowest pinned block, below which pruning may remove history.
     pub(crate) fn lowest_pin(&self) -> Option<u32> {
         self.pins.values().map(|(number, _, _)| *number).min()
-    }
-
-    /// Shares `lowest` as the bound that this tree's pins write.
-    #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
-    pub(crate) fn share_lowest(&mut self, lowest: Arc<core::sync::atomic::AtomicU64>) {
-        self.lowest = lowest;
-    }
-
-    pub(crate) fn subscribe_best_heads(&mut self) -> broadcast::Receiver<(u32, H256)> {
-        self.best_heads.get_or_insert_with(|| broadcast::Sender::new(16)).subscribe()
     }
 
     /// Applies `update`, whose rows are committed, and returns the blocks that left the tree
@@ -981,7 +951,7 @@ impl Tree {
     }
 
     /// Whether the tree holds `hash` and it is not among the `gone` blocks.
-    fn kept(&self, hash: &H256, gone: &HashSet<H256, crate::SeedableRandomState>) -> bool {
+    fn kept(&self, hash: &H256, gone: &HashSetByHash) -> bool {
         self.blocks.contains_key(hash) && !gone.contains(hash)
     }
 
@@ -1792,176 +1762,6 @@ mod tests {
         assert_eq!(state.merkle().unwrap().root(), shukuzo_core::merkle::EMPTY_TRIE_ROOT);
     }
 
-    /// Entry and child roots are computed on the calling thread: every node a child update reads
-    /// arrives on the caller's thread.
-    #[test]
-    fn child_roots_are_computed_on_the_calling_thread() {
-        let children: Vec<_> =
-            (0..4_u8).map(|index| ChildInfo::new_default(&[b'c', index])).collect();
-        let main: Vec<_> = (0..3_u8)
-            .flat_map(|entry| {
-                (0..24_u8).map(move |key| {
-                    (
-                        [[entry; 32].as_slice(), &[key; 3]].concat(),
-                        vec![key; 8 + 8 * usize::from(key % 6)],
-                    )
-                })
-            })
-            .chain([(b"short".to_vec(), vec![5; 40])])
-            .collect();
-        let child = |index: u8| -> Vec<_> {
-            (0..24_u8)
-                .map(|key| (vec![index, key], vec![key; 8 + 8 * usize::from(key % 6)]))
-                .collect()
-        };
-        let main_delta: Vec<_> = [
-            ([[0; 32].as_slice(), &[1; 3]].concat(), Some(vec![9; 48])),
-            ([[0; 32].as_slice(), &[2; 3]].concat(), None),
-            ([[1; 32].as_slice(), &[3; 3]].concat(), Some(vec![9; 4])),
-            ([[2; 32].as_slice(), &[99; 3]].concat(), Some(vec![9; 64])),
-            (b"short".to_vec(), Some(vec![6; 12])),
-        ]
-        .into();
-        let child_delta = |index: u8| -> Vec<_> {
-            vec![
-                (vec![index, 1], Some(vec![index; 40])),
-                (vec![index, 2], None),
-                (vec![index, 99], Some(vec![index; 6])),
-            ]
-        };
-        let sdk = |rows: Vec<(Option<ChildInfo>, StorageCollection)>, version| {
-            let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
-            sdk.insert(rows, version);
-            sdk
-        };
-        for version in [StateVersion::V0, StateVersion::V1] {
-            let present = |rows: Vec<(Vec<u8>, Vec<u8>)>| -> Vec<_> {
-                rows.into_iter().map(|(key, value)| (key, Some(value))).collect()
-            };
-            let before = sdk(
-                core::iter::once((None, present(main.clone())))
-                    .chain((0..4).map(|index| {
-                        (Some(children[usize::from(index)].clone()), present(child(index)))
-                    }))
-                    .collect(),
-                version,
-            );
-            let mut after = sdk(Vec::new(), version);
-            let mut rows = vec![(None, present(main.clone()))];
-            rows[0].1.extend(main_delta.iter().cloned());
-            for index in 0..4_u8 {
-                let mut child_rows = present(child(index));
-                child_rows.extend(child_delta(index));
-                rows.push((Some(children[usize::from(index)].clone()), child_rows));
-            }
-            after.insert(rows, version);
-            let mut bootstrap = Vec::new();
-            for info in core::iter::once(None).chain(children.iter().cloned().map(Some)) {
-                let mut args = IterArgs::default();
-                args.child_info = info.clone();
-                bootstrap.extend(before.pairs(args).unwrap().map(|row| {
-                    let (key, value) = row.unwrap();
-                    crate::Row {
-                        child: info.clone(),
-                        key,
-                        value: StorageBytes {
-                            hashed: state::hashed(version, value.len()),
-                            bytes: value,
-                        },
-                    }
-                }));
-            }
-            let first = Header {
-                number: 1,
-                parent_hash: H256::zero(),
-                state_root: *before.root(),
-                extrinsics_root: H256::zero(),
-                digest: Default::default(),
-            };
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = crate::testing::open(
-                directory.path(),
-                crate::chain::tests::chain(&[spec::fork(0, (first.hash(), first.number))]),
-                Some(crate::pruning::Pruning::default()),
-                crate::sync::testing::observed,
-            );
-            let finalized = store
-                .chain()
-                .authority_set()
-                .advance(core::slice::from_ref(&first), None)
-                .unwrap()
-                .unwrap();
-            let _ = {
-                let _import = store.import_lock().write();
-                store.bootstrap(bootstrap.iter().cloned().map(Ok), finalized.header(), None)
-            }
-            .unwrap();
-            let state = store.state().unwrap();
-            let mut block = Unfinalized::new(
-                Header {
-                    number: 2,
-                    parent_hash: first.hash(),
-                    state_root: *after.root(),
-                    extrinsics_root: H256::zero(),
-                    digest: Default::default(),
-                },
-                main_delta.clone(),
-                (0..4_u8)
-                    .map(|index| {
-                        (children[usize::from(index)].storage_key().to_vec(), child_delta(index))
-                    })
-                    .collect(),
-                version,
-            );
-            let updated = Materialized::canonical(&state, &mut block).unwrap();
-            let delta = updated.delta(version, state.flat()).unwrap();
-            let merkle = state::successor(state.merkle().unwrap(), delta).unwrap();
-            assert_eq!(merkle.root(), *after.root(), "{version:?}");
-            let caller = std::thread::current().id();
-            let elsewhere = core::sync::atomic::AtomicUsize::new(0);
-            let reads = core::sync::atomic::AtomicUsize::new(0);
-            let read = |hash: &H256, prefix: Prefix<'_>| {
-                let _ = reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if std::thread::current().id() != caller {
-                    let _ = elsewhere.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                }
-                state.flat().node(None, hash, &prefix)
-            };
-            let deltas: Vec<_> = (0..4_u8).map(child_delta).collect();
-            let updates = children
-                .iter()
-                .zip(&deltas)
-                .map(|(info, delta)| (info.storage_key().to_vec(), delta.clone()))
-                .collect();
-            let updated = crate::nodes::update::TrieUpdate::compute(
-                state.root(),
-                None,
-                Vec::new(),
-                updates,
-                version,
-                &read,
-            )
-            .unwrap();
-            for info in &children {
-                assert_eq!(
-                    updated
-                        .main
-                        .iter()
-                        .find(|(key, _)| key.as_slice() == info.prefixed_storage_key().as_slice())
-                        .unwrap()
-                        .1,
-                    after.storage(&info.prefixed_storage_key()).unwrap(),
-                );
-            }
-            assert!(reads.into_inner() > 0, "{version:?}");
-            assert_eq!(
-                elsewhere.into_inner(),
-                0,
-                "{version:?}: child reads off the calling thread"
-            );
-        }
-    }
-
     #[test]
     fn unfinalized_materialization_matches_sdk() {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -2418,7 +2218,7 @@ mod tests {
             crate::unfinalized::Tree::new(
                 crate::unfinalized::Leaves::new(),
                 None,
-                crate::SeedableRandomState::fixed(),
+                Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
             )
         };
         let mut tree = fresh();

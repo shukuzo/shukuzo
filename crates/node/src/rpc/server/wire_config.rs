@@ -1,59 +1,66 @@
-use parity_scale_codec::{Decode, Encode};
+//! Serde adapters for the SDK and store settings sent to the serving child.
 
-#[derive(Decode, Encode)]
-pub(crate) enum WireRpcMethods {
+use core::num::NonZeroU32;
+
+use sc_rpc_server::{IpNetwork, RpcEndpoint, RpcMethods, SubscriptionIdProvider};
+use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
+use serde::{Deserialize, Serialize};
+use shukuzo_store::pruning::Pruning;
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "Pruning")]
+pub(crate) struct History {
+    states: Option<NonZeroU32>,
+    blocks: Option<NonZeroU32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "RpcMethods")]
+enum Methods {
     Auto,
     Safe,
     Unsafe,
 }
 
-#[derive(Decode, Encode)]
-pub(crate) enum WireBatchConfig {
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "RpcBatchRequestConfig")]
+enum Batch {
     Disabled,
     Limit(u32),
     Unlimited,
 }
 
-#[derive(Decode, Encode)]
-pub(crate) enum WireChainType {
-    Development,
-    Local,
-    Live,
-    Named(String),
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "RpcConfiguration")]
+pub(crate) struct Rpc {
+    #[serde(skip)]
+    addr: Option<Vec<RpcEndpoint>>,
+    #[serde(skip)]
+    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
+    #[serde(with = "Methods")]
+    methods: RpcMethods,
+    max_connections: u32,
+    cors: Option<Vec<String>>,
+    max_request_size: u32,
+    max_response_size: u32,
+    max_subs_per_conn: u32,
+    port: u16,
+    message_buffer_capacity: u32,
+    #[serde(with = "Batch")]
+    batch_config: RpcBatchRequestConfig,
+    rate_limit: Option<NonZeroU32>,
+    #[serde(serialize_with = "networks", deserialize_with = "parse_networks")]
+    rate_limit_whitelisted_ips: Vec<IpNetwork>,
+    rate_limit_trust_proxy_headers: bool,
 }
 
-#[derive(Decode, Encode)]
-pub(crate) struct WireLog {
-    pub directives: Vec<String>,
-    pub colored: bool,
+fn networks<S: serde::Serializer>(ips: &[IpNetwork], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(ips.iter().map(|ip| format!("{ip}")))
 }
 
-#[derive(Decode, Encode)]
-pub(crate) struct WireServingConfiguration {
-    pub methods: WireRpcMethods,
-    pub max_connections: u32,
-    pub cors: Option<Vec<String>>,
-    pub max_request_size: u32,
-    pub max_response_size: u32,
-    pub max_subs_per_conn: u32,
-    pub port: u16,
-    pub message_buffer_capacity: u32,
-    pub batch_config: WireBatchConfig,
-    pub rate_limit: Option<u32>,
-    pub rate_limit_whitelisted_ips: Vec<String>,
-    pub rate_limit_trust_proxy_headers: bool,
-    pub impl_name: String,
-    pub impl_version: String,
-    pub chain_id: String,
-    pub chain_name: String,
-    pub chain_type: WireChainType,
-    pub chain_properties: Vec<u8>,
-    pub pruning_states: Option<u32>,
-    pub pruning_blocks: Option<u32>,
-    pub warp_sync_checkpoint_rpc: bool,
-    pub service_methods: Vec<String>,
-    pub offchain_runtime_slots: u32,
-    pub filter_seed: [u64; 2],
-    pub hasher_seed: u64,
-    pub log: WireLog,
+fn parse_networks<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<IpNetwork>, D::Error> {
+    Vec::<String>::deserialize(input)?
+        .iter()
+        .map(|ip| ip.parse().map_err(serde::de::Error::custom))
+        .collect()
 }

@@ -406,7 +406,7 @@ fn block_file(
     }
     let bytes = rows[0].capacity();
     let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
-    let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+    let mut output = tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
     let file = crate::file::write_test(
         output.as_file_mut(),
         store.pending().unwrap().path(),
@@ -417,7 +417,7 @@ fn block_file(
         32 << 20,
     )
     .unwrap();
-    let _ = output.persist(store.core().directory.join(file.name())).unwrap();
+    let _ = output.persist(store.core().shared.directory.join(file.name())).unwrap();
     let record = crate::file::tests::record(store, file, &kind, *blocks.start());
     let mut next = published.published.clone();
     let write = store.core().db.begin_write().unwrap();

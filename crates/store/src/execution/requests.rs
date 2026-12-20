@@ -130,7 +130,7 @@ impl fmt::Debug for Requests {
 impl Requests {
     /// Opens the request counts in the store's `executions` directory with `cache` bytes of cache.
     pub fn open(store: Arc<Store>, cache: usize) -> Result<Self, StoreError> {
-        let directory = store.core().directory.join(crate::execution::DIRECTORY);
+        let directory = store.core().shared.directory.join(crate::execution::DIRECTORY);
         if !crate::execution::real_directory(&directory)? {
             fs::create_dir_all(&directory).map_err(crate::error::access(&directory))?;
         }

@@ -334,8 +334,8 @@ impl Clock {
         blocks: &[u32],
         mut append: F,
     ) -> Result<(), StoreError> {
-        let (pages, rest) = blocks.as_chunks::<BATCH>();
-        for page in pages {
+        let (full, rest) = blocks.as_chunks::<BATCH>();
+        for page in full {
             self.gather_page(page, &mut append)?;
         }
         if !rest.is_empty() {

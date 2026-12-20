@@ -308,7 +308,7 @@ fn accepted_overlapping_changes_select_latest_native_point_once() {
         );
     }
     // The recording derives successors from the fixture, so measure the point with cold pages.
-    receiver.core().cache.clear();
+    receiver.core().shared.cache.clear();
 
     let (row, reads) = crate::import::history::point::tests::exact(
         receiver.core(),

@@ -2,9 +2,9 @@ use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use jsonrpsee::Extensions;
 use serde_json::value::RawValue;
 use shukuzo_core::memory::{Budget, MemoryError};
+use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::OverlayedChanges;
 
@@ -25,6 +25,8 @@ fn the_tombstone_charge_covers_live_allocations_in_each_insertion_order() {
         let mut changes = OverlayedChanges::<BlakeTwo256>::default();
         let root = overrides::overlay_node_bytes(changes.changes());
         let row = overrides::overlay_row_bytes(changes.changes()) + overrides::STORAGE_KEY_BYTES;
+        let slot = 4 * size_of::<(H256, usize, H256)>() + row + H256::len_bytes();
+        assert!(slot <= overrides::ENTRY_FACTOR * crate::rpc::eth::tests::SLOT_BYTES);
         let actual = shukuzo_test_utils::allocations::peak(1_usize);
         for index in 0..ROWS {
             let key = order(index);
@@ -56,7 +58,7 @@ async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
         if number != 0 {
             text.push(',');
         }
-        let slot = sp_core::H256::from_low_u64_be(u64::from(number));
+        let slot = H256::from_low_u64_be(u64::from(number));
         write!(text, r#""{slot:#x}":"{slot:#x}""#).unwrap();
     }
     text.push_str("}}}");
@@ -70,11 +72,8 @@ async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
         .map(|number| {
             let mut key = Vec::with_capacity(overrides::STORAGE_KEY_BYTES);
             key.extend_from_slice(&prefix);
-            overrides::append_key(
-                &mut key,
-                sp_core::H256::from_low_u64_be(u64::from(number)).as_bytes(),
-            );
-            (key, Some(vec![1; sp_core::H256::len_bytes()]))
+            overrides::append_key(&mut key, H256::from_low_u64_be(u64::from(number)).as_bytes());
+            (key, Some(vec![1; H256::len_bytes()]))
         })
         .collect();
     let _ = crate::rpc::eth::tests::import_storage(&node, rows);
@@ -127,8 +126,10 @@ async fn measure_override(node: &Native, text: String, rows: usize, body: usize,
         Arc::clone(&node.pool),
         Arc::clone(&input),
     );
+    let mut extensions = jsonrpsee::Extensions::new();
+    let _ = extensions.insert(crate::rpc::concurrency::Connection::new(Arc::clone(&node.pool), 1));
     simulation
-        .with_state(&Extensions::new(), None, move |state| {
+        .with_state(&extensions, None, move |state| {
             let _transport = input.charge(body).unwrap();
             let raw: &RawValue = serde_json::from_str(&text).unwrap();
             let actual = shukuzo_test_utils::allocations::peak(1_usize);

@@ -102,7 +102,7 @@ fn files_preserve_file_identity() {
 }
 
 pub(crate) fn record(store: &crate::Store, file: File, kind: &Kind, from: u32) -> Record {
-    let input = std::fs::File::open(store.core().directory.join(file.name())).unwrap();
+    let input = std::fs::File::open(store.core().shared.directory.join(file.name())).unwrap();
     let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(32 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let (_, (_, range, crc)) = crate::file::testing::native_at(

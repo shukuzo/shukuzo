@@ -85,30 +85,26 @@ struct VerifiedImport {
 
 /// What an operation's block leaves for its commit: a finalized block's recorded facts, the block
 /// held unfinalized or the one imported final with its justification, and the best block.
-struct Imports<'store> {
-    recording: Option<FinalizedReimport<'store>>,
+struct Imports {
+    recording: Option<FinalizedReimport>,
     imported: Option<Imported>,
     pending: Option<(Imported, Option<Vec<u8>>)>,
     best: Option<H256>,
 }
 
-/// Later facts of a finalized block, serialized under closing and published with its SDK operation.
-#[clippy::has_significant_drop]
-pub(crate) struct FinalizedReimport<'store> {
-    store: &'store Store,
-    /// The prepared files and the appended count the operation's commit advances to, which its
-    /// proofs record.
-    preparation: Option<(tempfile::TempDir, Vec<crate::close::Replacement>, u32)>,
-    persisted: Vec<crate::file::File>,
+/// Later facts of a finalized block, prepared under closing and published with its SDK operation.
+pub(crate) struct FinalizedReimport {
     header: Header,
     body: Option<(StateVersion, Vec<u8>)>,
     proofs: Vec<crate::close::gap::Proved>,
 }
 
-impl FinalizedReimport<'_> {
+impl FinalizedReimport {
     /// The caller holds closing from this preparation through the commit that records it.
-    pub(crate) fn prepare(&mut self, store: &Store) -> Result<(), StoreError> {
-        self.preparation = None;
+    pub(crate) fn prepare<'store, 'reimport>(
+        &'reimport self,
+        store: &'store Store,
+    ) -> Result<PreparedReimport<'store, 'reimport>, StoreError> {
         let staging = store.pending()?;
         let appended = crate::close::gap::advanced_appended(store)?;
         let mut written = crate::close::gap::prepare_justifications(
@@ -135,83 +131,97 @@ impl FinalizedReimport<'_> {
                 body,
             )?);
         }
-        self.preparation = Some((staging, written, appended));
-        Ok(())
+        Ok(PreparedReimport {
+            store,
+            reimport: self,
+            directory: staging,
+            written,
+            appended,
+            persisted: 0,
+        })
     }
+}
 
+/// Staged replacement files for a finalized reimport, cleaned up on drop unless retired.
+#[clippy::has_significant_drop]
+pub(crate) struct PreparedReimport<'store, 'reimport> {
+    store: &'store Store,
+    reimport: &'reimport FinalizedReimport,
+    directory: tempfile::TempDir,
+    written: Vec<crate::close::Replacement>,
+    appended: u32,
+    persisted: usize,
+}
+
+impl PreparedReimport<'_, '_> {
     pub(crate) fn write(
         &mut self,
-        store: &Store,
         transaction: &redb::WriteTransaction,
         next: &mut crate::store::Published,
     ) -> Result<(), StoreError> {
         let mut files = transaction.open_table(crate::store::FILES)?;
-        if let Some((directory, written, appended)) = &mut self.preparation {
-            for file in &*written {
-                if !file.removed.matches(&files)? {
-                    return Err(StoreError::CatalogueMismatch);
-                }
+        for file in &self.written {
+            if !file.removed.matches(&files)? {
+                return Err(StoreError::CatalogueMismatch);
             }
-            let reserved = self.persisted.try_reserve(written.len());
-            let Ok(()) = reserved else { return Err(StoreError::OutOfMemory) };
-            for file in &*written {
-                let claim = &file.record;
-                let destination = store.core.directory.join(claim.file.name());
-                std::fs::rename(directory.path().join(claim.file.name()), &destination)
-                    .map_err(crate::error::access(&destination))?;
-                self.persisted.push(claim.file);
-            }
-            if !self.persisted.is_empty() {
-                crate::sync::directory(store.core.writes.effects, &store.core.directory);
-                store.core.writes.directory_syncs.inc();
-            }
-            crate::close::gap::install(
-                store,
-                written,
-                next,
-                &mut files,
-                &mut transaction.open_table(crate::store::CATALOGUE_REVISION)?,
+        }
+        for file in &self.written {
+            let claim = &file.record;
+            let destination = self.store.core.shared.directory.join(claim.file.name());
+            std::fs::rename(self.directory.path().join(claim.file.name()), &destination)
+                .map_err(crate::error::access(&destination))?;
+            self.persisted += 1;
+        }
+        if self.persisted > 0 {
+            crate::store::sync_directory(
+                &self.store.core.writes,
+                &self.store.core.shared.directory,
+            );
+        }
+        crate::close::gap::install(
+            self.store,
+            &mut self.written,
+            next,
+            &mut files,
+            &mut transaction.open_table(crate::store::CATALOGUE_REVISION)?,
+        )?;
+        if !self.reimport.proofs.is_empty() {
+            let _ = transaction
+                .open_table(crate::store::METADATA)?
+                .insert(crate::store::APPENDED, self.appended)?;
+        }
+        crate::close::gap::appended_to_head(next, &self.reimport.proofs);
+        if !crate::close::holds(
+            &files,
+            &crate::file::Kind::Chain(crate::file::Chain::Block),
+            &crate::file::Range::Changes(self.reimport.header.number..=self.reimport.header.number),
+        )? {
+            crate::block::insert(
+                &mut transaction.open_table(crate::block::BLOCKS)?,
+                &mut transaction.open_table(crate::block::BODIES)?,
+                &self.reimport.header.hash(),
+                &self.reimport.header,
+                None,
+                self.reimport.proofs.iter().map(|proved| {
+                    (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proved.proof.as_slice())
+                }),
+                u64::from(self.appended),
             )?;
-            if !self.proofs.is_empty() {
-                let _ = transaction
-                    .open_table(crate::store::METADATA)?
-                    .insert(crate::store::APPENDED, *appended)?;
-            }
-            crate::close::gap::appended_to_head(next, &self.proofs)?;
-            if !crate::close::holds(
-                &files,
-                &crate::file::Kind::Chain(crate::file::Chain::Block),
-                &crate::file::Range::Changes(self.header.number..=self.header.number),
-            )? {
-                crate::block::insert(
-                    &mut transaction.open_table(crate::block::BLOCKS)?,
-                    &mut transaction.open_table(crate::block::BODIES)?,
-                    &self.header.hash(),
-                    &self.header,
-                    None,
-                    self.proofs.iter().map(|proved| {
-                        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proved.proof.as_slice())
-                    }),
-                    u64::from(*appended),
-                )?;
-            }
         }
         Ok(())
     }
 
     pub(crate) fn retire(mut self) {
-        self.persisted.clear();
-        if let Some((_, written, _)) = self.preparation.take() {
-            for file in written {
-                file.removed.retire_except(Some(&file.record.file));
-            }
+        self.persisted = 0;
+        for file in &self.written {
+            file.removed.retire_except(Some(&file.record.file));
         }
     }
 }
 
-impl Drop for FinalizedReimport<'_> {
+impl Drop for PreparedReimport<'_, '_> {
     fn drop(&mut self) {
-        if self.persisted.is_empty() {
+        if self.persisted == 0 {
             return;
         }
         // Operation locals release files/writing before this owner drops. A commit error can
@@ -223,9 +233,7 @@ impl Drop for FinalizedReimport<'_> {
             let mut unrecorded = Vec::new();
             // reason: `write` persists the prepared files in order, and `close::replace` records
             // each at its first block, so one keyed read decides each persisted file's owner.
-            for (written, _) in
-                self.preparation.iter().flat_map(|(_, written, _)| written).zip(&self.persisted)
-            {
+            for written in self.written.iter().take(self.persisted) {
                 let claim = &written.record;
                 let recorded = files
                     .get((written.kind.clone(), *written.record.range.blocks().start()))?
@@ -238,8 +246,10 @@ impl Drop for FinalizedReimport<'_> {
             }
             drop((files, read));
             crate::prune::unlink(self.store, unrecorded)?;
-            crate::sync::directory(self.store.core.writes.effects, &self.store.core.directory);
-            self.store.core.writes.directory_syncs.inc();
+            crate::store::sync_directory(
+                &self.store.core.writes,
+                &self.store.core.shared.directory,
+            );
             Ok(())
         })();
         if let Err(error) = cleanup {
@@ -458,57 +468,7 @@ fn head_number(published: &Committed, hash: &H256) -> Option<u32> {
     published.published.committed.filter(|head| head.hash() == *hash).map(|head| head.number())
 }
 
-/// A held block as its rows keep it, in import order.
-struct Reloaded {
-    order: u64,
-    hash: H256,
-    header: Header,
-    body: Option<Vec<u8>>,
-    justifications: Option<Justifications>,
-    changes: Option<(StateVersion, crate::changes::Changes)>,
-}
-
-/// One row of the import order: a block key and the position it was held at.
-type OrderRow<'row> = Result<
-    (redb::AccessGuard<'row, crate::block::Key>, redb::AccessGuard<'row, u64>),
-    redb::StorageError,
->;
-
-/// The tables a reload reads a block from.
-struct ReloadTables<'tables> {
-    blocks: &'tables redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
-    bodies: &'tables redb::ReadOnlyTable<crate::block::Key, &'static [u8]>,
-    change_rows: &'tables redb::ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
-}
-
-/// The block of one import-order row, read from the changes, block and body rows its key names.
-fn reload_row(
-    tables: &ReloadTables<'_>,
-    appended: u64,
-    row: OrderRow<'_>,
-) -> Result<Reloaded, StoreError> {
-    let ReloadTables { blocks, bodies, change_rows } = tables;
-    let (key, order) = row?;
-    let key = key.value();
-    let order = order.value();
-    let Some(changes) = change_rows.get(key)? else { return Err(StoreError::MissingRecord) };
-    let changes = changes.value();
-    let Some(block) = blocks.get(key)? else { return Err(StoreError::MissingRecord) };
-    let crate::block::Row { header, body, proofs, revision: _ } = block.value();
-    let header: Header = shukuzo_core::scale::decode_all(header)?;
-    let body = match body {
-        Some(_) => {
-            let Some(stored) = bodies.get(key)? else { return Err(StoreError::MissingRecord) };
-            Some(Vec::from(stored.value()))
-        }
-        None => None,
-    };
-    let justifications = crate::block::justifications(proofs, appended)?;
-    let changes = changes.map(crate::changes::Changes::read).transpose()?;
-    Ok(Reloaded { order, hash: H256::from(key.hash), header, body, justifications, changes })
-}
-
-/// A block `finalizing` folds: with the proof, body and state version of its row that this
+/// A block `fold_marked` folds: with the proof, body and state version of its row that this
 /// operation supplies.
 #[expect(
     clippy::rc_buffer,
@@ -519,16 +479,6 @@ struct FinalizingInput {
     proof: Option<Vec<u8>>,
     body: Option<Arc<Vec<u8>>>,
     blob: Option<StateVersion>,
-}
-
-/// What `finalizing` folds: the authority set after the last block, the held blocks to write,
-/// the set changes the fold enacted, and the committed head it reached with the proof the client
-/// gave it.
-struct FinalizingFold {
-    authorities: AuthoritySet,
-    blocks: Vec<Finalizing>,
-    changes: Vec<(u64, u32)>,
-    committed: Option<(Header, Option<Vec<u8>>)>,
 }
 
 /// The finality an operation marks: the last committed block it finalizes, with its proof, then
@@ -582,7 +532,7 @@ impl Store {
     /// are captured under tree's read guard, which pairs it with the finalized publication; the
     /// lease precedes both.
     pub(crate) fn state_of(&self, hash: &H256) -> Result<Option<BlockTrie>, StoreError> {
-        self.state_read(hash, None)
+        self.resolved_state(self.resolve(hash)?, hash)
     }
 
     /// For ordinary state, reads `state_at(child.parent_hash)` in the untrusted context.
@@ -603,52 +553,34 @@ impl Store {
     /// state, with a lease on the sources and no `BlockTrie` constructed. An unfinalized block's
     /// value comes from its state.
     pub fn value(&self, hash: &H256, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let (known, floor) = {
-            let published = self.core.published.load();
-            if let Some(head) = head_number(&published, hash) {
-                drop(published);
-                return self.head_value(hash, key, head);
-            }
-            Self::numbered(&published, hash)?
-        };
-        let initial_lease = self.core.lease(floor);
-        if known.is_some() {
-            let published = self.core.published.load_full();
-            return self.flat_value(&published, hash, known, initial_lease, key);
+        let fast_head = head_number(&self.core.published.load(), hash);
+        if let Some(head) = fast_head {
+            return self.head_value(hash, key, head);
         }
-        let resolved = self.resolve_held(hash, initial_lease);
+        let resolved = self.resolve(hash)?;
         if !resolved.chain.is_empty() {
-            self.observe_state(hash);
-            let state =
-                self.resolved_state(resolved, hash, None).map_err(sp_blockchain::Error::from)?;
+            self.core.report(&crate::sync::Event::StateAt(*hash));
+            let state = self.resolved_state(resolved, hash).map_err(sp_blockchain::Error::from)?;
             if let Some(state) = state {
                 return state.storage(key);
             }
             return Err(StoreError::from(self.absent(hash)));
         }
         let Resolved { lease, number, published, chain: _ } = resolved;
-        self.flat_value(&published, hash, number, lease, key)
-    }
-
-    /// One call's reader of this store's closed headers, which the consecutive closed blocks of
-    /// a storage query share through [`crate::finality::Headers::state`].
-    pub fn headers(&self) -> crate::finality::Headers<'_> {
-        crate::finality::Headers::new(self)
-    }
-
-    /// The state after block `hash` as the client's `state_at` answers it, a closed block's
-    /// header read through `headers`, this store's reader.
-    pub(crate) fn state_through(
-        &self,
-        hash: &H256,
-        headers: &mut crate::finality::Headers<'_>,
-    ) -> Result<BlockTrie, StoreError> {
-        self.observe_state(hash);
-        let read = self.state_read(hash, Some(headers))?;
-        if let Some(state) = read {
-            return Ok(state);
+        let (number, reads) = match head_number(&published, hash) {
+            Some(head) => (head, self.metrics.as_ref().map(|metrics| &metrics.head)),
+            None => {
+                let Some(number) = Self::kept(&published, hash, number)? else {
+                    return Err(StoreError::from(self.absent(hash)));
+                };
+                (number, self.metrics.as_ref().map(|metrics| &metrics.historical))
+            }
+        };
+        let _read_guard = reads.map(substrate_prometheus_endpoint::Histogram::start_timer);
+        if let Some(outcome) = self.core.values.get(&hash.0, None, key) {
+            return Ok(outcome.map(|value| value.bytes));
         }
-        Err(StoreError::from(self.absent(hash)))
+        self.read_flat_value(hash, key, &published, number, lease)
     }
 
     /// Reloads authenticated block changes in import order without executing trie updates.
@@ -664,24 +596,38 @@ impl Store {
             &read.open_table(crate::store::METADATA)?,
             crate::store::APPENDED,
         )?);
-        let tables = ReloadTables { blocks, bodies, change_rows };
-        let ordered = orders.iter()?.map(|row| reload_row(&tables, appended, row));
-        let rows = ordered;
         let best = read.open_table(crate::unfinalized::BEST)?.get(())?.map(|best| best.value());
-        let mut tree = Tree::new(
+        let tree = Tree::new(
             crate::unfinalized::leaves(read)?,
             best.map(H256::from).as_ref(),
-            *self.hasher(),
+            Arc::clone(&self.lowest_pin),
         );
-        tree.share_lowest(Arc::clone(&self.lowest_pin));
         // reason: pruning loads the pin floor with Acquire. The Release store pairs with those
         // loads, and the floor is the only value the readers take from this reset.
         self.lowest_pin.store(u64::MAX, core::sync::atomic::Ordering::Release);
         *self.tree.write() = tree;
         // reason: the row key orders parents before children; each entry keeps its import order.
-        for row in rows {
-            let row = row?;
-            let Reloaded { order, hash, header, body, justifications, changes } = row;
+        for row in orders.iter()? {
+            let (key, order) = row?;
+            let (key, order) = (key.value(), order.value());
+            let Some(changes) = change_rows.get(key)? else {
+                return Err(StoreError::MissingRecord);
+            };
+            let Some(block) = blocks.get(key)? else { return Err(StoreError::MissingRecord) };
+            let crate::block::Row { header, body, proofs, revision: _ } = block.value();
+            let header: Header = shukuzo_core::scale::decode_all(header)?;
+            let body = match body {
+                Some(_) => {
+                    let Some(stored) = bodies.get(key)? else {
+                        return Err(StoreError::MissingRecord);
+                    };
+                    Some(Vec::from(stored.value()))
+                }
+                None => None,
+            };
+            let justifications = crate::block::justifications(proofs, appended)?;
+            let changes = changes.value().map(crate::changes::Changes::read).transpose()?;
+            let hash = H256::from(key.hash);
             let state = match changes {
                 Some((version, changes)) => {
                     let parent = self.state_of(&header.parent_hash)?;
@@ -703,16 +649,14 @@ impl Store {
                 }
                 None => None,
             };
-            {
-                self.tree.write().insert(Arc::new(Imported {
-                    header,
-                    hash,
-                    body: body.map(Arc::new),
-                    justifications,
-                    state,
-                    order,
-                }));
-            }
+            self.tree.write().insert(Arc::new(Imported {
+                header,
+                hash,
+                body: body.map(Arc::new),
+                justifications,
+                state,
+                order,
+            }));
         }
         Ok(())
     }
@@ -726,15 +670,13 @@ impl Store {
     >(
         &self,
         aux: &[(Vec<u8>, Option<Vec<u8>>)],
-        mut recording: Option<FinalizedReimport<'_>>,
+        recording: Option<&FinalizedReimport>,
         records: Option<crate::store::AuthorityRecords<'_>>,
         plan: F,
     ) -> Result<(), StoreError> {
-        let _closing_guard = recording.as_ref().map(|_| self.closing.lock());
-        if let Some(recording) = &mut recording {
-            recording.prepare(self)?;
-        }
-        let _files_guard = recording.as_ref().map(|_| self.core.files.write());
+        let _closing_guard = recording.map(|_| self.closing.lock());
+        let mut prepared = recording.map(|reimport| reimport.prepare(self)).transpose()?;
+        let _files_guard = recording.map(|_| self.core.files.write());
         let writing = self.core.writing.lock();
         // reason: below the held blocks the leaves a finality displaces are the forks a bound
         // commit cut.
@@ -757,10 +699,10 @@ impl Store {
         drop(tree);
         update.displace_leaves(displaced);
         let write = self.core.db.begin_write()?;
-        let next = match recording.as_mut() {
-            Some(recording) => {
+        let next = match prepared.as_mut() {
+            Some(prepared) => {
                 let mut next = self.core.facts();
-                recording.write(self, &write, &mut next)?;
+                prepared.write(&write, &mut next)?;
                 Some(next)
             }
             None => None,
@@ -794,8 +736,8 @@ impl Store {
         }
         let committed = self.core.commit(write, next, durability)?;
         self.install_tree(update, committed, None);
-        if let Some(recording) = recording {
-            recording.retire();
+        if let Some(prepared) = prepared {
+            prepared.retire();
         }
         self.progress.notify();
         parking_lot::MutexGuard::unlock_fair(writing);
@@ -946,7 +888,7 @@ impl Store {
             known => known,
         };
         if finalized != Some(number) || number >= floor {
-            return self.resolved_state(resolved, hash, None);
+            return self.resolved_state(resolved, hash);
         }
         let Resolved { lease, number: _, published, chain: _ } = resolved;
         let canonical_child = child.number == floor
@@ -971,21 +913,10 @@ impl Store {
         Ok(None)
     }
 
-    /// [`Self::state_of`], a closed block's header read through `headers` where the caller
-    /// passes one call's reader.
-    fn state_read(
-        &self,
-        hash: &H256,
-        headers: Option<&mut crate::finality::Headers<'_>>,
-    ) -> Result<Option<BlockTrie>, StoreError> {
-        self.resolved_state(self.resolve(hash)?, hash, headers)
-    }
-
     fn resolved_state(
         &self,
         resolved: Resolved,
         hash: &H256,
-        headers: Option<&mut crate::finality::Headers<'_>>,
     ) -> Result<Option<BlockTrie>, StoreError> {
         let Resolved { lease, number, published, chain } = resolved;
         let Some(held) = chain
@@ -1003,26 +934,21 @@ impl Store {
         {
             let parent = first.header.parent_hash;
             drop(lease);
-            return self.displaced_state(hash, &parent, headers);
+            return self.displaced_state(hash, &parent);
         }
-        self.state_above(hash, lease, number, &published, &held, headers)
+        self.state_above(hash, lease, number, &published, &held)
     }
 
     /// The state after `hash`, a displaced block over the finalized block `parent`, or none once
     /// the tree has let it go. The lease at `parent` precedes the one publication that names the
     /// block's held part and the files beneath it.
-    fn displaced_state(
-        &self,
-        hash: &H256,
-        parent: &H256,
-        headers: Option<&mut crate::finality::Headers<'_>>,
-    ) -> Result<Option<BlockTrie>, StoreError> {
+    fn displaced_state(&self, hash: &H256, parent: &H256) -> Result<Option<BlockTrie>, StoreError> {
         let (lease, parent_number) = self.lease_of(parent)?;
         let Resolved { lease, number: _, published, chain } = self.resolve_held(hash, lease);
         let held: Option<Vec<_>> =
             chain.iter().map(|block| block.state.as_ref().map(|(held, _)| &**held)).collect();
         let Some(held) = held.filter(|held| !held.is_empty()) else { return Ok(None) };
-        let below = self.state_above(parent, lease, parent_number, &published, &[], headers)?;
+        let below = self.state_above(parent, lease, parent_number, &published, &[])?;
         match below {
             Some(state) => Ok(Some(state.held_above(&held, &published.published.held)?)),
             None => Ok(None),
@@ -1038,7 +964,6 @@ impl Store {
         number: Option<u32>,
         published: &Arc<Committed>,
         held: &[&Materialized],
-        headers: Option<&mut crate::finality::Headers<'_>>,
     ) -> Result<Option<BlockTrie>, StoreError> {
         if !held.is_empty() || head_number(published, hash).is_some() {
             return Ok(Some(
@@ -1047,25 +972,17 @@ impl Store {
             ));
         }
         let Some(number) = Self::kept(published, hash, number)? else { return Ok(None) };
-        // reason: the root is the one fact the State needs from the header; a block a Block file
-        // holds is read through the call's reader, and one in its open row from the row.
-        let filed = match headers {
-            Some(headers) => headers.header(&published.published.catalogue, number)?,
-            None => None,
-        };
-        let state_root = match filed {
-            Some(header) => header.state_root,
-            None => {
-                let open = crate::store::blockchain::Read::owned(self)
-                    .finalized_header(published, number, hash)?;
-                match open {
-                    Some(header) => header.state_root,
-                    None => return Ok(None),
-                }
-            }
-        };
-        self.historical_state(hash, number, published, crate::store::Hold::Read(lease), &state_root)
-            .map(Some)
+        let open = crate::store::blockchain::Read::owned(self)
+            .finalized_header(published, number, hash)?;
+        let Some(header) = open else { return Ok(None) };
+        self.historical_state(
+            hash,
+            number,
+            published,
+            crate::store::Hold::Read(lease),
+            &header.state_root,
+        )
+        .map(Some)
     }
 
     /// Constructs a historical state after its caller admits the block.
@@ -1077,7 +994,7 @@ impl Store {
         hold: crate::store::Hold,
         state_root: &H256,
     ) -> Result<BlockTrie, StoreError> {
-        BlockTrie::try_new(
+        self.trie(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(published),
@@ -1087,16 +1004,9 @@ impl Store {
                 merkle: None,
                 code: None,
             },
-            Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
-            Arc::clone(&self.runtimes),
-            self.reads(|metrics| &metrics.historical),
+            |metrics| &metrics.historical,
             &mut shukuzo_core::memory::Charge::default(),
         )
-    }
-
-    fn observe_state(&self, hash: &H256) {
-        self.core.report(&crate::sync::Event::StateAt(*hash));
     }
 
     /// A cached value at the observed head needs no file lease: finalized state is immutable
@@ -1108,53 +1018,21 @@ impl Store {
         head: u32,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let _read_guard = self.metrics.as_ref().map(|metrics| metrics.head.start_timer());
-        let values = &self.core.values;
-        if let Some(outcome) = values.get(&hash.0, None, key) {
+        if let Some(outcome) = self.core.values.get(&hash.0, None, key) {
             return Ok(outcome.map(|value| value.bytes));
         }
         let lease = self.core.lease(head);
         let published = self.core.published.load_full();
         let number = match head_number(&published, hash) {
             Some(number) => number,
-            None => self.kept_number(&published, hash, Some(head))?,
+            None => {
+                let Some(number) = Self::kept(&published, hash, Some(head))? else {
+                    return Err(StoreError::from(self.absent(hash)));
+                };
+                number
+            }
         };
         self.read_flat_value(hash, key, &published, number, lease)
-    }
-
-    fn kept_number(
-        &self,
-        published: &Committed,
-        hash: &H256,
-        number: Option<u32>,
-    ) -> Result<u32, StoreError> {
-        if let Some(kept) = Self::kept(published, hash, number)? {
-            return Ok(kept);
-        }
-        Err(StoreError::from(self.absent(hash)))
-    }
-
-    /// `key`'s value in the finalized state after `hash` under `lease`.
-    fn flat_value(
-        &self,
-        published: &Arc<Committed>,
-        hash: &H256,
-        number: Option<u32>,
-        lease: Lease,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let (number, reads) = match head_number(published, hash) {
-            Some(head) => (head, self.metrics.as_ref().map(|metrics| &metrics.head)),
-            None => (
-                self.kept_number(published, hash, number)?,
-                self.metrics.as_ref().map(|metrics| &metrics.historical),
-            ),
-        };
-        let _read_guard = reads.map(substrate_prometheus_endpoint::Histogram::start_timer);
-        let values = &self.core.values;
-        if let Some(outcome) = values.get(&hash.0, None, key) {
-            return Ok(outcome.map(|value| value.bytes));
-        }
-        self.read_flat_value(hash, key, published, number, lease)
     }
 
     fn read_flat_value(
@@ -1301,45 +1179,6 @@ impl Store {
         Ok(Imported { header, hash, body: body.map(Arc::new), justifications, state, order: 0 })
     }
 
-    /// The committed blocks up to `committed`, then the unfinalized blocks `held`, folded onto the
-    /// authority set as the client's GRANDPA finalized them: `commit_operation` proved each
-    /// extends the last, and a held block the store does not hold with its state and body, which
-    /// it keeps for every finalized block, is refused. Of the committed blocks the fold reads
-    /// only those where the set can change, as each block between leaves it as it is.
-    fn finalizing(
-        &self,
-        committed: Option<(u32, Option<Vec<u8>>)>,
-        held: Vec<FinalizingInput>,
-    ) -> Result<FinalizingFold, StoreError> {
-        let mut authorities = self.authority_set();
-        // reason: a forced change is already persisted at import, whereas this operation's
-        // standard-change writes describe the set after its finalizing set.
-        let signing = self.grandpa_set()?;
-        let mut changes = Vec::new();
-        let committed = match committed {
-            Some((target, proof)) => {
-                let published = self.core.published.load_full();
-                let events =
-                    crate::finality::committed_events(self, &published, &authorities, target)?;
-                drop(published);
-                let mut last = None;
-                for header in events {
-                    let given = proof.as_deref().filter(|_| header.number == target);
-                    let (_, change) = authorities.follow(&header, given, &signing)?;
-                    changes.extend(change);
-                    last = Some(header);
-                }
-                last.map(|header| (header, proof))
-            }
-            None => None,
-        };
-        let mut blocks = Vec::with_capacity(held.len());
-        for input in held {
-            blocks.push(fold_input(&mut authorities, &signing, &mut changes, input)?);
-        }
-        Ok(FinalizingFold { authorities, blocks, changes, committed })
-    }
-
     /// Commits operation `operation`: a state import bootstraps the store, a block with changes
     /// is materialized over its parent and held, finality commits the unfinalized chain it marks, and
     /// the best block moves, each in one transaction with the operation's auxiliary writes; a
@@ -1383,10 +1222,17 @@ impl Store {
         match (records, finalization) {
             (Some(proven), Some(blocks)) => {
                 self.until_closable(&blocks)?;
-                self.write_blocks(&blocks, &aux, imported, best.as_ref(), Some(proven), recording)?;
+                self.write_blocks(
+                    &blocks,
+                    &aux,
+                    imported,
+                    best.as_ref(),
+                    Some(proven),
+                    recording.as_ref(),
+                )?;
             }
             (held, _) => {
-                self.write_held(&aux, recording, held, |unfinalized, finalized_head| {
+                self.write_held(&aux, recording.as_ref(), held, |unfinalized, finalized_head| {
                     unfinalized.update(
                         imported,
                         Finality::None,
@@ -1412,25 +1258,44 @@ impl Store {
     /// it leaves, the set changes it enacted and the held blocks it commits. The client's proof of
     /// a committed block becomes `recording`, appended to that block in the transaction that
     /// finalizes it as a later proof is.
-    fn fold_marked<'store>(
-        &'store self,
+    fn fold_marked(
+        &self,
         marked: Marked,
-        recording: &mut Option<FinalizedReimport<'store>>,
+        recording: &mut Option<FinalizedReimport>,
     ) -> Result<Option<MarkedFold>, StoreError> {
         let Marked { committed, held, disposition } = marked;
         if committed.is_none() && held.is_empty() {
             return Ok(None);
         }
-        let folded = self.finalizing(committed, held);
-        // The importer ends a declared fork with Crossed so restart can adopt its set.
-        // Elsewhere GRANDPA could retry the same inconsistent set indefinitely.
-        if let Err(StoreError::AuthoritySetMismatch { block }) = folded
-            && !self.authority_set().adopts(block)
-        {
-            let _ =
-                self.end(crate::End::Failed(Arc::new(StoreError::AuthoritySetMismatch { block })));
+        let mut authorities = self.authority_set();
+        // reason: a forced change is already persisted at import, whereas this operation's
+        // standard-change writes describe the set after its finalizing set.
+        let signing = self.grandpa_set()?;
+        let mut enacted = Vec::new();
+        let proven = match committed {
+            Some((target, proof)) => {
+                let published = self.core.published.load_full();
+                let events =
+                    crate::finality::committed_events(self, &published, &authorities, target)?;
+                drop(published);
+                let mut last = None;
+                for header in events {
+                    let given = proof.as_deref().filter(|_| header.number == target);
+                    let (_, change) =
+                        self.fail_on_mismatch(authorities.follow(&header, given, &signing))?;
+                    enacted.extend(change);
+                    last = Some(header);
+                }
+                last.map(|header| (header, proof))
+            }
+            None => None,
+        };
+        let mut blocks = Vec::with_capacity(held.len());
+        for input in held {
+            let block =
+                self.fail_on_mismatch(fold_input(&mut authorities, &signing, &mut enacted, input))?;
+            blocks.push(block);
         }
-        let FinalizingFold { authorities, mut blocks, changes, committed: proven } = folded?;
         if let Some((header, Some(proof))) = proven {
             if recording.is_some() {
                 return Err(StoreError::UnsupportedRequest);
@@ -1441,7 +1306,19 @@ impl Store {
         let last = blocks.pop();
         let finalization =
             last.map(|last| crate::store::Finalization { disposition, last, prefix: blocks });
-        Ok(Some(MarkedFold { authorities, enacted: changes, blocks: finalization }))
+        Ok(Some(MarkedFold { authorities, enacted, blocks: finalization }))
+    }
+
+    fn fail_on_mismatch<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        // The importer ends a declared fork with Crossed so restart can adopt its set.
+        // Elsewhere GRANDPA could retry the same inconsistent set indefinitely.
+        if let Err(StoreError::AuthoritySetMismatch { block }) = result
+            && !self.authority_set().adopts(block)
+        {
+            let _ =
+                self.end(crate::End::Failed(Arc::new(StoreError::AuthoritySetMismatch { block })));
+        }
+        result
     }
 
     /// The held blocks of the best chain from the committed head through the end of its segment,
@@ -1468,8 +1345,7 @@ impl Store {
             // reason: `sc-client-db` stops canonicalizing at the first block without state
             // (`lib.rs:1453-1459`); the bound commits up to a block held without state or body.
             let (Some((held, _)), Some(body)) = (&block.state, &block.body) else { break };
-            let finalized =
-                crate::finality::Finalized::retained(&block.header, &block.hash, None, None)?;
+            let finalized = crate::finality::Finalized::retained(&block.header, &block.hash, None);
             blocks.push(Finalizing {
                 held: Arc::clone(held),
                 body: (Arc::clone(body), None),
@@ -1609,7 +1485,7 @@ impl Store {
                 let Some(target) = authorities.head().cloned() else {
                     return Err(StoreError::InvalidBlock { hash: *hash });
                 };
-                let policy = self.chain().authority_set().with_hasher(*self.hasher());
+                let policy = self.chain().authority_set();
                 let verified = AuthoritySet::from_warp(&policy, authorities);
                 Ok(VerifiedImport { kept, target, authorities: verified, change: None })
             }
@@ -1632,12 +1508,12 @@ impl Store {
     /// Imports an operation's block: genesis bootstraps or is held, a block over replacing state
     /// imports that state, a finalized block imported again records its facts in place, and any
     /// other block is held with its parent's state.
-    fn import_block<'store>(
-        &'store self,
+    fn import_block(
+        &self,
         submission: Submission,
         parts: Parts<'_>,
         aux: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
-        imports: &mut Imports<'store>,
+        imports: &mut Imports,
     ) -> Result<(), StoreError> {
         let Parts { parent, mut transaction, changes, storage } = parts;
         let Submission { header, body, justifications, leaf } = submission;
@@ -1776,7 +1652,7 @@ impl Store {
         header: Header,
         body: Option<Vec<u8>>,
         justifications: Option<&Justifications>,
-    ) -> Result<FinalizedReimport<'_>, StoreError> {
+    ) -> Result<FinalizedReimport, StoreError> {
         // SDK db/lib.rs:1924-1944 prunes bodies below its finalized window. Refuse their
         // re-supply: a pruned range has no future closing that could retire an open body row.
         if body.is_some() {
@@ -1805,14 +1681,7 @@ impl Store {
                 });
             }
         }
-        Ok(FinalizedReimport {
-            store: self,
-            preparation: None,
-            persisted: Vec::new(),
-            header,
-            body,
-            proofs,
-        })
+        Ok(FinalizedReimport { header, body, proofs })
     }
 
     /// Closes the snapshot of the state an operation imported, before the operation returns, so no
@@ -2045,7 +1914,7 @@ impl backend::Backend<Block> for Store {
         hash: H256,
         trie_cache_context: TrieCacheContext,
     ) -> sp_blockchain::Result<BlockTrie> {
-        self.observe_state(&hash);
+        self.core.report(&crate::sync::Event::StateAt(hash));
         let held = self.state_of(&hash)?;
         if let Some(state) = held {
             return Ok(match trie_cache_context {
@@ -2107,9 +1976,7 @@ impl backend::Backend<Block> for Store {
         }
         let number = self.header_metadata(hash)?.number;
         if !self.have_state_at(hash, number) {
-            return Err(sp_blockchain::Error::UnknownBlock(format!(
-                "State already discarded for {hash:?}"
-            )));
+            return Err(self.absent(&hash));
         }
         self.write_held(&[], None, None, |tree, _| {
             let Some(update) = tree.remove(&hash) else {
@@ -2356,7 +2223,7 @@ pub(crate) mod tests {
         let (historical, state_root) = (historical.clone(), historical.state_root);
         let files = store.core.files.write();
         let writing = store.core.writing.lock();
-        let pins = store.core.pins.lock();
+        let pins = store.core.shared.pins.lock();
         let reading = Arc::clone(store);
         let (answered, answer) = std::sync::mpsc::sync_channel(1);
         let _ = std::thread::spawn(move || {
@@ -2719,7 +2586,7 @@ pub(crate) mod tests {
         let (header, writes) = signed.child(&store, parent, (b"next", vec![7]), &[]);
         import(&store, &header, writes, Vec::new(), NewBlockState::Best).unwrap();
         let expected = store.info();
-        let path = store.core.directory.join("store.redb");
+        let path = store.core.shared.directory.join("store.redb");
         let (entered, entering) = std::sync::mpsc::sync_channel(1);
         let (resume, resumed) = std::sync::mpsc::sync_channel(1);
         let resumed = parking_lot::Mutex::new(resumed);
@@ -3195,14 +3062,19 @@ pub(crate) mod tests {
 
         /// Opens the store at `path` again under `pruning`.
         pub(crate) fn reopen_pruned(&self, path: &Path, pruning: Pruning) -> Arc<Store> {
-            self.reopen_within(path, pruning, 64 << 20)
+            self.reopen_within(path, Some(pruning), 64 << 20)
+        }
+
+        /// Opens the store at `path` again with its recorded pruning.
+        pub(crate) fn reopen(&self, path: &Path) -> Arc<Store> {
+            self.reopen_within(path, None, 64 << 20)
         }
 
         /// Opens an archive store within a cache budget of `cache_bytes` and bootstraps it at
         /// the first block.
         pub(crate) fn open_within(&self, path: &Path, cache_bytes: u64) -> Arc<Store> {
             let store =
-                self.reopen_within(path, Pruning { states: None, blocks: None }, cache_bytes);
+                self.reopen_within(path, Some(Pruning { states: None, blocks: None }), cache_bytes);
             self.bootstrap(&store);
             store
         }
@@ -3241,25 +3113,7 @@ pub(crate) mod tests {
             body: &[OpaqueExtrinsic],
         ) -> (Header, StorageCollection) {
             let changes = vec![(key.to_vec(), Some(value))];
-            let state =
-                Backend::state_at(store, parent.hash(), TrieCacheContext::Untrusted).unwrap();
-            let root = state
-                .storage_root(
-                    changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                    StateVersion::V1,
-                )
-                .0;
-            let header = Header {
-                number: parent.number + 1,
-                parent_hash: parent.hash(),
-                state_root: root,
-                extrinsics_root: BlakeTwo256::ordered_trie_root(
-                    body.iter().map(parity_scale_codec::Encode::encode).collect(),
-                    StateVersion::V0,
-                ),
-                digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
-            };
-            (header, changes)
+            (child_header(store, parent, &changes, &[], body), changes)
         }
 
         /// A GRANDPA justification of `header` by the chain's authority.
@@ -3306,11 +3160,16 @@ pub(crate) mod tests {
             }
         }
 
-        fn reopen_within(&self, path: &Path, pruning: Pruning, cache_bytes: u64) -> Arc<Store> {
+        fn reopen_within(
+            &self,
+            path: &Path,
+            pruning: Option<Pruning>,
+            cache_bytes: u64,
+        ) -> Arc<Store> {
             Store::open(
                 path,
                 self.chain(),
-                Some(pruning),
+                pruning,
                 Self::resources(cache_bytes, crate::SeedableRandomState::fixed()),
                 None,
                 &crate::testing::RANDOMNESS,
@@ -3324,6 +3183,71 @@ pub(crate) mod tests {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes },
             }
+        }
+    }
+
+    fn child_header(
+        store: &Store,
+        parent: &Header,
+        main: &StorageCollection,
+        children: &[(Vec<u8>, StorageCollection)],
+        body: &[OpaqueExtrinsic],
+    ) -> Header {
+        let state = crate::state::versions::tests::opened(store, parent);
+        let root = if children.is_empty() {
+            state
+                .storage_root(
+                    main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                    StateVersion::V1,
+                )
+                .0
+        } else {
+            let infos: Vec<_> =
+                children.iter().map(|(key, _)| ChildInfo::new_default(key)).collect();
+            state
+                .full_storage_root(
+                    main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                    infos.iter().zip(children).map(|(info, (_, rows))| {
+                        (info, rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
+                    }),
+                    StateVersion::V1,
+                )
+                .0
+        };
+        Header {
+            number: parent.number + 1,
+            parent_hash: parent.hash(),
+            state_root: root,
+            extrinsics_root: BlakeTwo256::ordered_trie_root(
+                body.iter().map(parity_scale_codec::Encode::encode).collect(),
+                StateVersion::V0,
+            ),
+            digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
+        }
+    }
+
+    /// The child of `parent` writing `main` and `children`, imported as the SDK client imports it.
+    pub(crate) fn import_child(
+        store: &Store,
+        parent: &Header,
+        main: StorageCollection,
+        children: ChildStorageCollection,
+        leaf: NewBlockState,
+    ) -> Header {
+        let header = child_header(store, parent, &main, &children, &[]);
+        let mut operation = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+        update_storage(&mut operation, main, children, StateVersion::V1).unwrap();
+        operation.set_block_data(header.clone(), Some(Vec::new()), None, None, leaf).unwrap();
+        store.commit_operation(operation).unwrap();
+        header
+    }
+
+    /// Drains every generation at or below `block`.
+    pub(crate) fn drain_through(store: &Store, block: u32) {
+        // Bound: each pass drains one pending generation until `published.drained()` reaches `block`.
+        while store.core.published.load().published.drained() < block {
+            crate::store::tests::drain(store);
         }
     }
 
@@ -4004,31 +3928,6 @@ pub(crate) mod tests {
         headers
     }
 
-    fn reopen(chain: &Signed, directory: &shukuzo_test_utils::directory::Scratch) -> Arc<Store> {
-        reopen_within(chain, directory, 64 << 20)
-    }
-
-    /// Opens the store in `directory` again within a cache budget of `cache_bytes`.
-    fn reopen_within(
-        chain: &Signed,
-        directory: &shukuzo_test_utils::directory::Scratch,
-        cache_bytes: u64,
-    ) -> Arc<Store> {
-        Store::open(
-            directory.path(),
-            chain.chain(),
-            None,
-            crate::Resources {
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes },
-                hasher: crate::SeedableRandomState::fixed(),
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap()
-    }
-
     #[test]
     fn held_blocks_share_bounded_node_cache() {
         let rows = (0..128_u32)
@@ -4118,7 +4017,7 @@ pub(crate) mod tests {
         Backend::unpin_block(&*store, fork.hash());
         drop((snapshots, pinned, displaced));
         drop(store);
-        let store = reopen(&chain, &directory);
+        let store = chain.reopen(directory.path());
         let last = headers.last().unwrap();
         let state = Backend::state_at(&*store, last.hash(), TrieCacheContext::Untrusted).unwrap();
         crate::nodes::tests::clear(&store.nodes);
@@ -4289,7 +4188,7 @@ pub(crate) mod tests {
             drop(check(&store));
             drop(store);
             assert!(changes.upgrade().is_none());
-            let store = reopen(&chain, &directory);
+            let store = chain.reopen(directory.path());
             let pinned = check(&store);
             finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
             drop(check(&store));
@@ -4498,7 +4397,7 @@ pub(crate) mod tests {
         drop(parent_state);
         drop(store);
 
-        let store = reopen(&chain, &directory);
+        let store = chain.reopen(directory.path());
         assert_eq!(store.core.published.load().published.merkle.root(), headers[1].state_root);
         let held = store.state_of(&headers[2].hash()).unwrap().unwrap();
         assert_eq!(held.merkle().unwrap().root(), headers[2].state_root);
@@ -4887,7 +4786,7 @@ pub(crate) mod tests {
         let cold = || {
             let mut cost = Vec::new();
             for (key, expected) in [(&primary, Some(vec![1; 40])), (&missing_member, None)] {
-                store.core.cache.clear();
+                store.core.shared.cache.clear();
                 store.core.values.clear();
                 let state = Backend::state_at(
                     &*store,
@@ -4896,7 +4795,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 assert_eq!(state.storage(key).unwrap(), expected);
-                store.core.cache.clear();
+                store.core.shared.cache.clear();
                 store.core.values.clear();
                 let head = store.finalized(None).unwrap().unwrap();
                 let history = store
@@ -5049,12 +4948,12 @@ pub(crate) mod tests {
                 };
                 // reason: a publication reads each segment's inventory once, on first use.
                 drop(capture().unwrap());
-                store.core.cache.clear();
-                store.core.checked.lock().clear();
-                store.core.pins.lock().clear();
+                store.core.shared.cache.clear();
+                store.core.shared.checked.lock().clear();
+                store.core.shared.pins.lock().clear();
                 let mut hidden = Vec::new();
                 for file in files {
-                    let path = store.core.directory.join(file.name());
+                    let path = store.core.shared.directory.join(file.name());
                     let displaced = path.with_extension("inventory-source-hidden");
                     std::fs::rename(&path, &displaced).unwrap();
                     hidden.push((path, displaced));
@@ -5323,7 +5222,7 @@ pub(crate) mod tests {
         let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
         let source = store.pin(&kind, header.number).unwrap();
         let old = source.file();
-        let mut recording = store
+        let recording = store
             .prepare_finalized_reimport(
                 header.clone(),
                 None,
@@ -5334,13 +5233,14 @@ pub(crate) mod tests {
             )
             .unwrap();
         let closing = store.closing.lock();
-        recording.prepare(&store).unwrap();
+        let mut prepared = recording.prepare(&store).unwrap();
         let files = store.core.files.write();
         let writing = store.core.writing.lock();
         let write = store.core.db.begin_write().unwrap();
         let mut next = store.core.facts();
-        recording.write(&store, &write, &mut next).unwrap();
-        let replacements = recording.persisted.clone();
+        prepared.write(&write, &mut next).unwrap();
+        let replacements: Vec<_> =
+            prepared.written.iter().take(prepared.persisted).map(|file| file.record.file).collect();
         assert_ne!(replacements, []);
         // Apply the transaction, then report an error without installing next, as redb may do.
         let result = (|| -> Result<(), StoreError> {
@@ -5349,7 +5249,7 @@ pub(crate) mod tests {
         })();
         assert!(result.is_err());
         drop((next, writing, files, closing));
-        drop(recording);
+        drop(prepared);
         assert!(directory.path().join(old.name()).exists(), "a live pin keeps its source");
         for replacement in replacements {
             assert!(directory.path().join(replacement.name()).exists());
@@ -5361,7 +5261,7 @@ pub(crate) mod tests {
             "the last publication, which reads still go through, names its source"
         );
         drop(store);
-        drop(reopen(&chain, &directory));
+        drop(chain.reopen(directory.path()));
         assert!(
             !directory.path().join(old.name()).exists(),
             "opening consults the applied catalogue, which no longer names the source"
@@ -5376,7 +5276,7 @@ pub(crate) mod tests {
         let store = chain.open(directory.path(), None);
         let header = &chain.headers[0];
         assert!(crate::close::gap::blocks(&store, header.number..=header.number).unwrap());
-        let mut recording = store
+        let recording = store
             .prepare_finalized_reimport(
                 header.clone(),
                 Some(shukuzo_test_support::history::empty_body()),
@@ -5387,16 +5287,17 @@ pub(crate) mod tests {
             )
             .unwrap();
         let closing = store.closing.lock();
-        recording.prepare(&store).unwrap();
+        let mut prepared = recording.prepare(&store).unwrap();
         let files = store.core.files.write();
         let writing = store.core.writing.lock();
         let write = store.core.db.begin_write().unwrap();
         let mut next = store.core.facts();
-        recording.write(&store, &write, &mut next).unwrap();
-        assert!(recording.persisted.len() >= 2);
-        let uninstalled = recording.persisted.clone();
+        prepared.write(&write, &mut next).unwrap();
+        assert!(prepared.persisted >= 2);
+        let uninstalled: Vec<_> =
+            prepared.written.iter().take(prepared.persisted).map(|file| file.record.file).collect();
         drop((next, write, writing, files, closing));
-        drop(recording);
+        drop(prepared);
         for file in uninstalled {
             assert!(!directory.path().join(file.name()).exists());
         }
@@ -5418,7 +5319,7 @@ pub(crate) mod tests {
                 names
             };
             let before = names();
-            let mut recording = store
+            let recording = store
                 .prepare_finalized_reimport(
                     header.clone(),
                     Some(shukuzo_test_support::history::empty_body()),
@@ -5426,15 +5327,15 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             let _closing = store.closing.lock();
-            recording.prepare(&store).unwrap();
+            let mut prepared = recording.prepare(&store).unwrap();
             if recorded {
                 let write = store.core.db.begin_write().unwrap();
                 let mut next = store.core.facts();
-                recording.write(&store, &write, &mut next).unwrap();
+                prepared.write(&write, &mut next).unwrap();
                 // Roll back an operation after its files and catalogue rows were prepared.
                 drop(write);
             }
-            drop(recording);
+            drop(prepared);
             assert_eq!(
                 names(),
                 before,
@@ -5452,7 +5353,7 @@ pub(crate) mod tests {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = chain.open(directory.path(), None);
             let header = &chain.headers[0];
-            let mut recording = store
+            let recording = store
                 .prepare_finalized_reimport(
                     header.clone(),
                     Some(shukuzo_test_support::history::empty_body()),
@@ -5460,25 +5361,20 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             let closing = store.closing.lock();
-            recording.prepare(&store).unwrap();
-            let files = recording
-                .preparation
-                .iter()
-                .flat_map(|(_, written, _)| written)
-                .map(|written| written.record.file)
-                .collect::<Vec<_>>();
+            let mut prepared = recording.prepare(&store).unwrap();
+            let files: Vec<_> = prepared.written.iter().map(|file| file.record.file).collect();
             assert_ne!(files, []);
             if recorded {
                 let write = store.core.db.begin_write().unwrap();
                 let mut next = store.core.facts();
-                recording.write(&store, &write, &mut next).unwrap();
+                prepared.write(&write, &mut next).unwrap();
                 drop(write);
             }
             // Model process loss: neither the native output nor the operation gets its Drop.
-            core::mem::forget(recording);
+            core::mem::forget(prepared);
             drop(closing);
             drop(store);
-            let store = reopen(&chain, &directory);
+            let store = chain.reopen(directory.path());
             for file in files {
                 assert!(!directory.path().join(file.name()).exists());
             }
@@ -5549,7 +5445,7 @@ pub(crate) mod tests {
         drop(read);
         assert_eq!(store.body(first.hash()).unwrap(), Some(body.clone()));
         drop(store);
-        let store = reopen(&chain, &directory);
+        let store = chain.reopen(directory.path());
         assert_eq!(store.body(first.hash()).unwrap(), Some(body));
     }
 
@@ -5604,7 +5500,7 @@ pub(crate) mod tests {
                 .unwrap();
             recording.body = Some((StateVersion::V0, bytes.clone()));
             let refused = store
-                .write_held(&[], Some(recording), None, |tree, head| {
+                .write_held(&[], Some(&recording), None, |tree, head| {
                     tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
                 })
                 .unwrap_err();
@@ -5728,16 +5624,14 @@ pub(crate) mod tests {
         });
         assert_eq!(decoded, Some(body.clone()));
         assert_ne!(allocations, [0; 3], "a decoded body allocates these sizes");
-        let mut recording =
+        let recording =
             store.prepare_finalized_reimport(header.clone(), Some(body.encode()), None).unwrap();
         let closing = store.closing.lock();
-        let ((), allocations) = crate::tests::allocations_of_each(sizes, || {
-            recording.prepare(&store).unwrap();
-        });
+        let (prepared, allocations) =
+            crate::tests::allocations_of_each(sizes, || recording.prepare(&store).unwrap());
         drop(closing);
         assert_eq!(allocations, [0; 3]);
-        let (_, written, _) = recording.preparation.as_ref().unwrap();
-        assert!(written.is_empty(), "a kept body is not written again");
+        assert!(prepared.written.is_empty(), "a kept body is not written again");
     }
 
     /// A reimport refuses a kept body whose bytes are not the extrinsics their count describes,
@@ -5762,7 +5656,7 @@ pub(crate) mod tests {
             .unwrap();
         store.commit_flushed(write, store.core.facts()).unwrap();
         let _ = sp_blockchain::Backend::body(&*store, header.hash()).unwrap_err();
-        let mut recording =
+        let recording =
             store.prepare_finalized_reimport(header.clone(), Some(body.encode()), None).unwrap();
         let closing = store.closing.lock();
         assert!(recording.prepare(&store).is_err());
@@ -6035,9 +5929,12 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(row.is_none(), "block {} is closed", header.number);
         }
-        let mut reader = store.headers();
-        let states: Vec<_> =
-            headers.iter().map(|header| reader.state(&header.hash()).unwrap()).collect();
+        let states: Vec<_> = headers
+            .iter()
+            .map(|header| {
+                Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap()
+            })
+            .collect();
         for (state, header) in states.iter().zip(&headers) {
             assert_eq!(
                 state.storage_root(core::iter::empty(), StateVersion::V1).0,
@@ -6440,7 +6337,7 @@ pub(crate) mod tests {
         };
         check(&store);
         drop(store);
-        let store = reopen(&chain, &directory);
+        let store = chain.reopen(directory.path());
         check(&store);
     }
 
@@ -6704,7 +6601,7 @@ pub(crate) mod tests {
         std::fs::rename(directory.path().join("paused.redb"), directory.path().join("store.redb"))
             .unwrap();
 
-        let store = reopen(&chain, &directory);
+        let store = chain.reopen(directory.path());
         assert_eq!(blobs(&store), before);
         assert_eq!(orders(&store), Vec::new());
         assert_eq!(leaves(&store), leaf_order);

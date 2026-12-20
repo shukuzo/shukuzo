@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use either::Either;
 use ethereum::{BlockV3, TransactionV3};
 use jsonrpsee::Extensions;
 use parity_scale_codec::{Compact, Encode as _};
@@ -10,7 +9,7 @@ use serde_json::{Map, Value, json};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 
-use crate::rpc::eth::block::digest;
+use crate::rpc::concurrency::{Connection, Permits};
 use crate::rpc::eth::runtime::Execution;
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::transaction::Status;
@@ -36,45 +35,23 @@ pub(crate) async fn included(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     native: &H256,
-    complete: Option<digest::Block>,
+    block: BlockV3,
     detail: Transactions,
 ) -> Result<Option<Value>, RpcError> {
     let native_hash = *native;
-    let block = match complete {
-        Some(Either::Right(block)) => block,
-        Some(Either::Left(_)) | None => {
-            let Some(block) = calls.read(move |calls| stored::block(&calls, &native_hash)).await?
-            else {
-                return Ok(None);
-            };
-            block
-        }
-    };
     let block_hash = block.header.hash();
     let mut answer = fields(&block, &block_hash);
     let prices = fee::at(calls, extensions, native).await?;
-    let transactions = if matches!(detail, Transactions::Full) && !block.transactions.is_empty() {
-        let statuses = calls.read(move |calls| stored::statuses(&calls, &native_hash)).await?;
-        if statuses.len() != block.transactions.len() {
-            return Err(RpcError::from(EthError::Internal(
-                "Ethereum status count does not match the committed block",
-            )));
-        }
-        let mut transactions = Vec::with_capacity(statuses.len());
-        // reason: the status count was checked against the original block above.
-        for (index, (transaction, status)) in block.transactions.iter().zip(statuses).enumerate() {
-            status.check(transaction, index)?;
-            transactions.push(status.transaction(
-                transaction,
-                &block_hash,
-                &block.header.number,
-                &prices.charged(transaction),
-            ));
-        }
-        Value::Array(transactions)
+    let statuses = if matches!(detail, Transactions::Full) && !block.transactions.is_empty() {
+        Some(calls.read(move |calls| stored::statuses(&calls, &native_hash)).await?)
     } else {
-        json!(block.transactions.iter().map(TransactionV3::hash).collect::<Vec<_>>())
+        None
     };
+    let transactions =
+        transactions(&block, &block_hash, statuses, |transaction| match fee::fixed(transaction) {
+            Some(bid) => bid,
+            None => prices.charged(transaction),
+        });
     answer.extend([
         (String::from("totalDifficulty"), json!(U256::zero())),
         (String::from("transactions"), transactions),
@@ -84,11 +61,8 @@ pub(crate) async fn included(
 }
 
 fn fields(block: &BlockV3, hash: &H256) -> Map<String, Value> {
-    let Value::Object(mut answer) =
-        crate::rpc::eth::block::header_json(&block.header, hash, rlp::encode(block).len())
-    else {
-        unreachable!("the header fields are an object");
-    };
+    let mut answer =
+        crate::rpc::eth::block::header_json(&block.header, hash, rlp::encode(block).len());
     let uncles: Vec<_> = block.ommers.iter().map(ethereum::Header::hash).collect();
     drop(answer.insert(String::from("uncles"), json!(uncles)));
     answer
@@ -100,7 +74,10 @@ pub(crate) async fn speculative(
     extensions: &Extensions,
     detail: Transactions,
 ) -> Result<Option<Value>, RpcError> {
-    let permits = simulation.permits(extensions).await?;
+    let permits = match extensions.get::<Permits>() {
+        Some(permits) => Arc::clone(permits),
+        None => Connection::of(extensions).acquire().await,
+    };
     let calls = simulation.calls.clone();
     let pool = Arc::clone(&simulation.pool);
     crate::blocking::run(move || {
@@ -138,7 +115,7 @@ fn pending_at(
         state.execute(PENDING_BLOCK, &input).map_err(pending_block_error)?;
     let quote: Option<U256> = state.execute("EthereumRuntimeRPCApi_gas_price", &[]).ok();
     let (Some(block), Some(statuses)) = (block, statuses) else { return Ok(None) };
-    Ok(Some(pending_fields(&block, statuses, quote.as_ref(), detail)?))
+    Ok(Some(pending_fields(&block, statuses, quote.as_ref(), detail)))
 }
 
 fn pending_block_error(failure: RpcError) -> RpcError {
@@ -152,45 +129,47 @@ fn pending_block_error(failure: RpcError) -> RpcError {
     }
 }
 
+fn transactions<F: Fn(&TransactionV3) -> U256>(
+    block: &BlockV3,
+    hash: &H256,
+    statuses: Option<Vec<Status>>,
+    price: F,
+) -> Value {
+    let Some(statuses) = statuses else {
+        return json!(block.transactions.iter().map(TransactionV3::hash).collect::<Vec<_>>());
+    };
+    let mut rows = Vec::with_capacity(statuses.len());
+    // reason: pallet-ethereum writes one status per transaction in block order.
+    for (transaction, status) in block.transactions.iter().zip(statuses) {
+        rows.push(status.transaction(transaction, hash, &block.header.number, &price(transaction)));
+    }
+    Value::Array(rows)
+}
+
 fn pending_fields(
     block: &BlockV3,
     statuses: Vec<Status>,
     quote: Option<&U256>,
     detail: Transactions,
-) -> Result<Value, RpcError> {
+) -> Value {
     let hash = block.header.hash();
     let mut answer = fields(block, &hash);
     for key in ["hash", "miner", "nonce", "totalDifficulty"] {
         drop(answer.insert(String::from(key), Value::Null));
     }
-    let transactions = if matches!(detail, Transactions::Full) {
-        let base = quote.copied().unwrap_or(U256::zero());
-        if statuses.len() != block.transactions.len() {
-            return Err(RpcError::from(EthError::Internal(
-                "Ethereum status count does not match the pending block",
-            )));
+    let base = quote.copied().unwrap_or(U256::zero());
+    let statuses = if matches!(detail, Transactions::Full) { Some(statuses) } else { None };
+    let transactions = transactions(block, &hash, statuses, |transaction| match transaction {
+        TransactionV3::Legacy(bid) => bid.gas_price,
+        TransactionV3::EIP2930(bid) => bid.gas_price,
+        TransactionV3::EIP1559(bid) => {
+            base.saturating_add(bid.max_priority_fee_per_gas).min(bid.max_fee_per_gas)
         }
-        let mut transactions = Vec::with_capacity(statuses.len());
-        // reason: the runtime returns one status per transaction, in block order.
-        for (index, (transaction, status)) in block.transactions.iter().zip(statuses).enumerate() {
-            status.check(transaction, index)?;
-            let price = match transaction {
-                TransactionV3::Legacy(bid) => bid.gas_price,
-                TransactionV3::EIP2930(bid) => bid.gas_price,
-                TransactionV3::EIP1559(bid) => {
-                    base.saturating_add(bid.max_priority_fee_per_gas).min(bid.max_fee_per_gas)
-                }
-                TransactionV3::EIP7702(bid) => bid.max_fee_per_gas,
-            };
-            transactions.push(status.transaction(transaction, &hash, &block.header.number, &price));
-        }
-        Value::Array(transactions)
-    } else {
-        json!(block.transactions.iter().map(TransactionV3::hash).collect::<Vec<_>>())
-    };
+        TransactionV3::EIP7702(bid) => bid.max_fee_per_gas,
+    });
     if let Some(quote) = quote {
         drop(answer.insert(String::from("baseFeePerGas"), json!(quote)));
     }
     drop(answer.insert(String::from("transactions"), transactions));
-    Ok(Value::Object(answer))
+    Value::Object(answer)
 }

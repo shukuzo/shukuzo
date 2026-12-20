@@ -70,7 +70,7 @@ fn call_on(slots: u8, input: Arc<Budget>) -> (RpcModule<()>, Native) {
         state.push((slot_key(slot), Some(vec![slot; H256::len_bytes()])));
     }
     let _ = read::import_storage(&node, state);
-    (simulation.module().unwrap(), node)
+    (tests::connected(simulation.module().unwrap(), &simulation), node)
 }
 
 fn slot_key(index: u8) -> Vec<u8> {
@@ -224,7 +224,7 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
         Arc::clone(&node.pool),
         Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
-    let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
+    let rpc = tests::reads(&simulation);
     let expected_quote = U256::from(100);
     let applied_quote = U256::from(200);
     let extrinsic = shukuzo_test_support::generated::development::extrinsic(37);
@@ -312,7 +312,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
         Arc::clone(&node.pool),
         Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
-    let mut rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
+    let mut rpc = tests::reads(&simulation);
     rpc.merge(crate::rpc::eth::submit::module(node.calls(), Arc::clone(&simulation.pool)).unwrap())
         .unwrap();
     let mut fixture = tests::block::raw::typed(11);
@@ -425,7 +425,7 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
         Arc::clone(&node.pool),
         Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
-    let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
+    let rpc = tests::reads(&simulation);
     let mut exports = read::exports(11, 6).to_vec();
     let code = runtime::module(&exports);
     let _ = read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]);
@@ -450,9 +450,9 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
     assert_eq!(answer["number"], "0xb");
     let available = u32::try_from(simulation.serving.available_permits()).unwrap();
     let held = simulation.serving.try_acquire_many(available).unwrap();
-    let answer = tests::response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
-    assert_eq!(answer["error"]["message"], jsonrpsee::types::error::SERVER_IS_BUSY_MSG);
+    let mut waiting =
+        Box::pin(tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
     drop(held);
-    let answer = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
-    assert_eq!(answer["number"], "0xb");
+    assert_eq!(waiting.await["number"], "0xb");
 }

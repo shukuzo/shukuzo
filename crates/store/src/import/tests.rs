@@ -38,7 +38,7 @@ fn written_range_synchronizes_before_closing() {
         Storage::Snapshot(shukuzo_core::merkle::Entry::Extrinsics),
         crate::file::Range::Snapshot(4095),
     );
-    let pending = store.core().directory.join("pending");
+    let pending = store.core().shared.directory.join("pending");
     let observed = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let (checking, weak) = (Arc::clone(&observed), Arc::downgrade(&store));
     let observer: crate::sync::testing::Observer = Arc::new(move |_, path, _| {
@@ -51,7 +51,7 @@ fn written_range_synchronizes_before_closing() {
             let _ = checking.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         }
     });
-    let observing = crate::sync::testing::observe(&store.core().directory, observer);
+    let observing = crate::sync::testing::observe(&store.core().shared.directory, observer);
     let result = verified.record();
     drop(observing);
     let _ = result.unwrap();

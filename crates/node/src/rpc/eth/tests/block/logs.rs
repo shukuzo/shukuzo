@@ -299,7 +299,7 @@ async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open
     assert_eq!(head["number"], "0xc");
     let header = mined(12).header;
     let ethereum =
-        crate::rpc::eth::block::ethereum_hash(&node.calls(), &jsonrpsee::Extensions::new(), &hash)
+        crate::rpc::eth::block::ethereum_hash(&node.calls(), node.module.extensions_mut(), &hash)
             .await
             .unwrap();
     assert_eq!(ethereum, header.hash());

@@ -164,7 +164,7 @@ fn stored_rows(history: &History) -> FileRows {
         reason = "the test reads back a file the store wrote in its own scratch directory"
     )]
     let bytes =
-        std::fs::read(history.store.core.directory.join(kept.record().file.name())).unwrap();
+        std::fs::read(history.store.core.shared.directory.join(kept.record().file.name())).unwrap();
     let (_, _, rows) = crate::close::tests::selected_native(&bytes, Some((&kind, 32)));
     let mut actual = Vec::new();
     for row in rows {

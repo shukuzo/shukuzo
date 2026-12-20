@@ -161,7 +161,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let Captured { directory: _directory, store, head, entry, blocks: _, budget } =
         captured(33, 256, 32);
     let view = store.read_view();
-    let descriptors = store.core().open_files.get();
+    let descriptors = store.core().shared.open_files.get();
     let (closed, refusal) = view
         .prepare_lookup(
             &head,
@@ -189,7 +189,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(closed_hashes.len(), 4);
-    assert_eq!(store.core().open_files.get(), descriptors);
+    assert_eq!(store.core().shared.open_files.get(), descriptors);
     drop(closed);
 
     let admit = Charge::default();
@@ -404,7 +404,7 @@ fn native_prepared(
     assert!(refusal.is_none(), "{refusal:?}");
     let physical = Occurrence::Keys.entry(&index.entry).unwrap();
     let file_kind = crate::file::Kind::Storage(crate::file::Storage::Changes(physical.clone()));
-    let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+    let mut output = tempfile::NamedTempFile::new_in(&store.core().shared.directory).unwrap();
     let sources = crate::import::index::prepare::lookup_items(
         &index.published,
         index.head,
@@ -444,7 +444,7 @@ fn native_prepared(
         32 << 20,
     )
     .unwrap();
-    let _ = output.persist(store.core().directory.join(file.name())).unwrap();
+    let _ = output.persist(store.core().shared.directory.join(file.name())).unwrap();
     let record = crate::file::tests::record(&store, file, &file_kind, 2);
     let kept = {
         let _files = store.core().files.read();

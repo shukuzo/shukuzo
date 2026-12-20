@@ -243,7 +243,6 @@ allow-build-scripts = [
     "sc-network-sync",
     "wasm-bindgen-shared",
     "wasmtime-cache",
-    "wasmtime-internal-cache",
     # Generate Rust or tables into the build directory from data the crate ships.
     "bigdecimal",
     "chrono-tz",
@@ -253,7 +252,6 @@ allow-build-scripts = [
     "crc32c",
     "crunchy",
     "libsecp256k1",
-    "names",
     "oid-registry",
     "prometheus",
     "ref-cast",

@@ -710,7 +710,7 @@ fn replay_retains(
 /// replaced files a pin kept.
 pub(crate) fn unreferenced(store: &Store) -> Result<(), StoreError> {
     let mut held = Vec::new();
-    let directory = &store.core().directory;
+    let directory = &store.core().shared.directory;
     for entry in fs::read_dir(directory).map_err(crate::error::access(directory))? {
         let entry = entry.map_err(crate::error::access(directory))?;
         let kind = entry.file_type().map_err(crate::error::access(&entry.path()))?;
@@ -750,7 +750,7 @@ pub(crate) fn unlink<Files: IntoIterator<Item = sp_core::H256>>(
     }
     drop(read);
     {
-        let pins = store.core().pins.lock();
+        let pins = store.core().shared.pins.lock();
         for (hash, identity) in pins.iter() {
             if identity.strong_count() != 0 {
                 let _ = referenced.insert(*hash);
@@ -761,12 +761,12 @@ pub(crate) fn unlink<Files: IntoIterator<Item = sp_core::H256>>(
     for hash in files {
         if !referenced.contains(&hash) {
             crate::pin::remove(store, &hash)?;
-            store.core().checked.lock().remove(&hash);
+            store.core().shared.checked.lock().remove(&hash);
             removed = true;
         }
     }
     if removed {
-        crate::close::synced(&store.core().directory, &store.core().writes);
+        crate::close::synced(&store.core().shared.directory, &store.core().writes);
     }
     Ok(())
 }
@@ -778,7 +778,7 @@ pub(crate) fn retired(
     _files: &parking_lot::RwLockWriteGuard<'_, ()>,
 ) -> Result<(), StoreError> {
     let core = store.core();
-    let queued = core.retired.lock().take();
+    let queued = core.shared.retired.lock().take();
     if queued.is_empty() {
         return Ok(());
     }
@@ -822,7 +822,8 @@ fn decide<Rows: Iterator<Item = crate::pin::RetiredRow>>(
             clippy::disallowed_types,
             reason = "the pin table holds weak handles to files a reader may still hold"
         )]
-        let live = store.core().pins.lock().get(&retired.hash).and_then(std::sync::Weak::upgrade);
+        let live =
+            store.core().shared.pins.lock().get(&retired.hash).and_then(std::sync::Weak::upgrade);
         if let Some(identity) = live {
             identity.retire();
             continue;
@@ -838,6 +839,6 @@ fn requeue(
     rows: Vec<crate::pin::RetiredRow>,
     error: StoreError,
 ) -> Result<(), StoreError> {
-    store.core().retired.lock().extend(rows);
+    store.core().shared.retired.lock().extend(rows);
     Err(error)
 }

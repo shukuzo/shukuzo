@@ -27,7 +27,7 @@ pub(crate) struct Execution<'calls> {
     resolved: ResolvedCode,
     changes: OverlayedChanges<BlakeTwo256>,
     // Keep the charge through the drop of the overlay that owns the allocation.
-    override_input: Option<Charge>,
+    override_input: Charge,
 }
 
 impl<'calls> Execution<'calls> {
@@ -42,7 +42,7 @@ impl<'calls> Execution<'calls> {
             state,
             resolved,
             changes: OverlayedChanges::default(),
-            override_input: None,
+            override_input: Charge::default(),
         })
     }
 
@@ -54,8 +54,7 @@ impl<'calls> Execution<'calls> {
         &self.state
     }
 
-    pub(crate) fn api(&self, name: &[u8]) -> Option<u32> {
-        let id = sp_core::hashing::blake2_64(name);
+    pub(crate) fn api(&self, id: sp_version::ApiId) -> Option<u32> {
         self.resolved.version.0.api_version(&id)
     }
 
@@ -77,19 +76,12 @@ impl<'calls> Execution<'calls> {
     }
 
     pub(crate) fn retain_override_input(&mut self, charge: Charge) {
-        self.override_input = Some(charge);
+        self.override_input = charge;
     }
 
-    pub(crate) fn override_input(&mut self) -> &mut Charge {
-        self.override_input.as_mut().expect("overrides own their input reservation")
-    }
-
-    /// Borrows the parent for iteration while charging and writing to the overlay.
-    pub(crate) fn override_state(
-        &mut self,
-    ) -> (&RemoteTrie, &mut OverlayedChanges<BlakeTwo256>, &mut Charge) {
-        let charge = self.override_input.as_mut().expect("overrides own their input reservation");
-        (&self.state, &mut self.changes, charge)
+    /// Borrows the parent for iteration while writing to the overlay.
+    pub(crate) fn override_state(&mut self) -> (&RemoteTrie, &mut OverlayedChanges<BlakeTwo256>) {
+        (&self.state, &mut self.changes)
     }
 
     pub(crate) fn execute<T: DecodeAll>(

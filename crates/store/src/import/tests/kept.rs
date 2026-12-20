@@ -742,7 +742,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
             let _ = count.fetch_add(1, Ordering::Relaxed);
             true
         });
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         let (value, reads) =
             captured.point_row(&entry, block, query, Provenance::Applied, &mut admit);
         let row = value.unwrap().unwrap();
@@ -812,7 +812,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
     // reason: the files' identities keep their checked PageIndex, so an empty output records
     // each file whose kept fences hold its prefix, and a file whose fences do not is never opened.
     let searched = |block, prefix: Vec<u8>| {
-        store.core().cache.clear();
+        store.core().shared.cache.clear();
         let rows = captured
             .point_rows(
                 entry.clone(),

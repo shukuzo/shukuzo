@@ -2,7 +2,6 @@
 use ethereum::eip2930::TransactionSignature;
 use ethereum::{AccessList, AuthorizationList, TransactionAction, TransactionV3};
 use serde_json::{Map, Value, json};
-use sp_core::bytes::to_hex;
 use sp_core::{H160, H256, U256};
 
 use crate::rpc::RpcError;
@@ -34,19 +33,29 @@ pub(crate) fn fields(
     hash: &H256,
     included: Option<Inclusion>,
     price: &U256,
-) -> Value {
+) -> Map<String, Value> {
     let Terms { kind, action, nonce, gas, value, input, chain } = terms(transaction);
     let destination = match action {
         TransactionAction::Call(to) => Some(to),
         TransactionAction::Create => None,
     };
-    let mut answer = json!({
-        "type":U256::from(kind), "hash":hash,
-        "blockHash":included.as_ref().map(|at|at.block), "blockNumber":included.as_ref().map(|at|at.number),
-        "transactionIndex":included.as_ref().map(|at|U256::from(at.position)), "creates":included.and_then(|at|at.created),
-        "to":destination,"nonce":nonce,"value":value,"gas":gas,"gasPrice":price,"input":to_hex(input,false),
-    });
-    let fields = answer.as_object_mut().expect("transaction fields are an object");
+    let mut fields = Map::from_iter([
+        (String::from("type"), json!(U256::from(kind))),
+        (String::from("hash"), json!(hash)),
+        (String::from("blockHash"), json!(included.as_ref().map(|at| at.block))),
+        (String::from("blockNumber"), json!(included.as_ref().map(|at| at.number))),
+        (
+            String::from("transactionIndex"),
+            json!(included.as_ref().map(|at| U256::from(at.position))),
+        ),
+        (String::from("creates"), json!(included.and_then(|at| at.created))),
+        (String::from("to"), json!(destination)),
+        (String::from("nonce"), json!(nonce)),
+        (String::from("value"), json!(value)),
+        (String::from("gas"), json!(gas)),
+        (String::from("gasPrice"), json!(price)),
+        (String::from("input"), Value::String(sp_core::bytes::to_hex(input, false))),
+    ]);
     if let Some(chain) = chain {
         drop(fields.insert(String::from("chainId"), json!(U256::from(chain))));
     }
@@ -65,24 +74,24 @@ pub(crate) fn fields(
             ]);
         }
         TransactionV3::EIP2930(envelope) => {
-            typed(fields, &envelope.signature, &envelope.access_list, None, None)
+            typed(&mut fields, &envelope.signature, &envelope.access_list, None, None)
         }
         TransactionV3::EIP1559(envelope) => typed(
-            fields,
+            &mut fields,
             &envelope.signature,
             &envelope.access_list,
             Some((&envelope.max_fee_per_gas, &envelope.max_priority_fee_per_gas)),
             None,
         ),
         TransactionV3::EIP7702(envelope) => typed(
-            fields,
+            &mut fields,
             &envelope.signature,
             &envelope.access_list,
             Some((&envelope.max_fee_per_gas, &envelope.max_priority_fee_per_gas)),
             Some(&envelope.authorization_list),
         ),
     }
-    answer
+    fields
 }
 
 fn terms(transaction: &TransactionV3) -> Terms<'_> {
@@ -174,7 +183,7 @@ pub(crate) fn pending(transaction: TransactionV3) -> Result<Value, RpcError> {
             (typed_signature(&envelope.signature), envelope.max_fee_per_gas)
         }
     };
-    let mut answer = fields(&transaction, &transaction.hash(), None, &price);
+    let mut fields = fields(&transaction, &transaction.hash(), None, &price);
     let message = match transaction {
         TransactionV3::Legacy(envelope) => envelope.to_message().hash(),
         TransactionV3::EIP2930(envelope) => envelope.to_message().hash(),
@@ -186,14 +195,13 @@ pub(crate) fn pending(transaction: TransactionV3) -> Result<Value, RpcError> {
             "Ethereum transaction signature does not recover a sender",
         )));
     };
-    let fields = answer.as_object_mut().expect("transaction fields are an object");
     drop(
         fields.insert(
             String::from("from"),
             json!(H160::from(H256::from(sp_core::keccak_256(&public)))),
         ),
     );
-    Ok(answer)
+    Ok(Value::Object(fields))
 }
 
 fn typed_signature(sig: &TransactionSignature) -> [u8; SIGNATURE_LENGTH] {
@@ -202,11 +210,11 @@ fn typed_signature(sig: &TransactionSignature) -> [u8; SIGNATURE_LENGTH] {
 
 fn signature(r_bytes: &H256, s_bytes: &H256, parity: u8) -> [u8; SIGNATURE_LENGTH] {
     let mut bytes = [0_u8; SIGNATURE_LENGTH];
-    let ([left, right], [last]) = bytes.as_chunks_mut::<32>() else {
-        unreachable!("the signature is two 32-byte components and one parity byte");
-    };
-    *left = r_bytes.0;
-    *right = s_bytes.0;
+    let [parts @ .., last] = &mut bytes;
+    // reason: the signature has two 32-byte scalars before its parity byte.
+    for (part, scalar) in parts.as_chunks_mut::<32>().0.iter_mut().zip([r_bytes, s_bytes]) {
+        *part = scalar.0;
+    }
     *last = parity;
     bytes
 }

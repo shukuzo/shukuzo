@@ -152,14 +152,6 @@ fn matches(store: &Store, sdk: &Sdk, header: &Header) {
     }
 }
 
-/// Drains every generation at or below `block`.
-fn drain_through(store: &Store, block: u32) {
-    // Bound: each pass drains one pending generation until `published.drained()` reaches `block`.
-    while store.core.published.load().published.drained() < block {
-        crate::store::tests::drain(store);
-    }
-}
-
 #[test]
 fn imports_match_the_sdk_under_each_version_and_its_change() {
     for base in [StateVersion::V0, StateVersion::V1] {
@@ -290,7 +282,7 @@ fn after_reopen(
     fifth: &Header,
     next: StateVersion,
 ) {
-    let reopened = tests::reopen(chain, directory);
+    let reopened = chain.reopen(directory.path());
     matches(&reopened, sdk, fifth);
     let sixth = import(
         &reopened,
@@ -301,7 +293,7 @@ fn after_reopen(
         NewBlockState::Best,
     );
     tests::finalize(&reopened, &[fifth, &sixth], chain.justify(&sixth), Vec::new()).unwrap();
-    drain_through(&reopened, sixth.number);
+    tests::drain_through(&reopened, sixth.number);
     matches(&reopened, sdk, &sixth);
 }
 
@@ -364,7 +356,7 @@ fn history(base: StateVersion, next: StateVersion) {
     for header in [&fourth, &fifth, &fork_tip] {
         matches(&store, &sdk, header);
     }
-    drain_through(&store, fourth.number);
+    tests::drain_through(&store, fourth.number);
     for header in [&fourth, &fifth, &fork_tip] {
         matches(&store, &sdk, header);
     }

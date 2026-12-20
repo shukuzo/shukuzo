@@ -723,7 +723,7 @@ fn index_parts_seek_across_directory_leaves() {
     let directory =
         Directory::open(output.as_file(), claim.file, claim.footer_crc, &bytes, BUDGET).unwrap();
     assert_eq!((directory.len(), directory.footer.height), (3, 2));
-    let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+    let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
     let record = crate::file::Record {
         file: claim.file,
         range,
@@ -819,7 +819,7 @@ fn pinned_lookup_checks_only_its_directory_path() {
     let first_leaf = directory.footer.binding.0 + directory.footer.payload;
     let _ = output.seek(SeekFrom::Start(first_leaf)).unwrap();
     output.write_all(&[u8::MAX]).unwrap();
-    let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+    let _ = output.persist(store.core().shared.directory.join(claim.file.name())).unwrap();
     let record = crate::file::Record {
         file: claim.file,
         range,
@@ -835,7 +835,7 @@ fn pinned_lookup_checks_only_its_directory_path() {
     assert_eq!(reader.point_at(b"k", 2, |_| Ok(())).unwrap().unwrap().1, rows[0].payload());
     let error = pin(0).into_raw(BUDGET).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Damaged);
-    assert!(store.core().checked.lock().is_damaged(&claim.file.hash()));
+    assert!(store.core().shared.checked.lock().is_damaged(&claim.file.hash()));
 }
 
 #[test]

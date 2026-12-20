@@ -12,15 +12,13 @@ use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::crypto::AccountId32;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, StorageCollection};
-use sp_storage::StateVersion;
 
 use crate::Store;
 use crate::availability::Provenance;
 use crate::import::{Occurrence, Requested};
-use crate::state::{BlockTrie, OverlayEvent};
-use crate::store::backend::tests::Signed;
+use crate::state::{BlockTrie, OverlayEvent, versions};
+use crate::store::backend::tests::{self, Signed};
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -33,25 +31,7 @@ fn key(tag: u8) -> Vec<u8> {
 
 /// The child of `parent` writing `main`, imported as the SDK client imports it.
 fn child(store: &Store, parent: &Header, main: StorageCollection, leaf: NewBlockState) -> Header {
-    let root = opened(store, parent)
-        .storage_root(
-            main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            StateVersion::V1,
-        )
-        .0;
-    let header = Header {
-        number: parent.number + 1,
-        parent_hash: parent.hash(),
-        state_root: root,
-        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
-    };
-    crate::store::backend::tests::import(store, &header, main, Vec::new(), leaf).unwrap();
-    header
-}
-
-fn opened(store: &Store, header: &Header) -> BlockTrie {
-    Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap()
+    tests::import_child(store, parent, main, Vec::new(), leaf)
 }
 
 /// Four held blocks over the bootstrap: the first writes keys 1 and 0, the second key 2, the
@@ -81,8 +61,7 @@ fn finalize_reimporting(store: &Store, chain: &Signed, headers: &[Header]) {
     let (last, route) = headers.split_last().unwrap();
     finalize(store, chain, route);
     let [.., changes] = writes();
-    crate::store::backend::tests::import(store, last, changes, Vec::new(), NewBlockState::Final)
-        .unwrap();
+    tests::import(store, last, changes, Vec::new(), NewBlockState::Final).unwrap();
 }
 
 /// Every key the held blocks touch, and one none writes.
@@ -143,21 +122,8 @@ fn live(observed: &[Weak<crate::changes::Changes>]) -> Vec<bool> {
 
 fn finalize(store: &Store, chain: &Signed, headers: &[Header]) {
     let last = headers.last().unwrap();
-    crate::store::backend::tests::finalize(
-        store,
-        &headers.iter().collect::<Vec<_>>(),
-        chain.justify(last),
-        Vec::new(),
-    )
-    .unwrap();
-}
-
-/// Drains every generation at or below `block`.
-fn drain_through(store: &Store, block: u32) {
-    // Bound: each drain advances the oldest generation until it covers block.
-    while store.core.published.load().published.drained() < block {
-        crate::store::tests::drain(store);
-    }
+    tests::finalize(store, &headers.iter().collect::<Vec<_>>(), chain.justify(last), Vec::new())
+        .unwrap();
 }
 
 /// A point and cursor serve the captured endpoints through drain and refuse the next block.
@@ -198,7 +164,7 @@ fn narrow_history_respects_both_point_endpoints_across_drain() {
     ));
     let endpoints = [(first.number, 1), (last.number, 2)];
     check_history_points(&history, &entry, &wanted, endpoints, outside.number);
-    drain_through(&store, top.number);
+    tests::drain_through(&store, top.number);
     check_history_points(&history, &entry, &wanted, endpoints, outside.number);
 }
 
@@ -328,7 +294,7 @@ fn captured_payloads_outlive_drain_and_drop_with_the_last_reader() {
     let store = chain.open(directory.path(), None);
     let headers = held(&store, &chain.headers[0]);
     let top = headers.last().unwrap();
-    let state = opened(&store, top);
+    let state = versions::tests::opened(&store, top);
     let expected = values(&state);
     let all = pairs(state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap());
     let expected_versions = versions(&state, headers[0].number);
@@ -340,7 +306,7 @@ fn captured_payloads_outlive_drain_and_drop_with_the_last_reader() {
     let mut read = pairs(cursor.by_ref().take(2));
     let released = payloads(&store, &headers);
     finalize_reimporting(&store, &chain, &headers);
-    drain_through(&store, top.number);
+    tests::drain_through(&store, top.number);
     assert!(
         released.iter().all(|payload| payload.upgrade().is_some()),
         "the capture owns every selected payload after writer retirement"
@@ -350,7 +316,7 @@ fn captured_payloads_outlive_drain_and_drop_with_the_last_reader() {
     assert_eq!(read, all, "the cursor continues over its captured sources");
     assert_eq!(versions(&state, headers[0].number), expected_versions);
     assert_eq!(state.merkle().unwrap().root(), top.state_root);
-    assert_eq!(values(&opened(&store, top)), expected);
+    assert_eq!(values(&versions::tests::opened(&store, top)), expected);
     drop(state);
     assert!(
         released.iter().all(|payload| payload.upgrade().is_none()),
@@ -371,7 +337,7 @@ fn readers_keep_sources_while_drain_takes_payload() {
     let store = chain.open(directory.path(), None);
     let headers = held(&store, &chain.headers[0]);
     let top = headers.last().unwrap();
-    let state = opened(&store, top);
+    let state = versions::tests::opened(&store, top);
     let expected = values(&state);
     let all = pairs(state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap());
     let mut cursor = state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
@@ -380,7 +346,7 @@ fn readers_keep_sources_while_drain_takes_payload() {
     // reason: the third block overwrites key 0 that the first wrote.
     let paused = pause(&store, OverlayEvent::Taken, 3);
     std::thread::scope(|scope| {
-        let writer = scope.spawn(|| drain_through(&store, top.number));
+        let writer = scope.spawn(|| tests::drain_through(&store, top.number));
         paused.reached.recv_timeout(ANSWER).unwrap();
         let (send, answered) = std::sync::mpsc::sync_channel(1);
         let captured = &state;
@@ -423,8 +389,8 @@ fn displaced_fork_reads_through_unpin_and_drain() {
         vec![(key(0), Some(vec![9; 40])), (key(1), None), (key(4), Some(vec![9; 40]))],
         NewBlockState::Normal,
     );
-    let state = opened(&store, &fork);
-    let canonical = opened(&store, top);
+    let state = versions::tests::opened(&store, &fork);
+    let canonical = versions::tests::opened(&store, top);
     let expected = observe(&state, &canonical, &headers);
     assert_eq!(expected.changed, [key(0), key(1), key(3), key(4)]);
     Backend::pin_block(&*store, fork.hash()).unwrap();
@@ -440,7 +406,7 @@ fn displaced_fork_reads_through_unpin_and_drain() {
     assert_eq!(observe(&state, &canonical, &headers), expected);
     Backend::unpin_block(&*store, fork.hash());
     assert_eq!(observe(&state, &canonical, &headers), expected);
-    drain_through(&store, top.number);
+    tests::drain_through(&store, top.number);
     assert_eq!(observe(&state, &canonical, &headers), expected);
 }
 
@@ -487,15 +453,18 @@ fn finalized_state_and_cursor_survive_generation_clear() {
     let store = chain.open(directory.path(), None);
     let headers = held(&store, &chain.headers[0]);
     let top = headers.last().unwrap();
-    let expected = values(&opened(&store, top));
+    let expected = values(&versions::tests::opened(&store, top));
     let all = pairs(
-        opened(&store, top).flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap(),
+        versions::tests::opened(&store, top)
+            .flat()
+            .owned_rows(None, &(Bound::Unbounded, Bound::Unbounded))
+            .unwrap(),
     );
     finalize(&store, &chain, &headers);
-    let state = opened(&store, top);
+    let state = versions::tests::opened(&store, top);
     let mut cursor = state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
     let mut read = pairs(cursor.by_ref().take(2));
-    drain_through(&store, top.number);
+    tests::drain_through(&store, top.number);
     assert_eq!(values(&state), expected);
     read.extend(pairs(cursor));
     assert_eq!(read, all);
@@ -535,10 +504,13 @@ fn transition_keys_below_the_kept_history_refuse() {
     let store = chain.open(directory.path(), Some(2));
     let headers = held(&store, &chain.headers[0]);
     finalize(&store, &chain, &headers[..3]);
-    let passed = opened(&store, &headers[1]);
+    let passed = versions::tests::opened(&store, &headers[1]);
     let held_values = values(&passed);
     finalize(&store, &chain, &headers[3..]);
-    let (state, previous) = (opened(&store, &headers[3]), opened(&store, &headers[2]));
+    let (state, previous) = (
+        versions::tests::opened(&store, &headers[3]),
+        versions::tests::opened(&store, &headers[2]),
+    );
     assert_eq!(
         transition_keys(&state, &passed, headers[1].number).unwrap(),
         Some(vec![key(0), key(2), key(3)])
@@ -552,7 +524,7 @@ fn transition_keys_below_the_kept_history_refuse() {
         panic!("both endpoints' transitions are known")
     };
     store.record_first_kept_test(headers[2].number).unwrap();
-    let fresh = opened(&store, &headers[3]);
+    let fresh = versions::tests::opened(&store, &headers[3]);
     assert_eq!(transition_keys(&fresh, &previous, headers[1].number).unwrap(), None);
     assert_eq!(values(&passed), held_values);
     assert_eq!(Some(read_keys(&keys).unwrap()), expected);
@@ -591,7 +563,7 @@ fn a_state_serves_its_block_from_the_publication_it_holds() {
     let headers = held(&store, &chain.headers[0]);
     finalize(&store, &chain, &headers);
     let block = &headers[1];
-    let state = opened(&store, block);
+    let state = versions::tests::opened(&store, block);
     let read = values(&state);
     assert_eq!(cached(&state), read);
     store.record_first_kept_test(headers[2].number).unwrap();
@@ -605,7 +577,7 @@ fn a_state_serves_its_block_from_the_publication_it_holds() {
     assert!(format!("{error}").contains(&refused), "{error}");
     let value_error = sp_blockchain::Error::from(store.value(&block.hash(), &key(0)).unwrap_err());
     assert!(format!("{value_error}").contains(&refused), "{value_error}");
-    drain_through(&store, headers[3].number);
+    tests::drain_through(&store, headers[3].number);
     assert_eq!(cached(&state), read);
     assert_eq!(values(&state), read);
     assert_eq!(cached(&state), read);
@@ -628,7 +600,7 @@ fn captured_versions_survive_the_kept_bound_advancing() {
     let store = chain.open(directory.path(), None);
     let headers = held(&store, &chain.headers[0]);
     finalize(&store, &chain, &headers);
-    let state = opened(&store, &headers[3]);
+    let state = versions::tests::opened(&store, &headers[3]);
     let blocks = headers[0].number..=headers[3].number;
     let written = key(0);
     let kept = versions(&state, headers[1].number);
@@ -641,7 +613,7 @@ fn captured_versions_survive_the_kept_bound_advancing() {
     store.record_first_kept_test(headers[1].number).unwrap();
     assert_eq!(taken.collect::<Result<Vec<_>, _>>().unwrap(), expected);
     assert_eq!(versions(&state, headers[1].number), kept);
-    let fresh = opened(&store, &headers[3]);
+    let fresh = versions::tests::opened(&store, &headers[3]);
     let Err(error) = fresh.storage_changes(None, &written, blocks, || false) else {
         panic!("a read below the first kept block refuses")
     };
@@ -658,7 +630,10 @@ fn transition_keys_move_past_generations_a_drain_clears() {
     let headers = held(&store, &chain.headers[0]);
     finalize(&store, &chain, &headers);
     let top = headers.last().unwrap().number;
-    let (state, previous) = (opened(&store, &headers[3]), opened(&store, &headers[0]));
+    let (state, previous) = (
+        versions::tests::opened(&store, &headers[3]),
+        versions::tests::opened(&store, &headers[0]),
+    );
     let ControlFlow::Continue(Some(keys)) =
         state.transition_keys(&previous, headers[0].number, &|| false).unwrap()
     else {
@@ -685,7 +660,7 @@ fn transition_keys_move_past_generations_a_drain_clears() {
         "the finalized blocks are still held in a generation"
     );
     let mut read = vec![next_key(&keys, None).unwrap()];
-    drain_through(&store, top);
+    tests::drain_through(&store, top);
     // Bound: each key becomes the exclusive lower bound until the prefix ends.
     while let Some(key) = next_key(&keys, read.last().map(Vec::as_slice)) {
         read.push(key);
@@ -709,7 +684,7 @@ fn a_state_and_cursor_keep_their_block_through_drain_closing_and_pruning() {
     let store = chain.open(directory.path(), Some(2));
     let headers = held(&store, &chain.headers[0]);
     let block = &headers[1];
-    let state = opened(&store, block);
+    let state = versions::tests::opened(&store, block);
     let expected = vec![(key(0), vec![1; 40]), (key(1), vec![1; 40]), (key(2), vec![2; 40])];
     let lower = key(0);
     let upper = key(5);
@@ -718,7 +693,7 @@ fn a_state_and_cursor_keep_their_block_through_drain_closing_and_pruning() {
     let mut read = pairs(cursor.by_ref().take(1));
     assert_eq!(read, expected[..1]);
     finalize(&store, &chain, &headers);
-    drain_through(&store, headers[3].number);
+    tests::drain_through(&store, headers[3].number);
     assert_eq!(
         values(&state),
         [Some(vec![1; 40]), Some(vec![1; 40]), Some(vec![2; 40]), None, None]
@@ -775,7 +750,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     );
     let first = child(&store, &parent, vec![(member.clone(), None)], NewBlockState::Best);
     finalize(&store, &chain, &[parent.clone(), first.clone()]);
-    drain_through(&store, first.number);
+    tests::drain_through(&store, first.number);
     store.close_all().unwrap();
 
     let last =
@@ -809,7 +784,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     let retained = budget.limit() - budget.remaining();
     assert!(retained > 0);
     Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
-    drain_through(&store, top.number);
+    tests::drain_through(&store, top.number);
     check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
     let after_drain = live(&observed);
     let writer = store.overlay.read().statuses();
@@ -954,7 +929,7 @@ fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
         .unwrap();
 
     Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
-    drain_through(&store, top.number);
+    tests::drain_through(&store, top.number);
     let after_drain = live(&observed);
     let writer = store.overlay.read().statuses();
     drop(history);

@@ -655,7 +655,7 @@ fn small_close_writes_kept_segments() {
         );
     }
     let segment = records[&changes(entries[0].0.clone())].file;
-    let bytes = std::fs::read(store.core.directory.join(segment.name())).unwrap();
+    let bytes = std::fs::read(store.core.shared.directory.join(segment.name())).unwrap();
     for (entry, expected) in &entries {
         assert_eq!(records[&changes(entry.clone())].file, segment);
         let (_, _, rows) = crate::close::tests::selected_native(
@@ -676,7 +676,7 @@ fn small_close_writes_kept_segments() {
     }
     let merkle = records[&Kind::Chain(Chain::Merkle)].file;
     assert_ne!(merkle, segment);
-    let bytes = std::fs::read(store.core.directory.join(merkle.name())).unwrap();
+    let bytes = std::fs::read(store.core.shared.directory.join(merkle.name())).unwrap();
     let (_, _, rows) = crate::close::tests::selected_native(
         &bytes,
         Some((&Kind::Chain(Chain::Merkle), blocks_per_file)),
@@ -739,7 +739,7 @@ fn drain_merges_only_final_spans() {
         assert_eq!(file(&events, 64), state);
         drop(published);
         if let Some(pin) = held {
-            let path = store.core.directory.join(pin.file().name());
+            let path = store.core.shared.directory.join(pin.file().name());
             let _ = store.prune().unwrap();
             assert!(path.exists());
             assert_eq!(pin.region().unwrap().0.region().domain().blocks(), 65..=95);
@@ -899,7 +899,7 @@ fn merge_unlinks_a_shared_segment_after_its_last_reader() {
         assert_eq!(held(&second), Some(segment), "both regions share one segment");
         segment
     };
-    let path = store.core.directory.join(segment.name());
+    let path = store.core.shared.directory.join(segment.name());
     let (header, expected) = history.states[2].clone();
     let state = sc_client_api::backend::Backend::state_at(
         &**store,
@@ -1183,7 +1183,7 @@ fn array_sections(store: &crate::Store, key: &[u8], from: u32) -> Vec<(Range, Ve
             let pin = kept.held(&store.chain().genesis_hash(), &kind);
             let reader = pin.sized().unwrap();
             let sections = reader.sections();
-            let bytes = std::fs::read(store.core.directory.join(pin.file().name())).unwrap();
+            let bytes = std::fs::read(store.core.shared.directory.join(pin.file().name())).unwrap();
             let section =
                 |at: usize| bytes[sections[at].start as usize..sections[at].end as usize].to_vec();
             (kept.record().range.clone(), section(2), section(3))
@@ -1348,7 +1348,8 @@ fn range_file_copies_segment_array_pages() {
                 let pin = kept.held(&store.chain().genesis_hash(), &kind);
                 let reader = pin.sized().unwrap();
                 let sections = reader.sections();
-                let bytes = std::fs::read(store.core.directory.join(pin.file().name())).unwrap();
+                let bytes =
+                    std::fs::read(store.core.shared.directory.join(pin.file().name())).unwrap();
                 let section = |at: usize| {
                     bytes[sections[at].start as usize..sections[at].end as usize].to_vec()
                 };

@@ -541,8 +541,8 @@ mod tests {
             64 << 20,
         )
         .unwrap();
-        let _ =
-            std::fs::copy(output.path(), store.core().directory.join(claim.file.name())).unwrap();
+        let _ = std::fs::copy(output.path(), store.core().shared.directory.join(claim.file.name()))
+            .unwrap();
         let record = file::Record {
             file: claim.file,
             range: Range::Segment(blocks.clone()),

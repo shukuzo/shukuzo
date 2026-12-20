@@ -66,7 +66,6 @@ struct FinalizedHeader {
     header: Header,
     hash: H256,
     justification: Option<Arc<[u8]>>,
-    charge: shukuzo_core::memory::Charge,
 }
 
 impl PartialEq for Finalized {
@@ -79,35 +78,15 @@ impl PartialEq for Finalized {
 impl Eq for Finalized {}
 
 impl Finalized {
-    /// `header`, named `hash`, with `justification`, charged to `budget`. A bound commit carries
-    /// the held blocks it commits as these without GRANDPA's finality; a reader's `&Finalized`
-    /// is GRANDPA's head by construction, the authority fold's.
-    pub(crate) fn retained(
-        header: &Header,
-        hash: &H256,
-        justification: Option<&[u8]>,
-        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<Self, StoreError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "SDK finalization and configured hard forks may carry no justification, which keeps no proof bytes"
-        )]
-        let charge = crate::import::charge(
-            budget,
-            add(&[
-                header_allocation(header)?,
-                justification
-                    .map_or(Ok(0), |proof| add(&[proof.len(), align_of::<usize>() - 1]))?,
-                size_of::<FinalizedHeader>(),
-                4 * size_of::<usize>(),
-            ])?,
-        )?;
-        Ok(Self(Arc::new(FinalizedHeader {
+    /// `header`, named `hash`, with `justification`. A bound commit carries the held blocks it
+    /// commits as these without GRANDPA's finality; a reader's `&Finalized` is GRANDPA's head by
+    /// construction, the authority fold's.
+    pub(crate) fn retained(header: &Header, hash: &H256, justification: Option<&[u8]>) -> Self {
+        Self(Arc::new(FinalizedHeader {
             header: header.clone(),
             hash: *hash,
             justification: justification.map(Arc::from),
-            charge,
-        })))
+        }))
     }
 
     /// The finalized header.
@@ -124,32 +103,17 @@ impl Finalized {
     pub fn justification(&self) -> Option<&[u8]> {
         self.0.justification.as_deref()
     }
-    /// `header` as finalized by this head, refused unless it is this head's parent.
-    pub fn parent(&self, header: Header) -> Result<Self, StoreError> {
-        let budget = self.0.charge.budget();
-        let charge = crate::import::charge(
-            budget,
-            add(&[
-                header_allocation(&header)?,
-                size_of::<FinalizedHeader>(),
-                2 * size_of::<usize>(),
-            ])?,
-        )?;
-        let hash = {
-            let _hashing_guard = crate::import::charge(budget, header.encoded_size())?;
-            header.hash()
-        };
-        extends(&(hash, header.number), self.header())?;
-        Ok(Self(Arc::new(FinalizedHeader { header, hash, justification: None, charge })))
+
+    /// The justification paired with GRANDPA's engine id, as block rows record it.
+    pub(crate) fn justifications(&self) -> Option<(sp_runtime::ConsensusEngineId, &[u8])> {
+        self.justification().map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))
     }
 
-    /// This head, owning none of the receive operation it was verified under, so that the
-    /// operation's resource is released when the operation ends.
-    fn owned(&self) -> Result<Self, StoreError> {
-        if self.0.charge.budget().is_none() {
-            return Ok(self.clone());
-        }
-        Self::retained(self.header(), &self.hash(), self.justification(), None)
+    /// `header` as finalized by this head, refused unless it is this head's parent.
+    pub fn parent(&self, header: Header) -> Result<Self, StoreError> {
+        let hash = header.hash();
+        extends(&(hash, header.number), self.header())?;
+        Ok(Self(Arc::new(FinalizedHeader { header, hash, justification: None })))
     }
 }
 
@@ -161,13 +125,11 @@ pub(crate) fn at(
     committed: Option<u32>,
 ) -> Result<Option<Finalized>, StoreError> {
     if number == 0 {
-        return Finalized::retained(
+        return Ok(Some(Finalized::retained(
             store.chain().genesis(),
             &store.chain().genesis_hash(),
             None,
-            None,
-        )
-        .map(Some);
+        )));
     }
     // reason: the authority fold holds its head's kept block, read once from its row.
     let HeaderTables { blocks, published } = source;
@@ -216,66 +178,6 @@ pub(crate) fn committed_events(
         headers.push(source.header(number)?);
     }
     Ok(headers)
-}
-
-/// One call's reader of the headers of one store's closed blocks, which `Store::headers` makes.
-///
-/// It holds the Block file of the last block it read, found and opened once and stepped
-/// across the following blocks it holds, dropped with the call. The file's identity keeps its
-/// bytes, which a header's number selects, while it is held, so a replacement of the file
-/// during the call reads the same header.
-pub struct Headers<'store> {
-    store: &'store Store,
-    held: Option<(core::ops::RangeInclusive<u32>, crate::state::kept::Opened)>,
-}
-
-impl fmt::Debug for Headers<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Headers")
-            .field("blocks", &self.held.as_ref().map(|(blocks, _)| blocks))
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'store> Headers<'store> {
-    pub(crate) fn new(store: &'store Store) -> Self {
-        Self { store, held: None }
-    }
-
-    /// The state after block `hash` of this reader's store, as the client's `state_at` answers
-    /// it, a closed block's header read through this reader.
-    pub fn state(&mut self, hash: &H256) -> Result<crate::BlockTrie, StoreError> {
-        let store = self.store;
-        store.state_through(hash, self)
-    }
-
-    /// The header of the block at `number` in the Block file of `catalogue`, of this reader's
-    /// store, holding it, read through the file this reader holds where it holds `number`;
-    /// `None` where no Block file holds it.
-    pub(crate) fn header(
-        &mut self,
-        catalogue: &crate::store::Catalogue,
-        number: u32,
-    ) -> Result<Option<Header>, StoreError> {
-        let opened = match &mut self.held {
-            Some((blocks, opened)) if blocks.contains(&number) => opened,
-            held => {
-                let Some((row, kept)) = block_file(catalogue, number) else { return Ok(None) };
-                let opened = crate::state::kept::Opened::new(row.clone(), kept.clone());
-                &mut held.insert((kept.record().range.blocks(), opened)).1
-            }
-        };
-        let (pages, decoding) = opened.open(self.store.core())?;
-        let payload = file_payload(
-            pages,
-            decoding,
-            number,
-            &mut shukuzo_core::memory::Charge::default(),
-            None,
-        )?;
-        let (header, _) = payload_header(&payload, number)?;
-        Ok(Some(header))
-    }
 }
 
 /// The headers a walk over consecutive blocks of one read takes, each with the proof a read at
@@ -422,7 +324,7 @@ impl Source<'_> {
         let Row { header, proof, encoded } =
             self.row(number, Some(appended), None, &mut shukuzo_core::memory::Charge::default())?;
         let hash = <Header as sp_runtime::traits::Header>::Hashing::hash(&encoded);
-        Finalized::retained(&header, &hash, proof.as_deref(), None)
+        Ok(Finalized::retained(&header, &hash, proof.as_deref()))
     }
 
     fn block_with<T, F: FnOnce(Option<&[u8]>) -> T>(
@@ -502,9 +404,7 @@ pub(crate) fn read_at(
     number: u32,
     hash: Option<&H256>,
 ) -> Result<Option<Row>, StoreError> {
-    let row = if hash.is_some_and(|hash| number == 0 && *hash != store.chain().genesis_hash()) {
-        None
-    } else if number == 0 {
+    let row = if number == 0 {
         decoded_header(
             &store.chain().genesis().encode(),
             0,
@@ -548,24 +448,6 @@ pub(crate) fn read_at(
         (Some(row), Some(hash)) if row.header.hash() != *hash => None,
         (row, _) => row,
     })
-}
-
-/// The error of two changes that a finalized head has both finalized.
-fn overlap() -> StoreError {
-    StoreError::InvalidAuthorityChanges
-}
-
-/// The block that enacts `change`.
-fn enactment(change: &record::PendingChange) -> Result<u32, StoreError> {
-    let Some(effective) = change.effective() else {
-        return Err(StoreError::BlockNumberOverflow);
-    };
-    Ok(effective)
-}
-
-/// The error of a hard-fork list that is empty or not strictly ordered.
-fn unordered() -> StoreError {
-    StoreError::InvalidHardForks
 }
 
 /// The block rows of a publication's read and that publication, whose catalogue names the block
@@ -616,7 +498,7 @@ pub(crate) fn header_from_at(
         .transpose()
 }
 
-pub(crate) fn pinned_header_payload(
+fn pinned_header_payload(
     pin: &crate::pin::Pin<'_>,
     number: u32,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
@@ -758,7 +640,6 @@ enum Witness<'set> {
 /// The GRANDPA authority set that verifies justifications, with the hard forks it adopts later.
 #[derive(Clone)]
 pub struct AuthoritySet {
-    hasher: crate::SeedableRandomState,
     head: Head,
     set_id: u64,
     voters: Arc<Authorities>,
@@ -786,7 +667,6 @@ impl AuthoritySet {
             Head::Finalized(head) => head.header().number,
         };
         Self {
-            hasher: policy.hasher,
             head: progress.head,
             set_id: progress.set_id,
             voters: progress.voters,
@@ -801,19 +681,17 @@ impl AuthoritySet {
     /// The authority state at the first of `hard_forks`, at genesis or at the trusted checkpoint,
     /// with each later hard fork to adopt. Each hard fork names the authority set that finalized
     /// its block; a change the block schedules is enacted from it as from any other header.
-    pub(crate) fn try_new(hard_forks: &[AuthoritySetHardFork]) -> Result<Self, StoreError> {
-        Self::with_checkpoint(hard_forks, None)
-    }
-
     pub(crate) fn with_checkpoint(
         hard_forks: &[AuthoritySetHardFork],
         checkpoint: Option<&(H256, u32)>,
     ) -> Result<Self, StoreError> {
-        let Some((first, later)) = hard_forks.split_first() else { return Err(unordered()) };
+        let Some((first, later)) = hard_forks.split_first() else {
+            return Err(StoreError::InvalidHardForks);
+        };
         // reason: `later` is `hard_forks` without its first element, so the shorter side bounds the
         // loop on purpose and pairs each fork with its successor.
         if hard_forks.iter().zip(later).any(|(before, after)| before.block.1 >= after.block.1) {
-            return Err(unordered());
+            return Err(StoreError::InvalidHardForks);
         }
         if hard_forks.iter().any(|fork| fork.last_finalized.is_some()) {
             return Err(StoreError::UnsupportedHardFork);
@@ -827,7 +705,6 @@ impl AuthoritySet {
             });
         }
         Ok(Self {
-            hasher: crate::SeedableRandomState::fixed(),
             head: Head::HardFork { hash: first.block.0, number: first.block.1 },
             set_id: first.set_id,
             voters: voters(&first.authorities)?,
@@ -837,10 +714,6 @@ impl AuthoritySet {
             forced: None,
             checkpoint: checkpoint.copied(),
         })
-    }
-
-    pub(crate) fn hasher(&self) -> &crate::SeedableRandomState {
-        &self.hasher
     }
 
     /// The last header this set finalized, `None` while it stands at a hard fork.
@@ -927,31 +800,22 @@ impl AuthoritySet {
 
     /// The set by which `advance` verifies a justification of block `number`, a path's only
     /// header: the configured hard fork's it adopts there, otherwise the fold's.
-    pub(crate) fn verifying(&self, number: u32) -> u64 {
+    pub(crate) fn verifying(&self, number: u32) -> (u64, Arc<Authorities>) {
         match self.adopting(number) {
-            Some(fork) => fork.set_id,
-            None => self.set_id,
-        }
-    }
-
-    pub(crate) fn verifying_voters(&self, number: u32) -> Arc<Authorities> {
-        match self.adopting(number) {
-            Some(fork) => Arc::clone(&fork.voters),
-            None => self.voters(),
+            Some(fork) => (fork.set_id, Arc::clone(&fork.voters)),
+            None => (self.set_id, self.voters()),
         }
     }
 
     /// Holds `proof` on the head when it is the first justification appended to the head's block,
     /// which the commit appending it to the block's row or file installs with this set.
-    pub(crate) fn appended(&mut self, hash: &H256, proof: &[u8]) -> Result<(), StoreError> {
+    pub(crate) fn appended(&mut self, hash: &H256, proof: &[u8]) {
         if let Head::Finalized(head) = &self.head
             && head.hash() == *hash
             && head.justification().is_none()
         {
-            self.head =
-                Head::Finalized(Finalized::retained(head.header(), hash, Some(proof), None)?);
+            self.head = Head::Finalized(Finalized::retained(head.header(), hash, Some(proof)));
         }
-        Ok(())
     }
 
     /// Folds `finalized`, the head's child or the first hard fork's block, which `advance`
@@ -974,7 +838,7 @@ impl AuthoritySet {
             return Err(StoreError::MissingJustification { block: header.number });
         };
         let proof = self.verify(proof, &(finalized.hash(), header.number))?;
-        let checked = next.retain_proof(finalized, &proof)?;
+        let checked = next.retain_proof(finalized, &proof);
         *self = next;
         Ok(checked)
     }
@@ -992,7 +856,7 @@ impl AuthoritySet {
             verifier.set_id = fork.set_id;
             verifier.voters = Arc::clone(&fork.voters);
         }
-        let finalized = Finalized::retained(header, &header.hash(), None, None)?;
+        let finalized = Finalized::retained(header, &header.hash(), None);
         let mut next = self.clone();
         let witness = match recovery {
             Some(recovery) => Witness::Recovery(recovery),
@@ -1022,8 +886,7 @@ impl AuthoritySet {
         recovery: Recovery,
     ) -> Result<(Finalized, Option<(u64, u32)>), StoreError> {
         let number = block.header().number;
-        let before = self.verifying(number);
-        let verifier = self.verifying_voters(number);
+        let (before, verifier) = self.verifying(number);
         let median = self.append_unverified(&block, Witness::Recovery(recovery))?;
         let change =
             if self.set_id == before { None } else { Some((before, median.unwrap_or(number))) };
@@ -1034,7 +897,7 @@ impl AuthoritySet {
         } else {
             finalizes(proof, &target, before, &verifier)?
         };
-        Ok((self.retain_proof(&block, &stored)?, change))
+        Ok((self.retain_proof(&block, &stored), change))
     }
 
     /// This chain's fold at `head`, the finalized head, from its finalized authority set `input`:
@@ -1059,28 +922,31 @@ impl AuthoritySet {
                 root.children.iter().any(|child| child.data.canon_height <= number)
             })
         {
-            return Err(overlap());
+            return Err(StoreError::InvalidAuthorityChanges);
         }
         let mut forced =
             recorded.pending_forced_changes.iter().filter(|change| change.canon_height <= number);
         let force = forced.next();
         if forced.next().is_some() {
-            return Err(overlap());
+            return Err(StoreError::InvalidAuthorityChanges);
         }
         self.pending = match standard {
             Some(root) => Some((
-                enactment(&root.data)?,
+                root.data.effective().ok_or(StoreError::BlockNumberOverflow)?,
                 voters(&root.data.next_authorities)?,
                 Arc::new(root.data.clone()),
             )),
             None => None,
         };
         self.forced = match force {
-            Some(change) => Some((enactment(change)?, Arc::new(change.clone()))),
+            Some(change) => Some((
+                change.effective().ok_or(StoreError::BlockNumberOverflow)?,
+                Arc::new(change.clone()),
+            )),
             None => None,
         };
         self.next = self.forks.partition_point(|fork| fork.block.1 <= number);
-        self.head = Head::Finalized(head.owned()?);
+        self.head = Head::Finalized(head);
         self.set_id = recorded.set_id;
         self.voters = voters(&recorded.current_authorities)?;
         Ok(())
@@ -1104,7 +970,7 @@ impl AuthoritySet {
         {
             return Err(StoreError::AuthoritySetMismatch { block: fork.block.1 });
         }
-        let finalized = Finalized::retained(header, &header.hash(), justification, None)?;
+        let finalized = Finalized::retained(header, &header.hash(), justification);
         let previous = self.set_id;
         // An ordinary checkpoint already carries its proof in the spec. GRANDPA can
         // finalize past it without supplying a second copy at that height.
@@ -1131,11 +997,7 @@ impl AuthoritySet {
         headers: &[Header],
         proof: Option<&[u8]>,
     ) -> Result<Option<Finalized>, StoreError> {
-        let flow = self.advance_to(headers, proof)?;
-        Ok(match flow {
-            ControlFlow::Break(_) => None,
-            ControlFlow::Continue(finalized) => Some(finalized),
-        })
+        Ok(self.advance_to(headers, proof)?.continue_value())
     }
 
     pub(crate) fn advance_to(
@@ -1152,35 +1014,30 @@ impl AuthoritySet {
         proof: &[u8],
         set_id: u64,
     ) -> Result<Option<Finalized>, StoreError> {
-        let finalized = self.advance_with(
-            core::slice::from_ref(header),
-            Some(proof),
-            |authorities, mut encoded, target| {
-                let _ = u64::decode(&mut encoded)?;
-                let commit = (H256::decode(&mut encoded)?, u32::decode(&mut encoded)?);
-                if commit != *target || authorities.set_id != set_id {
-                    return Err(StoreError::from(sp_blockchain::Error::BadJustification(String::from(
-                        "the warp proof was verified under another finalizing authority set or target",
-                    ))));
-                }
-                Ok(proof)
-            },
-        )?;
-        Ok(match finalized {
-            ControlFlow::Break(_) => None,
-            ControlFlow::Continue(finalized) => Some(finalized),
-        })
+        Ok(self
+            .advance_with(
+                core::slice::from_ref(header),
+                Some(proof),
+                |authorities, mut encoded, target| {
+                    let _ = u64::decode(&mut encoded)?;
+                    let commit = (H256::decode(&mut encoded)?, u32::decode(&mut encoded)?);
+                    if commit != *target || authorities.set_id != set_id {
+                        return Err(StoreError::from(sp_blockchain::Error::BadJustification(
+                            String::from(
+                                "the warp proof was verified under another finalizing authority set or target",
+                            ),
+                        )));
+                    }
+                    Ok(proof)
+                },
+            )?
+            .continue_value())
     }
 
-    pub(crate) fn with_hasher(mut self, hasher: crate::SeedableRandomState) -> Self {
-        self.hasher = hasher;
-        self
-    }
-
-    fn retain_proof(&mut self, block: &Finalized, proof: &[u8]) -> Result<Finalized, StoreError> {
-        let head = Finalized::retained(block.header(), &block.hash(), Some(proof), None)?;
+    fn retain_proof(&mut self, block: &Finalized, proof: &[u8]) -> Finalized {
+        let head = Finalized::retained(block.header(), &block.hash(), Some(proof));
         self.head = Head::Finalized(head.clone());
-        Ok(head)
+        head
     }
 
     /// Returns the median GRANDPA recorded when a forced change enacted.
@@ -1189,7 +1046,6 @@ impl AuthoritySet {
         finalized: &Finalized,
         witness: Witness<'_>,
     ) -> Result<Option<u32>, StoreError> {
-        let finalized = finalized.owned()?;
         let header = finalized.header();
         match &self.head {
             // reason: block files received before a state import fold past its block, which the
@@ -1249,7 +1105,7 @@ impl AuthoritySet {
             self.forced = None;
         }
         self.enact(header.number)?;
-        self.head = Head::Finalized(finalized);
+        self.head = Head::Finalized(finalized.clone());
         Ok(median)
     }
 
@@ -1363,8 +1219,7 @@ impl AuthoritySet {
                     first,
                     &first_hash,
                     justification.as_ref().map(AsRef::as_ref),
-                    None,
-                )?;
+                );
                 next.head = Head::Finalized(head.clone());
                 if rest.is_empty() {
                     *self = next;
@@ -1384,13 +1239,12 @@ impl AuthoritySet {
                 return Ok(flow);
             }
         }
-        // reason: a path without a proof returned above unless it ends on a fork, which record adopts.
         let proof = proof.expect("a path without a proof ended on a hard fork");
         // reason: the linkage loop hashed the target last.
         let hash = previous.0;
         let stored = verify(&next, proof, &(hash, target.number))?;
         next.enact(target.number)?;
-        let head = Finalized::retained(target, &hash, Some(stored.as_ref()), None)?;
+        let head = Finalized::retained(target, &hash, Some(stored.as_ref()));
         next.head = Head::Finalized(head.clone());
         *self = next;
         Ok(ControlFlow::Continue(head))
@@ -1452,8 +1306,7 @@ impl AuthoritySet {
             // is its target, and the proof is the fork's own justification.
             let stored =
                 proof.map(|proof| verify(self, proof, &(hash, header.number))).transpose()?;
-            let head =
-                Finalized::retained(header, &hash, stored.as_ref().map(AsRef::as_ref), None)?;
+            let head = Finalized::retained(header, &hash, stored.as_ref().map(AsRef::as_ref));
             self.enact(header.number)?;
             self.head = Head::Finalized(head.clone());
             return Ok(Some(ControlFlow::Continue(head)));
@@ -1472,14 +1325,15 @@ impl AuthoritySet {
     }
 
     fn enact(&mut self, number: u32) -> Result<(), StoreError> {
-        if self.pending.as_ref().is_some_and(|(at, ..)| *at == number) {
-            // reason: pending is present at this enactment height.
-            let (_, voters, _) = self.pending.take().expect("pending is present at its enactment");
-            self.voters = voters;
-            let Some(set_id) = self.set_id.checked_add(1) else {
-                return Err(StoreError::AuthoritySetOverflow);
-            };
-            self.set_id = set_id;
+        match self.pending.take() {
+            Some((at, voters, _)) if at == number => {
+                self.voters = voters;
+                let Some(set_id) = self.set_id.checked_add(1) else {
+                    return Err(StoreError::AuthoritySetOverflow);
+                };
+                self.set_id = set_id;
+            }
+            other => self.pending = other,
         }
         Ok(())
     }
@@ -1488,10 +1342,9 @@ impl AuthoritySet {
     /// and stands for any forced change. An unchanged set retains its pending scheduled change.
     /// The change the block schedules is recorded, and the adopted header is returned.
     fn record(&mut self, header: &Header) -> Result<Option<H256>, StoreError> {
-        if self.forks.get(self.next).is_some_and(|fork| fork.block.1 == header.number) {
-            // reason: the front fork matched this header number above.
-            let Fork { set_id, block, voters } =
-                self.forks.get(self.next).expect("the front fork matched this header").clone();
+        if let Some(Fork { set_id, block, voters }) =
+            self.forks.get(self.next).filter(|fork| fork.block.1 == header.number).cloned()
+        {
             let hash = header.hash();
             let checkpoint = self.checkpoint == Some(block);
             if block.0 != hash {
@@ -1737,9 +1590,8 @@ impl<'bytes> WarpSyncProof<'bytes> {
             };
             let _ = Self::split_off(bytes, length)?;
         }
-        let header = start
-            .get(..start.len() - bytes.len())
-            .expect("the bytes left are the end of the bytes at the start");
+        let (header, _) =
+            start.split_at_checked(start.len() - bytes.len()).ok_or("incomplete warp proof")?;
         Ok(header)
     }
 
@@ -1812,7 +1664,9 @@ impl<'bytes> WarpSyncProof<'bytes> {
         for _ in 0..ancestors {
             let _ = Self::header(bytes)?;
         }
-        Ok(start.get(..start.len() - bytes.len()).expect("the remainder is a suffix"))
+        let (proof, _) =
+            start.split_at_checked(start.len() - bytes.len()).ok_or("incomplete warp proof")?;
+        Ok(proof)
     }
 
     fn fragment(&mut self) -> Result<(&'bytes [u8], &'bytes [u8]), parity_scale_codec::Error> {
@@ -1976,66 +1830,6 @@ pub(crate) const AUTHORITY_SET_CHANGES: TableDefinition<'_, u64, u32> =
 pub(crate) const SIGNALS: TableDefinition<'_, (u32, [u8; 32]), &[u8]> =
     TableDefinition::new("grandpa_signals");
 
-/// The two change logs kept in the original signal table, with untagged keys.
-struct LegacySignal {
-    median: Option<u32>,
-    list: sp_consensus_grandpa::LegacyAuthorityList,
-    delay: u32,
-}
-
-impl parity_scale_codec::Decode for LegacySignal {
-    fn decode<I: parity_scale_codec::Input>(
-        input: &mut I,
-    ) -> Result<Self, parity_scale_codec::Error> {
-        let median = match u8::decode(input)? {
-            1 => None,
-            2 => Some(u32::decode(input)?),
-            _ => return Err(parity_scale_codec::Error::from("not a GRANDPA change")),
-        };
-        Ok(Self { median, list: Vec::decode(input)?, delay: u32::decode(input)? })
-    }
-}
-
-impl Encode for LegacySignal {
-    fn encode_to<O: parity_scale_codec::Output + ?Sized>(&self, dest: &mut O) {
-        match self.median {
-            None => dest.push_byte(1),
-            Some(median) => {
-                dest.push_byte(2);
-                median.encode_to(dest);
-            }
-        }
-        self.list.encode_to(dest);
-        self.delay.encode_to(dest);
-    }
-}
-
-impl LegacySignal {
-    fn raw(log: &ConsensusLog<u32>) -> Option<Self> {
-        let (median, change) = match log {
-            ConsensusLog::ScheduledChange(change) => (None, change),
-            ConsensusLog::ForcedChange(median, change) => (Some(*median), change),
-            ConsensusLog::OnDisabled(_) | ConsensusLog::Pause(_) | ConsensusLog::Resume(_) => {
-                return None;
-            }
-        };
-        let list: Option<_> = change.next_authorities.iter().map(record::legacy).collect();
-        Some(Self { median, list: list?, delay: change.delay })
-    }
-
-    fn log(self) -> ConsensusLog<u32> {
-        let Self { median, list, delay } = self;
-        let change = ScheduledChange {
-            next_authorities: list.into_iter().map(record::authority).collect(),
-            delay,
-        };
-        match median {
-            None => ConsensusLog::ScheduledChange(change),
-            Some(median) => ConsensusLog::ForcedChange(median, change),
-        }
-    }
-}
-
 /// The last finalized block and forced enactment that bound a stalled rotation.
 pub fn forced_interval(header: &Header) -> Option<(u32, u32)> {
     let (median, change) = forced_change(header, Roster::Classical)?;
@@ -2079,7 +1873,7 @@ pub(crate) fn signal_events(
         let (key, value) = row?;
         let number = key.value().0;
         let _ = events.insert(number);
-        let logs = record::read_list(&mut value.value(), LegacySignal::log)?;
+        let logs = record::read_list(&mut value.value(), tags::LegacySignal::log)?;
         for log in logs {
             let (median, delay) = match log {
                 ConsensusLog::ScheduledChange(change) => (None, change.delay),
@@ -2113,7 +1907,7 @@ pub(crate) fn record_signals(write: &WriteTransaction, header: &Header) -> Resul
         .collect();
     if !signals.is_empty() {
         let mut encoded = Vec::new();
-        record::write_list(&signals, LegacySignal::raw, &mut encoded);
+        record::write_list(&signals, tags::LegacySignal::raw, &mut encoded);
         let _ = write
             .open_table(SIGNALS)?
             .insert((header.number, header.hash().0), encoded.as_slice())?;
@@ -2151,7 +1945,7 @@ pub(crate) fn enacted<T, F: FnOnce(&mut AuthoritySet) -> Result<T, StoreError>>(
     number: u32,
     fold: F,
 ) -> Result<(T, Option<(u64, u32)>), StoreError> {
-    let set_id = authorities.verifying(number);
+    let (set_id, _) = authorities.verifying(number);
     let folded = fold(authorities)?;
     Ok((folded, if authorities.set_id() != set_id { Some((set_id, number)) } else { None }))
 }
@@ -2174,6 +1968,14 @@ pub(crate) fn extends(parent: &(H256, u32), header: &Header) -> Result<(), Store
 }
 
 pub mod record;
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the SCALE derive casts variant indices to bytes and converts their tags"
+)]
+mod tags;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -2246,37 +2048,4 @@ pub(crate) fn admission(
     bytes: usize,
 ) -> Result<(), StoreError> {
     Ok(admit.grow(bytes)?)
-}
-
-/// The error of a header whose owned bytes do not fit the address space.
-fn header_overflow() -> StoreError {
-    StoreError::SizeOverflow
-}
-
-pub(crate) fn header_allocation(header: &Header) -> Result<usize, StoreError> {
-    let logs = &header.digest.logs;
-    let Some(mut total) = logs.capacity().checked_mul(size_of::<sp_runtime::DigestItem>()) else {
-        return Err(header_overflow());
-    };
-    for item in logs {
-        let bytes = match item {
-            sp_runtime::DigestItem::Other(bytes)
-            | sp_runtime::DigestItem::Consensus(_, bytes)
-            | sp_runtime::DigestItem::Seal(_, bytes)
-            | sp_runtime::DigestItem::PreRuntime(_, bytes) => bytes.capacity(),
-            sp_runtime::DigestItem::RuntimeEnvironmentUpdated => 0,
-        };
-        let Some(sum) = total.checked_add(bytes) else { return Err(header_overflow()) };
-        total = sum;
-    }
-    Ok(total)
-}
-
-fn add(values: &[usize]) -> Result<usize, StoreError> {
-    let mut total: usize = 0;
-    for value in values {
-        let Some(sum) = total.checked_add(*value) else { return Err(StoreError::SizeOverflow) };
-        total = sum;
-    }
-    Ok(total)
 }

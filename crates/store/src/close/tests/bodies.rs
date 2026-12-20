@@ -313,7 +313,7 @@ fn missing_body_rows_refuse_closing_without_recording() {
     assert_eq!(finalization::snapshot(&store), before);
     assert_eq!(store.revision(), revision);
     assert!(Arc::ptr_eq(&store.core().published.load_full(), &published));
-    assert!(files.iter().all(|file| store.core().directory.join(file.name()).is_file()));
+    assert!(files.iter().all(|file| store.core().shared.directory.join(file.name()).is_file()));
     let write = store.core().db.begin_write().unwrap();
     let _ =
         write.open_table(crate::block::BODIES).unwrap().insert(key, original.as_slice()).unwrap();
