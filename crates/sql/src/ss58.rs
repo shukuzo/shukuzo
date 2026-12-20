@@ -35,7 +35,7 @@ enum Shape {
 /// The single argument as an array of `kind`, and what it was given as.
 fn argument(arguments: &[ColumnarValue], kind: &DataType) -> Result<(ArrayRef, Shape)> {
     let [argument] = arguments else {
-        return Err(DataFusionError::Internal(String::from("ss58 takes one argument")));
+        return Err(crate::error::defect("ss58 takes one argument"));
     };
     let shape = match argument {
         ColumnarValue::Scalar(_) => Shape::Scalar,
@@ -477,9 +477,7 @@ pub(crate) fn fixed_hex_operand(
     byte_len: usize,
 ) -> Result<ColumnarValue> {
     let [value] = arguments else {
-        return Err(DataFusionError::Internal(String::from(
-            "fixed binary comparison has one operand",
-        )));
+        return Err(crate::error::defect("fixed binary comparison has one operand"));
     };
     if value.data_type().is_string() {
         let (input, shape) = argument(arguments, &DataType::Utf8View)?;

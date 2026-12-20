@@ -25,6 +25,8 @@ pub(crate) enum SqlError {
     BuildBatch(ArrowError),
     /// A selected column is unavailable over part of the scan.
     ColumnBound(Box<str>),
+    /// An invariant failure of this crate, mapped to `Code::Internal` without upstream wording.
+    Defect(Box<str>),
     /// Call inputs do not select a schema; the inner error says why.
     InvalidSchema(SchemaError),
     /// A `TIMESTAMP AS OF` argument is not a time.
@@ -78,6 +80,7 @@ impl SqlError {
                 }
             }
             Self::BlockNotKept(_) => ErrorKind::Unavailable,
+            Self::Defect(_) => ErrorKind::Backend,
             Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
             | Self::SubqueriesTooDeep
@@ -102,7 +105,9 @@ impl fmt::Display for SqlError {
                     "TIMESTAMP AS OF {written}: not a timestamp, date, or time with its offset."
                 )
             }
-            Self::BlockNotKept(message) | Self::ColumnBound(message) => f.write_str(message),
+            Self::BlockNotKept(message) | Self::ColumnBound(message) | Self::Defect(message) => {
+                f.write_str(message)
+            }
             Self::MalformedVersion { written, head } => {
                 write!(f, "VERSION AS OF {written}: a block is a number from 0 to {head}.")
             }
@@ -143,6 +148,7 @@ impl error::Error for SqlError {
             Self::InvalidSchema(source) => Some(source),
             Self::Read(source) => Some(source),
             Self::BlockNotKept(_)
+            | Self::Defect(_)
             | Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
             | Self::SubqueriesTooDeep
@@ -439,6 +445,9 @@ fn words(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
         return Refusal::new(status.code(), String::from(status.message()));
     }
     let (class, head) = if let Some(own) = failure.downcast_ref::<SqlError>() {
+        if let SqlError::Defect(reason) = own {
+            return Refusal::defect(reason);
+        }
         (code(own.kind()), format!("{own}"))
     } else if let Some(store) = failure.downcast_ref::<StoreError>() {
         (code(store.kind()), store_fact(store))
@@ -487,6 +496,12 @@ where
     Box<dyn error::Error + Send + Sync>: From<E>,
 {
     move |failure| converted(failure).context(operation)
+}
+
+/// Converts an invariant failure of this crate into an external `DataFusionError` carrying no
+/// upstream bug-report footer.
+pub(crate) fn defect(message: &str) -> DataFusionError {
+    DataFusionError::External(Box::new(SqlError::Defect(Box::from(message))))
 }
 
 /// Converts a typed upstream or store error once, for a caller that names its operation.

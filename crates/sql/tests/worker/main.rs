@@ -869,7 +869,12 @@ async fn allocation_refusal_carries_four_exact_figures() {
     let sql = "SELECT repeat('x', 268435456) FROM generate_series(1, 4)";
     let error = run_sql(&running.server, sql).await.unwrap_err();
     assert_eq!(error.code(), Code::ResourceExhausted, "{error}");
-    for expected in ["asked ", "limit ", "free ", &format!("budget {budget} bytes")] {
+    for expected in [
+        "the statement holds ",
+        " bytes and needs ",
+        " more; ",
+        &format!(" of the {budget}-byte budget are free"),
+    ] {
         assert!(error.message().contains(expected), "{error}");
     }
     running.shutdown().await;

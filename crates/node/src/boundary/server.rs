@@ -82,18 +82,20 @@ pub struct AdmittedFlight {
     pub head: (u32, H256),
     /// Framed statement `UnixStream` descriptor delivered via `SCM_RIGHTS` in Reply 1.
     pub worker: OwnedFd,
-    /// Future resolving with Reply 2 (`FlightEnding`) when the worker terminates, or a wire error
-    /// if the worker status channel closed unexpectedly. Dropping this future cancels the worker
-    /// and shuts down the statement bridge.
+    /// Future resolving with Reply 2 (`FlightEnding`) when the worker terminates, or
+    /// `WireError::FlightCancelled` after cancellation finishes reaping the worker and releasing
+    /// its pool reservation.
     pub ending: Pin<Box<dyn Future<Output = Result<FlightEnding, WireError>> + Send>>,
 }
 
 /// Async admission bridge opening one leased Flight SQL worker statement.
 ///
-/// Dropping the returned future before completion withdraws the pending admission cleanly.
+/// Dropping the supplied cancel channel cancels either admission or active execution and lets the
+/// active future finish releasing any acquired worker slot before returning.
 pub type FlightAdmitter = Arc<
     dyn Fn(
             Option<BlockId<Block>>,
+            tokio::sync::oneshot::Receiver<()>,
         ) -> Pin<Box<dyn Future<Output = Result<AdmittedFlight, WireError>> + Send>>
         + Send
         + Sync,
@@ -748,14 +750,21 @@ async fn run_flight_lease(
         let error = WireError::EmptyPublication;
         return frame::write_framed_async(stream, &error.encode(), ReplyKind::Error).await;
     };
-    let mut admit = admitter(op.head);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let mut admit = admitter(op.head, cancel_rx);
     let admitted = tokio::select! {
         outcome = &mut admit => match outcome {
             Ok(admitted) => admitted,
             Err(error) => return frame::write_framed_async(stream, &error.encode(), ReplyKind::Error).await,
         },
         signal = reader.read_cancel_or_eof(stream) => {
-            drop(admit);
+            drop(cancel_tx);
+            if let Ok(admitted) = admit.await {
+                drop(admitted.worker);
+                match admitted.ending.await {
+                    Ok(_) | Err(_) => {}
+                }
+            }
             return match signal {
                 FlightSignal::Cancel => {
                     frame::write_framed_async(stream, &WireError::FlightCancelled.encode(), ReplyKind::Error).await
@@ -766,16 +775,34 @@ async fn run_flight_lease(
     };
 
     let reply = FlightExecReply { head: admitted.head };
-    frame::write_framed_async(stream, &reply.encode(), ReplyKind::Reply).await?;
-    frame::send_descriptor_async(stream, admitted.worker.as_fd()).await?;
+    if let Err(error) = frame::write_framed_async(stream, &reply.encode(), ReplyKind::Reply).await {
+        drop(admitted.worker);
+        drop(cancel_tx);
+        match admitted.ending.await {
+            Ok(_) | Err(_) => {}
+        }
+        return Err(error);
+    }
+    if let Err(error) = frame::send_descriptor_async(stream, admitted.worker.as_fd()).await {
+        drop(admitted.worker);
+        drop(cancel_tx);
+        match admitted.ending.await {
+            Ok(_) | Err(_) => {}
+        }
+        return Err(error);
+    }
     drop(admitted.worker);
 
     let mut ending_fut = admitted.ending;
     let outcome = tokio::select! {
         outcome = &mut ending_fut => outcome,
         signal = reader.read_cancel_or_eof(stream) => {
-            // Dropping `ending_fut` drops `workers::pool::Call::status`, cancelling the worker.
-            drop(ending_fut);
+            // Signalling `cancel_tx` kills the worker and drives `ending_fut` to wait for the
+            // bridge task and worker reap so every pool byte returns before Reply 2.
+            drop(cancel_tx);
+            match ending_fut.await {
+                Ok(_) | Err(_) => {}
+            }
             return match signal {
                 FlightSignal::Cancel => {
                     frame::write_framed_async(stream, &WireError::FlightCancelled.encode(), ReplyKind::Error).await
@@ -2727,7 +2754,7 @@ mod tests {
         let active_cancelled_flag = Arc::clone(&active_cancelled);
 
         let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let admitter: FlightAdmitter = Arc::new(move |head| {
+        let admitter: FlightAdmitter = Arc::new(move |head, cancel_rx| {
             let withdrawn_flag = Arc::clone(&withdrawn_flag);
             let active_cancelled_flag = Arc::clone(&active_cancelled_flag);
             let queued_tx = queued_tx.clone();
@@ -2737,7 +2764,9 @@ mod tests {
                     Some(BlockId::Number(9)) => {
                         let _guard = WithdrawGuard(withdrawn_flag);
                         queued_tx.send(()).expect("signal pending admission started");
-                        core::future::pending::<Result<AdmittedFlight, WireError>>().await
+                        // reason: cancel closes the oneshot without sending a value.
+                        cancel_rx.await.unwrap_or(());
+                        Err(WireError::FlightCancelled)
                     }
                     Some(BlockId::Number(10)) => {
                         let (mut worker_peer, worker_end) = UnixStream::pair().unwrap();
@@ -2746,7 +2775,9 @@ mod tests {
                         let guard = WithdrawGuard(active_cancelled_flag);
                         let ending = Box::pin(async move {
                             let _guard = guard;
-                            core::future::pending::<Result<FlightEnding, WireError>>().await
+                            // reason: cancel closes the oneshot without sending a value.
+                            cancel_rx.await.unwrap_or(());
+                            Err(WireError::FlightCancelled)
                         });
                         Ok(AdmittedFlight {
                             head: (10, base),
@@ -2763,10 +2794,10 @@ mod tests {
                                 Ok(FlightEnding {
                                     exit: FlightExit::Preempted,
                                     refusal: Some(WireRefusal {
-                                        asked_bytes: 16 << 20,
-                                        limit_bytes: 64 << 20,
-                                        free_bytes: 4 << 20,
-                                        query_memory: 256 << 20,
+                                        held: 64 << 20,
+                                        needed: 16 << 20,
+                                        free: 4 << 20,
+                                        budget: 256 << 20,
                                     }),
                                 })
                             }),
@@ -2847,7 +2878,7 @@ mod tests {
                 .unwrap();
             let preempted = preempted_lease.finish().unwrap();
             assert_eq!(preempted.exit, FlightExit::Preempted);
-            assert_eq!(preempted.refusal.unwrap().asked_bytes, 16 << 20);
+            assert_eq!(preempted.refusal.unwrap().needed, 16 << 20);
 
             // 5. Closed zygote status channel reports FlightExit::Stopped with no refusal.
             let stopped_lease = client

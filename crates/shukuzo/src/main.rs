@@ -1213,6 +1213,12 @@ fn run_node<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
     )))))
 }
 
+#[cfg(target_os = "linux")]
+struct Cleanup<'cleanup> {
+    opened: &'cleanup mut Option<Arc<Store>>,
+    tasks: &'cleanup mut Option<sc_service::TaskManager>,
+}
+
 /// The service command on the process's runtime, as sc-cli's `Runner::run_node_until_exit` runs it.
 /// A failed start and an essential failure report their cause at once and take the same bounded
 /// teardown (`stop::failed`). A running node's stop gives its tasks, the voter acknowledgement
@@ -1233,7 +1239,17 @@ fn service(
     let signals = runtime.block_on(async { stop::Signals::capture() })?;
     let (config, document) = run.load(runtime.handle().clone(), wasm)?;
     let (mut opened, mut tasks) = (None, None);
-    let mut start = Box::pin(serve(config, run, log, document, &mut opened, &mut tasks, startup));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let _stop_children_guard = StopServing(stop_tx.clone());
+    let mut start = Box::pin(serve(
+        config,
+        run,
+        log,
+        document,
+        Cleanup { opened: &mut opened, tasks: &mut tasks },
+        startup,
+        stop_rx,
+    ));
     let served = runtime.block_on(async {
         tokio::select! {
             biased;
@@ -1244,20 +1260,16 @@ fn service(
     let (mut task_manager, store, shutdown) = match served {
         Ok(Ok(served)) => served,
         Ok(Err(error)) => {
+            let _ = stop_tx.send_replace(true);
             drop(start);
             let closed = opened.as_ref().map(|store| store.closed());
-            return Ok(stop::failed(
-                runtime,
-                Arc::from(Box::<dyn error::Error + Send + Sync>::from(error)),
-                tasks,
-                stop::Held { closed, store: opened },
-                &signals,
-                deadline(),
-            )?);
+            let failure = Arc::from(Box::<dyn error::Error + Send + Sync>::from(error));
+            let held = stop::Held { closed, store: opened };
+            return Ok(stop::failed(runtime, failure, tasks, held, &signals, deadline())?);
         }
         Err(signal) => {
-            let cause = signal?;
-            event::Ending::Stopping { signal: cause }.emit();
+            let _ = stop_tx.send_replace(true);
+            event::Ending::Stopping { signal: signal? }.emit();
             drop(start);
             let status = stop::status(stop::Wait::Completed, &signals)?;
             stopped(None, startup.started.instant, &[]);
@@ -1266,16 +1278,19 @@ fn service(
         }
     };
     drop(start);
-    match runtime.block_on(stop::until(&mut task_manager, &store, &signals)) {
+    let ended = runtime.block_on(stop::until(&mut task_manager, &store, &signals));
+    let _ = stop_tx.send_replace(true);
+    match ended {
         stop::Ended::Signal(signal) => event::Ending::Stopping { signal }.emit(),
         stop::Ended::Crossed { set, block } => event::Ending::Crossed { set, block }.emit(),
         stop::Ended::Failed(error) => {
             drop(shutdown);
+            let held = stop::Held { closed: Some(store.closed()), store: Some(store) };
             return Ok(stop::failed(
                 runtime,
                 error,
                 Some(task_manager),
-                stop::Held { closed: Some(store.closed()), store: Some(store) },
+                held,
                 &signals,
                 deadline(),
             )?);
@@ -1457,9 +1472,10 @@ async fn run_serving_supervisor(
 
 #[cfg(target_os = "linux")]
 async fn spawn_serving_supervisor(
-    task_manager: &mut sc_service::TaskManager,
+    task_manager: &sc_service::TaskManager,
     store: &Arc<Store>,
     launch: ServingChildLaunch,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), CommandError> {
     let ServingChildLaunch {
         boundary,
@@ -1483,8 +1499,6 @@ async fn spawn_serving_supervisor(
         flight_connections: lanes.flight,
         payload,
     };
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    task_manager.keep_alive(StopServing(stop_tx));
     let (gen_tx, mut gen_rx) = tokio::sync::watch::channel(None);
     let (startup_err_tx, startup_err_rx) = oneshot::channel();
     task_manager.spawn_handle().spawn(
@@ -1522,6 +1536,7 @@ async fn prepare_serving_pool(
     flight: Option<Vec<std::net::TcpListener>>,
     finalized: sc_client_api::FinalityNotifications<Block>,
     cpus: core::num::NonZero<usize>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(Option<FlightWorkers>, pool::ServingPool), CommandError> {
     let (query_memory, source) = shukuzo_workers::budget::resolve(run.query_memory)?;
     let limits = Limits {
@@ -1554,6 +1569,7 @@ async fn prepare_serving_pool(
     let reads_runtime = SqlReads(Some(reads_runtime));
     let gate = ReadGate::new(cpus);
     let (pool, supervisor) = pool::channel(&limits, flight::declaration_key(store)?)?;
+    let supervisor = supervisor.with_stop(stop_rx);
     let loader = flight::DeclarationLoader::new(Arc::clone(store), gate.clone(), reads.clone());
     let (started, running) = supervisor.start(|key| loader.load(key)).await?;
     let serving_pool = pool.serving();
@@ -1642,16 +1658,16 @@ async fn serve(
     run: &cli::Run,
     log: &cli::Log,
     document: shukuzo_store::chain::input::Input,
-    opened: &mut Option<Arc<Store>>,
-    tasks: &mut Option<sc_service::TaskManager>,
+    cleanup: Cleanup<'_>,
     startup: &Startup,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(sc_service::TaskManager, Arc<Store>, service::consensus::Shutdown), CommandError> {
     announce_start(&config, run);
     let (listeners, flight) = reserve(&mut config, run, startup)?;
     let (store, prepared) = open_store_for_serve(config, run, document, startup).await?;
     // reason: a failed start's report precedes the teardown that closes this store, so the start
     // holds it until it has started.
-    *opened = Some(Arc::clone(&store));
+    *cleanup.opened = Some(Arc::clone(&store));
     let prepared = prepared?;
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
@@ -1661,6 +1677,7 @@ async fn serve(
         flight,
         partial.parts.client.finality_notification_stream(),
         startup.cpus,
+        stop_rx.clone(),
     )
     .await?;
     let listening = flight.as_ref().map(|workers| addresses(&workers.sockets)).transpose()?;
@@ -1678,11 +1695,11 @@ async fn serve(
     )?;
     let (serving_listeners, p2p_flag) = listeners.release();
     let sealing = run.sealing.as_ref().map(|(mode, _)| *mode);
-    let (service::Started { mut task_manager, network, shutdown }, boundary) =
+    let (service::Started { task_manager, network, shutdown }, boundary) =
         match service::start(p2p_flag, width, configured, partial, &startup.started, sealing) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
-                *tasks = Some(task_manager);
+                *cleanup.tasks = Some(task_manager);
                 return Err(CommandError::from(error));
             }
         };
@@ -1698,8 +1715,8 @@ async fn serve(
         lanes,
         payload: serving_payload,
     };
-    if let Err(error) = spawn_serving_supervisor(&mut task_manager, &store, launch).await {
-        *tasks = Some(task_manager);
+    if let Err(error) = spawn_serving_supervisor(&task_manager, &store, launch, stop_rx).await {
+        *cleanup.tasks = Some(task_manager);
         return Err(error);
     }
     announce_serving(
@@ -1711,7 +1728,7 @@ async fn serve(
         metrics.as_ref(),
     );
     // reason: the started node's stop owns the store.
-    *opened = None;
+    *cleanup.opened = None;
     Ok((task_manager, store, shutdown))
 }
 
@@ -2252,16 +2269,19 @@ mod tests {
         ),
         crate::CommandError,
     > {
-        crate::serve(
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (mut task_manager, store, shutdown) = crate::serve(
             config,
             run,
             &cli::Log { directives: Vec::new(), colored: false },
             shukuzo_store::chain::input::Input::parse(document).unwrap(),
-            opened,
-            tasks,
+            crate::Cleanup { opened, tasks },
             startup,
+            stop_rx,
         )
-        .await
+        .await?;
+        task_manager.keep_alive(crate::StopServing(stop_tx));
+        Ok((task_manager, store, shutdown))
     }
 
     #[cfg(target_os = "linux")]

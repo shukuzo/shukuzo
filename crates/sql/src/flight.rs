@@ -221,26 +221,24 @@ impl Server {
     }
 }
 
-fn memory_status(reason: &str, refusal: Option<&Refusal>) -> Status {
+fn memory_status(reason: &str, requester: &str, refusal: Option<&Refusal>) -> Status {
     match refusal {
-        Some(Refusal { asked_bytes, limit_bytes, free_bytes, query_memory }) => {
-            Status::resource_exhausted(format!(
-                "{reason}: asked {asked_bytes} bytes, limit {limit_bytes} bytes, \
-                 free {free_bytes} bytes, budget {query_memory} bytes"
-            ))
-        }
+        Some(Refusal { held, needed, free, budget }) => Status::resource_exhausted(format!(
+            "{reason}: the statement holds {held} bytes and {requester} {needed} more; \
+             {free} of the {budget}-byte budget are free"
+        )),
         None => Status::resource_exhausted(reason),
     }
 }
 
 /// Formats a worker memory exhaustion refusal with its four-figure ledger.
 pub fn allocation_status(refusal: Option<&Refusal>) -> Status {
-    memory_status("query memory exhausted", refusal)
+    memory_status("query memory exhausted", "needs", refusal)
 }
 
 /// Formats a worker memory preemption refusal with its four-figure ledger.
 pub fn preempted_status(refusal: Option<&Refusal>) -> Status {
-    memory_status("query preempted for serving memory", refusal)
+    memory_status("query preempted for serving memory", "serving needs", refusal)
 }
 
 /// Maps a worker POSIX exit code and optional refusal ledger to its Flight gRPC status.

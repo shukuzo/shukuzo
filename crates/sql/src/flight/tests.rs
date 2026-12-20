@@ -213,19 +213,28 @@ fn ending_status_maps_allocation_stack_and_abnormal_exits() {
 
     let allocation = flight::exited_status(
         shukuzo_allocator::EXIT_ALLOCATION,
-        Some(&pool::Refusal {
-            asked_bytes: 100,
-            limit_bytes: 200,
-            free_bytes: 50,
-            query_memory: 1000,
-        }),
+        Some(&pool::Refusal { held: 200, needed: 100, free: 50, budget: 1000 }),
         flight::STACK_BYTES,
         Some(&metrics),
     );
     assert_eq!(allocation.code(), Code::ResourceExhausted);
-    for figure in ["100", "200", "50", "1000"] {
-        assert!(allocation.message().contains(figure), "{allocation}");
-    }
+    assert_eq!(
+        allocation.message(),
+        "query memory exhausted: the statement holds 200 bytes and needs 100 more; \
+         50 of the 1000-byte budget are free"
+    );
+    let preempted = flight::preempted_status(Some(&pool::Refusal {
+        held: 200,
+        needed: 100,
+        free: 50,
+        budget: 1000,
+    }));
+    assert_eq!(preempted.code(), Code::ResourceExhausted);
+    assert_eq!(
+        preempted.message(),
+        "query preempted for serving memory: the statement holds 200 bytes and serving needs \
+         100 more; 50 of the 1000-byte budget are free"
+    );
 
     let custom_stack = 2 << 20;
     let stack = flight::exited_status(

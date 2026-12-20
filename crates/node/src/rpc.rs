@@ -1263,9 +1263,7 @@ impl RuntimeCalls {
         self.execute_bytes(output, method, input, block).await
     }
 
-    /// `method` at block `at` for a JSON answer: `Core_version` with empty input reads the
-    /// recorded runtime version directly without taking a Wasm execution slot; other calls go
-    /// through the memo.
+    /// `method` at block `at` for a JSON answer through the memo.
     async fn respond(
         &self,
         response: Option<&answer::Response>,
@@ -1274,25 +1272,6 @@ impl RuntimeCalls {
         at: &H256,
     ) -> Result<Answered, memo::Failure> {
         let output = response.map(memo::Output::Json).unwrap_or(memo::Output::Direct);
-        if shukuzo_store::runtime::Call::parse(&method, &input).is_some() {
-            let block = *at;
-            let client = Arc::clone(&self.client);
-            let encoded = crate::blocking::run(move || {
-                client
-                    .executor()
-                    .call(block, &method, &input.0, CallContext::Offchain)
-                    .map_err(Box::new)
-            })
-            .await
-            .map_err(|error| memo::Failure::Join(Arc::new(error)))?
-            .map_err(|error| memo::Failure::Execution(Arc::from(error)))?;
-            let bytes = bytes::Bytes::from(encoded.into_boxed_slice());
-            output.admit(&bytes)?;
-            if let Some(response) = response {
-                response.connection().ready().await;
-            }
-            return Ok(Answered::Bytes(bytes));
-        }
         self.execute_bytes(output, method, input, at).await.map(Answered::Bytes)
     }
 

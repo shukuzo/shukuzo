@@ -1,6 +1,7 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::io;
+use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -12,8 +13,10 @@ use arrow_flight::{FlightData, FlightDescriptor};
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
-use shukuzo_node::sockets;
-use shukuzo_sql::boundary::ReadGate;
+use shukuzo_node::boundary::wire::{FlightExecRequest, WireError};
+use shukuzo_node::boundary::{BoundaryClient, BoundaryError, BoundaryPool};
+use shukuzo_node::{service, sockets};
+use shukuzo_sql::boundary::{AnswerFrame, FlightWire, QueryPayload, ReadGate, Task, Terminal};
 use shukuzo_sql::flight::{self, DeclarationKey, Metrics, Server};
 use shukuzo_store::Store;
 use shukuzo_test_support::{runtime, spec};
@@ -58,6 +61,7 @@ pub(crate) fn main() -> ExitCode {
         unread_flight_output_releases_its_statement().await;
         first_complete_message_keeps_a_stream_open().await;
         answered_streams_keep_the_connection_for_a_later_request().await;
+        immediate_follow_up_after_end_or_cancel_sees_released_grant().await;
     });
     println!("shukuzo-flight integration tests: ok");
     ExitCode::SUCCESS
@@ -92,11 +96,27 @@ async fn server_over(
     store: Arc<Store>,
     metrics: Option<Metrics>,
 ) -> (Server, tokio::task::JoinHandle<()>, shukuzo_flight::flight::LocalFlight) {
+    let (server, supervisor, loopback, _pool, _started) =
+        server_with_budget(store, 2 << 30, metrics).await;
+    (server, supervisor, loopback)
+}
+
+async fn server_with_budget(
+    store: Arc<Store>,
+    query_memory: usize,
+    metrics: Option<Metrics>,
+) -> (
+    Server,
+    tokio::task::JoinHandle<()>,
+    shukuzo_flight::flight::LocalFlight,
+    shukuzo_workers::pool::Pool<DeclarationKey>,
+    shukuzo_workers::pool::Started,
+) {
     let cpus = core::num::NonZeroUsize::new(2).unwrap();
     let reads = ReadGate::new(cpus);
     let blocking = tokio::runtime::Handle::current();
     let limits = Limits {
-        query_memory: 2 << 30,
+        query_memory,
         query_bytes: flight::QUERY_BYTES,
         stack_bytes: flight::STACK_BYTES,
         call_bytes: shukuzo_sql::boundary::CALL_BYTES,
@@ -107,13 +127,13 @@ async fn server_over(
     let (pool, supervisor): (_, Supervisor<DeclarationKey>) = channel(&limits, key).unwrap();
     let loader =
         flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
-    let (_started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
+    let (started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
     let task = tokio::spawn(async move {
         let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
     });
     let (server, loopback) =
-        shukuzo_flight::flight::loopback_server(store, pool, reads, blocking, 4, metrics);
-    (server, task, loopback)
+        shukuzo_flight::flight::loopback_server(store, pool.clone(), reads, blocking, 4, metrics);
+    (server, task, loopback, pool, started)
 }
 
 async fn start(
@@ -475,4 +495,190 @@ async fn answered_streams_keep_the_connection_for_a_later_request() {
     let _ = task.await;
     drop(loopback);
     let _ = supervisor.await;
+}
+
+fn sql_descriptor(sql: &str) -> FlightDescriptor {
+    FlightDescriptor::new_cmd(
+        CommandStatementQuery { query: String::from(sql), transaction_id: None }
+            .as_any()
+            .encode_to_vec(),
+    )
+}
+
+async fn drain_do_get(
+    stream: &mut <Server as arrow_flight::flight_service_server::FlightService>::DoGetStream,
+) -> Result<usize, tonic::Status> {
+    let mut batches = 0_usize;
+    loop {
+        match stream.try_next().await {
+            Ok(Some(item)) => {
+                if !item.data_body.is_empty() {
+                    batches += 1;
+                }
+            }
+            Ok(None) => return Ok(batches),
+            Err(status) if status.code() == tonic::Code::Ok => return Ok(batches),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
+    let (_directory, store) = store();
+    // 512 MiB leaves ~320 MiB free for one worker, enough for an 80 MiB repeat, while a lingering
+    // previous worker's ~178 MiB slot drops free memory below it and refuses the follow-up.
+    let budget = 512 << 20;
+    let follow_up_sql = "SELECT length(repeat('a', 80000000)) AS n";
+    let stream_sql = "SELECT 1 AS n";
+
+    // Part 1: end-of-stream on DoGet and admission error release the grant before replying.
+    let (server, supervisor, loopback, pool, started) =
+        server_with_budget(Arc::clone(&store), budget, None).await;
+    let idle_free = started.pool - 2 * (started.image / 512);
+    let info = server
+        .get_flight_info(tonic::Request::new(sql_descriptor(stream_sql)))
+        .await
+        .unwrap()
+        .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let follow_up_info = server
+        .get_flight_info(tonic::Request::new(sql_descriptor(follow_up_sql)))
+        .await
+        .expect("follow-up must fit in an idle 512 MiB pool")
+        .into_inner();
+    let follow_up_ticket = follow_up_info.endpoint[0].ticket.clone().unwrap();
+    for round in 0..12 {
+        let mut stream =
+            server.do_get(tonic::Request::new(ticket.clone())).await.unwrap().into_inner();
+        let _ = drain_do_get(&mut stream).await.unwrap();
+        let free_after_end = pool.free_bytes();
+        assert!(
+            free_after_end >= idle_free,
+            "round {round}: grant still held after DoGet end ({free_after_end} < {idle_free})"
+        );
+        let mut follow_up = server
+            .do_get(tonic::Request::new(follow_up_ticket.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        let batches = drain_do_get(&mut follow_up).await.unwrap_or_else(|error| {
+            panic!("round {round}: follow-up after DoGet end refused: {error}")
+        });
+        assert!(batches > 0, "round {round}: follow-up returned no data");
+
+        // Admission error (unknown block) must also release the acquired slot before replying.
+        let mut bad = tonic::Request::new(sql_descriptor(stream_sql));
+        let _ = bad.metadata_mut().insert("shukuzo-at", "999999".parse().unwrap());
+        let bad_err = server.get_flight_info(bad).await.unwrap_err();
+        assert_eq!(bad_err.code(), tonic::Code::NotFound, "{bad_err}");
+        let free_after_err = pool.free_bytes();
+        assert!(
+            free_after_err >= idle_free,
+            "round {round}: grant still held after admission error ({free_after_err} < {idle_free})"
+        );
+    }
+    drop(server);
+    drop(loopback);
+    drop(pool);
+    let _ = supervisor.await;
+
+    // Part 2: cancelling an active Flight lease releases the worker and grant before Reply 2.
+    let cpus = core::num::NonZeroUsize::new(2).unwrap();
+    let reads = ReadGate::new(cpus);
+    let blocking = tokio::runtime::Handle::current();
+    let limits = Limits {
+        query_memory: budget,
+        query_bytes: flight::QUERY_BYTES,
+        stack_bytes: flight::STACK_BYTES,
+        call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+        cpus,
+        pre_fork: 2,
+    };
+    let key: DeclarationKey = flight::declaration_key(&store).unwrap();
+    let (pool, supervisor): (_, Supervisor<DeclarationKey>) = channel(&limits, key).unwrap();
+    let loader =
+        flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
+    let (started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
+    let cancel_idle_free = started.pool - 2 * (started.image / 512);
+    let supervisor_task = tokio::spawn(async move {
+        let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
+    });
+    let pool_check = pool.clone();
+    let admit = shukuzo_flight::flight::admitter(Arc::clone(&store), pool, reads, blocking);
+    let (fast_c, fast_s) = UnixStream::pair().unwrap();
+    let (ctrl_c, ctrl_s) = UnixStream::pair().unwrap();
+    let mut flight_clients = Vec::with_capacity(2);
+    let mut lane_tasks = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let (client, server) = UnixStream::pair().unwrap();
+        flight_clients.push(client);
+        lane_tasks.push(service::spawn_flight_lane(server, Arc::clone(&admit)));
+    }
+    let boundary_pool =
+        BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], flight_clients, Arc::new(|_| {}))
+            .unwrap();
+    let boundary = BoundaryClient::new(Arc::new(boundary_pool));
+    tokio::task::spawn_blocking(move || {
+        let cancel_task = Task::Execute {
+            query: QueryPayload::Sql {
+                sql: String::from(
+                    "SELECT i, repeat('a', 1024) AS pad FROM generate_series(1, 200000) AS t(i)",
+                ),
+                parameters: Vec::new(),
+            },
+        };
+        let follow_up_task = Task::Describe {
+            query: QueryPayload::Sql {
+                sql: String::from(follow_up_sql),
+                parameters: Vec::new(),
+            },
+        };
+        for round in 0..12 {
+            let lease = boundary
+                .open_flight(&FlightExecRequest { head: None })
+                .unwrap()
+                .admitted()
+                .unwrap();
+            let mut wire = FlightWire::new(lease.worker().try_clone().unwrap());
+            wire.send_task(&cancel_task).unwrap();
+            assert!(
+                matches!(wire.next_answer().unwrap(), Some(AnswerFrame::FlightData(_))),
+                "round {round}: cancelled statement did not produce a first frame"
+            );
+            drop(wire);
+            let cancelled = lease.cancel().unwrap_err();
+            assert!(
+                matches!(cancelled, BoundaryError::Remote(WireError::FlightCancelled)),
+                "round {round}: expected FlightCancelled, got {cancelled:?}"
+            );
+
+            let free = pool_check.free_bytes();
+            assert!(
+                free >= cancel_idle_free,
+                "round {round}: grant still held after cancel ({free} < {cancel_idle_free})"
+            );
+
+            let next = boundary
+                .open_flight(&FlightExecRequest { head: None })
+                .unwrap()
+                .admitted()
+                .unwrap();
+            let mut next_wire = FlightWire::new(next.worker().try_clone().unwrap());
+            next_wire.send_task(&follow_up_task).unwrap();
+            let answer = next_wire.next_answer().unwrap();
+            drop(next_wire);
+            let ending = next.finish().unwrap();
+            assert!(
+                matches!(answer, Some(AnswerFrame::End(Terminal::Schema(_)))),
+                "round {round}: follow-up after cancel refused (ending={ending:?}, answer={answer:?})"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    for task in lane_tasks {
+        task.abort();
+    }
+    drop((fast_s, ctrl_s, admit));
+    let _ = supervisor_task.await;
 }

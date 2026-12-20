@@ -345,7 +345,7 @@ impl Declared {
             }
             return Ok(Arc::clone(declared));
         }
-        Err(DataFusionError::Internal(format!("no declaration of {name} had a prefix it retains")))
+        Err(error::defect(&format!("no declaration of {name} had a prefix it retains")))
     }
 }
 

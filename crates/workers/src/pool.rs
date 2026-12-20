@@ -109,14 +109,14 @@ impl Limits {
 /// The node's exact ledger at the statement's first refused ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refusal {
-    /// Additional writable memory bytes the worker needed above its current limit.
-    pub asked_bytes: usize,
-    /// Writable memory limit the statement had reached.
-    pub limit_bytes: usize,
+    /// Writable memory bytes the statement had reached.
+    pub held: usize,
+    /// Additional writable memory bytes needed above the current grant.
+    pub needed: usize,
     /// Query memory free in the pool at that moment.
-    pub free_bytes: usize,
+    pub free: usize,
     /// Total query budget.
-    pub query_memory: usize,
+    pub budget: usize,
 }
 
 /// The worker's kernel status, first refused request, and whether the serving process preempted it.
@@ -191,10 +191,10 @@ impl Reservation {
         }
         let current = self.current_limit(base);
         Err(Refusal {
-            asked_bytes: needed.saturating_sub(current),
-            limit_bytes: current,
-            free_bytes: free,
-            query_memory: self.memory.budget,
+            held: current,
+            needed: needed.saturating_sub(current),
+            free,
+            budget: self.memory.budget,
         })
     }
 
@@ -230,13 +230,18 @@ impl Drop for Reservation {
 #[clippy::has_significant_drop]
 struct RequestTracker {
     memory: Arc<Memory>,
+    #[expect(
+        dead_code,
+        reason = "closed on drop strictly after `Request::slot` returns its bytes"
+    )]
+    released: oneshot::Sender<()>,
 }
 
 impl RequestTracker {
-    fn new(memory: Arc<Memory>) -> Self {
+    fn new(memory: Arc<Memory>, released: oneshot::Sender<()>) -> Self {
         // reason: tracks live SQL request guards so serving priority waits only while one exists.
         let _ = memory.active_requests.fetch_add(1, Ordering::AcqRel);
-        Self { memory }
+        Self { memory, released }
     }
 }
 
@@ -270,12 +275,15 @@ impl Request {
     }
 }
 
-/// Dropping the status receiver cancels the worker. Keep the request while serving a read.
+/// Dropping `status` terminates the worker. Keep `request` while serving a read; `released`
+/// resolves once both sides have dropped `request` and returned every pool byte.
 pub struct Call {
     /// The node's share of the slot.
     pub request: Arc<Request>,
-    /// The worker's raw exit or signal. Closed if the zygote died.
+    /// The worker's raw exit or signal. Closed if cancelled or if the zygote died.
     pub status: oneshot::Receiver<Ending>,
+    /// Resolves after the last [`Request`] drops and its reservation bytes return to the pool.
+    pub released: oneshot::Receiver<()>,
 }
 
 /// Requests from the node's Flight service and finalized head observer.
@@ -300,6 +308,12 @@ impl<K> Pool<K> {
     #[must_use]
     pub fn stack_bytes(&self) -> usize {
         self.memory.stack
+    }
+
+    /// Bytes currently free in the shared query memory pool.
+    #[must_use]
+    pub fn free_bytes(&self) -> usize {
+        self.memory.free()
     }
 
     /// Returns a serving-process handle sharing this pool's `query_memory` with strict priority.
@@ -467,7 +481,7 @@ impl<K: PartialEq> Pool<K> {
     }
 }
 
-/// Drive until the last pool handle is dropped.
+/// Drive until the last pool handle is dropped or `stop` becomes `true`.
 pub struct Supervisor<K> {
     requests: mpsc::Receiver<oneshot::Sender<Call>>,
     pending: Option<oneshot::Sender<Call>>,
@@ -477,6 +491,7 @@ pub struct Supervisor<K> {
     memory: Arc<Memory>,
     binary: Option<PathBuf>,
     preempt: mpsc::Receiver<PreemptRequest>,
+    stop: Option<watch::Receiver<bool>>,
 }
 
 /// Initial pool state once the first zygote has loaded and frozen.
@@ -686,6 +701,7 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
         memory: Arc::clone(&memory),
         binary: None,
         preempt: preempt_rx,
+        stop: None,
     };
     Ok((Pool { requests, key, memory }, supervisor))
 }
@@ -693,8 +709,8 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
 pub(crate) const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 
 enum Phase {
-    Starting,
-    Waiting,
+    Starting { released: oneshot::Receiver<()> },
+    Waiting { released: oneshot::Receiver<()> },
     Serving { send: oneshot::Sender<Ending>, admitted: u64 },
     Preempting { send: oneshot::Sender<Ending>, refusal: Refusal },
     Stopping,
@@ -712,11 +728,11 @@ struct Worker {
 
 impl Worker {
     const fn is_waiting(&self) -> bool {
-        matches!(self.state, Phase::Waiting)
+        matches!(self.state, Phase::Waiting { released: _ })
     }
 
     const fn is_pre_forked(&self) -> bool {
-        matches!(self.state, Phase::Starting | Phase::Waiting)
+        matches!(self.state, Phase::Starting { released: _ } | Phase::Waiting { released: _ })
     }
 }
 
@@ -1086,18 +1102,19 @@ impl Parent {
         let (grants_node, worker_grants) = UnixStream::pair()?;
         grants_node.set_nonblocking(true)?;
         let grants_node = net::UnixStream::from_std(grants_node)?;
+        let (released_tx, released_rx) = oneshot::channel();
         let request = Arc::new(Request {
             socket,
             grants: grants_node,
             slot: pages,
             permit,
-            tracker: RequestTracker::new(Arc::clone(&self.memory)),
+            tracker: RequestTracker::new(Arc::clone(&self.memory), released_tx),
         });
         let slot = u32::try_from(index).map_err(Error::other)?;
         pass(&self.pipe, slot, &[worker_calls.as_fd(), worker_grants.as_fd()]).await?;
         *entry = Some(Worker {
             request,
-            state: Phase::Starting,
+            state: Phase::Starting { released: released_rx },
             refusal: None,
             pending_up: None,
             grant_buf: [0_u8; shukuzo_allocator::MESSAGE_BYTES],
@@ -1129,8 +1146,12 @@ impl Parent {
         }
         let (sender, status) = oneshot::channel();
         let admitted = self.memory.next_admission();
-        worker.state = Phase::Serving { send: sender, admitted };
-        let call = Call { request: Arc::clone(&worker.request), status };
+        let Phase::Waiting { released } =
+            core::mem::replace(&mut worker.state, Phase::Serving { send: sender, admitted })
+        else {
+            return Err(Error::from(ErrorKind::InvalidData));
+        };
+        let call = Call { request: Arc::clone(&worker.request), status, released };
         // reason: losing the caller drops its receiver and cancels the slot.
         caller.send(call).unwrap_or(());
         Ok(None)
@@ -1140,8 +1161,12 @@ impl Parent {
         let index = usize::try_from(slot).map_err(Error::other)?;
         let entry = self.workers.get_mut(index).ok_or(ErrorKind::InvalidData)?;
         let worker = entry.as_mut().ok_or(ErrorKind::InvalidData)?;
-        if matches!(worker.state, Phase::Starting) {
-            worker.state = Phase::Waiting;
+        if matches!(worker.state, Phase::Starting { released: _ }) {
+            if let Phase::Starting { released } =
+                core::mem::replace(&mut worker.state, Phase::Stopping)
+            {
+                worker.state = Phase::Waiting { released };
+            }
             return Ok(None);
         }
         let status = ExitStatus::from_raw(self.pipe.read_i32_le().await?);
@@ -1161,14 +1186,17 @@ impl Parent {
                 };
                 (send, preempted, refusal)
             }
-            Phase::Starting | Phase::Waiting | Phase::Stopping => return Ok(None),
+            Phase::Starting { released: _ } | Phase::Waiting { released: _ } | Phase::Stopping => {
+                return Ok(None);
+            }
         };
+        drop(exited.request);
         // reason: a cancelled call has no receiver.
         send.send(Ending { status, refusal, preempted }).unwrap_or(());
         Ok(if !preempted && Abnormal::is_abnormal(status) { Some(status) } else { None })
     }
 
-    async fn preempt_youngest(&mut self, asked_bytes: usize) -> io::Result<PreemptOutcome> {
+    async fn preempt_youngest(&mut self, needed: usize) -> io::Result<PreemptOutcome> {
         let mut youngest: Option<(usize, u64, &mut Worker)> = None;
         for (index, entry) in self.workers.iter_mut().enumerate() {
             let Some(worker) = entry.as_mut() else { continue };
@@ -1181,10 +1209,10 @@ impl Parent {
         if let Some((index, _, worker)) = youngest {
             let base = self.memory.stack + self.memory.call;
             let refusal = Refusal {
-                asked_bytes,
-                limit_bytes: worker.request.slot.current_limit(base),
-                free_bytes: self.memory.free(),
-                query_memory: self.memory.budget,
+                held: worker.request.slot.current_limit(base),
+                needed,
+                free: self.memory.free(),
+                budget: self.memory.budget,
             };
             let Phase::Serving { send, admitted: _ } =
                 core::mem::replace(&mut worker.state, Phase::Stopping)
@@ -1393,11 +1421,27 @@ impl Started {
     }
 }
 
+async fn wait_stopped(stop: &mut Option<watch::Receiver<bool>>) {
+    match stop {
+        Some(stop) => match stop.wait_for(|stopped| *stopped).await {
+            Ok(_) | Err(_) => {}
+        },
+        None => future::pending().await,
+    }
+}
+
 impl<K> Supervisor<K> {
     /// Launch zygotes from `binary` instead of the current executable.
     #[must_use]
     pub fn with_binary(mut self, binary: PathBuf) -> Self {
         self.binary = Some(binary);
+        self
+    }
+
+    /// Stop supervising cleanly when `stop` becomes `true` without respawning or logging exits.
+    #[must_use]
+    pub fn with_stop(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
@@ -1418,6 +1462,10 @@ impl<K> Supervisor<K> {
         Ok((started, Running { supervisor: self, parent }))
     }
 
+    fn is_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| *stop.borrow())
+    }
+
     async fn handle_preempt(
         parent: &mut Parent,
         retiring_preempt: &mut Option<mpsc::Sender<PreemptRequest>>,
@@ -1433,6 +1481,31 @@ impl<K> Supervisor<K> {
         Ok(())
     }
 
+    fn can_fork(&self, parent: &Parent, pages: usize) -> bool {
+        count_pre_forked(&parent.workers) < self.pre_fork
+            && self.memory.free() >= pages + parent.slot_cost
+    }
+
+    async fn try_admit_pending(
+        pending: &mut Option<oneshot::Sender<Call>>,
+        memory: &Arc<Memory>,
+        parent: &mut Parent,
+    ) -> io::Result<bool> {
+        let free = parent
+            .workers
+            .iter()
+            .position(|worker| worker.as_ref().is_some_and(Worker::is_waiting));
+        if pending.is_some()
+            && let Some(index) = free
+            && let Reserve::Taken(guard) = memory.try_reserve(parent.slot_cost)
+        {
+            let caller = pending.take().ok_or(ErrorKind::InvalidData)?;
+            *pending = parent.admit(index, caller, guard).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn serve<W: Write + Send>(
         &mut self,
         permits: &Arc<Semaphore>,
@@ -1444,6 +1517,9 @@ impl<K> Supervisor<K> {
     ) -> io::Result<bool> {
         // Bound: consume one event per pass until shutdown, replacement or a new declaration.
         loop {
+            if self.is_stopped() {
+                return Ok(false);
+            }
             // A request after publication belongs to the new generation.
             let changed = matches!(self.key.has_changed(), Ok(true));
             if changed && retiring.is_empty() {
@@ -1452,10 +1528,6 @@ impl<K> Supervisor<K> {
             if self.pending.as_ref().is_some_and(oneshot::Sender::is_closed) {
                 self.pending = None;
             }
-            let free = parent
-                .workers
-                .iter()
-                .position(|worker| worker.as_ref().is_some_and(Worker::is_waiting));
             let notified = self.memory.freed.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
@@ -1463,22 +1535,15 @@ impl<K> Supervisor<K> {
                 parent.flush_pending_ups().await?;
             }
             let open = !changed && self.memory.serving_waiters() == 0;
-            if open
-                && self.pending.is_some()
-                && let Some(index) = free
-                && let Reserve::Taken(guard) = self.memory.try_reserve(parent.slot_cost)
-            {
-                let caller = self.pending.take().ok_or(ErrorKind::InvalidData)?;
-                self.pending = parent.admit(index, caller, guard).await?;
+            if open && Self::try_admit_pending(&mut self.pending, &self.memory, parent).await? {
                 continue;
             }
-            let pre_forked = count_pre_forked(&parent.workers);
             // Leave room to admit one waiting worker even at the minimum budget.
             let pages = parent.image / PAGE_ENTRIES;
-            let can_fork = open
-                && pre_forked < self.pre_fork
-                && self.memory.free() >= pages + parent.slot_cost;
+            let can_fork = open && self.can_fork(parent, pages);
             tokio::select! {
+                biased;
+                () = wait_stopped(&mut self.stop) => return Ok(false),
                 Some(request) = self.preempt.recv() => {
                     Self::handle_preempt(parent, retiring_preempt, request).await?;
                 }
@@ -1560,8 +1625,14 @@ impl<K> Running<K> {
                 }
                 Err(error) => {
                     let status = parent.finish().await?;
+                    if self.supervisor.is_stopped() {
+                        return Ok(());
+                    }
                     writeln!(output, "query zygote stopped ({status}): {error}")?;
                 }
+            }
+            if self.supervisor.is_stopped() {
+                return Ok(());
             }
             let declaration = load(&self.supervisor.key.borrow_and_update())?;
             let start = Parent::start(
@@ -1574,6 +1645,8 @@ impl<K> Running<K> {
             // Bound: handles preemption messages until the single `Parent::start` future finishes.
             loop {
                 tokio::select! {
+                    biased;
+                    () = wait_stopped(&mut self.supervisor.stop) => return Ok(()),
                     started = &mut start => {
                         parent = started?;
                         break;

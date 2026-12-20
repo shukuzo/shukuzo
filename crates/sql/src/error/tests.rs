@@ -250,3 +250,18 @@ fn external_errors_share_the_nesting_limit() {
     assert_eq!(refused.code(), tonic::Code::Internal);
     assert_eq!(refused.message(), "the error chain exceeds 64 levels");
 }
+
+#[test]
+fn own_defects_omit_datafusion_bug_footer() {
+    let failure = error::defect("statement socket closed");
+    let raw = format!("{failure}");
+    assert!(!raw.contains("DataFusion"), "{raw}");
+    assert!(!raw.contains("bug report"), "{raw}");
+    assert!(raw.contains("statement socket closed"), "{raw}");
+    let status = tonic::Status::from(error::wording(&failure));
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(
+        status.message(),
+        "the node failed on this statement: statement socket closed. This is a defect of the node."
+    );
+}

@@ -476,10 +476,10 @@ fn burst_64_threads_and_preempt_youngest_sql() {
             let refusal = young_ending
                 .refusal
                 .expect("preempted SQL statement must carry 4-figure Refusal ledger");
-            assert_eq!(refusal.query_memory, crate::BUDGET.query_memory);
-            assert!(refusal.asked_bytes > 0);
-            assert!(refusal.limit_bytes > 0);
-            assert!(refusal.free_bytes < refusal.query_memory);
+            assert_eq!(refusal.budget, crate::BUDGET.query_memory);
+            assert!(refusal.needed > 0);
+            assert!(refusal.held > 0);
+            assert!(refusal.free < refusal.budget);
             drop(sql_young.request);
 
             let (peak_data, peak_soft, final_soft) =

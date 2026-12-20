@@ -293,7 +293,7 @@ impl ExecutionPlan for Scan {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if !children.is_empty() {
-            return Err(DataFusionError::Internal(String::from("Blocks has no inputs")));
+            return Err(crate::error::defect("Blocks has no inputs"));
         }
         Ok(self)
     }
@@ -354,7 +354,7 @@ impl ExecutionPlan for Scan {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
-            return Err(DataFusionError::Internal(String::from("Blocks has one partition")));
+            return Err(crate::error::defect("Blocks has one partition"));
         }
         Ok(datafusion::physical_plan::coop::make_cooperative(self.source.execute(
             context,

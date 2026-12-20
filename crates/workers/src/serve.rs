@@ -359,6 +359,7 @@ fn isolate_and_arm(parent: Pid, grants: UnixStream) -> io::Result<()> {
 /// allocator hooks, and invokes `serve` with a [`Ready`] handle to signal once setup succeeds.
 #[cfg(target_os = "linux")]
 pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
+    zygote::ignore_stop_signals()?;
     zygote::close_inherited()?;
     let mut bootstrap = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
     stdio::dup2_stdin(File::open("/dev/null")?)?;
@@ -492,12 +493,13 @@ async fn handle_grant_message(
     let answer = match op {
         shukuzo_allocator::OP_UP => {
             tokio::select! {
-                granted = hold.up(first, second) => Some(granted),
-                status = child.wait() => return Ok(GrantStep::Done(DriveOutcome::Exited(status?))),
+                biased;
                 () = wait_stopped(stop) => {
                     stop_child(child).await;
                     return Ok(GrantStep::Done(DriveOutcome::Stopped));
                 }
+                granted = hold.up(first, second) => Some(granted),
+                status = child.wait() => return Ok(GrantStep::Done(DriveOutcome::Exited(status?))),
             }
         }
         shukuzo_allocator::OP_DOWN => hold.down(first).ok(),
@@ -585,6 +587,7 @@ async fn drive_generation<F: FnMut(BoundaryEnds)>(
         };
         let waiting_ready = matches!(spawned.startup, Readiness::Waiting(_));
         tokio::select! {
+            biased;
             () = wait_stopped(stop) => {
                 stop_child(&mut spawned.child).await;
                 return Ok(DriveOutcome::Stopped);
@@ -824,6 +827,9 @@ pub async fn supervise<F: FnMut(BoundaryEnds), W: Write + Send>(
         match outcome {
             DriveOutcome::Stopped => return Ok(()),
             DriveOutcome::Exited(status) => {
+                if *stop.borrow() {
+                    return Ok(());
+                }
                 // reason: a closed log stream must not abort serving-child supervision.
                 writeln!(
                     output,

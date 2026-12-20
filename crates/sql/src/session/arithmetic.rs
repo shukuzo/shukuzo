@@ -380,7 +380,7 @@ impl ScalarUDFImpl for Kernel {
     // A kernel names its column as the operator it replaces does.
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
         let [left, right] = args else {
-            return Err(DataFusionError::Internal(String::from("an operator has two operands")));
+            return Err(crate::error::defect("an operator has two operands"));
         };
         Ok(format!("{} {} {}", left.schema_name(), self.op, right.schema_name()))
     }
@@ -425,7 +425,7 @@ impl Operand {
 
 fn calculate(op: Operator, arguments: &[ColumnarValue]) -> Result<ColumnarValue> {
     let [left, right] = arguments else {
-        return Err(DataFusionError::Internal(String::from("integer arithmetic has two operands")));
+        return Err(crate::error::defect("integer arithmetic has two operands"));
     };
     let left = Operand::read(left)?;
     let right = Operand::read(right)?;

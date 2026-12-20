@@ -303,7 +303,7 @@ pub(crate) fn projected(
         Arc::new(move |arguments| {
             let arrays = ColumnarValue::values_to_arrays(arguments)?;
             let [blocks] = arrays.as_slice() else {
-                return Err(DataFusionError::Internal(String::from("slot_start takes one block")));
+                return Err(error::defect("slot_start takes one block"));
             };
             let numbers = blocks.as_primitive::<UInt32Type>();
             let times = gather(&client, numbers.len(), numbers.iter(), &mut Charge::default())?;

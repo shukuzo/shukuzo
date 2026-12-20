@@ -311,13 +311,19 @@ fn node_starts_and_stops() {
         let (status, last) = ended(running, &lines, SERVICE_STOP);
         assert!(status.success(), "{status}: {last:#?}");
         no_error(&last);
+        for forbidden in ["respawning", "query zygote stopped", "DataFusion"] {
+            assert!(
+                !last.iter().any(|line| line.contains(forbidden)),
+                "unexpected shutdown line containing {forbidden:?}: {last:#?}"
+            );
+        }
         let stopping = last.iter().position(|line| line.ends_with(" Stopping on SIGTERM"));
         let stopped = last
             .iter()
             .position(|line| line.contains(" Stopped after ") && line.ends_with(", store at #0"));
         assert!(
-            matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopping < stopped),
-            "{last:#?}"
+            matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopped == stopping + 1 && last.len() == stopped + 1),
+            "expected only Stopping and Stopped on SIGTERM: {last:#?}"
         );
     }
 }
@@ -766,4 +772,72 @@ fn listening(id: u32) -> Vec<u16> {
         }
     }
     ports
+}
+
+#[cfg(target_os = "linux")]
+fn descendants(root: u32) -> Vec<u32> {
+    let mut children: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for entry in fs::read_dir("/proc").unwrap() {
+        let Some(pid) =
+            entry.unwrap().file_name().to_str().and_then(|text| text.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some((_, rest)) = stat.rsplit_once(") ") else { continue };
+        let Some(ppid) = rest.split_whitespace().nth(1).and_then(|text| text.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(next) = children.get(&parent) {
+            for &child in next {
+                found.push(child);
+                queue.push_back(child);
+            }
+        }
+    }
+    found
+}
+
+/// Simulates systemd `KillMode=control-group`: every child (serving child, query zygote, and
+/// pre-forked workers) receives `SIGTERM` alongside the node itself, yet shutdown prints only
+/// `Stopping on SIGTERM` and `Stopped after ...` with no respawn or zygote error lines.
+#[cfg(target_os = "linux")]
+#[test]
+fn group_sigterm_prints_only_stopping_and_stopped() {
+    let (_directory, chain, base) = generated_chain();
+    let (running, lines) = binary::node(&chain, &base);
+    let _ = binary::announced(&lines);
+    let root = running.0.as_ref().unwrap().id();
+    let children = descendants(root);
+    assert!(
+        children.len() >= 2,
+        "expected serving child and query zygote under {root}: {children:?}"
+    );
+    for pid in children {
+        let _ = Command::new("/bin/kill").args(["-TERM", &pid.to_string()]).status();
+    }
+    signal(&running, &["-TERM"]);
+    let (status, last) = ended(running, &lines, SERVICE_STOP);
+    assert!(status.success(), "{status}: {last:#?}");
+    no_error(&last);
+    for forbidden in ["respawning", "query zygote stopped", "DataFusion"] {
+        assert!(
+            !last.iter().any(|line| line.contains(forbidden)),
+            "unexpected shutdown line containing {forbidden:?}: {last:#?}"
+        );
+    }
+    let stopping = last.iter().position(|line| line.ends_with(" Stopping on SIGTERM"));
+    let stopped = last
+        .iter()
+        .position(|line| line.contains(" Stopped after ") && line.ends_with(", store at #0"));
+    assert!(
+        matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopped == stopping + 1 && last.len() == stopped + 1),
+        "expected only Stopping and Stopped after group SIGTERM: {last:#?}"
+    );
 }

@@ -960,8 +960,8 @@ async fn memo_cross_rpc_single_flight() {
     )
     .unwrap();
     let hash = store.chain().genesis_hash();
-    let state = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"state_call", "params":["Core_version", "0x00", hash]}).to_string();
-    let archive = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"archive_v1_call", "params":[hash,"Core_version","0x00"]}).to_string();
+    let state = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"state_call", "params":["Core_version", "0x", hash]}).to_string();
+    let archive = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"archive_v1_call", "params":[hash,"Core_version","0x"]}).to_string();
     let held =
         wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
             .await
@@ -1037,6 +1037,80 @@ async fn memo_cross_rpc_single_flight() {
     drop(served);
     drop(sdk);
     drop(tasks);
+}
+
+/// Metadata and version `state_call` requests execute in the worker and must acquire both the
+/// serving pool and runtime-slot permits rather than bypassing the memo.
+#[tokio::test(start_paused = true)]
+async fn metadata_and_version_state_calls_respect_permits() {
+    let (_directory, store, client) = runtime_client();
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let runtime = Arc::new(tokio::sync::Semaphore::new(1));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(
+        64 << 20,
+        Arc::clone(&pool),
+        Arc::clone(&runtime),
+        shukuzo_store::SeedableRandomState::fixed(),
+    ));
+    let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
+    let served = crate::rpc::state_metadata_module(remote.calls(Arc::clone(&memo))).unwrap();
+    let hash = store.chain().genesis_hash();
+    let requests = [
+        ("Core_version", "0x"),
+        ("Metadata_metadata", "0x"),
+        ("Metadata_metadata_versions", "0x"),
+        ("Metadata_metadata_at_version", "0x01000080"),
+    ]
+    .map(|(method, data)| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "state_call",
+            "params": [method, data, hash]
+        })
+        .to_string()
+    });
+    for semaphore in [&runtime, &pool] {
+        let held =
+            wait::completed("the test holds the permit", Arc::clone(semaphore).acquire_owned())
+                .await
+                .unwrap();
+        for request in &requests {
+            let reply: serde_json::Value = serde_json::from_str(
+                &wait::completed(
+                    "state_call refuses while permits are held",
+                    served.raw_json_request(request, 1),
+                )
+                .await
+                .unwrap()
+                .0,
+            )
+            .unwrap();
+            assert_eq!(reply["error"]["code"], -32009, "{request}: {reply}");
+        }
+        drop(held);
+    }
+    assert_eq!(memo.executions(), 0);
+    let first: serde_json::Value = serde_json::from_str(
+        &wait::completed("Core_version executes", served.raw_json_request(&requests[0], 1))
+            .await
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert!(first.get("result").is_some(), "{first}");
+    let held_runtime =
+        wait::completed("the test holds the runtime slot", Arc::clone(&runtime).acquire_owned())
+            .await
+            .unwrap();
+    let second: serde_json::Value = serde_json::from_str(
+        &wait::completed("memoized Core_version answers", served.raw_json_request(&requests[0], 1))
+            .await
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(second["result"], first["result"]);
+    assert_eq!(memo.executions(), 1);
+    drop(held_runtime);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1799,8 +1873,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     let mut expected = BTreeMap::new();
     let mut requests = Vec::new();
     for (id, method, params) in [
-        // Empty input selects the code-only answer and needs no serving permit.
-        (1_u64, "state_call", serde_json::json!(["Core_version", "0x00", hash])),
+        (1_u64, "state_call", serde_json::json!(["Core_version", "0x", hash])),
         (2, "state_getKeysPaged", serde_json::json!(["0x", 100, "0x", hash])),
         (3, "state_getKeysPaged", serde_json::json!(["0x3a", 100, "0x3a", hash])),
     ] {

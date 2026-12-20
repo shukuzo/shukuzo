@@ -178,14 +178,12 @@ impl Failure {
             Self::Limit => DataFusionError::ResourcesExhausted(format!(
                 "node call memory exceeds {CALL_BYTES} bytes"
             )),
-            Self::Malformed => DataFusionError::Internal(String::from("malformed statement frame")),
-            Self::Closed => DataFusionError::Internal(String::from("statement socket closed")),
+            Self::Malformed => crate::error::defect("malformed statement frame"),
+            Self::Closed => crate::error::defect("statement socket closed"),
             Self::Oversized => DataFusionError::ResourcesExhausted(format!(
                 "statement request exceeds {MAX_REQUEST_BYTES} bytes"
             )),
-            Self::InvalidHandle => {
-                DataFusionError::Internal(String::from("invalid statement handle"))
-            }
+            Self::InvalidHandle => crate::error::defect("invalid statement handle"),
             Self::Status { code, message } => {
                 DataFusionError::External(Box::new(Status::new(Code::from_i32(code), message)))
             }

@@ -272,9 +272,7 @@ fn compile_storage(
                     columns.push(StorageColumn::Value);
                 }
                 _ => {
-                    return Err(DataFusionError::Internal(format!(
-                        "unexpected storage column {name}"
-                    )));
+                    return Err(error::defect(&format!("unexpected storage column {name}")));
                 }
             }
         }
@@ -940,9 +938,7 @@ impl DeclaredBodyProjection {
             "value" | "encoded" => bytes::binary(slice.iter().map(|row| row.bytes), window)
                 .map_err(error::external("history"))?,
             other => {
-                return Err(DataFusionError::Internal(format!(
-                    "unexpected extrinsic column {other}"
-                )));
+                return Err(error::defect(&format!("unexpected extrinsic column {other}")));
             }
         })
     }
@@ -1301,7 +1297,7 @@ fn raw_batch(
                 });
                 bytes::binary(values, charge).map_err(error::external("history"))?
             }
-            name => return Err(DataFusionError::Internal(format!("unexpected raw field {name}"))),
+            name => return Err(error::defect(&format!("unexpected raw field {name}"))),
         };
         columns.push(column);
     }

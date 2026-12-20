@@ -164,6 +164,17 @@ fn install_stack_handler() -> io::Result<Box<[u8]>> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn ignore_stop_signals() -> io::Result<()> {
+    for signum in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: `SIG_IGN` is a valid signal disposition requiring no handler pointer.
+        if unsafe { libc::signal(signum, libc::SIG_IGN) } == libc::SIG_ERR {
+            return Err(Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn apply_rlimit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
     let current = Some(u64::try_from(soft).map_err(Error::other)?);
     let maximum = Some(u64::try_from(hard).map_err(Error::other)?);
@@ -391,7 +402,14 @@ impl Children {
                 continue;
             }
             let (slot, command) = match control::receive(&self.node) {
-                Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return Ok(());
+                }
                 command => command?,
             };
             let index = usize::try_from(slot).map_err(Error::other)?;
@@ -431,12 +449,19 @@ pub fn run<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
     serve: fn(T, UnixStream) -> Result<(), E>,
 ) -> io::Result<()> {
+    ignore_stop_signals()?;
     close_inherited()?;
     let mut node = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
     stdio::dup2_stdin(File::open("/dev/null")?)?;
-    let (count, Command::Pair { calls: declaration_socket, grants }) = control::receive(&node)?
-    else {
-        return Err(Error::from(ErrorKind::InvalidData));
+    let (count, declaration_socket, grants) = match control::receive(&node) {
+        Ok((count, Command::Pair { calls, grants })) => (count, calls, grants),
+        Ok((_, Command::Kill)) => return Err(Error::from(ErrorKind::InvalidData)),
+        Err(error)
+            if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     };
     let (declaration, altstack) = declare(load, declaration_socket, grants)?;
     let (exits, write) = UnixStream::pair()?;

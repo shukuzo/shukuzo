@@ -221,9 +221,9 @@ impl TableProvider for CatalogScan {
     where
         Self: 'async_trait,
     {
-        Box::pin(core::future::ready(Err(DataFusionError::Internal(String::from(
+        Box::pin(core::future::ready(Err(error::defect(
             "catalog scan reached physical planning without materialization",
-        )))))
+        ))))
     }
 }
 
@@ -236,15 +236,10 @@ pub(crate) struct TableFunction {
 impl TableFunctionImpl for TableFunction {
     fn call_with_args(&self, args: TableFunctionArgs<'_, '_>) -> Result<Arc<dyn TableProvider>> {
         let Some(state) = args.session().as_any().downcast_ref::<SessionState>() else {
-            return Err(DataFusionError::Internal(String::from(
-                "table function requires a session state",
-            )));
+            return Err(error::defect("table function requires a session state"));
         };
         let Some(statement) = state.config().get_extension::<Statement>() else {
-            return Err(DataFusionError::Internal(format!(
-                "{} called outside statement planning",
-                self.name
-            )));
+            return Err(error::defect(&format!("{} called outside statement planning", self.name)));
         };
         let last = statement.client.open().head.number;
         let [Expr::Literal(value, _)] = args.exprs() else {
@@ -390,9 +385,7 @@ impl PalletSchema {
             }
         };
         let Some(statement) = self.versions.statement() else {
-            return Err(DataFusionError::Internal(String::from(
-                "catalogue has no bound statement",
-            )));
+            return Err(error::defect("catalogue has no bound statement"));
         };
         let client = &statement.client;
         let (_, [execution, _]) = client.open().declaration_key;

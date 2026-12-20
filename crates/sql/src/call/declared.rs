@@ -297,7 +297,7 @@ fn absent(
 fn spec_at(client: &Client, block: u32) -> Result<u32> {
     let Some(run) = client.post_state_runtime(block).map_err(error::remote("call declarations"))?
     else {
-        return Err(DataFusionError::Internal(format!("no runtime selected at block {block}")));
+        return Err(error::defect(&format!("no runtime selected at block {block}")));
     };
     Ok(run.spec)
 }

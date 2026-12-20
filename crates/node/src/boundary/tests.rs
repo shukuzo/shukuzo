@@ -491,10 +491,10 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
             &FlightEnding {
                 exit: FlightExit::Preempted,
                 refusal: Some(WireRefusal {
-                    asked_bytes: 64 << 20,
-                    limit_bytes: 128 << 20,
-                    free_bytes: 16 << 20,
-                    query_memory: 1 << 30,
+                    held: 128 << 20,
+                    needed: 64 << 20,
+                    free: 16 << 20,
+                    budget: 1 << 30,
                 }),
             },
         )
@@ -574,7 +574,7 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
     assert_eq!(&buffer, b"flight");
     let ending = lease.finish().unwrap();
     assert_eq!(ending.exit, FlightExit::Preempted);
-    assert_eq!(ending.refusal.unwrap().asked_bytes, 64 << 20);
+    assert_eq!(ending.refusal.unwrap().needed, 64 << 20);
 
     // FlightExec call 4: drop cancels without blocking; call 5 drains Reply 2 and reuses socket cleanly.
     let drop_lease = client

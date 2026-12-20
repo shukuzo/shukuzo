@@ -1186,26 +1186,23 @@ pub struct FlightExecReply {
 /// Wire mirror of `shukuzo_workers::pool::Refusal` carrying the four ledger figures at first refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct WireRefusal {
-    /// Additional writable memory bytes the worker needed above its current limit.
-    pub asked_bytes: u64,
-    /// Writable memory limit the statement had reached.
-    pub limit_bytes: u64,
+    /// Writable memory bytes the statement had reached.
+    pub held: u64,
+    /// Additional writable memory bytes needed above the current grant.
+    pub needed: u64,
     /// Query memory free in the pool at that moment.
-    pub free_bytes: u64,
+    pub free: u64,
     /// Total query budget.
-    pub query_memory: u64,
+    pub budget: u64,
 }
 
 impl From<shukuzo_workers::pool::Refusal> for WireRefusal {
     fn from(refusal: shukuzo_workers::pool::Refusal) -> Self {
         Self {
-            asked_bytes: u64::try_from(refusal.asked_bytes)
-                .expect("refusal asked bytes fit in u64"),
-            limit_bytes: u64::try_from(refusal.limit_bytes)
-                .expect("refusal limit bytes fit in u64"),
-            free_bytes: u64::try_from(refusal.free_bytes).expect("refusal free bytes fit in u64"),
-            query_memory: u64::try_from(refusal.query_memory)
-                .expect("refusal query memory fits in u64"),
+            held: u64::try_from(refusal.held).expect("refusal held bytes fit in u64"),
+            needed: u64::try_from(refusal.needed).expect("refusal needed bytes fit in u64"),
+            free: u64::try_from(refusal.free).expect("refusal free bytes fit in u64"),
+            budget: u64::try_from(refusal.budget).expect("refusal budget fits in u64"),
         }
     }
 }

@@ -8,7 +8,7 @@ use datafusion::catalog::{
     MemorySchemaProvider, SchemaProvider as _, Session, TableProvider,
 };
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, DataFusionError, Result, TableReference};
+use datafusion::common::{DFSchema, Result, TableReference};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::{
     Expr, LogicalPlan, Operator, TableProviderFilterPushDown, TableType,
@@ -123,9 +123,7 @@ impl TableProvider for Columns {
         }
         let provider = InformationSchemaProvider::new(Arc::new(catalogs));
         let Some(columns) = provider.table("columns").await? else {
-            return Err(DataFusionError::Internal(String::from(
-                "information_schema.columns is unavailable",
-            )));
+            return Err(crate::error::defect("information_schema.columns is unavailable"));
         };
         columns.scan(state, projection, &[], limit).await
     }

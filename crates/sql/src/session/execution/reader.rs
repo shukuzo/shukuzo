@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
@@ -169,9 +169,7 @@ impl ExecutionPlan for Reader {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if !children.is_empty() {
-            return Err(DataFusionError::Internal(String::from(
-                "a streaming reader has no inputs",
-            )));
+            return Err(crate::error::defect("a streaming reader has no inputs"));
         }
         Ok(self)
     }
@@ -223,7 +221,7 @@ impl ExecutionPlan for Reader {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
-            return Err(DataFusionError::Internal(format!("{} has one partition", self.name())));
+            return Err(crate::error::defect(&format!("{} has one partition", self.name())));
         }
         let stream = match &self.source {
             Source::Fixed { relation: _, input } => coop::make_cooperative(input.execute(context)),

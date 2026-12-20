@@ -82,6 +82,47 @@ fn failure_to_wire_error(error: Failure) -> WireError {
     }
 }
 
+async fn release_call(call: pool::Call) {
+    drop((call.status, call.request));
+    // reason: `released` closes when the last `Request` drops and never carries a value.
+    call.released.await.unwrap_or(());
+}
+
+async fn finish_flight_call(
+    call: pool::Call,
+    serve_done: tokio::task::JoinHandle<()>,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<FlightEnding, WireError> {
+    let abort_guard = AbortOnDrop(serve_done.abort_handle());
+    let mut status = call.status;
+    tokio::select! {
+        biased;
+        _ = cancel_rx => {
+            drop(status);
+            abort_guard.0.abort();
+            // reason: wait for the cancelled bridge task to drop its request clone.
+            serve_done.await.unwrap_or(());
+            drop(call.request);
+            // reason: `released` closes when the last `Request` drops after reap.
+            call.released.await.unwrap_or(());
+            Err(WireError::FlightCancelled)
+        }
+        outcome = &mut status => {
+            let result = match outcome {
+                Ok(ending) => Ok(service::map_worker_ending(&ending)),
+                Err(_) => Ok(FlightEnding { exit: FlightExit::Stopped, refusal: None }),
+            };
+            // reason: wait for any final `AnswerFrame` to flush before closing the
+            // bridge socket and sending Reply 2.
+            serve_done.await.unwrap_or(());
+            drop(call.request);
+            // reason: `released` closes when the last `Request` drops after reap.
+            call.released.await.unwrap_or(());
+            result
+        }
+    }
+}
+
 /// Builds the node-side [`FlightAdmitter`] bridging `FlightExec` leases onto `pool` and
 /// `shukuzo_sql::boundary::serve_flight_call` on `blocking`.
 pub fn admitter(
@@ -90,31 +131,55 @@ pub fn admitter(
     reads: ReadGate,
     blocking: tokio::runtime::Handle,
 ) -> FlightAdmitter {
-    Arc::new(move |requested| {
+    Arc::new(move |requested, mut cancel_rx| {
         let store = Arc::clone(&store);
         let pool = pool.clone();
         let reads = reads.clone();
         let blocking = blocking.clone();
         Box::pin(async move {
-            let Some(call) = pool.acquire().await else {
-                return Err(WireError::Blockchain(WireBlockchainError::Backend(String::from(
-                    "query worker pool is closed",
-                ))));
-            };
-            let forms =
-                shukuzo_sql::boundary::forms_for(&store, &call.request, pool::Request::socket);
-            let publication = blocking
-                .spawn_blocking(move || {
-                    Publication::capture(store.read_view(), requested.as_ref(), forms, reads)
-                })
-                .await
-                .map_err(|error| WireError::Internal(format!("capture publication: {error}")))?
-                .map_err(failure_to_wire_error)?;
-            let Some(publication) = publication else { return Err(WireError::EmptyPublication) };
-            let head = publication.head();
             let (server_stream, client_stream) = UnixStream::pair().map_err(|error| {
                 WireError::Internal(format!("create flight socketpair: {error}"))
             })?;
+            let call = tokio::select! {
+                biased;
+                acquired = pool.acquire() => match acquired {
+                    Some(call) => call,
+                    None => {
+                        return Err(WireError::Blockchain(WireBlockchainError::Backend(
+                            String::from("query worker pool is closed"),
+                        )));
+                    }
+                },
+                _ = &mut cancel_rx => return Err(WireError::FlightCancelled),
+            };
+            let forms =
+                shukuzo_sql::boundary::forms_for(&store, &call.request, pool::Request::socket);
+            let capture = blocking.spawn_blocking(move || {
+                Publication::capture(store.read_view(), requested.as_ref(), forms, reads)
+            });
+            let publication = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    release_call(call).await;
+                    return Err(WireError::FlightCancelled);
+                }
+                captured = capture => match captured {
+                    Ok(Ok(Some(publication))) => publication,
+                    Ok(Ok(None)) => {
+                        release_call(call).await;
+                        return Err(WireError::EmptyPublication);
+                    }
+                    Ok(Err(error)) => {
+                        release_call(call).await;
+                        return Err(failure_to_wire_error(error));
+                    }
+                    Err(error) => {
+                        release_call(call).await;
+                        return Err(WireError::Internal(format!("capture publication: {error}")));
+                    }
+                },
+            };
+            let head = publication.head();
             let worker_socket = Arc::clone(&call.request);
             let serve_done = tokio::spawn(async move {
                 let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
@@ -126,19 +191,7 @@ pub fn admitter(
                 )
                 .await;
             });
-            let abort_guard = AbortOnDrop(serve_done.abort_handle());
-            let ending = Box::pin(async move {
-                let _request_guard = call.request;
-                let _abort_guard = abort_guard;
-                let result = match call.status.await {
-                    Ok(ending) => Ok(service::map_worker_ending(&ending)),
-                    Err(_) => Ok(FlightEnding { exit: FlightExit::Stopped, refusal: None }),
-                };
-                // reason: wait for any final `AnswerFrame` to flush before closing the bridge
-                // socket and sending Reply 2; cancellation drops `_abort_guard` to abort it.
-                serve_done.await.unwrap_or(());
-                result
-            });
+            let ending = Box::pin(finish_flight_call(call, serve_done, cancel_rx));
             Ok(AdmittedFlight { head, worker: OwnedFd::from(client_stream), ending })
         })
     })
@@ -269,10 +322,10 @@ fn boundary_error_status(error: BoundaryError) -> Status {
 
 fn wire_refusal(refusal: &WireRefusal) -> Refusal {
     Refusal {
-        asked_bytes: usize::try_from(refusal.asked_bytes).expect("asked bytes fit usize"),
-        limit_bytes: usize::try_from(refusal.limit_bytes).expect("limit bytes fit usize"),
-        free_bytes: usize::try_from(refusal.free_bytes).expect("free bytes fit usize"),
-        query_memory: usize::try_from(refusal.query_memory).expect("query memory fits usize"),
+        held: usize::try_from(refusal.held).expect("held bytes fit usize"),
+        needed: usize::try_from(refusal.needed).expect("needed bytes fit usize"),
+        free: usize::try_from(refusal.free).expect("free bytes fit usize"),
+        budget: usize::try_from(refusal.budget).expect("budget bytes fit usize"),
     }
 }
 
@@ -393,7 +446,7 @@ enum StreamEvent {
 }
 
 enum StreamOutcome {
-    Done,
+    Done(Terminal),
     Cancelled,
     Eof,
     Failed(Failure),
@@ -425,11 +478,7 @@ fn stream_worker_frames(
                 }
                 Err(error) => return StreamOutcome::Failed(error),
             },
-            Ok(Some(AnswerFrame::End(terminal))) => {
-                // reason: the receiver may have dropped right as the final frame arrived.
-                tx.blocking_send(StreamEvent::End(terminal)).unwrap_or(());
-                return StreamOutcome::Done;
-            }
+            Ok(Some(AnswerFrame::End(terminal))) => return StreamOutcome::Done(terminal),
             Ok(None) => return StreamOutcome::Eof,
             Err(error) => return StreamOutcome::Failed(error),
         }
@@ -465,12 +514,13 @@ fn run_stream_blocking(
         }
     };
     match stream_worker_frames(worker, task, tx, ready) {
-        StreamOutcome::Done => {
-            if let Err(error) = lease.finish() {
-                let cause: &dyn core::error::Error = &error;
-                tracing::debug!(error = cause, "Flight lease finish Reply 2 failed");
+        StreamOutcome::Done(terminal) => match lease.finish() {
+            Ok(_) => {
+                // reason: the receiver may have dropped right as the final frame arrived.
+                tx.blocking_send(StreamEvent::End(terminal)).unwrap_or(());
             }
-        }
+            Err(error) => send_stream_failure(tx, boundary_error_status(error)),
+        },
         StreamOutcome::Cancelled => cancel_lease(lease),
         StreamOutcome::Eof => {
             send_stream_failure(tx, finish_after_eof_status(lease, stack_bytes, metrics));
@@ -1365,10 +1415,10 @@ mod tests {
                 &FlightEnding {
                     exit: FlightExit::Preempted,
                     refusal: Some(WireRefusal {
-                        asked_bytes: 128 << 20,
-                        limit_bytes: 256 << 20,
-                        free_bytes: 32 << 20,
-                        query_memory: 1 << 30,
+                        held: 256 << 20,
+                        needed: 128 << 20,
+                        free: 32 << 20,
+                        budget: 1 << 30,
                     }),
                 },
             )
@@ -1874,7 +1924,8 @@ mod tests {
             shukuzo_sql::boundary::ReadGate::new(cpus),
             tokio::runtime::Handle::current(),
         );
-        let error = match admit(None).await {
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let error = match admit(None, cancel_rx).await {
             Ok(_) => panic!("closed pool must not admit a statement"),
             Err(error) => error,
         };

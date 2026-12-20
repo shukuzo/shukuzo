@@ -738,19 +738,19 @@ pub(crate) fn check_small_6g() {
             let Some(refusal) = exhausted.refusal else {
                 panic!("exact-need 40 MiB block must carry refusal figures: {exhausted:?}");
             };
-            assert_eq!(refusal.query_memory, limits.query_memory);
+            assert_eq!(refusal.budget, limits.query_memory);
             // Mapping the 40 MiB block raises count by 40 MiB and reserve by 10 MiB, so the
             // refused follow-up ask is ~48 MiB (versus 2 MiB if stopped before the block),
-            // while free_bytes < 42 MiB proves the 84 MiB head grant could not fit.
+            // while free < 42 MiB proves the 84 MiB head grant could not fit.
             assert!(
-                refusal.asked_bytes >= (40 << 20),
-                "asked {} below 40 MiB block; walker stopped before mapping it: {refusal:?}",
-                refusal.asked_bytes
+                refusal.needed >= (40 << 20),
+                "needed {} below 40 MiB block; walker stopped before mapping it: {refusal:?}",
+                refusal.needed
             );
             assert!(
-                refusal.free_bytes < (42 << 20),
-                "free_bytes {} was not below the 42 MiB exact-need threshold: {refusal:?}",
-                refusal.free_bytes
+                refusal.free < (42 << 20),
+                "free {} was not below the 42 MiB exact-need threshold: {refusal:?}",
+                refusal.free
             );
             drop(walker.request);
             crate::finish(holder).await;
@@ -802,14 +802,14 @@ async fn measure_free_for(pool: &Pool<u8>, key: u8, limits: &Limits) -> usize {
     let ending = call.status.await.unwrap();
     assert_eq!(ending.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
     let refusal = ending.refusal.expect("probe refusal must populate ledger figures");
-    assert_eq!(refusal.query_memory, limits.query_memory);
+    assert_eq!(refusal.budget, limits.query_memory);
     drop(call.request);
     assert_eq!(
-        refusal.free_bytes,
+        refusal.free,
         expected_free(limits, image),
         "pool free bytes diverged from exact baseline for image {image}"
     );
-    refusal.free_bytes
+    refusal.free
 }
 
 async fn measure_free(pool: &Pool<u8>, key: u8) -> usize {
@@ -824,10 +824,10 @@ async fn exhaust(pool: &Pool<u8>, key: u8) {
     let Some(refusal) = ending.refusal else {
         panic!("exhaustion must carry refusal figures: {ending:?}");
     };
-    assert_eq!(refusal.query_memory, crate::BUDGET.query_memory);
-    assert!(refusal.asked_bytes >= shukuzo_allocator::GRANT_BYTES);
-    let needed = pool::charge(refusal.asked_bytes).unwrap();
-    assert!(refusal.free_bytes < needed);
+    assert_eq!(refusal.budget, crate::BUDGET.query_memory);
+    assert!(refusal.needed >= shukuzo_allocator::GRANT_BYTES);
+    let needed = pool::charge(refusal.needed).unwrap();
+    assert!(refusal.free < needed);
 }
 
 async fn simultaneous(pool: &Pool<u8>) {
@@ -895,8 +895,8 @@ async fn check_map_unmap(pool: &Pool<u8>, baseline_free: usize) {
     let ending = call.status.await.unwrap();
     assert!(ending.status.success());
     let first = ending.refusal.unwrap();
-    assert_eq!(first.limit_bytes, initial);
-    assert_eq!(first.free_bytes, baseline_free);
+    assert_eq!(first.held, initial);
+    assert_eq!(first.free, baseline_free);
     drop(call.request);
     assert_eq!(measure_free(pool, 2).await, baseline_free);
 }

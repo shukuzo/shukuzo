@@ -382,7 +382,7 @@ fn base_schema() -> SchemaRef {
 
 fn members(record: &FieldRef) -> Result<&[FieldRef]> {
     let DataType::Struct(fields) = record.data_type() else {
-        return Err(DataFusionError::Internal(String::from("event record is not a struct")));
+        return Err(error::defect("event record is not a struct"));
     };
     Ok(fields)
 }
@@ -957,7 +957,7 @@ impl ExecutionPlan for EventsScan {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if !children.is_empty() {
-            return Err(DataFusionError::Internal(String::from("Events has no inputs")));
+            return Err(error::defect("Events has no inputs"));
         }
         Ok(self)
     }
@@ -990,7 +990,7 @@ impl ExecutionPlan for EventsScan {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
-            return Err(DataFusionError::Internal(String::from("Events reads one partition")));
+            return Err(error::defect("Events reads one partition"));
         }
         let control = context.session_config().get_extension::<StatementControl>();
         match &self.mode {
@@ -1736,9 +1736,7 @@ impl Programs {
                 .append_with(row.side(side), resolver, window)
                 .map_err(error::external("events"))?;
             if !remaining.is_empty() {
-                return Err(DataFusionError::Internal(String::from(
-                    "validated event record left input",
-                )));
+                return Err(error::defect("validated event record left input"));
             }
             decoder = next;
         }

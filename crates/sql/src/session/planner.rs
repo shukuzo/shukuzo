@@ -525,9 +525,7 @@ fn block_version(
     let options = Arc::new(context.context_provider().options().clone());
     let values = relation::simplified(&options, vec![expr])?;
     let [value] = values.as_slice() else {
-        return Err(DataFusionError::Internal(String::from(
-            "version simplification lost its value",
-        )));
+        return Err(error::defect("version simplification lost its value"));
     };
     match relation::block_number(value) {
         Ok(block) => Ok(block),
@@ -609,9 +607,7 @@ fn plan_expr(
     let options = Arc::new(context.context_provider().options().clone());
     let values = relation::simplified(&options, vec![resolved])?;
     let [value] = values.as_slice() else {
-        return Err(DataFusionError::Internal(String::from(
-            "argument simplification lost its value",
-        )));
+        return Err(error::defect("argument simplification lost its value"));
     };
     Ok(Expr::Literal(value.clone(), None))
 }

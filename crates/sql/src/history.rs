@@ -10,7 +10,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{Result, ScalarValue};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
@@ -1041,7 +1041,7 @@ impl ExecutionPlan for Scan {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if !children.is_empty() {
-            return Err(DataFusionError::Internal(String::from("History has no inputs")));
+            return Err(error::defect("History has no inputs"));
         }
         Ok(self)
     }
@@ -1124,9 +1124,7 @@ impl ExecutionPlan for Scan {
     ) -> Result<SendableRecordBatchStream> {
         let count = self.properties.partitioning.partition_count();
         if partition >= count {
-            return Err(DataFusionError::Internal(format!(
-                "history partition {partition} outside {count}"
-            )));
+            return Err(error::defect(&format!("history partition {partition} outside {count}")));
         }
         let counters = native::Counters {
             reads: ["bytes_fetched", "payloads_read", "metadata_frames_read", "payloads_cached"]
