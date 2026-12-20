@@ -284,37 +284,18 @@ pub(crate) fn kept(
     Ok(held)
 }
 
-/// Prepares each held code where it starts.
-pub(crate) fn prepare(
+/// Retains each held code identity in `walk` without compiling historical runtimes.
+pub(crate) fn retain(
     store: &Store,
     walk: &mut shukuzo_executor::Walk<'_>,
     head: u32,
 ) -> Result<(), StoreError> {
     let current = store.core().published.load_full();
     let (runs, _charge) = resolve_in(store, &current, 0..=head, None)?;
-    let publication = crate::state::kept::Publication::new(store.core(), current);
-    let committed = publication.committed();
-    for Resolved { range, hash } in runs {
-        let Some(hash) = hash else { continue };
-        let number = *range.start();
-        let pages = heap_pages(&committed.read, number)?;
-        code::prepare_at(store.chain(), number, |replacement| {
-            let identity = replacement.map(|code| H256(code.hash())).unwrap_or(hash);
-            if let Some(version) = walk.keep(&identity.0, pages)? {
-                return Ok(version);
-            }
-            if let Some(code) = replacement {
-                return store.runtimes().prepare(&identity, code.blob(), pages);
-            }
-            let content = read(&publication, store.runtimes(), number, &hash, None)?;
-            let bytes = match &content {
-                Some(Content::Code(code)) => code.blob(),
-                Some(Content::Blob(blob)) => blob.bytes(),
-                None => return Err(StoreError::RecordMismatch),
-            };
-            store.runtimes().prepare(&identity, bytes, pages)
-        })
-        .map_err(|error| crate::store::unsupported::refusal(number, error))?;
+    for Resolved { range: _, hash } in runs {
+        if let Some(hash) = hash {
+            walk.retain(&hash.0);
+        }
     }
     Ok(())
 }

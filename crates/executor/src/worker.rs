@@ -20,10 +20,10 @@ impl Linked {
 }
 
 impl Worker {
-    /// Initializes the zygote's only thread and links the head, if any, before any worker forks.
-    pub fn try_new(head: Option<(&[u8; form::HASH_BYTES], FormFile)>) -> Result<Self, WasmError> {
+    /// Initializes the zygote's only thread before any worker forks.
+    pub fn try_new() -> Result<Self, WasmError> {
         initialize_thread()?;
-        Self::link_head(head, crate::config().macos_use_mach_ports(false))
+        Self::link_head(None, crate::config().macos_use_mach_ports(false))
     }
 
     /// Initializes the linker when the process already has its own thread pool.

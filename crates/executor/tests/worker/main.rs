@@ -142,7 +142,8 @@ fn main() {
     if let Some(path) = shukuzo_test_utils::process::handed_directory() {
         let directory = shukuzo_wasm_form::Directory::new(path);
         let file = directory.open(&format!("{}-d{HEAP}", hex::encode(hash))).unwrap();
-        let worker = Worker::try_new(Some((&hash, file))).unwrap();
+        let mut worker = Worker::try_new().unwrap();
+        worker.replace(&hash, file).unwrap();
         assert_eq!(log::max_level(), log::LevelFilter::Off);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(shukuzo_test_utils::process::signal_stack_bytes().unwrap() >= 256 * 1024);

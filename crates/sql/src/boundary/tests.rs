@@ -37,7 +37,7 @@ impl Client {
 fn serve(socket: Arc<UnixStream>, publication: Option<Publication>) -> Result<(), Failure> {
     let mut frames = Frames::new(Arc::clone(&socket), |socket| socket);
     let open = publication.as_ref().map(|publication| &*publication.open);
-    send_reply(&mut frames, &Ok(Init { ss58_format: None, open, head_form_hash: None }))?;
+    send_reply(&mut frames, &Ok(Init { ss58_format: None, open }))?;
     let Some(publication) = publication else { return Ok(()) };
     let reader = Arc::clone(&socket);
     let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));

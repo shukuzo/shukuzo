@@ -240,14 +240,12 @@ pub(crate) const HASH_BYTES: usize = size_of::<H256>();
 struct Init<T> {
     ss58_format: Option<u16>,
     open: Option<T>,
-    head_form_hash: Option<[u8; HASH_BYTES]>,
 }
 
 /// Decoded zygote declaration initialization received from the node.
 pub(crate) struct DeclarationInit {
     pub ss58_format: Option<u16>,
     pub client: Option<Client>,
-    pub head_form: Option<([u8; HASH_BYTES], std::fs::File)>,
 }
 
 impl FlightFrame {
@@ -421,16 +419,12 @@ pub struct Client {
 }
 
 impl Client {
-    /// Reads the zygote declaration initialization, plus any pre-compiled head form fd.
+    /// Reads the zygote declaration initialization.
     pub(crate) fn connect_declaration(socket: UnixStream) -> Result<DeclarationInit, Failure> {
         let mut wire = Wire::new(socket);
         let init: Init<Open> = read_answer(&mut wire)?;
-        let head_form = match init.head_form_hash {
-            Some(hash) => Some((hash, std::fs::File::from(wire.receive_descriptor()?))),
-            None => None,
-        };
         let client = init.open.map(|open| Self::new(open, wire));
-        Ok(DeclarationInit { ss58_format: init.ss58_format, client, head_form })
+        Ok(DeclarationInit { ss58_format: init.ss58_format, client })
     }
 
     /// Reads the statement assignment for one forked worker call.
@@ -844,21 +838,8 @@ fn prepare_declaration(
         }
     };
     let Some(publication) = publication else {
-        send_reply(
-            &mut frames,
-            &Ok(Init::<Open> { ss58_format, open: None, head_form_hash: None }),
-        )?;
+        send_reply(&mut frames, &Ok(Init::<Open> { ss58_format, open: None }))?;
         return Ok(None);
-    };
-    let head_form = match &publication.open.code {
-        Some(hash) => match wait_worker_form(store, hash.as_fixed_bytes(), &socket) {
-            Ok(file) => Some((hash.0, file)),
-            Err(failure) => {
-                drop(send_reply(&mut frames, &Err::<(), _>(failure.clone())));
-                return Err(failure);
-            }
-        },
-        None => None,
     };
     let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
     let open = Arc::clone(&publication.open);
@@ -870,15 +851,7 @@ fn prepare_declaration(
             return Err(error);
         }
     };
-    frames.reply_with_fd::<_, Failure>(
-        Ok(&Init {
-            ss58_format,
-            open: Some(open.as_ref()),
-            head_form_hash: head_form.as_ref().map(|(hash, _)| *hash),
-        }),
-        head_form.as_ref().map(|(_, file)| file.as_fd()),
-    )?;
-    drop(head_form);
+    send_reply(&mut frames, &Ok(Init { ss58_format, open: Some(open.as_ref()) }))?;
     Ok(Some((node, frames)))
 }
 

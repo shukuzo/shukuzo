@@ -60,7 +60,8 @@ fn load(mut socket: UnixStream) -> io::Result<Declaration> {
     let directory = Directory::new(path.into());
     let name = |hash| format!("{}-d{PAGES}", hex::encode(hash));
     let file = directory.open(&name(head))?;
-    let worker = Worker::try_new(Some((&head, file))).unwrap();
+    let mut worker = Worker::try_new().unwrap();
+    worker.replace(&head, file).unwrap();
     Ok(Declaration { worker, directory, name: name(other) })
 }
 

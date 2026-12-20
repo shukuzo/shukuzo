@@ -30,7 +30,6 @@ use flatbuffers::VerifierOptions;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
 use shukuzo_executor::Worker;
-use shukuzo_wasm_form::FormFile;
 use tonic::{Code, Status};
 
 use crate::boundary::{Client, DeclarationInit, Failure, QueryPayload, Task, Terminal};
@@ -113,24 +112,13 @@ pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
     load_with(socket, Worker::try_new)
 }
 
-fn load_with<
-    F: FnOnce(
-        Option<(&[u8; crate::boundary::HASH_BYTES], FormFile)>,
-    ) -> Result<Worker, sc_executor::error::WasmError>,
->(
+fn load_with<F: FnOnce() -> Result<Worker, sc_executor::error::WasmError>>(
     socket: UnixStream,
     build_worker: F,
 ) -> Result<Loaded, WorkerError> {
     session::control::install_tracer();
-    let DeclarationInit { ss58_format, client, head_form } = Client::connect_declaration(socket)?;
-    let executor = match head_form {
-        Some((hash, file)) => {
-            // SAFETY: the declaration socket receives only immutable forms from Store::worker_form.
-            let form = unsafe { FormFile::received(file) };
-            build_worker(Some((&hash, form)))?
-        }
-        None => build_worker(None)?,
-    };
+    let DeclarationInit { ss58_format, client } = Client::connect_declaration(socket)?;
+    let executor = build_worker()?;
     let (template, runtime) = session::template(ss58_format)?;
     let declared = match client {
         Some(client) => {
@@ -768,6 +756,6 @@ pub(crate) mod tests {
     use crate::worker::{Loaded, WorkerError, load_with};
 
     pub(crate) fn load_in_process(socket: UnixStream) -> Result<Loaded, WorkerError> {
-        load_with(socket, Worker::in_process)
+        load_with(socket, || Worker::in_process(None))
     }
 }

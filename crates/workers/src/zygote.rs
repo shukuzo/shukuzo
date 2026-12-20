@@ -164,6 +164,16 @@ fn install_stack_handler() -> io::Result<Box<[u8]>> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn name_process(name: &core::ffi::CStr) -> io::Result<()> {
+    // SAFETY: `PR_SET_NAME` takes a NUL-terminated string pointer and copies up to 16 bytes.
+    let status = unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0) };
+    if status != 0_i32 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn ignore_stop_signals() -> io::Result<()> {
     for signum in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: `SIG_IGN` is a valid signal disposition requiring no handler pointer.
@@ -319,6 +329,7 @@ fn admit(grants: UnixStream) -> io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 fn prepare_child(parent: Pid, exits_write: RawFd, grants: UnixStream) -> io::Result<bool> {
+    name_process(c"shukuzo-worker")?;
     redirect_output()?;
     harden_child(parent)?;
     // SAFETY: reset SIGCHLD before closing the child's self-pipe descriptor.
@@ -450,6 +461,7 @@ pub fn run<T, E: core::fmt::Display>(
     serve: fn(T, UnixStream) -> Result<(), E>,
 ) -> io::Result<()> {
     ignore_stop_signals()?;
+    name_process(c"shukuzo-zygote")?;
     close_inherited()?;
     let mut node = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
     stdio::dup2_stdin(File::open("/dev/null")?)?;

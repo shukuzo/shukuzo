@@ -841,3 +841,46 @@ fn group_sigterm_prints_only_stopping_and_stopped() {
         "expected only Stopping and Stopped after group SIGTERM: {last:#?}"
     );
 }
+
+/// Each child process names itself via `PR_SET_NAME` while the node keeps its executable's name,
+/// so name-based stop signals (`pkill`/`killall`) reach only the node process.
+#[cfg(target_os = "linux")]
+#[test]
+fn child_processes_name_themselves_without_renaming_node() {
+    let (_directory, chain, base) = generated_chain();
+    let (running, lines) = binary::node(&chain, &base);
+    let _ = binary::announced(&lines);
+    let root = running.0.as_ref().unwrap().id();
+    let root_comm = fs::read_to_string(format!("/proc/{root}/comm")).unwrap();
+    let root_comm = root_comm.trim();
+    assert!(
+        !matches!(root_comm, "shukuzo-serve" | "shukuzo-zygote" | "shukuzo-worker"),
+        "node process must keep its executable name, got {root_comm:?}"
+    );
+    let child_names = || {
+        descendants(root)
+            .into_iter()
+            .filter_map(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+            .map(|comm| comm.trim().to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    wait::until(
+        "serving child, query zygote, and pre-forked workers to name themselves",
+        wait::START,
+        || format!("observed child names: {:?}", child_names()),
+        || {
+            let names = child_names();
+            names.contains("shukuzo-serve")
+                && names.contains("shukuzo-zygote")
+                && names.contains("shukuzo-worker")
+        },
+    );
+    let names = child_names();
+    assert!(
+        !names.contains(root_comm),
+        "descendants must not share node comm {root_comm:?}: {names:?}"
+    );
+    signal(&running, &["-TERM"]);
+    let (status, _) = ended(running, &lines, SERVICE_STOP);
+    assert!(status.success(), "{status}");
+}

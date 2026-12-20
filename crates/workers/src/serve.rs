@@ -360,6 +360,7 @@ fn isolate_and_arm(parent: Pid, grants: UnixStream) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
     zygote::ignore_stop_signals()?;
+    zygote::name_process(c"shukuzo-serve")?;
     zygote::close_inherited()?;
     let mut bootstrap = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
     stdio::dup2_stdin(File::open("/dev/null")?)?;

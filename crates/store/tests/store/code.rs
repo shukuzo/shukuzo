@@ -3142,6 +3142,55 @@ fn the_open_keeps_only_held_forms() {
     assert!(store.worker_form(&BlakeTwo256::hash(&later).0).is_err());
 }
 
+#[test]
+fn cold_open_compiles_only_head_and_historical_on_first_use() {
+    let genesis = shukuzo_test_support::runtime::embedded(
+        metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity),
+        &version("lazy_genesis", 1, 1, &[("Core", 4)]),
+    );
+    let old = runtime(2805, "lazy_old");
+    let head_code = runtime(2806, "lazy_head");
+    let mut states = vec![
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), genesis)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old)]),
+    ];
+    states.resize(
+        BLOCKS_PER_FILE as usize + 1,
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), head_code)]),
+    );
+    let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
+    advance_through(&store, &mut authority, &headers, &states);
+    let _ = crate::support::close(&store).unwrap();
+    drop(store);
+    let cache = shukuzo_test_utils::directory::scratch();
+    let executor = compiling(cache.path());
+    let store = open_over(directory.path(), &document, None, &executor, 64 << 20).unwrap();
+    assert_eq!(compiled(cache.path()), 1, "cold open must compile only the head runtime");
+    // Reading block #1's closed historical runtime compiles it on first use.
+    let state = sc_client_api::backend::Backend::state_at(
+        &*store,
+        headers[1].hash(),
+        sc_client_api::backend::TrieCacheContext::Untrusted,
+    )
+    .unwrap();
+    let _ = state.execution_code(CallContext::Offchain).unwrap();
+    assert_eq!(compiled(cache.path()), 2, "first historical use compiles the old runtime");
+    drop((state, store, executor));
+    // Reopening retains cached historical forms, prunes unheld files, and compiles nothing else.
+    let engine = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(engine.join("unheld.cwasm"), []).unwrap();
+    std::fs::write(engine.join("unheld.version"), []).unwrap();
+    let executor = compiling(cache.path());
+    drop(open_over(directory.path(), &document, None, &executor, 64 << 20).unwrap());
+    assert!(!engine.join("unheld.cwasm").exists());
+    assert!(!engine.join("unheld.version").exists());
+    assert_eq!(
+        compiled(cache.path()),
+        2,
+        "reopen retains head and lazily compiled historical form"
+    );
+}
+
 /// A runtime that fits under the heap set in storage but not the default.
 fn large_runtime() -> Vec<u8> {
     let large = wat::parse_str(r#"(module (memory (export "memory") 64000))"#).unwrap();

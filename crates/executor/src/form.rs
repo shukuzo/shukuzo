@@ -96,20 +96,6 @@ impl Walk<'_> {
         let _ = self.kept.insert(hex::encode(hash));
     }
 
-    /// Retains this runtime and returns its version if the form is complete.
-    pub fn keep(
-        &mut self,
-        hash: &[u8; HASH_BYTES],
-        pages: Option<u64>,
-    ) -> Result<Option<RuntimeVersion>, WasmError> {
-        let form = Form::new(self.directory, hash, self.executor.pages(pages));
-        self.retain(hash);
-        match form.version()? {
-            Some(version) => Ok(version),
-            None => Ok(None),
-        }
-    }
-
     /// Removes earlier engines, interrupted writes and runtimes the store no longer holds.
     pub fn finish(self) -> Result<(), WasmError> {
         let engine = self.directory.path();

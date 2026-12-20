@@ -107,7 +107,6 @@ pub struct Executor {
 
 /// The files retained by one importing store at open.
 pub struct Walk<'engine> {
-    executor: &'engine Executor,
     directory: &'engine Directory,
     kept: BTreeSet<String>,
 }
@@ -575,11 +574,7 @@ impl Executor {
 
     /// Starts the importing store's walk of its compiled runtimes.
     pub fn walk(&self) -> Option<Walk<'_>> {
-        self.shared.directory.as_ref().map(|directory| Walk {
-            executor: self,
-            directory,
-            kept: BTreeSet::new(),
-        })
+        self.shared.directory.as_ref().map(|directory| Walk { directory, kept: BTreeSet::new() })
     }
 
     /// `CodeExecutor::call`, failing with the refusal of code this binary cannot prepare as its
