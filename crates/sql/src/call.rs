@@ -95,6 +95,7 @@ pub(crate) struct Bindings<'plan> {
     statement: &'plan crate::tables::Statement,
     control: &'plan Arc<StatementControl>,
     executor: &'plan Arc<parking_lot::Mutex<Worker>>,
+    wasm_used: &'plan parking_lot::Mutex<bool>,
     scope: Option<Arc<Scope>>,
 }
 
@@ -105,8 +106,9 @@ impl<'plan> Bindings<'plan> {
         statement: &'plan crate::tables::Statement,
         control: &'plan Arc<StatementControl>,
         executor: &'plan Arc<parking_lot::Mutex<Worker>>,
+        wasm_used: &'plan parking_lot::Mutex<bool>,
     ) -> Self {
-        Self { functions, state, statement, control, executor, scope: None }
+        Self { functions, state, statement, control, executor, wasm_used, scope: None }
     }
 
     pub(crate) fn listing(&mut self) -> Arc<Listing> {
@@ -135,6 +137,11 @@ impl<'plan> Bindings<'plan> {
     }
 
     fn register(&mut self, descriptor: &Arc<Descriptor>) -> Result<Arc<ScalarUDF>> {
+        if matches!(descriptor.function, Function::Method(_))
+            || matches!(descriptor.conflict, Some(Function::Method(_)))
+        {
+            *self.wasm_used.lock() = true;
+        }
         let scope = self.scope();
         #[expect(
             clippy::disallowed_types,

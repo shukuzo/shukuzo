@@ -32,7 +32,7 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{OverlayedChanges, StateMachine, StorageProof, TrieBackendBuilder};
 
 use crate::boundary::BoundaryError;
-use crate::boundary::wire::{self, StateCodeRequest, WireError};
+use crate::boundary::wire::{self, WireError};
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 
 /// Trusted converter wrapping a read-only `SCM_RIGHTS` form file descriptor into a `FormFile`.
@@ -291,11 +291,7 @@ impl RemoteCallExecutor {
     /// Reuses `worker.head()` directly on head-code hits, hits the bounded form LRU for cached
     /// historical/upgraded code, and deduplicates concurrent `StateForm` fetches per `code_hash`.
     pub fn resolve_code(&self, at_hash: &H256) -> Result<ResolvedCode, Box<sp_blockchain::Error>> {
-        let code = self
-            .backend
-            .boundary()
-            .call(StateCodeRequest { block: *at_hash })
-            .map_err(|error| Box::new(error.into_blockchain_error()))?;
+        let code = self.backend.state_code_sync(at_hash)?;
 
         if let Some((head_hash, linked)) = self.worker.head()
             && code.code_hash == *head_hash
@@ -303,7 +299,7 @@ impl RemoteCallExecutor {
             return Ok(ResolvedCode {
                 linked: Arc::clone(linked),
                 code_hash: code.code_hash,
-                version: code.version,
+                version: code.version.clone(),
                 root: code.root,
             });
         }
@@ -312,7 +308,7 @@ impl RemoteCallExecutor {
         Ok(ResolvedCode {
             linked,
             code_hash: code.code_hash,
-            version: code.version,
+            version: code.version.clone(),
             root: code.root,
         })
     }
@@ -624,12 +620,8 @@ impl CallExecutor<Block> for RemoteCallExecutor {
     }
 
     fn runtime_version(&self, at_hash: H256) -> Result<RuntimeVersion, sp_blockchain::Error> {
-        let code = self
-            .backend
-            .boundary()
-            .call(StateCodeRequest { block: at_hash })
-            .map_err(BoundaryError::into_blockchain_error)?;
-        Ok(code.version.0)
+        let code = self.backend.state_code_sync(&at_hash).map_err(|error| *error)?;
+        Ok(code.version.0.clone())
     }
 
     fn prove_execution(

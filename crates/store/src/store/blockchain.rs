@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use sc_client_api::backend::AuxStore;
+use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::Entry;
 use sp_blockchain::{BlockStatus, CachedHeaderMetadata, HeaderBackend, HeaderMetadata, Info};
@@ -51,6 +52,35 @@ impl Decoded {
     /// The proofs a read at appended count `appended` holds.
     fn justifications(&self, appended: u64) -> Result<Option<Justifications>, StoreError> {
         crate::block::justifications(self.proofs.as_deref(), appended)
+    }
+}
+
+/// Bounded LRU of decoded finalized headers paired with an O(1) finalized number-to-hash cache.
+pub(crate) struct HeaderCache {
+    by_hash: LruMap<H256, Arc<Decoded>, ByLength, crate::SeedableRandomState>,
+    by_number: LruMap<u32, H256, ByLength, crate::SeedableRandomState>,
+}
+
+impl HeaderCache {
+    pub(crate) fn new(capacity: u32, hasher: crate::SeedableRandomState) -> Self {
+        Self {
+            by_hash: LruMap::with_hasher(ByLength::new(capacity), hasher),
+            by_number: LruMap::with_hasher(ByLength::new(capacity), hasher),
+        }
+    }
+
+    pub(crate) fn get(&mut self, hash: &H256) -> Option<&Arc<Decoded>> {
+        self.by_hash.get(hash).map(|entry| &*entry)
+    }
+
+    pub(crate) fn hash_by_number(&mut self, number: u32) -> Option<H256> {
+        self.by_number.get(&number).copied()
+    }
+
+    pub(crate) fn insert(&mut self, hash: &H256, decoded: Arc<Decoded>) {
+        let number = decoded.header.number;
+        let _ = self.by_hash.insert(*hash, decoded);
+        let _ = self.by_number.insert(number, *hash);
     }
 }
 
@@ -362,7 +392,7 @@ impl<'read> Read<'read> {
             proofs,
             appended: u64::from(published.published.appended),
         });
-        let _ = self.store.headers.lock().insert(*hash, Arc::clone(&decoded));
+        self.store.headers.lock().insert(hash, Arc::clone(&decoded));
         Ok(Some(decoded))
     }
 
@@ -411,15 +441,9 @@ impl<'read> Read<'read> {
     /// The hash of block `number`, at or below the finalized head and above genesis: a decoded
     /// block's, which a finalized number names once, else a Block file's header's, hashed once.
     fn finalized_hash(&self, number: u32) -> Result<Option<H256>, StoreError> {
-        let decoded = self
-            .store
-            .headers
-            .lock()
-            .iter()
-            .find(|(_, decoded)| decoded.header.number == number)
-            .map(|(hash, _)| *hash);
-        if decoded.is_some() {
-            return Ok(decoded);
+        let cached = self.store.headers.lock().hash_by_number(number);
+        if let Some(hash) = cached {
+            return Ok(Some(hash));
         }
         let published = self.store.core.published.load_full();
         let source = finality::file_source(
@@ -434,11 +458,10 @@ impl<'read> Read<'read> {
             let hash = header.hash();
             // reason: the SDK's block-request handler reads this header by its hash next
             // (`substrate/client/network/sync/src/block_request_handler.rs:362-364`).
-            let _ = self
-                .store
+            self.store
                 .headers
                 .lock()
-                .insert(hash, Arc::new(Decoded { header: Arc::new(header), proofs, appended }));
+                .insert(&hash, Arc::new(Decoded { header: Arc::new(header), proofs, appended }));
             return Ok(Some(hash));
         }
         let committed = published.published.committed.map(|head| head.number());
@@ -763,6 +786,13 @@ mod tests {
     use crate::ErrorKind;
     use crate::store::backend::tests::{self, Signed};
 
+    impl crate::store::blockchain::HeaderCache {
+        pub(crate) fn clear(&mut self) {
+            self.by_hash.clear();
+            self.by_number.clear();
+        }
+    }
+
     /// A finalized chain of 40 blocks, the last justified, closed into block files when `closed`.
     fn decoded_chain(
         closed: bool,
@@ -826,8 +856,8 @@ mod tests {
         let (_chain, _directory, store, _headers) = decoded_chain(true);
         let genesis = store.header(store.chain().genesis_hash()).unwrap().unwrap();
         assert_eq!(store.header(genesis.parent_hash).unwrap(), None);
-        let _ = store.headers.lock().insert(
-            genesis.hash(),
+        store.headers.lock().insert(
+            &genesis.hash(),
             Arc::new(crate::store::blockchain::Decoded {
                 header: Arc::new(genesis.clone()),
                 proofs: None,
@@ -1013,5 +1043,41 @@ mod tests {
         let answer = receiver.recv_timeout(Duration::from_secs(5));
         drop(publishing);
         assert_eq!(answer.unwrap(), expected);
+    }
+
+    #[test]
+    fn header_cache_tracks_numbers_and_evicts_past_capacity() {
+        let mut cache = crate::store::blockchain::HeaderCache::new(
+            crate::store::CACHE_HEADERS,
+            crate::SeedableRandomState::fixed(),
+        );
+        let mut hashes = Vec::new();
+        for number in 1..=(crate::store::CACHE_HEADERS + 16) {
+            let header = shukuzo_core::block::Header {
+                parent_hash: sp_core::H256::from_low_u64_le(u64::from(number - 1)),
+                number,
+                state_root: sp_core::H256::zero(),
+                extrinsics_root: sp_core::H256::zero(),
+                digest: Default::default(),
+            };
+            let hash = header.hash();
+            cache.insert(
+                &hash,
+                Arc::new(crate::store::blockchain::Decoded {
+                    header: Arc::new(header),
+                    proofs: None,
+                    appended: 0,
+                }),
+            );
+            hashes.push((number, hash));
+        }
+        assert_eq!(cache.hash_by_number(1), None, "oldest entry evicted past CACHE_HEADERS");
+        assert!(cache.get(&hashes[0].1).is_none());
+        let (last_number, last_hash) = *hashes.last().unwrap();
+        assert_eq!(cache.hash_by_number(last_number), Some(last_hash));
+        assert_eq!(cache.get(&last_hash).unwrap().header.number, last_number);
+        cache.clear();
+        assert_eq!(cache.hash_by_number(last_number), None);
+        assert!(cache.get(&last_hash).is_none());
     }
 }

@@ -121,7 +121,6 @@ pub const DECIDED: &[Decided] = &[
     accepted("rpc-max-batch-request-len", Takes::Value),
     accepted("rpc-max-request-size", Takes::Value),
     accepted("rpc-max-response-size", Takes::Value),
-    accepted("rpc-max-subscriptions-per-connection", Takes::Value),
     accepted("rpc-message-buffer-capacity-per-connection", Takes::Value),
     accepted("rpc_no_batch_requests", Takes::Flag),
     accepted("runtime-cache-size", Takes::Value),
@@ -185,7 +184,9 @@ Options:
                                   alone; put a proxy in front
       --rpc-methods <METHOD SET>  JSON-RPC methods to expose: auto, safe or unsafe [default: auto]
       --rpc-max-connections <COUNT>
-                                  Maximum JSON-RPC connections per listener [default: 100]
+                                  Maximum JSON-RPC connections per listener [default: 10000]
+      --rpc-max-subscriptions-per-connection <COUNT>
+                                  Maximum subscriptions per JSON-RPC connection [default: 10000]
       --enable-warp-sync-checkpoint-rpc
                                   Export GRANDPA recovery checkpoints over JSON-RPC
       --rpc-cors <ORIGINS>        Allowed browser origins, comma-separated, or all [default:
@@ -768,6 +769,7 @@ struct Root {
     rpc_external: Option<()>,
     rpc_methods: Option<RpcMethods>,
     rpc_max_connections: Option<NonZeroU32>,
+    rpc_max_subscriptions_per_connection: Option<NonZeroU32>,
     warp_sync_checkpoint_rpc: Option<()>,
     cors: Option<Cors>,
     rate_limit: Option<NonZeroU32>,
@@ -920,6 +922,11 @@ impl Root {
                 let value = reader.value(&option, inline)?;
                 let limit = reader.parsed(&option, value, "a positive number")?;
                 reader.once(&mut self.rpc_max_connections, &option, limit)?;
+            }
+            "rpc-max-subscriptions-per-connection" => {
+                let value = reader.value(&option, inline)?;
+                let limit = reader.parsed(&option, value, "a positive number")?;
+                reader.once(&mut self.rpc_max_subscriptions_per_connection, &option, limit)?;
             }
             "rpc-rate-limit" => {
                 let value = reader.value(&option, inline)?;
@@ -1092,17 +1099,20 @@ impl Root {
             node_key(self.node_key_file, self.node_key, reader)?,
             password(self.password, self.password_filename, reader)?,
         );
-        let rpc_max_connections = self
-            .rpc_max_connections
-            .map(NonZeroU32::get)
-            .unwrap_or(Run::DEFAULT.rpc_max_connections);
         Ok(Run {
             chain: self.chain.unwrap_or(if dev { Chain::Dev } else { Chain::Finney }),
             base,
             pruning: pruning::Retention { states: self.states, blocks: self.blocks },
             rpc: exposed(self.rpc_external),
             rpc_methods: self.rpc_methods.unwrap_or(Run::DEFAULT.rpc_methods),
-            rpc_max_connections,
+            rpc_max_connections: self
+                .rpc_max_connections
+                .map(NonZeroU32::get)
+                .unwrap_or(Run::DEFAULT.rpc_max_connections),
+            rpc_max_subscriptions_per_connection: self
+                .rpc_max_subscriptions_per_connection
+                .map(NonZeroU32::get)
+                .unwrap_or(Run::DEFAULT.rpc_max_subscriptions_per_connection),
             warp_sync_checkpoint_rpc: self.warp_sync_checkpoint_rpc,
             cors: if dev && self.cors.is_none() { Some(Cors::All) } else { self.cors },
             rate_limit: RateLimit {

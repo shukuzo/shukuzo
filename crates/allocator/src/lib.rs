@@ -95,6 +95,9 @@ pub const OP_UP: u8 = 1;
 /// Grant socket operation reporting a lowered soft writable memory limit.
 pub const OP_DOWN: u8 = 2;
 
+/// Grant socket operation reporting a cleanly reset worker awaiting reuse.
+pub const OP_IDLE: u8 = 3;
+
 /// Fixed wire size of a grant message: one opcode byte plus two little-endian `u64` limits.
 pub const MESSAGE_BYTES: usize = 1 + 2 * REPLY_BYTES;
 
@@ -321,9 +324,12 @@ static DEFAULT_HOOKS: AtomicPtr<extent_hooks_t> = AtomicPtr::new(ptr::null_mut()
 struct Ledger {
     hard_bytes: u64,
     floor_bytes: usize,
+    frozen_image: usize,
+    frozen_base_block: usize,
     tracked_bytes: usize,
     soft_bytes: usize,
     in_flight: usize,
+    grew: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -334,9 +340,12 @@ struct Ledger {
 static GRANT: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
     hard_bytes: 0,
     floor_bytes: 0,
+    frozen_image: 0,
+    frozen_base_block: INITIAL_BASE_BLOCK,
     tracked_bytes: 0,
     soft_bytes: 0,
     in_flight: 0,
+    grew: false,
 });
 
 #[cfg(target_os = "linux")]
@@ -349,6 +358,15 @@ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
 
 #[cfg(target_os = "linux")]
 impl Ledger {
+    fn arm_floor(&mut self, current: usize) -> io::Result<()> {
+        self.apply_limit(self.floor_bytes)?;
+        self.tracked_bytes = current;
+        self.grew = false;
+        // reason: each admission starts its own high-water mark.
+        PEAK_BYTES.store(current, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn apply_limit(&mut self, soft: usize) -> io::Result<()> {
         let current = Some(u64::try_from(soft).map_err(|_overflow| io::ErrorKind::InvalidInput)?);
         let maximum = Some(self.hard_bytes);
@@ -404,6 +422,7 @@ impl Ledger {
         // SAFETY: `GRANTS` owns this descriptor until `freeze` closes it under `GRANT`.
         let socket = unsafe { BorrowedFd::borrow_raw(grants_fd) };
         if current < needed {
+            self.grew = true;
             let Some(granted) = exchange(socket, OP_UP, needed, target) else { exit_grant() };
             if granted == 0 {
                 return Settlement::Refused;
@@ -577,8 +596,12 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     lock.floor_bytes = floor;
     lock.soft_bytes = floor;
     let current = lock.open_statm()?;
+    let initial_base = initial_base_block(current);
+    lock.frozen_image = 0;
+    lock.frozen_base_block = initial_base;
+    lock.grew = false;
     // reason: publishes the initial base-block bound before enabling grants.
-    BASE_BLOCK.store(initial_base_block(current), Ordering::Release);
+    BASE_BLOCK.store(initial_base, Ordering::Release);
     // reason: publishes the socket after setting the floor and tracking state.
     GRANTS.store(grants.into_raw_fd(), Ordering::Release);
     Ok(())
@@ -588,25 +611,78 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
 /// Arm a newly admitted worker after fork.
 pub fn arm(grants: UnixStream) -> io::Result<()> {
     let mut lock = ledger();
-    let floor = lock.floor_bytes;
-    lock.apply_limit(floor)?;
     let current = lock.open_statm()?;
-    // reason: reset the high-water mark to this worker's starting mapped image.
-    PEAK_BYTES.store(current, Ordering::Relaxed);
+    lock.arm_floor(current)?;
     // reason: publishes the socket after setting the floor and tracking state.
     GRANTS.store(grants.into_raw_fd(), Ordering::Release);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
+/// Borrows the armed worker's grant socket descriptor, or `None` outside an armed worker.
+#[must_use]
+pub fn grants_fd() -> Option<BorrowedFd<'static>> {
+    // reason: synchronizes with the descriptor published at install or arm.
+    let raw = GRANTS.load(Ordering::Acquire);
+    if raw < 0_i32 {
+        return None;
+    }
+    // SAFETY: `GRANTS` stays open for the lifetime of an armed worker until `_exit`.
+    Some(unsafe { BorrowedFd::borrow_raw(raw) })
+}
+
+#[cfg(target_os = "linux")]
+fn flush_and_purge() -> i32 {
+    let flush = ctl(c"thread.tcache.flush", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+    if flush != 0_i32 {
+        return flush;
+    }
+    ctl(c"arena.0.purge", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0)
+}
+
+#[cfg(target_os = "linux")]
+/// Flushes thread cache and purges arena 0, lowering `RLIMIT_DATA` back to the frozen image
+/// when writable data and base-block bounds match the frozen baseline.
+#[must_use]
+pub fn reset_to_frozen() -> bool {
+    // reason: verifies an armed worker grant socket is active before resetting.
+    if GRANTS.load(Ordering::Acquire) < 0_i32 {
+        return false;
+    }
+    if flush_and_purge() != 0_i32 {
+        return false;
+    }
+    let mut lock = ledger();
+    // reason: synchronizes with the largest base block published under the grant mutex.
+    let base = BASE_BLOCK.load(Ordering::Acquire);
+    let unready = lock.frozen_image == 0 || lock.in_flight != 0;
+    let expanded =
+        lock.grew || lock.soft_bytes > lock.floor_bytes || base != lock.frozen_base_block;
+    if unready || expanded {
+        return false;
+    }
+    let Some(current) = data_bytes() else { return false };
+    let frozen = lock.frozen_image;
+    if current > frozen {
+        return false;
+    }
+    if lock.apply_limit(frozen).is_err() {
+        return false;
+    }
+    lock.tracked_bytes = current;
+    true
+}
+
+#[cfg(target_os = "linux")]
+/// Raises `RLIMIT_DATA` soft back to `floor_bytes` and resets `PEAK_BYTES` for the next call.
+pub fn rearm() -> io::Result<()> {
+    ledger().arm_floor(data_bytes().ok_or(io::ErrorKind::InvalidData)?)
+}
+
+#[cfg(target_os = "linux")]
 /// Flush the declaration's arena and measure its frozen image before fork.
 pub fn freeze() -> io::Result<usize> {
-    let flush = ctl(c"thread.tcache.flush", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
-    let purge = if flush == 0_i32 {
-        ctl(c"arena.0.purge", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0)
-    } else {
-        flush
-    };
+    let purge = flush_and_purge();
     if purge != 0_i32 {
         return Err(Error::from_raw_os_error(purge));
     }
@@ -625,8 +701,12 @@ pub fn freeze() -> io::Result<usize> {
     let Some(floor) = image.checked_add(lock.floor_bytes) else {
         return Err(Error::from(io::ErrorKind::InvalidInput));
     };
+    lock.frozen_image = image;
+    // reason: captures the largest base block observed up to freeze under `GRANT`.
+    lock.frozen_base_block = BASE_BLOCK.load(Ordering::Acquire);
     lock.floor_bytes = floor;
     lock.tracked_bytes = image;
+    lock.grew = false;
     lock.apply_limit(image)?;
     Ok(image)
 }
@@ -638,7 +718,8 @@ fn exit_grant() -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<usize> {
+/// Sends one complete grant request without allocating.
+pub fn send_message(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<()> {
     let message = encode_message(op, first, second)?;
     let mut sent = 0;
     // Bound: each successful send advances the offset until all 17 bytes are sent.
@@ -651,6 +732,12 @@ fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Opti
         }
         sent += written;
     }
+    Some(())
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<usize> {
+    send_message(socket, op, first, second)?;
     let mut reply = [0_u8; REPLY_BYTES];
     let mut received = 0;
     // Bound: each successful recv advances the offset until all 8 reply bytes arrive.

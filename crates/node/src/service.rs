@@ -51,7 +51,9 @@ use shukuzo_store::chain::{Chain, Persisted, Request};
 use shukuzo_store::genesis::Rooted;
 use shukuzo_store::metrics::PhaseTimer;
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
-use shukuzo_workers::shared_page::{ChainUpdate, SharedPageWriter, Snapshot, SyncUpdate};
+use shukuzo_workers::shared_page::{
+    ChainEventUpdate, SharedPageWriter, Snapshot, StoreStateUpdate, SyncUpdate,
+};
 use sp_consensus::SyncOracle as _;
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
@@ -1335,7 +1337,13 @@ fn new_full(
         .boxed(),
     );
     let shared_page =
-        create_shared_page(&client, &consensus, &sync_service, &*network, peer_flags)?;
+        create_shared_page(&client, &store, &consensus, &sync_service, &*network, peer_flags)?;
+    {
+        let page = Arc::clone(&shared_page);
+        store.attach_state_observer(Arc::new(move |info, first_kept_state| {
+            page.publish_store_state(&store_state_update(info, first_kept_state));
+        }));
+    }
     let chain_events = Arc::new(crate::boundary::server::ChainEventLog::default());
     let forms = Arc::new(crate::boundary::server::FormTracker::new(Some(Arc::clone(&shared_page))));
     spawn_shared_page_chain(
@@ -1592,12 +1600,11 @@ impl Boundary {
     }
 }
 
-fn chain_update(
+pub(crate) fn store_state_update(
     info: &sp_blockchain::Info<Block>,
-    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
-) -> ChainUpdate {
-    ChainUpdate {
-        seq: 0,
+    first_kept_state: Option<u32>,
+) -> StoreStateUpdate {
+    StoreStateUpdate {
         best_hash: info.best_hash.0,
         best_number: info.best_number,
         finalized_hash: info.finalized_hash.0,
@@ -1605,6 +1612,15 @@ fn chain_update(
         number_leaves: u32::try_from(info.number_leaves).unwrap_or(u32::MAX),
         block_gap: info.block_gap.map(|gap| (gap.start, gap.end)),
         has_finalized_state: info.finalized_state.is_some(),
+        first_kept_state,
+    }
+}
+
+fn chain_event_update(
+    consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
+) -> ChainEventUpdate {
+    ChainEventUpdate {
+        seq: 0,
         is_babe: matches!(consensus.borrow().as_ref(), consensus::ConsensusMode::Babe(_)),
     }
 }
@@ -1615,39 +1631,45 @@ fn chain_update(
 )]
 fn create_shared_page(
     client: &Client,
+    store: &Store,
     consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
     sync_service: &sc_network_sync::SyncingService<Block>,
     network: &dyn NetworkService,
     peer_flags: u32,
 ) -> Result<Arc<SharedPageWriter>, sc_service::Error> {
     let info = client.info();
-    let update = chain_update(&info, consensus);
+    let state = store_state_update(&info, store.first_kept_state());
+    let event = chain_event_update(consensus);
     let mut flags = peer_flags;
     if sync_service.is_major_syncing() {
         flags |= shukuzo_workers::shared_page::IS_MAJOR_SYNCING;
     }
-    if update.is_babe {
+    if event.is_babe {
         flags |= shukuzo_workers::shared_page::IS_BABE;
     }
-    if update.has_finalized_state {
+    if state.has_finalized_state {
         flags |= shukuzo_workers::shared_page::HAS_FINALIZED_STATE;
+    }
+    if state.first_kept_state.is_some() {
+        flags |= shukuzo_workers::shared_page::HAS_STATE_FLOOR;
     }
     if !network.listen_addresses().is_empty() {
         flags |= shukuzo_workers::shared_page::IS_LISTENING;
     }
-    if update.block_gap.is_some() {
+    if state.block_gap.is_some() {
         flags |= shukuzo_workers::shared_page::HAS_BLOCK_GAP;
     }
     let mut initial = Snapshot::initial(&info.genesis_hash.0, flags);
-    initial.best_hash = update.best_hash;
-    initial.best_number = update.best_number;
-    initial.finalized_hash = update.finalized_hash;
-    initial.finalized_number = update.finalized_number;
-    if let Some((start, end)) = update.block_gap {
+    initial.best_hash = state.best_hash;
+    initial.best_number = state.best_number;
+    initial.finalized_hash = state.finalized_hash;
+    initial.finalized_number = state.finalized_number;
+    initial.first_kept_state = state.first_kept_state.unwrap_or(0);
+    if let Some((start, end)) = state.block_gap {
         initial.block_gap_start = start;
         initial.block_gap_end = end;
     }
-    initial.number_leaves = update.number_leaves;
+    initial.number_leaves = state.number_leaves;
     initial.connected_peers = u64::try_from(network.sync_num_connected()).unwrap_or(u64::MAX);
     SharedPageWriter::try_new(&initial)
         .map(Arc::new)
@@ -1656,23 +1678,21 @@ fn create_shared_page(
 
 fn append_chain_event(
     event: crate::boundary::wire::ChainEventKind,
-    client: &Client,
     consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
     chain_events: &crate::boundary::server::ChainEventLog,
     writer: &SharedPageWriter,
 ) {
-    let update = chain_update(&client.info(), consensus);
-    let _ = chain_events.append_and_publish(event, Some((writer, &update)));
+    let update = chain_event_update(consensus);
+    let _ = chain_events.append_and_publish_event(event, Some(writer), update);
 }
 
 fn publish_chain_snapshot(
-    client: &Client,
     consensus: &tokio::sync::watch::Receiver<Arc<consensus::ConsensusMode>>,
     chain_events: &crate::boundary::server::ChainEventLog,
     writer: &SharedPageWriter,
 ) {
-    let update = chain_update(&client.info(), consensus);
-    chain_events.publish_current(writer, &update);
+    let update = chain_event_update(consensus);
+    chain_events.publish_current_event(writer, update);
 }
 
 fn spawn_shared_page_chain(
@@ -1686,18 +1706,15 @@ fn spawn_shared_page_chain(
 ) {
     let mut imports = client.import_notification_stream().fuse();
     let mut finality = client.finality_notification_stream().fuse();
-    let client = Arc::clone(client);
-    let watched_store = Arc::clone(store);
     let sync_service = Arc::clone(sync_service);
     let mut consensus = consensus.clone();
     spawn.spawn(
         "shared-page-chain",
         None,
         supervised(Arc::downgrade(store), "shared-page-chain", async move {
-            let mut committed = watched_store.changed().ok();
-            publish_chain_snapshot(&client, &consensus, &chain_events, &writer);
-            // Bound: appends one chain event per import or finalization and publishes chain
-            // snapshots until the notification streams close.
+            publish_chain_snapshot(&consensus, &chain_events, &writer);
+            // Bound: appends one chain event per import or finalization and publishes consensus
+            // updates until the notification streams close.
             loop {
                 tokio::select! {
                     import = imports.next() => {
@@ -1712,7 +1729,7 @@ fn spawn_shared_page_chain(
                                 is_major_syncing: sync_service.is_major_syncing(),
                             },
                         );
-                        append_chain_event(event, &client, &consensus, &chain_events, &writer);
+                        append_chain_event(event, &consensus, &chain_events, &writer);
                     }
                     finalized = finality.next() => {
                         let Some(finalized) = finalized else { break };
@@ -1721,26 +1738,13 @@ fn spawn_shared_page_chain(
                             number: finalized.header.number,
                             stale_heads: Vec::from(finalized.stale_heads.as_ref()),
                         };
-                        append_chain_event(event, &client, &consensus, &chain_events, &writer);
+                        append_chain_event(event, &consensus, &chain_events, &writer);
                     }
                     changed = consensus.changed() => {
                         if changed.is_err() {
                             break;
                         }
-                        publish_chain_snapshot(&client, &consensus, &chain_events, &writer);
-                    }
-                    changed = async {
-                        match &mut committed {
-                            Some(wait) => wait.await,
-                            None => core::future::pending().await,
-                        }
-                    } => {
-                        if changed.is_err() {
-                            committed = None;
-                            continue;
-                        }
-                        committed = watched_store.changed().ok();
-                        publish_chain_snapshot(&client, &consensus, &chain_events, &writer);
+                        publish_chain_snapshot(&consensus, &chain_events, &writer);
                     }
                 }
             }

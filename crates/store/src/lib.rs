@@ -83,7 +83,7 @@ pub mod ethereum;
 
 pub mod availability;
 mod block;
-mod cache;
+pub mod cache;
 mod cast;
 pub mod chain;
 mod changes;

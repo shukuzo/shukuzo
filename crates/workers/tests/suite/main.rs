@@ -31,6 +31,8 @@ use shukuzo_workers::pool::{self, Call, Limits, Pool};
 use shukuzo_workers::zygote;
 #[cfg(target_os = "linux")]
 use tokio::runtime::Builder;
+#[cfg(target_os = "linux")]
+use tokio::sync::oneshot::error::TryRecvError;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -132,7 +134,7 @@ fn load(mut socket: UnixStream) -> io::Result<Declaration> {
 }
 
 #[cfg(target_os = "linux")]
-fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
+fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<bool> {
     let mut command = [0];
     socket.read_exact(&mut command)?;
     if declaration.key == LARGE_KEY {
@@ -163,9 +165,34 @@ fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
         b'h' => loop {
             std::thread::park();
         },
+        b'R' => {
+            linux::reuse_trivial(socket);
+            return Ok(true);
+        }
+        b'A' => {
+            linux::reuse_alloc_in_floor(socket);
+            return Ok(true);
+        }
+        b'G' => {
+            linux::reuse_after_growth(socket);
+            return Ok(true);
+        }
         _ => {}
     }
-    Ok(())
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
+    loop {
+        if !serve_once(&declaration, socket)? {
+            return Ok(());
+        }
+        let Some(next) = zygote::try_reuse() else {
+            return Ok(());
+        };
+        socket = next;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -206,6 +233,30 @@ async fn finish(call: Call) {
 }
 
 #[cfg(target_os = "linux")]
+async fn saturate(pool: &Pool<u8>, saturated: &mut Vec<(Call, Pid)>) {
+    loop {
+        let admitted = tokio::select! {
+            call = pool.acquire() => Some(call.unwrap()),
+            () = tokio::time::sleep(core::time::Duration::from_millis(150)) => None,
+        };
+        let Some(call) = admitted else { break };
+        let request = Arc::clone(&call.request);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut socket = request.socket();
+            socket.write_all(b"o").unwrap();
+            let mut header = [0; 9];
+            socket.read_exact(&mut header).unwrap();
+            let raw = i32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+            Pid::from_raw(raw).unwrap()
+        })
+        .await
+        .unwrap();
+        saturated.push((call, worker));
+        assert!(saturated.len() <= pool::PER_CORE);
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn calls(pool: Pool<u8>, mode: &str) {
     let (busy, _, first) = take(&pool, 1).await;
     if mode == "node" {
@@ -226,40 +277,43 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     assert_eq!(first, parent);
     finish(same).await;
     pool.finalized(2);
-    let (next, _, second) = take(&pool, 2).await;
+    let (next, next_pid, second) = take(&pool, 2).await;
     assert_ne!(first, second);
     finish(busy).await;
-    // Saturate the 1 GiB pool so one more request must wait until a Request drops.
-    let mut saturated = vec![next];
-    loop {
-        let admitted = tokio::select! {
-            call = pool.acquire() => Some(call.unwrap()),
-            () = tokio::time::sleep(core::time::Duration::from_millis(150)) => None,
-        };
-        let Some(call) = admitted else { break };
-        let request = Arc::clone(&call.request);
-        tokio::task::spawn_blocking(move || {
-            let mut socket = request.socket();
-            socket.write_all(b"o").unwrap();
-            let mut header = [0; 9];
-            socket.read_exact(&mut header).unwrap();
-        })
-        .await
-        .unwrap();
-        saturated.push(call);
-        assert!(saturated.len() <= pool::PER_CORE);
+    // Saturate the 1 GiB pool so held Requests keep their call-cost share until dropped.
+    let mut saturated = vec![(next, next_pid)];
+    saturate(&pool, &mut saturated).await;
+    // Kill four workers while keeping their Requests alive (4 * 32 MiB > one 104 MiB slot),
+    // wait for all four PIDs to be reaped, then re-saturate so no further worker bytes can return.
+    let mut held_requests = Vec::new();
+    let mut killed_pids = Vec::new();
+    for _ in 0..4 {
+        let (mut released, pid) = saturated.pop().unwrap();
+        released.request.socket().write_all(b"h").unwrap();
+        drop(released.status);
+        assert!(matches!(released.released.try_recv(), Err(TryRecvError::Empty)));
+        held_requests.push((released.request, released.released));
+        killed_pids.push(pid);
     }
-    let released = saturated.pop().unwrap();
-    released.request.socket().write_all(b"h").unwrap();
-    drop(released.status);
-    // The node-side request still holds the slot until dropped.
+    linux::wait_reaped(&killed_pids).await;
+    saturate(&pool, &mut saturated).await;
+    for (_, released) in &mut held_requests {
+        assert!(matches!(released.try_recv(), Err(TryRecvError::Empty)));
+    }
+    let slot_bytes = BUDGET.query_bytes + BUDGET.stack_bytes + BUDGET.call_bytes;
+    let free_while_held = pool.free_bytes();
+    assert!(free_while_held < slot_bytes);
     tokio::select! {
         call = pool.acquire() => panic!("admitted before request drop: {}", call.is_some()),
         () = tokio::time::sleep(core::time::Duration::from_millis(30)) => {}
     }
-    drop(released.request);
+    for (request, released) in held_requests {
+        drop(request);
+        released.await.unwrap_or(());
+    }
+    assert!(pool.free_bytes() >= free_while_held + 4 * BUDGET.call_bytes);
     finish(take(&pool, 2).await.0).await;
-    for call in saturated {
+    for (call, _) in saturated {
         finish(call).await;
     }
     linux::exits(&pool, second).await;
@@ -368,6 +422,7 @@ fn main() {
         check_per_core_saturation();
         linux::node_death();
         linux::pre_fork_burst();
+        linux::check_clean_reuse();
         linux::check_walk_128g();
         linux::check_small_6g();
     }

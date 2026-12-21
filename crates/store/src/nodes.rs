@@ -4,11 +4,11 @@ pub(crate) mod read;
 pub(crate) mod stored;
 pub(crate) mod update;
 
-use parking_lot::Mutex;
-use schnellru::LruMap;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::MemoryDB;
+
+use crate::cache::{self, SharedPool};
 
 /// The nodes an update writes, keyed by their hash: the SDK's `MemoryDB` with the seeded hasher
 /// memory-db and sp-trie give it without `std`. Unkeyed, a block writing chosen values could
@@ -35,23 +35,17 @@ pub(crate) fn materialize(
     Ok(nodes.into_table())
 }
 
-type Map = LruMap<H256, Vec<u8>, crate::cache::Bytes, crate::SeedableRandomState>;
-type Shard = Mutex<Map>;
+type Shard = cache::Shard<H256, Vec<u8>, crate::SeedableRandomState>;
 
 /// Rebuilt subtrees of historical states, within one share of the store's cache budget, keyed by
 /// hash in independently locked shards. A historical node is derived from that state's rows, so a
 /// proof walking down from a root would rebuild each subtree again without them. The head's
 /// nodes are its tries' in memory and never enter it.
-pub(crate) struct SharedCache {
-    hasher: crate::SeedableRandomState,
-    nodes: Vec<Shard>,
-}
+pub(crate) type SharedCache = SharedPool<H256, Vec<u8>, crate::SeedableRandomState>;
 
 impl SharedCache {
     pub(crate) fn new(capacity: u64, hasher: crate::SeedableRandomState) -> Self {
-        let nodes =
-            crate::cache::shards(capacity, |limit| Mutex::new(LruMap::with_hasher(limit, hasher)));
-        Self { hasher, nodes }
+        Self::with_hasher(capacity, cache::CACHE_SHARDS, None, hasher)
     }
 
     pub(crate) fn hasher(&self) -> &crate::SeedableRandomState {
@@ -74,22 +68,22 @@ impl SharedCache {
         .transpose()
     }
 
-    /// The node bytes the shards' eviction counts, as `cache::Bytes` estimates them.
-    pub(crate) fn payload(&self) -> u64 {
-        self.nodes.iter().map(|shard| shard.lock().limiter().payload()).sum()
-    }
-
     pub(crate) fn enabled(&self) -> bool {
         !self.nodes.is_empty()
     }
 
     pub(crate) fn insert(&self, hash: &H256, value: Vec<u8>) {
-        let Some(shard) = self.shard(hash) else { return };
-        let mut shard = shard.lock();
-        // A node's bytes are its hash's, so a resident node is only refreshed.
-        if shard.get(hash).is_none() {
-            crate::cache::admit(&mut shard, value.capacity(), *hash, || value);
-        }
+        let charge = value.capacity();
+        self.admit(
+            Self::shard(hash),
+            |shard| {
+                if shard.get(hash).is_some() {
+                    return None;
+                }
+                Some((charge, ()))
+            },
+            |()| (*hash, value),
+        );
     }
 
     pub(crate) fn consolidate<S: core::hash::BuildHasher + Default>(
@@ -112,13 +106,13 @@ impl SharedCache {
     }
 
     fn with_node<T, F: FnOnce(&[u8]) -> T>(&self, hash: &H256, read: F) -> Option<T> {
-        let mut nodes = self.shard(hash)?.lock();
+        let shard: &Shard = self.nodes.get(Self::shard(hash))?;
+        let mut nodes = shard.lock();
         Some(read(nodes.get(hash)?))
     }
 
-    fn shard(&self, hash: &H256) -> Option<&Shard> {
-        let position = usize::from(hash.0[0]).checked_rem(self.nodes.len())?;
-        self.nodes.get(position)
+    fn shard(hash: &H256) -> usize {
+        usize::from(hash.0[0]) % cache::CACHE_SHARDS
     }
 }
 

@@ -2,20 +2,21 @@
 
 use core::convert::Infallible;
 use core::fmt;
-use core::hash::BuildHasherDefault;
-use std::collections::{HashMap, HashSet};
+use core::hash::{BuildHasherDefault, Hash};
+use std::collections::{HashSet, VecDeque};
 use std::hash::DefaultHasher;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 use sc_client_api::backend::{self, BlockImportOperation, NewBlockState, TrieCacheContext};
 use sc_client_api::{AuxStore, UsageInfo};
-use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::Budget;
+use shukuzo_store::SeedableRandomState;
+use shukuzo_store::cache::SharedPool;
 use shukuzo_store::frame::FrameError;
 use shukuzo_store::ladder::{self, PageError, Seek, StateCache, StateFetch};
-use shukuzo_workers::shared_page::SharedPageReader;
+use shukuzo_workers::shared_page::{SharedPageReader, Snapshot};
 use sp_blockchain::{
     BlockGap, BlockGapType, BlockStatus, CachedHeaderMetadata, HeaderBackend, HeaderMetadata, Info,
 };
@@ -34,24 +35,35 @@ use sp_trie::{DBValue, MerkleValue};
 
 use crate::boundary::wire::{
     AuxGetRequest, BlockHashRequest, BlockNumberRequest, BodyRawRequest, HaveStateRequest,
-    HeaderRequest, JustificationsRequest, StateAvailability, StateGetRequest, StateHashRequest,
-    StateNodeRequest, StatePageRequest, TreeLinksRequest, WireBlockchainError, WireError,
+    HeaderRequest, JustificationsRequest, StateAvailability, StateCodeReply, StateCodeRequest,
+    StateGetBatchRequest, StateGetRequest, StateHashRequest, StateNodeRequest, StatePageRequest,
+    TreeLinksRequest, WireBlockchainError, WireError,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
+use crate::rpc::concurrency::Permits;
+use crate::rpc::remote::cache::{
+    FlightError, ReadCache, Reads, StateProvenance, StorageBytes, StorageRead,
+};
 
-type NodeCache = HashMap<H256, DBValue, BuildHasherDefault<DefaultHasher>>;
+const NODE_CACHE_BYTES: usize = shukuzo_store::frame::CALL_BYTES;
 
-enum CapturedError {
-    BackendMessage(String),
-    Boundary(BoundaryError),
-}
+type NodeCache = SharedPool<H256, DBValue, BuildHasherDefault<DefaultHasher>>;
 
-impl CapturedError {
-    fn into_blockchain_error(self) -> sp_blockchain::Error {
-        match self {
-            Self::BackendMessage(message) => sp_blockchain::Error::Backend(message),
-            Self::Boundary(error) => error.into_blockchain_error(),
-        }
+fn copy_error(error: &BoundaryError) -> BoundaryError {
+    match error {
+        BoundaryError::Remote(wire) => BoundaryError::Remote(wire.clone()),
+        BoundaryError::ReadOnly => BoundaryError::ReadOnly,
+        BoundaryError::Unsupported => BoundaryError::Unsupported,
+        BoundaryError::Frame(frame) => BoundaryError::Frame(match frame {
+            FrameError::Closed => FrameError::Closed,
+            FrameError::Limit => FrameError::Limit,
+            FrameError::Malformed => FrameError::Malformed,
+            FrameError::Oversized => FrameError::Oversized,
+            FrameError::Io(cause) => match cause.raw_os_error() {
+                Some(code) => FrameError::Io(std::io::Error::from_raw_os_error(code)),
+                None => FrameError::Closed,
+            },
+        }),
     }
 }
 
@@ -60,40 +72,35 @@ impl CapturedError {
 pub struct RemoteTrieDb {
     client: BoundaryClient,
     block: H256,
-    nodes: Arc<Mutex<NodeCache>>,
-    error: Arc<Mutex<Option<CapturedError>>>,
+    nodes: Arc<NodeCache>,
+    error: Arc<Mutex<Option<sp_blockchain::Error>>>,
 }
 
 impl RemoteTrieDb {
-    /// Creates a trie node reader targeting `block`.
-    pub fn new(client: BoundaryClient, block: &H256) -> Self {
+    /// Creates a trie node reader targeting `block` with a bounded per-trie node cache.
+    pub(crate) fn new(client: BoundaryClient, block: &H256, capacity: usize) -> Self {
         Self {
             client,
             block: *block,
-            nodes: Arc::new(Mutex::new(HashMap::with_hasher(BuildHasherDefault::new()))),
+            nodes: Arc::new(SharedPool::with_hasher(
+                u64::try_from(capacity).expect("usize fits inside u64"),
+                1,
+                None,
+                BuildHasherDefault::new(),
+            )),
             error: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Takes the first boundary error observed during state or trie lookups, if any.
     pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
-        self.error.lock().take().map(CapturedError::into_blockchain_error)
+        self.error.lock().take()
     }
 
     fn capture_error(&self, error: &BoundaryError) {
         let mut slot = self.error.lock();
         if slot.is_none() {
-            let captured = match error {
-                BoundaryError::Remote(wire_error) => {
-                    CapturedError::Boundary(BoundaryError::Remote(wire_error.clone()))
-                }
-                BoundaryError::Frame(frame_error) => {
-                    CapturedError::BackendMessage(format!("{frame_error}"))
-                }
-                BoundaryError::ReadOnly => CapturedError::Boundary(BoundaryError::ReadOnly),
-                BoundaryError::Unsupported => CapturedError::Boundary(BoundaryError::Unsupported),
-            };
-            *slot = Some(captured);
+            *slot = Some(error.to_blockchain_error());
         }
     }
 }
@@ -110,7 +117,7 @@ impl TrieBackendStorage<BlakeTwo256> for RemoteTrieDb {
         key: &H256,
         prefix: (&[u8], Option<u8>),
     ) -> Result<Option<DBValue>, DefaultError> {
-        let cached = self.nodes.lock().get(key).cloned();
+        let cached = self.nodes.lookup(0, key);
         if let Some(node) = cached {
             return Ok(Some(node));
         }
@@ -122,7 +129,7 @@ impl TrieBackendStorage<BlakeTwo256> for RemoteTrieDb {
         match self.client.call(request) {
             Ok(node) => {
                 if let Some(bytes) = &node {
-                    let _ = self.nodes.lock().insert(*key, bytes.clone());
+                    self.nodes.replace(0, key, bytes);
                 }
                 Ok(node)
             }
@@ -307,28 +314,42 @@ pub struct RemoteTrie {
     client: BoundaryClient,
     block: H256,
     trie: TrieBackend<RemoteTrieDb, BlakeTwo256>,
-    cache: StateCache,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "each trie initializes its ladder once on the first state read"
+    )]
+    cache: OnceLock<StateCache>,
 }
 
 impl RemoteTrie {
     /// Creates a state backend at `block` with committed `state_root`.
     pub fn new(client: BoundaryClient, block: &H256, state_root: &H256) -> Self {
-        let db = RemoteTrieDb::new(client.clone(), block);
+        let db = RemoteTrieDb::new(client.clone(), block, NODE_CACHE_BYTES);
         let trie = TrieBackendBuilder::new(db, *state_root).build();
         Self {
             client,
             block: *block,
             trie,
-            cache: StateCache::new(&Arc::new(
-                Budget::try_new(shukuzo_store::frame::CALL_BYTES)
-                    .expect("the call budget is positive"),
-            )),
+            #[expect(
+                clippy::disallowed_types,
+                reason = "the per-trie ladder declared by RemoteTrie"
+            )]
+            cache: OnceLock::new(),
         }
     }
 
     /// Takes the first boundary error observed during state or trie lookups, if any.
     pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
         self.trie.backend_storage().take_blockchain_error()
+    }
+
+    fn state_cache(&self) -> &StateCache {
+        self.cache.get_or_init(|| {
+            StateCache::new(&Arc::new(
+                Budget::try_new(shukuzo_store::frame::CALL_BYTES)
+                    .expect("the call budget is positive"),
+            ))
+        })
     }
 
     const fn fetch(&self) -> RemoteFetch<'_> {
@@ -345,8 +366,10 @@ impl RemoteTrie {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<H256>, BoundaryError> {
-        if let Some(cached) = self.cache.cached(child, key, |value| value.map(BlakeTwo256::hash)) {
-            return Ok(cached);
+        if let Some(cache) = self.cache.get()
+            && let Some(hit) = cache.cached(child, key, |value| value.map(BlakeTwo256::hash))
+        {
+            return Ok(hit);
         }
         self.client.call(StateHashRequest {
             block: self.block,
@@ -361,7 +384,7 @@ impl RemoteTrie {
         key: &[u8],
         receive: F,
     ) -> Result<T, BoundaryError> {
-        self.cache.read(&self.fetch(), child, key, receive).map_err(map_page_error)
+        self.state_cache().read(&self.fetch(), child, key, receive).map_err(map_page_error)
     }
 
     fn next_key(
@@ -369,7 +392,7 @@ impl RemoteTrie {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<StorageKey>, BoundaryError> {
-        self.cache.next(&self.fetch(), child, &[], key, Seek::After).map_err(map_page_error)
+        self.state_cache().next(&self.fetch(), child, &[], key, Seek::After).map_err(map_page_error)
     }
 }
 
@@ -585,23 +608,197 @@ impl BlockImportOperation<Block> for ReadOnlyImportOperation {
     }
 }
 
-/// Read-only blockchain view over the shared status page, local header-metadata LRU, and boundary socket.
-pub struct RemoteBlockchain {
+#[derive(Clone)]
+struct ReadSource {
     client: BoundaryClient,
     shared_page: Arc<SharedPageReader>,
-    metadata: Mutex<LruMap<H256, CachedHeaderMetadata<Block>, ByLength>>,
+    cache: Arc<ReadCache>,
+}
+
+type Fetch<K, V> = fn(&ReadSource, &K) -> Result<V, BoundaryError>;
+
+impl ReadSource {
+    fn resolve_sync<
+        K: Clone + Eq + Hash + Send + 'static,
+        V: Clone + Send + 'static,
+        F: FnOnce() -> K,
+    >(
+        &self,
+        hit: Option<V>,
+        flights: &Reads<K, V>,
+        key: F,
+        fetch: Fetch<K, V>,
+    ) -> Result<V, FlightError> {
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
+        flights.coalesce_sync(key(), |key| fetch(self, key))
+    }
+
+    // A previous flight may have filled the cache while this caller waited for admission.
+    async fn resolve_async<
+        K: Clone + Eq + Hash + Send + 'static,
+        V: Clone + Send + 'static,
+        F: FnOnce() -> K,
+    >(
+        &self,
+        permits: Permits,
+        hit: Option<V>,
+        flights: &Reads<K, V>,
+        key: F,
+        fetch: Fetch<K, V>,
+    ) -> Result<V, Box<sp_blockchain::Error>> {
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
+        let source = self.clone();
+        flights
+            .coalesce_async(key(), permits, move |key| fetch(&source, key))
+            .await
+            .map_err(|error| Box::new(error.into_blockchain_error()))
+    }
+
+    fn fetch_hash(&self, number: u32) -> Result<Option<H256>, BoundaryError> {
+        let finalized = number <= self.shared_page.snapshot().finalized_number;
+        let hash = self.client.call(BlockHashRequest { number })?;
+        if let Some(found) = hash
+            && finalized
+        {
+            self.cache.put_finalized_block_hash(number, &found);
+        }
+        Ok(hash)
+    }
+
+    fn resolve_provenance(
+        &self,
+        hash: &H256,
+        known_number: Option<u32>,
+        snap: &Snapshot,
+    ) -> StateProvenance {
+        if let Some(number) = self.cache.known_finalized_canonical(hash, snap) {
+            return StateProvenance::FinalizedCanonical(number);
+        }
+        if !hash.is_zero() && *hash == H256(snap.best_hash) {
+            return StateProvenance::Unfinalized;
+        }
+        let has_finalized_floor =
+            snap.has_finalized_state() && snap.has_state_floor() && snap.finalized_number > 0;
+        if hash.is_zero() || !has_finalized_floor {
+            return StateProvenance::Unfinalized;
+        }
+        let number = match known_number {
+            Some(number) => number,
+            None => match self.cache.header(hash) {
+                Some(header) => header.number,
+                None => return StateProvenance::Unfinalized,
+            },
+        };
+        if number > snap.finalized_number {
+            return StateProvenance::Unfinalized;
+        }
+        let canonical = match self.cache.block_hash(number, snap) {
+            Some(found) => {
+                if found == *hash {
+                    self.cache.put_finalized_block_hash(number, hash);
+                }
+                Some(found)
+            }
+            None => match self.fetch_hash(number) {
+                Ok(found) => found,
+                Err(_) => None,
+            },
+        };
+        if canonical == Some(*hash) {
+            StateProvenance::FinalizedCanonical(number)
+        } else {
+            StateProvenance::Unfinalized
+        }
+    }
+
+    fn live_provenance(&self, block: &H256) -> Option<StateProvenance> {
+        let snap = self.shared_page.snapshot();
+        let provenance = self.resolve_provenance(block, None, &snap);
+        if provenance.is_state_live(block, &snap) { Some(provenance) } else { None }
+    }
+
+    fn fetch_header(&self, hash: &H256) -> Result<Option<Arc<Header>>, BoundaryError> {
+        let Some(header) = self.client.call(HeaderRequest { block: *hash })? else {
+            return Ok(None);
+        };
+        let provenance =
+            self.resolve_provenance(hash, Some(header.number), &self.shared_page.snapshot());
+        let header = Arc::new(header);
+        self.cache.put_header(hash, Arc::clone(&header), provenance);
+        Ok(Some(header))
+    }
+
+    fn fetch_storage(&self, read: &Arc<StorageRead>) -> Result<StorageBytes, BoundaryError> {
+        let raw = self.client.call(StateGetRequest {
+            block: read.block,
+            child: read.child.clone(),
+            key: read.key.clone(),
+        })?;
+        let value = raw.map(bytes::Bytes::from);
+        if let Some(provenance) = self.live_provenance(&read.block) {
+            self.cache.put_storage(Arc::clone(read), value.clone(), provenance);
+        }
+        Ok(value)
+    }
+
+    fn fetch_code(&self, block: &H256) -> Result<Arc<StateCodeReply>, BoundaryError> {
+        let reply = Arc::new(self.client.call(StateCodeRequest { block: *block })?);
+        if let Some(provenance) = self.live_provenance(block) {
+            self.cache.put_state_code(block, Arc::clone(&reply), provenance);
+        }
+        Ok(reply)
+    }
+}
+
+fn build_batch_chunks(
+    keys: &[sp_core::storage::StorageKey],
+    misses: &[usize],
+) -> VecDeque<Vec<usize>> {
+    let max_key_bytes = boundary::FRAME_BYTES / 2;
+    let mut queue: VecDeque<Vec<usize>> = VecDeque::new();
+    let mut current = Vec::new();
+    let mut current_bytes: usize = 0;
+    for &index in misses {
+        let key_len = keys.get(index).map(|key| key.0.len()).unwrap_or(0);
+        if !current.is_empty()
+            && (current.len() >= boundary::PAGE
+                || current_bytes.saturating_add(key_len) > max_key_bytes)
+        {
+            queue.push_back(core::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(index);
+        current_bytes = current_bytes.saturating_add(key_len);
+    }
+    if !current.is_empty() {
+        queue.push_back(current);
+    }
+    queue
+}
+
+/// Read-only blockchain view over the shared status page, serving read cache, and boundary socket.
+pub struct RemoteBlockchain {
+    source: ReadSource,
 }
 
 impl RemoteBlockchain {
-    /// Creates a blockchain view sharing `client` and `shared_page`.
-    pub fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
-        let capacity = u32::try_from(boundary::PAGE).expect("boundary page bound fits u32");
-        Self { client, shared_page, metadata: Mutex::new(LruMap::new(ByLength::new(capacity))) }
+    /// Reads the latest lock-free status snapshot from the shared page.
+    pub fn snapshot(&self) -> Snapshot {
+        self.source.shared_page.snapshot()
     }
 
-    /// Reads the latest lock-free status snapshot from the shared page.
-    pub fn snapshot(&self) -> shukuzo_workers::shared_page::Snapshot {
-        self.shared_page.snapshot()
+    fn header_arc_sync(&self, hash: &H256) -> Result<Option<Arc<Header>>, FlightError> {
+        let cache = &self.source.cache;
+        self.source.resolve_sync(
+            cache.header(hash).map(Some),
+            &cache.pending().headers,
+            || *hash,
+            ReadSource::fetch_header,
+        )
     }
 }
 
@@ -613,13 +810,13 @@ impl fmt::Debug for RemoteBlockchain {
 
 impl HeaderBackend<Block> for RemoteBlockchain {
     fn header(&self, hash: H256) -> sp_blockchain::Result<Option<Header>> {
-        self.client
-            .call(HeaderRequest { block: hash })
-            .map_err(BoundaryError::into_blockchain_error)
+        self.header_arc_sync(&hash)
+            .map_err(FlightError::into_blockchain_error)
+            .map(|found| found.map(|header| (*header).clone()))
     }
 
     fn info(&self) -> Info<Block> {
-        let snap = self.shared_page.snapshot();
+        let snap = self.snapshot();
         let finalized_hash = H256(snap.finalized_hash);
         let finalized_state = if snap.has_finalized_state() {
             Some((finalized_hash, snap.finalized_number))
@@ -651,21 +848,29 @@ impl HeaderBackend<Block> for RemoteBlockchain {
     }
 
     fn number(&self, hash: H256) -> sp_blockchain::Result<Option<u32>> {
-        let cached = self.metadata.lock().get(&hash).map(|meta| meta.number);
-        if let Some(number) = cached {
+        let snap = self.snapshot();
+        if let Some(number) = self.source.cache.known_finalized_canonical(&hash, &snap) {
             return Ok(Some(number));
         }
-        self.client.call(BlockNumberRequest { hash }).map_err(BoundaryError::into_blockchain_error)
+        if let Some(header) = self.source.cache.header(&hash) {
+            return Ok(Some(header.number));
+        }
+        self.source
+            .client
+            .call(BlockNumberRequest { hash })
+            .map_err(BoundaryError::into_blockchain_error)
     }
 
     fn hash(&self, number: u32) -> sp_blockchain::Result<Option<H256>> {
-        if number == 0 {
-            let genesis = H256(self.shared_page.snapshot().genesis_hash);
-            if !genesis.is_zero() {
-                return Ok(Some(genesis));
-            }
-        }
-        self.client.call(BlockHashRequest { number }).map_err(BoundaryError::into_blockchain_error)
+        let cache = &self.source.cache;
+        self.source
+            .resolve_sync(
+                cache.block_hash(number, &self.snapshot()).map(Some),
+                &cache.pending().hashes,
+                || number,
+                |source, height| source.fetch_hash(*height),
+            )
+            .map_err(FlightError::into_blockchain_error)
     }
 }
 
@@ -673,32 +878,27 @@ impl HeaderMetadata<Block> for RemoteBlockchain {
     type Error = sp_blockchain::Error;
 
     fn header_metadata(&self, hash: H256) -> Result<CachedHeaderMetadata<Block>, Self::Error> {
-        let cached = self.metadata.lock().get(&hash).cloned();
-        if let Some(meta) = cached {
-            return Ok(meta);
-        }
-        let Some(header) = self.header(hash)? else {
+        let Some(header) =
+            self.header_arc_sync(&hash).map_err(FlightError::into_blockchain_error)?
+        else {
             return Err(sp_blockchain::Error::UnknownBlock(format!(
                 "Header was not found in the database: {hash:?}"
             )));
         };
-        let meta = CachedHeaderMetadata::from(&header);
-        let _ = self.metadata.lock().insert(hash, meta.clone());
-        Ok(meta)
+        Ok(CachedHeaderMetadata::from(&*header))
     }
 
-    fn insert_header_metadata(&self, hash: H256, header_metadata: CachedHeaderMetadata<Block>) {
-        let _ = self.metadata.lock().insert(hash, header_metadata);
-    }
+    fn insert_header_metadata(&self, _hash: H256, _header_metadata: CachedHeaderMetadata<Block>) {}
 
     fn remove_header_metadata(&self, hash: H256) {
-        let _ = self.metadata.lock().remove(&hash);
+        self.source.cache.remove_header(&hash);
     }
 }
 
 impl sp_blockchain::Backend<Block> for RemoteBlockchain {
     fn body(&self, hash: H256) -> sp_blockchain::Result<Option<Vec<OpaqueExtrinsic>>> {
         let Some(raw_extrinsics) = self
+            .source
             .client
             .call(BodyRawRequest { block: hash })
             .map_err(BoundaryError::into_blockchain_error)?
@@ -715,23 +915,26 @@ impl sp_blockchain::Backend<Block> for RemoteBlockchain {
     }
 
     fn justifications(&self, hash: H256) -> sp_blockchain::Result<Option<Justifications>> {
-        self.client
+        self.source
+            .client
             .call(JustificationsRequest { block: hash })
             .map_err(BoundaryError::into_blockchain_error)
     }
 
     fn last_finalized(&self) -> sp_blockchain::Result<H256> {
-        Ok(H256(self.shared_page.snapshot().finalized_hash))
+        Ok(H256(self.snapshot().finalized_hash))
     }
 
     fn leaves(&self) -> sp_blockchain::Result<Vec<H256>> {
-        self.client
+        self.source
+            .client
             .call(TreeLinksRequest { parent: None })
             .map_err(BoundaryError::into_blockchain_error)
     }
 
     fn children(&self, parent_hash: H256) -> sp_blockchain::Result<Vec<H256>> {
-        self.client
+        self.source
+            .client
             .call(TreeLinksRequest { parent: Some(parent_hash) })
             .map_err(BoundaryError::into_blockchain_error)
     }
@@ -747,26 +950,251 @@ impl sp_blockchain::Backend<Block> for RemoteBlockchain {
 
 /// Read-only `sc_client_api::Backend` implementation for the serving process.
 pub struct RemoteBackend {
-    client: BoundaryClient,
     blockchain: RemoteBlockchain,
     import_lock: RwLock<()>,
 }
 
 impl RemoteBackend {
-    /// Creates a read-only backend backed by `client` and `shared_page`.
-    pub fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
-        let blockchain = RemoteBlockchain::new(client.clone(), shared_page);
-        Self { client, blockchain, import_lock: RwLock::new(()) }
+    /// Creates a read-only backend with an explicitly sized, seeded serving read cache.
+    pub fn with_cache(
+        client: BoundaryClient,
+        shared_page: Arc<SharedPageReader>,
+        read_cache_bytes: usize,
+        hasher: SeedableRandomState,
+    ) -> Self {
+        let cache = ReadCache::new(read_cache_bytes, hasher);
+        let blockchain = RemoteBlockchain { source: ReadSource { client, shared_page, cache } };
+        Self { blockchain, import_lock: RwLock::new(()) }
     }
 
     /// Returns a handle to the boundary client.
     pub const fn boundary(&self) -> &BoundaryClient {
-        &self.client
+        &self.blockchain.source.client
     }
 
     /// Checks state availability at `hash`, distinguishing available state, pruned state, and unknown blocks.
     pub fn try_state_availability(&self, hash: &H256) -> Result<StateAvailability, BoundaryError> {
-        self.client.call(HaveStateRequest { block: *hash })
+        self.boundary().call(HaveStateRequest { block: *hash })
+    }
+
+    /// Returns `true` iff `SharedPage` + cached provenance synchronously prove state at `block` is
+    /// live and unpruned (used by `Memo` to skip per-hit `verify` IPCs).
+    pub(crate) fn is_state_live(&self, block: &H256) -> bool {
+        let snap = self.blockchain.snapshot();
+        self.blockchain.source.cache.is_state_live(block, &snap)
+    }
+
+    /// Pure in-memory header lookup (0 IPC; never blocks).
+    pub(crate) fn try_cached_header(&self, hash: &H256) -> Option<Arc<Header>> {
+        self.blockchain.source.cache.header(hash)
+    }
+
+    /// Pure in-memory finalized/head block-hash lookup (0 IPC; never blocks).
+    pub(crate) fn try_cached_block_hash(&self, number: u32) -> Option<H256> {
+        let snap = self.blockchain.snapshot();
+        self.blockchain.source.cache.block_hash(number, &snap)
+    }
+
+    /// Pure in-memory storage lookup validated against `SharedPage` (0 IPC; never blocks).
+    pub(crate) fn try_cached_storage(
+        &self,
+        block: &H256,
+        child: Option<&[u8]>,
+        key: &[u8],
+    ) -> Option<StorageBytes> {
+        let snap = self.blockchain.snapshot();
+        self.blockchain.source.cache.storage(block, child, key, &snap)
+    }
+
+    /// Pure in-memory `StateCode` lookup validated against `SharedPage` (0 IPC; never blocks).
+    pub(crate) fn try_cached_state_code(&self, block: &H256) -> Option<Arc<StateCodeReply>> {
+        let snap = self.blockchain.snapshot();
+        self.blockchain.source.cache.state_code(block, &snap)
+    }
+
+    pub(crate) async fn header_async(
+        &self,
+        permits: Permits,
+        hash: &H256,
+    ) -> Result<Option<Arc<Header>>, Box<sp_blockchain::Error>> {
+        let source = &self.blockchain.source;
+        source
+            .resolve_async(
+                permits,
+                self.try_cached_header(hash).map(Some),
+                &source.cache.pending().headers,
+                || *hash,
+                ReadSource::fetch_header,
+            )
+            .await
+    }
+
+    pub(crate) async fn block_hash_async(
+        &self,
+        permits: Permits,
+        number: u32,
+    ) -> Result<Option<H256>, Box<sp_blockchain::Error>> {
+        let source = &self.blockchain.source;
+        source
+            .resolve_async(
+                permits,
+                self.try_cached_block_hash(number).map(Some),
+                &source.cache.pending().hashes,
+                || number,
+                |source, height| source.fetch_hash(*height),
+            )
+            .await
+    }
+
+    pub(crate) async fn storage_async(
+        &self,
+        permits: Permits,
+        block: &H256,
+        child: Option<Vec<u8>>,
+        key: Vec<u8>,
+    ) -> Result<StorageBytes, Box<sp_blockchain::Error>> {
+        let source = &self.blockchain.source;
+        source
+            .resolve_async(
+                permits,
+                self.try_cached_storage(block, child.as_deref(), &key),
+                &source.cache.pending().values,
+                || Arc::new(StorageRead { block: *block, child, key }),
+                ReadSource::fetch_storage,
+            )
+            .await
+    }
+
+    pub(crate) async fn state_code_async(
+        &self,
+        permits: Permits,
+        block: &H256,
+    ) -> Result<Arc<StateCodeReply>, Box<sp_blockchain::Error>> {
+        let source = &self.blockchain.source;
+        source
+            .resolve_async(
+                permits,
+                self.try_cached_state_code(block),
+                &source.cache.pending().codes,
+                || *block,
+                ReadSource::fetch_code,
+            )
+            .await
+    }
+
+    pub(crate) fn storage_sync(
+        &self,
+        block: &H256,
+        child: Option<&[u8]>,
+        key: &[u8],
+    ) -> Result<StorageBytes, FlightError> {
+        let source = &self.blockchain.source;
+        source.resolve_sync(
+            self.try_cached_storage(block, child, key),
+            &source.cache.pending().values,
+            || StorageRead::new(block, child, key),
+            ReadSource::fetch_storage,
+        )
+    }
+
+    pub(crate) fn state_code_boundary(
+        &self,
+        block: &H256,
+    ) -> Result<Arc<StateCodeReply>, BoundaryError> {
+        let source = &self.blockchain.source;
+        source
+            .resolve_sync(
+                self.try_cached_state_code(block),
+                &source.cache.pending().codes,
+                || *block,
+                ReadSource::fetch_code,
+            )
+            .map_err(|error| match error {
+                FlightError::Boundary(inner) => match Arc::try_unwrap(inner) {
+                    Ok(original) => original,
+                    Err(shared) => copy_error(&shared),
+                },
+                FlightError::Aborted => BoundaryError::Frame(FrameError::Closed),
+            })
+    }
+
+    pub(crate) fn state_code_sync(
+        &self,
+        block: &H256,
+    ) -> Result<Arc<StateCodeReply>, Box<sp_blockchain::Error>> {
+        self.state_code_boundary(block).map_err(|error| Box::new(error.into_blockchain_error()))
+    }
+
+    pub(crate) fn storage_batch_sync(
+        &self,
+        block: &H256,
+        child: Option<&[u8]>,
+        keys: &[sp_core::storage::StorageKey],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<StorageBytes>>, BoundaryError> {
+        let source = &self.blockchain.source;
+        let snap = self.blockchain.snapshot();
+        let mut results = Vec::with_capacity(keys.len());
+        let mut misses = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            match source.cache.storage(block, child, &key.0, &snap) {
+                Some(value) => results.push(value),
+                None => {
+                    misses.push(index);
+                    results.push(None);
+                }
+            }
+        }
+        let mut queue = build_batch_chunks(keys, &misses);
+        // Bound: each iteration completes a chunk or halves a chunk of length > 1.
+        while let Some(mut chunk) = queue.pop_front() {
+            if cancelled() {
+                return Ok(None);
+            }
+            let request_keys = chunk
+                .iter()
+                .map(|&index| keys.get(index).expect("miss index lies within keys").0.clone())
+                .collect();
+            let reply = source.client.call(StateGetBatchRequest {
+                block: *block,
+                child: child.map(Vec::from),
+                keys: request_keys,
+            });
+            match reply {
+                Ok(values) if values.len() != chunk.len() => {
+                    return Err(BoundaryError::Frame(FrameError::Malformed));
+                }
+                Ok(values) => {
+                    // reason: the reply length matches the chunk.
+                    for (index, raw) in chunk.into_iter().zip(values) {
+                        *results.get_mut(index).expect("one result per key") =
+                            raw.map(bytes::Bytes::from);
+                    }
+                }
+                Err(BoundaryError::Remote(WireError::Limit)) if chunk.len() > 1 => {
+                    let middle = chunk.len() / 2;
+                    let right = chunk.get(middle..).expect("the midpoint lies inside the chunk");
+                    queue.push_front(Vec::from(right));
+                    chunk.truncate(middle);
+                    queue.push_front(chunk);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !misses.is_empty()
+            && let Some(provenance) = source.live_provenance(block)
+        {
+            for index in misses {
+                let key = keys.get(index).expect("miss index lies within keys");
+                let value = results.get(index).expect("one result per key");
+                source.cache.put_storage(
+                    StorageRead::new(block, child, &key.0),
+                    value.clone(),
+                    provenance,
+                );
+            }
+        }
+        Ok(Some(results))
     }
 }
 
@@ -793,7 +1221,7 @@ impl AuxStore for RemoteBackend {
 
     // plainstyle-allow(accessor-prefix): the SDK's `sc_client_api::AuxStore` trait fixes this method name.
     fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
-        self.client
+        self.boundary()
             .call(AuxGetRequest { key: Vec::from(key) })
             .map_err(BoundaryError::into_blockchain_error)
     }
@@ -887,7 +1315,7 @@ impl backend::Backend<Block> for RemoteBackend {
             self.try_state_availability(&hash).map_err(BoundaryError::into_blockchain_error)?;
         match availability {
             StateAvailability::Available(state_root) => {
-                Ok(RemoteTrie::new(self.client.clone(), &hash, &state_root))
+                Ok(RemoteTrie::new(self.boundary().clone(), &hash, &state_root))
             }
             StateAvailability::Discarded => {
                 Err(BoundaryError::Remote(WireError::StateDiscarded { hash })
@@ -921,5 +1349,28 @@ impl backend::Backend<Block> for RemoteBackend {
 
     fn requires_full_sync(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl RemoteBackend {
+        pub(crate) fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
+            Self::with_cache(client, shared_page, 16 << 20, SeedableRandomState::fixed())
+        }
+    }
+
+    impl RemoteTrieDb {
+        pub(crate) fn cached_node_bytes(&self) -> usize {
+            usize::try_from(self.nodes.budget().used()).unwrap()
+        }
+    }
+
+    impl RemoteTrie {
+        pub(crate) fn has_state_cache(&self) -> bool {
+            self.cache.get().is_some()
+        }
     }
 }

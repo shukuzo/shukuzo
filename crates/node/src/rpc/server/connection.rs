@@ -379,13 +379,14 @@ impl Connection {
             if self.read.bytes().is_empty() {
                 self.read = Buffer::default();
             }
-            if self.read.needs_admission() && !self.admitted().await {
+            let maximum = self.endpoint.input_limit();
+            if self.read.needs_admission() && !self.admitted(self.read.http_credit(maximum)).await {
                 break;
             }
             let filter = if self.endpoint.hosts { HostFilter::On } else { HostFilter::Off };
-            let mut pending = match framing::head(self.read.bytes_mut(), filter) {
+            let pending = match framing::head(self.read.bytes_mut(), filter) {
                 Ok(Some(pending)) => pending,
-                Ok(None) => match self.fill(self.endpoint.input_limit()).await {
+                Ok(None) => match self.fill(maximum, self.read.http_credit(maximum)).await {
                     Filled::More => continue,
                     Filled::Ended => break,
                 },
@@ -394,7 +395,11 @@ impl Connection {
                     break;
                 }
             };
-            pending.input = self.read.owner().cloned();
+            // A skipped body may need one more immediate read.
+            let capacity = self.read.next_capacity(maximum);
+            if !self.admitted(input::completion_for(pending.header_bytes, capacity)).await {
+                break;
+            }
             let next = self.request(pending, &calls).await;
             if self.read.bytes().is_empty() && !matches!(&next, Next::Upgrade(_)) {
                 self.read = Buffer::default();
@@ -412,6 +417,9 @@ impl Connection {
                 }
                 Next::Upgrade(limiter) => {
                     drop(calls);
+                    if !self.admitted(self.read.upgrade_credit()).await {
+                        break;
+                    }
                     // reason: the session is a task of its own, so an idle WebSocket holds no
                     // HTTP connection's task beside its own.
                     drop(tokio::task::spawn_local(crate::rpc::server::websocket::serve(
@@ -431,7 +439,7 @@ impl Connection {
         clippy::disallowed_types,
         reason = "the receive future sets the flag through a shared reference while this task reads it"
     )]
-    async fn fill(&mut self, maximum: usize) -> Filled {
+    async fn fill(&mut self, maximum: usize, allowance: usize) -> Filled {
         if !self.flushed().await {
             return Filled::Ended;
         }
@@ -446,7 +454,7 @@ impl Connection {
             &self.stream,
             maximum,
             &self.shared.input,
-            input::completion(self.endpoint.input_limit()),
+            allowance,
             &paused,
             |cx| {
                 if waiting {
@@ -464,19 +472,22 @@ impl Connection {
         }
     }
 
-    /// A retained tail starts its next request with full completion authority, after queued
-    /// output drains. Waiting for bytes observes the same absolute deadline and stop.
+    /// Drain queued output before waiting for credit under the input deadline.
     #[expect(
         clippy::disallowed_types,
         reason = "the admit future sets the flag through a shared reference while this task reads it"
     )]
-    async fn admitted(&mut self) -> bool {
+    async fn admitted(&mut self, allowance: usize) -> bool {
+        if self.read.admitted(allowance) {
+            return true;
+        }
         if !self.flushed().await {
             return false;
         }
-        if framing::Queued::default()
-            .end(self.read.bytes(), self.endpoint.input_limit())
-            .is_some_and(|end| end <= self.read.bytes().len())
+        if self.read.needs_admission()
+            && framing::Queued::default()
+                .end(self.read.bytes(), self.endpoint.input_limit())
+                .is_some_and(|end| end <= self.read.bytes().len())
         {
             // A complete queued request is waiting for allocation authority, not its sender.
             self.socket.requested();
@@ -489,7 +500,7 @@ impl Connection {
             _ = self.stop.wait_for(|stopped| *stopped) => false,
             () = self.socket.expired() => false,
             admitted = self.read.admit(&self.shared.input,
-                input::completion(self.endpoint.input_limit()), &paused) => admitted.is_ok(),
+                allowance, &paused) => admitted.is_ok(),
         }
     }
 
@@ -663,7 +674,7 @@ impl Connection {
         let inline = {
             let input = body.bytes(self.read.bytes());
             call::shape(input).map(|(shape, bytes)| {
-                (shape, input.len() - bytes.len(), calls.inline(shape, bytes, limiter))
+                (input.len() - bytes.len(), calls.inline(shape, bytes, limiter))
             })
         };
         match inline {
@@ -671,9 +682,8 @@ impl Connection {
                 consume(&mut self.read, body.buffered());
                 Some(Answer::Invalid)
             }
-            Some((shape, offset, call::Inline::Deferred)) => {
+            Some((offset, call::Inline::Deferred(shape))) => {
                 let length = body.buffered();
-                drop(pending.input.take());
                 pending.input =
                     Some(self.read.workspace(2 * pending.header_bytes + input::OWNED_BYTES));
                 let mut work = self.read.workspace(length + input::OWNED_BYTES);
@@ -701,7 +711,7 @@ impl Connection {
                 drop(input);
                 Some(Answer::Response(answer))
             }
-            Some((_, _, call::Inline::Answered(answer))) => {
+            Some((_, call::Inline::Answered(answer))) => {
                 consume(&mut self.read, body.buffered());
                 Some(Answer::Response(answer))
             }
@@ -716,7 +726,6 @@ impl Connection {
         limiter: Option<&Limiter>,
     ) -> Next {
         let next = self.skip(&mut pending);
-        drop(pending.input.take());
         pending.input = Some(self.read.workspace(2 * pending.header_bytes + input::OWNED_BYTES));
         let tail = self.read.bytes().len();
         self.read.seal(tail);
@@ -862,10 +871,13 @@ impl Connection {
                 return Ok(Some(body));
             }
             self.socket.waiting();
-            if matches!(
-                self.fill(pending.read_limit(self.endpoint.input_limit())).await,
-                Filled::Ended
-            ) {
+            let limit = pending.read_limit(self.endpoint.input_limit());
+            let capacity = match pending.length {
+                framing::Length::Fixed(_) => limit,
+                framing::Length::Chunked => self.read.next_capacity(limit),
+            };
+            let allowance = input::completion_for(pending.header_bytes, capacity);
+            if matches!(self.fill(limit, allowance).await, Filled::Ended) {
                 return Ok(None);
             }
         }
@@ -948,7 +960,6 @@ async fn in_flight<F: Future>(
     queued: &mut Buffer,
     output: &mut Output,
 ) -> Option<F::Output> {
-    let allowance = input::completion(maximum);
     if queued.bytes().is_empty() {
         *queued = Buffer::default();
     }
@@ -975,7 +986,7 @@ async fn in_flight<F: Future>(
                 writing = false;
             }
             _ = &mut disconnected => return None,
-            received = queued.receive(stream, limit, root, allowance, &paused,
+            received = queued.receive(stream, limit, root, queued.http_credit(limit), &paused,
                 |cx| input::poll_peek(stream, cx)), if !complete =>
                 match received { Ok(0) | Err(_) => return None, Ok(_) => {} },
         }

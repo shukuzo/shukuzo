@@ -40,9 +40,9 @@ use tonic::transport::server::Connected;
 use tonic::{Code, Status};
 
 /// Concurrent HTTP/2 streams per Flight connection.
-const STREAMS: usize = 64;
+const STREAMS: usize = 128;
 // Hyper body/incoming.rs:242 returns connection and stream credit as DATA is polled.
-const WINDOW: usize = 65_535;
+const WINDOW: usize = 256 << 10;
 // h2 0.4.20 codec/framed_read.rs:193 limits each decoded header list.
 const HEADER_LIST: usize = 8 << 10;
 /// Maximum lifetime of one Flight SQL HTTP/2 connection before graceful GOAWAY.
@@ -863,18 +863,27 @@ impl hyper::body::Body for Output {
             status.add_header(&mut trailers)?;
             return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
         };
-        if answer.remaining.is_empty() {
+        let piece = if answer.remaining.is_empty() {
             let Some(frame) = core::task::ready!(Pin::new(&mut answer.body).poll_frame(cx)) else {
                 return Poll::Ready(None);
             };
             match frame?.into_data() {
-                Ok(data) => answer.remaining = data,
+                Ok(data) if data.len() <= WINDOW => data,
+                Ok(mut data) => {
+                    let piece = data.split_to(WINDOW);
+                    answer.remaining = data;
+                    piece
+                }
                 Err(frame) => return Poll::Ready(Some(Ok(frame))),
             }
-        }
-        let data = answer.remaining.split_to(WINDOW.min(answer.remaining.len()));
-        // A queued piece must not keep a whole encoded batch alive after the statement ends.
-        let data = Bytes::copy_from_slice(&data);
+        } else if answer.remaining.len() <= WINDOW {
+            core::mem::take(&mut answer.remaining)
+        } else {
+            answer.remaining.split_to(WINDOW)
+        };
+        // Copy every yielded piece: tonic reuses a growing BytesMut across frames, so any uncopied
+        // slice can pin the largest encoded batch in h2's send queue after the statement ends.
+        let data = Bytes::copy_from_slice(&piece);
         let parked = this.active.take().expect("the active answer supplied the data");
         this.outputs.park(this.key, parked);
         Poll::Ready(Some(Ok(Frame::data(data))))
@@ -2097,5 +2106,97 @@ mod tests {
         serving.abort();
         let _ = serving.await;
         node_thread.join().unwrap();
+    }
+
+    struct TrackedBytes {
+        data: Vec<u8>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for TrackedBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for TrackedBytes {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn output_copies_chunks_without_pinning_backing_buffer() {
+        assert_eq!(crate::flight::STREAMS, 128);
+        assert_eq!(crate::flight::WINDOW, 256 << 10);
+
+        let small_dropped = Arc::new(AtomicBool::new(false));
+        let small = Bytes::from_owner(TrackedBytes {
+            data: vec![0x5A_u8; 4096],
+            dropped: Arc::clone(&small_dropped),
+        });
+        let small_start = small.as_ptr().addr();
+        let small_end = small_start + 4096;
+        let outputs = Arc::new(Outputs::default());
+        let mut small_output = crate::flight::Output {
+            key: outputs.allocate_key(),
+            active: Some(crate::flight::Answer {
+                body: Body::new(Full::new(small).map_err(|never| match never {})),
+                remaining: Bytes::new(),
+            }),
+            outputs: Arc::clone(&outputs),
+        };
+        let chunk = small_output.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(chunk.len(), 4096);
+        assert!(
+            !(small_start..small_end).contains(&chunk.as_ptr().addr()),
+            "single-window chunk must copy so shared encoder buffers are never pinned"
+        );
+        assert!(
+            small_dropped.load(Ordering::Acquire),
+            "backing single-window buffer must drop immediately after chunk is polled"
+        );
+        assert_eq!(chunk[0], 0x5A);
+        assert!(small_output.frame().await.is_none());
+
+        let total = crate::flight::WINDOW + 64;
+        let large_dropped = Arc::new(AtomicBool::new(false));
+        let large = Bytes::from_owner(TrackedBytes {
+            data: vec![0xA5_u8; total],
+            dropped: Arc::clone(&large_dropped),
+        });
+        let large_start = large.as_ptr().addr();
+        let large_end = large_start + total;
+        let mut large_output = crate::flight::Output {
+            key: outputs.allocate_key(),
+            active: Some(crate::flight::Answer {
+                body: Body::new(Full::new(large).map_err(|never| match never {})),
+                remaining: Bytes::new(),
+            }),
+            outputs,
+        };
+        let first = large_output.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), crate::flight::WINDOW);
+        let first_addr = first.as_ptr().addr();
+        assert!(
+            !(large_start..large_end).contains(&first_addr),
+            "first chunk of multi-window frame must copy to avoid pinning"
+        );
+        assert!(!large_dropped.load(Ordering::Acquire));
+
+        let second = large_output.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(second.len(), 64);
+        let second_addr = second.as_ptr().addr();
+        assert!(
+            !(large_start..large_end).contains(&second_addr),
+            "final chunk of multi-window frame must copy to avoid pinning"
+        );
+        assert!(
+            large_dropped.load(Ordering::Acquire),
+            "backing multi-window buffer must drop immediately after final chunk is polled"
+        );
+        assert_eq!(first[0], 0xA5);
+        assert_eq!(second[0], 0xA5);
+        assert!(large_output.frame().await.is_none());
     }
 }

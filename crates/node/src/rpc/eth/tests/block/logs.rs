@@ -1,29 +1,55 @@
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use ethereum::{BlockV3, ReceiptV4};
 #[cfg(target_os = "linux")]
 use futures::StreamExt as _;
+use jsonrpsee::RpcModule;
 use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT, TransportSenderT};
 use jsonrpsee::core::server::MethodsError;
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
+use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, TrieCacheContext};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
     StorageChanges,
 };
+use sc_rpc::system::SyncState;
 use sc_rpc_api::chain::ChainApiServer as _;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::{Value, json};
+use shukuzo_core::block::Header;
+use shukuzo_store::frame::FrameError;
 use shukuzo_test_support::{history, runtime};
+#[cfg(not(target_os = "linux"))]
+use shukuzo_workers::shared_page::SharedPageReader;
+use shukuzo_workers::shared_page::Snapshot;
+#[cfg(target_os = "linux")]
+use shukuzo_workers::shared_page::{SharedPageWriter, StoreStateUpdate};
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus::BlockOrigin;
+use sp_runtime::Digest;
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::StateVersion;
+use tokio::sync::Semaphore;
 
+use crate::boundary::wire::{Request, ServiceCallReply};
+use crate::boundary::{
+    BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
+};
+use crate::rpc::answer::ResponseLimit;
+use crate::rpc::concurrency::Connection;
 use crate::rpc::eth::tests::block::receipts::receipts;
 use crate::rpc::eth::tests::{self, Native};
+use crate::rpc::remote::backend::RemoteBackend;
+use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
+use crate::rpc::remote::executor::RemoteCallExecutor;
+use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::rpc::server::tests::{SubscriptionAccounting, SubscriptionProbe};
+use crate::rpc::{RuntimeCalls, memo};
 
 const METHOD: &str = "eth_getLogs";
 
@@ -286,16 +312,8 @@ async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open
         }));
     assert_eq!(node.client.import_block(block).await.unwrap(), ImportResult::imported(true));
     assert_eq!(node.client.info().best_hash, hash);
-    let (head, _) =
-        shukuzo_test_utils::wait::completed("the imported Ethereum head", heads.next::<Value>())
-            .await
-            .unwrap()
-            .unwrap();
-    let (log, _) =
-        shukuzo_test_utils::wait::completed("the matching Ethereum log", logs.next::<Value>())
-            .await
-            .unwrap()
-            .unwrap();
+    let head = next_json("the imported Ethereum head", &mut heads).await;
+    let log = next_json("the matching Ethereum log", &mut logs).await;
     assert_eq!(head["number"], "0xc");
     let header = mined(12).header;
     let ethereum =
@@ -318,11 +336,7 @@ async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open
 
     // A direct store commit must wake the same subscriber without an SDK import.
     let _ = installed(&node, 13, Some(receipts(13)));
-    let (head, _) =
-        shukuzo_test_utils::wait::completed("the committed Ethereum head", heads.next::<Value>())
-            .await
-            .unwrap()
-            .unwrap();
+    let head = next_json("the committed Ethereum head", &mut heads).await;
     assert_eq!(head["number"], "0xd");
     assert_eq!(head["hash"], json!(mined(13).header.hash()));
 }
@@ -359,11 +373,7 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
     let _tasks = subscriptions(&mut node);
     let held = node.pool.try_acquire().unwrap();
     let mut subscription = node.module.subscribe("eth_subscribe", ["syncing"], 2).await.unwrap();
-    let (idle, _) =
-        shukuzo_test_utils::wait::completed("initial syncing=false", subscription.next::<Value>())
-            .await
-            .unwrap()
-            .unwrap();
+    let idle = next_json("initial syncing=false", &mut subscription).await;
     assert_eq!(idle, false);
     node.remote.publish_sync(true, false, 0);
     let _ = tokio::time::timeout(Duration::from_millis(50), async {
@@ -381,17 +391,9 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
     else {
         panic!("the admitted subscription queries sync status");
     };
-    send.send(sc_rpc::system::SyncState {
-        starting_block: height,
-        current_block: height,
-        highest_block: 42,
-    })
-    .unwrap();
-    let (progress, _) =
-        shukuzo_test_utils::wait::completed("sync progress", subscription.next::<Value>())
-            .await
-            .unwrap()
-            .unwrap();
+    send.send(SyncState { starting_block: height, current_block: height, highest_block: 42 })
+        .unwrap();
+    let progress = next_json("sync progress", &mut subscription).await;
     assert_eq!(
         progress,
         json!({
@@ -440,7 +442,7 @@ fn gated() -> std::time::Instant {
 async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let node = tests::native(false);
     let number = installed(&node, 11, Some(receipts(11)));
-    let pool = Arc::new(tokio::sync::Semaphore::new(2));
+    let pool = Arc::new(Semaphore::new(2));
     let input = crate::rpc::server::input().unwrap();
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
@@ -600,7 +602,7 @@ async fn a_subscribed_head_waits_for_its_own_connection_slots_only() {
     let _ = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let mut connections = observe_connections(&mut node);
-    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
     let _ = node
         .module
         .register_async_method("hold", {
@@ -655,7 +657,7 @@ static READINGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::
 
 /// The paused test clock, advanced by one second of work at each reading.
 fn working() -> std::time::Instant {
-    let readings = READINGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let readings = READINGS.fetch_add(1, Ordering::Relaxed);
     crate::rpc::tests::clock() + Duration::from_secs(1) * readings
 }
 
@@ -702,7 +704,7 @@ fn observe_connections(node: &mut Native) -> tokio::sync::mpsc::Receiver<Subscri
     receiver
 }
 
-async fn wait_slots(connection: &crate::rpc::concurrency::Connection, free: usize) {
+async fn wait_slots(connection: &Connection, free: usize) {
     shukuzo_test_utils::wait::completed(
         "the connection reaches its expected free call slots",
         async {
@@ -856,13 +858,7 @@ async fn subscription_with_block_hash_delivers_only_matching_block() {
 
     // Block 12 does not match `target`, so `matching` must suppress its logs while `all_logs` receives them.
     let _ = installed(&node, 12, Some(receipts(12)));
-    let (other_log, _) = shukuzo_test_utils::wait::completed(
-        "block 12 log on unfiltered feed",
-        all_logs.next::<Value>(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let other_log = next_json("block 12 log on unfiltered feed", &mut all_logs).await;
     assert_eq!(other_log["blockNumber"], "0xc");
     let _ = tokio::time::timeout(Duration::from_millis(50), matching.next::<Value>())
         .await
@@ -870,13 +866,421 @@ async fn subscription_with_block_hash_delivers_only_matching_block() {
 
     // Block 13 matches `target`, so `matching` must deliver its logs.
     let _ = installed(&node, 13, Some(receipts(13)));
-    let (matched_log, _) = shukuzo_test_utils::wait::completed(
-        "block 13 log on blockHash feed",
-        matching.next::<Value>(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let matched_log = next_json("block 13 log on blockHash feed", &mut matching).await;
     assert_eq!(matched_log["blockNumber"], "0xd");
     assert_eq!(matched_log["blockHash"], json!(target));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_subscribers() {
+    let mut node = tests::native(false);
+    let common = tests::read::import_storage(&node, code(11, Some(receipts(11))));
+    let _tasks = subscriptions(&mut node);
+
+    let mut subs = Vec::new();
+    for _ in 0..8 {
+        subs.push(
+            node.module.subscribe("eth_subscribe", [json!("logs"), json!({})], 32).await.unwrap(),
+        );
+    }
+
+    let _fork_a = tests::read::import_storage(&node, code(12, Some(receipts(12))));
+    let fork_a_hash = json!(mined(12).header.hash());
+    for sub in &mut subs {
+        for _ in 0..4 {
+            let log = next_json("fork A log", sub).await;
+            assert_eq!(log["blockHash"], fork_a_hash);
+            assert_eq!(log["removed"], false);
+        }
+    }
+
+    let side =
+        tests::read::import_storage_at(&node, &common, code(22, Some(receipts(22))), Vec::new());
+    let _ = tests::read::import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
+
+    let b1_hash = json!(mined(22).header.hash());
+    let b2_hash = json!(mined(23).header.hash());
+    for sub in &mut subs {
+        for _ in 0..4 {
+            let log = next_json("retracted fork A log", sub).await;
+            assert_eq!(log["blockHash"], fork_a_hash);
+            assert_eq!(log["removed"], true);
+        }
+        for expected_hash in [&b1_hash, &b2_hash] {
+            for _ in 0..4 {
+                let log = next_json("enacted branch B log", sub).await;
+                assert_eq!(log["blockHash"], *expected_hash);
+                assert_eq!(log["removed"], false);
+            }
+        }
+    }
+    let _ =
+        tokio::time::timeout(Duration::from_millis(30), subs[0].next::<Value>()).await.unwrap_err();
+}
+
+async fn next_json(label: &str, sub: &mut jsonrpsee::Subscription) -> Value {
+    shukuzo_test_utils::wait::completed(label, sub.next::<Value>()).await.unwrap().unwrap().0
+}
+
+#[derive(Default)]
+struct MockEthChain {
+    headers: BTreeMap<sp_core::H256, Header>,
+    storage: BTreeMap<(sp_core::H256, Vec<u8>), Vec<u8>>,
+    sync_state: Option<SyncState<u32>>,
+}
+
+#[derive(Default)]
+struct EthCounters {
+    header: AtomicUsize,
+    state_get: AtomicUsize,
+    receipt_reads: AtomicUsize,
+    sync_state: AtomicUsize,
+}
+
+struct CountingEthTransport {
+    state: Arc<Mutex<MockEthChain>>,
+    counters: Arc<EthCounters>,
+}
+
+impl BoundaryTransport for CountingEthTransport {
+    fn exchange(&self, encoded_request: &[u8], _lane: CallLane) -> Result<Vec<u8>, BoundaryError> {
+        let request = Request::decode(&mut &encoded_request[..])
+            .map_err(|_error| BoundaryError::Frame(FrameError::Malformed))?;
+        let state = self.state.lock();
+        match request {
+            Request::Header(op) => {
+                let _ = self.counters.header.fetch_add(1, Ordering::Relaxed);
+                Ok(state.headers.get(&op.block).cloned().encode())
+            }
+            Request::StateGet(op) => {
+                let _ = self.counters.state_get.fetch_add(1, Ordering::Relaxed);
+                if op.key == shukuzo_core::block::ethereum::CURRENT_RECEIPTS {
+                    let _ = self.counters.receipt_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                let value = state.storage.get(&(op.block, op.key)).cloned();
+                Ok(value.encode())
+            }
+            Request::ServiceCall(op) if op.method == "system_syncState" => {
+                let _ = self.counters.sync_state.fetch_add(1, Ordering::Relaxed);
+                let reply = state.sync_state.as_ref().expect("sync_state seeded");
+                let raw = serde_json::to_string(reply).unwrap();
+                Ok(ServiceCallReply::Result(raw).encode())
+            }
+            _ => Err(BoundaryError::Unsupported),
+        }
+    }
+
+    fn exchange_with_fd(
+        &self,
+        _encoded_request: &[u8],
+        _lane: CallLane,
+    ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
+        Err(BoundaryError::Unsupported)
+    }
+
+    fn open_flight(
+        &self,
+        _encoded_request: &[u8],
+    ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
+        Err(BoundaryError::Unsupported)
+    }
+
+    fn notify_fatal(&self, _error: &BoundaryError) {}
+}
+
+struct EthHarness {
+    client: Arc<RemoteClient>,
+    system: Arc<RemoteSystem>,
+    serving: Arc<Semaphore>,
+    rpc: RpcModule<()>,
+    state: Arc<Mutex<MockEthChain>>,
+    counters: Arc<EthCounters>,
+    genesis: Header,
+    #[cfg(target_os = "linux")]
+    writer: SharedPageWriter,
+}
+
+impl EthHarness {
+    fn import_block(&self, seed: u8) -> sp_core::H256 {
+        let header = history::child(&self.genesis, sp_core::H256::repeat_byte(seed));
+        let hash = header.hash();
+        let eth_block = mined(seed);
+        let eth_hash = eth_block.header.hash();
+        let block_receipts = receipts(seed);
+        {
+            let mut guard = self.state.lock();
+            let _ = guard.headers.insert(hash, header.clone());
+            let _ = guard.storage.insert(
+                (hash, Vec::from(shukuzo_core::block::ethereum::CURRENT_BLOCK)),
+                eth_block.encode(),
+            );
+            let _ = guard.storage.insert(
+                (hash, Vec::from(shukuzo_core::block::ethereum::CURRENT_RECEIPTS)),
+                block_receipts.encode(),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        self.writer.publish_store_state(&StoreStateUpdate {
+            best_hash: hash.0,
+            best_number: header.number,
+            finalized_hash: self.genesis.hash().0,
+            finalized_number: 0,
+            number_leaves: 1,
+            block_gap: None,
+            has_finalized_state: true,
+            first_kept_state: Some(0),
+        });
+        self.client
+            .notify_block_import(
+                header,
+                BlockOrigin::NetworkBroadcast,
+                HeadRole::NewBest,
+                None,
+                ImportSync::Live,
+            )
+            .unwrap();
+        eth_hash
+    }
+}
+
+fn eth_harness() -> EthHarness {
+    let genesis = Header {
+        parent_hash: sp_core::H256::zero(),
+        number: 0,
+        state_root: sp_core::H256::repeat_byte(1),
+        extrinsics_root: sp_core::H256::repeat_byte(2),
+        digest: Digest::default(),
+    };
+    let genesis_hash = genesis.hash();
+    let state = Arc::new(Mutex::new(MockEthChain::default()));
+    let _ = state.lock().headers.insert(genesis_hash, genesis.clone());
+    let counters = Arc::new(EthCounters::default());
+    let transport = Arc::new(CountingEthTransport {
+        state: Arc::clone(&state),
+        counters: Arc::clone(&counters),
+    });
+    let initial = Snapshot::initial(&genesis_hash.0, 0);
+    #[cfg(target_os = "linux")]
+    let (writer, reader) = {
+        let writer = SharedPageWriter::try_new(&initial).unwrap();
+        let reader = writer.reader().unwrap();
+        (writer, reader)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let reader = SharedPageReader::from_snapshot(&initial);
+    let reader = Arc::new(reader);
+    let boundary = BoundaryClient::new(transport);
+    let backend = Arc::new(RemoteBackend::new(boundary.clone(), Arc::clone(&reader)));
+    let executor = RemoteCallExecutor::try_new(
+        Arc::clone(&backend),
+        Arc::new(|_, _| panic!("unexpected form load")),
+    )
+    .unwrap();
+    let client = Arc::new(RemoteClient::new(backend, executor, Arc::clone(&reader)));
+    let pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(&reader)));
+    let system = Arc::new(RemoteSystem::new(boundary, reader));
+    let serving = Arc::new(Semaphore::new(8));
+    let memo = Arc::new(memo::Memo::new(
+        1 << 20,
+        Arc::clone(&serving),
+        Arc::new(Semaphore::new(4)),
+        shukuzo_store::SeedableRandomState::fixed(),
+    ));
+    let calls =
+        RuntimeCalls { client: Arc::clone(&client), memo, chain_spec_id: Arc::from("test") };
+    let mut rpc = crate::rpc::eth::subscriptions::module(
+        calls,
+        pool,
+        Arc::clone(&system),
+        crate::rpc::eth::filters::Owner {
+            maximum: 512,
+            budget: crate::rpc::server::input().unwrap(),
+        },
+        crate::rpc::tests::clock,
+    )
+    .unwrap();
+    let _ = rpc.extensions_mut().insert(ResponseLimit::new(10 << 20, 0));
+    EthHarness {
+        client,
+        system,
+        serving,
+        rpc,
+        state,
+        counters,
+        genesis,
+        #[cfg(target_os = "linux")]
+        writer,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrow_bloom_and_mismatched_block_hash_skip_receipt_reads() {
+    let harness = eth_harness();
+    let mut wrong_addr = harness
+        .rpc
+        .subscribe(
+            "eth_subscribe",
+            [json!("logs"), json!({"address": sp_core::H160::repeat_byte(0xFE)})],
+            4,
+        )
+        .await
+        .unwrap();
+    let mut wrong_hash = harness
+        .rpc
+        .subscribe(
+            "eth_subscribe",
+            [json!("logs"), json!({"blockHash": sp_core::H256::repeat_byte(0xEE)})],
+            4,
+        )
+        .await
+        .unwrap();
+
+    let _ = harness.import_block(12);
+
+    let _ = tokio::time::timeout(Duration::from_millis(80), wrong_addr.next::<Value>())
+        .await
+        .unwrap_err();
+    let _ = tokio::time::timeout(Duration::from_millis(20), wrong_hash.next::<Value>())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        harness.counters.receipt_reads.load(Ordering::Relaxed),
+        0,
+        "mismatched bloom and blockHash filters must skip CURRENT_RECEIPTS reads completely"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_or_small_limit_subscriber_never_blocks_or_closes_siblings() {
+    let harness = eth_harness();
+
+    // Part 1: Tiny-limit subscriber fails on its own ResponseLimit without affecting healthy sibling.
+    let mut tiny_rpc = harness.rpc.clone();
+    let _ = tiny_rpc.extensions_mut().insert(ResponseLimit::new(64, 0));
+    let mut tiny_head = tiny_rpc.subscribe("eth_subscribe", ["newHeads"], 4).await.unwrap();
+    let mut tiny_logs =
+        tiny_rpc.subscribe("eth_subscribe", [json!("logs"), json!({})], 4).await.unwrap();
+
+    // Part 2: Stalled connection with 0 free call slots cannot block a healthy sibling.
+    let stalled_conn = Connection::new(Arc::clone(&harness.serving), 1);
+    let held_slot = stalled_conn.slot().await;
+    let mut stalled_rpc = harness.rpc.clone();
+    let _ = stalled_rpc.extensions_mut().insert(stalled_conn);
+    let mut stalled_head = stalled_rpc.subscribe("eth_subscribe", ["newHeads"], 4).await.unwrap();
+
+    let healthy_conn = Connection::new(Arc::clone(&harness.serving), 2);
+    let mut healthy_rpc = harness.rpc.clone();
+    let _ = healthy_rpc.extensions_mut().insert(healthy_conn);
+    let mut healthy_head = healthy_rpc.subscribe("eth_subscribe", ["newHeads"], 4).await.unwrap();
+    let mut healthy_logs =
+        healthy_rpc.subscribe("eth_subscribe", [json!("logs"), json!({})], 8).await.unwrap();
+
+    let expected_hash = json!(harness.import_block(15));
+
+    // Healthy sibling receives head and all 4 logs immediately while stalled_conn holds its slot.
+    let got_head = next_json("healthy eth head", &mut healthy_head).await;
+    assert_eq!(got_head["hash"], expected_hash);
+    for _ in 0..4 {
+        let got_log = next_json("healthy eth log", &mut healthy_logs).await;
+        assert_eq!(got_log["blockHash"], expected_hash);
+    }
+
+    // Tiny-limit subscribers received their own limit error (not normal items) and closed.
+    let tiny_head_next =
+        shukuzo_test_utils::wait::completed("tiny head closes", tiny_head.next::<Value>()).await;
+    assert!(tiny_head_next.is_none() || tiny_head_next.unwrap().is_err());
+    let tiny_logs_next =
+        shukuzo_test_utils::wait::completed("tiny logs closes", tiny_logs.next::<Value>()).await;
+    assert!(tiny_logs_next.is_none() || tiny_logs_next.unwrap().is_err());
+
+    // Once the stalled connection frees its call slot, it receives the cached head with 0 extra IPCs.
+    let state_gets_before = harness.counters.state_get.load(Ordering::Relaxed);
+    drop(held_slot);
+    let delayed_head =
+        next_json("stalled head resumes after slot release", &mut stalled_head).await;
+    assert_eq!(delayed_head["hash"], expected_hash);
+    assert_eq!(harness.counters.state_get.load(Ordering::Relaxed), state_gets_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_eth_head_and_log_subscribers_share_one_decode_and_encode() {
+    let harness = eth_harness();
+    let count = 16_usize;
+    let mut head_subs = Vec::with_capacity(count);
+    let mut log_subs = Vec::with_capacity(count);
+    for index in 0..count {
+        head_subs.push(harness.rpc.subscribe("eth_subscribe", ["newHeads"], 4).await.unwrap());
+        let filter = if index % 2 == 0 {
+            json!({"topics": [null, sp_core::H256::repeat_byte(2)]})
+        } else {
+            json!({})
+        };
+        log_subs.push(
+            harness.rpc.subscribe("eth_subscribe", [json!("logs"), filter], 8).await.unwrap(),
+        );
+    }
+
+    let expected_hash = json!(harness.import_block(12));
+
+    for sub in &mut head_subs {
+        let head = next_json("shared eth newHead", sub).await;
+        assert_eq!(head["hash"], expected_hash);
+        assert_eq!(head["number"], "0xc");
+    }
+    for (index, sub) in log_subs.iter_mut().enumerate() {
+        let expected_count = if index % 2 == 0 { 1 } else { 4 };
+        for _ in 0..expected_count {
+            let log = next_json("shared eth log", sub).await;
+            assert_eq!(log["blockHash"], expected_hash);
+            assert_eq!(log["removed"], false);
+        }
+    }
+
+    // Across concurrent subscribers (16 newHeads + 16 logs):
+    // - `route::to` reads block1 header ONCE
+    // - `newHeads` reads block1 header + CURRENT_BLOCK ONCE
+    // - `logs` reads block1 header + CURRENT_BLOCK + CURRENT_RECEIPTS ONCE
+    let state_gets = harness.counters.state_get.load(Ordering::Relaxed);
+    let header_reads = harness.counters.header.load(Ordering::Relaxed);
+    assert!(
+        state_gets <= 3,
+        "expected <= 3 StateGet IPCs across {count} subscriber pairs, got {state_gets}"
+    );
+    assert!(
+        header_reads <= 3,
+        "expected <= 3 Header IPCs across {count} subscriber pairs, got {header_reads}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_eth_syncing_subscribers_share_one_sync_state_ipc() {
+    let harness = eth_harness();
+    harness.state.lock().sync_state =
+        Some(SyncState { starting_block: 1, current_block: 50, highest_block: 100 });
+
+    let count = 16_usize;
+    let mut subs = Vec::with_capacity(count);
+    for _ in 0..count {
+        subs.push(harness.rpc.subscribe("eth_subscribe", ["syncing"], 4).await.unwrap());
+    }
+    for sub in &mut subs {
+        assert_eq!(next_json("initial syncing=false", sub).await, false);
+    }
+
+    let mut syncing_snap =
+        Snapshot::initial(&[0; 32], shukuzo_workers::shared_page::IS_MAJOR_SYNCING);
+    syncing_snap.sync_seq = 1;
+    harness.system.notify_sync_update(&syncing_snap);
+
+    for sub in &mut subs {
+        assert_eq!(
+            next_json("shared sync progress", sub).await,
+            json!({"startingBlock": 1, "currentBlock": 50, "highestBlock": 100})
+        );
+    }
+    assert_eq!(
+        harness.counters.sync_state.load(Ordering::Relaxed),
+        1,
+        "{count} syncing subscribers must share exactly one system_syncState IPC"
+    );
 }

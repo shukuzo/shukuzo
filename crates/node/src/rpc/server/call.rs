@@ -22,27 +22,37 @@ use shukuzo_core::memory::{Budget, Charge};
 use tokio::sync::mpsc;
 
 use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serialization, Writer};
+use crate::rpc::point::{PointStart, Prepared};
 use crate::rpc::server::envelope::{self, CallKind, Envelope};
 use crate::rpc::server::metrics::{self, Limit, Limiter, Metrics, Outcome};
-use crate::rpc::server::{Entry, Point};
+use crate::rpc::server::{CachedPoint, Entry};
 use crate::rpc::{RpcError, concurrency};
 
 /// The bytes jsonrpsee reads to tell a single call from a batch (`http_helpers.rs:155-170`).
 const SHAPE_BYTES: usize = 128;
 
-/// What a request body holds, by its first byte that is not whitespace.
-#[derive(Clone, Copy)]
+/// A request body or a point read already parsed by the inline caller.
 pub(crate) enum Shape {
     Single,
     Batch,
+    Pending { id: Id<'static>, point: Box<PendingPoint> },
 }
+
+pub(crate) struct PendingPoint {
+    name: &'static str,
+    read: Prepared,
+    output: Vec<u8>,
+}
+
+const _: () = assert!(size_of::<PendingPoint>() <= 128, "a deferred point read stays compact");
 
 /// jsonrpsee's single-or-batch rule over the first `SHAPE_BYTES` bytes, and the body from its
 /// first JSON byte; `None` answers a parse error.
 pub(crate) fn shape(body: &[u8]) -> Option<(Shape, &[u8])> {
     let first = body.iter().take(SHAPE_BYTES).position(|byte| !byte.is_ascii_whitespace())?;
     let rest = body.get(first..)?;
-    match rest.first()? {
+    let opening = rest.first()?;
+    match opening {
         b'{' => Some((Shape::Single, rest)),
         b'[' => Some((Shape::Batch, rest)),
         _ => None,
@@ -52,7 +62,7 @@ pub(crate) fn shape(body: &[u8]) -> Option<(Shape, &[u8])> {
 /// A request answered where it arrived, or one that must wait.
 pub(crate) enum Inline {
     Answered(Option<Reply>),
-    Deferred,
+    Deferred(Shape),
 }
 
 /// The answer to a request body that waited: a call's response, or a batch's answers joined.
@@ -259,7 +269,7 @@ struct InputId<'input> {
 
 /// A method that [`Calls::inline`] can answer without yielding.
 enum InlineMethod<'table> {
-    Point { name: &'static str, point: &'table Point },
+    CachedPoint { name: &'static str, point: &'table CachedPoint },
     Sdk { name: &'static str, callback: &'table MethodCallback },
 }
 
@@ -301,11 +311,6 @@ impl Calls {
         limiter: Option<&Limiter>,
         input: Option<&mut Arc<Charge>>,
     ) -> Option<Reply> {
-        let envelope = match shape {
-            Shape::Single => Envelope::parse(body),
-            Shape::Batch => None,
-        };
-        let method = envelope.as_ref().and_then(|envelope| self.method(&envelope.method));
         self.connection.ready().await;
         let request = match Request::admitted(
             self.max_response,
@@ -320,10 +325,19 @@ impl Calls {
             Err(error) => return Some(Reply::Call(MethodResponse::error(Id::Null, error))),
         };
         let answer = match shape {
-            Shape::Single => match envelope {
-                Some(envelope) => {
-                    self.single(&request, envelope, method.as_ref(), limiter, input).await
-                }
+            Shape::Pending { id, point } => {
+                self.call(
+                    &request,
+                    InputId { value: id, decoded: None },
+                    Params::new(None),
+                    Some(Method::Pending(point)),
+                    limiter,
+                    None,
+                )
+                .await
+            }
+            Shape::Single => match Envelope::parse(body) {
+                Some(envelope) => self.single(&request, envelope, limiter, input).await,
                 None => {
                     let (id, code) = Self::refused(body)?;
                     refuse(&request, &id, ErrorObjectOwned::from(code)).await
@@ -351,23 +365,23 @@ impl Calls {
     /// or unsubscription callback admitted at once, each drawing on the shared answer account. A
     /// batch and every other call are `Deferred`.
     pub(crate) fn inline(&self, shape: Shape, body: &[u8], limiter: Option<&Limiter>) -> Inline {
-        let Shape::Single = shape else { return Inline::Deferred };
+        let Shape::Single = shape else { return Inline::Deferred(shape) };
         let Some(envelope) = Envelope::parse(body) else {
             return match Self::refused(body) {
-                Some(_) => Inline::Deferred,
+                Some(_) => Inline::Deferred(Shape::Single),
                 None => Inline::Answered(None),
             };
         };
         let found = match self.method(&envelope.method) {
-            Some(Method::Point { name, point }) if !listed(envelope.params) => {
-                Some(InlineMethod::Point { name, point })
+            Some(Method::CachedPoint { name, point }) if !listed(envelope.params) => {
+                Some(InlineMethod::CachedPoint { name, point })
             }
             Some(Method::Sdk {
                 name,
                 callback: callback @ (MethodCallback::Sync(_) | MethodCallback::Unsubscription(_)),
                 admission: _,
             }) => Some(InlineMethod::Sdk { name, callback }),
-            Some(_) => return Inline::Deferred,
+            Some(_) => return Inline::Deferred(Shape::Single),
             None => None,
         };
         let Some(Ok(request)) = Request::admitted(
@@ -378,12 +392,12 @@ impl Calls {
             &self.answer_slots,
         )
         .now_or_never() else {
-            return Inline::Deferred;
+            return Inline::Deferred(Shape::Single);
         };
         match found {
             None => self.unknown(&request, envelope.id, limiter),
-            Some(InlineMethod::Point { name, point }) => {
-                self.point(&request, &envelope, name, point, limiter)
+            Some(InlineMethod::CachedPoint { name, point }) => {
+                self.cached_point(&request, envelope, name, point, limiter)
             }
             Some(InlineMethod::Sdk { name, callback }) => {
                 self.inline_sdk(&request, envelope, name, callback, limiter)
@@ -423,10 +437,10 @@ impl Calls {
         &self,
         request: &Request,
         envelope: Envelope<'_>,
-        found: Option<&Method<'_>>,
         limiter: Option<&Limiter>,
         mut input: Option<&mut Arc<Charge>>,
     ) -> Result<Reply, RpcError> {
+        let found = self.method(&envelope.method);
         let subscription = self.subscriptions.is_some()
             && matches!(
                 found,
@@ -598,13 +612,13 @@ impl Calls {
         input: Option<&Arc<Charge>>,
     ) -> Result<bytes::Bytes, RpcError> {
         let found = self.method(&envelope.method);
-        if let Some(Method::Point { name, point }) = found
+        if let Some(Method::CachedPoint { name, point }) = found
             && !listed(envelope.params)
             && limiter.is_none_or(Limiter::admits)
         {
             let started = self.started(name);
-            self.connection.ready().await;
-            let (output, error) = self.point_output(&envelope.id, envelope.params, point);
+            let (output, error) =
+                self.point_answer(&envelope.id, &Params::new(envelope.params), point).await;
             let outcome = if error.is_none() { Outcome::Success } else { Outcome::Error };
             finished(started, outcome, Limit::Passed);
             return Ok(bytes::Bytes::from(output));
@@ -615,7 +629,7 @@ impl Calls {
             request,
             InputId { value: id, decoded: None },
             Params::new(params),
-            found.as_ref(),
+            found,
             limiter,
             input,
         )
@@ -630,7 +644,7 @@ impl Calls {
             drop(extensions.remove::<Response>());
             let _ = self.extensions.replace(extensions);
         }
-        Inline::Deferred
+        Inline::Deferred(Shape::Single)
     }
 
     /// The answer in place to a method that no table registers.
@@ -654,41 +668,64 @@ impl Calls {
             Some(Ok(answer)) if limiter.is_none_or(Limiter::admits) => {
                 Inline::Answered(Some(Reply::Native(answer)))
             }
-            Some(Ok(_) | Err(_)) | None => Inline::Deferred,
+            Some(Ok(_) | Err(_)) | None => Inline::Deferred(Shape::Single),
         }
     }
 
-    /// A point read's call, rate limited, metered and charged to the shared answer account as a
-    /// `Sync` callback's is. A single call takes no serving permit: its work is one hash, one
-    /// header or one stored value, read and written on the serving thread, which a permit would
-    /// not shorten but would queue behind executions it never waits for. The serving threads, one
-    /// call at a time each, bound such calls.
-    fn point(
+    /// Pure in-memory point read; defers without consuming rate credit or call metrics on a miss.
+    fn cached_point(
         &self,
         request: &Request,
-        envelope: &Envelope<'_>,
+        envelope: Envelope<'_>,
         name: &'static str,
-        point: &Point,
+        point: &CachedPoint,
         limiter: Option<&Limiter>,
     ) -> Inline {
-        if !matches!(request.refusal(&envelope.id).now_or_never(), Some(Ok(())))
-            || !limiter.is_none_or(Limiter::admits)
-        {
-            return Inline::Deferred;
+        if !matches!(request.refusal(&envelope.id).now_or_never(), Some(Ok(()))) {
+            return Inline::Deferred(Shape::Single);
         }
-        let started = self.started(name);
-        let (output, error) = self.point_output(&envelope.id, envelope.params, point);
-        inline_answer(request, &envelope.id, started, request.kept(output, error, None))
+        let mut output = open_envelope(&envelope.id);
+        let result =
+            match point.start(&Params::new(envelope.params), self.max_response, &mut output) {
+                PointStart::Pending(read) => {
+                    return Inline::Deferred(Shape::Pending {
+                        id: envelope.id.into_owned(),
+                        point: Box::new(PendingPoint { name, read, output }),
+                    });
+                }
+                PointStart::Done(result) => result,
+            };
+        if !limiter.is_none_or(Limiter::admits) {
+            return Inline::Deferred(Shape::Single);
+        }
+        let (output, error) = finalize_written(self.max_response, &envelope.id, output, result);
+        inline_answer(request, &envelope.id, self.started(name), request.kept(output, error, None))
     }
 
-    fn point_output(
+    async fn point_answer(
         &self,
         id: &Id<'_>,
-        params: Option<&str>,
-        point: &Point,
+        params: &Params<'_>,
+        point: &CachedPoint,
     ) -> (Vec<u8>, Option<i32>) {
-        let _node_guard = self.node.enter();
-        written(self.max_response, id, params, point)
+        self.connection.ready().await;
+        let mut output = open_envelope(id);
+        match point.start(params, self.max_response, &mut output) {
+            PointStart::Done(result) => finalize_written(self.max_response, id, output, result),
+            PointStart::Pending(read) => self.resolve(id, read, output).await,
+        }
+    }
+
+    async fn resolve(
+        &self,
+        id: &Id<'_>,
+        read: Prepared,
+        output: Vec<u8>,
+    ) -> (Vec<u8>, Option<i32>) {
+        let permits = self.connection.acquire().await;
+        let future = Box::pin(read.resolve(permits, self.max_response, output));
+        let (written, result) = Entered { node: &self.node, future }.await;
+        finalize_written(self.max_response, id, written, result)
     }
 
     /// The SDK's call metrics: a call starts.
@@ -768,10 +805,11 @@ impl Calls {
 
     /// The method `name` calls: the node's entry, or else the table's callback.
     fn method(&self, name: &str) -> Option<Method<'_>> {
-        if let Some((name, entry)) = self.entries.iter().find(|(entry, _)| *entry == name) {
+        let found = self.entries.iter().find(|(entry, _)| *entry == name);
+        if let Some((registered, entry)) = found {
             return Some(match entry {
-                Entry::Point(point) => Method::Point { name, point },
-                Entry::Native(producer) => Method::Native { name, producer },
+                Entry::CachedPoint(point) => Method::CachedPoint { name: registered, point },
+                Entry::Native(producer) => Method::Native { name: registered, producer },
             });
         }
         let (name, callback) = self.methods.method_with_name(name)?;
@@ -789,11 +827,11 @@ impl Calls {
         request: &Request,
         id: InputId<'_>,
         params: Params<'_>,
-        method: Option<&Method<'_>>,
+        method: Option<Method<'_>>,
         limiter: Option<&Limiter>,
         input: Option<&Arc<Charge>>,
     ) -> Result<Reply, RpcError> {
-        let started = self.started(method.map(Method::name).unwrap_or(metrics::UNKNOWN));
+        let started = self.started(method.as_ref().map(Method::name).unwrap_or(metrics::UNKNOWN));
         let limited = match limiter {
             Some(limiter) => match limiter.admit().await {
                 Ok(limited) => limited,
@@ -823,10 +861,10 @@ impl Calls {
         request: &Request,
         id: InputId<'_>,
         params: Params<'_>,
-        method: &Method<'_>,
+        method: Method<'_>,
         input: Option<&Arc<Charge>>,
     ) -> Result<Reply, RpcError> {
-        let (callback, admission) = match *method {
+        let (callback, admission) = match method {
             Method::Sdk {
                 name: _,
                 callback: MethodCallback::Subscription(subscribe),
@@ -835,7 +873,14 @@ impl Calls {
                 return self.subscribed(request, id, params, subscribe, input).await;
             }
             Method::Sdk { name: _, callback, admission } => (callback, admission),
-            Method::Point { name: _, point } => return self.read(request, id, params, point).await,
+            Method::CachedPoint { name: _, point } => {
+                let (output, error) = self.point_answer(&id.value, &params, point).await;
+                return request.kept(output, error, None).map(Reply::Native);
+            }
+            Method::Pending(point) => {
+                let (output, error) = self.resolve(&id.value, point.read, point.output).await;
+                return request.kept(output, error, None).map(Reply::Native);
+            }
             Method::Native { name: _, producer } => {
                 return self.native(request, id, params, producer, input).await;
             }
@@ -876,46 +921,6 @@ impl Calls {
             }
         };
         request.returned(answer).map(Reply::Native)
-    }
-
-    /// A point read's call that waited: answered in place as a single call is, except a list of
-    /// block numbers, one lookup per element and bounded only by the request size, which runs on
-    /// the blocking pool holding the call's permits.
-    async fn read(
-        &self,
-        request: &Request,
-        id: InputId<'_>,
-        params: Params<'_>,
-        point: &Point,
-    ) -> Result<Reply, RpcError> {
-        let maximum = self.max_response;
-        let (output, error) = if listed(params.as_str()) {
-            let permits = self.connection.acquire().await;
-            let point = Arc::clone(point);
-            let answer_id = id.value.clone().into_owned();
-            let params = params.as_str().map(String::from);
-            // reason: the blocking work holds the call's permits to its end, whoever drops the
-            // call; a failed join is answered with an internal error, as the SDK's blocking
-            // registration answers it.
-            let joined = tokio::task::spawn_blocking(move || {
-                let _permits_guard = permits;
-                written(maximum, &answer_id, params.as_deref(), &point)
-            })
-            .await;
-            let Ok(answer) = joined else {
-                return refuse(
-                    request,
-                    &id.value,
-                    ErrorObjectOwned::from(ErrorCode::InternalError),
-                )
-                .await;
-            };
-            answer
-        } else {
-            self.connection.ready().await;
-            self.point_output(&id.value, params.as_str(), point)
-        };
-        request.kept(output, error, None).map(Reply::Native)
     }
 
     /// A native method's call, holding its permits.
@@ -1057,16 +1062,18 @@ async fn refused_batch(request: &Request, error: ErrorObjectOwned) -> Option<Rep
 
 /// The one answer a method name reaches.
 enum Method<'table> {
+    Pending(Box<PendingPoint>),
     Sdk { name: &'static str, callback: &'table MethodCallback, admission: concurrency::Admission },
-    Point { name: &'static str, point: &'table Point },
+    CachedPoint { name: &'static str, point: &'table CachedPoint },
     Native { name: &'static str, producer: &'table Arc<Producer> },
 }
 
 impl Method<'_> {
     fn name(&self) -> &'static str {
-        match *self {
+        match self {
+            Self::Pending(point) => point.name,
             Self::Sdk { name, callback: _, admission: _ }
-            | Self::Point { name, point: _ }
+            | Self::CachedPoint { name, point: _ }
             | Self::Native { name, producer: _ } => name,
         }
     }
@@ -1091,27 +1098,29 @@ fn listed(params: Option<&str>) -> bool {
     }
 }
 
-/// Writes `point`'s answer to the call `id` with `params` as `MethodResponse::response` would
-/// make it; returns the encoded bytes and the error code of a refusal.
-fn written(
-    maximum: usize,
-    id: &Id<'_>,
-    params: Option<&str>,
-    point: &Point,
-) -> (Vec<u8>, Option<i32>) {
+fn open_envelope(id: &Id<'_>) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(crate::rpc::answer::PREFIX.as_bytes());
     // reason: an id serializes to memory without failing.
     serde_json::to_writer(&mut output, id).expect("an id serializes to memory without failing");
     output.extend_from_slice(br#","result":"#);
+    output
+}
+
+fn finalize_written(
+    maximum: usize,
+    id: &Id<'_>,
+    mut output: Vec<u8>,
+    result: Result<(), RpcError>,
+) -> (Vec<u8>, Option<i32>) {
     // reason: an error answer is bounded as the generated wrapper bounds it, through
     // `MethodResponse::response` (`rpc_module.rs` `register_method`).
-    let refusal = match point(Params::new(params), &mut output, maximum) {
+    let refusal = match result {
         Ok(()) if output.len() < maximum => {
             output.push(b'}');
             return (output, None);
         }
-        Ok(()) => MethodResponse::error(
+        Ok(()) | Err(RpcError::Exceeded { maximum: _ }) => MethodResponse::error(
             crate::rpc::answer::borrowed_id(id),
             RpcError::Exceeded { maximum },
         ),
@@ -1186,6 +1195,13 @@ pub(crate) mod tests {
     use crate::rpc::memo::{Key, Memo};
     use crate::rpc::server::connection::{Chunk, Output};
 
+    pub(crate) fn point_entry<F>(render: F) -> Entry
+    where
+        F: Fn(Params<'_>, &mut Vec<u8>, usize) -> Result<(), RpcError> + Send + Sync + 'static,
+    {
+        Entry::CachedPoint(Arc::new(crate::rpc::point::Point::Render(Arc::new(render))))
+    }
+
     const VALUE_BYTES: usize = 4 << 20;
     const RESPONSE_BYTES: usize = 16 << 20;
     const SMALL_MAXIMUM: usize = 4096;
@@ -1247,7 +1263,10 @@ pub(crate) mod tests {
         let held = calls.answer_slots.acquire().await.unwrap();
         let limiter = Limiter::per_minute(core::num::NonZeroU32::new(2).unwrap());
         let request = br#"{"jsonrpc":"2.0","id":1,"method":"echo"}"#;
-        assert!(matches!(calls.inline(Shape::Single, request, Some(&limiter)), Inline::Deferred));
+        assert!(matches!(
+            calls.inline(Shape::Single, request, Some(&limiter)),
+            Inline::Deferred(Shape::Single)
+        ));
         drop(held);
         let answered = calls
             .answer(Shape::Single, request, Some(&limiter), None)
@@ -1279,7 +1298,10 @@ pub(crate) mod tests {
             calls.inline(Shape::Single, request, Some(&limiter)),
             Inline::Answered(Some(_))
         ));
-        assert!(matches!(calls.inline(Shape::Single, request, Some(&limiter)), Inline::Deferred));
+        assert!(matches!(
+            calls.inline(Shape::Single, request, Some(&limiter)),
+            Inline::Deferred(Shape::Single)
+        ));
         assert!(calls.extensions.borrow().get::<sc_rpc_api::DenyUnsafe>().is_some());
     }
 
@@ -1305,8 +1327,8 @@ pub(crate) mod tests {
         let answer = if inline {
             match calls.inline(Shape::Single, request.as_bytes(), None) {
                 Inline::Answered(Some(answer)) => answer,
-                Inline::Deferred => {
-                    calls.answer(Shape::Single, request.as_bytes(), None, None).await.unwrap()
+                Inline::Deferred(shape) => {
+                    calls.answer(shape, request.as_bytes(), None, None).await.unwrap()
                 }
                 Inline::Answered(None) => {
                     panic!("an unknown method replies with an error")
@@ -1495,11 +1517,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn waiting_point_reads_move_only_lists_to_the_blocking_pool() {
         let (sent, received) = std::sync::mpsc::channel();
-        let point = Entry::Point(Arc::new(move |_, buffer: &mut Vec<u8>, _| {
+        let point = point_entry(move |_, buffer: &mut Vec<u8>, _| {
             sent.send(std::thread::current().id()).unwrap();
             buffer.push(b'1');
             Ok(())
-        }));
+        });
         let calls = calls(jsonrpsee::RpcModule::new(()), vec![("point", point)], 4096);
         let here = std::thread::current().id();
         for (params, blocking) in [
@@ -1518,6 +1540,30 @@ pub(crate) mod tests {
             assert_eq!(calls.connection.pool().available_permits(), 1);
             assert_eq!(calls.answers.remaining(), calls.answers.limit());
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_lists_hold_admission_and_panics_return_internal_errors() {
+        let (entered, mut started) = mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = parking_lot::Mutex::new(wait);
+        let point = point_entry(move |_, _, _| {
+            entered.send(()).unwrap();
+            wait.lock().recv().unwrap();
+            panic!("list lookup failed")
+        });
+        let calls = calls(jsonrpsee::RpcModule::new(()), vec![("point", point)], 4096);
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"point","params":[[7]]}"#;
+        let mut first = Box::pin(calls.answer(Shape::Single, body, None, None));
+        assert!(futures::poll!(&mut first).is_pending());
+        started.recv().await.unwrap();
+        drop(first);
+        assert_eq!(calls.connection.pool().available_permits(), 0);
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let reply = calls.answer(Shape::Single, body, None, None).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&reply.into_bytes()).unwrap();
+        assert_eq!(answer["error"]["code"], -32603);
     }
 
     #[tokio::test]
@@ -1668,10 +1714,10 @@ pub(crate) mod tests {
     async fn a_batch_holding_joined_bytes_refuses_busy_while_small_credit_waits() {
         let small = crate::rpc::answer::SMALL_BYTES;
         let payload = format!("\"{}\"", "a".repeat(2 * small));
-        let point = Entry::Point(Arc::new(move |_, output: &mut Vec<u8>, _| {
+        let point = point_entry(move |_, output: &mut Vec<u8>, _| {
             output.extend_from_slice(payload.as_bytes());
             Ok(())
-        }));
+        });
         let root = Arc::new(Budget::try_new(14 * small).unwrap());
         let held = root.charge(5 * small).unwrap();
         let mut calls = calls(jsonrpsee::RpcModule::new(()), vec![("point", point)], LARGE_MAXIMUM);
@@ -2680,7 +2726,7 @@ pub(crate) mod tests {
                 .unwrap(),
         );
         assert!(memo.resident_bytes() >= VALUE_BYTES);
-        assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
+        assert!(memo.resident_bytes() <= crate::rpc::memo::tests::CALL_MEMO_BYTES);
         let charged = Arc::new(AtomicUsize::new(usize::MAX));
         let observed = Arc::clone(&charged);
         let (sent, mut received) = mpsc::channel(1);
@@ -2754,20 +2800,14 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn block_hash_list_stops_at_the_response_limit() {
-        let (_directory, store, local_client, _finalized) =
-            crate::rpc::tests::runtime_client_at_fork();
-        let remote = crate::rpc::tests::RemoteFixture::new(store, local_client);
-        let chain = Arc::new(sc_rpc::chain::new_full(
-            Arc::clone(&remote.client),
-            Arc::new(sp_core::testing::TaskExecutor::new()),
-        ));
-        let entries = crate::rpc::point::entries(chain, Arc::clone(&remote.client));
-        let Some((_, Entry::Point(point))) =
+    #[tokio::test]
+    async fn block_hash_list_stops_at_the_response_limit() {
+        let entries =
+            crate::rpc::point::entries(crate::rpc::remote::client::RemoteClient::point_client());
+        let Some((_, Entry::CachedPoint(point))) =
             entries.iter().find(|(name, _)| *name == "chain_getBlockHash")
         else {
-            panic!("chain_getBlockHash is a point entry");
+            panic!("chain_getBlockHash is a cached point entry");
         };
         let mut params = String::from("[[");
         for index in 0..10_000_usize {
@@ -2777,14 +2817,20 @@ pub(crate) mod tests {
             params.push('0');
         }
         params.push_str("]]");
-        let mut raw = Vec::new();
-        point(Params::new(Some(&params)), &mut raw, 1024).unwrap();
+        let mut output = open_envelope(&Id::Number(1));
+        let PointStart::Pending(read) = point.start(&Params::new(Some(&params)), 1024, &mut output)
+        else {
+            panic!("a list runs on the blocking pool")
+        };
+        let (output, result) =
+            read.resolve(crate::rpc::tests::point_permits().await, 1024, output).await;
+        assert!(result.is_ok());
         assert!(
-            raw.capacity() < 2 * 1024 + 128,
+            output.capacity() < 2 * 1024 + 128,
             "response buffer grew to {} bytes before refusing",
-            raw.capacity()
+            output.capacity()
         );
-        let (output, code) = written(1024, &Id::Number(1), Some(&params), point);
+        let (output, code) = finalize_written(1024, &Id::Number(1), output, result);
         assert_eq!(code, Some(error::OVERSIZED_RESPONSE_CODE));
         let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["error"]["code"], error::OVERSIZED_RESPONSE_CODE);
@@ -2797,14 +2843,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn oversized_block_hash_list_reaches_the_client_as_oversized() {
-        let (_directory, store, local_client, _finalized) =
-            crate::rpc::tests::runtime_client_at_fork();
-        let remote = crate::rpc::tests::RemoteFixture::new(store, local_client);
-        let chain = Arc::new(sc_rpc::chain::new_full(
-            Arc::clone(&remote.client),
-            Arc::new(sp_core::testing::TaskExecutor::new()),
-        ));
-        let entries = crate::rpc::point::entries(chain, Arc::clone(&remote.client));
+        let entries =
+            crate::rpc::point::entries(crate::rpc::remote::client::RemoteClient::point_client());
         let mut calls = calls(jsonrpsee::RpcModule::new(()), entries, SMALL_MAXIMUM);
         calls.answers =
             Arc::new(Budget::try_new(crate::rpc::answer::SMALL_BYTES + SMALL_MAXIMUM).unwrap());
@@ -2817,7 +2857,10 @@ pub(crate) mod tests {
             request.push('0');
         }
         request.push_str("]]}");
-        assert!(matches!(calls.inline(Shape::Single, request.as_bytes(), None), Inline::Deferred));
+        assert!(matches!(
+            calls.inline(Shape::Single, request.as_bytes(), None),
+            Inline::Deferred(Shape::Single)
+        ));
         let reply = calls
             .answer(Shape::Single, request.as_bytes(), None, None)
             .await
@@ -2839,13 +2882,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn inline_point_answers_charge_the_shared_answer_account() {
         let payload_len = 8 << 10;
-        let point = Entry::Point(Arc::new(move |_, output: &mut Vec<u8>, _| {
+        let point = point_entry(move |_, output: &mut Vec<u8>, _| {
             output.reserve_exact(payload_len + 3);
             output.push(b'"');
             output.resize(output.len() + payload_len, b'x');
             output.push(b'"');
             Ok(())
-        }));
+        });
         let root =
             Arc::new(Budget::try_new(payload_len + 4 * crate::rpc::answer::SMALL_BYTES).unwrap());
         let mut calls = calls(jsonrpsee::RpcModule::new(()), vec![("point", point)], LARGE_MAXIMUM);
@@ -2889,10 +2932,10 @@ pub(crate) mod tests {
     async fn a_batch_of_point_and_sync_calls_yields_between_elements() {
         let mut module = jsonrpsee::RpcModule::new(());
         let _ = module.register_method("sync", |_, _, _| "s").unwrap();
-        let point = Entry::Point(Arc::new(|_, output: &mut Vec<u8>, _| {
+        let point = point_entry(|_, output: &mut Vec<u8>, _| {
             output.extend_from_slice(br#""p""#);
             Ok(())
-        }));
+        });
         let calls = calls(module, vec![("point", point)], LARGE_MAXIMUM);
         let held = Arc::clone(calls.connection.pool()).acquire_owned().await.unwrap();
         // Exceed tokio's per-task coop budget (128) so a sibling task on the same current-thread
@@ -2924,5 +2967,32 @@ pub(crate) mod tests {
         assert_eq!(parsed.as_array().unwrap().len(), 300);
         drop(held);
         assert_eq!(calls.answers.remaining(), calls.answers.limit());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cached_point_cold_miss_defers_without_blocking_or_double_charging_limiter() {
+        let entries =
+            crate::rpc::point::entries(crate::rpc::remote::client::RemoteClient::point_client());
+        let calls = calls(jsonrpsee::RpcModule::new(()), entries, LARGE_MAXIMUM);
+        let limiter = Limiter::per_minute(core::num::NonZeroU32::new(2).unwrap());
+        let request = br#"{"jsonrpc":"2.0","id":1,"method":"chain_getHeader","params":[]}"#;
+
+        let Inline::Deferred(pending @ Shape::Pending { .. }) =
+            calls.inline(Shape::Single, request, Some(&limiter))
+        else {
+            panic!("the cold call carries its prepared lookup")
+        };
+        let answered = calls.answer(pending, request, Some(&limiter), None).await.unwrap();
+        assert!(answered.is_success());
+        drop(answered);
+
+        // Warm hit answers inline on the serving thread, consuming the second (final) rate token.
+        let Inline::Answered(Some(hit)) = calls.inline(Shape::Single, request, Some(&limiter))
+        else {
+            panic!("warm header must answer inline from serving cache");
+        };
+        assert!(hit.is_success());
+        drop(hit);
+        assert!(!limiter.admits(), "exactly two rate credits were charged across miss + hit");
     }
 }

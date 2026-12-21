@@ -1,83 +1,98 @@
 //! Idle HTTP connections, each marked with the order in which it began to wait.
 
 use core::net::{IpAddr, SocketAddr};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
+use shukuzo_store::SeedableRandomState;
 use tokio::net::TcpStream;
 
 use crate::rpc::server::input;
 
-/// The mark of a connection that is not waiting idle.
-const ACTIVE: u64 = u64::MAX;
-/// The mark of the idle connection the acceptor has chosen to close.
-const CHOSEN: u64 = u64::MAX - 1;
+/// Minimum retained capacity before shrinking the peer map.
+const MIN_CAPACITY: usize = 16;
 
-/// A listener's idle marks. A waiting connection takes the next mark and stores it in its own
-/// entry.
-#[derive(Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "a waiting connection numbers its wait and decides its close without a shared lock"
-)]
+/// Idle HTTP connections tracked in global and per-peer FIFO order.
 pub(crate) struct Idle {
-    next: AtomicU64,
-    connections: Arc<Mutex<Slots>>,
+    connections: Arc<Mutex<Waits>>,
 }
 
-/// The entry of each connection that has waited idle, in the slot it keeps until it closes.
-#[derive(Default)]
-struct Slots {
-    entries: Vec<Option<Arc<Entry>>>,
-    free: Vec<usize>,
+struct Waits {
+    next: u64,
+    global: BTreeMap<u64, Arc<Entry>>,
+    peers: HashMap<IpAddr, BTreeSet<u64>, SeedableRandomState>,
 }
 
-/// The connection and the acceptor decide by exchanging `mark`: the connection takes it back
-/// to read its input, the acceptor takes it to close the connection.
+impl Waits {
+    fn new(hasher: SeedableRandomState) -> Self {
+        Self { next: 0, global: BTreeMap::new(), peers: HashMap::with_hasher(hasher) }
+    }
+
+    fn insert(&mut self, entry: &Arc<Entry>) -> u64 {
+        let mark = self.next;
+        self.next += 1;
+        let _ = self.global.insert(mark, Arc::clone(entry));
+        let _ = self.peers.entry(entry.address).or_insert(BTreeSet::new()).insert(mark);
+        mark
+    }
+
+    fn remove(&mut self, mark: u64) -> Option<Arc<Entry>> {
+        let entry = self.global.remove(&mark)?;
+        let empty = match self.peers.get_mut(&entry.address) {
+            Some(marks) => {
+                let _ = marks.remove(&mark);
+                marks.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            let _ = self.peers.remove(&entry.address);
+            if self.peers.capacity() > 4 * self.peers.len().max(MIN_CAPACITY) {
+                self.peers.shrink_to_fit();
+            }
+        }
+        Some(entry)
+    }
+}
+
+/// Shared wake handle for a registered connection; `chosen` lets a pending poll observe eviction
+/// without locking `Waits`.
 #[expect(
     clippy::disallowed_types,
-    reason = "a waiting connection numbers its wait and decides its close without a shared lock"
+    reason = "the acceptor marks an evicted connection for lock-free poll checks"
 )]
 struct Entry {
-    mark: AtomicU64,
+    chosen: AtomicBool,
     waker: AtomicWaker,
     /// The connection's peer, canonical, so an arrival can replace one of its own first.
     address: IpAddr,
 }
 
 impl Idle {
-    /// Chooses and wakes the longest-waiting connection from `address`, or from any address if
-    /// none from `address` is waiting, among the marks observed in one pass. A connection that
-    /// starts waiting during the pass may be passed over. Returns whether the single claim won.
+    /// Creates an empty idle tracker with a seeded peer-map hasher.
+    pub(crate) fn new(hasher: SeedableRandomState) -> Self {
+        Self { connections: Arc::new(Mutex::new(Waits::new(hasher))) }
+    }
+
+    /// Prefer the oldest wait from this peer, then the oldest across all peers.
     pub(crate) fn close_oldest(&self, address: &IpAddr) -> bool {
         let chosen = {
-            let slots = self.connections.lock();
-            let mut oldest = (CHOSEN, None);
-            let mut own = (CHOSEN, None);
-            for entry in slots.entries.iter().flatten() {
-                // reason: the exchange decides; the mark publishes no other memory.
-                let mark = entry.mark.load(Ordering::Relaxed);
-                if mark < oldest.0 {
-                    oldest = (mark, Some(entry));
-                }
-                if mark < own.0 && entry.address == *address {
-                    own = (mark, Some(entry));
-                }
-            }
-            let (mark, entry) = if own.1.is_some() { own } else { oldest };
-            let Some(entry) = entry else { return false };
-            // reason: as above, the exchange alone decides between the acceptor and the connection.
-            if entry
-                .mark
-                .compare_exchange(mark, CHOSEN, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                return false;
-            }
-            Arc::clone(entry)
+            let mut waits = self.connections.lock();
+            let mark = match waits.peers.get(address).and_then(BTreeSet::first).copied() {
+                Some(mark) => mark,
+                None => match waits.global.first_key_value() {
+                    Some((&mark, _)) => mark,
+                    None => return false,
+                },
+            };
+            let entry = waits.remove(mark).expect("selected mark is present in global");
+            // reason: release pairs with acquire in `chosen()` after the waker is registered.
+            entry.chosen.store(true, Ordering::Release);
+            entry
         };
         chosen.waker.wake();
         true
@@ -85,74 +100,62 @@ impl Idle {
 
     #[expect(
         clippy::disallowed_types,
-        reason = "a waiting connection numbers its wait and decides its close without a shared lock"
+        reason = "the acceptor marks an evicted connection for lock-free poll checks"
     )]
     fn register(&self, address: &IpAddr) -> Registered {
         let entry = Arc::new(Entry {
-            mark: AtomicU64::new(ACTIVE),
+            chosen: AtomicBool::new(false),
             waker: AtomicWaker::new(),
             address: *address,
         });
-        let mut slots = self.connections.lock();
-        let slot = match slots.free.pop() {
-            Some(slot) => slot,
-            None => {
-                slots.entries.push(None);
-                slots.entries.len() - 1
-            }
-        };
-        *slots.entries.get_mut(slot).expect("a slot lies within the entries") =
-            Some(Arc::clone(&entry));
-        drop(slots);
-        Registered { entry, slot, connections: Arc::clone(&self.connections) }
+        Registered { entry, mark: None, connections: Arc::clone(&self.connections) }
     }
 }
 
-/// A connection's entry, registered on its first idle wait and removed when it closes.
+/// A connection keeps its wake entry across idle waits and removes any active wait on drop.
 #[clippy::has_significant_drop]
 struct Registered {
     entry: Arc<Entry>,
-    slot: usize,
-    connections: Arc<Mutex<Slots>>,
+    mark: Option<u64>,
+    connections: Arc<Mutex<Waits>>,
 }
 
 impl Registered {
-    fn park(&self, idle: &Idle) -> u64 {
-        // reason: marks only need to be distinct and increasing; the exchange decides.
-        let mark = idle.next.fetch_add(1, Ordering::Relaxed);
-        // reason: the acceptor reads the mark only to choose; the exchange decides.
-        self.entry.mark.store(mark, Ordering::Relaxed);
-        mark
+    fn park(&mut self) {
+        let mut waits = self.connections.lock();
+        if let Some(previous) = self.mark.take() {
+            let _ = waits.remove(previous);
+        }
+        // reason: the eviction flag resets under the same mutex `close_oldest` takes.
+        self.entry.chosen.store(false, Ordering::Relaxed);
+        self.mark = Some(waits.insert(&self.entry));
     }
 
     fn chosen(&self) -> bool {
-        // reason: read after the waker is registered, so a later choice wakes the task again.
-        self.entry.mark.load(Ordering::Relaxed) == CHOSEN
+        // reason: acquire pairs with release in `close_oldest`.
+        self.entry.chosen.load(Ordering::Acquire)
     }
 
-    /// Takes the mark back for the connection: false if the acceptor took it first.
-    fn resume(&self, mark: u64) -> bool {
-        // reason: the exchange alone decides between the connection and the acceptor.
-        self.entry.mark.compare_exchange(mark, ACTIVE, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    /// Takes the wait back for the connection: false if the acceptor took it first.
+    fn resume(&mut self) -> bool {
+        let Some(mark) = self.mark.take() else { return false };
+        self.connections.lock().remove(mark).is_some()
     }
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        let mut slots = self.connections.lock();
-        if let Some(entry) = slots.entries.get_mut(self.slot) {
-            *entry = None;
+        if let Some(mark) = self.mark.take() {
+            let _ = self.connections.lock().remove(mark);
         }
-        slots.free.push(self.slot);
     }
 }
 
-/// A connection's idle registration, made on its first idle wait, and the mark of the wait
-/// in progress. A wait left unfinished keeps its mark until the next poll or the close.
+/// A connection's idle registration, made on its first idle wait. A wait left unfinished stays
+/// registered until the next poll, eviction, or drop.
 #[derive(Default)]
 pub(crate) struct Parking {
     registered: Option<Registered>,
-    mark: Option<u64>,
 }
 
 impl Parking {
@@ -165,15 +168,24 @@ impl Parking {
         stream: &TcpStream,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<usize>> {
+        if let Some(registered) = self.registered.as_mut()
+            && registered.mark.is_some()
+        {
+            let Poll::Ready(result) = input::poll_peek(stream, cx) else {
+                registered.entry.waker.register(cx.waker());
+                return if registered.chosen() { Poll::Ready(Ok(0)) } else { Poll::Pending };
+            };
+            return Poll::Ready(if registered.resume() { result } else { Ok(0) });
+        }
+        // Fast path: already-readable keep-alive sockets avoid the idle mutex altogether.
+        if let Poll::Ready(result) = input::poll_peek(stream, cx) {
+            return Poll::Ready(result);
+        }
         let registered =
             self.registered.get_or_insert_with(|| idle.register(&peer.ip().to_canonical()));
-        let mark = *self.mark.get_or_insert_with(|| registered.park(idle));
-        let Poll::Ready(result) = input::poll_peek(stream, cx) else {
-            registered.entry.waker.register(cx.waker());
-            return if registered.chosen() { Poll::Ready(Ok(0)) } else { Poll::Pending };
-        };
-        self.mark = None;
-        Poll::Ready(if registered.resume(mark) { result } else { Ok(0) })
+        registered.entry.waker.register(cx.waker());
+        registered.park();
+        Poll::Pending
     }
 }
 
@@ -182,6 +194,7 @@ mod tests {
     use core::net::{IpAddr, Ipv4Addr};
     use core::task::{Context, Poll, Waker};
 
+    use shukuzo_store::SeedableRandomState;
     use tokio::io::AsyncWriteExt as _;
 
     use crate::rpc::server::idle::{Idle, Parking};
@@ -189,20 +202,24 @@ mod tests {
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-    /// The connection takes its mark back first, then a later mark is claimed first; a mark
-    /// from an earlier wait no longer counts.
+    fn idle() -> Idle {
+        Idle::new(SeedableRandomState::fixed())
+    }
+
+    /// The connection takes its wait back first, then a later wait is claimed first; neither side
+    /// can claim a wait already settled.
     #[test]
     fn the_mark_exchange_decides_in_either_order() {
-        let idle = Idle::default();
-        let registered = idle.register(&LOCAL);
-        let first = registered.park(&idle);
-        assert!(registered.resume(first));
+        let idle = idle();
+        let mut registered = idle.register(&LOCAL);
+        registered.park();
+        assert!(registered.resume());
+        assert!(!registered.resume());
         assert!(!idle.close_oldest(&LOCAL));
-        let second = registered.park(&idle);
-        assert!(!registered.resume(first));
+        registered.park();
         assert!(idle.close_oldest(&LOCAL));
         assert!(registered.chosen());
-        assert!(!registered.resume(second));
+        assert!(!registered.resume());
         assert!(!idle.close_oldest(&LOCAL));
     }
 
@@ -214,13 +231,13 @@ mod tests {
     /// waits.
     #[test]
     fn an_arrival_chooses_its_own_address_first() {
-        let idle = Idle::default();
-        let other = idle.register(&OTHER);
-        let older = idle.register(&LOCAL);
-        let newer = idle.register(&LOCAL);
-        let _ = other.park(&idle);
-        let _ = older.park(&idle);
-        let _ = newer.park(&idle);
+        let idle = idle();
+        let mut other = idle.register(&OTHER);
+        let mut older = idle.register(&LOCAL);
+        let mut newer = idle.register(&LOCAL);
+        other.park();
+        older.park();
+        newer.park();
         assert!(idle.close_oldest(&LOCAL));
         assert!(older.chosen());
         assert!(!other.chosen());
@@ -230,7 +247,31 @@ mod tests {
         assert!(!newer.chosen());
     }
 
-    /// The connection and the acceptor race for the same mark. Exactly one wins, and a mark
+    #[test]
+    fn churn_behind_an_idle_peer_keeps_both_queues_bounded() {
+        let idle = idle();
+        let mut oldest = idle.register(&LOCAL);
+        oldest.park();
+        let mut busy = idle.register(&LOCAL);
+        for _ in 0..1000 {
+            busy.park();
+            assert!(busy.resume());
+            let mut gone = idle.register(&OTHER);
+            gone.park();
+        }
+        {
+            let waits = idle.connections.lock();
+            assert_eq!(waits.peers.len(), 1);
+            assert_eq!(waits.global.len(), 1);
+        }
+        assert!(idle.close_oldest(&THIRD));
+        assert!(oldest.chosen());
+        let waits = idle.connections.lock();
+        assert!(waits.global.is_empty());
+        assert!(waits.peers.is_empty());
+    }
+
+    /// The connection and the acceptor race for the same wait. Exactly one wins, and a wait
     /// taken back by the connection is never chosen.
     #[test]
     #[expect(
@@ -239,15 +280,15 @@ mod tests {
     )]
     fn the_mark_exchange_race_has_one_winner() {
         for _ in 0..2_000 {
-            let idle = Idle::default();
-            let registered = idle.register(&LOCAL);
-            let mark = registered.park(&idle);
+            let idle = idle();
+            let mut registered = idle.register(&LOCAL);
+            registered.park();
             let start = std::sync::Barrier::new(2);
             let (resumed, chosen) = std::thread::scope(|scope| {
                 let connection = std::thread::Builder::new()
                     .spawn_scoped(scope, || {
                         let _ = start.wait();
-                        registered.resume(mark)
+                        registered.resume()
                     })
                     .expect("the test starts a thread");
                 let _ = start.wait();
@@ -267,7 +308,7 @@ mod tests {
         let mut client =
             tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (server, peer) = listener.accept().await.unwrap();
-        let idle = Idle::default();
+        let idle = idle();
         let mut parking = Parking::default();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(parking.poll_peek(&idle, &peer, &server, &mut cx).is_pending());

@@ -65,7 +65,7 @@ const HEADER_BYTES: usize = HEADER_WORDS * size_of::<u32>();
 
 /// Maximum descriptors accepted in any single inherited group.
 #[cfg(target_os = "linux")]
-const MAX_GROUP_FDS: usize = 1024;
+const MAX_GROUP_FDS: usize = 1 << 20;
 
 /// Maximum opaque bootstrap payload size accepted by a serving child.
 #[cfg(target_os = "linux")]
@@ -840,5 +840,27 @@ pub async fn supervise<F: FnMut(BoundaryEnds), W: Write + Send>(
                 .unwrap_or(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bootstrap_accepts_all_flight_lanes_on_a_large_host() {
+        let counts = crate::serve::GroupCounts {
+            rpc: 2,
+            flight_listeners: 2,
+            fast: 64,
+            control: 64,
+            flight_lane: 64 * crate::pool::PER_CORE,
+            payload: 0,
+        };
+        assert!(counts.valid());
+        let header = crate::serve::encode_header(1, 0, &counts).unwrap();
+        assert_eq!(
+            crate::serve::decode_header(&header).unwrap().counts.flight_lane,
+            counts.flight_lane
+        );
     }
 }

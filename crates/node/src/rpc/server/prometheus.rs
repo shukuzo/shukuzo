@@ -174,6 +174,8 @@ pub async fn serve_remote(
                 let Some(socket) = sockets.admit() else {
                     continue;
                 };
+                // reason: a socket that refuses no-delay still serves, as jsonrpsee serves it.
+                io.set_nodelay(true).unwrap_or(());
                 let progress = Arc::new(Progress::default());
                 let io = Socket {
                     io,

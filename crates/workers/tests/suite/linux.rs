@@ -464,6 +464,47 @@ pub(crate) fn segfault() {
     let _ = hint::black_box(byte);
 }
 
+fn self_fd_count() -> u64 {
+    let pid = process::getpid().as_raw_pid();
+    let expected_fd_dir = format!("/proc/{pid}/fd");
+    let mut total: u64 = 0;
+    for entry in fs::read_dir("/proc/self/fd").unwrap() {
+        let entry = entry.unwrap();
+        let Ok(link) = fs::read_link(entry.path()) else { continue };
+        if link.to_string_lossy() == expected_fd_dir {
+            continue;
+        }
+        total += 1;
+    }
+    total
+}
+
+pub(crate) fn reuse_trivial(mut socket: UnixStream) {
+    let peak = u64::try_from(shukuzo_allocator::peak_bytes().unwrap()).unwrap();
+    let fds = self_fd_count();
+    socket.write_all(&peak.to_le_bytes()).unwrap();
+    socket.write_all(&fds.to_le_bytes()).unwrap();
+}
+
+pub(crate) fn reuse_alloc_in_floor(mut socket: UnixStream) {
+    let mut buffer = crate::CBuffer::allocate(8 << 20).expect("8 MiB fits inside worker floor");
+    buffer.touch(0x33);
+    let peak = u64::try_from(shukuzo_allocator::peak_bytes().unwrap()).unwrap();
+    drop(buffer);
+    socket.write_all(&peak.to_le_bytes()).unwrap();
+}
+
+pub(crate) fn reuse_after_growth(mut socket: UnixStream) {
+    let mut buffer = crate::CBuffer::allocate(80 << 20).expect("80 MiB triggers OP_UP");
+    buffer.touch(0x44);
+    drop(buffer);
+    assert!(
+        !shukuzo_allocator::reset_to_frozen(),
+        "reset_to_frozen must refuse reuse after OP_UP growth and OP_DOWN"
+    );
+    socket.write_all(b"G").unwrap();
+}
+
 pub(crate) fn inherited() {
     assert_single_thread();
     // SAFETY: PR_GET_DUMPABLE takes no pointers and reads the calling process flag.
@@ -774,20 +815,30 @@ async fn reply(call: &Call) -> Option<u8> {
     .unwrap()
 }
 
-fn expected_free(limits: &Limits, image: usize) -> usize {
+fn warm_cap(limits: &Limits, image: usize) -> usize {
     let max_workers = pool::max_workers(limits.cpus);
-    let waiting = limits.pre_fork.min(max_workers - 1);
+    let warm_cost = pool::charge(image).unwrap();
+    let minimum = pool::minimum_budget(limits, image).unwrap();
+    if limits.pre_fork == 0 {
+        0
+    } else {
+        let extra = limits.query_memory.saturating_sub(minimum) / warm_cost.max(1);
+        extra.saturating_add(1).min(limits.pre_fork).min(max_workers)
+    }
+}
+
+fn expected_free(limits: &Limits, image: usize) -> usize {
+    let warm = warm_cap(limits, image);
     let image_cost = pool::charge(image).unwrap();
-    let page_tables = image_cost - image;
     let slot_cost =
         pool::charge(image + limits.query_bytes + limits.stack_bytes + limits.call_bytes).unwrap();
-    limits.query_memory - image_cost - slot_cost - waiting * page_tables
+    limits.query_memory - image_cost - slot_cost - warm.saturating_sub(1) * image_cost
 }
 
 async fn measure_free_for(pool: &Pool<u8>, key: u8, limits: &Limits) -> usize {
-    let max_workers = pool::max_workers(limits.cpus);
-    let expected_children = 1 + limits.pre_fork.min(max_workers - 1);
     let (call, _, parent) = crate::take(pool, key).await;
+    let image = proc_soft_data_limit(parent);
+    let expected_children = warm_cap(limits, image);
     tokio::time::timeout(Duration::from_secs(15), async {
         // Bound: enclosed in an outer timeout; loops until expected children appear.
         while children(parent).len() < expected_children {
@@ -797,19 +848,114 @@ async fn measure_free_for(pool: &Pool<u8>, key: u8, limits: &Limits) -> usize {
     .await
     .expect("zygote did not reach expected child count");
     assert_eq!(children(parent).len(), expected_children);
-    let image = proc_soft_data_limit(parent);
     call.request.socket().write_all(b"p").unwrap();
     let ending = call.status.await.unwrap();
     assert_eq!(ending.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
     let refusal = ending.refusal.expect("probe refusal must populate ledger figures");
     assert_eq!(refusal.budget, limits.query_memory);
     drop(call.request);
+    call.released.await.unwrap_or(());
     assert_eq!(
         refusal.free,
         expected_free(limits, image),
         "pool free bytes diverged from exact baseline for image {image}"
     );
     refusal.free
+}
+
+async fn read_u64(call: &Call) -> u64 {
+    let request = Arc::clone(&call.request);
+    tokio::task::spawn_blocking(move || {
+        let mut raw = [0_u8; 8];
+        request.socket().read_exact(&mut raw).unwrap();
+        u64::from_le_bytes(raw)
+    })
+    .await
+    .unwrap()
+}
+
+async fn run_reuse(pool: &Pool<u8>, key: u8, command: u8) -> (Pid, Pid, u64) {
+    let (call, pid, parent) = crate::take(pool, key).await;
+    call.request.socket().write_all(&[command]).unwrap();
+    let peak = match command {
+        b'G' => {
+            assert_eq!(reply(&call).await, Some(b'G'));
+            0
+        }
+        b'A' => read_u64(&call).await,
+        b'R' => {
+            let peak = read_u64(&call).await;
+            assert_eq!(read_u64(&call).await, 6, "worker {pid} leaked descriptors");
+            peak
+        }
+        _ => unreachable!(),
+    };
+    assert!(call.status.await.unwrap().status.success());
+    drop(call.request);
+    call.released.await.unwrap_or(());
+    (pid, parent, peak)
+}
+
+pub(crate) fn check_clean_reuse() {
+    let limits = Limits {
+        query_memory: 512 << 20,
+        query_bytes: 24 << 20,
+        stack_bytes: 8 << 20,
+        call_bytes: 32 << 20,
+        cpus: NonZero::new(1).unwrap(),
+        pre_fork: 1,
+    };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let baseline = measure_free_for(&pool, 1, &limits).await;
+
+            let (first, parent, _) = run_reuse(&pool, 1, b'R').await;
+            let warm_free = pool.free_bytes();
+            let (held, pid, _) = crate::take(&pool, 1).await;
+            assert_eq!(pid, first);
+            held.request.socket().write_all(b"R").unwrap();
+            let _ = read_u64(&held).await;
+            assert_eq!(read_u64(&held).await, 6);
+            assert!(held.status.await.unwrap().status.success());
+            assert_eq!(pool.free_bytes(), warm_free - pool::charge(limits.call_bytes).unwrap());
+            for round in 1..100_usize {
+                let (pid, zygote, _) = run_reuse(&pool, 1, b'R').await;
+                assert_eq!((pid, zygote), (first, parent), "round {round}");
+            }
+            drop(held.request);
+            held.released.await.unwrap_or(());
+            assert_eq!(pool.free_bytes(), warm_free);
+
+            let (high_pid, _, high) = run_reuse(&pool, 1, b'A').await;
+            let (low_pid, _, low) = run_reuse(&pool, 1, b'R').await;
+            assert_eq!((high_pid, low_pid), (first, first));
+            assert!(high >= low + (6 << 20), "peak bled across reuse: high={high}, low={low}");
+
+            let (grown, _, _) = run_reuse(&pool, 1, b'G').await;
+            assert_eq!(grown, first);
+            wait_reaped(&[grown]).await;
+            let (fresh, _, _) = run_reuse(&pool, 1, b'R').await;
+            assert_ne!(fresh, grown, "growth must force worker exit");
+            assert_eq!(measure_free_for(&pool, 1, &limits).await, baseline);
+
+            let (old_pid, old_parent, _) = run_reuse(&pool, 1, b'R').await;
+            pool.finalized(2);
+            let (new_pid, new_parent, _) = run_reuse(&pool, 2, b'R').await;
+            assert_ne!(new_parent, old_parent);
+            assert_ne!(new_pid, old_pid);
+            wait_reaped(&[old_pid, old_parent]).await;
+            let (pid, parent, _) = run_reuse(&pool, 2, b'R').await;
+            assert_eq!((pid, parent), (new_pid, new_parent));
+            let upgraded_baseline = measure_free_for(&pool, 2, &limits).await;
+            assert_eq!(measure_free_for(&pool, 2, &limits).await, upgraded_baseline);
+            drop(pool);
+        };
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
+    });
 }
 
 async fn measure_free(pool: &Pool<u8>, key: u8) -> usize {
@@ -972,7 +1118,7 @@ async fn full(pool: &Pool<u8>, key: u8) -> (Call, Pid, Pid) {
     (call, pid, parent)
 }
 
-async fn wait_reaped(pids: &[Pid]) {
+pub(crate) async fn wait_reaped(pids: &[Pid]) {
     tokio::time::timeout(Duration::from_secs(15), async {
         for &pid in pids {
             match process::pidfd_open(pid, PidfdFlags::NONBLOCK) {

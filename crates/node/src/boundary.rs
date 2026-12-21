@@ -123,10 +123,9 @@ pub enum BoundaryError {
 }
 
 impl BoundaryError {
-    /// Converts this boundary error into an `sp_blockchain::Error` preserving stock error variants.
-    pub fn into_blockchain_error(self) -> sp_blockchain::Error {
+    pub(crate) fn to_blockchain_error(&self) -> sp_blockchain::Error {
         match self {
-            Self::Remote(wire::WireError::Blockchain(error)) => error.into_sdk_error(),
+            Self::Remote(wire::WireError::Blockchain(error)) => error.clone().into_sdk_error(),
             Self::Remote(wire::WireError::StateDiscarded { hash }) => {
                 sp_blockchain::Error::UnknownBlock(format!("State already discarded for {hash:?}"))
             }
@@ -137,6 +136,11 @@ impl BoundaryError {
                 sp_blockchain::Error::Backend(String::from("unsupported remote operation"))
             }
         }
+    }
+
+    /// Converts this boundary error into an `sp_blockchain::Error` preserving stock error variants.
+    pub fn into_blockchain_error(self) -> sp_blockchain::Error {
+        self.to_blockchain_error()
     }
 }
 
@@ -347,24 +351,43 @@ impl Lane {
         }))
     }
 
+    fn take_idle(self: &Arc<Self>, slots: &mut LaneSlots) -> Result<Option<Lease>, BoundaryError> {
+        if slots.closed {
+            return Err(BoundaryError::Frame(FrameError::Closed));
+        }
+        if let Some(slot) = slots.idle.pop_back() {
+            assert!(
+                slots.waiters.is_empty(),
+                "idle boundary sockets never coexist with queued waiters"
+            );
+            return Ok(Some(Lease { lane: Arc::clone(self), slot: Some(slot) }));
+        }
+        Ok(None)
+    }
+
     fn checkout(self: &Arc<Self>) -> Result<Lease, BoundaryError> {
-        let ticket = {
+        let idle = {
             let mut slots = self.slots.lock();
-            if slots.closed {
-                return Err(BoundaryError::Frame(FrameError::Closed));
-            }
-            if let Some(slot) = slots.idle.pop_back() {
-                assert!(
-                    slots.waiters.is_empty(),
-                    "idle boundary sockets never coexist with queued waiters"
-                );
-                return Ok(Lease { lane: Arc::clone(self), slot: Some(slot) });
-            }
-            let ticket =
-                Arc::new((Mutex::new(Waiter { slot: None, ready: false }), Condvar::new()));
-            slots.waiters.push_back(Arc::clone(&ticket));
-            ticket
+            self.take_idle(&mut slots)?
         };
+        if let Some(lease) = idle {
+            return Ok(lease);
+        }
+        let ticket = Arc::new((Mutex::new(Waiter { slot: None, ready: false }), Condvar::new()));
+        let retry_idle = {
+            let mut slots = self.slots.lock();
+            let taken = self.take_idle(&mut slots)?;
+            match taken {
+                Some(lease) => Some(lease),
+                None => {
+                    slots.waiters.push_back(Arc::clone(&ticket));
+                    None
+                }
+            }
+        };
+        if let Some(lease) = retry_idle {
+            return Ok(lease);
+        }
         let mut waiter = ticket.0.lock();
         // Bound: woken by FIFO direct handoff in `release` or lane closure in `fail`.
         while !waiter.ready {

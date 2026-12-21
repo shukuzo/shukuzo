@@ -491,6 +491,11 @@ fn commit_removal(
     let mut next = store.core().facts();
     let forgetting = derived.iter().any(Option::is_some);
     let mut floor = if advances && start > next.first_kept { Some(start) } else { None };
+    if let Some(raised_floor) = floor {
+        // reason: publish the raised state floor synchronously before `bound_retirements` or
+        // `commit_flushed` hides or forgets pruned states for readers.
+        store.notify_state_floor(raised_floor);
+    }
     let split = if forgetting {
         floor.is_some() || !hidden.is_empty() || remove.iter().any(|row| !row.previously_private)
     } else {

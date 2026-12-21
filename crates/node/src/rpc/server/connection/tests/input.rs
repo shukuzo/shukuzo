@@ -137,9 +137,9 @@ async fn point_refusals_borrow_escaped_request_ids() {
     let (stream, peer) = listener.accept().await.unwrap();
     let (mut connection, _owner) =
         crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
-    let point = crate::rpc::server::Entry::Point(Arc::new(|_, _, _| {
+    let point = crate::rpc::server::call::tests::point_entry(|_, _, _| {
         Err(crate::rpc::RpcError::Refuse(Box::new(ErrorObject::from(ErrorCode::InvalidParams))))
-    }));
+    });
     Arc::get_mut(&mut connection.shared).unwrap().entries = Arc::new(vec![("point", point)]);
     let calls = connection.calls(ConnectionId(0), None, None);
     let mut id = "x".repeat(TEST_ID_BYTES - 1);
@@ -537,6 +537,42 @@ async fn http_answer_body(client: &mut TcpStream) -> Vec<u8> {
     let mut body = vec![0; length];
     let _ = client.read_exact(&mut body).await.unwrap();
     body
+}
+
+#[tokio::test]
+async fn websocket_accepts_the_last_body_byte_and_refuses_the_next() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, peer) = listener.accept().await.unwrap();
+    let (mut connection, _stop) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
+    Arc::get_mut(&mut connection.endpoint).unwrap().max_body = MAX_BODY_BYTES;
+    let mut module = RpcModule::new(());
+    let _ = module.register_method("held", |_, _, _| "ok").unwrap();
+    connection.methods = Arc::new(Methods::from(module));
+    let local = tokio::task::LocalSet::new();
+    let served = local.spawn_local(connection.serve());
+    local
+        .run_until(wait::completed("WebSocket request size boundary", async {
+            let (packet, _) = sized_request(1, Transport::WebSocket, MAX_BODY_BYTES);
+            client.write_all(&packet).await.unwrap();
+            assert_eq!(websocket_answer(&mut client).await["result"], "ok");
+            let length = u64::try_from(MAX_BODY_BYTES + 1).unwrap();
+            client.write_all(&[0x81, 0xFF]).await.unwrap();
+            client.write_all(&length.to_be_bytes()).await.unwrap();
+            client.write_all(&[0; 4]).await.unwrap();
+            let refused = websocket_value(&mut client).await;
+            assert_eq!(
+                refused["error"]["code"],
+                jsonrpsee::types::error::reject_too_big_request(
+                    u32::try_from(MAX_BODY_BYTES).unwrap()
+                )
+                .code()
+            );
+            drop(client);
+            served.await.unwrap();
+        }))
+        .await;
 }
 
 #[tokio::test]
@@ -1264,5 +1300,74 @@ async fn pipelined_disconnect_cancels_the_call_while_queued_input_waits_for_cred
                 assert_eq!(root.remaining(), INPUT_BYTES);
             },
         ))
+        .await;
+}
+
+/// Chunked uploads that together fill the input root and pause on growth must expire on the
+/// first-request deadline instead of deadlocking the pool in hold-and-wait.
+#[tokio::test]
+async fn chunked_holders_filling_input_root_expire_instead_of_deadlocking() {
+    let holders = 3_usize;
+    let budget = 160_usize * 1024_usize;
+    let root = Arc::new(Budget::try_new(budget).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let mut clients = Vec::with_capacity(holders);
+    let mut owners = Vec::with_capacity(holders);
+    let mut served = Vec::with_capacity(holders);
+    for _ in 0..holders {
+        let client = TcpStream::connect(address).await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (mut connection, owner) = crate::rpc::server::connection::tests::connection(
+            stream,
+            peer,
+            crate::sockets::FIRST_REQUEST,
+        );
+        Arc::get_mut(&mut connection.endpoint).unwrap().max_body = MAX_BODY;
+        Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+        served.push(local.spawn_local(connection.serve()));
+        owners.push(owner);
+        clients.push(client);
+    }
+    let mut initial = Vec::from(
+        b"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+          transfer-encoding: chunked\r\n\r\n20000\r\n",
+    );
+    initial.resize(initial.len() + 9000, b'x');
+    let more = vec![b'x'; 40_000];
+    local
+        .run_until(wait::completed("chunked hold-and-wait expires cleanly", async {
+            for client in &mut clients {
+                client.write_all(&initial).await.unwrap();
+            }
+            wait::completed("all chunked holders hold initial credit", async {
+                while root.remaining() > budget - 90_000 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            for client in &mut clients {
+                client.write_all(&more).await.unwrap();
+            }
+            wait::completed("all chunked holders pause on growth", async {
+                while root.waiting() < holders {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            tokio::time::pause();
+            tokio::time::advance(
+                crate::sockets::FIRST_REQUEST + core::time::Duration::from_secs(1),
+            )
+            .await;
+            tokio::time::resume();
+            for task in served {
+                task.await.unwrap();
+            }
+            assert_eq!(root.waiting(), 0);
+            assert_eq!(root.remaining(), budget);
+            drop(owners);
+        }))
         .await;
 }

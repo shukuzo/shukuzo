@@ -404,6 +404,8 @@ async fn listeners_follow_the_line() {
         "--rpc-external",
         "--rpc-methods",
         "safe",
+        "--rpc-max-subscriptions-per-connection",
+        "42",
         "--rpc-max-connections",
         "250",
         "--rpc-cors",
@@ -426,6 +428,7 @@ async fn listeners_follow_the_line() {
     ];
     assert!(matches!(custom.rpc.methods, RpcMethods::Safe));
     assert_eq!(custom.rpc.max_connections, 250);
+    assert_eq!(custom.rpc.max_subs_per_conn, 42);
     assert_eq!(custom.rpc.cors, expected_cors);
     assert_eq!(custom.rpc.rate_limit, NonZeroU32::new(12));
     assert_eq!(custom.rpc.rate_limit_whitelisted_ips, expected_whitelist);
@@ -433,6 +436,7 @@ async fn listeners_follow_the_line() {
     for endpoint in custom.rpc.addr.as_ref().unwrap() {
         assert!(matches!(endpoint.rpc_methods, RpcMethods::Safe));
         assert_eq!(endpoint.max_connections, 250);
+        assert_eq!(endpoint.max_subscriptions_per_connection, 42);
         assert_eq!(endpoint.cors, expected_cors);
         assert_eq!(endpoint.rate_limit, NonZeroU32::new(12));
         assert_eq!(endpoint.rate_limit_whitelisted_ips, expected_whitelist);

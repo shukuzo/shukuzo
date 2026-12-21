@@ -45,7 +45,8 @@ fn a_bare_command_follows_finney_with_the_node_defaults() {
     assert_eq!(run.pruning, Retention::default());
     assert_eq!((run.rpc, run.prometheus), (Interfaces::Localhost, Interfaces::Localhost));
     assert!(matches!(run.rpc_methods, RpcMethods::Auto));
-    assert_eq!(run.rpc_max_connections, crate::cli::RPC_MAX_CONNECTIONS);
+    assert_eq!(run.rpc_max_connections, 10_000);
+    assert_eq!(run.rpc_max_subscriptions_per_connection, 10_000);
     assert_eq!(run.cors, None);
     assert_eq!(run.rate_limit.calls_per_minute, None);
     assert_eq!(run.rate_limit.whitelisted_ips, Vec::<IpNetwork>::new());
@@ -156,6 +157,7 @@ fn every_fact_option_is_read_in_each_spelling() {
         "--rpc-methods",
         "UNSAFE",
         "--rpc-max-connections=500",
+        "--rpc-max-subscriptions-per-connection=17",
         "--rpc-cors",
         "all",
         "--rpc-rate-limit=20",
@@ -169,6 +171,7 @@ fn every_fact_option_is_read_in_each_spelling() {
     assert_eq!(second.listen.len(), 2);
     assert!(matches!(second.rpc_methods, RpcMethods::Unsafe));
     assert_eq!(second.rpc_max_connections, 500);
+    assert_eq!(second.rpc_max_subscriptions_per_connection, 17);
     assert_eq!(second.cors, Some(Cors::All));
     assert_eq!(second.rate_limit.calls_per_minute, NonZeroU32::new(20));
     assert_eq!(second.rate_limit.whitelisted_ips, vec!["::1/128".parse::<IpNetwork>().unwrap()]);
@@ -191,6 +194,10 @@ fn every_fact_option_is_read_in_each_spelling() {
     );
     assert!(matches!(misuse(&["--rpc-methods", "none"]), Misuse::InvalidValue(_)));
     assert!(matches!(misuse(&["--rpc-max-connections", "0"]), Misuse::InvalidValue(_)));
+    assert!(matches!(
+        misuse(&["--rpc-max-subscriptions-per-connection", "0"]),
+        Misuse::InvalidValue(_)
+    ));
     assert!(matches!(misuse(&["--rpc-rate-limit", "0"]), Misuse::InvalidValue(_)));
     assert!(matches!(
         misuse(&["--rpc-rate-limit-whitelisted-ips", "1.2.3.4"]),

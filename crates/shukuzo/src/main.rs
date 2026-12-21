@@ -602,12 +602,9 @@ impl StartedServing {
 
 #[cfg(target_os = "linux")]
 struct ServingRuntimeBudget {
-    worker_threads: usize,
+    lanes: shukuzo_node::boundary::LaneCounts,
     blocking_threads: usize,
-    serving_permits: usize,
-    control_permits: usize,
-    runtime_permits: usize,
-    flight_slots: usize,
+    runtime_permits: core::num::NonZero<usize>,
 }
 
 #[cfg(target_os = "linux")]
@@ -683,7 +680,7 @@ fn spawn_serving_servers(
 fn serving_runtime(budget: &ServingRuntimeBudget) -> Result<tokio::runtime::Runtime, ServingError> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     let _ = builder
-        .worker_threads(budget.worker_threads)
+        .worker_threads(budget.lanes.fast.get())
         .max_blocking_threads(budget.blocking_threads)
         .thread_keep_alive(SERVING_THREAD_KEEP_ALIVE);
     let runtime = builder
@@ -714,8 +711,10 @@ fn start_serving_runtime(
     // reason: the serving child registers no task metrics so its registry stays disjoint from the node's `substrate_tasks_*`.
     let task_manager = sc_service::TaskManager::new(runtime.handle().clone(), None)
         .map_err(|error| ServingError::Server(Box::new(error)))?;
-    let serving = Arc::new(tokio::sync::Semaphore::new(budget.serving_permits));
-    let services = serving::Services::try_new(boundary, shared_page, receive_form)
+    let serving = Arc::new(tokio::sync::Semaphore::new(budget.lanes.control.get()));
+    let bytes = config.read_cache_bytes();
+    let hasher = serving::seed_hasher(config.hasher_seed);
+    let services = serving::Services::try_new(boundary, shared_page, receive_form, bytes, hasher)
         .map_err(ServingError::Server)?;
     let (rpc_server, rpc_failed) = match rpc_bound {
         Some(bound) => {
@@ -728,10 +727,10 @@ fn start_serving_runtime(
                         runtime: runtime.handle(),
                         tasks: &task_manager,
                         methods: &methods,
-                        control_permits: budget.control_permits,
+                        control_permits: budget.lanes.control.get(),
                         serving: Arc::clone(&serving),
                         runtime_slots: Arc::new(tokio::sync::Semaphore::new(
-                            budget.runtime_permits,
+                            budget.runtime_permits.get(),
                         )),
                         chain_spec,
                         config,
@@ -754,7 +753,7 @@ fn start_serving_runtime(
         prometheus,
         &registry,
         boundary,
-        budget.flight_slots,
+        budget.lanes.flight,
         serving,
     )?;
     Ok(StartedServing {
@@ -809,34 +808,35 @@ fn spawn_wakeup_guard(
 
 #[cfg(target_os = "linux")]
 fn serving_runtime_budget(
-    cpus: usize,
-    rpc_bound: Option<&shukuzo_node::rpc::server::Bound>,
-    control_lanes: usize,
+    cpus: core::num::NonZero<usize>,
     flight_slots: usize,
-    boundary_lanes: usize,
     prometheus_listeners: usize,
     config: &shukuzo_node::rpc::server::ServingConfiguration,
 ) -> Result<(ServingRuntimeBudget, usize), ServingError> {
-    let rpc_threads = rpc_bound.map(|bound| bound.width().get()).unwrap_or(0);
-    let serving_permits = rpc_threads.max(1);
-    let control_permits = control_lanes.max(1);
-    let runtime_permits =
-        usize::try_from(config.offchain_runtime_slots.get()).expect("runtime slots fit in usize");
-    let rpc_blocking =
-        serving_permits.saturating_add(control_permits).saturating_add(runtime_permits);
-    let service_blocking = prometheus_listeners.saturating_add(flight_slots);
-    let blocking_threads = rpc_blocking.saturating_add(service_blocking).max(boundary_lanes);
-    let total_threads = cpus.saturating_add(blocking_threads).saturating_add(rpc_threads);
+    // Reserve Flight and metrics first. Each remaining core needs one Tokio worker,
+    // one RPC thread and two blocking threads (serving and control). Runtime calls
+    // hold a serving permit while executing.
+    let stacks = config.query_memory / 4 / SERVING_WORKER_STACK_BYTES;
+    let services = flight_slots + prometheus_listeners;
+    let limit = core::num::NonZero::new((stacks.saturating_sub(services) / 4).max(1))
+        .expect("minimum serving width is non-zero");
+    let worker_threads = cpus.min(limit);
+    let lanes = shukuzo_node::boundary::LaneCounts::from_cpus(worker_threads, flight_slots);
+    let rpc_threads = lanes.control.get();
+    let blocking_threads = 2 * rpc_threads + services;
+    let total_threads = worker_threads.get() + blocking_threads + rpc_threads;
     let stack_grant =
         total_threads.checked_mul(SERVING_WORKER_STACK_BYTES).ok_or(ServingError::Allocation)?;
+    if stack_grant > config.query_memory {
+        return Err(ServingError::Allocation);
+    }
+    let instances = core::num::NonZero::<usize>::try_from(config.offchain_runtime_slots)
+        .expect("runtime slots fit in usize");
     Ok((
         ServingRuntimeBudget {
-            worker_threads: cpus,
+            lanes,
             blocking_threads,
-            serving_permits,
-            control_permits,
-            runtime_permits,
-            flight_slots,
+            runtime_permits: worker_threads.max(instances).min(limit),
         },
         stack_grant,
     ))
@@ -877,15 +877,13 @@ fn start_granted_serving(
     receive_form: shukuzo_node::rpc::remote::executor::FormReceiver,
     on_fatal: &shukuzo_node::boundary::OnFatal,
 ) -> Result<StartedServing, ServingError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the serving child sizes its worker runtime to the CPUs it may use"
-    )]
-    let cpus = std::thread::available_parallelism()?;
-    let control_lanes = inherited.control.len();
-    let flight_slots = inherited.flight_sockets.len();
-    let boundary_lanes =
-        inherited.fast.len().saturating_add(control_lanes).saturating_add(flight_slots);
+    let cpus = core::num::NonZero::new(inherited.fast.len()).ok_or(ServingError::Allocation)?;
+    let (budget, stack_grant) = serving_runtime_budget(
+        cpus,
+        inherited.flight_sockets.len(),
+        usize::from(inherited.prometheus.is_some()),
+        &serving_config,
+    )?;
     let pool = shukuzo_node::boundary::BoundaryPool::try_new(
         inherited.fast,
         inherited.control,
@@ -897,19 +895,14 @@ fn start_granted_serving(
         None
     } else {
         Some(
-            shukuzo_node::rpc::server::try_from_listeners(&serving_config.rpc, inherited.rpc, cpus)
-                .map_err(ServingError::Server)?,
+            shukuzo_node::rpc::server::try_from_listeners(
+                &serving_config.rpc,
+                inherited.rpc,
+                budget.lanes.fast,
+            )
+            .map_err(ServingError::Server)?,
         )
     };
-    let (budget, stack_grant) = serving_runtime_budget(
-        cpus.get(),
-        rpc_bound.as_ref(),
-        control_lanes,
-        flight_slots,
-        boundary_lanes,
-        usize::from(inherited.prometheus.is_some()),
-        &serving_config,
-    )?;
     let endpoints = InheritedEndpoints {
         rpc: rpc_bound,
         flight: inherited.flight,
@@ -1361,7 +1354,7 @@ fn output<
 #[cfg(target_os = "linux")]
 struct FlightWorkers {
     sockets: Vec<std::net::TcpListener>,
-    lanes: shukuzo_node::boundary::LaneCounts,
+    flight_slots: usize,
     source: shukuzo_workers::budget::Source,
     started: Started,
     running: Running<flight::DeclarationKey>,
@@ -1550,7 +1543,7 @@ async fn prepare_serving_pool(
     let Some(sockets) = flight else {
         return Ok((None, pool::ServingPool::try_standalone(&limits)?));
     };
-    let lanes = shukuzo_node::boundary::LaneCounts::try_from_limits(&limits)?;
+    let flight_slots = limits.max_workers()?;
     let nice =
         rustix::process::getpriority_process(None).expect("a thread can read its own priority");
     let target = nice.saturating_add(10).min(19_i32);
@@ -1576,7 +1569,7 @@ async fn prepare_serving_pool(
     Ok((
         Some(FlightWorkers {
             sockets,
-            lanes,
+            flight_slots,
             source,
             started,
             running,
@@ -1597,14 +1590,11 @@ fn attach_flight_workers(
     store: &Arc<Store>,
     boundary: service::Boundary,
     flight: Option<FlightWorkers>,
-    cpus: core::num::NonZero<usize>,
-) -> (service::Boundary, Vec<std::net::TcpListener>, shukuzo_node::boundary::LaneCounts) {
-    let Some(workers) = flight else {
-        return (boundary, Vec::new(), shukuzo_node::boundary::LaneCounts::from_cpus(cpus, 0));
-    };
+) -> (service::Boundary, Vec<std::net::TcpListener>) {
+    let Some(workers) = flight else { return (boundary, Vec::new()) };
     let FlightWorkers {
         sockets,
-        lanes,
+        flight_slots: _,
         source,
         started: _,
         running,
@@ -1643,7 +1633,42 @@ fn attach_flight_workers(
             Ok::<(), CommandError>(())
         }),
     );
-    (boundary, sockets, lanes)
+    (boundary, sockets)
+}
+
+#[cfg(target_os = "linux")]
+fn serving_configuration(
+    configured: &Configuration,
+    run: &cli::Run,
+    log: &cli::Log,
+    store: &Store,
+    startup: &Startup,
+    pool: &pool::ServingPool,
+    flight: Option<&FlightWorkers>,
+) -> Result<
+    (shukuzo_node::rpc::server::ServingConfiguration, shukuzo_node::boundary::LaneCounts),
+    CommandError,
+> {
+    let mut serving_config = shukuzo_node::rpc::server::ServingConfiguration::try_from_node(
+        configured,
+        run,
+        log,
+        store,
+        pool.budget_bytes(),
+        startup.filter_seed,
+        startup.hasher_seed,
+    )?;
+    let flight_slots = flight.map(|workers| workers.flight_slots).unwrap_or(0);
+    let (budget, _) = serving_runtime_budget(
+        startup.cpus,
+        flight_slots,
+        usize::from(configured.prometheus_config.is_some()),
+        &serving_config,
+    )
+    .map_err(|error| CommandError::Listen(Box::new(error)))?;
+    serving_config.offchain_runtime_slots = core::num::NonZeroU32::try_from(budget.runtime_permits)
+        .expect("the serving runtime width fits in a non-zero u32");
+    Ok((serving_config, budget.lanes))
 }
 
 /// The service command: Subtensor's service over the store (`service::open`, `new_partial` and
@@ -1683,20 +1708,21 @@ async fn serve(
     let listening = flight.as_ref().map(|workers| addresses(&workers.sockets)).transpose()?;
     let query_memory = flight.as_ref().map(|workers| (workers.started, workers.source));
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
-    let width = listeners.width();
     let rpc_addresses = Vec::from(listeners.rpc_addresses());
-    let mut serving_config = shukuzo_node::rpc::server::ServingConfiguration::try_from_node(
+    let (mut serving_config, lanes) = serving_configuration(
         &configured,
         run,
         log,
         &store,
-        startup.filter_seed,
-        startup.hasher_seed,
+        startup,
+        &serving_pool,
+        flight.as_ref(),
     )?;
+    let cpus = startup.cpus;
     let (serving_listeners, p2p_flag) = listeners.release();
     let sealing = run.sealing.as_ref().map(|(mode, _)| *mode);
     let (service::Started { task_manager, network, shutdown }, boundary) =
-        match service::start(p2p_flag, width, configured, partial, &startup.started, sealing) {
+        match service::start(p2p_flag, cpus, configured, partial, &startup.started, sealing) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
                 *cleanup.tasks = Some(task_manager);
@@ -1705,8 +1731,8 @@ async fn serve(
         };
     serving_config.service_methods = boundary.service_methods();
     let serving_payload = serving_config.encode();
-    let (boundary, flight_listeners, lanes) =
-        attach_flight_workers(&task_manager, &store, boundary, flight, startup.cpus);
+    let (boundary, flight_listeners) =
+        attach_flight_workers(&task_manager, &store, boundary, flight);
     let launch = ServingChildLaunch {
         boundary,
         serving_pool,
@@ -2667,11 +2693,65 @@ mod tests {
             pruning: shukuzo_store::pruning::Pruning::default(),
             warp_sync_checkpoint_rpc: false,
             service_methods: Vec::new(),
-            offchain_runtime_slots: core::num::NonZeroU32::new(2).unwrap(),
+            offchain_runtime_slots: core::num::NonZeroU32::new(8).unwrap(),
+            query_memory: 1 << 30,
             filter_seed: [7, 19],
             hasher_seed: 42,
             log_directives: Vec::new(),
             log_colored: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serving_stacks_fit_a_quarter_of_query_memory() {
+        let mut config = test_serving_config(None);
+        for gib in [1, 4, 64] {
+            config.query_memory = gib << 30;
+            assert_eq!(config.call_memo_bytes(), (gib << 27).min(2 << 30));
+            for cores in [1, 4, 16, 32, 64] {
+                let cpus = core::num::NonZero::new(cores).unwrap();
+                let limits = crate::Limits {
+                    cpus,
+                    query_memory: config.query_memory,
+                    query_bytes: shukuzo_sql::flight::QUERY_BYTES,
+                    stack_bytes: shukuzo_sql::flight::STACK_BYTES,
+                    call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+                    pre_fork: cores,
+                };
+                for flight in [0, limits.max_workers().unwrap()] {
+                    let (budget, grant) =
+                        crate::serving_runtime_budget(cpus, flight, 1, &config).unwrap();
+                    let width = budget.lanes.fast.get();
+                    let rpc = width.max(2);
+                    assert_eq!(budget.lanes.control.get(), rpc);
+                    assert_eq!(budget.lanes.flight, flight);
+                    assert_eq!(budget.runtime_permits.get(), width.max(8));
+                    assert_eq!(budget.blocking_threads, 2 * rpc + flight + 1);
+                    assert_eq!(
+                        grant,
+                        (width + rpc + budget.blocking_threads) * crate::SERVING_WORKER_STACK_BYTES
+                    );
+                    assert!(grant <= config.query_memory / 4);
+                    if gib >= 4 || cores <= 16 {
+                        assert_eq!(width, cores);
+                    }
+                }
+            }
+        }
+        // Small explicit budgets floor cleanly at one serving worker while remaining within budget.
+        for (mib, flight) in [(24, 0), (64, 1)] {
+            config.query_memory = mib << 20;
+            let (budget, grant) = crate::serving_runtime_budget(
+                core::num::NonZero::new(4).unwrap(),
+                flight,
+                1,
+                &config,
+            )
+            .unwrap();
+            assert_eq!(budget.lanes.fast.get(), 1);
+            assert_eq!(budget.lanes.control.get(), 2);
+            assert!(grant <= config.query_memory);
         }
     }
 

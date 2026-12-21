@@ -364,21 +364,28 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
     let mut connection = listener.next().await;
     let maximum = listener.endpoint.input_limit();
     client.write_all(&tests::request(1)).await.unwrap();
-    let mut pending = loop {
-        assert!(matches!(connection.fill(maximum).await, Filled::More));
+    let pending = loop {
+        assert!(matches!(
+            connection.fill(maximum, connection.read.http_credit(maximum)).await,
+            Filled::More
+        ));
         if let Some(pending) =
             framing::head(connection.read.bytes_mut(), framing::HostFilter::Off).unwrap()
         {
             break pending;
         }
     };
-    pending.input = connection.read.owner().cloned();
     let calls = connection.calls(ConnectionId(0), None, None);
     assert!(matches!(connection.request(pending, &calls).await, Next::Request));
     drop(calls);
     assert_eq!(connection.read.bytes(), b"");
     connection.read = input::Buffer::default();
-    assert!(futures::poll!(core::pin::pin!(connection.fill(maximum))).is_pending());
+    assert!(
+        futures::poll!(core::pin::pin!(
+            connection.fill(maximum, connection.read.http_credit(maximum))
+        ))
+        .is_pending()
+    );
     assert_eq!(
         tests::answer(&mut client, &mut Vec::new()).await,
         json!({"jsonrpc":"2.0", "id":1, "result":"ok"})

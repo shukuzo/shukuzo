@@ -107,6 +107,18 @@ struct PalletSchema {
     fields: parking_lot::Mutex<BTreeMap<String, Arc<dyn TableProvider>>>,
 }
 
+/// Tracks every lazily populated [`PalletSchema`] in a declaration snapshot so statements can
+/// clear cached providers before worker reuse.
+pub(crate) struct PalletSchemas(Vec<Arc<PalletSchema>>);
+
+impl PalletSchemas {
+    pub(crate) fn clear(&self) {
+        for schema in &self.0 {
+            schema.fields.lock().clear();
+        }
+    }
+}
+
 impl fmt::Debug for PalletSchema {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PalletSchema").field("pallet", &self.pallet).finish_non_exhaustive()
@@ -303,6 +315,13 @@ fn fixed_schema(client: &Client) -> Result<MemorySchemaProvider> {
     Ok(fixed)
 }
 
+/// Declared catalogues, runtime call bindings, and lazily populated pallet schemas.
+pub(crate) struct Declarations {
+    pub catalogs: MemoryCatalogProviderList,
+    pub functions: call::Functions,
+    pub schemas: PalletSchemas,
+}
+
 /// The declarations through the head: fixed relations and each pallet's entries as live
 /// `TableProvider`s registered in one catalog list.
 pub(crate) fn declare(
@@ -310,12 +329,13 @@ pub(crate) fn declare(
     default_schema: &str,
     client: &Client,
     versions: &Arc<crate::session::planner::VersionPlanner>,
-) -> Result<(MemoryCatalogProviderList, call::Functions)> {
+) -> Result<Declarations> {
     let fixed = fixed_schema(client)?;
     let schemas = MemoryCatalogProvider::new();
     let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
     let changes = MemoryCatalogProvider::new();
     let mut functions = call::Functions::default();
+    let mut pallet_schemas = Vec::new();
     let last = client.open().head.number;
     let state = storage::Rows::through(Kind::Storage, last);
     let declared =
@@ -330,14 +350,15 @@ pub(crate) fn declare(
         functions.declare(call::Function::Entry, &pallet, &members);
         let members = Arc::new(members);
         for (catalog, family) in [(&schemas, Catalog::Chain), (&changes, Catalog::Changes)] {
-            let schema = PalletSchema {
+            let schema = Arc::new(PalletSchema {
                 versions: Arc::clone(versions),
                 pallet: Arc::clone(&pallet),
                 members: Arc::clone(&members),
                 catalog: family,
                 fields: parking_lot::Mutex::default(),
-            };
-            let _ = catalog.register_schema(&pallet, Arc::new(schema))?;
+            });
+            pallet_schemas.push(Arc::clone(&schema));
+            let _ = catalog.register_schema(&pallet, schema)?;
         }
     }
     functions.methods(client)?;
@@ -355,18 +376,19 @@ pub(crate) fn declare(
             if members.is_empty() {
                 continue;
             }
-            let schema = PalletSchema {
+            let schema = Arc::new(PalletSchema {
                 versions: Arc::clone(versions),
                 pallet: Arc::from(pallet.as_str()),
                 members: Arc::new(members),
                 catalog: family,
                 fields: parking_lot::Mutex::default(),
-            };
-            let _ = catalog.register_schema(&pallet, Arc::new(schema))?;
+            });
+            pallet_schemas.push(Arc::clone(&schema));
+            let _ = catalog.register_schema(&pallet, schema)?;
         }
         let _ = catalogs.register_catalog(String::from(family.name()), Arc::new(catalog));
     }
-    Ok((catalogs, functions))
+    Ok(Declarations { catalogs, functions, schemas: PalletSchemas(pallet_schemas) })
 }
 
 impl PalletSchema {

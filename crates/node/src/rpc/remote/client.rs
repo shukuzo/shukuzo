@@ -17,6 +17,7 @@ use sc_client_api::{
     PairsIter, ProofProvider, StorageEventStream, UnpinWorkerMessage,
 };
 use sc_utils::mpsc::{self, TracingUnboundedSender};
+use serde_json::value::RawValue;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::SharedPageReader;
@@ -42,13 +43,15 @@ use crate::boundary::BoundaryError;
 #[cfg(target_os = "linux")]
 use crate::boundary::OnFatal;
 use crate::boundary::wire::{
-    BlockChangesCursor, BlockChangesRequest, StateAvailability, StateGetRequest, StateHashRequest,
+    self, BlockChangesCursor, BlockChangesRequest, StateAvailability, StateCodeReply,
+    StateGetRequest, StateHashRequest,
 };
 #[cfg(target_os = "linux")]
 use crate::boundary::wire::{
     BlockImportRecord, ChainEventKind, ChainEventsRequest, HeaderRequest, WireBlockchainError,
     WireError,
 };
+use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::executor::RemoteCallExecutor;
 #[cfg(target_os = "linux")]
@@ -82,6 +85,329 @@ pub enum HeadRole {
 
 /// Capacity of the best-head broadcast channel driving Ethereum `newHeads` and `logs` subscriptions.
 const BEST_HEAD_ANNOUNCEMENTS: usize = 64;
+
+/// Capacity of shared Substrate head, runtime-version, and storage broadcast feeds.
+const SHARED_FEED_CAPACITY: usize = 64;
+
+/// Maximum storage keys batched in a single `StateGetBatchRequest` initial snapshot.
+const STORAGE_BATCH_CHUNK: usize = 256;
+
+/// Initial buffer capacity for encoding a Substrate block header into JSON.
+const HEADER_JSON_CAPACITY: usize = 256;
+
+/// Initial buffer capacity for encoding a `StorageChangeSet` JSON prefix.
+const STORAGE_PREFIX_CAPACITY: usize = 96;
+
+/// Which Substrate header feed a subscriber attaches to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadFeedKind {
+    /// New best headers only (`chain_subscribeNewHeads`).
+    New,
+    /// All live imported headers, including side forks (`chain_subscribeAllHeads`).
+    All,
+    /// Finalized headers (`chain_subscribeFinalizedHeads`).
+    Finalized,
+}
+
+/// A Substrate block header encoded once into JSON for shared broadcast fan-out.
+#[derive(Debug, Clone)]
+pub(crate) struct EncodedHeader {
+    /// Native block hash of the encoded header.
+    pub hash: H256,
+    /// Pre-encoded JSON matching `serde_json::to_string(&header)`.
+    pub json: Arc<RawValue>,
+}
+
+/// A runtime version encoded once into JSON for shared broadcast fan-out.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeVersionUpdate {
+    /// Content hash of the `:code` blob that produced `json`.
+    pub code_hash: [u8; wire::CODE_HASH_BYTES],
+    /// Pre-encoded JSON matching `serde_json::to_string(&version)`.
+    pub json: Arc<RawValue>,
+}
+
+/// One top-level storage mutation pre-encoded as a JSON `[key, value]` pair.
+#[derive(Debug, Clone)]
+pub(crate) struct EncodedStorageEntry {
+    /// Raw storage key bytes, kept sorted ascending inside [`BlockTopChanges`].
+    pub key: Vec<u8>,
+    /// Pre-encoded JSON pair `["0x...","0x..."]` or `["0x...",null]`.
+    pub pair_json: Box<str>,
+}
+
+const _: () = assert!(
+    size_of::<EncodedStorageEntry>() <= 64,
+    "EncodedStorageEntry stays compact inside BlockTopChanges vectors",
+);
+
+/// All top-level storage mutations of one imported block, pre-encoded once for fan-out.
+#[derive(Debug)]
+pub(crate) struct BlockTopChanges {
+    /// Imported block hash.
+    pub block: H256,
+    /// Pre-encoded JSON prefix `{"block":"0x...","changes":[`.
+    pub prefix_json: Box<str>,
+    /// Top-level entries sorted ascending by `key`.
+    pub entries: Vec<EncodedStorageEntry>,
+}
+
+impl BlockTopChanges {
+    /// Builds a JSON `StorageChangeSet` containing only keys present in sorted `watched`,
+    /// or `None` when none of `watched` mutated in this block.
+    pub(crate) fn encode_filtered(&self, watched: &[Vec<u8>]) -> Option<Box<RawValue>> {
+        if self.entries.is_empty() || watched.is_empty() {
+            return None;
+        }
+        let mut matched: Vec<&str> = Vec::new();
+        if watched.len().saturating_mul(8) < self.entries.len() {
+            for key in watched {
+                if let Ok(index) =
+                    self.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key.as_slice()))
+                    && let Some(entry) = self.entries.get(index)
+                {
+                    matched.push(entry.pair_json.as_ref());
+                }
+            }
+        } else {
+            let mut left = 0;
+            let mut right = 0;
+            // Bound: advances at least one index toward `self.entries.len()` or `watched.len()`.
+            while let (Some(entry), Some(key)) = (self.entries.get(left), watched.get(right)) {
+                match entry.key.as_slice().cmp(key.as_slice()) {
+                    core::cmp::Ordering::Less => left += 1,
+                    core::cmp::Ordering::Greater => right += 1,
+                    core::cmp::Ordering::Equal => {
+                        matched.push(entry.pair_json.as_ref());
+                        left += 1;
+                        right += 1;
+                    }
+                }
+            }
+        }
+        if matched.is_empty() {
+            return None;
+        }
+        Some(assemble_storage_change_set(&self.prefix_json, &matched))
+    }
+
+    fn from_top(block: &H256, top: &[(Vec<u8>, Option<Vec<u8>>)]) -> Self {
+        let mut entries: Vec<EncodedStorageEntry> = top
+            .iter()
+            .map(|(key, value)| EncodedStorageEntry {
+                key: key.clone(),
+                pair_json: encode_storage_pair(key, value.as_deref()).into_boxed_str(),
+            })
+            .collect();
+        entries.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        Self { block: *block, prefix_json: encode_storage_prefix(block).into_boxed_str(), entries }
+    }
+
+    fn encode_all(&self) -> Arc<RawValue> {
+        let pairs: Vec<&str> = self.entries.iter().map(|entry| entry.pair_json.as_ref()).collect();
+        Arc::<RawValue>::from(assemble_storage_change_set(&self.prefix_json, &pairs))
+    }
+}
+
+/// Failure while reading or encoding a `state_subscribeStorage` initial snapshot.
+#[derive(Debug)]
+pub(crate) enum StorageSnapshotError {
+    /// Boundary IPC or backend read failed.
+    Boundary(BoundaryError),
+    /// Encoded snapshot would exceed the caller's configured response byte limit.
+    Exceeded { maximum: usize },
+}
+
+impl From<BoundaryError> for StorageSnapshotError {
+    fn from(error: BoundaryError) -> Self {
+        Self::Boundary(error)
+    }
+}
+
+struct CachedRuntimeVersion {
+    block: H256,
+    update: RuntimeVersionUpdate,
+}
+
+struct TrackedFeed<T, C> {
+    tx: broadcast::Sender<T>,
+    last_delivered: Option<H256>,
+    cached: C,
+}
+
+impl<T: Clone, C: Default> TrackedFeed<T, C> {
+    fn with_capacity(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self { tx, last_delivered: None, cached: C::default() }
+    }
+
+    fn has_subscribers(&self) -> bool {
+        self.tx.receiver_count() > 0
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<T> {
+        self.tx.subscribe()
+    }
+
+    fn head(&self, fallback: &H256) -> H256 {
+        self.last_delivered.unwrap_or(*fallback)
+    }
+
+    fn send(&self, value: T) {
+        broadcast_send(&self.tx, value);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_delivered(&mut self) {
+        self.last_delivered = None;
+    }
+}
+
+struct SharedFeeds {
+    best_heads: broadcast::Sender<(u32, H256)>,
+    new_heads: TrackedFeed<EncodedHeader, Option<EncodedHeader>>,
+    all_heads: broadcast::Sender<EncodedHeader>,
+    finalized_heads: TrackedFeed<EncodedHeader, Option<EncodedHeader>>,
+    runtime_version: TrackedFeed<RuntimeVersionUpdate, Option<CachedRuntimeVersion>>,
+    storage_wildcard: broadcast::Sender<Arc<RawValue>>,
+    storage_filtered: TrackedFeed<Arc<BlockTopChanges>, ()>,
+}
+
+impl SharedFeeds {
+    fn with_capacity(capacity: usize) -> Self {
+        let (best_heads, _) = broadcast::channel(BEST_HEAD_ANNOUNCEMENTS);
+        let (all_heads, _) = broadcast::channel(capacity);
+        let (storage_wildcard, _) = broadcast::channel(capacity);
+        Self {
+            best_heads,
+            new_heads: TrackedFeed::with_capacity(capacity),
+            all_heads,
+            finalized_heads: TrackedFeed::with_capacity(capacity),
+            runtime_version: TrackedFeed::with_capacity(capacity),
+            storage_wildcard,
+            storage_filtered: TrackedFeed::with_capacity(capacity),
+        }
+    }
+
+    fn head_feed(&self, kind: HeadFeedKind) -> &TrackedFeed<EncodedHeader, Option<EncodedHeader>> {
+        match kind {
+            HeadFeedKind::New | HeadFeedKind::All => &self.new_heads,
+            HeadFeedKind::Finalized => &self.finalized_heads,
+        }
+    }
+
+    fn head_feed_mut(
+        &mut self,
+        kind: HeadFeedKind,
+    ) -> &mut TrackedFeed<EncodedHeader, Option<EncodedHeader>> {
+        match kind {
+            HeadFeedKind::New | HeadFeedKind::All => &mut self.new_heads,
+            HeadFeedKind::Finalized => &mut self.finalized_heads,
+        }
+    }
+
+    fn cached_header(&self, kind: HeadFeedKind, hash: &H256) -> Option<EncodedHeader> {
+        self.head_feed(kind).cached.as_ref().filter(|header| header.hash == *hash).cloned()
+    }
+
+    fn cached_runtime_version(&self, hash: &H256) -> Option<RuntimeVersionUpdate> {
+        self.runtime_version
+            .cached
+            .as_ref()
+            .filter(|entry| entry.block == *hash)
+            .map(|entry| entry.update.clone())
+    }
+
+    fn has_storage_subscribers(&self) -> bool {
+        self.storage_wildcard.receiver_count() > 0 || self.storage_filtered.has_subscribers()
+    }
+
+    fn advance_best_anchors(&mut self, hash: &H256) {
+        self.new_heads.last_delivered = Some(*hash);
+        self.runtime_version.last_delivered = Some(*hash);
+        self.storage_filtered.last_delivered = Some(*hash);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_any_subscribers(&self) -> bool {
+        let has_head = self.best_heads.receiver_count() > 0
+            || self.new_heads.has_subscribers()
+            || self.all_heads.receiver_count() > 0;
+        let has_state = self.finalized_heads.has_subscribers()
+            || self.runtime_version.has_subscribers()
+            || self.has_storage_subscribers();
+        has_head || has_state
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_delivered(&mut self) {
+        self.new_heads.clear_delivered();
+        self.finalized_heads.clear_delivered();
+        self.runtime_version.clear_delivered();
+        self.storage_filtered.clear_delivered();
+    }
+}
+
+fn broadcast_send<T>(tx: &broadcast::Sender<T>, value: T) {
+    // reason: broadcast returns Err only when no receiver is currently attached.
+    tx.send(value).map(|_| ()).unwrap_or(());
+}
+
+/// Encodes `header` once via `point::header_json` into a shared raw JSON value.
+pub(crate) fn encode_header(header: &Header) -> Arc<RawValue> {
+    let mut bytes = Vec::with_capacity(HEADER_JSON_CAPACITY);
+    crate::rpc::point::header_json(header, &mut bytes);
+    let json = String::from_utf8(bytes).expect("header_json writes valid ASCII JSON");
+    let raw = RawValue::from_string(json).expect("header_json writes valid JSON");
+    Arc::<RawValue>::from(raw)
+}
+
+/// Encodes an empty `StorageChangeSet<H256>` (`{"block":"0x...","changes":[]}`).
+pub(crate) fn encode_empty_storage_change_set(block: &H256) -> Arc<RawValue> {
+    let prefix = encode_storage_prefix(block);
+    Arc::<RawValue>::from(assemble_storage_change_set(&prefix, &[]))
+}
+
+fn encode_storage_prefix(block: &H256) -> String {
+    let mut output = Vec::with_capacity(STORAGE_PREFIX_CAPACITY);
+    output.extend_from_slice(br#"{"block":"0x"#);
+    crate::rpc::answer::hex(&mut output, block.as_bytes());
+    output.extend_from_slice(br#"","changes":["#);
+    String::from_utf8(output).expect("storage prefix is ASCII")
+}
+
+fn encode_storage_pair(key: &[u8], value: Option<&[u8]>) -> String {
+    let value_len = value.map(|bytes| bytes.len().saturating_mul(2).saturating_add(4)).unwrap_or(4);
+    let mut output = Vec::with_capacity(key.len().saturating_mul(2).saturating_add(value_len) + 8);
+    output.extend_from_slice(br#"["0x"#);
+    crate::rpc::answer::hex(&mut output, key);
+    output.extend_from_slice(br#"","#);
+    match value {
+        Some(bytes) => {
+            output.extend_from_slice(br#""0x"#);
+            crate::rpc::answer::hex(&mut output, bytes);
+            output.push(b'"');
+        }
+        None => output.extend_from_slice(b"null"),
+    }
+    output.push(b']');
+    String::from_utf8(output).expect("storage pair is ASCII")
+}
+
+fn assemble_storage_change_set(prefix: &str, pairs: &[&str]) -> Box<RawValue> {
+    let pairs_bytes: usize = pairs.iter().map(|pair| pair.len()).sum();
+    let commas = pairs.len().saturating_sub(1);
+    let mut json = String::with_capacity(prefix.len() + pairs_bytes + commas + 2);
+    json.push_str(prefix);
+    for (index, pair) in pairs.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str(pair);
+    }
+    json.push_str("]}");
+    RawValue::from_string(json).expect("assembled storage change set is valid JSON")
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) struct ChainTracker {
@@ -190,7 +516,9 @@ pub struct RemoteClient {
     import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
     every_import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
     finality_sinks: Mutex<Vec<TracingUnboundedSender<FinalityNotification<Block>>>>,
-    best_head_tx: Mutex<broadcast::Sender<(u32, H256)>>,
+    feeds: Mutex<SharedFeeds>,
+    header_init: tokio::sync::Mutex<()>,
+    runtime_version_init: tokio::sync::Mutex<()>,
 }
 
 impl RemoteClient {
@@ -202,7 +530,6 @@ impl RemoteClient {
     ) -> Self {
         let (unpin_tx, _unpin_rx) =
             mpsc::tracing_unbounded("remote-import-unpin", NOTIFICATION_WARNING_THRESHOLD);
-        let (best_head_tx, _) = broadcast::channel(BEST_HEAD_ANNOUNCEMENTS);
         Self {
             backend,
             executor,
@@ -212,15 +539,160 @@ impl RemoteClient {
             import_sinks: Mutex::new(Vec::new()),
             every_import_sinks: Mutex::new(Vec::new()),
             finality_sinks: Mutex::new(Vec::new()),
-            best_head_tx: Mutex::new(best_head_tx),
+            feeds: Mutex::new(SharedFeeds::with_capacity(SHARED_FEED_CAPACITY)),
+            header_init: tokio::sync::Mutex::new(()),
+            runtime_version_init: tokio::sync::Mutex::new(()),
         }
     }
 
     /// Subscribes to best-head `(number, hash)` updates and returns the current best head.
     pub fn subscribe_best_heads(&self) -> ((u32, H256), broadcast::Receiver<(u32, H256)>) {
-        let receiver = self.best_head_tx.lock().subscribe();
+        let receiver = self.feeds.lock().best_heads.subscribe();
         let snap = self.shared_page.snapshot();
         ((snap.best_number, H256(snap.best_hash)), receiver)
+    }
+
+    /// Subscribes to a shared pre-encoded Substrate header feed and returns the current head hash
+    /// plus any cached pre-encoded header matching it.
+    pub(crate) fn subscribe_head_feed(
+        &self,
+        kind: HeadFeedKind,
+    ) -> (H256, Option<EncodedHeader>, broadcast::Receiver<EncodedHeader>) {
+        let feeds = self.feeds.lock();
+        let receiver = match kind {
+            HeadFeedKind::New => feeds.new_heads.subscribe(),
+            HeadFeedKind::All => feeds.all_heads.subscribe(),
+            HeadFeedKind::Finalized => feeds.finalized_heads.subscribe(),
+        };
+        let snap = self.shared_page.snapshot();
+        let fallback = match kind {
+            HeadFeedKind::New | HeadFeedKind::All => H256(snap.best_hash),
+            HeadFeedKind::Finalized => H256(snap.finalized_hash),
+        };
+        let target = feeds.head_feed(kind).head(&fallback);
+        let initial = feeds.cached_header(kind, &target);
+        (target, initial, receiver)
+    }
+
+    /// Loads and caches the pre-encoded header for `hash`, serializing concurrent cold fetches.
+    pub(crate) async fn load_initial_header(
+        self: &Arc<Self>,
+        kind: HeadFeedKind,
+        hash: &H256,
+    ) -> Option<EncodedHeader> {
+        let _init_guard = self.header_init.lock().await;
+        let cached = self.feeds.lock().cached_header(kind, hash);
+        if let Some(found) = cached {
+            return Some(found);
+        }
+        let reader = Arc::clone(self);
+        let target = *hash;
+        match crate::blocking::run(move || reader.fetch_and_cache_header(kind, &target)).await {
+            Ok(Ok(header)) => header,
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
+    /// Subscribes to shared runtime-version upgrade notifications and returns the monotonic best
+    /// block hash plus any cached runtime version matching it.
+    pub(crate) fn subscribe_runtime_version(
+        &self,
+    ) -> (H256, Option<RuntimeVersionUpdate>, broadcast::Receiver<RuntimeVersionUpdate>) {
+        let feeds = self.feeds.lock();
+        let receiver = feeds.runtime_version.subscribe();
+        let best = feeds.runtime_version.head(&H256(self.shared_page.snapshot().best_hash));
+        let initial = feeds.cached_runtime_version(&best);
+        (best, initial, receiver)
+    }
+
+    /// Loads and caches the pre-encoded runtime version at `hash`, serializing concurrent cold fetches.
+    pub(crate) async fn load_initial_runtime_version(
+        self: &Arc<Self>,
+        hash: &H256,
+    ) -> Result<RuntimeVersionUpdate, Box<sp_blockchain::Error>> {
+        let _init_guard = self.runtime_version_init.lock().await;
+        let cached = self.feeds.lock().cached_runtime_version(hash);
+        if let Some(found) = cached {
+            return Ok(found);
+        }
+        let reader = Arc::clone(self);
+        let target = *hash;
+        let reply = crate::blocking::run(move || reader.fetch_and_cache_runtime_version(&target))
+            .await
+            .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))?;
+        reply.map_err(|error| Box::new(error.into_blockchain_error()))
+    }
+
+    /// Returns the monotonic best block hash used to anchor storage snapshots.
+    pub(crate) fn storage_snapshot_head(&self) -> H256 {
+        self.feeds.lock().storage_filtered.head(&H256(self.shared_page.snapshot().best_hash))
+    }
+
+    /// Subscribes to pre-encoded wildcard top-level storage change notifications.
+    pub(crate) fn subscribe_storage_wildcard(&self) -> broadcast::Receiver<Arc<RawValue>> {
+        self.feeds.lock().storage_wildcard.subscribe()
+    }
+
+    /// Subscribes to shared per-block top-level storage change batches for key-filtered streams
+    /// and returns the monotonic snapshot head observed when registering the receiver.
+    pub(crate) fn subscribe_storage_filtered(
+        &self,
+    ) -> (H256, broadcast::Receiver<Arc<BlockTopChanges>>) {
+        let feeds = self.feeds.lock();
+        let target = feeds.storage_filtered.head(&H256(self.shared_page.snapshot().best_hash));
+        (target, feeds.storage_filtered.subscribe())
+    }
+
+    /// Reads an ordered initial snapshot of top-level storage keys at `block` through the shared
+    /// serving cache and batched boundary reads, deduplicating repeated keys and bounding encoded
+    /// output strictly within `limit`.
+    pub(crate) fn read_storage_snapshot(
+        &self,
+        block: &H256,
+        keys: &[StorageKey],
+        limit: ResponseLimit,
+    ) -> Result<Box<RawValue>, StorageSnapshotError> {
+        let prefix = encode_storage_prefix(block);
+        let dedup = deduplicate_storage_keys(keys, prefix.len().saturating_add(2), limit)?;
+        let mut encoder = SnapshotEncoder {
+            limit,
+            projected: dedup.min_bytes,
+            unique_pairs: Vec::with_capacity(dedup.unique_keys.len()),
+        };
+        let (key_chunks, key_rem) = dedup.unique_keys.as_chunks::<STORAGE_BATCH_CHUNK>();
+        let (count_chunks, count_rem) = dedup.occurrences.as_chunks::<STORAGE_BATCH_CHUNK>();
+        let trailing = if key_rem.is_empty() { None } else { Some((key_rem, count_rem)) };
+        // reason: `dedup.unique_keys` and `dedup.occurrences` have identical lengths by construction.
+        for (chunk, counts) in key_chunks
+            .iter()
+            .map(<[&[u8]; STORAGE_BATCH_CHUNK]>::as_slice)
+            .zip(count_chunks.iter().map(<[usize; STORAGE_BATCH_CHUNK]>::as_slice))
+            .chain(trailing)
+        {
+            let batch_keys: Vec<StorageKey> =
+                chunk.iter().map(|key| StorageKey(Vec::from(*key))).collect();
+            let batch = self
+                .backend
+                .storage_batch_sync(block, None, &batch_keys, &|| false)?
+                .expect("uncancellable storage batch always returns values");
+            encoder.append_chunk(chunk, counts, batch)?;
+        }
+        let refs: Vec<&str> = dedup
+            .requested_order
+            .into_iter()
+            .map(|index| {
+                encoder
+                    .unique_pairs
+                    .get(index)
+                    .map(String::as_str)
+                    .expect("deduplicated index points to a fetched storage pair")
+            })
+            .collect();
+        let assembled = assemble_storage_change_set(&prefix, &refs);
+        if !limit.fits(assembled.get().len()) {
+            return Err(StorageSnapshotError::Exceeded { maximum: limit.maximum() });
+        }
+        Ok(assembled)
     }
 
     /// Returns a reference to the read-only remote backend.
@@ -239,16 +711,7 @@ impl RemoteClient {
     /// `trigger` returns before polling the iterator; when listeners exist, it polls once and
     /// returns without emitting an empty notification.
     pub fn has_storage_subscribers(&self) -> bool {
-        let mut active = false;
-        self.storage_notifications.read().trigger(
-            &H256::zero(),
-            core::iter::from_fn(|| {
-                active = true;
-                None::<(Vec<u8>, Option<Vec<u8>>)>
-            }),
-            core::iter::empty::<(Vec<u8>, core::iter::Empty<(Vec<u8>, Option<Vec<u8>>)>)>(),
-        );
-        active
+        self.feeds.lock().has_storage_subscribers() || self.has_legacy_storage_subscribers()
     }
 
     /// Spawns a dedicated OS thread that owns `SharedPageReader::wakeup_fd()` and `RemotePool::wait_for_watcher()`.
@@ -290,7 +753,7 @@ impl RemoteClient {
     /// Fetches all paged `BlockChanges` for live imported blocks (new-best and side forks,
     /// matching stock) when storage subscribers exist, triggers storage notifications first, and
     /// then broadcasts the imported block notification.
-    pub(crate) fn notify_block_import(
+    pub fn notify_block_import(
         &self,
         header: Header,
         origin: BlockOrigin,
@@ -299,26 +762,41 @@ impl RemoteClient {
         sync: ImportSync,
     ) -> Result<(), BoundaryError> {
         let hash = header.hash();
-        if sync == ImportSync::Live && self.has_storage_subscribers() {
-            self.trigger_block_changes(&hash)?;
-        }
-
         let number = header.number;
-        let notification = BlockImportNotification::new(
-            hash,
-            origin,
-            header,
-            head_role == HeadRole::NewBest,
-            tree_route,
-            self.unpin_tx.clone(),
-        );
-        broadcast_notification(&self.every_import_sinks, &notification);
-        if sync == ImportSync::Live {
-            broadcast_notification(&self.import_sinks, &notification);
+        match sync {
+            ImportSync::Live => {
+                self.deliver_live_storage(&hash, head_role)?;
+                self.broadcast_shared_head(&hash, &header, head_role);
+                if head_role == HeadRole::NewBest {
+                    self.check_runtime_version_update(&hash)?;
+                }
+            }
+            ImportSync::MajorSync => {
+                if head_role == HeadRole::NewBest {
+                    self.feeds.lock().advance_best_anchors(&hash);
+                }
+            }
+        }
+        let need_every = !self.every_import_sinks.lock().is_empty();
+        let need_live = sync == ImportSync::Live && !self.import_sinks.lock().is_empty();
+        if need_every || need_live {
+            let notification = BlockImportNotification::new(
+                hash,
+                origin,
+                header,
+                head_role == HeadRole::NewBest,
+                tree_route,
+                self.unpin_tx.clone(),
+            );
+            if need_every {
+                broadcast_notification(&self.every_import_sinks, &notification);
+            }
+            if need_live {
+                broadcast_notification(&self.import_sinks, &notification);
+            }
         }
         if head_role == HeadRole::NewBest {
-            // reason: no active best-head subscriber is normal when no Ethereum subscription is open.
-            self.best_head_tx.lock().send((number, hash)).map(|_| ()).unwrap_or(());
+            broadcast_send(&self.feeds.lock().best_heads, (number, hash));
         }
         Ok(())
     }
@@ -368,29 +846,149 @@ impl RemoteClient {
     }
 
     /// Broadcasts a finality notification to active finality subscribers.
-    fn notify_finality(&self, notification: &FinalityNotification<Block>) {
+    pub fn notify_finality(&self, notification: &FinalityNotification<Block>) {
+        self.broadcast_shared_finalized(&notification.hash, &notification.header);
         broadcast_notification(&self.finality_sinks, notification);
+    }
+
+    /// Closes and rotates all open chain subscription channels after a chain-event lag.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_chain_subscriptions(&self) {
+        self.import_sinks.lock().clear();
+        self.every_import_sinks.lock().clear();
+        self.finality_sinks.lock().clear();
+        *self.feeds.lock() = SharedFeeds::with_capacity(SHARED_FEED_CAPACITY);
+        *self.storage_notifications.write() = StorageNotifications::new(None);
+    }
+
+    fn fetch_and_cache_header(
+        &self,
+        kind: HeadFeedKind,
+        hash: &H256,
+    ) -> Result<Option<EncodedHeader>, Box<sp_blockchain::Error>> {
+        let Some(header) = self.header(*hash).map_err(Box::new)? else { return Ok(None) };
+        let encoded = EncodedHeader { hash: *hash, json: encode_header(&header) };
+        let snap = self.shared_page.snapshot();
+        let fallback = match kind {
+            HeadFeedKind::New | HeadFeedKind::All => H256(snap.best_hash),
+            HeadFeedKind::Finalized => H256(snap.finalized_hash),
+        };
+        let mut feeds = self.feeds.lock();
+        let tracked = feeds.head_feed_mut(kind);
+        if tracked.head(&fallback) == *hash {
+            tracked.cached = Some(encoded.clone());
+        }
+        Ok(Some(encoded))
+    }
+
+    fn fetch_state_code(&self, hash: &H256) -> Result<Arc<StateCodeReply>, BoundaryError> {
+        self.backend.state_code_boundary(hash)
+    }
+
+    fn fetch_and_cache_runtime_version(
+        &self,
+        hash: &H256,
+    ) -> Result<RuntimeVersionUpdate, BoundaryError> {
+        let reply = self.fetch_state_code(hash)?;
+        let mut feeds = self.feeds.lock();
+        let json = match feeds.runtime_version.cached.as_ref() {
+            Some(existing) if existing.update.code_hash == reply.code_hash => {
+                Arc::clone(&existing.update.json)
+            }
+            _ => encode_runtime_version(&reply.version.0),
+        };
+        let update = RuntimeVersionUpdate { code_hash: reply.code_hash, json };
+        let best = feeds.runtime_version.head(&H256(self.shared_page.snapshot().best_hash));
+        let same_code = feeds
+            .runtime_version
+            .cached
+            .as_ref()
+            .is_some_and(|existing| existing.update.code_hash == update.code_hash);
+        if feeds.runtime_version.cached.is_none() || (same_code && *hash == best) {
+            feeds.runtime_version.cached =
+                Some(CachedRuntimeVersion { block: *hash, update: update.clone() });
+        }
+        Ok(update)
+    }
+
+    fn broadcast_shared_finalized(&self, hash: &H256, header: &Header) {
+        let mut feeds = self.feeds.lock();
+        feeds.finalized_heads.last_delivered = Some(*hash);
+        if feeds.finalized_heads.has_subscribers() {
+            let encoded = EncodedHeader { hash: *hash, json: encode_header(header) };
+            feeds.finalized_heads.cached = Some(encoded.clone());
+            feeds.finalized_heads.send(encoded);
+        }
+    }
+
+    fn broadcast_shared_head(&self, hash: &H256, header: &Header, head_role: HeadRole) {
+        let mut feeds = self.feeds.lock();
+        if head_role == HeadRole::NewBest {
+            feeds.new_heads.last_delivered = Some(*hash);
+        }
+        let want_all = feeds.all_heads.receiver_count() > 0;
+        let want_new = head_role == HeadRole::NewBest && feeds.new_heads.has_subscribers();
+        if !want_all && !want_new {
+            return;
+        }
+        let encoded = EncodedHeader { hash: *hash, json: encode_header(header) };
+        if head_role == HeadRole::NewBest {
+            feeds.new_heads.cached = Some(encoded.clone());
+        }
+        if want_all {
+            broadcast_send(&feeds.all_heads, encoded.clone());
+        }
+        if want_new {
+            feeds.new_heads.send(encoded);
+        }
+    }
+
+    fn check_runtime_version_update(&self, hash: &H256) -> Result<(), BoundaryError> {
+        {
+            let mut feeds = self.feeds.lock();
+            if !feeds.runtime_version.has_subscribers()
+                || feeds.runtime_version.cached.as_ref().is_some_and(|entry| entry.block == *hash)
+            {
+                feeds.runtime_version.last_delivered = Some(*hash);
+                return Ok(());
+            }
+        }
+        let reply = match self.fetch_state_code(hash) {
+            Ok(reply) => reply,
+            Err(error @ BoundaryError::Frame(_)) => return Err(error),
+            Err(_) => return Ok(()),
+        };
+        let mut feeds = self.feeds.lock();
+        feeds.runtime_version.last_delivered = Some(*hash);
+        if let Some(existing) = feeds.runtime_version.cached.as_mut()
+            && existing.update.code_hash == reply.code_hash
+        {
+            existing.block = *hash;
+            return Ok(());
+        }
+        let json = encode_runtime_version(&reply.version.0);
+        if let Some(existing) = feeds.runtime_version.cached.as_mut()
+            && existing.update.json.get() == json.get()
+        {
+            existing.block = *hash;
+            existing.update.code_hash = reply.code_hash;
+            return Ok(());
+        }
+        let update = RuntimeVersionUpdate { code_hash: reply.code_hash, json };
+        feeds.runtime_version.cached =
+            Some(CachedRuntimeVersion { block: *hash, update: update.clone() });
+        feeds.runtime_version.send(update);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     fn has_chain_subscribers(&self) -> bool {
-        if !self.import_sinks.lock().is_empty()
+        let has_legacy = !self.import_sinks.lock().is_empty()
             || !self.every_import_sinks.lock().is_empty()
-            || self.best_head_tx.lock().receiver_count() > 0
-        {
-            return true;
-        }
-        !self.finality_sinks.lock().is_empty() || self.has_storage_subscribers()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn close_chain_subscriptions(&self) {
-        self.import_sinks.lock().clear();
-        self.every_import_sinks.lock().clear();
-        self.finality_sinks.lock().clear();
-        let (fresh, _) = broadcast::channel(BEST_HEAD_ANNOUNCEMENTS);
-        *self.best_head_tx.lock() = fresh;
-        *self.storage_notifications.write() = StorageNotifications::new(None);
+            || !self.finality_sinks.lock().is_empty();
+        has_legacy
+            || self.feeds.lock().has_any_subscribers()
+            || self.has_legacy_storage_subscribers()
     }
 
     #[cfg(target_os = "linux")]
@@ -406,6 +1004,7 @@ impl RemoteClient {
         snapshot: &Snapshot,
     ) -> Result<(), BoundaryError> {
         if !self.has_chain_subscribers() {
+            self.feeds.lock().clear_delivered();
             tracker.advance_chain_to(snapshot.chain_seq, snapshot);
             return Ok(());
         }
@@ -457,12 +1056,19 @@ impl RemoteClient {
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
             Err(error) => return Err(error),
         };
-        let RouteOutcome::Found(tree_route) =
-            self.compute_import_tree_route(&tracker.best_hash, import)
-        else {
-            return Ok(ChainOutcome::Lagged);
-        };
         let sync = if import.is_major_syncing { ImportSync::MajorSync } else { ImportSync::Live };
+        let need_legacy = !self.every_import_sinks.lock().is_empty()
+            || (sync == ImportSync::Live && !self.import_sinks.lock().is_empty());
+        let tree_route = if need_legacy {
+            let RouteOutcome::Found(route) =
+                self.compute_import_tree_route(&tracker.best_hash, import)
+            else {
+                return Ok(ChainOutcome::Lagged);
+            };
+            route
+        } else {
+            None
+        };
         let head_role = if import.is_new_best { HeadRole::NewBest } else { HeadRole::Fork };
         let origin = BlockOrigin::from(import.origin);
         match self.notify_block_import(header, origin, head_role, tree_route, sync) {
@@ -501,19 +1107,33 @@ impl RemoteClient {
         hash: &H256,
         stale_heads: Vec<H256>,
     ) -> Result<ChainOutcome, BoundaryError> {
+        let has_legacy = !self.finality_sinks.lock().is_empty();
+        if !has_legacy {
+            let mut feeds = self.feeds.lock();
+            if !feeds.finalized_heads.has_subscribers() {
+                feeds.finalized_heads.last_delivered = Some(*hash);
+                tracker.finalized_hash = *hash;
+                return Ok(ChainOutcome::Delivered);
+            }
+        }
         let header = match self.backend.boundary().call(HeaderRequest { block: *hash }) {
             Ok(Some(header)) => header,
             Ok(None) => return Ok(ChainOutcome::Lagged),
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
             Err(error) => return Err(error),
         };
-        let RouteOutcome::Found(finalized) = self.finalized_route(&tracker.finalized_hash, hash)
-        else {
-            return Ok(ChainOutcome::Lagged);
-        };
-        let summary = FinalizeSummary { header, finalized, stale_heads };
-        let notification = FinalityNotification::from_summary(summary, self.unpin_tx.clone());
-        self.notify_finality(&notification);
+        if has_legacy {
+            let RouteOutcome::Found(finalized) =
+                self.finalized_route(&tracker.finalized_hash, hash)
+            else {
+                return Ok(ChainOutcome::Lagged);
+            };
+            let summary = FinalizeSummary { header, finalized, stale_heads };
+            let notification = FinalityNotification::from_summary(summary, self.unpin_tx.clone());
+            self.notify_finality(&notification);
+        } else {
+            self.broadcast_shared_finalized(hash, &header);
+        }
         tracker.finalized_hash = *hash;
         Ok(ChainOutcome::Delivered)
     }
@@ -534,7 +1154,30 @@ impl RemoteClient {
         RouteOutcome::Found(route.enacted().iter().map(|entry| entry.hash).collect())
     }
 
-    fn trigger_block_changes(&self, block: &H256) -> Result<(), BoundaryError> {
+    fn has_legacy_storage_subscribers(&self) -> bool {
+        let mut active = false;
+        self.storage_notifications.read().trigger(
+            &H256::zero(),
+            core::iter::from_fn(|| {
+                active = true;
+                None::<(Vec<u8>, Option<Vec<u8>>)>
+            }),
+            core::iter::empty::<(Vec<u8>, core::iter::Empty<(Vec<u8>, Option<Vec<u8>>)>)>(),
+        );
+        active
+    }
+
+    fn deliver_live_storage(&self, block: &H256, head_role: HeadRole) -> Result<(), BoundaryError> {
+        let has_legacy = self.has_legacy_storage_subscribers();
+        if !has_legacy {
+            let mut feeds = self.feeds.lock();
+            if !feeds.has_storage_subscribers() {
+                if head_role == HeadRole::NewBest {
+                    feeds.storage_filtered.last_delivered = Some(*block);
+                }
+                return Ok(());
+            }
+        }
         let mut top = Vec::new();
         let mut children: BTreeMap<Vec<u8>, ChildMutations> = BTreeMap::new();
         let mut cursor: Option<BlockChangesCursor> = None;
@@ -545,12 +1188,9 @@ impl RemoteClient {
                 .boundary()
                 .call(BlockChangesRequest { block: *block, cursor: cursor.clone() })?;
             top.extend(page.top);
-            for (child, entries) in page.children {
-                match children.entry(child) {
-                    Entry::Occupied(mut slot) => slot.get_mut().entries.extend(entries),
-                    Entry::Vacant(slot) => {
-                        let _ = slot.insert(ChildMutations { entries });
-                    }
+            if has_legacy {
+                for (child, entries) in page.children {
+                    append_child_mutations(&mut children, child, entries);
                 }
             }
             match page.next {
@@ -561,13 +1201,156 @@ impl RemoteClient {
                 Some(next) => cursor = Some(next),
             }
         }
-        self.storage_notifications.read().trigger(
-            block,
-            top.into_iter(),
-            children.into_iter().map(|(child, batch)| (child, batch.entries.into_iter())),
-        );
+        self.broadcast_storage_changes(block, &top, head_role);
+        if has_legacy {
+            self.storage_notifications.read().trigger(
+                block,
+                top.into_iter(),
+                children.into_iter().map(|(child, batch)| (child, batch.entries.into_iter())),
+            );
+        }
         Ok(())
     }
+
+    fn broadcast_storage_changes(
+        &self,
+        block: &H256,
+        top: &[(Vec<u8>, Option<Vec<u8>>)],
+        head_role: HeadRole,
+    ) {
+        if top.is_empty() {
+            if head_role == HeadRole::NewBest {
+                self.feeds.lock().storage_filtered.last_delivered = Some(*block);
+            }
+            return;
+        }
+        let mut batch: Option<Arc<BlockTopChanges>> = None;
+        let mut wildcard_json: Option<Arc<RawValue>> = None;
+        // Bound: runs at most three iterations (each miss builds `batch` and/or `wildcard_json`).
+        loop {
+            let mut feeds = self.feeds.lock();
+            let want_wildcard = feeds.storage_wildcard.receiver_count() > 0;
+            let want_filtered = feeds.storage_filtered.has_subscribers();
+            let need_batch = (want_wildcard || want_filtered) && batch.is_none();
+            let need_wildcard = want_wildcard && wildcard_json.is_none();
+            if !need_batch && !need_wildcard {
+                if want_wildcard && let Some(json) = wildcard_json {
+                    broadcast_send(&feeds.storage_wildcard, json);
+                }
+                if want_filtered && let Some(encoded) = batch {
+                    feeds.storage_filtered.send(encoded);
+                }
+                if head_role == HeadRole::NewBest {
+                    feeds.storage_filtered.last_delivered = Some(*block);
+                }
+                return;
+            }
+            drop(feeds);
+            if need_batch {
+                batch = Some(Arc::new(BlockTopChanges::from_top(block, top)));
+            }
+            if need_wildcard && let Some(encoded) = batch.as_ref() {
+                wildcard_json = Some(encoded.encode_all());
+            }
+        }
+    }
+}
+
+fn append_child_mutations(
+    children: &mut BTreeMap<Vec<u8>, ChildMutations>,
+    child: Vec<u8>,
+    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) {
+    match children.entry(child) {
+        Entry::Occupied(mut slot) => slot.get_mut().entries.extend(entries),
+        Entry::Vacant(slot) => {
+            let _ = slot.insert(ChildMutations { entries });
+        }
+    }
+}
+
+struct DeduplicatedKeys<'keys> {
+    unique_keys: Vec<&'keys [u8]>,
+    occurrences: Vec<usize>,
+    requested_order: Vec<usize>,
+    min_bytes: usize,
+}
+
+struct SnapshotEncoder {
+    limit: ResponseLimit,
+    projected: usize,
+    unique_pairs: Vec<String>,
+}
+
+impl SnapshotEncoder {
+    fn append_chunk(
+        &mut self,
+        chunk: &[&[u8]],
+        counts: &[usize],
+        batch: Vec<Option<bytes::Bytes>>,
+    ) -> Result<(), StorageSnapshotError> {
+        if batch.len() != chunk.len() {
+            return Err(StorageSnapshotError::Boundary(BoundaryError::Frame(
+                FrameError::Malformed,
+            )));
+        }
+        // reason: `chunk`, `counts`, and `batch` are all verified to have identical length above.
+        for ((key, count), value) in chunk.iter().zip(counts.iter().copied()).zip(batch) {
+            if let Some(bytes) = value.as_deref() {
+                let extra = bytes.len().saturating_mul(2).saturating_mul(count);
+                self.projected = self.projected.saturating_add(extra);
+                if !self.limit.fits(self.projected) {
+                    return Err(StorageSnapshotError::Exceeded { maximum: self.limit.maximum() });
+                }
+            }
+            self.unique_pairs.push(encode_storage_pair(key, value.as_deref()));
+        }
+        Ok(())
+    }
+}
+
+fn deduplicate_storage_keys(
+    keys: &[StorageKey],
+    base_bytes: usize,
+    limit: ResponseLimit,
+) -> Result<DeduplicatedKeys<'_>, StorageSnapshotError> {
+    let mut min_bytes = base_bytes;
+    let mut unique_keys: Vec<&[u8]> = Vec::new();
+    let mut occurrences: Vec<usize> = Vec::new();
+    let mut unique_index: BTreeMap<&[u8], usize> = BTreeMap::new();
+    let mut requested_order: Vec<usize> = Vec::with_capacity(keys.len());
+
+    for (position, key) in keys.iter().enumerate() {
+        let min_entry = key.0.len().saturating_mul(2).saturating_add(11);
+        min_bytes = min_bytes.saturating_add(usize::from(position > 0)).saturating_add(min_entry);
+        if !limit.fits(min_bytes) {
+            return Err(StorageSnapshotError::Exceeded { maximum: limit.maximum() });
+        }
+        let slot = match unique_index.entry(key.0.as_slice()) {
+            Entry::Occupied(existing) => {
+                let index = *existing.get();
+                if let Some(count) = occurrences.get_mut(index) {
+                    *count = count.saturating_add(1);
+                }
+                index
+            }
+            Entry::Vacant(vacant) => {
+                let index = unique_keys.len();
+                unique_keys.push(key.0.as_slice());
+                occurrences.push(1);
+                let _ = vacant.insert(index);
+                index
+            }
+        };
+        requested_order.push(slot);
+    }
+    Ok(DeduplicatedKeys { unique_keys, occurrences, requested_order, min_bytes })
+}
+
+fn encode_runtime_version(version: &RuntimeVersion) -> Arc<RawValue> {
+    let raw = serde_json::value::to_raw_value(version)
+        .expect("RuntimeVersion JSON serialization is infallible");
+    Arc::<RawValue>::from(raw)
 }
 
 #[cfg(target_os = "linux")]
@@ -1023,5 +1806,76 @@ impl BlockchainEvents<Block> for RemoteClient {
         child_filter_keys: Option<&[(StorageKey, Option<Vec<StorageKey>>)]>,
     ) -> sp_blockchain::Result<StorageEventStream<H256>> {
         Ok(self.storage_notifications.read().listen(filter_keys, child_filter_keys))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sp_core::storage::StorageChangeSet;
+    use sp_runtime::Digest;
+
+    use super::*;
+
+    fn test_header(number: u32) -> Header {
+        Header {
+            parent_hash: H256::repeat_byte(u8::try_from(number.saturating_sub(1)).unwrap_or(0)),
+            number,
+            state_root: H256::repeat_byte(0xAA),
+            extrinsics_root: H256::repeat_byte(0xBB),
+            digest: Digest::default(),
+        }
+    }
+
+    fn encode_storage_change_set(
+        block: &H256,
+        changes: &[(StorageKey, Option<StorageData>)],
+    ) -> Box<RawValue> {
+        let prefix = encode_storage_prefix(block);
+        let pairs: Vec<String> = changes
+            .iter()
+            .map(|(key, value)| {
+                encode_storage_pair(&key.0, value.as_ref().map(|data| data.0.as_slice()))
+            })
+            .collect();
+        let refs: Vec<&str> = pairs.iter().map(String::as_str).collect();
+        assemble_storage_change_set(&prefix, &refs)
+    }
+
+    #[test]
+    fn encoded_header_and_storage_change_sets_match_serde() {
+        let header = test_header(42);
+        assert_eq!(encode_header(&header).get(), serde_json::to_string(&header).unwrap());
+
+        let block = header.hash();
+        let top = vec![
+            (b"zeta".to_vec(), None),
+            (b"alpha".to_vec(), Some(vec![0x01, 0xAB, 0xFF])),
+            (b"mid".to_vec(), Some(Vec::new())),
+        ];
+        let batch = BlockTopChanges::from_top(&block, &top);
+
+        let expected_all = StorageChangeSet {
+            block,
+            changes: vec![
+                (StorageKey(b"alpha".to_vec()), Some(StorageData(vec![0x01, 0xAB, 0xFF]))),
+                (StorageKey(b"mid".to_vec()), Some(StorageData(Vec::new()))),
+                (StorageKey(b"zeta".to_vec()), None),
+            ],
+        };
+        assert_eq!(batch.encode_all().get(), serde_json::to_string(&expected_all).unwrap());
+
+        let filtered = batch.encode_filtered(&[b"alpha".to_vec(), b"zeta".to_vec()]).unwrap();
+        let expected_filtered = StorageChangeSet {
+            block,
+            changes: vec![
+                (StorageKey(b"alpha".to_vec()), Some(StorageData(vec![0x01, 0xAB, 0xFF]))),
+                (StorageKey(b"zeta".to_vec()), None),
+            ],
+        };
+        assert_eq!(filtered.get(), serde_json::to_string(&expected_filtered).unwrap());
+        assert!(batch.encode_filtered(&[b"missing".to_vec()]).is_none());
+
+        let snapshot = encode_storage_change_set(&block, &expected_filtered.changes);
+        assert_eq!(snapshot.get(), serde_json::to_string(&expected_filtered).unwrap());
     }
 }

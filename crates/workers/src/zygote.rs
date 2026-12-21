@@ -12,7 +12,7 @@ use std::io::{self, Error, ErrorKind};
 #[cfg(target_os = "linux")]
 use std::io::{Read as _, Write as _};
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 
 #[cfg(target_os = "linux")]
@@ -54,6 +54,46 @@ const NOTIFICATIONS: usize = 256;
 /// Alternate signal stack size for recognizing stack guard-page faults.
 #[cfg(target_os = "linux")]
 const ALT_STACK_BYTES: usize = 256 << 10;
+
+/// Main-stack cushion pre-faulted before freeze so normal recursive planning stays within the
+/// frozen image without growing `VmStk`.
+#[cfg(target_os = "linux")]
+const WARM_STACK_BYTES: usize = 1 << 20;
+
+/// Per-frame size used by [`warm_stack`], strictly below Clippy's large-array limit.
+#[cfg(target_os = "linux")]
+const WARM_STACK_FRAME_BYTES: usize = 8 << 10;
+
+#[cfg(target_os = "linux")]
+struct Depth(usize);
+
+#[cfg(target_os = "linux")]
+impl Depth {
+    fn descend(self) -> Option<Self> {
+        self.0.checked_sub(1).map(Self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+// reason: barrier so each 8 KiB stack frame stays distinct while pre-faulting the main stack.
+#[inline(never)]
+fn warm_stack(depth: Depth) {
+    let Some(next) = depth.descend() else { return };
+    let mut buffer = [0_u8; WARM_STACK_FRAME_BYTES];
+    let page = rustix::param::page_size();
+    let mut offset = 0;
+    // Bound: advances by `page` (>= 4096) until every page of this 8 KiB stack frame is touched.
+    while offset < buffer.len() {
+        // SAFETY: `offset < buffer.len()`, so `add(offset)` stays inside `buffer`.
+        let slot = unsafe { buffer.as_mut_ptr().add(offset) };
+        // SAFETY: `slot` points to valid writable stack storage inside `buffer`.
+        unsafe { ptr::write_volatile(slot, 1) };
+        offset = offset.saturating_add(page);
+    }
+    warm_stack(next);
+    // SAFETY: reading after the recursion prevents tail-call reuse of this stack frame.
+    let _ = unsafe { ptr::read_volatile(buffer.as_ptr()) };
+}
 
 #[cfg(target_os = "linux")]
 #[expect(
@@ -268,20 +308,6 @@ pub(crate) fn harden_child(parent: Pid) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_admission(grants: &UnixStream) -> io::Result<bool> {
-    let mut byte = [0_u8];
-    let read = rustix::io::retry_on_intr(|| rustix::io::read(grants, &mut byte))?;
-    if read == 0 {
-        return Ok(false);
-    }
-    let [signal] = byte;
-    if signal != 1 {
-        return Err(Error::from(ErrorKind::InvalidData));
-    }
-    Ok(true)
-}
-
-#[cfg(target_os = "linux")]
 fn write_node(node: &mut UnixStream, bytes: &[u8]) -> io::Result<bool> {
     match node.write_all(bytes) {
         Ok(()) => Ok(true),
@@ -305,10 +331,12 @@ fn declare<T, E: core::fmt::Display>(
     apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
     apply_rlimit(Resource::Stack, stack, stack)?;
     apply_scheduling_and_oom()?;
-    let altstack = install_stack_handler()?;
     map_probe(query)?;
     shukuzo_allocator::install(grants, query)?;
+    let altstack = install_stack_handler()?;
     let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
+    let warm_bytes = WARM_STACK_BYTES.min(stack / 4);
+    warm_stack(Depth(warm_bytes / WARM_STACK_FRAME_BYTES));
     Ok((declaration, altstack))
 }
 
@@ -319,16 +347,11 @@ fn ready(node: &mut UnixStream) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn admit(grants: UnixStream) -> io::Result<bool> {
-    if !wait_admission(&grants)? {
-        return Ok(false);
-    }
-    shukuzo_allocator::arm(grants)?;
-    Ok(true)
-}
-
-#[cfg(target_os = "linux")]
-fn prepare_child(parent: Pid, exits_write: RawFd, grants: UnixStream) -> io::Result<bool> {
+fn prepare_child(
+    parent: Pid,
+    exits_write: RawFd,
+    grants: UnixStream,
+) -> io::Result<Option<UnixStream>> {
     name_process(c"shukuzo-worker")?;
     redirect_output()?;
     harden_child(parent)?;
@@ -336,7 +359,9 @@ fn prepare_child(parent: Pid, exits_write: RawFd, grants: UnixStream) -> io::Res
     let _ = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // SAFETY: only the child closes its inherited copy of this descriptor.
     unsafe { rustix::io::close(exits_write) };
-    admit(grants)
+    let Some(calls) = control::receive_fd(grants.as_fd())? else { return Ok(None) };
+    shukuzo_allocator::arm(grants)?;
+    Ok(Some(calls))
 }
 
 #[cfg(target_os = "linux")]
@@ -379,7 +404,6 @@ impl Children {
     fn child<T, E>(
         self,
         parent: Pid,
-        socket: UnixStream,
         grants: UnixStream,
         declaration: T,
         serve: fn(T, UnixStream) -> Result<(), E>,
@@ -387,8 +411,8 @@ impl Children {
         drop(self.node);
         drop(self.exits);
         let status = match prepare_child(parent, self.exits_write, grants) {
-            Ok(true) => i32::from(serve(declaration, socket).is_err()),
-            Ok(false) => 0_i32,
+            Ok(Some(socket)) => i32::from(serve(declaration, socket).is_err()),
+            Ok(None) => 0_i32,
             Err(_) => EXIT_SETUP,
         };
         // SAFETY: _exit ends only the child without running inherited destructors.
@@ -425,8 +449,11 @@ impl Children {
             };
             let index = usize::try_from(slot).map_err(Error::other)?;
             let child = self.slots.get_mut(index).ok_or(ErrorKind::InvalidData)?;
-            let (socket, grants) = match command {
-                Command::Pair { calls, grants } => (calls, grants),
+            let grants = match command {
+                Command::Single(grants) => grants,
+                Command::Pair { calls: _, grants: _ } => {
+                    return Err(Error::from(ErrorKind::InvalidData));
+                }
                 Command::Kill => {
                     if let Some(pid) = *child {
                         process::kill_process(pid, Signal::KILL)?;
@@ -442,12 +469,12 @@ impl Children {
             }
             if let Some(pid) = Pid::from_raw(raw) {
                 *child = Some(pid);
-                drop((socket, grants));
+                drop(grants);
                 if !write_node(&mut self.node, &slot.to_le_bytes())? {
                     return Ok(());
                 }
             } else {
-                self.child(parent, socket, grants, declaration, serve)
+                self.child(parent, grants, declaration, serve)
             }
         }
     }
@@ -467,7 +494,9 @@ pub fn run<T, E: core::fmt::Display>(
     stdio::dup2_stdin(File::open("/dev/null")?)?;
     let (count, declaration_socket, grants) = match control::receive(&node) {
         Ok((count, Command::Pair { calls, grants })) => (count, calls, grants),
-        Ok((_, Command::Kill)) => return Err(Error::from(ErrorKind::InvalidData)),
+        Ok((_, Command::Kill | Command::Single(_))) => {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
         Err(error)
             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) =>
         {
@@ -493,4 +522,46 @@ pub fn run<T, E: core::fmt::Display>(
     _serve: fn(T, UnixStream) -> Result<(), E>,
 ) -> io::Result<()> {
     Err(Error::new(ErrorKind::Unsupported, "query workers require Linux"))
+}
+
+/// Attempts to return a cleanly finished worker to the warm pool and await a fresh calls socket.
+///
+/// Returns `None` outside a forked worker or when allocator state cannot reset to the frozen
+/// baseline. Once reset succeeds, if the supervisor instructs the worker to retire instead of
+/// re-admitting it, this exits immediately via `_exit(0)` without running destructors under the
+/// frozen `RLIMIT_DATA`.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn try_reuse() -> Option<UnixStream> {
+    let grants = shukuzo_allocator::grants_fd()?;
+    if !shukuzo_allocator::reset_to_frozen() {
+        return None;
+    }
+    if shukuzo_allocator::send_message(grants, shukuzo_allocator::OP_IDLE, 0, 0).is_none() {
+        // SAFETY: supervisor closed grants or retired this worker after statement completion.
+        unsafe { libc::_exit(0) }
+    }
+    let calls = match control::receive_fd(grants) {
+        Ok(Some(calls)) => calls,
+        Ok(None) => {
+            // SAFETY: retire without running destructors under the frozen limit.
+            unsafe { libc::_exit(0) }
+        }
+        Err(_) => {
+            // SAFETY: the next call could not be admitted under the frozen limit.
+            unsafe { libc::_exit(EXIT_SETUP) }
+        }
+    };
+    if shukuzo_allocator::rearm().is_err() {
+        // SAFETY: re-arming RLIMIT_DATA or reading statm failed before serving the next call.
+        unsafe { libc::_exit(EXIT_SETUP) }
+    }
+    Some(calls)
+}
+
+/// Query worker reuse is only available on Linux.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub const fn try_reuse() -> Option<UnixStream> {
+    None
 }

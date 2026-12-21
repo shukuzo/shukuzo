@@ -25,6 +25,10 @@ pub(crate) fn completion(maximum: usize) -> usize {
     2 * maximum + 2 * framing::HEAD_BYTES + 4 * READ_BYTES
 }
 
+pub(crate) fn completion_for(head: usize, capacity: usize) -> usize {
+    2 * (head + capacity + OWNED_BYTES)
+}
+
 /// Receive storage, escaped decoding and the SDK's two owned subscription IDs: four buffers.
 pub(crate) fn websocket_completion(maximum: usize) -> usize {
     completion(maximum) + SDK_ID_COPIES * maximum
@@ -63,11 +67,24 @@ impl Buffer {
         matches!(self.credit, Some(Credit::Tail(_)))
     }
 
-    pub(crate) fn owner(&self) -> Option<&Arc<Charge>> {
-        match &self.credit {
-            Some(Credit::Complete(owner) | Credit::Tail(owner)) => Some(owner),
-            None => None,
-        }
+    pub(crate) fn admitted(&self, allowance: usize) -> bool {
+        matches!(&self.credit, Some(Credit::Complete(owner)) if owner.bytes() >= allowance)
+    }
+
+    pub(crate) fn next_capacity(&self, maximum: usize) -> usize {
+        self.capacity_for((self.bytes.len() + READ_BYTES).min(maximum), maximum)
+    }
+
+    /// Before parsing the head, either the head or body may fill the next read.
+    pub(crate) fn http_credit(&self, maximum: usize) -> usize {
+        let capacity = self.next_capacity(maximum);
+        2 * (capacity + capacity.min(framing::HEAD_BYTES))
+    }
+
+    /// Upgrade read-ahead can hold many messages. Each uses at least two header
+    /// bytes and may retain its own receipt while the remaining tail is compacted.
+    pub(crate) fn upgrade_credit(&self) -> usize {
+        self.bytes.capacity() + self.bytes.len() * (5 + OWNED_BYTES / 2) + READ_BYTES
     }
 
     /// The bytes the buffer holds, to read into or consume.
@@ -155,7 +172,7 @@ impl Buffer {
             ));
         }
         if length > self.bytes().capacity() {
-            let capacity = self.bytes().capacity().saturating_mul(2).max(length).min(maximum);
+            let capacity = self.capacity_for(length, maximum);
             let mut replacement = Vec::new();
             // plainstyle-allow(io-error-constructor): another wrapper would change the reservation error source.
             replacement.try_reserve_exact(capacity).map_err(std::io::Error::other)?;
@@ -166,7 +183,7 @@ impl Buffer {
         Ok(())
     }
 
-    /// Reads no byte and allocates nothing until the whole completion credit is admitted.
+    /// Reads no byte and allocates nothing until this read has credit.
     /// A full root pauses this future; the connection still polls its call, output and stop.
     #[expect(
         clippy::disallowed_types,
@@ -209,13 +226,16 @@ impl Buffer {
         allowance: usize,
         paused: &Cell<bool>,
     ) -> impl Future<Output = std::io::Result<()>> {
-        if matches!(self.credit, Some(Credit::Complete(_))) {
+        if self.admitted(allowance) {
             paused.set(false);
             return futures::future::Either::Left(core::future::ready(Ok(())));
         }
         let admission = Box::write(Box::new_uninit(), async move {
             match &mut self.credit {
-                Some(Credit::Complete(_)) => unreachable!("completion credit already admitted"),
+                Some(Credit::Complete(owner)) => {
+                    let charge = Arc::get_mut(owner).expect("one growing receive allocation");
+                    wait_admitted(paused, charge.grow_wait(allowance - charge.bytes())).await?;
+                }
                 Some(Credit::Tail(owner)) => {
                     // Compaction is prepaid before the old allocation dies. Keep the compact
                     // allocation charged while cancellably growing its credit for a new body.
@@ -263,6 +283,14 @@ impl Buffer {
             .try_read(bytes.get_mut(..room.max(1)).expect("room is within the read buffer"))?;
         self.append(bytes.get(..read).expect("a read fits its buffer"), maximum)?;
         Ok(read)
+    }
+
+    fn capacity_for(&self, length: usize, maximum: usize) -> usize {
+        let current = self.bytes.capacity();
+        if length <= current {
+            return current;
+        }
+        current.saturating_mul(2).max(length).min(maximum)
     }
 
     fn take(&mut self, bytes: usize) -> Charge {
@@ -348,10 +376,13 @@ mod tests {
         };
         input.append(&[0; READ_BYTES], maximum).unwrap();
         let control = input.control(139);
-        assert!(input.needs_admission(), "HTTP credit cannot authorize a continued WebSocket body");
+        assert!(
+            !input.admitted(allowance),
+            "HTTP credit cannot authorize a continued WebSocket body"
+        );
         let paused = Cell::new(false);
         input.admit(&root, allowance, &paused).await.unwrap();
-        assert_eq!(input.owner().unwrap().bytes(), allowance);
+        assert_eq!(root.remaining(), 0);
         let work = input.workspace(websocket_workspace(READ_BYTES));
         input.seal(0);
         assert_eq!(root.remaining(), allowance - READ_BYTES - work.bytes());

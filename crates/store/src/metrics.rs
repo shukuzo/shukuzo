@@ -579,7 +579,7 @@ mod tests {
     use crate::store::backend::tests::{self, Signed};
 
     /// Bytes of each value of the eviction test, large enough that 32 of them exceed a shard.
-    const LARGE: usize = 64 << 10;
+    const LARGE: usize = 128 << 10;
 
     #[test]
     fn status_fields_read_no_kept_payloads() {
@@ -847,8 +847,8 @@ mod tests {
                 ("shukuzo_cache_bytes{cache=files}", 100 + 23),
             ],
         );
-        // reason: 128 entries of 64 KiB exceed one shard of the 64 MiB budget, so each shard
-        // evicts; what remains is counted by reading it back.
+        // reason: 128 entries of 128 KiB exceed both one node shard and the 15 MiB native share of
+        // the 64 MiB budget, so both caches evict; what remains is counted by reading it back.
         let node = |index: u8| {
             let mut hash = sp_core::H256::repeat_byte(1);
             hash.0[1] = index;
@@ -873,11 +873,13 @@ mod tests {
             })
             .count() as u64;
         assert!((1..128).contains(&nodes) && (1..128).contains(&files), "{nodes} {files}");
+        let small_file =
+            u64::from(store.core().shared.cache.get(&file, role, 1, 100, 0).is_some()) * (100 + 23);
         reads(
             &registry,
             &[
                 ("shukuzo_cache_bytes{cache=nodes}", 100 + nodes * LARGE as u64),
-                ("shukuzo_cache_bytes{cache=files}", 100 + 23 + files * (LARGE as u64 + 23)),
+                ("shukuzo_cache_bytes{cache=files}", small_file + files * (LARGE as u64 + 23)),
             ],
         );
 

@@ -1530,21 +1530,32 @@ async fn session(
     .await
 }
 
-/// The server holds the connection limit its configuration states: a node accepts 100 WebSocket
-/// sessions and refuses the 101st under the default limit of 100, accepts 150 and refuses the
-/// 151st under `--rpc-max-connections=150`, and refuses the sixth under `--rpc-max-connections=5`.
+/// Each listener applies its default limit and refuses the first session beyond configured limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_limits_apply() {
-    for configured_limit in [None, Some(150), Some(5)] {
-        let limit = configured_limit.unwrap_or(cli::RPC_MAX_CONNECTIONS);
+    let document = genesis_document();
+    // Verify the default limit reaches configuration and accepts sessions without opening 10k FDs.
+    {
         let directory = shukuzo_test_utils::directory::scratch();
-        let document = genesis_document();
-        let flag = configured_limit.map(|value| format!("--rpc-max-connections={value}"));
-        let mut arguments = vec!["--sync=full"];
-        if let Some(flag) = flag.as_deref() {
-            arguments.push(flag);
+        let (config, command) =
+            node::configuration(&document, directory.path(), &["--sync=full"], 32);
+        assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
+        let node = configured(config, command, &document);
+        let mut held = Vec::new();
+        for number in 1..=5 {
+            match session(&node).await {
+                Ok(session) => held.push(session),
+                Err(error) => panic!("default limit: session {number}: {error}"),
+            }
         }
-        let (config, command) = node::configuration(&document, directory.path(), &arguments, 32);
+        drop(held);
+        node.shutdown().await;
+    }
+    for limit in [150, 5] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let flag = format!("--rpc-max-connections={limit}");
+        let (config, command) =
+            node::configuration(&document, directory.path(), &["--sync=full", &flag], 32);
         let node = configured(config, command, &document);
         let mut held = Vec::new();
         for number in 1..=limit {

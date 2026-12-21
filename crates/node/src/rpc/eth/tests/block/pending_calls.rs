@@ -762,9 +762,9 @@ async fn pending_transaction_subscribers_share_one_filter_execution() {
     )
     .unwrap();
     let mut subscribers = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..128 {
         subscribers
-            .push(module.subscribe("eth_subscribe", ["newPendingTransactions"], 2).await.unwrap());
+            .push(module.subscribe("eth_subscribe", ["newPendingTransactions"], 4).await.unwrap());
     }
     submit(&simulation, best, transaction).await;
     for subscriber in &mut subscribers {

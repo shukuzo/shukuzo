@@ -20,8 +20,8 @@ use crate::boundary::wire::{
     AuxGetRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit,
     MetricsGatherRequest, Operation as _, PoolRemoveRequest, PoolSnapshotRequest,
     PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, Request, ServiceCallReply,
-    ServiceCallRequest, StateCodeRequest, StateFormRequest, StateGetRequest, StorageChangesRequest,
-    WireError, WirePoolError, WireRefusal, WireTransactionSource,
+    ServiceCallRequest, StateCodeRequest, StateFormRequest, StateGetBatchRequest, StateGetRequest,
+    StorageChangesRequest, WireError, WirePoolError, WireRefusal, WireTransactionSource,
 };
 use crate::boundary::{
     self, BoundaryClient, BoundaryError, BoundaryPool, CallLane, LaneCounts, OnFatal, UnsafeGate,
@@ -96,7 +96,7 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
         pre_fork: 0,
     };
     let no_flight = LaneCounts::try_from_limits(&sql_off).unwrap();
-    assert_eq!((no_flight.fast.get(), no_flight.control.get(), no_flight.flight), (16, 8, 0));
+    assert_eq!((no_flight.fast.get(), no_flight.control.get(), no_flight.flight), (16, 16, 0));
 
     let tight_limits = shukuzo_workers::pool::Limits {
         query_memory: 512 << 20,
@@ -814,4 +814,83 @@ fn corrupt_reply_decode_invokes_on_fatal_and_closes_lanes() {
         .unwrap_err();
     assert!(matches!(closed, BoundaryError::Frame(FrameError::Closed)));
     server.join().unwrap();
+}
+
+#[test]
+fn state_get_batch_routes_on_fast_lane_and_checkout_hands_off_fifo() {
+    const {
+        assert!(matches!(StateGetBatchRequest::LANE, CallLane::Fast));
+    }
+    let hash = sp_core::H256::repeat_byte(0xBB);
+    let batch_req = Request::StateGetBatch(StateGetBatchRequest {
+        block: hash,
+        child: None,
+        keys: vec![vec![1], vec![2]],
+    });
+    assert!(!batch_req.requires_unsafe());
+
+    let counts = LaneCounts::from_cpus(NonZero::new(1).unwrap(), 0);
+    let (fast_clients, fast_servers) = make_pairs(counts.fast.get());
+    let (control_clients, _control_servers) = make_pairs(counts.control.get());
+    let pool = Arc::new(
+        BoundaryPool::try_new(fast_clients, control_clients, Vec::new(), noop_fatal()).unwrap(),
+    );
+    let client = BoundaryClient::new(Arc::<BoundaryPool>::clone(&pool));
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let order = Arc::new(Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
+    let order_server = Arc::clone(&order);
+    let first = Arc::new(AtomicUsize::new(0));
+    let fast_threads = serve_lane(fast_servers, move |request, frames| match &request {
+        Request::StateGetBatch(op) => {
+            order_server.lock().push(op.keys.clone());
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+            let reply: Vec<Option<Vec<u8>>> =
+                op.keys.iter().map(|key| Some([b"v-", key.as_slice()].concat())).collect();
+            boundary::reply_op(op, frames, Ok(&reply)).unwrap();
+        }
+        other => panic!("unexpected op on fast lane: {other:?}"),
+    });
+
+    let c1 = client.clone();
+    let t1 = thread::spawn(move || {
+        c1.call(StateGetBatchRequest { block: hash, child: None, keys: vec![vec![1], vec![2]] })
+            .unwrap()
+    });
+    entered_rx.recv().unwrap();
+
+    let c2 = client.clone();
+    let t2 = thread::spawn(move || {
+        c2.call(StateGetBatchRequest { block: hash, child: None, keys: vec![vec![3]] }).unwrap()
+    });
+    // Bound: c2 immediately blocks on the single fast-lane slot and enqueues one waiter.
+    while pool.fast.slots.lock().waiters.is_empty() {
+        thread::yield_now();
+    }
+
+    let c3 = client.clone();
+    let t3 = thread::spawn(move || {
+        c3.call(StateGetBatchRequest { block: hash, child: None, keys: vec![vec![4]] }).unwrap()
+    });
+    // Bound: c3 immediately blocks behind c2 and enqueues a second waiter.
+    while pool.fast.slots.lock().waiters.len() < 2 {
+        thread::yield_now();
+    }
+    release_tx.send(()).unwrap();
+
+    assert_eq!(t1.join().unwrap(), vec![Some(b"v-\x01".to_vec()), Some(b"v-\x02".to_vec())]);
+    assert_eq!(t2.join().unwrap(), vec![Some(b"v-\x03".to_vec())]);
+    assert_eq!(t3.join().unwrap(), vec![Some(b"v-\x04".to_vec())]);
+    assert_eq!(
+        *order.lock(),
+        vec![vec![vec![1], vec![2]], vec![vec![3]], vec![vec![4]]],
+        "fast-lane checkout must hand off sockets to queued waiters in strict FIFO order"
+    );
+    drop((client, pool));
+    for handle in fast_threads {
+        handle.join().unwrap();
+    }
 }

@@ -110,6 +110,7 @@ fn connect(
     boundary: &service::Boundary,
     store: Arc<shukuzo_store::Store>,
     count: usize,
+    config: &rpc::server::ServingConfiguration,
 ) -> Result<Connected, BoxError> {
     let (fast, fast_clients) = lanes(count)?;
     let (control, control_clients) = lanes(count)?;
@@ -135,9 +136,31 @@ fn connect(
                 .wait(None)
                 .expect("the recorded form is ready")
         }),
+        config.read_cache_bytes(),
+        rpc::serving::seed_hasher(config.hasher_seed),
     )?;
     let wakeup = wakeup(&services, on_fatal)?;
     Ok(Connected { services, client_boundary, wakeup, boundary_pool, boundary_server })
+}
+
+const DEFAULT_QUERY_MEMORY: usize = 1 << 30;
+
+fn serving_config(
+    config: &sc_service::Configuration,
+    run: &cli::Run,
+    store: &shukuzo_store::Store,
+) -> Result<rpc::server::ServingConfiguration, BoxError> {
+    let log = cli::Log { directives: Vec::new(), colored: false };
+    let query_memory = run.query_memory.unwrap_or(DEFAULT_QUERY_MEMORY);
+    rpc::server::ServingConfiguration::try_from_node(
+        config,
+        run,
+        &log,
+        store,
+        query_memory,
+        [7, 19],
+        0,
+    )
 }
 
 pub fn start(
@@ -152,14 +175,7 @@ pub fn start(
     let store = Arc::clone(&partial.parts.backend);
     let width = listeners.width();
     let id_provider = config.rpc.id_provider.take();
-    let serving_config = rpc::server::ServingConfiguration::try_from_node(
-        &config,
-        run,
-        &cli::Log { directives: Vec::new(), colored: false },
-        &store,
-        [7, 19],
-        0,
-    )?;
+    let serving_config = serving_config(&config, run, &store)?;
     let chain_spec = serving_config.chain_spec()?;
     let runtime = config.tokio_handle.clone();
     let (serving_listeners, p2p_flag) = listeners.release();
@@ -175,7 +191,7 @@ pub fn start(
         rpc::server::try_from_listeners(&serving_config.rpc, rpc_listeners, NonZero::<usize>::MIN)?;
     let count = bound.width().get();
     let Connected { services, client_boundary, wakeup, boundary_pool, boundary_server } =
-        connect(&boundary, store, count)?;
+        connect(&boundary, store, count, &serving_config)?;
     let serving = Arc::new(tokio::sync::Semaphore::new(count));
     let runtime_slots = Arc::new(tokio::sync::Semaphore::new(
         usize::try_from(serving_config.offchain_runtime_slots.get())

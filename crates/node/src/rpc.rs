@@ -20,11 +20,12 @@ pub(crate) mod pq_author;
 pub mod remote;
 pub mod server;
 pub mod serving;
+mod subscriptions;
 mod subtensor;
 
 use core::num::NonZero;
 use core::ops::ControlFlow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -58,18 +59,18 @@ use sp_core::crypto::AccountId32;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_core::traits::CallContext;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_state_machine::{Backend as _, IterArgs};
+use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
 use sp_storage::ChildInfo;
 use substrate_frame_rpc_system::SystemApiServer as _;
 use substrate_prometheus_endpoint::Registry;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::boundary::wire::{
-    BodyRawRequest, ServiceCallReply, ServiceCallRequest, StateGetRequest, StorageChangesRequest,
+    BodyRawRequest, ServiceCallReply, ServiceCallRequest, StorageChangesRequest,
     TransitionKeysRequest, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError};
-use crate::rpc::remote::backend::RemoteTrie;
+use crate::rpc::remote::backend::{RemoteStorageIter, RemoteTrie};
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 
@@ -77,7 +78,7 @@ use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 const MIN_WORKERS: NonZero<usize> = NonZero::new(2).unwrap();
 
 pub(crate) fn serving_width(cpus: NonZero<usize>) -> NonZero<usize> {
-    NonZero::new(cpus.get() / 2).unwrap_or(MIN_WORKERS).max(MIN_WORKERS)
+    cpus.max(MIN_WORKERS)
 }
 
 /// Reasons a JSON-RPC call of the serving surface fails. Each answers the client once, as the error
@@ -350,15 +351,20 @@ fn p2p(addresses: &[Multiaddr], flag: &str) -> std::io::Result<Vec<crate::listen
     Ok(bound)
 }
 
-/// Complete serving-process JSON-RPC assembly: method table plus direct native/point entries.
+/// Complete serving-process JSON-RPC assembly: method table, direct entries, and per-process hasher.
 pub struct RemoteRpc {
     module: RpcModule<()>,
     entries: server::Entries,
+    hasher: shukuzo_store::SeedableRandomState,
 }
 
 impl RemoteRpc {
-    pub(crate) const fn from_parts(module: RpcModule<()>, entries: server::Entries) -> Self {
-        Self { module, entries }
+    pub(crate) const fn new(
+        module: RpcModule<()>,
+        entries: server::Entries,
+        hasher: shukuzo_store::SeedableRandomState,
+    ) -> Self {
+        Self { module, entries, hasher }
     }
 
     /// Borrows the complete method table before `server::start_serving` strips entry-backed methods.
@@ -366,9 +372,11 @@ impl RemoteRpc {
         &self.module
     }
 
-    /// Consumes the assembled serving-process JSON-RPC module and direct native/point entries.
-    pub(crate) fn into_parts(self) -> (RpcModule<()>, server::Entries) {
-        (self.module, self.entries)
+    /// Consumes the assembled serving-process JSON-RPC module, direct entries, and hasher.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (RpcModule<()>, server::Entries, shukuzo_store::SeedableRandomState) {
+        (self.module, self.entries, self.hasher)
     }
 }
 
@@ -408,6 +416,8 @@ pub struct RemoteRpcParams<'registry, 'methods> {
     pub clock: fn() -> Instant,
     /// Per-process seed obfuscating Ethereum filter identifiers.
     pub filter_seed: [u64; 2],
+    /// Byte budget for retained runtime call memo answers.
+    pub call_memo_bytes: usize,
     /// Memo table hash state.
     pub hasher: shukuzo_store::SeedableRandomState,
     /// Optional local serving-process Prometheus registry for RPC memo/transaction metrics.
@@ -442,6 +452,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         max_subs_per_conn,
         clock,
         filter_seed,
+        call_memo_bytes,
         hasher,
         prometheus_registry,
     } = params;
@@ -450,7 +461,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         .map(sc_rpc_spec_v2::transaction::TransactionMetrics::new)
         .transpose()?;
     let memo = Arc::new(memo::Memo::new(
-        memo::CALL_MEMO_BYTES,
+        call_memo_bytes,
         Arc::clone(&serving),
         Arc::clone(&runtime_slots),
         hasher,
@@ -555,7 +566,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     let filters = eth::filters::module(
         calls.clone(),
         Arc::clone(&pool),
-        Arc::new(spawner.clone()),
+        Arc::new(spawner),
         internal_filters,
         clock,
         filter_seed,
@@ -581,15 +592,14 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     .map_err(application)?;
     replace(&mut module, ethereum).map_err(application)?;
 
-    let sub_spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(spawner);
-    let mut entries = point::entries(
-        Arc::new(sc_rpc::chain::new_full(Arc::clone(&client), sub_spawner)),
-        Arc::clone(&client),
-    );
+    let native_subscriptions = subscriptions::module(Arc::clone(&client)).map_err(application)?;
+    replace(&mut module, native_subscriptions).map_err(application)?;
+
+    let mut entries = point::entries(Arc::clone(&client));
     entries.extend(keys::Keys::new(Arc::clone(&client)).entries());
     discovery(&mut module, entries.iter().map(|(name, _)| *name), Arc::clone(client.shared_page()))
         .map_err(application)?;
-    Ok(RemoteRpc::from_parts(module, entries))
+    Ok(RemoteRpc::new(module, entries, hasher))
 }
 
 struct ForwardError(Box<ErrorObjectOwned>);
@@ -705,7 +715,7 @@ fn replaced(
     chain_spec_id: Arc<str>,
     hasher: shukuzo_store::SeedableRandomState,
 ) -> Result<RpcModule<()>, sc_service::Error> {
-    let bodies = BlockReads { client: Arc::clone(client) };
+    let bodies = BlockReads::new(Arc::clone(client));
     let calls = RuntimeCalls { client: Arc::clone(client), memo, chain_spec_id };
     let replacements = [
         query_storage_module(QueryStorage { client: Arc::clone(client), hasher })
@@ -977,11 +987,25 @@ impl<B: AsRef<[u8]>> Serialize for Hex<B> {
 
 /// The block methods answered from raw extrinsics over the boundary.
 #[derive(Clone)]
-struct BlockReads {
+pub(crate) struct BlockReads {
     client: Arc<RemoteClient>,
 }
 
 impl BlockReads {
+    pub(crate) const fn new(client: Arc<RemoteClient>) -> Self {
+        Self { client }
+    }
+
+    /// The block `hash` as the SDK client's `BlockBackend::block` reads it:
+    /// short-circuits on a missing header or body without issuing wasted follow-up IPCs.
+    pub(crate) fn read(&self, hash: &H256) -> Result<Option<SignedBlock>, RpcError> {
+        let Some(header) = self.client.header(*hash).map_err(read_block)? else { return Ok(None) };
+        let Some(extrinsics) = self.raw_extrinsics(hash)? else { return Ok(None) };
+        let justifications = sc_client_api::BlockBackend::justifications(&*self.client, *hash)
+            .map_err(read_block)?;
+        Ok(Some(SignedBlock { block: KeptBlock { header, extrinsics }, justifications }))
+    }
+
     fn raw_extrinsics(&self, hash: &H256) -> Result<Option<Vec<Hex<Vec<u8>>>>, RpcError> {
         let raw = self
             .client
@@ -990,17 +1014,6 @@ impl BlockReads {
             .call(BodyRawRequest { block: *hash })
             .map_err(|error| read_block(error.into_blockchain_error()))?;
         Ok(raw.map(|extrinsics| extrinsics.into_iter().map(Hex).collect()))
-    }
-
-    /// The block `hash` as the SDK client's `BlockBackend::block` reads it:
-    /// header, body and justifications, each read, and a block only where header and body are kept.
-    fn read(&self, hash: &H256) -> Result<Option<SignedBlock>, RpcError> {
-        let header = self.client.header(*hash).map_err(read_block)?;
-        let extrinsics = self.raw_extrinsics(hash)?;
-        let justifications = sc_client_api::BlockBackend::justifications(&*self.client, *hash)
-            .map_err(read_block)?;
-        let (Some(header), Some(extrinsics)) = (header, extrinsics) else { return Ok(None) };
-        Ok(Some(SignedBlock { block: KeptBlock { header, extrinsics }, justifications }))
     }
 }
 
@@ -1288,6 +1301,9 @@ impl RuntimeCalls {
         let block = *at;
         let key = memo::Key { block, method, arguments: input.0 };
         let verify = async {
+            if self.client.backend().is_state_live(&block) {
+                return Ok(());
+            }
             let client = Arc::clone(&self.client);
             crate::blocking::run(move || {
                 client.executor().runtime_version(block).map(|_| ()).map_err(Box::new)
@@ -1460,6 +1476,9 @@ fn query_storage(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
+    if walk.hashes.len() == 1 {
+        return query_storage_values(client, hasher, stopped, &walk.hashes, keys);
+    }
     let mut changes = BTreeMap::<u32, StorageChangeSet<H256>>::new();
     let mut seen = HashSet::with_hasher(hasher);
     for key in keys {
@@ -1490,14 +1509,15 @@ fn query_key_changes(
     changes: &mut BTreeMap<u32, StorageChangeSet<H256>>,
 ) -> Result<bool, RpcError> {
     let boundary = client.backend().boundary();
-    let mut previous = boundary
-        .call(StateGetRequest { block: *from, child: None, key: key.0.clone() })
-        .map_err(boundary_state_error)?
-        .map(StorageData);
+    let mut previous = client
+        .backend()
+        .storage_sync(from, None, &key.0)
+        .map_err(|error| match error {
+            remote::cache::FlightError::Boundary(inner) => boundary_state_error(&inner),
+            remote::cache::FlightError::Aborted => store_error(error.into_blockchain_error()),
+        })?
+        .map(|bytes| StorageData(Vec::from(bytes.as_ref())));
     record_change(changes, walk.from.number, from, key, previous.clone());
-    if walk.from.number == walk.to.number {
-        return Ok(true);
-    }
     let mut cursor = None;
     // Bound: each `has_more` page strictly advances `cursor` within `from+1..=to`.
     loop {
@@ -1512,7 +1532,7 @@ fn query_key_changes(
                 to: walk.to.hash,
                 cursor,
             })
-            .map_err(boundary_state_error)?
+            .map_err(|error| boundary_state_error(&error))?
         else {
             return Ok(false);
         };
@@ -1558,7 +1578,7 @@ fn apply_storage_change_page(
     }
 }
 
-fn boundary_state_error(error: BoundaryError) -> RpcError {
+fn boundary_state_error(error: &BoundaryError) -> RpcError {
     match error {
         BoundaryError::Remote(WireError::UnsafeDenied) => {
             state_error(Error::from(sc_rpc_api::UnsafeRpcError))
@@ -1566,7 +1586,7 @@ fn boundary_state_error(error: BoundaryError) -> RpcError {
         BoundaryError::Frame(_)
         | BoundaryError::ReadOnly
         | BoundaryError::Remote(_)
-        | BoundaryError::Unsupported => store_error(error.into_blockchain_error()),
+        | BoundaryError::Unsupported => store_error(error.to_blockchain_error()),
     }
 }
 
@@ -1660,27 +1680,37 @@ fn query_storage_values(
     hashes: &[H256],
     keys: &[StorageKey],
 ) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
+    let mut unique = Vec::with_capacity(keys.len());
+    let mut seen = HashSet::with_hasher(hasher);
+    for key in keys {
+        if seen.insert(key) {
+            unique.push(key.clone());
+        }
+    }
     let mut changes = Vec::new();
     let mut last_values = HashMap::with_hasher(hasher);
-    let boundary = client.backend().boundary();
     for &hash in hashes {
+        if stopped.is_closed() {
+            return Ok(Vec::new());
+        }
+        let Some(values) = client
+            .backend()
+            .storage_batch_sync(&hash, None, &unique, &|| stopped.is_closed())
+            .map_err(|error| boundary_state_error(&error))?
+        else {
+            return Ok(Vec::new());
+        };
         let mut block_changes = StorageChangeSet { block: hash, changes: Vec::new() };
-        for key in keys {
-            if stopped.is_closed() {
-                return Ok(Vec::new());
+        // reason: `storage_batch_sync` returns one value per requested key in order.
+        for (key, raw) in unique.iter().zip(values) {
+            if hashes.len() > 1 && last_values.get(key) == Some(&raw) {
+                continue;
             }
-            let data = boundary
-                .call(StateGetRequest { block: hash, child: None, key: key.0.clone() })
-                .map_err(boundary_state_error)?
-                .map(StorageData);
-            let changed = match last_values.get(key) {
-                Some(previous) => data != *previous,
-                None => true,
-            };
-            if changed {
-                block_changes.changes.push((key.clone(), data.clone()));
+            if hashes.len() > 1 {
+                let _ = last_values.insert(key, raw.clone());
             }
-            let _ = last_values.insert(key.clone(), data);
+            let data = raw.map(|bytes| StorageData(Vec::from(bytes.as_ref())));
+            block_changes.changes.push((key.clone(), data));
         }
         if !block_changes.changes.is_empty() {
             changes.push(block_changes);
@@ -1754,7 +1784,6 @@ impl StorageDiff {
         ext: &Extensions,
         named: StorageDiffParams,
     ) {
-        let StorageDiffParams { hash, items, previous_hash } = named;
         let client = Arc::clone(&self.client);
         let admission = ext
             .get::<concurrency::Connection>()
@@ -1763,16 +1792,9 @@ impl StorageDiff {
         let diff = async move {
             let Ok(sink) = subscription_sink.accept().await.map(Subscription::from) else { return };
             let (tx, rx) = mpsc::channel(STORAGE_QUERY_BUF);
-            let worker = crate::blocking::run(move || {
-                storage_diff(&client, &hash, previous_hash.as_ref(), items, &tx, admission);
-            });
+            let worker = run_storage_diff(client, named, tx, admission);
             let forward = storage_diff_forward(sink, rx);
-            let (joined, ()) = futures::future::join(worker, forward).await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "only runtime shutdown fails the join, and the subscription is gone with it"
-            )]
-            let _: Result<(), tokio::task::JoinError> = joined;
+            let ((), ()) = futures::future::join(worker, forward).await;
         };
         self.executor.spawn("substrate-rpc-subscription", Some("rpc"), diff.boxed());
     }
@@ -1798,108 +1820,406 @@ async fn storage_diff_forward(sink: Subscription, mut rx: mpsc::Receiver<Archive
 /// The SDK's `STORAGE_QUERY_BUF` (`archive.rs:64`).
 const STORAGE_QUERY_BUF: usize = 16;
 
-fn storage_diff(
-    client: &RemoteClient,
-    hash: &H256,
-    previous_hash: Option<&H256>,
-    items: Vec<ArchiveStorageDiffItem>,
-    tx: &mpsc::Sender<ArchiveStorageDiffEvent>,
+/// Maximum unchanged keys inspected inside one `blocking::run` step before yielding the thread.
+const DIFF_KEYS_PER_STEP: usize = 256;
+
+type DiffSender = mpsc::Sender<ArchiveStorageDiffEvent>;
+
+async fn diff_read<T: Send + 'static, F: FnOnce(&DiffSender) -> T + Send + 'static>(
+    tx: &DiffSender,
+    admission: Option<&concurrency::Subscription>,
+    read: F,
+) -> Option<T> {
+    let permits = match admission {
+        Some(admission) => tokio::select! {
+            work = admission.admit() => Some(work),
+            () = tx.closed() => return None,
+        },
+        None => None,
+    };
+    let sender = tx.clone();
+    let Ok(result) = crate::blocking::run(move || {
+        let _permits_guard = permits;
+        if sender.is_closed() {
+            return None;
+        }
+        Some(read(&sender))
+    })
+    .await
+    else {
+        return None;
+    };
+    result
+}
+
+/// Release blocking capacity before waiting for a slow subscriber.
+async fn run_storage_diff(
+    client: Arc<RemoteClient>,
+    params: StorageDiffParams,
+    tx: DiffSender,
     admission: Option<concurrency::Subscription>,
 ) {
-    let mut events = Events { tx, admission, permits: None };
-    if !events.admit() {
-        return;
-    }
-    let previous_hash = match previous_hash {
-        Some(previous_hash) => *previous_hash,
-        None => match client.header(*hash) {
-            Ok(Some(header)) => header.parent_hash,
-            Ok(None) | Err(_) => {
-                let _ = events.send(ArchiveStorageDiffEvent::err(format!(
-                    "Block header is not present: {hash}"
-                )));
+    let open =
+        diff_read(&tx, admission.as_ref(), move |tx| DiffCursor::open(client, params, tx)).await;
+    let mut cursor = match open {
+        Some(Ok(Some(cursor))) => cursor,
+        Some(Err(error)) => {
+            drop(tx.send(ArchiveStorageDiffEvent::StorageDiffError(error)).await);
+            return;
+        }
+        Some(Ok(None)) | None => return,
+    };
+    // Bound: each step advances the scan or sends its terminal event.
+    loop {
+        let Ok(slot) = tx.reserve().await else { return };
+        let Some((next, batch)) = diff_read(&tx, admission.as_ref(), move |tx| {
+            // One key may emit both a value and a hash, followed by a terminal event.
+            let mut batch = Vec::with_capacity(STORAGE_QUERY_BUF + 2);
+            match cursor.step(tx, &mut batch) {
+                Ok(ControlFlow::Continue(())) => return (Some(cursor), batch),
+                Ok(ControlFlow::Break(())) => batch.push(ArchiveStorageDiffEvent::StorageDiffDone),
+                Err(error) => batch.push(ArchiveStorageDiffEvent::StorageDiffError(
+                    ArchiveStorageMethodErr::new(error),
+                )),
+            }
+            (None, batch)
+        })
+        .await
+        else {
+            return;
+        };
+        let mut events = batch.into_iter();
+        if let Some(first) = events.next() {
+            slot.send(first);
+        }
+        for event in events {
+            if tx.send(event).await.is_err() {
                 return;
             }
-        },
-    };
-    let tries = match queries(items) {
-        Ok(tries) => tries,
-        Err(error) => {
-            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
-            return;
         }
-    };
-    let state = match client.backend().state_at(*hash, TrieCacheContext::Untrusted) {
-        Ok(state) => state,
-        Err(error) => {
-            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
-            return;
-        }
-    };
-    let previous = match client.backend().state_at(previous_hash, TrieCacheContext::Untrusted) {
-        Ok(previous) => previous,
-        Err(error) => {
-            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
-            return;
-        }
-    };
-    let common = match common_ancestor(client, hash, &previous_hash, &|| tx.is_closed()) {
-        Ok(ControlFlow::Continue(common)) => common,
-        Ok(ControlFlow::Break(())) => return,
-        Err(error) => {
-            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
-            return;
-        }
-    };
-    let range = DiffRange { current: *hash, previous: previous_hash, common };
-    for query in &tries {
-        match trie_diff(client, &state, &previous, &range, query, &mut events) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                if !tx.is_closed() {
-                    let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+        let Some(next) = next else { return };
+        cursor = next;
+    }
+}
+
+const _: () = assert!(
+    size_of::<ArchiveStorageDiffEvent>() <= 256,
+    "ArchiveStorageDiffEvent stays bounded in diff queues"
+);
+
+struct MergedScan {
+    current: RemoteStorageIter,
+    earlier: RemoteStorageIter,
+    current_key: Option<Vec<u8>>,
+    earlier_key: Option<Vec<u8>>,
+}
+
+const _: () = assert!(
+    size_of::<MergedScan>() <= 512,
+    "MergedScan stays bounded when boxed inside ActiveScan"
+);
+
+struct CandidateScan {
+    prefix: Vec<u8>,
+    child: Option<Vec<u8>>,
+    cursor: Option<Vec<u8>>,
+    buffered: VecDeque<Vec<u8>>,
+    exhausted: bool,
+}
+
+const _: () = assert!(
+    size_of::<CandidateScan>() <= 256,
+    "CandidateScan stays bounded when boxed inside ActiveScan"
+);
+
+enum ActiveScan {
+    Candidates(Box<CandidateScan>),
+    Merged(Box<MergedScan>),
+}
+
+struct DiffCursor {
+    client: Arc<RemoteClient>,
+    state: RemoteTrie,
+    previous: RemoteTrie,
+    range: DiffRange,
+    tries: Vec<Query>,
+    scans: VecDeque<(usize, Vec<u8>)>,
+    active: Option<(usize, ActiveScan)>,
+}
+
+const _: () = assert!(
+    size_of::<DiffCursor>() <= 2 * size_of::<RemoteTrie>() + 512,
+    "DiffCursor stays bounded between blocking steps"
+);
+
+impl DiffCursor {
+    fn open(
+        client: Arc<RemoteClient>,
+        params: StorageDiffParams,
+        tx: &DiffSender,
+    ) -> Result<Option<Box<Self>>, ArchiveStorageMethodErr> {
+        let StorageDiffParams { hash, items, previous_hash } = params;
+        let previous_hash = match previous_hash {
+            Some(previous) => previous,
+            None => match client.header(hash) {
+                Ok(Some(header)) => header.parent_hash,
+                Ok(None) | Err(_) => {
+                    return Err(ArchiveStorageMethodErr {
+                        error: format!("Block header is not present: {hash}"),
+                    });
                 }
-                return;
+            },
+        };
+        let tries = queries(items).map_err(ArchiveStorageMethodErr::new)?;
+        let state = client
+            .backend()
+            .state_at(hash, TrieCacheContext::Untrusted)
+            .map_err(ArchiveStorageMethodErr::new)?;
+        let previous = client
+            .backend()
+            .state_at(previous_hash, TrieCacheContext::Untrusted)
+            .map_err(ArchiveStorageMethodErr::new)?;
+        let ControlFlow::Continue(common) =
+            common_ancestor(&client, &hash, &previous_hash, &|| tx.is_closed())
+                .map_err(ArchiveStorageMethodErr::new)?
+        else {
+            return Ok(None);
+        };
+        let range = DiffRange { current: hash, previous: previous_hash, common };
+        let mut scans = VecDeque::new();
+        for (index, query) in tries.iter().enumerate() {
+            let prefixes = query.values.iter().chain(&query.hashes).collect();
+            scans.extend(minimal(prefixes).into_iter().map(|prefix| (index, prefix.clone())));
+        }
+        Ok(Some(Box::new(Self { client, state, previous, range, tries, scans, active: None })))
+    }
+
+    fn step(
+        &mut self,
+        tx: &DiffSender,
+        batch: &mut Vec<ArchiveStorageDiffEvent>,
+    ) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>> {
+        for _ in 0..DIFF_KEYS_PER_STEP {
+            if tx.is_closed() {
+                return Ok(ControlFlow::Break(()));
+            }
+            if batch.len() >= STORAGE_QUERY_BUF {
+                break;
+            }
+            if self.active.is_none() {
+                let Some((index, prefix)) = self.scans.pop_front() else {
+                    return Ok(ControlFlow::Break(()));
+                };
+                let query = self.tries.get(index).expect("scan belongs to a query");
+                let scan = match self.range.common {
+                    Some(_) => ActiveScan::Candidates(Box::new(CandidateScan {
+                        prefix,
+                        child: query.child.as_ref().map(|info| Vec::from(info.storage_key())),
+                        cursor: None,
+                        buffered: VecDeque::new(),
+                        exhausted: false,
+                    })),
+                    None => self.open_merged(&prefix, query.child.clone())?,
+                };
+                self.active = Some((index, scan));
+            }
+            let (index, scan) = self.active.as_mut().expect("a scan was opened");
+            let query = self.tries.get(*index).expect("scan belongs to a query");
+            let next = match scan {
+                ActiveScan::Candidates(scan) if scan.buffered.is_empty() && !scan.exhausted => {
+                    let common = self.range.common.expect("candidate scans have a common ancestor");
+                    if let Some(prefix) =
+                        refill_candidates(&self.client, &self.range, common, scan)?
+                    {
+                        let current = *index;
+                        self.active =
+                            Some((current, self.open_merged(&prefix, query.child.clone())?));
+                    }
+                    continue;
+                }
+                ActiveScan::Candidates(scan) => {
+                    scan.buffered.pop_front().map(|key| (key, Sides::Both))
+                }
+                ActiveScan::Merged(scan) => next_merged_key(&self.state, &self.previous, scan)?,
+            };
+            let Some((key, sides)) = next else {
+                self.active = None;
+                continue;
+            };
+            if !self.emit_key(query, &key, sides, tx, batch)? {
+                return Ok(ControlFlow::Break(()));
             }
         }
+        Ok(ControlFlow::Continue(()))
     }
-    if !tx.is_closed() {
-        let _ = events.send(ArchiveStorageDiffEvent::StorageDiffDone);
+
+    fn open_merged(
+        &self,
+        prefix: &[u8],
+        child: Option<ChildInfo>,
+    ) -> Result<ActiveScan, Box<sp_blockchain::Error>> {
+        let mut current = open_iter(&self.state, prefix, child.clone())?;
+        let mut earlier = open_iter(&self.previous, prefix, child)?;
+        let current_key = current.next_key(&self.state).transpose().map_err(Box::new)?;
+        let earlier_key = earlier.next_key(&self.previous).transpose().map_err(Box::new)?;
+        Ok(ActiveScan::Merged(Box::new(MergedScan { current, earlier, current_key, earlier_key })))
+    }
+
+    fn emit_key(
+        &self,
+        query: &Query,
+        key: &[u8],
+        sides: Sides,
+        tx: &DiffSender,
+        batch: &mut Vec<ArchiveStorageDiffEvent>,
+    ) -> Result<bool, Box<sp_blockchain::Error>> {
+        let (want_value, want_hash) = (covers(&query.values, key), covers(&query.hashes, key));
+        if !want_value && !want_hash {
+            return Ok(true);
+        }
+        let child = query.child.as_ref();
+        if want_value {
+            let ControlFlow::Continue(changed) =
+                compare_states(&self.state, &self.previous, tx, sides, |trie| {
+                    raw_value(trie, key, child)
+                })?
+            else {
+                return Ok(false);
+            };
+            let Some((operation, value)) = changed else { return Ok(true) };
+            let result = StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value));
+            batch.push(query.event(key, operation, result));
+            if want_hash {
+                let hash_result = StorageResultType::Hash(sc_rpc_spec_v2::hex_string(
+                    &BlakeTwo256::hash(&value).as_ref(),
+                ));
+                batch.push(query.event(key, operation, hash_result));
+            }
+            return Ok(true);
+        }
+        let ControlFlow::Continue(changed) =
+            compare_states(&self.state, &self.previous, tx, sides, |trie| {
+                raw_hash(trie, key, child)
+            })?
+        else {
+            return Ok(false);
+        };
+        let Some((operation, hash)) = changed else { return Ok(true) };
+        let result = StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref()));
+        batch.push(query.event(key, operation, result));
+        Ok(true)
     }
 }
 
-/// Where a diff's events go. Subscription permits are held while the worker computes, and not while
-/// it waits for room in the channel.
-struct Events<'diff> {
-    tx: &'diff mpsc::Sender<ArchiveStorageDiffEvent>,
-    admission: Option<concurrency::Subscription>,
-    permits: Option<concurrency::Permits>,
+fn refill_candidates(
+    client: &RemoteClient,
+    range: &DiffRange,
+    common: u32,
+    scan: &mut CandidateScan,
+) -> Result<Option<Vec<u8>>, Box<sp_blockchain::Error>> {
+    let reply = client
+        .backend()
+        .boundary()
+        .call(TransitionKeysRequest {
+            from: range.previous,
+            to: range.current,
+            ancestor: common,
+            child: scan.child.clone(),
+            prefix: scan.prefix.clone(),
+            cursor: scan.cursor.clone(),
+        })
+        .map_err(|error| Box::new(error.into_blockchain_error()))?;
+    let Some(reply) = reply else { return Ok(Some(scan.prefix.clone())) };
+    let last_key = reply.keys.last().cloned();
+    scan.buffered.extend(reply.keys);
+    if !reply.has_more {
+        scan.exhausted = true;
+        return Ok(None);
+    }
+    match last_key {
+        Some(next) if scan.cursor.as_ref().is_none_or(|previous| next > *previous) => {
+            scan.cursor = Some(next);
+            Ok(None)
+        }
+        _ => Err(Box::new(BoundaryError::Frame(FrameError::Malformed).into_blockchain_error())),
+    }
 }
 
-impl Events<'_> {
-    fn admit(&mut self) -> bool {
-        let Some(admission) = &self.admission else { return !self.tx.is_closed() };
-        let resumed = tokio::runtime::Handle::current().block_on(async {
-            tokio::select! {
-                work = admission.admit() => Some(work),
-                () = self.tx.closed() => None,
-            }
-        });
-        let Some(work) = resumed else { return false };
-        self.permits = Some(work);
-        true
-    }
-
-    /// Sends `event` and waits for the connection to resume; `false` once the call is stopped or
-    /// the connection is gone.
-    fn send(&mut self, event: ArchiveStorageDiffEvent) -> bool {
-        drop(self.permits.take());
-        if self.tx.blocking_send(event).is_err() || self.tx.is_closed() {
-            return false;
+fn next_merged_key(
+    state: &RemoteTrie,
+    previous: &RemoteTrie,
+    merged: &mut MergedScan,
+) -> Result<Option<(Vec<u8>, Sides)>, Box<sp_blockchain::Error>> {
+    let next = match (merged.current_key.take(), merged.earlier_key.take()) {
+        (Some(added), Some(deleted)) if added < deleted => {
+            merged.earlier_key = Some(deleted);
+            merged.current_key = merged.current.next_key(state).transpose().map_err(Box::new)?;
+            Some((added, Sides::Current))
         }
-        self.admit()
-    }
+        (Some(added), Some(deleted)) if added > deleted => {
+            merged.current_key = Some(added);
+            merged.earlier_key = merged.earlier.next_key(previous).transpose().map_err(Box::new)?;
+            Some((deleted, Sides::Earlier))
+        }
+        (Some(key), Some(_)) => {
+            merged.current_key = merged.current.next_key(state).transpose().map_err(Box::new)?;
+            merged.earlier_key = merged.earlier.next_key(previous).transpose().map_err(Box::new)?;
+            Some((key, Sides::Both))
+        }
+        (Some(added), None) => {
+            merged.current_key = merged.current.next_key(state).transpose().map_err(Box::new)?;
+            Some((added, Sides::Current))
+        }
+        (None, Some(deleted)) => {
+            merged.earlier_key = merged.earlier.next_key(previous).transpose().map_err(Box::new)?;
+            Some((deleted, Sides::Earlier))
+        }
+        (None, None) => None,
+    };
+    Ok(next)
+}
+
+fn open_iter(
+    state: &RemoteTrie,
+    prefix: &[u8],
+    child: Option<ChildInfo>,
+) -> Result<RemoteStorageIter, Box<sp_blockchain::Error>> {
+    let mut args = IterArgs::default();
+    args.prefix = Some(prefix);
+    args.child_info = child;
+    state.raw_iter(args).map_err(Box::new)
+}
+
+fn compare_states<
+    Value: PartialEq,
+    F: Fn(&RemoteTrie) -> Result<Option<Value>, Box<sp_blockchain::Error>>,
+>(
+    state: &RemoteTrie,
+    previous: &RemoteTrie,
+    tx: &mpsc::Sender<ArchiveStorageDiffEvent>,
+    sides: Sides,
+    read: F,
+) -> Result<DiffCompare<Value>, Box<sp_blockchain::Error>> {
+    let (current, earlier) = match sides {
+        Sides::Current => (read(state)?, None),
+        Sides::Earlier => (None, read(previous)?),
+        Sides::Both => {
+            let current = read(state)?;
+            if tx.is_closed() {
+                return Ok(ControlFlow::Break(()));
+            }
+            (current, read(previous)?)
+        }
+    };
+    let changed = match (current, earlier) {
+        (Some(value), None) => Some((ArchiveStorageDiffOperationType::Added, value)),
+        (None, Some(earlier)) => Some((ArchiveStorageDiffOperationType::Deleted, earlier)),
+        (Some(value), Some(earlier)) if value != earlier => {
+            Some((ArchiveStorageDiffOperationType::Modified, value))
+        }
+        (Some(_), Some(_)) | (None, None) => None,
+    };
+    Ok(ControlFlow::Continue(changed))
 }
 
 /// Whether `header` is on the canonical chain at its own height, cached in `known`.
@@ -1993,6 +2313,24 @@ struct Query {
     hashes: Vec<Vec<u8>>,
 }
 
+const _: () = assert!(size_of::<Query>() <= 128, "Query stays compact inside DiffCursor::tries");
+
+impl Query {
+    fn event(
+        &self,
+        key: &[u8],
+        operation_type: ArchiveStorageDiffOperationType,
+        result: StorageResultType,
+    ) -> ArchiveStorageDiffEvent {
+        ArchiveStorageDiffEvent::StorageDiff(ArchiveStorageDiffResult {
+            key: sc_rpc_spec_v2::hex_string(&key),
+            result,
+            operation_type,
+            child_trie_key: self.child_string.clone(),
+        })
+    }
+}
+
 /// Sorts `prefixes` and drops each one a kept prefix covers; sorted order puts a prefix
 /// before every key it covers.
 fn minimal<Prefix: AsRef<[u8]> + Ord>(mut prefixes: Vec<Prefix>) -> Vec<Prefix> {
@@ -2010,36 +2348,6 @@ fn covers(prefixes: &[Vec<u8>], key: &[u8]) -> bool {
         .is_some_and(|prefix| key.starts_with(prefix))
 }
 
-fn trie_diff(
-    client: &RemoteClient,
-    state: &RemoteTrie,
-    previous: &RemoteTrie,
-    range: &DiffRange,
-    query: &Query,
-    events: &mut Events<'_>,
-) -> Result<bool, Box<sp_blockchain::Error>> {
-    let mut scan = Vec::with_capacity(query.values.len() + query.hashes.len());
-    for prefix in &query.values {
-        scan.push(prefix.as_slice());
-    }
-    for prefix in &query.hashes {
-        scan.push(prefix.as_slice());
-    }
-    let mut diff = TrieDiff { client, state, previous, query, tx: events.tx, events };
-    for prefix in minimal(scan) {
-        let completed = match range.common {
-            Some(common) => {
-                diff.walk_candidates(&range.current, &range.previous, common, prefix)?
-            }
-            None => diff.merged(prefix)?,
-        };
-        if !completed {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Which states may hold the key being diffed.
 #[derive(Clone, Copy)]
 enum Sides {
@@ -2053,216 +2361,6 @@ enum Sides {
 
 /// Result of comparing one storage key across the two diffed states.
 type DiffCompare<Value> = ControlFlow<(), Option<(ArchiveStorageDiffOperationType, Value)>>;
-
-/// One trie's two states and the query that selects its keys.
-struct TrieDiff<'diff, 'events> {
-    client: &'diff RemoteClient,
-    state: &'diff RemoteTrie,
-    previous: &'diff RemoteTrie,
-    query: &'diff Query,
-    /// The diff's channel, whose closing stops the scan.
-    tx: &'diff mpsc::Sender<ArchiveStorageDiffEvent>,
-    events: &'diff mut Events<'events>,
-}
-
-impl TrieDiff<'_, '_> {
-    /// Walks transition candidate keys via `TransitionKeysRequest`; falls back to `merged` when
-    /// transitions do not cover the range.
-    fn walk_candidates(
-        &mut self,
-        current: &H256,
-        previous: &H256,
-        common: u32,
-        prefix: &[u8],
-    ) -> Result<bool, Box<sp_blockchain::Error>> {
-        let boundary = self.client.backend().boundary();
-        let child = self.query.child.as_ref().map(|info| Vec::from(info.storage_key()));
-        let mut after: Option<Vec<u8>> = None;
-        // Bound: each `has_more` page strictly advances `after` until exhausted or receiver closes.
-        loop {
-            if self.tx.is_closed() {
-                return Ok(false);
-            }
-            let Some(reply) = boundary
-                .call(TransitionKeysRequest {
-                    from: *previous,
-                    to: *current,
-                    ancestor: common,
-                    child: child.clone(),
-                    prefix: Vec::from(prefix),
-                    cursor: after.clone(),
-                })
-                .map_err(|error| Box::new(error.into_blockchain_error()))?
-            else {
-                return self.merged(prefix);
-            };
-            let last_key = reply.keys.last().cloned();
-            for key in reply.keys {
-                if !self.emit(&key, Sides::Both)? {
-                    return Ok(false);
-                }
-            }
-            if !reply.has_more {
-                return Ok(true);
-            }
-            match last_key {
-                Some(next) if after.as_ref().is_none_or(|previous_key| next > *previous_key) => {
-                    after = Some(next);
-                }
-                _ => {
-                    return Err(Box::new(
-                        BoundaryError::Frame(FrameError::Malformed).into_blockchain_error(),
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Sends the change of `key`, reading only `sides`; `false` once the channel closes or a send
-    /// fails.
-    fn emit(&mut self, key: &[u8], sides: Sides) -> Result<bool, Box<sp_blockchain::Error>> {
-        let (want_value, want_hash) =
-            (covers(&self.query.values, key), covers(&self.query.hashes, key));
-        if !want_value && !want_hash {
-            return Ok(true);
-        }
-        let child = self.query.child.as_ref();
-        if want_value {
-            let ControlFlow::Continue(changed) =
-                self.compare(sides, |trie| raw_value(trie, key, child))?
-            else {
-                return Ok(false);
-            };
-            let Some((operation, value)) = changed else { return Ok(true) };
-            let result = StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value));
-            return Ok(self.send_result(key, operation, result)
-                && (!want_hash
-                    || self.send_result(
-                        key,
-                        operation,
-                        StorageResultType::Hash(sc_rpc_spec_v2::hex_string(
-                            &BlakeTwo256::hash(&value).as_ref(),
-                        )),
-                    )));
-        }
-        let ControlFlow::Continue(changed) =
-            self.compare(sides, |trie| raw_hash(trie, key, child))?
-        else {
-            return Ok(false);
-        };
-        let Some((operation, hash)) = changed else { return Ok(true) };
-        let result = StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref()));
-        Ok(self.send_result(key, operation, result))
-    }
-
-    /// Compares one raw field across `sides`; `Break(())` on close, `Continue(None)` when
-    /// unchanged, or the operation and value to send.
-    fn compare<
-        Value: PartialEq,
-        F: Fn(&RemoteTrie) -> Result<Option<Value>, Box<sp_blockchain::Error>>,
-    >(
-        &self,
-        sides: Sides,
-        read: F,
-    ) -> Result<DiffCompare<Value>, Box<sp_blockchain::Error>> {
-        let (current, earlier) = match sides {
-            Sides::Current => (read(self.state)?, None),
-            Sides::Earlier => (None, read(self.previous)?),
-            Sides::Both => {
-                let current = read(self.state)?;
-                if self.tx.is_closed() {
-                    return Ok(ControlFlow::Break(()));
-                }
-                (current, read(self.previous)?)
-            }
-        };
-        let changed = match (current, earlier) {
-            (Some(value), None) => Some((ArchiveStorageDiffOperationType::Added, value)),
-            (None, Some(earlier)) => Some((ArchiveStorageDiffOperationType::Deleted, earlier)),
-            (Some(value), Some(earlier)) if value != earlier => {
-                Some((ArchiveStorageDiffOperationType::Modified, value))
-            }
-            (Some(_), Some(_)) | (None, None) => None,
-        };
-        Ok(ControlFlow::Continue(changed))
-    }
-
-    fn send_result(
-        &mut self,
-        key: &[u8],
-        operation: ArchiveStorageDiffOperationType,
-        result: StorageResultType,
-    ) -> bool {
-        let event = ArchiveStorageDiffEvent::StorageDiff(ArchiveStorageDiffResult {
-            key: sc_rpc_spec_v2::hex_string(&key),
-            result,
-            operation_type: operation,
-            child_trie_key: self.query.child_string.clone(),
-        });
-        !self.tx.is_closed() && self.events.send(event)
-    }
-
-    /// The keys under `prefix` merged from both states; `false` once the channel closes or a send
-    /// fails.
-    fn merged(&mut self, prefix: &[u8]) -> Result<bool, Box<sp_blockchain::Error>> {
-        let (mut current, mut earlier) = (
-            keys(self.state, prefix, self.query.child.clone())?,
-            keys(self.previous, prefix, self.query.child.clone())?,
-        );
-        let (mut current_key, mut earlier_key) = (
-            current.next().transpose().map_err(Box::new)?,
-            earlier.next().transpose().map_err(Box::new)?,
-        );
-        // Bound: consume at least one key until both iterators end or the receiver closes.
-        loop {
-            if self.tx.is_closed() {
-                return Ok(false);
-            }
-            let (sides, key) = match (current_key.take(), earlier_key.take()) {
-                (Some(added), Some(deleted)) if added < deleted => {
-                    earlier_key = Some(deleted);
-                    current_key = current.next().transpose().map_err(Box::new)?;
-                    (Sides::Current, added)
-                }
-                (Some(added), Some(deleted)) if added > deleted => {
-                    current_key = Some(added);
-                    earlier_key = earlier.next().transpose().map_err(Box::new)?;
-                    (Sides::Earlier, deleted)
-                }
-                (Some(key), Some(_)) => {
-                    current_key = current.next().transpose().map_err(Box::new)?;
-                    earlier_key = earlier.next().transpose().map_err(Box::new)?;
-                    (Sides::Both, key)
-                }
-                (Some(added), None) => {
-                    current_key = current.next().transpose().map_err(Box::new)?;
-                    (Sides::Current, added)
-                }
-                (None, Some(deleted)) => {
-                    earlier_key = earlier.next().transpose().map_err(Box::new)?;
-                    (Sides::Earlier, deleted)
-                }
-                (None, None) => return Ok(true),
-            };
-            if !self.emit(&key, sides)? {
-                return Ok(false);
-            }
-        }
-    }
-}
-
-/// The keys of `state` under `prefix` in `child`, or the main trie, in key order.
-fn keys(
-    state: &RemoteTrie,
-    prefix: &[u8],
-    child: Option<ChildInfo>,
-) -> Result<impl Iterator<Item = Result<Vec<u8>, sp_blockchain::Error>>, Box<sp_blockchain::Error>>
-{
-    let mut args = IterArgs::default();
-    args.prefix = Some(prefix);
-    args.child_info = child;
-    state.keys(args).map_err(Box::new)
-}
 
 /// The raw value of `key` at `state`, or `None` where the key holds none.
 fn raw_value(
@@ -2373,17 +2471,17 @@ enum ArchiveStorageDiffEvent {
     StorageDiffDone,
 }
 
-impl ArchiveStorageDiffEvent {
-    fn err(error: String) -> Self {
-        Self::StorageDiffError(ArchiveStorageMethodErr { error })
-    }
-}
-
 /// The SDK's `ArchiveStorageMethodErr` (`events.rs:159-165`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchiveStorageMethodErr {
     error: String,
+}
+
+impl ArchiveStorageMethodErr {
+    fn new<E: core::fmt::Display>(error: E) -> Self {
+        Self { error: format!("{error}") }
+    }
 }
 
 /// The SDK's `ArchiveStorageDiffResult` (`events.rs:212-228`).

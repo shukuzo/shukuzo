@@ -158,7 +158,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
                 if let Err(end) = pacing.write(&mut connection.output, &connection.stream) { break end; }
             }
             received = session.receive(&mut connection.read, &connection.stream, &connection.shared.input,
-                endpoint.input_limit(), &pacing.paused, &pacing.data), if !holding => {
+                endpoint.max_body, &pacing.paused, &pacing.data), if !holding => {
                 pacing.heard = tokio::time::Instant::now();
                 if let Some(end) = answered(received, &mut connection.output, &mut session) { break end; }
             }
@@ -485,15 +485,21 @@ impl Session {
     }
 
     /// Stop at the current frame's end, so moving a message never copies another message.
-    fn read_limit(&self, read: &[u8], maximum: usize) -> usize {
-        if self.discard > 0 {
-            return (read.len() + input::READ_BYTES).min(maximum);
+    fn frame_credit(&self, header: &Header, maximum: usize, read: &Buffer) -> (usize, usize) {
+        let length = self.message + header.payload();
+        if length > maximum {
+            // The header alone lets frames refuse the message and discard its payload.
+            let end = self.message + header.size;
+            return (end, 2 * end);
         }
-        let remaining = read.get(self.message..).expect("the message lies in the read buffer");
-        if let Some(header) = Header::parse(remaining) {
-            return (self.message + header.size + header.payload()).min(maximum);
-        }
-        (self.message + Header::needed(remaining)).min(maximum)
+        let end = length + header.size;
+        let credit = if header.fin {
+            end.max(read.bytes().capacity()) + input::websocket_workspace(length)
+        } else {
+            // Only the final fragment can dispatch. Until then cover replacement growth.
+            2 * end
+        };
+        (end, credit)
     }
 
     /// Idle control frames use their retained protocol allocation, so a full input account cannot keep
@@ -511,30 +517,37 @@ impl Session {
         paused: &Cell<bool>,
         data: &Observed,
     ) -> Result<Received, End> {
-        if read.bytes().is_empty() && self.message == 0 && self.discard == 0 {
+        if read.bytes().len() == self.message && self.discard == 0 {
             let received =
                 core::future::poll_fn(|context| self.probe(stream, data, context)).await?;
             if let Received::Control { opcode: _, length: _ } = received {
                 return Ok(received);
             }
-            let Ok(()) = read.admit(root, input::websocket_completion(maximum), paused).await
-            else {
-                return Err(End::Gone);
-            };
             let probed = self
                 .input
                 .bytes
                 .get(..self.probed)
                 .expect("the probed bytes lie in the control input");
-            let Ok(()) = read.append(probed, maximum) else { return Err(End::Gone) };
+            let header = Header::parse(probed).expect("probe completed the data header");
+            let (limit, allowance) = self.frame_credit(&header, maximum, read);
+            let Ok(()) = read.admit(root, allowance, paused).await else { return Err(End::Gone) };
+            let Ok(()) = read.append(probed, limit) else { return Err(End::Gone) };
             self.probed = 0;
             return Ok(Received::Bytes);
         }
-        let limit = self.read_limit(read.bytes(), maximum);
+        let pending = read.bytes().get(self.message..).expect("the message is buffered");
+        let (limit, allowance) = if self.discard > 0 {
+            let limit = self.discard.min(input::READ_BYTES);
+            (limit, 2 * limit)
+        } else if let Some(header) = Header::parse(pending) {
+            self.frame_credit(&header, maximum, read)
+        } else {
+            // An upgrade can leave a partial header, including an empty final continuation.
+            let limit = self.message + Header::needed(pending);
+            (limit, limit + input::websocket_workspace(self.message))
+        };
         match read
-            .receive(stream, limit, root, input::websocket_completion(maximum), paused, |cx| {
-                input::poll_peek(stream, cx)
-            })
+            .receive(stream, limit, root, allowance, paused, |cx| input::poll_peek(stream, cx))
             .await
         {
             Ok(0) | Err(_) => Err(End::Gone),
@@ -727,13 +740,18 @@ fn dispatch<'calls>(
         remove(read.bytes_mut(), 0..length);
         return;
     };
-    if !writer.full() {
-        let inline = calls.inline(shape, body, limiter);
-        if answered_inline(writer, inline) {
-            remove(read.bytes_mut(), 0..length);
-            return;
+    let shape = if writer.full() {
+        shape
+    } else {
+        match calls.inline(shape, body, limiter) {
+            Inline::Answered(answer) => {
+                queue(writer, answer);
+                remove(read.bytes_mut(), 0..length);
+                return;
+            }
+            Inline::Deferred(deferred) => deferred,
         }
-    }
+    };
     let start = length - body.len();
     let work = read.workspace(input::websocket_workspace(length));
     let mut owned = read.message(length);
@@ -833,17 +851,6 @@ fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls, Make: FnOnce() ->
     // allocation failure path and is copied in full, though only its captures are written.
     let future = Box::write(Box::new_uninit(), async move { (call().await, cost) });
     running.get_or_insert_with(FuturesUnordered::new).push(Box::into_pin(future));
-}
-
-/// Queues an answer made in place as a text frame: whether the call was answered.
-fn answered_inline(writer: &mut crate::rpc::server::connection::Output, inline: Inline) -> bool {
-    match inline {
-        Inline::Answered(answer) => {
-            queue(writer, answer);
-            true
-        }
-        Inline::Deferred => false,
-    }
 }
 
 /// Queues a call's answer as a text frame and then honours its completion sender
@@ -1359,14 +1366,14 @@ mod tests {
         let notify = Arc::clone(&filled);
         entries.push((
             "fill",
-            crate::rpc::server::Entry::Point(Arc::new(move |_, output, _| {
+            crate::rpc::server::call::tests::point_entry(move |_, output, _| {
                 output.reserve_exact(FILL_BYTES + 3);
                 output.push(b'"');
                 output.resize(output.len() + FILL_BYTES, b'x');
                 output.push(b'"');
                 notify.notify_one();
                 Ok(())
-            })),
+            }),
         ));
         let (client, stream, peer, _) = connection::tests::fixed_buffers().await;
         let (mut connection, owner) =
@@ -1643,19 +1650,19 @@ mod tests {
             })
             .unwrap();
         let _ = module.register_async_method("later", async |_, _, _| "ok").unwrap();
-        let chunk = Arc::new(|_: Params<'_>, output: &mut Vec<u8>, _: usize| {
+        let chunk = |_: Params<'_>, output: &mut Vec<u8>, _: usize| {
             output.push(b'"');
             output.resize(output.len() + 2 * crate::rpc::answer::SMALL_BYTES, b'a');
             output.push(b'"');
             Ok(())
-        });
+        };
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
                 let (mut client, owner, connection, filled, junk) = stalled_connection(
                     module,
                     vec![
-                        ("chunk", crate::rpc::server::Entry::Point(chunk)),
+                        ("chunk", crate::rpc::server::call::tests::point_entry(chunk)),
                         ("work", crate::rpc::server::Entry::Native(work)),
                     ],
                     Arc::clone(&answers),

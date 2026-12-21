@@ -30,7 +30,8 @@ static ALLOCATOR: Allocator = Allocator;
 
 const ROWS: usize = 4096;
 const WINDOW: u32 = 4096;
-const HTTP2_WINDOW: usize = 65_535;
+const HTTP2_WINDOW: usize = 256 << 10;
+const HTTP2_DEFAULT_WINDOW: usize = 65_535;
 
 #[expect(
     clippy::print_stderr,
@@ -248,7 +249,7 @@ async fn row_count(received: &[u8]) -> usize {
 }
 
 async fn paced(socket: &mut TcpStream) -> Vec<u8> {
-    let window = HTTP2_WINDOW;
+    let window = HTTP2_DEFAULT_WINDOW;
     let update = u32::try_from(window).unwrap().to_be_bytes();
     let mut interval = tokio::time::interval(sockets::KEEPALIVE_TIMEOUT / 2);
     let _ = interval.tick().await;
@@ -534,7 +535,7 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     // Part 1: end-of-stream on DoGet and admission error release the grant before replying.
     let (server, supervisor, loopback, pool, started) =
         server_with_budget(Arc::clone(&store), budget, None).await;
-    let idle_free = started.pool - 2 * (started.image / 512);
+    let idle_free = started.pool - 2 * shukuzo_workers::pool::charge(started.image).unwrap();
     let info = server
         .get_flight_info(tonic::Request::new(sql_descriptor(stream_sql)))
         .await
@@ -599,7 +600,7 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     let loader =
         flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
     let (started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
-    let cancel_idle_free = started.pool - 2 * (started.image / 512);
+    let cancel_idle_free = started.pool - 2 * shukuzo_workers::pool::charge(started.image).unwrap();
     let supervisor_task = tokio::spawn(async move {
         let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
     });

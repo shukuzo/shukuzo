@@ -45,6 +45,7 @@ const ID_LENGTH: usize = size_of::<u128>();
 pub(crate) const SUBSCRIPTION_ID_BYTES: usize = 2 + 2 * ID_LENGTH;
 /// One node's JSON-RPC input allowance for transport and request-local Ethereum overrides.
 const INPUT_BYTES: usize = 512 << 20;
+const ACCEPT_BACKLOG: usize = 1024;
 /// One node's JSON-RPC answer allowance, independent of request input and socket counts.
 const ANSWER_BYTES: usize = 1 << 30;
 
@@ -130,19 +131,12 @@ fn observe_subscription(calls: &call::Calls) {
     }
 }
 
-/// A point read: it parses its params and writes its JSON result to the output up to the
-/// buffer length limit, or refuses the call with an error.
-pub(crate) type Point = Arc<
-    dyn Fn(jsonrpsee::types::Params<'_>, &mut Vec<u8>, usize) -> Result<(), crate::rpc::RpcError>
-        + Send
-        + Sync,
->;
+pub(crate) type CachedPoint = Arc<crate::rpc::point::Point>;
 
 /// A method the node answers below the method table.
 pub(crate) enum Entry {
-    /// One lookup, answered where the call arrives; a list of block numbers runs on the blocking
-    /// pool.
-    Point(Point),
+    /// Cache-backed point lookup: inline on hit, asynchronously deferred via single-flight on miss.
+    CachedPoint(CachedPoint),
     /// A key enumeration, written on the blocking pool through the answer budget.
     Native(Arc<crate::rpc::answer::Producer>),
 }
@@ -156,6 +150,7 @@ impl Endpoint {
         config: &RpcConfiguration,
         address: &SocketAddr,
         sockets: crate::sockets::Sockets,
+        hasher: shukuzo_store::SeedableRandomState,
     ) -> Result<Arc<Self>, BoxError> {
         let cors = match &config.cors {
             Some(origins) => Cors::Listed(
@@ -177,7 +172,7 @@ impl Endpoint {
             max_subscriptions: config.max_subs_per_conn,
             message_buffer: widen(config.message_buffer_capacity),
             sockets,
-            idle: idle::Idle::default(),
+            idle: idle::Idle::new(hasher),
             rate_limit: config.rate_limit,
             trust_proxy_headers: config.rate_limit_trust_proxy_headers,
             whitelist: config.rate_limit_whitelisted_ips.clone(),
@@ -423,9 +418,11 @@ pub struct ServingConfiguration {
     pub warp_sync_checkpoint_rpc: bool,
     /// Method names answered directly by N's service table and forwarded by S.
     pub service_methods: Vec<String>,
-    /// Maximum concurrent off-chain runtime calls (`S` runs no block import, so all configured
-    /// runtime instances are available to off-chain RPC calls).
+    /// Maximum concurrent off-chain runtime calls allowed in the serving child, bounded by the
+    /// serving stack budget.
     pub offchain_runtime_slots: NonZeroU32,
+    /// Resolved memory limit shared with the SQL workers.
+    pub query_memory: usize,
     /// Per-process seed obfuscating Ethereum filter identifiers.
     pub filter_seed: [u64; 2],
     /// Per-process seed for the memo hash table.
@@ -444,6 +441,7 @@ impl ServingConfiguration {
         run: &crate::cli::Run,
         log: &crate::cli::Log,
         store: &shukuzo_store::Store,
+        query_memory: usize,
         filter_seed: [u64; 2],
         hasher_seed: u64,
     ) -> Result<Self, BoxError> {
@@ -467,6 +465,7 @@ impl ServingConfiguration {
             warp_sync_checkpoint_rpc: run.warp_sync_checkpoint_rpc.is_some(),
             service_methods: Vec::new(),
             offchain_runtime_slots,
+            query_memory,
             filter_seed,
             hasher_seed,
             log_directives,
@@ -477,6 +476,18 @@ impl ServingConfiguration {
     /// Decodes the node's bootstrap serving configuration inside the serving child.
     pub fn decode(bytes: &[u8]) -> Result<Self, BoxError> {
         Ok(serde_json::from_slice(bytes)?)
+    }
+
+    /// Retained runtime call results may use an eighth of the query budget.
+    #[must_use]
+    pub fn call_memo_bytes(&self) -> usize {
+        (self.query_memory / 8).clamp(64 << 20, 2 << 30)
+    }
+
+    /// Serving-side read cache may use a sixteenth of the query budget.
+    #[must_use]
+    pub fn read_cache_bytes(&self) -> usize {
+        (self.query_memory / 16).clamp(16 << 20, 512 << 20)
     }
 
     /// Serializes the serving child's bootstrap payload.
@@ -587,7 +598,7 @@ pub fn start_serving(
     first_request: Duration,
 ) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
     let Bound { width, addresses, listeners, config, input } = bound;
-    let (mut module, entries) = rpc.into_parts();
+    let (mut module, entries, hasher) = rpc.into_parts();
     let maximum = widen(config.max_request_size) * widen(MEGABYTE) + framing::HEAD_BYTES;
     if input::websocket_completion(maximum) > INPUT_BYTES {
         // plainstyle-allow(io-error-constructor): a configuration variant would change the boxed `InvalidInput`.
@@ -628,7 +639,7 @@ pub fn start_serving(
     });
     let (stop, stopping) = watch::channel(false);
     let maximum_connections = widen(config.max_connections);
-    let threads = spawn_threads(width, listeners.len() * maximum_connections, &shared, &stopping)?;
+    let threads = spawn_threads(width, &shared, &stopping)?;
     let (failed_tx, failed_rx) = mpsc::channel(listeners.len());
     let server = Server { addresses, stop: Stopped(Arc::new(stop)), methods };
     // reason: each address came from the listener at the same index.
@@ -637,6 +648,7 @@ pub fn start_serving(
             &config,
             address,
             crate::sockets::Sockets::new(maximum_connections, first_request),
+            hasher,
         )?;
         serve_endpoint(
             &shared,
@@ -692,13 +704,12 @@ fn answer_slots(config: &RpcConfiguration) -> Result<NonZero<usize>, BoxError> {
 /// Starts the serving threads, each with the connections it is handed over a channel.
 fn spawn_threads(
     width: NonZero<usize>,
-    backlog: usize,
     shared: &Arc<Shared>,
     stopping: &watch::Receiver<bool>,
 ) -> Result<Arc<[Thread]>, BoxError> {
     let mut threads = Vec::with_capacity(width.get());
     for index in 0..width.get() {
-        let (sender, receiver) = mpsc::channel(backlog.max(1));
+        let (sender, receiver) = mpsc::channel(ACCEPT_BACKLOG);
         #[expect(clippy::disallowed_types, reason = "the count that `Thread::open` declares")]
         let open = Arc::new(AtomicUsize::new(0));
         threads.push(Thread { sender, open: Arc::clone(&open) });

@@ -16,7 +16,7 @@ use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::{Justification, Justifications, OpaqueExtrinsic};
 use sp_state_machine::{
-    Backend as _, BackendTransaction, ChildStorageCollection, IndexOperation, StorageCollection,
+    BackendTransaction, ChildStorageCollection, IndexOperation, StorageCollection,
 };
 use sp_storage::{StateVersion, Storage};
 
@@ -463,6 +463,20 @@ struct Resolved {
     chain: Vec<Arc<Imported>>,
 }
 
+/// Captured publication, lease, and branch for reading missed keys in one batch.
+struct ValueSource {
+    published: Arc<Committed>,
+    number: u32,
+    lease: Lease,
+    branch: Arc<crate::state::held::Branch>,
+}
+
+/// Output slots filled from the value cache and held branch, plus indices still needing storage.
+struct CollectedValues {
+    output: Vec<Option<Vec<u8>>>,
+    missed: Vec<usize>,
+}
+
 /// The number of the head when it is `hash`.
 fn head_number(published: &Committed, hash: &H256) -> Option<u32> {
     published.published.committed.filter(|head| head.hash() == *hash).map(|head| head.number())
@@ -548,39 +562,63 @@ impl Store {
     }
 
     /// `key`'s top-level value in the state after block `hash`, as `Client::storage` answers it
-    /// (`substrate/client/service/src/client/client.rs:1448-1458`): a finalized block's value is
-    /// read as its state reads it (`FlatStorage::with_storage`), through the value cache and the flat
-    /// state, with a lease on the sources and no `BlockTrie` constructed. An unfinalized block's
-    /// value comes from its state.
+    /// (`substrate/client/service/src/client/client.rs:1448-1458`): finalized and unfinalized
+    /// blocks are read directly through the value cache, held branch, and flat or historical
+    /// storage without constructing a `BlockTrie`.
     pub fn value(&self, hash: &H256, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut values = self.values(
+            hash,
+            None,
+            core::slice::from_ref(&key),
+            &mut shukuzo_core::memory::Charge::default(),
+        )?;
+        Ok(match values.pop() {
+            Some(value) => value,
+            None => None,
+        })
+    }
+
+    /// Reads `keys` in order from the main trie (`child == None`) or from `child` in the state
+    /// after block `hash`, capturing the publication and held branch once for the batch without
+    /// constructing a `BlockTrie`. Returned values and temporary file workspaces are charged
+    /// against `charge`.
+    pub fn values<K: AsRef<[u8]>>(
+        &self,
+        hash: &H256,
+        child: Option<&sp_storage::ChildInfo>,
+        keys: &[K],
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         let fast_head = head_number(&self.core.published.load(), hash);
-        if let Some(head) = fast_head {
-            return self.head_value(hash, key, head);
-        }
-        let resolved = self.resolve(hash)?;
-        if !resolved.chain.is_empty() {
-            self.core.report(&crate::sync::Event::StateAt(*hash));
-            let state = self.resolved_state(resolved, hash).map_err(sp_blockchain::Error::from)?;
-            if let Some(state) = state {
-                return state.storage(key);
+        let (source, mut collected, _read_guard) = if let Some(head) = fast_head {
+            // A hit at the immutable finalized head needs no lease.
+            let timer = self.metrics.as_ref().map(|metrics| metrics.head.start_timer());
+            let collected = self.collect_cached_and_branch(hash, child, keys, None, charge)?;
+            if collected.missed.is_empty() {
+                return Ok(collected.output);
             }
-            return Err(StoreError::from(self.absent(hash)));
-        }
-        let Resolved { lease, number, published, chain: _ } = resolved;
-        let (number, reads) = match head_number(&published, hash) {
-            Some(head) => (head, self.metrics.as_ref().map(|metrics| &metrics.head)),
-            None => {
-                let Some(number) = Self::kept(&published, hash, number)? else {
-                    return Err(StoreError::from(self.absent(hash)));
-                };
-                (number, self.metrics.as_ref().map(|metrics| &metrics.historical))
+            let lease = self.core.lease(head);
+            let published = self.core.published.load_full();
+            if head_number(&published, hash).is_none()
+                && Self::kept(&published, hash, Some(head))?.is_none()
+            {
+                return Err(StoreError::from(self.absent(hash)));
             }
+            let branch = Arc::clone(published.branch_at(head));
+            (ValueSource { published, number: head, lease, branch }, collected, timer)
+        } else {
+            let (mut source, reads) = self.resolve_values(hash)?;
+            let timer = reads.map(substrate_prometheus_endpoint::Histogram::start_timer);
+            let collected =
+                self.collect_cached_and_branch(hash, child, keys, Some(&source.branch), charge)?;
+            // The captured branch already covers every write above the drained base.
+            source.branch = Arc::clone(source.published.published.held.drained());
+            (source, collected, timer)
         };
-        let _read_guard = reads.map(substrate_prometheus_endpoint::Histogram::start_timer);
-        if let Some(outcome) = self.core.values.get(&hash.0, None, key) {
-            return Ok(outcome.map(|value| value.bytes));
+        if !collected.missed.is_empty() {
+            self.read_missed(source, hash, child, keys, charge, &mut collected)?;
         }
-        self.read_flat_value(hash, key, &published, number, lease)
+        Ok(collected.output)
     }
 
     /// Reloads authenticated block changes in import order without executing trie updates.
@@ -856,6 +894,12 @@ impl Store {
     }
 
     fn resolve(&self, hash: &H256) -> Result<Resolved, StoreError> {
+        if self.tree.read().get(hash).is_some() {
+            let resolved = self.resolve_held(hash, self.head_lease());
+            if !resolved.chain.is_empty() {
+                return Ok(resolved);
+            }
+        }
         let (lease, number) = self.lease_of(hash)?;
         // A known finalized block cannot move back into the tree.
         if number.is_some() {
@@ -1009,58 +1053,162 @@ impl Store {
         )
     }
 
-    /// A cached value at the observed head needs no file lease: finalized state is immutable
-    /// and a hit owns its bytes. A miss takes its lease before capturing the sources it reads.
-    fn head_value(
+    /// A displaced pinned branch needs a lease at its historical parent before we
+    /// capture the publication and held chain together again.
+    fn resolve_values(
         &self,
         hash: &H256,
-        key: &[u8],
-        head: u32,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let _read_guard = self.metrics.as_ref().map(|metrics| metrics.head.start_timer());
-        if let Some(outcome) = self.core.values.get(&hash.0, None, key) {
-            return Ok(outcome.map(|value| value.bytes));
-        }
-        let lease = self.core.lease(head);
-        let published = self.core.published.load_full();
-        let number = match head_number(&published, hash) {
-            Some(number) => number,
+    ) -> Result<(ValueSource, Option<&substrate_prometheus_endpoint::Histogram>), StoreError> {
+        let mut resolved = self.resolve(hash)?;
+        let base = match resolved.chain.first() {
+            Some(first) => first.header.parent_hash,
+            None => *hash,
+        };
+        let (number, reads) = match head_number(&resolved.published, &base) {
+            Some(head) => (head, self.metrics.as_ref().map(|metrics| &metrics.head)),
             None => {
-                let Some(number) = Self::kept(&published, hash, Some(head))? else {
+                if !resolved.chain.is_empty() {
+                    drop(resolved);
+                    let (lease, number) = self.lease_of(&base)?;
+                    resolved = self.resolve_held(hash, lease);
+                    if resolved.chain.is_empty() {
+                        return Err(StoreError::from(self.absent(hash)));
+                    }
+                    resolved.number = number;
+                }
+                let Some(number) = Self::kept(&resolved.published, &base, resolved.number)? else {
                     return Err(StoreError::from(self.absent(hash)));
                 };
-                number
+                (number, self.metrics.as_ref().map(|metrics| &metrics.historical))
             }
         };
-        self.read_flat_value(hash, key, &published, number, lease)
+        let Resolved { lease, number: _, published, chain } = resolved;
+        if chain.iter().any(|block| block.state.is_none()) {
+            return Err(StoreError::from(self.absent(hash)));
+        }
+        let branch = match chain.last() {
+            Some(top) => {
+                let Some(branch) = published.published.held.branch(&top.key()) else {
+                    return Err(StoreError::from(self.absent(hash)));
+                };
+                branch
+            }
+            None => published.branch_at(number),
+        };
+        let branch = Arc::clone(branch);
+        Ok((ValueSource { published, number, lease, branch }, reads))
     }
 
-    fn read_flat_value(
+    /// Satisfies each key in `keys` from the value cache and, when provided, `branch`, returning
+    /// the output slots and the indices that still need a flat or historical storage read.
+    fn collect_cached_and_branch<K: AsRef<[u8]>>(
         &self,
         block: &H256,
+        child: Option<&sp_storage::ChildInfo>,
+        keys: &[K],
+        branch: Option<&crate::state::held::Branch>,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<CollectedValues, StoreError> {
+        let slots_bytes =
+            keys.len().checked_mul(size_of::<Option<Vec<u8>>>()).ok_or(StoreError::SizeOverflow)?;
+        charge.grow(slots_bytes)?;
+        let mut output = vec![None; keys.len()];
+        let mut missed = Vec::new();
+        let child_key = child.map(sp_storage::ChildInfo::storage_key);
+        let trie = crate::state::held::Trie::of(child_key);
+        for (index, key) in keys.iter().enumerate() {
+            let key = key.as_ref();
+            if let Some(found) =
+                self.cached_or_branch(block, child_key, trie, key, branch, charge)?
+            {
+                if let Some(slot) = output.get_mut(index) {
+                    *slot = found;
+                }
+            } else {
+                missed.push(index);
+            }
+        }
+        Ok(CollectedValues { output, missed })
+    }
+
+    /// Looks up one key in the value cache and, on miss, in `branch` (populating the value cache).
+    #[expect(
+        clippy::option_option,
+        reason = "outer Option distinguishes a cache/branch hit from a miss; inner Option is storage presence"
+    )]
+    fn cached_or_branch(
+        &self,
+        block: &H256,
+        child_key: Option<&[u8]>,
+        trie: crate::state::held::Trie<'_>,
         key: &[u8],
-        published: &Arc<Committed>,
-        number: u32,
-        lease: Lease,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+        branch: Option<&crate::state::held::Branch>,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Option<Option<Vec<u8>>>, StoreError> {
+        let cached: Option<Result<Option<Vec<u8>>, StoreError>> =
+            self.core.values.with(&block.0, child_key, key, &mut |outcome| {
+                let Some(value) = outcome else { return Ok(None) };
+                charge.grow(value.bytes.len())?;
+                Ok(Some(Vec::from(value.bytes)))
+            });
+        if let Some(value) = cached {
+            return Ok(Some(value?));
+        }
+        let Some(branch) = branch else { return Ok(None) };
+        let Some(place) = branch.get(trie, key) else { return Ok(None) };
+        let outcome = crate::generation::value(branch.changes(place), place.item());
+        self.core.values.insert(&block.0, child_key, key, outcome.as_ref());
+        let Some(value) = outcome else { return Ok(Some(None)) };
+        charge.grow(value.bytes.len())?;
+        Ok(Some(Some(Vec::from(value.bytes))))
+    }
+
+    /// Opens one leased publication for `source` and reads all `missed` key positions in one pass.
+    fn read_missed<K: AsRef<[u8]>>(
+        &self,
+        source: ValueSource,
+        block: &H256,
+        child: Option<&sp_storage::ChildInfo>,
+        keys: &[K],
+        charge: &mut shukuzo_core::memory::Charge,
+        collected: &mut CollectedValues,
+    ) -> Result<(), StoreError> {
+        let ValueSource { published, number, lease, branch } = source;
         let publication = crate::state::kept::Publication::held(
             &self.core,
-            Arc::clone(published),
+            published,
             Some(crate::store::Hold::Read(lease)),
             number,
         )?;
-        crate::state::kept::value(
-            &publication,
-            &self.chain.genesis_hash(),
-            number,
-            &crate::state::kept::Target { child: None, key },
-            &mut shukuzo_core::memory::Charge::default(),
-            &mut |outcome| {
-                let cached = outcome.as_ref().map(StorageBytes::as_slice);
-                self.core.values.insert(&block.0, None, key, cached.as_ref());
-                Ok(outcome.map(|value| value.bytes.into_owned()))
-            },
-        )
+        let layers = crate::state::kept::Layers { block: number, branch: &branch };
+        let child_key = child.map(sp_storage::ChildInfo::storage_key);
+        let genesis = self.chain.genesis_hash();
+        for &index in &collected.missed {
+            let key = keys.get(index).expect("missed index lies within keys").as_ref();
+            let mut workspace = charge.split(0);
+            let value = crate::state::kept::value_of(
+                &publication,
+                &genesis,
+                layers,
+                &crate::state::kept::Target { child, key },
+                &mut workspace,
+                &mut |outcome| {
+                    let cached = outcome.as_ref().map(StorageBytes::as_slice);
+                    self.core.values.insert(&block.0, child_key, key, cached.as_ref());
+                    match outcome {
+                        Some(value) => {
+                            charge.grow(value.bytes.len())?;
+                            Ok(Some(value.bytes.into_owned()))
+                        }
+                        None => Ok(None),
+                    }
+                },
+            )?;
+            if let Some(slot) = collected.output.get_mut(index) {
+                *slot = value;
+            }
+        }
+        Ok(())
     }
 
     /// Whether `state_of(hash)` constructs a state: unfinalized blocks need their changes and a
@@ -2008,6 +2156,7 @@ pub(crate) mod tests {
     use sc_consensus_grandpa::AuthoritySetHardFork;
     use shukuzo_core::merkle::Entry;
     use shukuzo_test_support::justification;
+    use sp_state_machine::Backend as _;
     // claim(imports): the file's own import of this module does not carry the trait, which only the tests use.
     use sp_core::Pair as _;
     // claim(imports): the file's own import of this module does not carry the trait, which only the tests use.
@@ -6655,5 +6804,263 @@ pub(crate) mod tests {
 
         assert_eq!(*on_wake.best.lock(), [header.hash()]);
         assert!(matches!(changed.as_mut().poll(&mut context), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn unfinalized_value_and_values_match_state_at_across_overwrites_deletes_children_and_forks() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let child_key = b"child-alpha".to_vec();
+        let child = ChildInfo::new_default(&child_key);
+
+        let import_block = |parent: &Header,
+                            main: StorageCollection,
+                            children: ChildStorageCollection,
+                            leaf: NewBlockState| {
+            let header = child_header(&store, parent, &main, &children, &[]);
+            let mut op = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut op, header.parent_hash).unwrap();
+            update_storage(&mut op, main, children, StateVersion::V1).unwrap();
+            op.set_block_data(header.clone(), Some(Vec::new()), None, None, leaf).unwrap();
+            store.commit_operation(op).unwrap();
+            header
+        };
+
+        let base = import_block(
+            &chain.headers[0],
+            vec![
+                (b"untouched".to_vec(), Some(b"committed-untouched".to_vec())),
+                (b"overwrite".to_vec(), Some(b"committed-v0".to_vec())),
+                (b"delete".to_vec(), Some(b"committed-to-delete".to_vec())),
+                (b"fork".to_vec(), Some(b"committed-fork".to_vec())),
+            ],
+            vec![(
+                child_key.clone(),
+                vec![
+                    (b"c-untouched".to_vec(), Some(b"child-v0".to_vec())),
+                    (b"c-overwrite".to_vec(), Some(b"child-old".to_vec())),
+                    (b"c-delete".to_vec(), Some(b"child-gone".to_vec())),
+                ],
+            )],
+            NewBlockState::Best,
+        );
+        finalize(&store, &[&base], chain.justify(&base), Vec::new()).unwrap();
+
+        let u1 = import_block(
+            &base,
+            vec![
+                (b"overwrite".to_vec(), Some(b"u1-v1".to_vec())),
+                (b"u1-only".to_vec(), Some(vec![7; 48])),
+                (b"fork".to_vec(), Some(b"fork-a-v1".to_vec())),
+            ],
+            vec![(
+                child_key.clone(),
+                vec![
+                    (b"c-overwrite".to_vec(), Some(b"child-u1".to_vec())),
+                    (b"c-u1".to_vec(), Some(vec![9; 40])),
+                ],
+            )],
+            NewBlockState::Best,
+        );
+
+        let u2 = import_block(
+            &u1,
+            vec![
+                (b"overwrite".to_vec(), Some(b"u2-v2".to_vec())),
+                (b"delete".to_vec(), None),
+                (b"u2-only".to_vec(), Some(b"fresh".to_vec())),
+            ],
+            vec![(
+                child_key.clone(),
+                vec![
+                    (b"c-overwrite".to_vec(), Some(b"child-u2".to_vec())),
+                    (b"c-delete".to_vec(), None),
+                ],
+            )],
+            NewBlockState::Best,
+        );
+
+        let fork_b = import_block(
+            &base,
+            vec![
+                (b"fork".to_vec(), Some(b"fork-b-v1".to_vec())),
+                (b"overwrite".to_vec(), Some(b"fork-b-overwrite".to_vec())),
+            ],
+            Vec::new(),
+            NewBlockState::Normal,
+        );
+
+        let top_keys: [&[u8]; 7] =
+            [b"untouched", b"overwrite", b"delete", b"u1-only", b"u2-only", b"fork", b"absent"];
+        let child_keys: [&[u8]; 5] =
+            [b"c-untouched", b"c-overwrite", b"c-delete", b"c-u1", b"c-absent"];
+
+        let assert_block_matches = |hash: H256| {
+            for cold in [true, false] {
+                if cold {
+                    store.core.values.clear();
+                }
+                let batch_top = store
+                    .values(&hash, None, &top_keys, &mut shukuzo_core::memory::Charge::default())
+                    .unwrap();
+                let batch_child = store
+                    .values(
+                        &hash,
+                        Some(&child),
+                        &child_keys,
+                        &mut shukuzo_core::memory::Charge::default(),
+                    )
+                    .unwrap();
+                for (key, expected) in top_keys.iter().zip(&batch_top) {
+                    assert_eq!(
+                        store
+                            .core
+                            .values
+                            .get(&hash.0, None, key)
+                            .map(|val| val.map(|entry| entry.bytes)),
+                        Some(expected.clone()),
+                        "Store::values must populate value cache for {key:?}"
+                    );
+                }
+                let single_top: Vec<_> =
+                    top_keys.iter().map(|key| store.value(&hash, key).unwrap()).collect();
+                assert_eq!(single_top, batch_top);
+                let state = Backend::state_at(&*store, hash, TrieCacheContext::Untrusted).unwrap();
+                let expected_top: Vec<_> =
+                    top_keys.iter().map(|key| state.storage(key).unwrap()).collect();
+                let expected_child: Vec<_> = child_keys
+                    .iter()
+                    .map(|key| state.child_storage(&child, key).unwrap())
+                    .collect();
+                assert_eq!(batch_top, expected_top, "cold={cold} hash={hash:?}");
+                assert_eq!(batch_child, expected_child, "cold={cold} hash={hash:?}");
+            }
+        };
+
+        for hash in [base.hash(), u1.hash(), u2.hash(), fork_b.hash()] {
+            assert_block_matches(hash);
+        }
+
+        // Reorg best head onto fork_b and verify value cache retargets cleanly.
+        let fork_b2 = import_block(
+            &fork_b,
+            vec![(b"fork".to_vec(), Some(b"fork-b-v2".to_vec()))],
+            Vec::new(),
+            NewBlockState::Best,
+        );
+        assert_eq!(store.info().best_hash, fork_b2.hash());
+        assert_block_matches(fork_b2.hash());
+        assert_block_matches(u2.hash());
+
+        // Pin u2, finalize fork_b -> fork_b2 so u2 becomes a displaced pinned fork over historical base.
+        store.pin_block(u2.hash()).unwrap();
+        finalize(&store, &[&fork_b, &fork_b2], chain.justify(&fork_b2), Vec::new()).unwrap();
+        assert_block_matches(u2.hash());
+        store.unpin_block(u2.hash());
+
+        // Empty batch succeeds on live block and fails on unknown / displaced unpinned block.
+        let empty: [&[u8]; 0] = [];
+        assert_eq!(
+            store
+                .values(
+                    &fork_b2.hash(),
+                    None,
+                    &empty,
+                    &mut shukuzo_core::memory::Charge::default(),
+                )
+                .unwrap(),
+            Vec::<Option<Vec<u8>>>::new()
+        );
+        let _ = store.value(&u2.hash(), b"overwrite").unwrap_err();
+        let _ = store.value(&H256::repeat_byte(0xFE), b"overwrite").unwrap_err();
+
+        // Stateless unfinalized block returns missing-state error matching state_at.
+        let stateless = Header {
+            parent_hash: fork_b2.hash(),
+            number: fork_b2.number + 1,
+            state_root: fork_b2.state_root,
+            extrinsics_root: fork_b2.extrinsics_root,
+            digest: Default::default(),
+        };
+        let mut op = store.begin_operation().unwrap();
+        op.set_block_data(stateless.clone(), None, None, None, NewBlockState::Normal).unwrap();
+        store.commit_operation(op).unwrap();
+        let _ = store.value(&stateless.hash(), b"overwrite").unwrap_err();
+        let _ =
+            Backend::state_at(&*store, stateless.hash(), TrieCacheContext::Untrusted).unwrap_err();
+
+        // Charge limit rejects oversized batch before allocating unbounded memory.
+        let tight = Arc::new(shukuzo_core::memory::Budget::try_new(64).unwrap());
+        let mut charge = tight.charge(0).unwrap();
+        let error = store.values(&fork_b2.hash(), None, &top_keys, &mut charge).unwrap_err();
+        assert!(matches!(error, StoreError::InsufficientMemory));
+    }
+
+    #[test]
+    fn state_observer_tracks_commit_finalize_and_revert_synchronously() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let base = &chain.headers[0];
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let observed = Arc::clone(&observed);
+            store.attach_state_observer(Arc::new(move |info, floor| {
+                observed.lock().push((
+                    info.best_hash,
+                    info.best_number,
+                    info.finalized_hash,
+                    info.finalized_number,
+                    info.finalized_state.is_some(),
+                    floor,
+                ));
+            }));
+        }
+        assert_eq!(
+            observed.lock().last().copied(),
+            Some((base.hash(), base.number, base.hash(), base.number, true, Some(base.number)))
+        );
+
+        let (u1, w1) = chain.child(&store, base, (b"k", vec![1]), &[]);
+        import(&store, &u1, w1, Vec::new(), NewBlockState::Best).unwrap();
+        assert_eq!(
+            observed.lock().last().copied(),
+            Some((u1.hash(), u1.number, base.hash(), base.number, true, Some(base.number)))
+        );
+
+        let (u2, w2) = chain.child(&store, &u1, (b"k", vec![2]), &[]);
+        import(&store, &u2, w2, Vec::new(), NewBlockState::Best).unwrap();
+        assert_eq!(
+            observed.lock().last().copied(),
+            Some((u2.hash(), u2.number, base.hash(), base.number, true, Some(base.number)))
+        );
+
+        assert_eq!(store.revert(1, false).unwrap().0, 1);
+        assert_eq!(
+            observed.lock().last().copied(),
+            Some((u1.hash(), u1.number, base.hash(), base.number, true, Some(base.number)))
+        );
+
+        finalize(&store, &[&u1], chain.justify(&u1), Vec::new()).unwrap();
+        assert_eq!(
+            observed.lock().last().copied(),
+            Some((u1.hash(), u1.number, u1.hash(), u1.number, true, Some(base.number)))
+        );
+
+        let before_flush = observed.lock().len();
+        let lowered = base.number - 1;
+        let write = store.core.db.begin_write().unwrap();
+        let _ = write
+            .open_table(crate::store::METADATA)
+            .unwrap()
+            .insert(crate::store::COMPLETE, lowered)
+            .unwrap();
+        store.commit_flushed(write, store.core.facts()).unwrap();
+        assert_eq!(observed.lock().len(), before_flush + 1);
+        assert_eq!(
+            observed.lock().last().copied(),
+            Some((u1.hash(), u1.number, u1.hash(), u1.number, true, Some(lowered)))
+        );
     }
 }

@@ -310,7 +310,7 @@ fn read_sample(name: &str) -> &'static [&'static str] {
         "password" => &["secret"],
         "port" | "prometheus-port" | "rpc-port" => &["9944"],
         "rpc-cors" => &["all"],
-        "rpc-max-connections" => &["250"],
+        "rpc-max-connections" | "rpc-max-subscriptions-per-connection" => &["250"],
         "rpc-methods" => &["safe"],
         "rpc-rate-limit" => &["10"],
         "rpc-rate-limit-whitelisted-ips" => &["10.0.0.0/8", "192.168.0.0/16"],

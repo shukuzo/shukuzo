@@ -41,6 +41,8 @@ fn initial_snapshot_flags() {
     assert!(!initial.is_major_syncing());
     assert!(!initial.has_finalized_state());
     assert!(!initial.is_listening());
+    assert!(!initial.has_state_floor());
+    assert_eq!(initial.first_kept_state(), None);
     assert_eq!(initial.pool_maintained(), None);
     assert_eq!(initial.block_gap(), None);
 }
@@ -52,9 +54,9 @@ fn round_trip_and_flags() {
     assert_eq!(reader.snapshot(), initial);
     assert!(!reader.snapshot().is_babe());
 
-    // Transition Aura -> BABE dynamically with block gap and explicit chain_seq.
-    writer.publish_chain(&shared_page::ChainUpdate {
-        seq: 1,
+    // Publish synchronous store state (including a block gap and state floor) and Aura -> BABE
+    // chain-event metadata independently without either path clobbering the other.
+    writer.publish_store_state(&shared_page::StoreStateUpdate {
         best_hash: pattern_hash(2),
         best_number: 42,
         finalized_hash: pattern_hash(3),
@@ -62,8 +64,9 @@ fn round_trip_and_flags() {
         number_leaves: 3,
         block_gap: Some((10, 20)),
         has_finalized_state: true,
-        is_babe: true,
+        first_kept_state: Some(8),
     });
+    writer.publish_chain_event(shared_page::ChainEventUpdate { seq: 1, is_babe: true });
     writer.publish_pool(&shared_page::PoolUpdate {
         seq: 7,
         status_seq: 11,
@@ -103,7 +106,50 @@ fn round_trip_and_flags() {
     assert!(got.is_major_syncing());
     assert!(got.has_finalized_state());
     assert!(got.is_listening());
+    assert!(got.has_state_floor());
+    assert_eq!(got.first_kept_state(), Some(8));
     assert_eq!(writer.snapshot(), got);
+
+    // Closing a block gap and raising first_kept_state via publish_store_state updates the page
+    // immediately without any import/finality event (`chain_seq` stays unchanged) and wakes readers.
+    reader.drain_wakeup().unwrap();
+    let closed_gap = shared_page::StoreStateUpdate {
+        best_hash: pattern_hash(4),
+        best_number: 45,
+        finalized_hash: pattern_hash(5),
+        finalized_number: 44,
+        number_leaves: 2,
+        block_gap: None,
+        has_finalized_state: true,
+        first_kept_state: Some(12),
+    };
+    writer.publish_store_state(&closed_gap);
+    let mut counter = [0_u8; 8];
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap(), 8);
+    assert_ne!(counter, [0_u8; 8], "changed store state must wake readers");
+    let after_gap_close = reader.snapshot();
+    assert_eq!(after_gap_close.chain_seq, 1);
+    assert_eq!(after_gap_close.block_gap(), None);
+    assert_eq!(after_gap_close.first_kept_state(), Some(12));
+
+    // A duplicate publish_store_state must not emit a spurious wakeup.
+    writer.publish_store_state(&closed_gap);
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap_err(), Errno::AGAIN);
+
+    writer.publish_chain_event(shared_page::ChainEventUpdate { seq: 2, is_babe: false });
+    let synced = reader.snapshot();
+    assert_eq!(synced.chain_seq, 2);
+    assert_eq!(synced.best_hash, pattern_hash(4));
+    assert_eq!(synced.best_number, 45);
+    assert_eq!(synced.finalized_hash, pattern_hash(5));
+    assert_eq!(synced.finalized_number, 44);
+    assert_eq!(synced.number_leaves, 2);
+    assert!(synced.has_finalized_state());
+    assert!(synced.has_state_floor());
+    assert_eq!(synced.first_kept_state, 12);
+    assert_eq!(synced.first_kept_state(), Some(12));
+    assert!(!synced.is_babe());
+    assert_eq!(synced.block_gap(), None);
 }
 fn wakeup_drain_and_rearm() {
     let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(7), 0)).unwrap();
@@ -149,10 +195,11 @@ fn concurrent_seqlock_consistency() {
                         assert_eq!(snap.best_hash, pattern_hash(snap.best_number));
                         assert_eq!(snap.finalized_hash, pattern_hash(snap.finalized_number));
                         assert_eq!(snap.finalized_number, snap.best_number - 1);
-                        assert_eq!(snap.chain_seq, u64::from(snap.best_number));
+                        assert_eq!(snap.first_kept_state(), Some(snap.best_number / 2));
                         assert_eq!(snap.number_leaves, (snap.best_number % 4) + 1);
+                        assert!(snap.chain_seq <= u64::from(snap.best_number));
                     }
-                    if snap.best_number == rounds {
+                    if snap.chain_seq == u64::from(rounds) {
                         break;
                     }
                 }
@@ -160,8 +207,7 @@ fn concurrent_seqlock_consistency() {
         }
 
         for step in 1..=rounds {
-            writer.publish_chain(&shared_page::ChainUpdate {
-                seq: u64::from(step),
+            writer.publish_store_state(&shared_page::StoreStateUpdate {
                 best_hash: pattern_hash(step),
                 best_number: step,
                 finalized_hash: pattern_hash(step - 1),
@@ -169,6 +215,10 @@ fn concurrent_seqlock_consistency() {
                 number_leaves: (step % 4) + 1,
                 block_gap: None,
                 has_finalized_state: step & 1 != 0,
+                first_kept_state: Some(step / 2),
+            });
+            writer.publish_chain_event(shared_page::ChainEventUpdate {
+                seq: u64::from(step),
                 is_babe: step & 2 != 0,
             });
         }
@@ -177,6 +227,7 @@ fn concurrent_seqlock_consistency() {
     let final_snap = reader.snapshot();
     assert_eq!(final_snap.best_number, rounds);
     assert_eq!(final_snap.best_hash, pattern_hash(rounds));
+    assert_eq!(final_snap.chain_seq, u64::from(rounds));
 }
 fn readonly_descriptor_rejects_write_mapping() {
     let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(9), 0)).unwrap();

@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
@@ -18,17 +19,25 @@ use arrow_flight::sql::{
 };
 use arrow_flight::{Action, FlightData, FlightDescriptor};
 use datafusion::common::ScalarValue;
+#[cfg(target_os = "linux")]
+use frame_metadata::v15;
 use futures::{StreamExt as _, TryStreamExt as _};
+#[cfg(target_os = "linux")]
+use parity_scale_codec::Encode;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_sql::boundary::ReadGate;
+use shukuzo_sql::boundary::{AnswerFrame, Failure, ReadGate, Terminal};
 use shukuzo_sql::flight::{self, DeclarationKey, Metrics, Server};
 use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::spec;
 use shukuzo_workers::pool::{self, Limits, Started, Supervisor};
+#[cfg(target_os = "linux")]
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
+#[cfg(target_os = "linux")]
+use sp_storage::{StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -89,6 +98,7 @@ fn main() -> ExitCode {
         result_message_above_max_result_bytes_refused().await;
         if cfg!(target_os = "linux") {
             allocation_refusal_carries_four_exact_figures().await;
+            clean_worker_reuse_and_retirement().await;
         }
     });
     println!("shukuzo-sql worker integration tests: ok");
@@ -108,7 +118,7 @@ fn chain(
     .0
 }
 
-fn top() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+fn top() -> BTreeMap<Vec<u8>, Vec<u8>> {
     let input = chain(&[spec::small_genesis()]);
     shukuzo_store::chain::Request::try_new(
         &spec::small(&[spec::small_genesis()]),
@@ -155,6 +165,7 @@ fn bootstrap(store: &Store, head: &shukuzo_store::finality::Finalized) {
     shukuzo_store::testing::bootstrap(store, rows, head);
 }
 
+#[derive(Clone)]
 struct WorkerBackend {
     store: Arc<Store>,
     pool: pool::Pool<DeclarationKey>,
@@ -209,6 +220,26 @@ impl WorkerBackend {
     }
 }
 
+async fn finish_call(
+    call: pool::Call,
+    handle: tokio::task::JoinHandle<()>,
+) -> Option<pool::Ending> {
+    let ending = call.status.await.ok();
+    let _ = handle.await;
+    drop(call.request);
+    let _ = call.released.await;
+    ending
+}
+
+struct Execution {
+    rx: tokio::sync::mpsc::Receiver<Result<AnswerFrame, Failure>>,
+    call: pool::Call,
+    handle: tokio::task::JoinHandle<()>,
+    stack_bytes: usize,
+    metrics: Option<Arc<Metrics>>,
+    timers: (Option<flight::HistogramTimer>, Option<flight::HistogramTimer>),
+}
+
 impl flight::StatementBackend for WorkerBackend {
     fn run_single_with_head(
         &self,
@@ -216,12 +247,7 @@ impl flight::StatementBackend for WorkerBackend {
         task: shukuzo_sql::boundary::Task,
         metrics: Option<Arc<Metrics>>,
     ) -> flight::SingleFuture {
-        let backend = Self {
-            store: Arc::clone(&self.store),
-            pool: self.pool.clone(),
-            reads: self.reads.clone(),
-            blocking: self.blocking.clone(),
-        };
+        let backend = self.clone();
         let at = at.copied();
         Box::pin(async move {
             let Some(call) = backend.pool.acquire().await else {
@@ -233,7 +259,7 @@ impl flight::StatementBackend for WorkerBackend {
                 .map_err(|error| Status::internal(format!("{error}")))?;
             let worker_sock = Arc::clone(&call.request);
             let blocking = backend.blocking.clone();
-            drop(tokio::spawn(async move {
+            let serve_handle = tokio::spawn(async move {
                 let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
                     worker_sock,
                     pool::Request::socket,
@@ -242,7 +268,7 @@ impl flight::StatementBackend for WorkerBackend {
                     blocking,
                 )
                 .await;
-            }));
+            });
             let answer = backend
                 .blocking
                 .spawn_blocking(move || {
@@ -253,22 +279,30 @@ impl flight::StatementBackend for WorkerBackend {
                 .await
                 .map_err(|error| Status::internal(format!("{error}")))?;
             match answer {
-                Ok(Some(shukuzo_sql::boundary::AnswerFrame::End(
-                    shukuzo_sql::boundary::Terminal::Refusal { code, message },
-                ))) => Err(Status::new(Code::from_i32(code), message)),
-                Ok(Some(shukuzo_sql::boundary::AnswerFrame::End(terminal))) => Ok((terminal, head)),
-                Ok(Some(shukuzo_sql::boundary::AnswerFrame::FlightData(_))) => {
+                Ok(Some(AnswerFrame::End(Terminal::Refusal { code, message }))) => {
+                    let _ = finish_call(call, serve_handle).await;
+                    Err(Status::new(Code::from_i32(code), message))
+                }
+                Ok(Some(AnswerFrame::End(terminal))) => {
+                    let _ = finish_call(call, serve_handle).await;
+                    Ok((terminal, head))
+                }
+                Ok(Some(AnswerFrame::FlightData(_))) => {
+                    serve_handle.abort();
                     Err(Status::internal("unexpected FlightData frame on metadata call"))
                 }
-                Ok(None) | Err(shukuzo_sql::boundary::Failure::Closed) => {
-                    let ending = call.status.await.ok();
+                Ok(None) | Err(Failure::Closed) => {
+                    let ending = finish_call(call, serve_handle).await;
                     Err(worker_ending_status(
                         ending.as_ref(),
                         backend.pool.stack_bytes(),
                         metrics.as_deref(),
                     ))
                 }
-                Err(error) => Err(flight::failure_status(error)),
+                Err(error) => {
+                    serve_handle.abort();
+                    Err(flight::failure_status(error))
+                }
             }
         })
     }
@@ -280,12 +314,7 @@ impl flight::StatementBackend for WorkerBackend {
         metrics: Option<Arc<Metrics>>,
         timers: (Option<flight::HistogramTimer>, Option<flight::HistogramTimer>),
     ) -> flight::DataStream {
-        let backend = Self {
-            store: Arc::clone(&self.store),
-            pool: self.pool.clone(),
-            reads: self.reads.clone(),
-            blocking: self.blocking.clone(),
-        };
+        let backend = self.clone();
         let at = at.copied();
         let stream = futures::stream::once(async move {
             let Some(call) = backend.pool.acquire().await else {
@@ -306,7 +335,6 @@ impl flight::StatementBackend for WorkerBackend {
                 )
                 .await;
             });
-            let cancel_handle = serve_handle.abort_handle();
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let task = shukuzo_sql::boundary::Task::Execute { query };
             drop(backend.blocking.spawn_blocking(move || {
@@ -318,9 +346,8 @@ impl flight::StatementBackend for WorkerBackend {
                 loop {
                     match wire.next_answer() {
                         Ok(Some(frame)) => {
-                            let is_data =
-                                matches!(frame, shukuzo_sql::boundary::AnswerFrame::FlightData(_));
-                            let end = matches!(frame, shukuzo_sql::boundary::AnswerFrame::End(_));
+                            let is_data = matches!(frame, AnswerFrame::FlightData(_));
+                            let end = matches!(frame, AnswerFrame::End(_));
                             if tx.blocking_send(Ok(frame)).is_err()
                                 || (is_data && wire.ack_frame().is_err())
                                 || end
@@ -337,68 +364,46 @@ impl flight::StatementBackend for WorkerBackend {
                 }
             }));
             let stack_bytes = backend.pool.stack_bytes();
-            let state = (rx, Some(call), cancel_handle, stack_bytes, metrics, timers, false);
-            Ok::<_, Status>(futures::stream::unfold(
-                state,
-                async |(mut rx, mut call, cancel_handle, stack_bytes, metrics, timers, done)| {
-                    if done {
-                        cancel_handle.abort();
-                        return None;
-                    }
-                    match rx.recv().await {
-                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::FlightData(frame))) => {
-                            match frame.into_flight_data() {
-                                Ok(data) => Some((
-                                    Ok(*data),
-                                    (rx, call, cancel_handle, stack_bytes, metrics, timers, false),
-                                )),
-                                Err(error) => Some((
-                                    Err(flight::failure_status(error)),
-                                    (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
-                                )),
+            let state = Execution { rx, call, handle: serve_handle, stack_bytes, metrics, timers };
+            Ok::<_, Status>(futures::stream::unfold(Some(state), async |state| {
+                let mut state = state?;
+                let status = match state.rx.recv().await {
+                    Some(Ok(AnswerFrame::FlightData(frame))) => match frame.into_flight_data() {
+                        Ok(data) => return Some((Ok(*data), Some(state))),
+                        Err(error) => {
+                            state.handle.abort();
+                            flight::failure_status(error)
+                        }
+                    },
+                    Some(Ok(AnswerFrame::End(terminal))) => {
+                        let _ = finish_call(state.call, state.handle).await;
+                        match terminal {
+                            Terminal::Cost { blocks, bytes, peak } => {
+                                flight::trailers_status(blocks, bytes, peak)
                             }
+                            Terminal::Done => return None,
+                            Terminal::Refusal { code, message } => {
+                                Status::new(Code::from_i32(code), message)
+                            }
+                            _ => Status::internal("unexpected terminal frame on DoGet"),
                         }
-                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(
-                            shukuzo_sql::boundary::Terminal::Cost { blocks, bytes, peak },
-                        ))) => Some((
-                            Err(flight::trailers_status(blocks, bytes, peak)),
-                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
-                        )),
-                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(
-                            shukuzo_sql::boundary::Terminal::Done,
-                        ))) => None,
-                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(
-                            shukuzo_sql::boundary::Terminal::Refusal { code, message },
-                        ))) => Some((
-                            Err(Status::new(Code::from_i32(code), message)),
-                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
-                        )),
-                        Some(Ok(shukuzo_sql::boundary::AnswerFrame::End(_))) => Some((
-                            Err(Status::internal("unexpected terminal frame on DoGet")),
-                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
-                        )),
-                        Some(Err(shukuzo_sql::boundary::Failure::Closed)) | None => {
-                            let ending = match call.take() {
-                                Some(active) => active.status.await.ok(),
-                                None => None,
-                            };
-                            let status = worker_ending_status(
-                                ending.as_ref(),
-                                stack_bytes,
-                                metrics.as_deref(),
-                            );
-                            Some((
-                                Err(status),
-                                (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
-                            ))
-                        }
-                        Some(Err(error)) => Some((
-                            Err(flight::failure_status(error)),
-                            (rx, call, cancel_handle, stack_bytes, metrics, timers, true),
-                        )),
                     }
-                },
-            ))
+                    Some(Err(Failure::Closed)) | None => {
+                        let ending = finish_call(state.call, state.handle).await;
+                        worker_ending_status(
+                            ending.as_ref(),
+                            state.stack_bytes,
+                            state.metrics.as_deref(),
+                        )
+                    }
+                    Some(Err(error)) => {
+                        state.handle.abort();
+                        flight::failure_status(error)
+                    }
+                };
+                drop(state.timers);
+                Some((Err(status), None))
+            }))
         })
         .try_flatten();
         Box::pin(stream)
@@ -407,6 +412,7 @@ impl flight::StatementBackend for WorkerBackend {
 
 struct RunningServer {
     server: Server,
+    pool: pool::Pool<DeclarationKey>,
     started: Started,
     registry: Registry,
     journal: Capture,
@@ -415,6 +421,15 @@ struct RunningServer {
 
 impl RunningServer {
     async fn start(store: Arc<Store>, query_memory: usize, stack_bytes: usize) -> Self {
+        Self::start_with_prefork(store, query_memory, stack_bytes, 2).await
+    }
+
+    async fn start_with_prefork(
+        store: Arc<Store>,
+        query_memory: usize,
+        stack_bytes: usize,
+        pre_fork: usize,
+    ) -> Self {
         let registry = Registry::new();
         let metrics = Metrics::register(&registry).unwrap();
         let cpus = core::num::NonZeroUsize::new(2).unwrap();
@@ -426,7 +441,7 @@ impl RunningServer {
             stack_bytes,
             call_bytes: shukuzo_sql::boundary::CALL_BYTES,
             cpus,
-            pre_fork: 2,
+            pre_fork,
         };
         let key: DeclarationKey = flight::declaration_key(&store).unwrap();
         let (pool, supervisor): (_, Supervisor<DeclarationKey>) =
@@ -440,14 +455,15 @@ impl RunningServer {
             let _ = running.run(|key| loader.load(key), |_| {}, &mut sink).await;
         });
         let server = Server::from_backend(
-            Arc::new(WorkerBackend { store, pool, reads, blocking }),
+            Arc::new(WorkerBackend { store, pool: pool.clone(), reads, blocking }),
             Some(metrics),
         );
-        Self { server, started, registry, journal, task }
+        Self { server, pool, started, registry, journal, task }
     }
 
     async fn shutdown(self) {
         drop(self.server);
+        drop(self.pool);
         let _ = self.task.await;
     }
 
@@ -879,3 +895,268 @@ async fn allocation_refusal_carries_four_exact_figures() {
     }
     running.shutdown().await;
 }
+
+#[cfg(target_os = "linux")]
+fn child_pids(pid: i32) -> Vec<i32> {
+    let mut children = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return children;
+    };
+    for entry in tasks.flatten() {
+        let path = entry.path().join("children");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        children.extend(text.split_ascii_whitespace().filter_map(|item| item.parse::<i32>().ok()));
+    }
+    children
+}
+
+#[cfg(target_os = "linux")]
+fn sole_worker_pid() -> Option<(i32, i32)> {
+    let me = rustix::process::getpid().as_raw_pid();
+    let zygotes = child_pids(me);
+    let &[zygote] = zygotes.as_slice() else { return None };
+    let workers = child_pids(zygote);
+    let &[worker] = workers.as_slice() else { return None };
+    Some((zygote, worker))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_worker<F: Fn(i32, i32) -> bool>(ready: F) -> (i32, i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(pair) = sole_worker_pid()
+                && ready(pair.0, pair.1)
+            {
+                return pair;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("expected one zygote and one warm worker")
+}
+
+#[cfg(target_os = "linux")]
+fn parse_peak_bytes(cost: &str) -> u64 {
+    let tail = cost.rsplit_once(", ").expect("cost line has comma-separated fields").1;
+    let number = tail.strip_suffix(" bytes held").expect("Linux cost line reports bytes held");
+    number.parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn reuse_runtime_code() -> Vec<u8> {
+    let pallet = v15::PalletMetadata {
+        name: "System",
+        storage: Some(v15::PalletStorageMetadata {
+            prefix: "System",
+            entries: vec![v15::StorageEntryMetadata {
+                name: "Number",
+                modifier: v15::StorageEntryModifier::Default,
+                ty: v15::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+                default: Encode::encode(&0_u32),
+                docs: Vec::new(),
+            }],
+        }),
+        calls: None,
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 0,
+        docs: Vec::new(),
+    };
+    let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
+        vec![pallet],
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<()>(),
+            signature_ty: scale_info::meta_type::<()>(),
+            extra_ty: scale_info::meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+        vec![v15::RuntimeApiMetadata {
+            name: "Example",
+            methods: vec![v15::RuntimeApiMethodMetadata {
+                name: "read",
+                inputs: Vec::new(),
+                output: scale_info::meta_type::<u32>(),
+                docs: Vec::new(),
+            }],
+            docs: Vec::new(),
+        }],
+        v15::OuterEnums {
+            call_enum_ty: scale_info::meta_type::<()>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    )
+    .into();
+    let version = shukuzo_test_support::runtime::version(
+        "generated",
+        1,
+        1,
+        &[("Core", 4), ("Metadata", 1), ("Example", 1), ("AuraApi", 1)],
+    );
+    shukuzo_test_support::runtime::checking(
+        &[
+            ("Core_version", Encode::encode(&version)),
+            ("Metadata_metadata", Encode::encode(&Encode::encode(&metadata))),
+            ("AuraApi_slot_duration", Encode::encode(&1000_u64)),
+        ],
+        &[("Example_read", Vec::new(), Encode::encode(&7_u32))],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn make_reuse_store(path: &Path) -> Arc<Store> {
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), reuse_runtime_code())]);
+    let root = BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1);
+    let empty_ext = BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1);
+    let headers = shukuzo_test_support::history::headers(
+        0,
+        sp_core::H256::zero(),
+        [(root, empty_ext), (root, empty_ext)],
+    );
+    let forks: Vec<_> =
+        headers.iter().map(|header| spec::fork(0, (header.hash(), header.number))).collect();
+    let document =
+        serde_json::to_vec(&spec::document("reuse-suite", state.clone(), &forks)).unwrap();
+    let (chain, _) = shukuzo_store::chain::Request::try_new(
+        &document,
+        &shukuzo_test_support::runtime::isolated_executor(),
+        core::num::NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
+    let store =
+        shukuzo_store::testing::open(path, chain, None, shukuzo_store::sync::testing::observed);
+    let mut authorities = store.authority_set();
+    let head_0 = authorities.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
+    let rows = state.iter().map(|(key, value)| shukuzo_store::Row {
+        child: None,
+        key: key.clone(),
+        value: StorageBytes::hashed(value.clone()),
+    });
+    shukuzo_store::testing::bootstrap(&store, rows, &head_0);
+    let head_1 = authorities.advance(core::slice::from_ref(&headers[1]), None).unwrap().unwrap();
+    shukuzo_store::testing::commit(
+        &store,
+        headers[1].clone(),
+        Vec::new(),
+        Vec::new(),
+        shukuzo_test_support::history::empty_body(),
+        &head_1,
+    )
+    .unwrap();
+    store
+}
+
+#[cfg(target_os = "linux")]
+async fn clean_worker_reuse_and_retirement() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = make_reuse_store(directory.path());
+    let running =
+        RunningServer::start_with_prefork(Arc::clone(&store), 2 << 30, flight::STACK_BYTES, 1)
+            .await;
+
+    let (zygote_pid, worker_pid) = wait_worker(|_, _| true).await;
+    let baseline_free = running.pool.free_bytes();
+    let expected_free = running.started.pool - pool::charge(running.started.image).unwrap();
+    assert_eq!(baseline_free, expected_free);
+
+    // 100 clean SQL queries (including VERSION AS OF, pallet table, and GetTables discovery)
+    // must reuse the exact same worker PID with zero VersionPlanner/Client retention.
+    for round in 0..100_usize {
+        let sql = match round % 4 {
+            0 => "SELECT 1 AS n",
+            1 => "SELECT block FROM blocks WHERE block = 1",
+            2 => "SELECT count(*) FROM \"System\".\"Number\" VERSION AS OF 1",
+            _ => "SELECT count(*) FROM \"System\".\"Number\"",
+        };
+        let (batches, _) = run_sql(&running.server, sql).await.unwrap();
+        assert!(!batches.is_empty(), "round {round}: {sql}");
+        let (cur_zygote, cur_worker) = wait_worker(|_, _| true).await;
+        assert_eq!(cur_zygote, zygote_pid);
+        assert_eq!(
+            cur_worker, worker_pid,
+            "round {round} ({sql}) forked a new worker instead of reusing {worker_pid}"
+        );
+    }
+    let tables_cmd =
+        arrow_flight::sql::CommandGetTables { include_schema: true, ..Default::default() }
+            .as_any()
+            .encode_to_vec();
+    let tables_info = running
+        .server
+        .get_flight_info(Request::new(FlightDescriptor::new_cmd(tables_cmd)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!tables_info.schema.is_empty());
+    assert_eq!(wait_worker(|_, _| true).await, (zygote_pid, worker_pid));
+    assert_eq!(running.pool.free_bytes(), baseline_free);
+
+    // Zero PEAK_BYTES bleed across reused SQL statements.
+    let (_, high_cost) =
+        run_sql(&running.server, "SELECT length(repeat('a', 3000000)) AS n").await.unwrap();
+    assert_eq!(wait_worker(|_, _| true).await, (zygote_pid, worker_pid));
+    let (_, low_cost) = run_sql(&running.server, "SELECT 1 AS n").await.unwrap();
+    assert_eq!(wait_worker(|_, _| true).await, (zygote_pid, worker_pid));
+    let high_peak = parse_peak_bytes(&high_cost);
+    let low_peak = parse_peak_bytes(&low_cost);
+    assert!(
+        high_peak >= low_peak + (2 << 20),
+        "PEAK_BYTES bled between SQL statements: high={high_peak}, low={low_peak}"
+    );
+
+    // OP_UP growth (> 24 MiB floor) must force worker exit.
+    let (_, _) =
+        run_sql(&running.server, "SELECT length(repeat('a', 40000000)) AS n").await.unwrap();
+    let (_, after_growth) = wait_worker(|_, _| true).await;
+    assert_ne!(after_growth, worker_pid, "OP_UP growth must retire SQL worker");
+    assert_eq!(running.pool.free_bytes(), baseline_free);
+
+    // SQL error / refusal must force worker exit.
+    let _ = run_sql(&running.server, "SELECT 1 / 0").await.unwrap_err();
+    let (_, after_error) = wait_worker(|_, _| true).await;
+    assert_ne!(after_error, after_growth, "SQL error must retire SQL worker");
+    assert_eq!(running.pool.free_bytes(), baseline_free);
+
+    // Wasm runtime API invocation must force worker exit.
+    let (wasm_batches, _) =
+        run_sql(&running.server, "SELECT Example.read() AS value").await.unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(wasm_batches[0].column(0), 0).unwrap(),
+        ScalarValue::UInt32(Some(7))
+    );
+    let (_, after_wasm) = wait_worker(|_, _| true).await;
+    assert_ne!(after_wasm, after_error, "Wasm call must retire SQL worker");
+    assert_eq!(running.pool.free_bytes(), baseline_free);
+
+    // Cancellation (dropping an active DoGet stream) must force worker exit.
+    let endless = "SELECT a.value, b.value FROM generate_series(1, 1000000) AS a(value) \
+                   CROSS JOIN generate_series(1, 1000000) AS b(value)";
+    let info = running.server.get_flight_info(sql_descriptor(endless)).await.unwrap().into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let mut active = running.server.do_get(Request::new(ticket)).await.unwrap().into_inner();
+    let _ = active.next().await.unwrap().unwrap();
+    drop(active);
+    let (_, after_cancel) = wait_worker(|_, worker| worker != after_wasm).await;
+    assert_ne!(after_cancel, after_wasm);
+    assert_eq!(running.pool.free_bytes(), baseline_free);
+
+    // Declaration key upgrade must retire warm worker and replace zygote.
+    running.pool.finalized(None);
+    let (new_zygote, new_worker) = wait_worker(|zygote, _| zygote != zygote_pid).await;
+    assert_ne!(new_zygote, zygote_pid);
+    assert_ne!(new_worker, after_cancel);
+    let _ = run_sql(&running.server, "SELECT 1 AS n").await.unwrap();
+    assert_eq!(wait_worker(|_, _| true).await, (new_zygote, new_worker));
+    assert!(running.journal.text().is_empty(), "unexpected journal: {}", running.journal.text());
+    running.shutdown().await;
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn clean_worker_reuse_and_retirement() {}

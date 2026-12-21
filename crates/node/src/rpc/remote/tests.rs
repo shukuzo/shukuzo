@@ -51,7 +51,9 @@ use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
 use crate::rpc::remote::client::{ChainTracker, WatcherPoll};
 use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
 use crate::rpc::remote::executor::{self, RemoteCallExecutor};
-use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
+#[cfg(target_os = "linux")]
+use crate::rpc::remote::services::RemoteSystem;
+use crate::rpc::remote::services::{self, RemotePool};
 
 struct FnTransport<F>(F);
 
@@ -150,7 +152,9 @@ fn remote_backend_pin_block_state_at_and_header_metadata_lru() {
         other => panic!("unexpected request: {other:?}"),
     });
 
-    let snap = Snapshot::initial(&[0xAA; 32], 0);
+    let mut snap = Snapshot::initial(&[0xAA; 32], 0);
+    snap.best_hash = available.0;
+    snap.best_number = 5;
     let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap)));
 
     // pin_block succeeds on available state and rejects pruned/unknown blocks.
@@ -497,7 +501,7 @@ fn remote_storage_iter_malformed_empty_page_and_direct_trie_db_forwarding() {
     assert!(bad_iter.next_key(&trie).is_none());
 
     // RemoteTrieDb forwards raw SDK prefixes directly in one round trip.
-    let db = RemoteTrieDb::new(client, &H256::zero());
+    let db = RemoteTrieDb::new(client, &H256::zero(), shukuzo_store::frame::CALL_BYTES);
     let mut prefixed = child_info.keyspace().to_vec();
     prefixed.extend_from_slice(b"abc");
     assert_eq!(db.get(&H256::zero(), (&prefixed, None)).unwrap(), Some(b"node-bytes".to_vec()));
@@ -842,7 +846,6 @@ fn compile_wat_form(
     (hash, form)
 }
 
-#[cfg(target_os = "linux")]
 fn build_header(parent_hash: H256, number: u32, state_root: H256) -> Header {
     Header {
         parent_hash,
@@ -1572,4 +1575,547 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
     assert!(fatal_error.contains("Malformed"), "expected Malformed fatal error, got {fatal_error}");
     let exit_error = wakeup_thread.stop().unwrap_err();
     assert!(matches!(exit_error, BoundaryError::Frame(FrameError::Malformed)));
+}
+
+#[test]
+fn remote_trie_cache_is_lazy_and_node_cache_is_bounded() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let transport = scripted(move |request, _lane| match request {
+        Request::StatePage(_) => {
+            Ok(StatePageReply { entries: Vec::new(), has_more: false }.encode())
+        }
+        Request::StateNode(_) => {
+            let _ = seen.fetch_add(1, Ordering::SeqCst);
+            let node: Vec<u8> = vec![0xAA; 2048];
+            Ok(Some(node).encode())
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let client = BoundaryClient::new(transport);
+    let trie = RemoteTrie::new(client.clone(), &H256::zero(), &H256::zero());
+    assert!(!trie.has_state_cache(), "constructing RemoteTrie must not allocate StateCache");
+    let mut iter = trie.raw_iter(IterArgs::default()).unwrap();
+    assert!(iter.next_key(&trie).is_none());
+    assert!(!trie.has_state_cache(), "raw_iter must not allocate StateCache");
+
+    let budget = 8192;
+    let db = RemoteTrieDb::new(client, &H256::zero(), budget);
+    for index in 0..32_u64 {
+        let key = H256::from_low_u64_be(index + 1);
+        let node = db.get(&key, (&[], None)).unwrap().unwrap();
+        assert_eq!(node.len(), 2048);
+        assert!(
+            db.cached_node_bytes() <= budget,
+            "node cache {} exceeded budget {budget}",
+            db.cached_node_bytes()
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 32);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn serving_read_cache_enforces_pruning_and_reorg_safety() {
+    let genesis = H256::repeat_byte(0x01);
+    let finalized_5 = H256::repeat_byte(0x05);
+    let fork_5 = H256::repeat_byte(0xF5);
+    let best_6 = H256::repeat_byte(0x06);
+    let best_6_reorg = H256::repeat_byte(0x16);
+
+    let storage_calls = Arc::new(AtomicUsize::new(0));
+    let code_calls = Arc::new(AtomicUsize::new(0));
+    let hash_calls = Arc::new(AtomicUsize::new(0));
+    let header_calls = Arc::new(AtomicUsize::new(0));
+    let storage_seen = Arc::clone(&storage_calls);
+    let code_seen = Arc::clone(&code_calls);
+    let hash_seen = Arc::clone(&hash_calls);
+    let header_seen = Arc::clone(&header_calls);
+
+    let version = shukuzo_store::runtime::RecordedVersion(sp_version::RuntimeVersion {
+        spec_version: 9,
+        ..Default::default()
+    });
+    let version_reply = version.clone();
+    let transport = scripted(move |request, _lane| match request {
+        Request::BlockHash(params) => {
+            let _ = hash_seen.fetch_add(1, Ordering::SeqCst);
+            let output = match params.number {
+                5 => Some(finalized_5),
+                6 => Some(best_6),
+                _ => None,
+            };
+            Ok(output.encode())
+        }
+        Request::Header(params) => {
+            let _ = header_seen.fetch_add(1, Ordering::SeqCst);
+            let number = if params.block == finalized_5 || params.block == fork_5 { 5 } else { 6 };
+            Ok(Some(Header {
+                parent_hash: genesis,
+                number,
+                state_root: H256::zero(),
+                extrinsics_root: H256::zero(),
+                digest: Digest::default(),
+            })
+            .encode())
+        }
+        Request::StateGet(_) => {
+            let _ = storage_seen.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(b"value".to_vec()).encode())
+        }
+        Request::StateCode(_) => {
+            let _ = code_seen.fetch_add(1, Ordering::SeqCst);
+            Ok(StateCodeReply {
+                root: H256::zero(),
+                code_hash: [0x33; 32],
+                version: version_reply.clone(),
+            }
+            .encode())
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let mut snap = Snapshot::initial(
+        &genesis.0,
+        shared_page::HAS_FINALIZED_STATE | shared_page::HAS_STATE_FLOOR,
+    );
+    snap.finalized_number = 5;
+    snap.finalized_hash = finalized_5.0;
+    snap.best_number = 6;
+    snap.best_hash = best_6.0;
+    snap.first_kept_state = 1;
+    let writer = shared_page::SharedPageWriter::try_new(&snap).unwrap();
+    let reader = Arc::new(writer.reader().unwrap());
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), reader));
+
+    // Finalized BlockHash(5) and Header(finalized_5) hit in memory after initial miss.
+    assert_eq!(backend.blockchain().hash(5).unwrap(), Some(finalized_5));
+    assert_eq!(backend.blockchain().header(finalized_5).unwrap().unwrap().number, 5);
+    assert_eq!(backend.blockchain().header(finalized_5).unwrap().unwrap().number, 5);
+    assert_eq!(header_calls.load(Ordering::SeqCst), 1);
+
+    // Unpruned finalized Storage and StateCode hit with 0 extra IPC while first_kept_state <= 5.
+    assert_eq!(backend.storage_sync(&finalized_5, None, b"k").unwrap().unwrap().as_ref(), b"value");
+    assert_eq!(backend.storage_sync(&finalized_5, None, b"k").unwrap().unwrap().as_ref(), b"value");
+    assert_eq!(storage_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.state_code_sync(&finalized_5).unwrap().version, version);
+    assert_eq!(backend.state_code_sync(&finalized_5).unwrap().version, version);
+    assert_eq!(code_calls.load(Ordering::SeqCst), 1);
+    assert!(backend.is_state_live(&finalized_5));
+
+    // Unfinalized best_6 hits while best_hash == best_6.
+    assert_eq!(backend.storage_sync(&best_6, None, b"k").unwrap().unwrap().as_ref(), b"value");
+    assert_eq!(backend.storage_sync(&best_6, None, b"k").unwrap().unwrap().as_ref(), b"value");
+    assert_eq!(storage_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.state_code_sync(&best_6).unwrap().version, version);
+    assert_eq!(backend.state_code_sync(&best_6).unwrap().version, version);
+    assert_eq!(code_calls.load(Ordering::SeqCst), 2);
+    assert!(backend.is_state_live(&best_6));
+
+    // Reorg: best_hash switches to best_6_reorg; best_6 immediately misses (never serves reverted state).
+    writer.publish_store_state(&shared_page::StoreStateUpdate {
+        best_hash: best_6_reorg.0,
+        best_number: 6,
+        finalized_hash: finalized_5.0,
+        finalized_number: 5,
+        number_leaves: 1,
+        block_gap: None,
+        has_finalized_state: true,
+        first_kept_state: Some(1),
+    });
+    assert!(!backend.is_state_live(&best_6));
+    assert!(backend.try_cached_storage(&best_6, None, b"k").is_none());
+    assert!(backend.try_cached_state_code(&best_6).is_none());
+    let _ = backend.storage_sync(&best_6, None, b"k").unwrap();
+    assert_eq!(storage_calls.load(Ordering::SeqCst), 3);
+
+    let _ = backend.state_code_sync(&best_6).unwrap();
+    assert_eq!(backend.blockchain().header(best_6).unwrap().unwrap().number, 6);
+    assert_eq!(backend.blockchain().header_metadata(best_6).unwrap().number, 6);
+    assert_eq!(backend.blockchain().number(best_6).unwrap(), Some(6));
+    assert_eq!(header_calls.load(Ordering::SeqCst), 2);
+
+    // Abandoned side-fork at finalized height 5 (fork_5 != finalized_5) NEVER caches as finalized canonical.
+    let _ = backend.storage_sync(&fork_5, None, b"k").unwrap();
+    assert!(backend.try_cached_storage(&fork_5, None, b"k").is_none());
+    assert!(!backend.is_state_live(&fork_5));
+
+    // Pruning advances first_kept_state past 5: finalized_5 state immediately misses while header stays cached.
+    writer.publish_store_state(&shared_page::StoreStateUpdate {
+        best_hash: best_6_reorg.0,
+        best_number: 6,
+        finalized_hash: finalized_5.0,
+        finalized_number: 5,
+        number_leaves: 1,
+        block_gap: None,
+        has_finalized_state: true,
+        first_kept_state: Some(6),
+    });
+    assert!(!backend.is_state_live(&finalized_5));
+    assert!(backend.try_cached_storage(&finalized_5, None, b"k").is_none());
+    assert!(backend.try_cached_state_code(&finalized_5).is_none());
+    assert_eq!(backend.blockchain().header(finalized_5).unwrap().unwrap().number, 5);
+    assert_eq!(header_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.blockchain().hash(5).unwrap(), Some(finalized_5));
+    let _ = backend.storage_sync(&finalized_5, None, b"k").unwrap();
+    let _ = backend.state_code_sync(&finalized_5).unwrap();
+    assert_eq!(storage_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(code_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(hash_calls.load(Ordering::SeqCst), 0);
+}
+
+type Signal = Arc<(Mutex<bool>, parking_lot::Condvar)>;
+
+struct Reads {
+    backend: Arc<RemoteBackend>,
+    calls: Arc<AtomicUsize>,
+    entered: Signal,
+    release: Signal,
+    ok_block: H256,
+    err_block: H256,
+    panic_block: H256,
+}
+
+fn reads() -> Reads {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+    let release = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+    let seen = Arc::clone(&calls);
+    let entered_tx = Arc::clone(&entered);
+    let release_rx = Arc::clone(&release);
+
+    let ok_block = H256::repeat_byte(0x11);
+    let err_block = H256::repeat_byte(0x22);
+    let panic_block = H256::repeat_byte(0x33);
+
+    let transport: Arc<dyn BoundaryTransport> = Arc::new(FnTransport(move |request, _lane| {
+        match request {
+            Request::StateGet(params) => {
+                let _ = seen.fetch_add(1, Ordering::SeqCst);
+                if params.block == ok_block {
+                    {
+                        let mut started = entered_tx.0.lock();
+                        *started = true;
+                        let _ = entered_tx.1.notify_all();
+                    }
+                    let mut go = release_rx.0.lock();
+                    // Bound: released by the test once all concurrent waiters are subscribed.
+                    while !*go {
+                        release_rx.1.wait(&mut go);
+                    }
+                    Ok((Some(b"coalesced".to_vec()).encode(), None))
+                } else if params.block == err_block {
+                    Err(BoundaryError::Remote(WireError::StateDiscarded { hash: err_block }))
+                } else {
+                    panic!("simulated transport panic for single-flight test")
+                }
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }));
+
+    let snap = Snapshot::initial(&[0xAA; 32], 0);
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap)));
+
+    Reads { backend, calls, entered, release, ok_block, err_block, panic_block }
+}
+
+#[test]
+fn single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
+    let Reads { backend, calls, entered, release, ok_block, err_block, panic_block } = reads();
+    // 8 concurrent sync misses on ok_block coalesce into 1 IPC.
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8_usize {
+        let backend = Arc::clone(&backend);
+        let gate = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let _ = gate.wait();
+            backend.storage_sync(&ok_block, None, b"k").unwrap().unwrap()
+        }));
+    }
+    {
+        let mut started = entered.0.lock();
+        // Bound: exits as soon as the single-flight leader invokes the transport.
+        while !*started {
+            entered.1.wait(&mut started);
+        }
+    }
+    let (_wait_tx, wait_rx) = std::sync::mpsc::channel::<()>();
+    let _ = wait_rx.recv_timeout(Duration::from_millis(20));
+    {
+        let mut go = release.0.lock();
+        *go = true;
+        let _ = release.1.notify_all();
+    }
+    for handle in handles {
+        assert_eq!(handle.join().unwrap().as_ref(), b"coalesced");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Concurrent misses on err_block propagate the error cleanly to every waiter.
+    let err_barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut err_handles = Vec::new();
+    for _ in 0..4_usize {
+        let backend = Arc::clone(&backend);
+        let gate = Arc::clone(&err_barrier);
+        err_handles.push(thread::spawn(move || {
+            let _ = gate.wait();
+            backend.storage_sync(&err_block, None, b"k").unwrap_err().into_blockchain_error()
+        }));
+    }
+    for handle in err_handles {
+        let error = handle.join().unwrap();
+        assert!(format!("{error}").contains("State already discarded"));
+    }
+
+    // Panic inside leader wakes waiters cleanly instead of hanging.
+    let panic_barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut panic_handles = Vec::new();
+    for _ in 0..2_usize {
+        let backend = Arc::clone(&backend);
+        let gate = Arc::clone(&panic_barrier);
+        panic_handles.push(thread::spawn(move || {
+            let _ = gate.wait();
+            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                backend.storage_sync(&panic_block, None, b"k").is_err()
+            }))
+        }));
+    }
+    for handle in panic_handles {
+        let outcome = handle.join().unwrap();
+        assert!(outcome.is_err() || outcome.unwrap());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
+    let Reads { backend, calls, entered, release, ok_block, err_block, panic_block } = reads();
+    let mut tasks = Vec::new();
+    for _ in 0..8_usize {
+        let backend = Arc::clone(&backend);
+        tasks.push(tokio::spawn(async move {
+            backend
+                .storage_async(
+                    crate::rpc::tests::point_permits().await,
+                    &ok_block,
+                    None,
+                    b"k".to_vec(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        }));
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut started = entered.0.lock();
+        // Bound: exits once the single-flight leader starts the transport call.
+        while !*started {
+            entered.1.wait(&mut started);
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    {
+        let mut go = release.0.lock();
+        *go = true;
+        let _ = release.1.notify_all();
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().as_ref(), b"coalesced");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut err_tasks = Vec::new();
+    for _ in 0..4_usize {
+        let backend = Arc::clone(&backend);
+        err_tasks.push(tokio::spawn(async move {
+            backend
+                .storage_async(
+                    crate::rpc::tests::point_permits().await,
+                    &err_block,
+                    None,
+                    b"k".to_vec(),
+                )
+                .await
+                .unwrap_err()
+        }));
+    }
+    for task in err_tasks {
+        let error = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(format!("{error}").contains("State already discarded"));
+    }
+
+    let mut panic_tasks = Vec::new();
+    for _ in 0..4_usize {
+        let backend = Arc::clone(&backend);
+        panic_tasks.push(tokio::spawn(async move {
+            backend
+                .storage_async(
+                    crate::rpc::tests::point_permits().await,
+                    &panic_block,
+                    None,
+                    b"k".to_vec(),
+                )
+                .await
+        }));
+    }
+    for task in panic_tasks {
+        let result = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        let _ = result.unwrap_err();
+    }
+}
+
+#[tokio::test]
+async fn deferred_storage_reuses_absence_cached_during_admission() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let transport = scripted(move |request, _| {
+        assert!(matches!(request, Request::StateGet(_)));
+        let _ = seen.fetch_add(1, Ordering::SeqCst);
+        Ok(None::<Vec<u8>>.encode())
+    });
+    let snap = Snapshot::initial(&[0xAA; 32], 0);
+    let block = H256(snap.best_hash);
+    let backend = RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap));
+    assert!(backend.try_cached_storage(&block, None, b"k").is_none());
+    assert!(backend.storage_sync(&block, None, b"k").unwrap().is_none());
+    let permits = crate::rpc::tests::point_permits().await;
+    assert!(backend.storage_async(permits, &block, None, b"k".to_vec()).await.unwrap().is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn state_code_keeps_frame_and_wire_errors_distinct() {
+    let block = H256::repeat_byte(1);
+    let transport = scripted(move |request, _| match request {
+        Request::StateCode(params) if params.block == block => {
+            Err(BoundaryError::Remote(WireError::StateDiscarded { hash: block }))
+        }
+        Request::StateCode(_) => Err(BoundaryError::Frame(FrameError::Malformed)),
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let backend = RemoteBackend::new(
+        BoundaryClient::new(transport),
+        make_reader(&Snapshot::initial(&[0xAA; 32], 0)),
+    );
+    assert!(matches!(
+        backend.state_code_boundary(&block),
+        Err(BoundaryError::Remote(WireError::StateDiscarded { hash })) if hash == block
+    ));
+    assert!(matches!(
+        backend.state_code_boundary(&H256::zero()),
+        Err(BoundaryError::Frame(FrameError::Malformed))
+    ));
+}
+
+#[test]
+fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&batch_calls);
+    let block = H256::repeat_byte(0x44);
+    let limit_block = H256::repeat_byte(0x55);
+
+    let transport = scripted(move |request, _lane| match request {
+        Request::StateGetBatch(params) => {
+            let _ = seen.fetch_add(1, Ordering::SeqCst);
+            if params.block == limit_block && params.keys.len() > 2 {
+                return Err(BoundaryError::Remote(WireError::Limit));
+            }
+            let output: Vec<Option<Vec<u8>>> = params
+                .keys
+                .into_iter()
+                .map(|mut key| {
+                    key.push(0xFF);
+                    Some(key)
+                })
+                .collect();
+            Ok(output.encode())
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let mut snap = Snapshot::initial(&[0xAA; 32], 0);
+    snap.best_hash = block.0;
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap)));
+
+    // 100 cold keys resolve in ONE StateGetBatchRequest IPC.
+    let keys: Vec<StorageKey> = (0..100_u8).map(|byte| StorageKey(vec![byte])).collect();
+    let first = backend.storage_batch_sync(&block, None, &keys, &|| false).unwrap().unwrap();
+    assert_eq!(first.len(), 100);
+    assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(first[7].as_deref(), Some(&[7_u8, 0xFF][..]));
+
+    // Second batch for the same 100 keys hits cache with 0 IPCs.
+    let second = backend.storage_batch_sync(&block, None, &keys, &|| false).unwrap().unwrap();
+    assert_eq!(second, first);
+    assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+
+    // Mixed hit + miss fetches ONLY the 2 cold keys in ONE IPC.
+    let mut mixed = keys.clone();
+    mixed.push(StorageKey(vec![200]));
+    mixed.push(StorageKey(vec![201]));
+    let third = backend.storage_batch_sync(&block, None, &mixed, &|| false).unwrap().unwrap();
+    assert_eq!(third.len(), 102);
+    assert_eq!(third[101].as_deref(), Some(&[201_u8, 0xFF][..]));
+    assert_eq!(batch_calls.load(Ordering::SeqCst), 2);
+
+    // WireError::Limit splits oversized chunks automatically until each sub-chunk fits.
+    let order = [3_u8, 1, 3, 2, 1, 0];
+    let split_keys = order.map(|byte| StorageKey(vec![byte]));
+    let cancelled = backend
+        .storage_batch_sync(&limit_block, None, &split_keys, &|| {
+            batch_calls.load(Ordering::SeqCst) == 3
+        })
+        .unwrap();
+    assert!(cancelled.is_none());
+    let split =
+        backend.storage_batch_sync(&limit_block, None, &split_keys, &|| false).unwrap().unwrap();
+    assert_eq!(split.len(), 6);
+    for (byte, value) in order.into_iter().zip(split) {
+        assert_eq!(value.as_deref(), Some(&[byte, 0xFF][..]));
+    }
+}
+
+impl RemoteClient {
+    pub(crate) fn point_client() -> Arc<Self> {
+        let transport = scripted(|request, _| match request {
+            Request::Header(_) => Ok(Some(build_header(H256::zero(), 0, H256::zero())).encode()),
+            other => panic!("unexpected point request: {other:?}"),
+        });
+        let reader = make_reader(&Snapshot::initial(&[1; 32], 0));
+        let backend =
+            Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+        let executor =
+            RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
+                .unwrap();
+        Arc::new(Self::new(backend, executor, reader))
+    }
+}
+
+#[test]
+fn block_reads_short_circuits_on_missing_header() {
+    let missing = H256::repeat_byte(0x99);
+    let header_calls = Arc::new(AtomicUsize::new(0));
+    let header_seen = Arc::clone(&header_calls);
+
+    let transport = scripted(move |request, _lane| match request {
+        Request::Header(params) if params.block == missing => {
+            let _ = header_seen.fetch_add(1, Ordering::SeqCst);
+            Ok(None::<Header>.encode())
+        }
+        other => panic!("unexpected follow-up IPC after missing header: {other:?}"),
+    });
+
+    let snap = Snapshot::initial(&[0xAA; 32], 0);
+    let reader = make_reader(&snap);
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+    let executor =
+        RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
+            .unwrap();
+    let client = Arc::new(RemoteClient::new(backend, executor, reader));
+    let reads = crate::rpc::BlockReads::new(client);
+    assert!(reads.read(&missing).unwrap().is_none());
+    assert_eq!(header_calls.load(Ordering::SeqCst), 1);
 }

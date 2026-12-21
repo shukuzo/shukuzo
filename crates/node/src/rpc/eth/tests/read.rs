@@ -376,6 +376,7 @@ async fn a_memo_hit_cannot_read_below_the_kept_window() {
     assert_eq!(tests::result(&node.module, "eth_getBalance", parameters.clone()).await, balance);
     assert_eq!(node.memo.executions(), 1);
     node.store.record_first_kept_test(head.number).unwrap();
+    node.remote.sync_chain();
     let answer = tests::response(&node.module, "eth_getBalance", parameters).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
     assert!(

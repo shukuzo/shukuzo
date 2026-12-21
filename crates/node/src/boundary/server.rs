@@ -36,7 +36,7 @@ use shukuzo_store::frame::{self, FrameError, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{Store, StoreError, ethereum};
 use shukuzo_wasm_form::FormFile;
-use shukuzo_workers::shared_page::{ChainUpdate, SharedPageWriter};
+use shukuzo_workers::shared_page::{ChainEventUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::H256;
 use sp_core::traits::CallContext;
@@ -60,9 +60,9 @@ use crate::boundary::wire::{
     FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, PoolRemoveRequest,
     PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
     Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
-    StateCodeRequest, StateGetRequest, StateHashRequest, StateNodeRequest, StatePageReply,
-    StatePageRequest, StorageChangesReply, StorageChangesRequest, TransitionKeysReply,
-    TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError, WireRefusal,
+    StateCodeRequest, StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest,
+    StorageChangesReply, StorageChangesRequest, TransitionKeysReply, TransitionKeysRequest,
+    WireBlockchainError, WireError, WirePoolError, WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -75,6 +75,25 @@ const MAX_PAGE_PAYLOAD_BYTES: usize = boundary::FRAME_BYTES - 1024;
 
 /// Maximum chain lifecycle events retained in the node's bounded chain event log.
 const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
+
+/// Lowers the calling boundary lane thread's scheduling priority by 10 nice points on Linux so
+/// RPC reads yield to consensus and block import.
+fn lower_lane_priority() {
+    cfg_select! {
+        target_os = "linux" => {
+            const LANE_NICE_STEP: i32 = 10;
+            const MAX_NICE: i32 = 19;
+            // reason: reading the calling thread's own priority cannot fail on Linux.
+            let nice = rustix::process::getpriority_process(None)
+                .expect("a thread can read its own priority");
+            let target = nice.saturating_add(LANE_NICE_STEP).min(MAX_NICE);
+            // reason: `target` is at or above the inherited nice value and clamped to `MAX_NICE`.
+            rustix::process::setpriority_process(None, target)
+                .expect("a thread can lower its own priority");
+        }
+        _ => {}
+    }
+}
 
 /// Admitted Flight SQL statement held on an async Flight-lane socket until Reply 2 (`FlightEnding`).
 pub struct AdmittedFlight {
@@ -114,12 +133,14 @@ struct ChainLogInner {
 }
 
 impl ChainEventLog {
-    /// Appends `event`, assigns its monotonic 1-based `chain_seq`, and publishes `publish`
-    /// atomically under the log lock so `SharedPage::chain_seq` never outpaces retained entries.
-    pub(crate) fn append_and_publish(
+    /// Appends `event`, assigns its monotonic 1-based `chain_seq`, and optionally publishes
+    /// `update` atomically under the log lock without overwriting synchronous store heads, block
+    /// gap, or state floor.
+    pub(crate) fn append_and_publish_event(
         &self,
         event: ChainEventKind,
-        publish: Option<(&SharedPageWriter, &ChainUpdate)>,
+        writer: Option<&SharedPageWriter>,
+        mut snapshot: ChainEventUpdate,
     ) -> u64 {
         let mut inner = self.inner.lock();
         inner.seq = inner.seq.saturating_add(1);
@@ -128,21 +149,23 @@ impl ChainEventLog {
             let _ = inner.entries.pop_front();
         }
         inner.entries.push_back(ChainEventRecord { seq, event });
-        if let Some((page, template)) = publish {
-            let mut snapshot = *template;
+        if let Some(writer) = writer {
             snapshot.seq = seq;
-            page.publish_chain(&snapshot);
+            writer.publish_chain_event(snapshot);
         }
         seq
     }
 
-    /// Publishes an updated chain snapshot at the current `chain_seq` without appending an event
-    /// (for non-import store metadata transitions such as warp/backfill gap changes).
-    pub(crate) fn publish_current(&self, writer: &SharedPageWriter, update: &ChainUpdate) {
+    /// Publishes consensus metadata at the current `chain_seq` without overwriting synchronous
+    /// store heads, block gap, or state floor.
+    pub(crate) fn publish_current_event(
+        &self,
+        writer: &SharedPageWriter,
+        mut snapshot: ChainEventUpdate,
+    ) {
         let inner = self.inner.lock();
-        let mut snapshot = *update;
         snapshot.seq = inner.seq;
-        writer.publish_chain(&snapshot);
+        writer.publish_chain_event(snapshot);
     }
 
     /// Reads up to `PAGE` chain lifecycle events strictly after `since_chain_seq`.
@@ -523,6 +546,7 @@ impl Server {
                 .name(name)
                 .spawn(move || {
                     let _disconnect_guard = guard;
+                    lower_lane_priority();
                     serve_connection(stream, &services, generation);
                 })
                 .expect("spawning boundary lane OS thread succeeds");
@@ -867,7 +891,15 @@ fn dispatch(
             Ok(file) => reply.frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())),
             Err(error) => reply.frames.reply_with_fd(Err::<&(), _>(&error), None),
         },
-        Request::StateGet(op) => reply.gated(&op, handle_state_get),
+        Request::StateGet(op) => reply.gated(&op, |op, store, budget| {
+            let keys = core::slice::from_ref(&op.key);
+            Ok(state_values(store, &op.block, op.child.as_deref(), keys, budget)?
+                .pop()
+                .unwrap_or(None))
+        }),
+        Request::StateGetBatch(op) => reply.gated(&op, |op, store, budget| {
+            state_values(store, &op.block, op.child.as_deref(), &op.keys, budget)
+        }),
         Request::StateHash(op) => reply.gated(&op, |op, store, _| handle_state_hash(op, store)),
         Request::StatePage(op) => reply.gated(&op, handle_state_page),
         Request::StateNode(op) => reply.gated(&op, handle_state_node),
@@ -1038,37 +1070,31 @@ fn handle_state_code(
     Ok(StateCodeReply { root, code_hash, version })
 }
 
-fn handle_state_get(
-    op: &StateGetRequest,
-    store: &Store,
-    charge: &mut Charge,
-) -> Result<Option<Vec<u8>>, WireError> {
-    let value = match &op.child {
-        None => match store.value(&op.block, &op.key) {
-            Ok(value) => value,
-            Err(error) => {
-                let known = has_block_header(store, &op.block);
-                if known && !store.have_state_at(op.block, 0) {
-                    return Err(WireError::StateDiscarded { hash: op.block });
-                }
-                if !known {
-                    return Err(unknown_block(&op.block));
-                }
-                return Err(map_store_error(error));
-            }
-        },
-        Some(child_key) => {
-            let trie = open_state(store, &op.block)?;
-            let child = ChildInfo::new_default_from_vec(child_key.clone());
-            let value = trie.child_storage(&child, &op.key).map_err(map_store_error)?;
-            drop(trie);
-            value
-        }
-    };
-    if let Some(bytes) = &value {
-        charge.grow(bytes.len()).map_err(map_memory_error)?;
+fn map_value_error(store: &Store, block: &H256, error: StoreError) -> WireError {
+    let mapped = map_store_error(error);
+    if matches!(mapped, WireError::Limit) {
+        return mapped;
     }
-    Ok(value)
+    if !has_block_header(store, block) {
+        return unknown_block(block);
+    }
+    if !store.have_state_at(*block, 0) {
+        return WireError::StateDiscarded { hash: *block };
+    }
+    mapped
+}
+
+fn state_values(
+    store: &Store,
+    block: &H256,
+    child: Option<&[u8]>,
+    keys: &[Vec<u8>],
+    charge: &mut Charge,
+) -> Result<Vec<Option<Vec<u8>>>, WireError> {
+    let child = child.map(ChildInfo::new_default);
+    store
+        .values(block, child.as_ref(), keys, charge)
+        .map_err(|error| map_value_error(store, block, error))
 }
 
 fn handle_state_hash(op: &StateHashRequest, store: &Store) -> Result<Option<H256>, WireError> {
@@ -1570,8 +1596,8 @@ mod tests {
         FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest,
         PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest,
         ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeRequest,
-        StatePageRequest, StorageChangesRequest, TransitionKeysRequest, TxStatus, TxStatusOutcome,
-        WireBlockOrigin, WireError, WireRefusal, WireTransactionSource,
+        StateGetBatchRequest, StatePageRequest, StorageChangesRequest, TransitionKeysRequest,
+        TxStatus, TxStatusOutcome, WireBlockOrigin, WireError, WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -2135,7 +2161,8 @@ mod tests {
         // Populate bounded ChainEventLog (Import + Finalized with stale_heads).
         let chain_events = Arc::new(ChainEventLog::default());
         let stale_fork = H256::repeat_byte(0xBB);
-        let import_seq = chain_events.append_and_publish(
+        let event_meta = shukuzo_workers::shared_page::ChainEventUpdate { seq: 0, is_babe: false };
+        let import_seq = chain_events.append_and_publish_event(
             ChainEventKind::Imported(BlockImportRecord {
                 hash: block_hash,
                 parent: base,
@@ -2144,15 +2171,17 @@ mod tests {
                 is_new_best: true,
                 is_major_syncing: false,
             }),
-            None,
+            shared_page.writer().as_deref(),
+            event_meta,
         );
-        let final_seq = chain_events.append_and_publish(
+        let final_seq = chain_events.append_and_publish_event(
             ChainEventKind::Finalized {
                 hash: block_hash,
                 number: 2,
                 stale_heads: vec![stale_fork],
             },
-            None,
+            shared_page.writer().as_deref(),
+            event_meta,
         );
         assert_eq!(import_seq, 1);
         assert_eq!(final_seq, 2);
@@ -3104,5 +3133,101 @@ mod tests {
 
         drop((forms, pendings, store));
         node.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn state_get_batch_serves_top_and_child_values_and_enforces_call_bytes() {
+        let node = TestNode::new();
+        let store = node.store();
+        let genesis = store.chain().genesis().hash();
+        let child_key = b"batch-child".to_vec();
+        let big_value = vec![0xAB_u8; 5 << 20];
+        let parent = sc_client_api::HeaderBackend::header(&*store, genesis).unwrap().unwrap();
+        let top = vec![
+            (b"k1".to_vec(), Some(b"v1".to_vec())),
+            (b"k2".to_vec(), Some(b"v2".to_vec())),
+            (b"big".to_vec(), Some(big_value)),
+        ];
+        let children = vec![(
+            child_key.clone(),
+            vec![(b"ck1".to_vec(), Some(b"cv1".to_vec())), (b"ck2".to_vec(), None)],
+        )];
+        let child_info = ChildInfo::new_default(&child_key);
+        let state = store.state_at(genesis, TrieCacheContext::Untrusted).unwrap();
+        let (root, tx) = state.full_storage_root(
+            top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            core::iter::once((
+                &child_info,
+                children[0].1.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            )),
+            StateVersion::V1,
+        );
+        let header = history::child(&parent, root);
+        let mut op = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut op, genesis).unwrap();
+        op.update_db_storage(tx).unwrap();
+        op.update_storage(top, children).unwrap();
+        op.set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+            .unwrap();
+        store.commit_operation(op).unwrap();
+
+        let services = Arc::new(base_services(&node, UnsafeGate::Deny));
+        let (client, server) = connect(&services, test_counts(0));
+        let got_top = client
+            .call(StateGetBatchRequest {
+                block: header.hash(),
+                child: None,
+                keys: vec![b"k1".to_vec(), b"absent".to_vec(), b"k2".to_vec()],
+            })
+            .unwrap();
+        assert_eq!(got_top, vec![Some(b"v1".to_vec()), None, Some(b"v2".to_vec())]);
+
+        let got_child = client
+            .call(StateGetBatchRequest {
+                block: header.hash(),
+                child: Some(child_key),
+                keys: vec![b"ck1".to_vec(), b"ck2".to_vec()],
+            })
+            .unwrap();
+        assert_eq!(got_child, vec![Some(b"cv1".to_vec()), None]);
+
+        let unknown = client
+            .call(StateGetBatchRequest {
+                block: H256::repeat_byte(0xFD),
+                child: None,
+                keys: vec![b"k1".to_vec()],
+            })
+            .unwrap_err();
+        assert!(matches!(
+            unknown,
+            BoundaryError::Remote(WireError::Blockchain(wire::WireBlockchainError::UnknownBlock(
+                _
+            )))
+        ));
+
+        let repeated_big = vec![b"big".to_vec(); (boundary::CALL_BYTES / (5 << 20)) + 2];
+        let limit = client
+            .call(StateGetBatchRequest { block: header.hash(), child: None, keys: repeated_big })
+            .unwrap_err();
+        assert!(matches!(limit, BoundaryError::Remote(WireError::Limit)));
+
+        drop(client);
+        server.join().await;
+        drop((services, state, store));
+        node.shutdown().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boundary_lane_nice_lowers_only_worker_thread_priority() {
+        let parent_nice = rustix::process::getpriority_process(None).unwrap();
+        let observed = std::thread::spawn(|| {
+            boundary::server::lower_lane_priority();
+            rustix::process::getpriority_process(None).unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(observed, parent_nice.saturating_add(10).min(19));
+        assert_eq!(rustix::process::getpriority_process(None).unwrap(), parent_nice);
     }
 }

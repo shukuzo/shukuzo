@@ -31,7 +31,6 @@ use redb::{
     WriteTransaction,
 };
 use rustix::fs::OFlags;
-use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use sp_blockchain::HeaderMetadataCache;
@@ -63,8 +62,8 @@ const STORE_ID_BYTES: usize = 32;
 const STORE_ID: TableDefinition<'_, (), [u8; STORE_ID_BYTES]> =
     TableDefinition::new("store_identity");
 
-/// The finalized headers the store keeps decoded, as many as `sc-client-db` keeps.
-const CACHE_HEADERS: u32 = 8;
+/// The finalized headers the store keeps decoded with an O(1) number-to-hash index.
+const CACHE_HEADERS: u32 = 1024;
 
 /// The authority set folded through verified warp proofs, with the fragments it finalized, which
 /// the state import of their target keeps as authenticated blocks, the set changes they enacted.
@@ -1659,6 +1658,10 @@ impl Core {
     }
 }
 
+/// Synchronous observer notified under `writing` on commit, finalize, revert, and before prune raises `first_kept`.
+type StateObserver =
+    Arc<dyn Fn(&sp_blockchain::Info<shukuzo_core::block::Block>, Option<u32>) + Send + Sync>;
+
 /// The history store over one directory: flat state, history files, finality and the SDK backend.
 pub struct Store {
     core: Arc<Core>,
@@ -1675,12 +1678,12 @@ pub struct Store {
     overlay: RwLock<GenerationQueue>,
     /// Leaf SDK header-metadata cache, as `sc-client-db` keeps it.
     header_metadata: HeaderMetadataCache<shukuzo_core::block::Block>,
-    /// Leaf. Finalized blocks' decoded headers by hash, with the proofs their rows keep,
-    /// `sc-client-db`'s `CACHE_HEADERS` of them (`substrate/client/db/src/lib.rs:104`). A header
-    /// enters only once this store's `KEY_LOOKUP` names its hash, as it names every block a block
-    /// file holds, and `KEY_LOOKUP` never removes a row, so an entry's header never changes; a
-    /// proof appended later advances the appended count past the entry's, whose read replaces it.
-    headers: Mutex<LruMap<H256, Arc<blockchain::Decoded>, ByLength, crate::SeedableRandomState>>,
+    /// Leaf. Finalized blocks' decoded headers by hash and canonical number-to-hash index,
+    /// bounded to `CACHE_HEADERS` entries. A header enters only once this store's `KEY_LOOKUP`
+    /// names its hash, as it names every block a block file holds, and `KEY_LOOKUP` never removes
+    /// a row, so an entry's header never changes; a proof appended later advances the appended
+    /// count past the entry's, whose read replaces it.
+    headers: Mutex<blockchain::HeaderCache>,
     /// After writing. Blocks imported above the finalized head and the
     /// pins the SDK client counts, whose rows
     /// every change commits before it changes the tree; publication changes under this guard,
@@ -1700,6 +1703,8 @@ pub struct Store {
     warp: Mutex<Option<Warped>>,
     /// Leaf: GRANDPA sets derived over the authenticated ancestry, once per extent.
     sets: arc_swap::ArcSwapOption<gap::Sets>,
+    /// Leaf: synchronous head and state-floor observer attached by the node service.
+    on_state: RwLock<Option<StateObserver>>,
     /// The store's hold on import.
     holding: Holding,
     #[expect(
@@ -3613,7 +3618,22 @@ impl Store {
         write: WriteTransaction,
         next: Published,
     ) -> Result<(), StoreError> {
-        self.core.publish(write, next, Durability::Flushed)
+        let committed = self.core.commit(write, next, Durability::Flushed)?;
+        let notify = {
+            let prior = self.core.published.load();
+            let before = &prior.published;
+            let after = &committed.published;
+            let changed = (after.complete, after.committed, after.finalized())
+                != (before.complete, before.committed, before.finalized());
+            // Prune can install its raised floor in a separate commit before this flush.
+            after.first_kept < before.first_kept
+                || (after.first_kept == before.first_kept && changed)
+        };
+        self.core.install(committed);
+        if notify {
+            self.notify_current_state(None);
+        }
+        Ok(())
     }
 
     /// The next commit, or the closing worker's failure once it has failed: a waiter's loop
@@ -3661,6 +3681,30 @@ impl Store {
     /// every finalized view reads.
     pub fn finalized_head(&self) -> Option<(u32, H256)> {
         self.core.published.load().published.finalized().map(|head| (head.number(), head.hash()))
+    }
+
+    /// The lowest finalized canonical block number guaranteed unpruned, when finalized state is
+    /// held.
+    pub fn first_kept_state(&self) -> Option<u32> {
+        let tree = self.tree.read();
+        let published = self.core.published.load();
+        let info = self.info_in(&tree, &published);
+        Self::first_kept_state_in(&published.published, &info, None)
+    }
+
+    /// Attaches a synchronous observer notified under `writing` whenever chain heads or floor
+    /// change (`commit`, `finalize`, `revert`, `commit_flushed`) and strictly before pruning
+    /// exposes a raised state floor. Immediately delivers the current state under `writing` so no
+    /// update is missed.
+    pub fn attach_state_observer(&self, observer: StateObserver) {
+        let _writing_guard = self.core.writing.lock();
+        *self.on_state.write() = Some(observer);
+        self.notify_current_state(None);
+    }
+
+    /// Notifies any attached observer of a raised state floor strictly before pruning installs it.
+    pub(crate) fn notify_state_floor(&self, first_kept: u32) {
+        self.notify_current_state(Some(first_kept));
     }
 
     /// The selected authenticated header, or the current committed or received head.
@@ -4264,7 +4308,7 @@ impl Store {
             GenerationQueue::new(Arc::clone(progress.committed()), chain.blocks_per_file());
         let lowest_pin = Arc::new(AtomicU64::new(u64::MAX));
         let tree = Tree::new(crate::unfinalized::Leaves::new(), None, Arc::clone(&lowest_pin));
-        let headers = Mutex::new(LruMap::with_hasher(ByLength::new(CACHE_HEADERS), core.hasher));
+        let headers = Mutex::new(blockchain::HeaderCache::new(CACHE_HEADERS, core.hasher));
         Arc::new_cyclic(|this| {
             let runtimes = Arc::new(crate::runtime::Cache::new(&chain, Weak::<Self>::clone(this)));
             Self {
@@ -4281,6 +4325,7 @@ impl Store {
                 runtimes,
                 warp: Mutex::new(None),
                 sets: arc_swap::ArcSwapOption::empty(),
+                on_state: RwLock::new(None),
                 holding: Holding::default(),
                 lowest_pin,
                 metrics: histograms,
@@ -5139,6 +5184,32 @@ impl Store {
         self.core.commit(write, next, durability)
     }
 
+    fn first_kept_state_in(
+        published: &Published,
+        info: &sp_blockchain::Info<shukuzo_core::block::Block>,
+        floor_override: Option<u32>,
+    ) -> Option<u32> {
+        let _ = info.finalized_state?;
+        let first_kept = match floor_override {
+            Some(floor) => published.first_kept.max(floor),
+            None => published.first_kept,
+        };
+        published
+            .complete
+            .map(|complete| complete.max(first_kept))
+            .filter(|start| *start <= info.finalized_number)
+    }
+
+    fn notify_current_state(&self, floor_override: Option<u32>) {
+        let Some(observer) = self.on_state.read().clone() else { return };
+        let tree = self.tree.read();
+        let published = self.core.published.load();
+        let info = self.info_in(&tree, &published);
+        let floor = Self::first_kept_state_in(&published.published, &info, floor_override);
+        drop(tree);
+        observer(&info, floor);
+    }
+
     /// Installs a committed tree and publication together, while the caller holds writing. The
     /// publication holds no block that the tree's update did not keep.
     fn install_tree(
@@ -5157,8 +5228,19 @@ impl Store {
         }
         let after = self.best_in(&tree, &committed);
         self.advance_values(&tree, &before.1, &after.1, finalized);
+        let callback = self.on_state.read().clone();
+        let observed = if let Some(observer) = callback {
+            let info = self.info_in(&tree, &committed);
+            let floor = Self::first_kept_state_in(&committed.published, &info, None);
+            Some((observer, info, floor))
+        } else {
+            None
+        };
         self.core.install(committed);
         drop(tree);
+        if let Some((observer, info, floor)) = observed {
+            observer(&info, floor);
+        }
         self.core.held.displaced(&left);
         drop(left);
     }

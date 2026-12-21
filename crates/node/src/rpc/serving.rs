@@ -53,8 +53,15 @@ impl Services {
         boundary: &BoundaryClient,
         shared_page: &Arc<SharedPageReader>,
         receive_form: FormReceiver,
+        read_cache_bytes: usize,
+        hasher: SeedableRandomState,
     ) -> Result<Self, BoxError> {
-        let backend = Arc::new(RemoteBackend::new(boundary.clone(), Arc::clone(shared_page)));
+        let backend = Arc::new(RemoteBackend::with_cache(
+            boundary.clone(),
+            Arc::clone(shared_page),
+            read_cache_bytes,
+            hasher,
+        ));
         let executor = RemoteCallExecutor::try_new(Arc::clone(&backend), receive_form)?;
         let client = Arc::new(RemoteClient::new(backend, executor, Arc::clone(shared_page)));
         let pool = Arc::new(RemotePool::new(boundary.clone(), Arc::clone(shared_page)));
@@ -89,6 +96,7 @@ impl Services {
             config,
             id_provider,
         } = endpoint;
+        let call_memo_bytes = config.call_memo_bytes();
         let remote = rpc::build(RemoteRpcParams {
             client: Arc::clone(&self.client),
             pool: Arc::clone(&self.pool),
@@ -107,6 +115,7 @@ impl Services {
             max_subs_per_conn: config.rpc.max_subs_per_conn,
             clock,
             filter_seed: config.filter_seed,
+            call_memo_bytes,
             hasher: seed_hasher(config.hasher_seed),
             prometheus_registry: registry,
         })?;

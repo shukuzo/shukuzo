@@ -105,6 +105,8 @@ pub enum Request {
     MetricsGather(MetricsGatherRequest),
     /// Open one leased Flight SQL statement on the Flight lane (Reply 1 = head + FD, Reply 2 = `FlightEnding`).
     FlightExec(FlightExecRequest),
+    /// Batched point read of top-level or child storage values at one block.
+    StateGetBatch(StateGetBatchRequest),
 }
 
 impl Request {
@@ -115,6 +117,7 @@ impl Request {
             Self::StateCode(_)
             | Self::StateForm(_)
             | Self::StateGet(_)
+            | Self::StateGetBatch(_)
             | Self::StateHash(_)
             | Self::StatePage(_)
             | Self::StateNode(_)
@@ -192,6 +195,22 @@ pub struct StateGetRequest {
 impl Operation for StateGetRequest {
     type Reply = Option<Vec<u8>>;
     const REQUEST: fn(Self) -> Request = Request::StateGet;
+}
+
+/// Request for `StateGetBatch`, reading multiple top-level or child storage keys at one block.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StateGetBatchRequest {
+    /// Block hash to read state at.
+    pub block: H256,
+    /// Optional default child storage key.
+    pub child: Option<Vec<u8>>,
+    /// Ordered storage keys to read.
+    pub keys: Vec<Vec<u8>>,
+}
+
+impl Operation for StateGetBatchRequest {
+    type Reply = Vec<Option<Vec<u8>>>;
+    const REQUEST: fn(Self) -> Request = Request::StateGetBatch;
 }
 
 /// Request for `StateHash`, returning the BLAKE2-256 hash of a storage value without copying value bytes.

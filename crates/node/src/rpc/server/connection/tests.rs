@@ -49,7 +49,7 @@ fn endpoint(port: u16, sockets: Sockets) -> Arc<Endpoint> {
         max_subscriptions: 1,
         message_buffer: 1,
         sockets,
-        idle: Default::default(),
+        idle: crate::rpc::server::idle::Idle::new(shukuzo_store::SeedableRandomState::fixed()),
         rate_limit: None,
         trust_proxy_headers: false,
         whitelist: Vec::new(),
@@ -458,7 +458,7 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
 
 #[test]
 fn default_input_completion_fits_the_shared_ceiling() {
-    assert_eq!(crate::cli::RPC_MAX_CONNECTIONS, 100);
+    assert_eq!(crate::cli::RPC_MAX_CONNECTIONS, 10_000);
     assert_eq!(crate::cli::RPC_MAX_REQUEST_MEGABYTES, 15);
     let maximum = crate::cli::RPC_MAX_REQUEST_MEGABYTES as usize
         * crate::rpc::server::MEGABYTE as usize

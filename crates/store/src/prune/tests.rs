@@ -2099,6 +2099,43 @@ fn typed_ranges_join_only_where_they_touch() {
     assert_eq!(typed, [0..=19, 30..=39, 41..=50]);
 }
 
+#[test]
+fn state_observer_receives_raised_floor_before_pruned_state_becomes_unavailable() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = keeping(directory.path(), Pruning { states: recent(101), blocks: None });
+    assert_eq!(store.core().published.load().published.first_kept, 0);
+    assert_eq!(store.first_kept_state(), Some(4000));
+
+    let seen_before_hide = Arc::new(parking_lot::Mutex::new(false));
+    {
+        let store_ref = Arc::downgrade(&store);
+        let seen_before_hide = Arc::clone(&seen_before_hide);
+        store.attach_state_observer(Arc::new(move |_info, floor| {
+            if floor == Some(8096) {
+                let store_ref = store_ref.upgrade().expect("store remains alive during prune");
+                let published = store_ref.core().published.load();
+                assert!(
+                    published.published.first_kept < 8096,
+                    "observer must fire strictly before publication raises first_kept"
+                );
+                assert!(
+                    published.holding(4000).state().is_some(),
+                    "soon-to-be-pruned block must still be available when raised floor publishes"
+                );
+                *seen_before_hide.lock() = true;
+            }
+        }));
+    }
+
+    assert_eq!(store.prune().unwrap(), Some(8096));
+    assert!(*seen_before_hide.lock(), "raised state floor must be published during prune");
+    let after = store.core().published.load();
+    assert_eq!(after.published.first_kept, 8096);
+    assert_eq!(store.first_kept_state(), Some(8096));
+    assert!(after.holding(4000).state().is_none());
+    assert!(after.holding(8096).state().is_some());
+}
+
 /// Startup collects only regular files under content names: a FIFO with such a name stays.
 #[test]
 fn startup_leaves_a_content_named_fifo() {

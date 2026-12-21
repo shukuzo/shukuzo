@@ -169,14 +169,20 @@ impl Reservation {
         }
     }
 
-    fn current_limit(&self, base: usize) -> usize {
+    fn current_limit(&self, extra_held: usize, base: usize) -> usize {
         // Each 513 charged bytes include one page-table byte.
-        let held = self.held();
+        let held = extra_held.saturating_add(self.held());
         (held - held / (PAGE_ENTRIES + 1)).saturating_sub(base)
     }
 
-    fn try_up(&self, base: usize, needed: usize, wanted: usize) -> Result<usize, Refusal> {
-        let held = self.held();
+    fn try_up(
+        &self,
+        extra_held: usize,
+        base: usize,
+        needed: usize,
+        wanted: usize,
+    ) -> Result<usize, Refusal> {
+        let held = extra_held.saturating_add(self.held());
         let mut free = self.memory.free();
         for limit in [wanted, needed] {
             let Some(cost) = base.checked_add(limit).and_then(charge) else { continue };
@@ -189,7 +195,7 @@ impl Reservation {
                 Reserve::Refused(available) => free = available,
             }
         }
-        let current = self.current_limit(base);
+        let current = self.current_limit(extra_held, base);
         Err(Refusal {
             held: current,
             needed: needed.saturating_sub(current),
@@ -207,16 +213,21 @@ impl Reservation {
             let notified = self.memory.freed.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            if let Ok(granted) = self.try_up(0, needed, wanted) {
+            if let Ok(granted) = self.try_up(0, 0, needed, wanted) {
                 return granted;
             }
             notified.await;
         }
     }
 
-    fn down(&self, base: usize, target: usize) -> io::Result<usize> {
+    fn down(&self, extra_held: usize, base: usize, target: usize) -> io::Result<usize> {
         let cost = base.checked_add(target).and_then(charge).ok_or(ErrorKind::InvalidData)?;
-        self.release(self.held().checked_sub(cost).ok_or(ErrorKind::InvalidData)?);
+        let held = extra_held.saturating_add(self.held());
+        let release = held.checked_sub(cost).ok_or(ErrorKind::InvalidData)?;
+        if release > self.held() {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        self.release(release);
         Ok(target)
     }
 }
@@ -230,10 +241,7 @@ impl Drop for Reservation {
 #[clippy::has_significant_drop]
 struct RequestTracker {
     memory: Arc<Memory>,
-    #[expect(
-        dead_code,
-        reason = "closed on drop strictly after `Request::slot` returns its bytes"
-    )]
+    #[expect(dead_code, reason = "closes after the last request owner returns the slot charge")]
     released: oneshot::Sender<()>,
 }
 
@@ -253,13 +261,12 @@ impl Drop for RequestTracker {
     }
 }
 
-/// One call's socket, grant channel, pool charge and worker place, held until both sides finish.
+/// One call's socket, pool charge and worker place, held until both sides finish.
 pub struct Request {
     socket: UnixStream,
-    grants: net::UnixStream,
     slot: Reservation,
     #[expect(dead_code, reason = "keeps the worker place held until both sides finish")]
-    permit: OwnedSemaphorePermit,
+    permit: Arc<OwnedSemaphorePermit>,
     #[expect(
         dead_code,
         reason = "dropped last so slot bytes return before active_requests decrements"
@@ -269,9 +276,13 @@ pub struct Request {
 
 impl Request {
     /// The blocking socket for the call's store requests and replies.
-    /// Keep it blocking and unregistered. The supervisor observes hangup on zygote loss.
+    /// Keep it blocking for the duration of the call.
     pub const fn socket(&self) -> &UnixStream {
         &self.socket
+    }
+
+    fn release_worker(&self) {
+        self.slot.release(self.slot.held().saturating_sub(self.slot.memory.call_cost));
     }
 }
 
@@ -414,7 +425,7 @@ impl ServingReservation {
         if needed_cost > self.reservation.memory.budget {
             return 0;
         }
-        if let Ok(granted) = self.reservation.try_up(0, needed, wanted) {
+        if let Ok(granted) = self.reservation.try_up(0, 0, needed, wanted) {
             return granted;
         }
         let _waiter_guard = ServingWaiter::enter(Arc::clone(&self.reservation.memory));
@@ -424,15 +435,24 @@ impl ServingReservation {
             let notified = self.reservation.memory.freed.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            if let Ok(granted) = self.reservation.try_up(0, needed, wanted) {
+            if let Ok(granted) = self.reservation.try_up(0, 0, needed, wanted) {
                 return granted;
             }
-            match self.reservation.memory.preempt_one(needed).await {
+            let Some(delta) = needed_cost.checked_sub(self.reservation.held()) else { return 0 };
+            if delta == 0 {
+                return 0;
+            }
+            let deficit = delta.saturating_sub(self.reservation.memory.free());
+            if deficit == 0 {
+                notified.await;
+                continue;
+            }
+            match self.reservation.memory.preempt_one(needed, deficit).await {
                 PreemptOutcome::Preempted | PreemptOutcome::Draining => {
                     notified.await;
                 }
                 PreemptOutcome::Empty => {
-                    if let Ok(granted) = self.reservation.try_up(0, needed, wanted) {
+                    if let Ok(granted) = self.reservation.try_up(0, 0, needed, wanted) {
                         return granted;
                     }
                     let remaining_requests = self.reservation.memory.active_requests();
@@ -457,7 +477,7 @@ impl ServingReservation {
 
     /// Lowers the serving child's grant to `target`, releasing freed bytes back to the pool.
     pub fn down(&self, target: usize) -> io::Result<usize> {
-        self.reservation.down(0, target)
+        self.reservation.down(0, 0, target)
     }
 }
 
@@ -524,6 +544,7 @@ enum PreemptOutcome {
 
 struct PreemptRequest {
     needed: usize,
+    deficit: usize,
     reply: oneshot::Sender<PreemptOutcome>,
 }
 
@@ -609,10 +630,10 @@ impl Memory {
         self.admissions.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    async fn preempt_one(&self, needed: usize) -> PreemptOutcome {
+    async fn preempt_one(&self, needed: usize, deficit: usize) -> PreemptOutcome {
         let Some(preempt) = &self.preempt else { return PreemptOutcome::Empty };
         let (reply, outcome) = oneshot::channel();
-        if preempt.send(PreemptRequest { needed, reply }).await.is_err() {
+        if preempt.send(PreemptRequest { needed, deficit, reply }).await.is_err() {
             return PreemptOutcome::Empty;
         }
         outcome.await.unwrap_or(PreemptOutcome::Empty)
@@ -709,15 +730,18 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
 pub(crate) const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 
 enum Phase {
-    Starting { released: oneshot::Receiver<()> },
-    Waiting { released: oneshot::Receiver<()> },
+    Warm,
     Serving { send: oneshot::Sender<Ending>, admitted: u64 },
     Preempting { send: oneshot::Sender<Ending>, refusal: Refusal },
     Stopping,
 }
 
 struct Worker {
-    request: Arc<Request>,
+    grants: net::UnixStream,
+    request: Option<Arc<Request>>,
+    started: bool,
+    warm_hold: Reservation,
+    permit: Arc<OwnedSemaphorePermit>,
     state: Phase,
     refusal: Option<Refusal>,
     pending_up: Option<(usize, usize)>,
@@ -728,11 +752,21 @@ struct Worker {
 
 impl Worker {
     const fn is_waiting(&self) -> bool {
-        matches!(self.state, Phase::Waiting { released: _ })
+        self.started && self.is_warm()
     }
 
-    const fn is_pre_forked(&self) -> bool {
-        matches!(self.state, Phase::Starting { released: _ } | Phase::Waiting { released: _ })
+    const fn is_warm(&self) -> bool {
+        matches!(self.state, Phase::Warm)
+    }
+
+    const fn is_live(&self) -> bool {
+        matches!(self.state, Phase::Warm | Phase::Serving { send: _, admitted: _ })
+    }
+
+    fn transition_to_stopping(&mut self) {
+        self.pending_up = None;
+        self.grants_open = false;
+        self.state = Phase::Stopping;
     }
 }
 
@@ -744,7 +778,9 @@ struct Parent {
     report_slot: [u8; size_of::<u32>()],
     report_len: usize,
     image: usize,
-    slot_cost: usize,
+    warm_cost: usize,
+    admit_cost: usize,
+    warm_cap: usize,
     zygote_hold: Reservation,
     memory: Arc<Memory>,
 }
@@ -800,10 +836,16 @@ enum Action {
     Settle { index: usize, op: u8, first: usize, second: usize },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    Allowed,
+    Forbidden,
+}
+
 fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> Poll<Action> {
     // Bound: reads at most one 17-byte settlement message per ready turn.
     loop {
-        match worker.request.grants.poll_read_ready(context) {
+        match worker.grants.poll_read_ready(context) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(_)) => return Poll::Ready(Action::Kill(index)),
             Poll::Ready(Ok(())) => {}
@@ -811,7 +853,7 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
         let Some(rest) = worker.grant_buf.get_mut(worker.grant_len..) else {
             return Poll::Ready(Action::Kill(index));
         };
-        match worker.request.grants.try_read(rest) {
+        match worker.grants.try_read(rest) {
             Ok(0) => {
                 worker.grants_open = false;
                 return Poll::Pending;
@@ -831,19 +873,22 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
     }
 }
 
+fn poll_worker(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> Poll<Action> {
+    let Phase::Serving { send, admitted: _ } = &mut worker.state else { return Poll::Pending };
+    if send.poll_closed(context).is_ready() {
+        return Poll::Ready(Action::Kill(index));
+    }
+    if !worker.grants_open || worker.pending_up.is_some() {
+        return Poll::Pending;
+    }
+    poll_grants(worker, index, context)
+}
+
 async fn action(workers: &mut [Option<Worker>], cursor: &mut usize) -> Action {
     future::poll_fn(|context| {
         for index in (*cursor..workers.len()).chain(0..*cursor) {
             let Some(Some(worker)) = workers.get_mut(index) else { continue };
-            let Phase::Serving { send: sender, admitted: _ } = &mut worker.state else { continue };
-            if sender.poll_closed(context).is_ready() {
-                *cursor = index + 1;
-                return Poll::Ready(Action::Kill(index));
-            }
-            if !worker.grants_open || worker.pending_up.is_some() {
-                continue;
-            }
-            if let Poll::Ready(event) = poll_grants(worker, index, context) {
+            if let Poll::Ready(event) = poll_worker(worker, index, context) {
                 *cursor = index + 1;
                 return Poll::Ready(event);
             }
@@ -853,7 +898,6 @@ async fn action(workers: &mut [Option<Worker>], cursor: &mut usize) -> Action {
     .await
 }
 
-// Only a hangup proves an orphan released its memory. Leave buffered replies to the caller.
 async fn closed(socket: &UnixStream) -> io::Result<()> {
     // SAFETY: the borrowed descriptor stays open and unchanged until deregistration.
     let pipe = unsafe { AsyncFd::register_with_interest(socket.as_fd(), Interest::READABLE) }?;
@@ -896,7 +940,7 @@ async fn handle_zygote_message(
                 }
             }
         }
-        shukuzo_allocator::OP_DOWN => zygote_hold.down(0, first),
+        shukuzo_allocator::OP_DOWN => zygote_hold.down(0, 0, first),
         _ => Err(Error::from(ErrorKind::InvalidData)),
     }
 }
@@ -954,7 +998,9 @@ async fn reconcile_image(
     image: usize,
     memory: &Arc<Memory>,
     zygote_hold: &Reservation,
-) -> io::Result<usize> {
+    pre_fork: usize,
+    max_workers: usize,
+) -> io::Result<(usize, usize, usize)> {
     let Some((slot_cost, minimum)) =
         slot_and_minimum(memory.query, memory.stack, memory.call, image)
     else {
@@ -977,29 +1023,31 @@ async fn reconcile_image(
         let guard = memory.reserve(image_cost - held).await;
         zygote_hold.absorb(guard);
     }
-    Ok(slot_cost - image / PAGE_ENTRIES)
+    let admit_cost = slot_cost.checked_sub(image_cost).ok_or(ErrorKind::InvalidData)?;
+    let warm_cap = if pre_fork == 0 {
+        0
+    } else {
+        let extra = memory.budget.saturating_sub(minimum) / image_cost.max(1);
+        extra.saturating_add(1).min(pre_fork).min(max_workers)
+    };
+    Ok((image_cost, admit_cost, warm_cap))
 }
 
-fn handle_worker_settle(
-    memory: &Arc<Memory>,
-    worker: &mut Worker,
-    op: u8,
-    first: usize,
-    second: usize,
-) -> Option<usize> {
-    let slot = &worker.request.slot;
+fn try_worker_up(
+    memory: &Memory,
+    worker: &Worker,
+    needed: usize,
+    wanted: usize,
+) -> Option<Result<usize, Refusal>> {
+    let request = worker.request.as_ref()?;
     let base = memory.stack + memory.call;
-    match op {
-        shukuzo_allocator::OP_UP => match slot.try_up(base, first, second) {
-            Ok(granted) => Some(granted),
-            Err(refusal) => {
-                let _ = worker.refusal.get_or_insert(refusal);
-                Some(0)
-            }
-        },
-        shukuzo_allocator::OP_DOWN => slot.down(base, first).ok(),
-        _ => None,
-    }
+    Some(request.slot.try_up(worker.warm_hold.held(), base, needed, wanted))
+}
+
+fn handle_worker_down(memory: &Memory, worker: &Worker, target: usize) -> Option<usize> {
+    let request = worker.request.as_ref()?;
+    let base = memory.stack + memory.call;
+    request.slot.down(worker.warm_hold.held(), base, target).ok()
 }
 
 fn spawn_zygote(
@@ -1030,6 +1078,7 @@ fn spawn_zygote(
 impl Parent {
     async fn start(
         max_workers: usize,
+        pre_fork: usize,
         declaration: UnixStream,
         memory: Arc<Memory>,
         binary: Option<&Path>,
@@ -1057,15 +1106,16 @@ impl Parent {
         let mut grants_node = net::UnixStream::from_std(grants_node)?;
         let mut child = spawn_zygote(binary, &memory, inherited)?;
         let count = u32::try_from(max_workers).map_err(Error::other)?;
-        let outcome: io::Result<_> = async {
+        let outcome = async {
             pass(&pipe, count, &[declaration.as_fd(), grants_zygote.as_fd()]).await?;
             let image = handshake(&mut pipe, &mut grants_node, &zygote_hold).await?;
             drop((declaration, grants_zygote, grants_node));
-            let slot_cost = reconcile_image(image, &memory, &zygote_hold).await?;
-            Ok((image, slot_cost))
+            let charges =
+                reconcile_image(image, &memory, &zygote_hold, pre_fork, max_workers).await?;
+            Ok::<_, Error>((image, charges))
         }
         .await;
-        let (image, slot_cost) = match outcome {
+        let (image, (warm_cost, admit_cost, warm_cap)) = match outcome {
             Ok(started) => started,
             Err(error) => {
                 drop(pipe);
@@ -1085,36 +1135,78 @@ impl Parent {
             report_slot: [0; size_of::<u32>()],
             report_len: 0,
             image,
-            slot_cost,
+            warm_cost,
+            admit_cost,
+            warm_cap,
             zygote_hold,
             memory,
         })
     }
 
-    async fn fork(&mut self, permit: OwnedSemaphorePermit, pages: Reservation) -> io::Result<()> {
+    fn has_pending_up(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|entry| entry.as_ref().is_some_and(|worker| worker.pending_up.is_some()))
+    }
+
+    async fn reclaim_warm(&mut self, skip: Option<usize>, deficit: usize) -> io::Result<bool> {
+        let mut stopping: usize = 0;
+        let mut killable: usize = 0;
+        for (index, entry) in self.workers.iter().enumerate() {
+            let Some(worker) = entry.as_ref() else { continue };
+            if matches!(worker.state, Phase::Stopping) && worker.request.is_none() {
+                stopping = stopping.saturating_add(worker.warm_hold.held());
+            } else if skip != Some(index) && worker.is_warm() {
+                killable = killable.saturating_add(worker.warm_hold.held());
+            }
+        }
+        let available = stopping.saturating_add(killable);
+        // Serving can reclaim a partial deficit before preempting an active worker.
+        if available == 0 || (available < deficit && self.memory.serving_waiters() == 0) {
+            return Ok(false);
+        }
+        let mut remaining = deficit.saturating_sub(stopping);
+        for index in 0..self.workers.len() {
+            if remaining == 0 {
+                break;
+            }
+            if skip == Some(index) {
+                continue;
+            }
+            let Some(Some(worker)) = self.workers.get_mut(index) else { continue };
+            if !worker.is_warm() {
+                continue;
+            }
+            remaining = remaining.saturating_sub(worker.warm_hold.held());
+            worker.transition_to_stopping();
+            self.kill(index).await?;
+        }
+        Ok(true)
+    }
+
+    async fn fork(
+        &mut self,
+        permit: OwnedSemaphorePermit,
+        warm_hold: Reservation,
+    ) -> io::Result<()> {
         let (index, entry) = self
             .workers
             .iter_mut()
             .enumerate()
             .find(|(_, worker)| worker.is_none())
             .ok_or(ErrorKind::InvalidData)?;
-        let (socket, worker_calls) = UnixStream::pair()?;
         let (grants_node, worker_grants) = UnixStream::pair()?;
         grants_node.set_nonblocking(true)?;
         let grants_node = net::UnixStream::from_std(grants_node)?;
-        let (released_tx, released_rx) = oneshot::channel();
-        let request = Arc::new(Request {
-            socket,
-            grants: grants_node,
-            slot: pages,
-            permit,
-            tracker: RequestTracker::new(Arc::clone(&self.memory), released_tx),
-        });
         let slot = u32::try_from(index).map_err(Error::other)?;
-        pass(&self.pipe, slot, &[worker_calls.as_fd(), worker_grants.as_fd()]).await?;
+        pass(&self.pipe, slot, &[worker_grants.as_fd()]).await?;
         *entry = Some(Worker {
-            request,
-            state: Phase::Starting { released: released_rx },
+            grants: grants_node,
+            request: None,
+            started: false,
+            warm_hold,
+            permit: Arc::new(permit),
+            state: Phase::Warm,
             refusal: None,
             pending_up: None,
             grant_buf: [0_u8; shukuzo_allocator::MESSAGE_BYTES],
@@ -1136,22 +1228,29 @@ impl Parent {
     ) -> io::Result<Option<oneshot::Sender<Call>>> {
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
-        worker.request.slot.absorb(guard);
-        if write_bytes(&worker.request.grants, &[1]).await.is_err() {
-            worker.request.slot.release(self.slot_cost);
-            worker.grants_open = false;
-            worker.state = Phase::Stopping;
+        let (node_calls, worker_calls) = UnixStream::pair()?;
+        let grants = &worker.grants;
+        let sent = grants
+            .async_io(Interest::WRITABLE, || control::send_fd(grants, 1, worker_calls.as_fd()))
+            .await;
+        drop(worker_calls);
+        if sent.is_err() {
+            drop(guard);
+            worker.transition_to_stopping();
             self.kill(index).await?;
             return Ok(Some(caller));
         }
-        let (sender, status) = oneshot::channel();
-        let admitted = self.memory.next_admission();
-        let Phase::Waiting { released } =
-            core::mem::replace(&mut worker.state, Phase::Serving { send: sender, admitted })
-        else {
-            return Err(Error::from(ErrorKind::InvalidData));
-        };
-        let call = Call { request: Arc::clone(&worker.request), status, released };
+        let (released_tx, released_rx) = oneshot::channel();
+        let request = Arc::new(Request {
+            socket: node_calls,
+            slot: guard,
+            permit: Arc::clone(&worker.permit),
+            tracker: RequestTracker::new(Arc::clone(&self.memory), released_tx),
+        });
+        let (send, status) = oneshot::channel();
+        worker.request = Some(Arc::clone(&request));
+        worker.state = Phase::Serving { send, admitted: self.memory.next_admission() };
+        let call = Call { request, status, released: released_rx };
         // reason: losing the caller drops its receiver and cancels the slot.
         caller.send(call).unwrap_or(());
         Ok(None)
@@ -1161,23 +1260,19 @@ impl Parent {
         let index = usize::try_from(slot).map_err(Error::other)?;
         let entry = self.workers.get_mut(index).ok_or(ErrorKind::InvalidData)?;
         let worker = entry.as_mut().ok_or(ErrorKind::InvalidData)?;
-        if matches!(worker.state, Phase::Starting { released: _ }) {
-            if let Phase::Starting { released } =
-                core::mem::replace(&mut worker.state, Phase::Stopping)
-            {
-                worker.state = Phase::Waiting { released };
-            }
+        if !worker.started {
+            worker.started = true;
             return Ok(None);
         }
         let status = ExitStatus::from_raw(self.pipe.read_i32_le().await?);
         let exited = entry.take().ok_or(ErrorKind::InvalidData)?;
+        drop((exited.warm_hold, exited.permit));
+        let Some(request) = exited.request else { return Ok(None) };
+        request.release_worker();
+        drop(request);
         let (send, preempted, refusal) = match exited.state {
             Phase::Serving { send, admitted: _ } => (send, false, exited.refusal),
             Phase::Preempting { send, refusal } => {
-                // Worker process is dead and reaped; return its worker-side bytes immediately,
-                // keeping only the node-side call charge until the caller drops `Call.request`.
-                let release = exited.request.slot.held().saturating_sub(self.memory.call_cost);
-                exited.request.slot.release(release);
                 let preempted = status.signal() == Some(libc::SIGKILL);
                 let refusal = if preempted {
                     Some(exited.refusal.unwrap_or(refusal))
@@ -1186,65 +1281,102 @@ impl Parent {
                 };
                 (send, preempted, refusal)
             }
-            Phase::Starting { released: _ } | Phase::Waiting { released: _ } | Phase::Stopping => {
-                return Ok(None);
-            }
+            Phase::Stopping | Phase::Warm => return Ok(None),
         };
-        drop(exited.request);
         // reason: a cancelled call has no receiver.
         send.send(Ending { status, refusal, preempted }).unwrap_or(());
         Ok(if !preempted && Abnormal::is_abnormal(status) { Some(status) } else { None })
     }
 
-    async fn preempt_youngest(&mut self, needed: usize) -> io::Result<PreemptOutcome> {
-        let mut youngest: Option<(usize, u64, &mut Worker)> = None;
-        for (index, entry) in self.workers.iter_mut().enumerate() {
-            let Some(worker) = entry.as_mut() else { continue };
-            if let Phase::Serving { send: _, admitted } = worker.state
-                && youngest.as_ref().is_none_or(|(_, best, _)| admitted > *best)
-            {
-                youngest = Some((index, admitted, worker));
-            }
-        }
-        if let Some((index, _, worker)) = youngest {
-            let base = self.memory.stack + self.memory.call;
-            let refusal = Refusal {
-                held: worker.request.slot.current_limit(base),
-                needed,
-                free: self.memory.free(),
-                budget: self.memory.budget,
-            };
-            let Phase::Serving { send, admitted: _ } =
-                core::mem::replace(&mut worker.state, Phase::Stopping)
-            else {
-                return Err(Error::from(ErrorKind::InvalidData));
-            };
-            worker.state = Phase::Preempting { send, refusal };
-            worker.pending_up = None;
-            worker.grants_open = false;
-            self.kill(index).await?;
+    async fn preempt_youngest(
+        &mut self,
+        needed: usize,
+        deficit: usize,
+    ) -> io::Result<PreemptOutcome> {
+        if self.reclaim_warm(None, deficit).await? {
             return Ok(PreemptOutcome::Preempted);
         }
-        let draining = self.workers.iter().any(|entry| {
-            entry.as_ref().is_some_and(|worker| {
-                matches!(worker.state, Phase::Preempting { send: _, refusal: _ } | Phase::Stopping)
-            })
-        });
+        let draining = self.workers.iter().flatten().any(|worker| !worker.is_live());
         if draining {
             return Ok(PreemptOutcome::Draining);
         }
-        let mut killed_prefork = false;
-        for index in 0..self.workers.len() {
-            let Some(Some(worker)) = self.workers.get_mut(index) else { continue };
-            if worker.is_pre_forked() {
-                worker.state = Phase::Stopping;
-                worker.pending_up = None;
-                worker.grants_open = false;
-                self.kill(index).await?;
-                killed_prefork = true;
+        let mut youngest: Option<(usize, u64)> = None;
+        for (index, entry) in self.workers.iter().enumerate() {
+            let Some(worker) = entry.as_ref() else { continue };
+            if let Phase::Serving { send: _, admitted } = worker.state
+                && youngest.is_none_or(|(_, best)| admitted > best)
+            {
+                youngest = Some((index, admitted));
             }
         }
-        Ok(if killed_prefork { PreemptOutcome::Preempted } else { PreemptOutcome::Empty })
+        let Some((index, _)) = youngest else { return Ok(PreemptOutcome::Empty) };
+        let worker =
+            self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
+        let base = self.memory.stack + self.memory.call;
+        let request = worker.request.as_ref().ok_or(ErrorKind::InvalidData)?;
+        let Phase::Serving { send, admitted: _ } =
+            core::mem::replace(&mut worker.state, Phase::Stopping)
+        else {
+            return Err(Error::from(ErrorKind::InvalidData));
+        };
+        let refusal = Refusal {
+            held: request.slot.current_limit(worker.warm_hold.held(), base),
+            needed,
+            free: self.memory.free(),
+            budget: self.memory.budget,
+        };
+        worker.state = Phase::Preempting { send, refusal };
+        worker.pending_up = None;
+        worker.grants_open = false;
+        self.kill(index).await?;
+        Ok(PreemptOutcome::Preempted)
+    }
+
+    async fn resolve_up(&mut self, index: usize, first: usize, second: usize) -> io::Result<()> {
+        let attempt = {
+            let worker =
+                self.workers.get(index).and_then(Option::as_ref).ok_or(ErrorKind::InvalidData)?;
+            try_worker_up(&self.memory, worker, first, second)
+        };
+        let Some(outcome) = attempt else { return Ok(()) };
+        let answer = match outcome {
+            Ok(granted) => granted,
+            Err(refusal) => {
+                let deficit = self.up_deficit(index, first);
+                if let Some(deficit) = deficit
+                    && self.reclaim_warm(None, deficit).await?
+                {
+                    if let Some(Some(worker)) = self.workers.get_mut(index) {
+                        worker.pending_up = Some((first, second));
+                    }
+                    return Ok(());
+                }
+                if let Some(Some(worker)) = self.workers.get_mut(index) {
+                    let _ = worker.refusal.get_or_insert(refusal);
+                }
+                0
+            }
+        };
+        let worker =
+            self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
+        if write_reply(&worker.grants, answer).await.is_err() {
+            worker.transition_to_stopping();
+            self.kill(index).await?;
+        }
+        Ok(())
+    }
+
+    fn up_deficit(&self, index: usize, needed: usize) -> Option<usize> {
+        let worker = self.workers.get(index)?.as_ref()?;
+        let base = self.memory.stack + self.memory.call;
+        let needed_cost = base.checked_add(needed).and_then(charge)?;
+        if needed_cost > self.memory.budget {
+            return None;
+        }
+        let held = worker.warm_hold.held() + worker.request.as_ref()?.slot.held();
+        let delta = needed_cost.checked_sub(held)?;
+        let deficit = delta.saturating_sub(self.memory.free());
+        if deficit > 0 { Some(deficit) } else { None }
     }
 
     async fn flush_pending_ups(&mut self) -> io::Result<()> {
@@ -1252,53 +1384,81 @@ impl Parent {
             if self.memory.serving_waiters() > 0 {
                 break;
             }
-            let Some(Some(worker)) = self.workers.get_mut(index) else { continue };
-            let Some((first, second)) = worker.pending_up.take() else { continue };
-            if !matches!(worker.state, Phase::Serving { send: _, admitted: _ }) {
-                continue;
-            }
-            let Some(answer) =
-                handle_worker_settle(&self.memory, worker, shukuzo_allocator::OP_UP, first, second)
-            else {
-                continue;
-            };
-            if write_reply(&worker.request.grants, answer).await.is_err() {
-                worker.grants_open = false;
-                worker.state = Phase::Stopping;
-                self.kill(index).await?;
-            }
+            let pending = self
+                .workers
+                .get_mut(index)
+                .and_then(Option::as_mut)
+                .and_then(|worker| worker.pending_up.take());
+            let Some((first, second)) = pending else { continue };
+            self.resolve_up(index, first, second).await?;
         }
         Ok(())
     }
 
-    async fn handle(&mut self, command: Action) -> io::Result<()> {
+    async fn handle_idle(&mut self, index: usize, reuse: Reuse) -> io::Result<()> {
+        let warm = count_warm(&self.workers);
+        let worker =
+            self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
+        let room = reuse == Reuse::Allowed && warm < self.warm_cap && worker.refusal.is_none();
+        if room
+            && let Phase::Serving { send: sender, admitted: _ } = &worker.state
+            && !sender.is_closed()
+        {
+            let Phase::Serving { send, admitted: _ } =
+                core::mem::replace(&mut worker.state, Phase::Warm)
+            else {
+                return Err(Error::from(ErrorKind::InvalidData));
+            };
+            let request = worker.request.take().ok_or(ErrorKind::InvalidData)?;
+            request.release_worker();
+            drop(request);
+            let ending =
+                Ending { status: ExitStatus::from_raw(0), refusal: None, preempted: false };
+            // reason: the caller may have cancelled after the idle report.
+            send.send(ending).unwrap_or(());
+            return Ok(());
+        }
+        worker.grants_open = false;
+        if write_bytes(&worker.grants, &[0]).await.is_err() {
+            worker.transition_to_stopping();
+            self.kill(index).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle(&mut self, command: Action, reuse: Reuse) -> io::Result<()> {
         let index = match command {
-            Action::Kill(index) => index,
-            Action::Settle { index, op, first, second } => {
+            Action::Settle { index, op: shukuzo_allocator::OP_IDLE, first: _, second: _ } => {
+                return self.handle_idle(index, reuse).await;
+            }
+            Action::Settle { index, op: shukuzo_allocator::OP_UP, first, second } => {
+                if self.memory.serving_waiters() > 0 {
+                    if let Some(Some(worker)) = self.workers.get_mut(index) {
+                        worker.pending_up = Some((first, second));
+                    }
+                    return Ok(());
+                }
+                return self.resolve_up(index, first, second).await;
+            }
+            Action::Settle { index, op: shukuzo_allocator::OP_DOWN, first, second: _ } => {
                 let worker = self
                     .workers
                     .get_mut(index)
                     .and_then(Option::as_mut)
                     .ok_or(ErrorKind::InvalidData)?;
-                if op == shukuzo_allocator::OP_UP && self.memory.serving_waiters() > 0 {
-                    worker.pending_up = Some((first, second));
-                    return Ok(());
-                }
-                if let Some(answer) = handle_worker_settle(&self.memory, worker, op, first, second)
+                if let Some(answer) = handle_worker_down(&self.memory, worker, first)
+                    && write_reply(&worker.grants, answer).await.is_ok()
                 {
-                    if write_reply(&worker.request.grants, answer).await.is_ok() {
-                        return Ok(());
-                    }
-                    worker.grants_open = false;
+                    return Ok(());
                 }
                 index
             }
+            Action::Kill(index) | Action::Settle { index, op: _, first: _, second: _ } => index,
         };
-        self.kill(index).await?;
         if let Some(Some(worker)) = self.workers.get_mut(index) {
-            worker.pending_up = None;
-            worker.state = Phase::Stopping;
+            worker.transition_to_stopping();
         }
+        self.kill(index).await?;
         Ok(())
     }
 
@@ -1307,11 +1467,14 @@ impl Parent {
         let status = self.child.wait().await?;
         drop(self.zygote_hold);
         for worker in self.workers.into_iter().flatten() {
-            drop(worker.state);
-            // Only the hangup proves exit; ignore shutdown errors if the peer already closed.
-            drop(worker.request.socket.shutdown(Shutdown::Write));
-            closed(&worker.request.socket).await?;
-            drop(worker.request);
+            if let Some(active) = &worker.request {
+                drop(active.socket.shutdown(Shutdown::Write));
+            }
+            // Only the grant socket stays open across calls until the orphan exits.
+            closed(&worker.grants.into_std()?).await?;
+            if let Some(active) = worker.request {
+                active.release_worker();
+            }
         }
         Ok(status)
     }
@@ -1334,7 +1497,9 @@ impl Parent {
     ) -> io::Result<Vec<ExitStatus>> {
         let mut abnormal = Vec::new();
         for index in 0..self.workers.len() {
-            if self.workers.get(index).and_then(Option::as_ref).is_some_and(Worker::is_pre_forked) {
+            let Some(Some(worker)) = self.workers.get_mut(index) else { continue };
+            if worker.is_warm() {
+                worker.transition_to_stopping();
                 self.kill(index).await?;
             }
         }
@@ -1349,11 +1514,13 @@ impl Parent {
             }
             tokio::select! {
                 Some(request) = next_preempt(preempt) => {
-                    let outcome = self.preempt_youngest(request.needed).await?;
+                    let outcome = self.preempt_youngest(request.needed, request.deficit).await?;
                     // reason: caller may have cancelled while waiting for preemption.
                     request.reply.send(outcome).unwrap_or(());
                 }
-                command = action(&mut self.workers, &mut self.cursor) => self.handle(command).await?,
+                command = action(&mut self.workers, &mut self.cursor) => {
+                    self.handle(command, Reuse::Forbidden).await?;
+                }
                 slot = read_slot(&mut self.pipe, &mut self.report_slot, &mut self.report_len) => {
                     if let Some(status) = self.report(slot?).await? {
                         abnormal.push(status);
@@ -1394,8 +1561,12 @@ async fn forward_preempt(
     request.reply.send(PreemptOutcome::Empty).unwrap_or(());
 }
 
-fn count_pre_forked(workers: &[Option<Worker>]) -> usize {
-    workers.iter().filter(|worker| worker.as_ref().is_some_and(Worker::is_pre_forked)).count()
+fn count_warm(workers: &[Option<Worker>]) -> usize {
+    workers.iter().filter(|worker| worker.as_ref().is_some_and(Worker::is_warm)).count()
+}
+
+fn count_live(workers: &[Option<Worker>]) -> usize {
+    workers.iter().filter(|worker| worker.as_ref().is_some_and(Worker::is_live)).count()
 }
 
 fn record_retiring<W: Write>(
@@ -1453,6 +1624,7 @@ impl<K> Supervisor<K> {
         let declaration = load(&self.key.borrow_and_update())?;
         let parent = Parent::start(
             self.max_workers,
+            self.pre_fork,
             declaration,
             Arc::clone(&self.memory),
             self.binary.as_deref(),
@@ -1471,7 +1643,7 @@ impl<K> Supervisor<K> {
         retiring_preempt: &mut Option<mpsc::Sender<PreemptRequest>>,
         request: PreemptRequest,
     ) -> io::Result<()> {
-        let outcome = parent.preempt_youngest(request.needed).await?;
+        let outcome = parent.preempt_youngest(request.needed, request.deficit).await?;
         if outcome == PreemptOutcome::Empty && retiring_preempt.is_some() {
             forward_preempt(retiring_preempt, request).await;
         } else {
@@ -1481,9 +1653,24 @@ impl<K> Supervisor<K> {
         Ok(())
     }
 
-    fn can_fork(&self, parent: &Parent, pages: usize) -> bool {
-        count_pre_forked(&parent.workers) < self.pre_fork
-            && self.memory.free() >= pages + parent.slot_cost
+    fn can_fork(&self, parent: &Parent) -> bool {
+        if parent.has_pending_up() {
+            return false;
+        }
+        let warm = count_warm(&parent.workers);
+        let live = count_live(&parent.workers);
+        if self.pending.is_some() && warm == 0 {
+            return self.memory.free() >= parent.warm_cost + parent.admit_cost;
+        }
+        if live >= parent.warm_cap {
+            return false;
+        }
+        let min_free = if live == warm {
+            parent.warm_cost + parent.admit_cost
+        } else {
+            parent.warm_cost.saturating_mul(2)
+        };
+        self.memory.free() >= min_free
     }
 
     async fn try_admit_pending(
@@ -1491,19 +1678,28 @@ impl<K> Supervisor<K> {
         memory: &Arc<Memory>,
         parent: &mut Parent,
     ) -> io::Result<bool> {
-        let free = parent
+        if pending.is_none() || parent.has_pending_up() {
+            return Ok(false);
+        }
+        let Some(index) = parent
             .workers
             .iter()
-            .position(|worker| worker.as_ref().is_some_and(Worker::is_waiting));
-        if pending.is_some()
-            && let Some(index) = free
-            && let Reserve::Taken(guard) = memory.try_reserve(parent.slot_cost)
-        {
-            let caller = pending.take().ok_or(ErrorKind::InvalidData)?;
-            *pending = parent.admit(index, caller, guard).await?;
-            return Ok(true);
+            .position(|worker| worker.as_ref().is_some_and(Worker::is_waiting))
+        else {
+            return Ok(false);
+        };
+        match memory.try_reserve(parent.admit_cost) {
+            Reserve::Taken(guard) => {
+                let caller = pending.take().ok_or(ErrorKind::InvalidData)?;
+                *pending = parent.admit(index, caller, guard).await?;
+                Ok(true)
+            }
+            Reserve::Refused(free) => {
+                let deficit = parent.admit_cost.saturating_sub(free);
+                let _ = parent.reclaim_warm(Some(index), deficit).await?;
+                Ok(false)
+            }
         }
-        Ok(false)
     }
 
     async fn serve<W: Write + Send>(
@@ -1538,9 +1734,9 @@ impl<K> Supervisor<K> {
             if open && Self::try_admit_pending(&mut self.pending, &self.memory, parent).await? {
                 continue;
             }
-            // Leave room to admit one waiting worker even at the minimum budget.
-            let pages = parent.image / PAGE_ENTRIES;
-            let can_fork = open && self.can_fork(parent, pages);
+            let reuse =
+                if open && !parent.has_pending_up() { Reuse::Allowed } else { Reuse::Forbidden };
+            let can_fork = open && self.can_fork(parent);
             tokio::select! {
                 biased;
                 () = wait_stopped(&mut self.stop) => return Ok(false),
@@ -1552,14 +1748,16 @@ impl<K> Supervisor<K> {
                     record_retiring(previous, abnormal, output)?;
                 }
                 update = self.key.changed(), if retiring.is_empty() => return Ok(update.is_ok()),
-                command = action(&mut parent.workers, &mut parent.cursor) => parent.handle(command).await?,
+                command = action(&mut parent.workers, &mut parent.cursor) => {
+                    parent.handle(command, reuse).await?;
+                }
                 slot = read_slot(&mut parent.pipe, &mut parent.report_slot, &mut parent.report_len) => {
                     if let Some(status) = parent.report(slot?).await? {
                         abnormal.record(status, output)?;
                     }
                 }
                 permit = Arc::clone(permits).acquire_owned(), if can_fork => {
-                    if let Reserve::Taken(guard) = self.memory.try_reserve(pages) {
+                    if let Reserve::Taken(guard) = self.memory.try_reserve(parent.warm_cost) {
                         parent.fork(permit.map_err(Error::other)?, guard).await?;
                     }
                 }
@@ -1637,6 +1835,7 @@ impl<K> Running<K> {
             let declaration = load(&self.supervisor.key.borrow_and_update())?;
             let start = Parent::start(
                 self.supervisor.max_workers,
+                self.supervisor.pre_fork,
                 declaration,
                 Arc::clone(&self.supervisor.memory),
                 self.supervisor.binary.as_deref(),

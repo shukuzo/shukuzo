@@ -196,6 +196,62 @@ fn input_root_is_one_fixed_allowance_for_every_listener() {
     assert_eq!(root.remaining(), 536_870_912);
 }
 
+#[tokio::test]
+async fn a_thousand_partial_requests_per_transport_share_input_without_waiting() {
+    let config = RpcConfiguration {
+        max_connections: 2000,
+        max_request_size: crate::cli::RPC_MAX_REQUEST_MEGABYTES,
+        ..configuration()
+    };
+    let bound = bind(&config, NonZero::<usize>::MIN).unwrap();
+    let root = Arc::clone(bound.input());
+    let (server, methods) = start(
+        &Weak::new(),
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        RpcModule::new(()),
+        Vec::new(),
+        None,
+        Arc::new(Semaphore::new(2)),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let address = server.listen_addrs()[0];
+    let upgrade = WS_UPGRADE.replace("{host}", &address.to_string());
+    let mut clients = Vec::with_capacity(2000);
+    wait::completed("all sockets hold partial input", async {
+        for _ in 0..1000 {
+            let mut http = TcpStream::connect(address).await.unwrap();
+            http.write_all(b"POST / HTTP/1.1\r\n").await.unwrap();
+            clients.push(http);
+            let mut ws = TcpStream::connect(address).await.unwrap();
+            ws.write_all(upgrade.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let _ = upgraded(&mut ws, &mut response).await;
+            assert!(response.starts_with(b"HTTP/1.1 101 "));
+            ws.write_all(&[0x81, 0xBC, 0, 0, 0, 0, b'{']).await.unwrap();
+            clients.push(ws);
+        }
+        let pair = 4 * input::READ_BYTES + 139 + 6 + 60 + input::websocket_workspace(60);
+        while root.remaining() != INPUT_BYTES - 1000 * pair {
+            assert_eq!(root.waiting(), 0);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(root.waiting(), 0);
+    })
+    .await;
+    let stopped = server.handle().clone();
+    drop((clients, server, methods));
+    wait::completed("all partial requests stop", stopped.stopped()).await;
+    wait::completed("all input is returned", async {
+        while root.remaining() != INPUT_BYTES {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_http_and_websocket_answers_match_sdk_bytes() {
     let config = configuration();
@@ -712,6 +768,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     let mut config = RpcConfiguration {
         cors: Some(vec!["http://allowed.test".into()]),
         port: occupied_address.port(),
+        max_request_size: crate::cli::RPC_MAX_REQUEST_MEGABYTES,
         message_buffer_capacity: 2,
         batch_config: RpcBatchRequestConfig::Disabled,
         ..configuration()
@@ -1157,11 +1214,11 @@ async fn executions_holding_every_permit_delay_no_point_read() {
         .unwrap();
     let points = Arc::new(AtomicUsize::new(0));
     let read = Arc::clone(&points);
-    let point = Entry::Point(Arc::new(move |_, buffer: &mut Vec<u8>, _| {
+    let point = call::tests::point_entry(move |_, buffer: &mut Vec<u8>, _| {
         let _ = read.fetch_add(1, Ordering::Relaxed);
         buffer.extend_from_slice(br#""point""#);
         Ok(())
-    }));
+    });
     let pool = Arc::new(Semaphore::new(POINT_PARALLELISM));
     let registry = Registry::new();
     let (server, _methods) = start(
@@ -1676,7 +1733,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         max_subscriptions: 1,
         message_buffer: 4,
         sockets: sockets::Sockets::new(4, sockets::FIRST_REQUEST),
-        idle: Default::default(),
+        idle: idle::Idle::new(shukuzo_store::SeedableRandomState::fixed()),
         rate_limit: None,
         trust_proxy_headers: false,
         whitelist: Vec::new(),
@@ -1815,6 +1872,7 @@ fn bootstrap_configuration_round_trips_operator_flags() {
         warp_sync_checkpoint_rpc: true,
         service_methods: vec![String::from("shukuzo_status"), String::from("system_syncState")],
         offchain_runtime_slots: NonZeroU32::new(8).unwrap(),
+        query_memory: 1 << 30,
         filter_seed: [7, 19],
         hasher_seed: 99,
         log_directives: vec![String::from("shukuzo_node::listener=debug")],

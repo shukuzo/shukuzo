@@ -50,6 +50,9 @@ pub const HAS_POOL_MAINTAINED: u32 = 1 << 5;
 /// `block_gap_start` and `block_gap_end` hold a non-empty store block gap range.
 pub const HAS_BLOCK_GAP: u32 = 1 << 6;
 
+/// `first_kept_state` holds the store's synchronous kept-state floor.
+pub const HAS_STATE_FLOOR: u32 = 1 << 7;
+
 /// Consistent lock-free snapshot read from the shared status page.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,10 +90,11 @@ pub struct Snapshot {
     /// Count of current unfinalized leaves in the block tree.
     pub number_leaves: u32,
     /// Bitmask of status flags (`IS_MAJOR_SYNCING`, `IS_BABE`, `HAS_FINALIZED_STATE`,
-    /// `IS_LISTENING`, `SHOULD_HAVE_PEERS`, `HAS_POOL_MAINTAINED`, `HAS_BLOCK_GAP`).
+    /// `IS_LISTENING`, `SHOULD_HAVE_PEERS`, `HAS_POOL_MAINTAINED`, `HAS_BLOCK_GAP`,
+    /// `HAS_STATE_FLOOR`).
     pub flags: u32,
-    /// Reserved zero padding keeping the C layout 8-byte aligned without implicit padding.
-    pub reserved: u32,
+    /// Lowest finalized canonical block number guaranteed unpruned (valid when `HAS_STATE_FLOOR`).
+    pub first_kept_state: u32,
     /// Number of transactions currently in the ready pool queue.
     pub ready: u64,
     /// Total encoded bytes in the ready pool queue.
@@ -124,7 +128,7 @@ impl Snapshot {
             block_gap_end: 0,
             number_leaves: 1,
             flags,
-            reserved: 0,
+            first_kept_state: 0,
             ready: 0,
             ready_bytes: 0,
             future: 0,
@@ -175,6 +179,16 @@ impl Snapshot {
         } else {
             None
         }
+    }
+
+    /// Whether `first_kept_state` carries a synchronous kept-state floor.
+    pub const fn has_state_floor(&self) -> bool {
+        self.flags & HAS_STATE_FLOOR != 0
+    }
+
+    /// Returns the lowest finalized canonical block number guaranteed unpruned when published.
+    pub const fn first_kept_state(&self) -> Option<u32> {
+        if self.has_state_floor() { Some(self.first_kept_state) } else { None }
     }
 }
 
@@ -231,11 +245,10 @@ pub struct PoolUpdate {
     pub future_bytes: u64,
 }
 
-/// Chain-head update published to the shared page after appending to the node's chain event log.
+/// Synchronous store head, block gap, and kept-state floor published on commit, finalize, revert,
+/// backfill, close, and prune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChainUpdate {
-    /// Monotonic 1-based sequence assigned by the node's chain event log before publishing.
-    pub seq: u64,
+pub struct StoreStateUpdate {
     /// Current best block hash.
     pub best_hash: [u8; HASH_BYTES],
     /// Current best block number.
@@ -250,7 +263,16 @@ pub struct ChainUpdate {
     pub block_gap: Option<(u32, u32)>,
     /// Whether the store holds finalized state.
     pub has_finalized_state: bool,
-    /// Whether the active consensus engine is BABE (updated dynamically across Aura-to-BABE transitions).
+    /// Lowest finalized canonical block number guaranteed unpruned, when finalized state is held.
+    pub first_kept_state: Option<u32>,
+}
+
+/// Chain event sequence and consensus metadata published without overwriting synchronous store heads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainEventUpdate {
+    /// Monotonic 1-based sequence assigned by the node's chain event log before publishing.
+    pub seq: u64,
+    /// Whether the active consensus engine is BABE.
     pub is_babe: bool,
 }
 
@@ -410,20 +432,16 @@ impl SharedPageWriter {
         Ok(Self { memfd, memory, wakeup, state })
     }
 
-    /// Publishes an imported or finalized block update with the monotonic sequence assigned by the
-    /// node's single chain event log writer.
-    pub fn publish_chain(&self, update: &ChainUpdate) {
+    /// Synchronously publishes store heads, block gap, and the kept-state floor into the shared
+    /// page without altering `chain_seq`, signaling the wakeup `eventfd` only when a field changes.
+    pub fn publish_store_state(&self, update: &StoreStateUpdate) {
         self.publish(|snapshot| {
-            assert!(
-                update.seq >= snapshot.chain_seq,
-                "chain_seq published out of order by single chain event writer"
-            );
-            snapshot.chain_seq = update.seq;
             snapshot.best_hash = update.best_hash;
             snapshot.best_number = update.best_number;
             snapshot.finalized_hash = update.finalized_hash;
             snapshot.finalized_number = update.finalized_number;
             snapshot.number_leaves = update.number_leaves;
+            snapshot.first_kept_state = update.first_kept_state.unwrap_or(0);
             let (start, end) = update.block_gap.unwrap_or((0, 0));
             snapshot.block_gap_start = start;
             snapshot.block_gap_end = end;
@@ -434,14 +452,27 @@ impl SharedPageWriter {
             if update.has_finalized_state {
                 active |= HAS_FINALIZED_STATE;
             }
-            if update.is_babe {
-                active |= IS_BABE;
+            if update.first_kept_state.is_some() {
+                active |= HAS_STATE_FLOOR;
             }
             update_flags(
                 &mut snapshot.flags,
-                HAS_BLOCK_GAP | HAS_FINALIZED_STATE | IS_BABE,
+                HAS_BLOCK_GAP | HAS_FINALIZED_STATE | HAS_STATE_FLOOR,
                 active,
             );
+        });
+    }
+
+    /// Publishes an updated `chain_seq` and consensus engine flag without overwriting synchronous
+    /// store head, block gap, or kept-state floor fields.
+    pub fn publish_chain_event(&self, update: ChainEventUpdate) {
+        self.publish(|snapshot| {
+            assert!(
+                update.seq >= snapshot.chain_seq,
+                "chain_seq published out of order by single chain event writer"
+            );
+            snapshot.chain_seq = update.seq;
+            update_flags(&mut snapshot.flags, IS_BABE, if update.is_babe { IS_BABE } else { 0 });
         });
     }
 
@@ -522,12 +553,15 @@ impl SharedPageWriter {
     }
 
     fn publish<F: FnOnce(&mut Snapshot)>(&self, update: F) {
-        {
-            let mut guard = self.lock();
-            update(&mut guard.snapshot);
-            let snapshot = guard.snapshot;
-            self.memory.page().write(&mut guard.seqlock, &snapshot);
+        let mut guard = self.lock();
+        let previous = guard.snapshot;
+        update(&mut guard.snapshot);
+        if guard.snapshot == previous {
+            return;
         }
+        let snapshot = guard.snapshot;
+        self.memory.page().write(&mut guard.seqlock, &snapshot);
+        drop(guard);
         self.signal();
     }
 
@@ -562,8 +596,13 @@ impl SharedPageWriter {
         Err(Errno::NOSYS)
     }
 
-    /// Publishes an imported or finalized block update.
-    pub const fn publish_chain(&self, _update: &ChainUpdate) {
+    /// Synchronously publishes store heads, block gap, and the kept-state floor.
+    pub const fn publish_store_state(&self, _update: &StoreStateUpdate) {
+        match self.0 {}
+    }
+
+    /// Publishes a chain event sequence and consensus metadata update.
+    pub const fn publish_chain_event(&self, _update: ChainEventUpdate) {
         match self.0 {}
     }
 

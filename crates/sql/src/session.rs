@@ -64,15 +64,24 @@ pub(crate) struct Declared {
     pub catalogs: Arc<dyn CatalogProviderList>,
     pub functions: Arc<Functions>,
     pub versions: Arc<planner::VersionPlanner>,
+    pub schemas: tables::PalletSchemas,
+    pub wasm_used: parking_lot::Mutex<bool>,
 }
 
 impl Declared {
     pub(crate) fn load(client: &Client) -> Result<Self, DataFusionError> {
         let key = client.open().declaration_key;
         let versions = Arc::new(planner::VersionPlanner::default());
-        let (catalogs, functions) =
+        let tables::Declarations { catalogs, functions, schemas } =
             tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, &versions)?;
-        Ok(Self { key, catalogs: Arc::new(catalogs), functions: Arc::new(functions), versions })
+        Ok(Self {
+            key,
+            catalogs: Arc::new(catalogs),
+            functions: Arc::new(functions),
+            versions,
+            schemas,
+            wasm_used: parking_lot::Mutex::new(false),
+        })
     }
 
     pub(crate) fn bind_catalog(&self, client: &Arc<Client>) {
@@ -81,6 +90,12 @@ impl Declared {
             ParamValues::List(Vec::new()),
             Relations::Declared,
         )));
+    }
+
+    pub(crate) fn finish_statement(&self) -> bool {
+        self.versions.clear();
+        self.schemas.clear();
+        core::mem::take(&mut *self.wasm_used.lock())
     }
 }
 
@@ -336,6 +351,7 @@ impl Session {
             prepared,
             &self.control,
             &self.executor,
+            &self.declared.wasm_used,
         );
         let listing = if self.information_schema
             && !prepared.declarations_only
@@ -347,8 +363,7 @@ impl Session {
         } else {
             None
         };
-        let missing = ss58::expressions(ast, &mut bindings)?;
-        if let Some((owner, member)) = missing {
+        if let Some((owner, member)) = ss58::expressions(ast, &mut bindings)? {
             return Err(missing_call(prepared, &owner, &member)?);
         }
         Ok(listing)

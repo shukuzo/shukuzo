@@ -109,7 +109,9 @@ impl fmt::Debug for Loaded {
 /// Drops the temporary declaration client before returning so the frozen zygote holds no open
 /// connections and no head facts.
 pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
-    load_with(socket, Worker::try_new)
+    let loaded = load_with(socket, Worker::try_new)?;
+    warmup(&loaded.template, &loaded.runtime)?;
+    Ok(loaded)
 }
 
 fn load_with<F: FnOnce() -> Result<Worker, sc_executor::error::WasmError>>(
@@ -136,16 +138,72 @@ fn load_with<F: FnOnce() -> Result<Worker, sc_executor::error::WasmError>>(
     })
 }
 
-/// Serves one statement call inside a forked worker process and exits cleanly once finished.
-pub fn serve(loaded: Loaded, socket: UnixStream) -> Result<(), WorkerError> {
+fn warmup(
+    template: &SessionStateBuilder,
+    runtime_env: &Arc<RuntimeEnv>,
+) -> Result<(), WorkerError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .event_interval(1)
+        .build()
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let state = template.clone().with_runtime_env(Arc::clone(runtime_env)).build();
+    rt.block_on(async {
+        let logical = state.create_logical_plan("SELECT 1 AS n").await?;
+        let physical = state.create_physical_plan(&logical).await?;
+        let stream = datafusion::physical_plan::execute_stream(physical, state.task_ctx())?;
+        let schema = stream.schema();
+        let mut encoded = FlightDataEncoderBuilder::new()
+            .with_options(IpcWriteOptions::default())
+            .with_schema(schema)
+            .with_dictionary_handling(DictionaryHandling::Resend)
+            .build(stream.map_err(|error| FlightError::from(sql_error(&error))));
+        // Bound: drains the finite single-row warmup stream.
+        while let Some(item) = encoded.next().await {
+            let _ = item.map_err(|error| DataFusionError::External(Box::new(error)))?;
+        }
+        Ok::<(), DataFusionError>(())
+    })?;
+    Ok(())
+}
+
+/// Maximum statement reuses one warm worker serves before exiting cleanly.
+const MAX_REUSES: usize = 256;
+
+/// Serves one or more statement calls inside a forked worker process.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "matches shukuzo_workers::zygote::run's fn(T, UnixStream) worker entry point"
+)]
+pub fn serve(loaded: Loaded, mut socket: UnixStream) -> Result<(), WorkerError> {
+    let mut reuses: usize = 0;
+    // Bound: each pass serves one statement and exits once any reuse predicate fails
+    // or `reuses` reaches `MAX_REUSES`.
+    loop {
+        let reusable = serve_one(&loaded, socket)?;
+        if !reusable || reuses >= MAX_REUSES {
+            break;
+        }
+        let Some(next) = shukuzo_workers::zygote::try_reuse() else { break };
+        socket = next;
+        reuses += 1;
+    }
+    Ok(())
+}
+
+fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
     let (client, task) = match Client::connect_work(socket) {
         Ok(work) => work,
-        Err(Failure::Closed) => return Ok(()),
+        Err(Failure::Closed) => return Ok(false),
         Err(error) => return Err(WorkerError::from(error)),
     };
     let client = Arc::new(client);
-    let outcome = session::control::contained(|| run_task(&loaded, &client, task));
-    drop(loaded);
+    let declaration_matches = loaded
+        .declared
+        .as_ref()
+        .is_some_and(|declared| declared.key == client.open().declaration_key);
+    let outcome = session::control::contained(|| run_task(loaded, &client, task));
+    let wasm_attempted = loaded.declared.as_deref().is_some_and(Declared::finish_statement);
+    let clean_completion = matches!(outcome, Ok(Ok(_)));
     let terminal = match outcome {
         Ok(Ok(terminal)) => terminal,
         Ok(Err(status)) => Terminal::Refusal {
@@ -157,10 +215,18 @@ pub fn serve(loaded: Loaded, socket: UnixStream) -> Result<(), WorkerError> {
             message: format!("query worker panicked: {}", crate::error::wording(&error)),
         },
     };
-    match client.send_terminal(terminal) {
-        Ok(()) | Err(Failure::Closed) => Ok(()),
-        Err(error) => Err(WorkerError::from(error)),
-    }
+    let sent_ok = match client.send_terminal(terminal) {
+        Ok(()) => true,
+        Err(Failure::Closed) => false,
+        Err(error) => return Err(WorkerError::from(error)),
+    };
+    let exclusive_client = Arc::strong_count(&client) == 1;
+    drop(client);
+    let wasm_touched = wasm_attempted || loaded.executor.lock().head().is_some();
+    let pool_empty = loaded.runtime.memory_pool.reserved() == 0;
+    let statement_ok = clean_completion && sent_ok && declaration_matches;
+    let state_clean = exclusive_client && !wasm_touched && pool_empty;
+    Ok(statement_ok && state_clean)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, Status> {

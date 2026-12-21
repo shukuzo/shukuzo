@@ -71,15 +71,11 @@ pub const USAGE: u8 = 2;
 /// 0, a failure's 1, a usage error's 2 and an interrupted command's 130.
 pub const REPAIRED: u8 = 3;
 
-/// The default JSON-RPC connections each listener holds: Substrate's default (sc-cli
-/// `RPC_DEFAULT_MAX_CONNECTIONS`).
-///
-/// `--rpc-max-connections` raises or lowers it, with eviction at the limit.
-pub const RPC_MAX_CONNECTIONS: u32 = 100;
+/// Default number of JSON-RPC connections per listener.
+pub const RPC_MAX_CONNECTIONS: u32 = 10_000;
 
-/// The subscriptions each JSON-RPC connection holds: Substrate's default (sc-cli
-/// `RPC_DEFAULT_MAX_SUBS_PER_CONN`).
-pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 1024;
+/// Default number of subscriptions per JSON-RPC connection.
+pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 10_000;
 
 /// The largest JSON-RPC request, in MiB: the SDK's default (sc-cli `RPC_DEFAULT_MAX_REQUEST_SIZE_MB`).
 pub const RPC_MAX_REQUEST_MEGABYTES: u32 = 15;
@@ -324,6 +320,7 @@ pub struct Run {
     pub rpc: Interfaces,
     pub rpc_methods: RpcMethods,
     pub rpc_max_connections: u32,
+    pub rpc_max_subscriptions_per_connection: u32,
     pub warp_sync_checkpoint_rpc: Option<()>,
     pub cors: Option<Cors>,
     pub rate_limit: RateLimit,
@@ -362,6 +359,7 @@ impl Run {
         rpc: Interfaces::Localhost,
         rpc_methods: RpcMethods::Auto,
         rpc_max_connections: RPC_MAX_CONNECTIONS,
+        rpc_max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
         warp_sync_checkpoint_rpc: None,
         cors: None,
         rate_limit: RateLimit {
@@ -936,7 +934,7 @@ fn rpc(run: &Run) -> RpcConfiguration {
         max_connections: run.rpc_max_connections,
         max_payload_in_mb: RPC_MAX_REQUEST_MEGABYTES,
         max_payload_out_mb: max_response_size,
-        max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+        max_subscriptions_per_connection: run.rpc_max_subscriptions_per_connection,
         max_buffer_capacity_per_connection: RPC_MESSAGE_BUFFER,
         rpc_methods: run.rpc_methods,
         rate_limit: run.rate_limit.calls_per_minute,
@@ -958,7 +956,7 @@ fn rpc(run: &Run) -> RpcConfiguration {
         max_request_size: RPC_MAX_REQUEST_MEGABYTES,
         max_response_size,
         id_provider: None,
-        max_subs_per_conn: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+        max_subs_per_conn: run.rpc_max_subscriptions_per_connection,
         port,
         message_buffer_capacity: RPC_MESSAGE_BUFFER,
         batch_config: RpcBatchRequestConfig::Unlimited,

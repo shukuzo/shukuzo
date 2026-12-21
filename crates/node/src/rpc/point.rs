@@ -2,20 +2,19 @@
 //! `state_getStorage`/`state_getStorageAt` and `state_getRuntimeVersion`/`chain_getRuntimeVersion`,
 //! the one implementation of each, answered below jsonrpsee's method wrapper. Each parses its
 //! params as the SDK's generated code does (`jsonrpsee-proc-macros` 0.24.11
-//! `render_server.rs:374-395`), positional or named, reads through the SDK's own chain
-//! implementation or, for storage, the store's value read, and writes its JSON result in place, as
-//! the SDK's serde prints it.
+//! `render_server.rs:374-395`), positional or named, checks `SharedPage` and the serving read
+//! cache inline without blocking the event-loop thread, and resolves misses asynchronously via the
+//! single-flight coalescer.
 
 use std::io::Write as _;
 use std::sync::Arc;
 
 use jsonrpsee::types::Params;
 use parity_scale_codec::{Encode as _, Output};
-use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
-use sc_rpc_api::chain::ChainApiServer;
+use sc_rpc_api::chain;
 use sc_rpc_api::state::Error;
 use serde::Deserialize;
-use shukuzo_core::block::{Block, Header};
+use shukuzo_core::block::Header;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
@@ -23,56 +22,251 @@ use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
 use sp_runtime::generic::DigestItem;
 
-use crate::boundary::BoundaryError;
-use crate::boundary::wire::StateGetRequest;
+use crate::rpc::concurrency::Permits;
 use crate::rpc::remote::client::RemoteClient;
-use crate::rpc::server::{Entries, Entry, Point};
+use crate::rpc::server::{Entries, Entry};
 use crate::rpc::{HashParams, RpcError};
 
-/// The entries over the SDK's chain implementation and `RemoteClient` over the boundary.
-pub(crate) fn entries(
-    chain: Arc<sc_rpc::chain::Chain<Block, RemoteClient>>,
-    client: Arc<RemoteClient>,
-) -> Entries {
-    let block_hash = block_hash(Arc::clone(&chain));
-    let storage = storage(Arc::clone(&client));
-    let runtime_version = runtime_version(client);
+pub(crate) fn entries(client: Arc<RemoteClient>) -> Entries {
+    let header = Arc::new(Point::Header(Arc::clone(&client)));
+    let block_hash = Arc::new(Point::BlockHash(Arc::clone(&client)));
+    let storage = Arc::new(Point::Storage(Arc::clone(&client)));
+    let runtime_version = Arc::new(Point::RuntimeVersion(client));
     vec![
-        ("chain_getHeader", Entry::Point(header(chain))),
-        ("chain_getBlockHash", Entry::Point(Arc::clone(&block_hash))),
-        ("chain_getHead", Entry::Point(block_hash)),
-        ("state_getStorage", Entry::Point(Arc::clone(&storage))),
-        ("state_getStorageAt", Entry::Point(storage)),
-        ("state_getRuntimeVersion", Entry::Point(Arc::clone(&runtime_version))),
-        ("chain_getRuntimeVersion", Entry::Point(runtime_version)),
+        ("chain_getHeader", Entry::CachedPoint(header)),
+        ("chain_getBlockHash", Entry::CachedPoint(Arc::clone(&block_hash))),
+        ("chain_getHead", Entry::CachedPoint(block_hash)),
+        ("state_getStorage", Entry::CachedPoint(Arc::clone(&storage))),
+        ("state_getStorageAt", Entry::CachedPoint(storage)),
+        ("state_getRuntimeVersion", Entry::CachedPoint(Arc::clone(&runtime_version))),
+        ("chain_getRuntimeVersion", Entry::CachedPoint(runtime_version)),
     ]
 }
 
-/// The version of the code selected as in the SDK's code provider (`code_provider.rs:96-133`).
-fn runtime_version(client: Arc<RemoteClient>) -> Point {
-    Arc::new(move |params, output, _| {
-        let hash = match hash(&params)? {
-            Some(hash) => hash,
-            None => client.info().best_hash,
+type ListRead = dyn FnOnce(&mut Vec<u8>) -> Result<(), RpcError> + Send;
+
+pub(crate) enum Point {
+    Header(Arc<RemoteClient>),
+    BlockHash(Arc<RemoteClient>),
+    Storage(Arc<RemoteClient>),
+    RuntimeVersion(Arc<RemoteClient>),
+    #[cfg(test)]
+    Render(Arc<tests::Renderer>),
+}
+
+pub(crate) enum PointStart {
+    Done(Result<(), RpcError>),
+    Pending(Prepared),
+}
+
+pub(crate) enum Prepared {
+    Header { client: Arc<RemoteClient>, hash: H256 },
+    BlockHash { client: Arc<RemoteClient>, height: u32 },
+    Storage { client: Arc<RemoteClient>, hash: H256, key: StorageKey },
+    RuntimeVersion { client: Arc<RemoteClient>, hash: H256 },
+    List(Box<ListRead>),
+}
+
+impl Point {
+    pub(crate) fn start(
+        &self,
+        params: &Params<'_>,
+        limit: usize,
+        output: &mut Vec<u8>,
+    ) -> PointStart {
+        match self.prepare(params, limit, output) {
+            Ok(Some(read)) => PointStart::Pending(read),
+            Ok(None) => PointStart::Done(Ok(())),
+            Err(error) => PointStart::Done(Err(error)),
+        }
+    }
+
+    fn prepare(
+        &self,
+        params: &Params<'_>,
+        limit: usize,
+        output: &mut Vec<u8>,
+    ) -> Result<Option<Prepared>, RpcError> {
+        match self {
+            Self::Header(client) => {
+                let hash = target(client, hash(params)?.as_ref());
+                let Some(found) = client.backend().try_cached_header(&hash) else {
+                    return Ok(Some(Prepared::Header { client: Arc::clone(client), hash }));
+                };
+                header_json(&found, output);
+            }
+            Self::BlockHash(client) => {
+                let number = parse_block_hash_params(params)?;
+                match number {
+                    None => block(Some(&client.info().best_hash), output),
+                    Some(ListOrValue::Value(value)) => {
+                        let height =
+                            u32::try_from(value).map_err(|_error| block_number_error(&value))?;
+                        let Some(found) = client.backend().try_cached_block_hash(height) else {
+                            return Ok(Some(Prepared::BlockHash {
+                                client: Arc::clone(client),
+                                height,
+                            }));
+                        };
+                        block(Some(&found), output);
+                    }
+                    Some(ListOrValue::List(list)) => {
+                        let client = Arc::clone(client);
+                        return Ok(Some(Prepared::List(Box::new(move |buffer| {
+                            block_list(&client, list, limit, buffer)
+                        }))));
+                    }
+                }
+            }
+            Self::Storage(client) => {
+                let StorageParams { key, hash } = parse_storage_params(params)?;
+                let hash = target(client, hash.as_ref());
+                let Some(hit) = client.backend().try_cached_storage(&hash, None, &key.0) else {
+                    return Ok(Some(Prepared::Storage { client: Arc::clone(client), hash, key }));
+                };
+                write_storage_value(hit.as_deref(), limit, output)?;
+            }
+            Self::RuntimeVersion(client) => {
+                let hash = target(client, hash(params)?.as_ref());
+                let Some(code) = client.backend().try_cached_state_code(&hash) else {
+                    return Ok(Some(Prepared::RuntimeVersion { client: Arc::clone(client), hash }));
+                };
+                write_runtime_version(&code.version.0, output)?;
+            }
+            #[cfg(test)]
+            Self::Render(render) => {
+                if matches!(parse_block_hash_params(params), Ok(Some(ListOrValue::List(_)))) {
+                    let render = Arc::clone(render);
+                    return Ok(Some(Prepared::List(Box::new(move |buffer| {
+                        render(Params::new(None), buffer, limit)
+                    }))));
+                }
+                render(params.clone(), output, limit)?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn target(client: &RemoteClient, hash: Option<&H256>) -> H256 {
+    match hash {
+        Some(hash) => *hash,
+        None => client.info().best_hash,
+    }
+}
+
+impl Prepared {
+    pub(crate) async fn resolve(
+        self,
+        permits: Permits,
+        limit: usize,
+        mut output: Vec<u8>,
+    ) -> (Vec<u8>, Result<(), RpcError>) {
+        let result = match self {
+            Self::Header { client, hash } => {
+                match client.backend().header_async(permits, &hash).await {
+                    Ok(Some(header)) => {
+                        header_json(&header, &mut output);
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        output.extend_from_slice(b"null");
+                        Ok(())
+                    }
+                    Err(error) => Err(RpcError::Chain(chain::error::Error::Client(error))),
+                }
+            }
+            Self::BlockHash { client, height } => {
+                match client.backend().block_hash_async(permits, height).await {
+                    Ok(found) => {
+                        block(found.as_ref(), &mut output);
+                        Ok(())
+                    }
+                    Err(error) => Err(RpcError::Chain(chain::error::Error::Client(error))),
+                }
+            }
+            Self::Storage { client, hash, key } => {
+                match client.backend().storage_async(permits, &hash, None, key.0).await {
+                    Ok(value) => write_storage_value(value.as_deref(), limit, &mut output),
+                    Err(error) => Err(crate::rpc::state_error(Error::Client(error))),
+                }
+            }
+            Self::RuntimeVersion { client, hash } => {
+                match client.backend().state_code_async(permits, &hash).await {
+                    Ok(code) => write_runtime_version(&code.version.0, &mut output),
+                    Err(error) => Err(crate::rpc::client_error(*error)),
+                }
+            }
+            Self::List(work) => {
+                return blocking(permits, move || {
+                    let result = work(&mut output);
+                    (output, result)
+                })
+                .await;
+            }
         };
-        let version = client.executor().runtime_version(hash).map_err(crate::rpc::client_error)?;
-        serde_json::to_writer(output, &version).map_err(|error| {
-            crate::rpc::client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(
-                &error,
-            )))
-        })
+        (output, result)
+    }
+}
+
+// Match the SDK's chain backend before it calls the client.
+fn block_number_error(value: &NumberOrHex) -> RpcError {
+    RpcError::Chain(chain::error::Error::Other(format!(
+        "`{value:?}` > u32::MAX, the max block number is u32."
+    )))
+}
+
+async fn blocking<F: FnOnce() -> (Vec<u8>, Result<(), RpcError>) + Send + 'static>(
+    permits: Permits,
+    work: F,
+) -> (Vec<u8>, Result<(), RpcError>) {
+    // reason: the SDK returns an internal error if a blocking callback panics.
+    match tokio::task::spawn_blocking(move || {
+        let _permits_guard = permits;
+        work()
+    })
+    .await
+    {
+        Ok(answer) => answer,
+        Err(_) => (
+            Vec::new(),
+            Err(RpcError::Refuse(Box::new(jsonrpsee::types::ErrorObjectOwned::from(
+                jsonrpsee::types::ErrorCode::InternalError,
+            )))),
+        ),
+    }
+}
+
+fn write_runtime_version(
+    version: &sp_version::RuntimeVersion,
+    output: &mut Vec<u8>,
+) -> Result<(), RpcError> {
+    serde_json::to_writer(output, version).map_err(|error| {
+        crate::rpc::client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(&error)))
     })
 }
 
-/// `chain_getHeader` over `chain`.
-fn header(chain: Arc<sc_rpc::chain::Chain<Block, RemoteClient>>) -> Point {
-    Arc::new(move |params, output, _| {
-        match ChainApiServer::header(&*chain, hash(&params)?)? {
-            Some(found) => header_json(&found, output),
-            None => output.extend_from_slice(b"null"),
+/// Checks the exact encoded response size before allocating or hex-encoding `value`.
+fn write_storage_value(
+    value: Option<&[u8]>,
+    limit: usize,
+    output: &mut Vec<u8>,
+) -> Result<(), RpcError> {
+    match value {
+        Some(value) => {
+            // `"0x"` (3) + 2 hex digits per byte + closing `"` (1) + envelope `}` (1) = 2 * len + 5.
+            let Some(needed) = value.len().checked_mul(2).and_then(|hex| hex.checked_add(5)) else {
+                return Err(RpcError::Exceeded { maximum: limit });
+            };
+            if output.len().saturating_add(needed) > limit {
+                return Err(RpcError::Exceeded { maximum: limit });
+            }
+            output.reserve_exact(needed);
+            bytes(value, output);
         }
-        Ok(())
-    })
+        None => output.extend_from_slice(b"null"),
+    }
+    Ok(())
 }
 
 /// The optional block hash a call names, as its only param.
@@ -94,76 +288,45 @@ struct StorageParams {
     hash: Option<H256>,
 }
 
-/// `chain_getBlockHash` over `chain`. A list of numbers is one lookup per element, bounded only
-/// by the request size, so the server runs such a call on the blocking pool
-/// (`server::call::listed`), as the SDK's blocking registration runs every call.
-fn block_hash(chain: Arc<sc_rpc::chain::Chain<Block, RemoteClient>>) -> Point {
-    Arc::new(move |params, output, limit| {
-        let number = crate::rpc::parameters(&params, |sequence| {
-            Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
-        })?
-        .hash;
-        match ChainApiServer::block_hash(&*chain, number)? {
-            ListOrValue::Value(hash) => block(hash.as_ref(), output),
-            ListOrValue::List(hashes) => block_list(hashes, limit, output),
-        }
-        Ok(())
-    })
+fn parse_block_hash_params(
+    params: &Params<'_>,
+) -> Result<Option<ListOrValue<NumberOrHex>>, RpcError> {
+    Ok(crate::rpc::parameters(params, |sequence| {
+        Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
+    })?
+    .hash)
+}
+
+fn parse_storage_params(params: &Params<'_>) -> Result<StorageParams, RpcError> {
+    Ok(crate::rpc::parameters(params, |sequence| {
+        Ok(StorageParams {
+            key: sequence.next().map_err(Box::new)?,
+            hash: sequence.optional_next().map_err(Box::new)?,
+        })
+    })?)
 }
 
 /// Block hashes as a JSON array, stopping once `output` reaches `limit`.
-fn block_list(hashes: Vec<Option<H256>>, limit: usize, output: &mut Vec<u8>) {
+fn block_list(
+    client: &RemoteClient,
+    list: Vec<NumberOrHex>,
+    limit: usize,
+    output: &mut Vec<u8>,
+) -> Result<(), RpcError> {
     output.push(b'[');
-    for (index, hash) in hashes.into_iter().enumerate() {
+    for (index, value) in list.into_iter().enumerate() {
         if output.len() >= limit {
-            return;
+            return Ok(());
         }
+        let height = u32::try_from(value).map_err(|_error| block_number_error(&value))?;
+        let hash = client.hash(height).map_err(crate::rpc::read_block)?;
         if index > 0 {
             output.push(b',');
         }
         block(hash.as_ref(), output);
     }
     output.push(b']');
-}
-
-/// `state_getStorage` as sc-rpc's `FullState::storage` answers it (`state_full.rs:246-254`):
-/// the value at the block named, or at `client`'s best, read over the boundary.
-fn storage(client: Arc<RemoteClient>) -> Point {
-    Arc::new(move |params, output, limit| {
-        let StorageParams { key, hash } = crate::rpc::parameters(&params, |sequence| {
-            Ok(StorageParams {
-                key: sequence.next().map_err(Box::new)?,
-                hash: sequence.optional_next().map_err(Box::new)?,
-            })
-        })?;
-        let hash = match hash {
-            Some(hash) => hash,
-            None => client.info().best_hash,
-        };
-        let value = client
-            .backend()
-            .boundary()
-            .call(StateGetRequest { block: hash, child: None, key: key.0 })
-            .map_err(|error| {
-                crate::rpc::state_error(Error::Client(Box::new(
-                    BoundaryError::into_blockchain_error(error),
-                )))
-            })?;
-        match value {
-            Some(value) => {
-                // reason: reserve the exact hex string and closing brace so pushing them never
-                // doubles a multi-megabyte storage answer's buffer before it is charged.
-                if let Some(needed) = value.len().checked_mul(2).and_then(|hex| hex.checked_add(5))
-                    && output.len().saturating_add(needed) <= limit
-                {
-                    output.reserve_exact(needed);
-                }
-                bytes(&value, output);
-            }
-            None => output.extend_from_slice(b"null"),
-        }
-        Ok(())
-    })
+    Ok(())
 }
 
 /// An optional block hash as serde prints it.
@@ -193,7 +356,7 @@ impl Output for Hex<'_> {
 /// A header as its serde derive prints it (`sp-runtime` `generic/header.rs`): its fields in
 /// order, the hashes as `0x` hex, the number as `U256`'s `0x` hex without leading zeros, and each
 /// digest log as `0x` hex of its SCALE bytes.
-fn header_json(header: &Header, output: &mut Vec<u8>) {
+pub(crate) fn header_json(header: &Header, output: &mut Vec<u8>) {
     output.extend_from_slice(br#"{"parentHash":"#);
     bytes(header.parent_hash.as_bytes(), output);
     output.extend_from_slice(br#","number":"0x"#);
@@ -231,6 +394,9 @@ fn digest_item(item: &DigestItem, output: &mut Hex<'_>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) type Renderer =
+        dyn Fn(Params<'_>, &mut Vec<u8>, usize) -> Result<(), RpcError> + Send + Sync;
 
     /// A xorshift sequence.
     struct Seeded(u64);
@@ -300,5 +466,20 @@ pub(crate) mod tests {
                 "{header:?}"
             );
         }
+    }
+
+    #[test]
+    fn oversized_storage_value_is_rejected_before_hex_encoding() {
+        let oversized = vec![0xAB; 2 << 20];
+        let limit = 4096;
+        let mut output = Vec::from(br#"{"jsonrpc":"2.0","id":1,"result":"#);
+        let initial_cap = output.capacity();
+        let error = write_storage_value(Some(&oversized), limit, &mut output).unwrap_err();
+        assert!(matches!(error, RpcError::Exceeded { maximum } if maximum == limit));
+        assert_eq!(
+            output.capacity(),
+            initial_cap,
+            "oversized storage value must not allocate hex buffer before rejecting"
+        );
     }
 }

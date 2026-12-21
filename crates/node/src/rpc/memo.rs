@@ -20,7 +20,6 @@ use crate::rpc::concurrency::{self, Permits, Subscription};
 mod pending;
 pub(crate) use pending::{PendingKey, PendingPrefix};
 
-pub(crate) const CALL_MEMO_BYTES: usize = 64 << 20;
 const QUEUED: u8 = 0;
 const STARTED: u8 = 1;
 const ABANDONED: u8 = 2;
@@ -684,6 +683,7 @@ pub(crate) mod tests {
     use crate::rpc::answer::tests::response;
     use crate::rpc::memo::{self, Failure, Key, Memo, Output, serialize_hex};
 
+    pub(crate) const CALL_MEMO_BYTES: usize = 64 << 20;
     const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
     impl Memo {
@@ -730,7 +730,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn memo_publishes_the_worker_panic_to_every_waiter() {
         let memo = Arc::new(Memo::new(
-            memo::CALL_MEMO_BYTES,
+            CALL_MEMO_BYTES,
             Arc::new(tokio::sync::Semaphore::new(1)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
@@ -770,7 +770,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_subscription_produces_its_answer_when_the_shared_call_is_refused() {
         let memo = Arc::new(Memo::new(
-            memo::CALL_MEMO_BYTES,
+            CALL_MEMO_BYTES,
             Arc::new(tokio::sync::Semaphore::new(1)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
@@ -807,7 +807,7 @@ pub(crate) mod tests {
         for length in [10 << 20, 20 << 20] {
             let response = response(1 << 20, &Id::Number(1));
             let memo = Arc::new(Memo::new(
-                memo::CALL_MEMO_BYTES,
+                CALL_MEMO_BYTES,
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 shukuzo_store::SeedableRandomState::fixed(),
@@ -842,7 +842,7 @@ pub(crate) mod tests {
             let peak = peak.unwrap();
             assert!(peak <= 4096, "reading {length} bytes allocated {peak} bytes");
             assert_eq!(response.budget().remaining(), before);
-            assert!(memo.resident_bytes() <= memo::CALL_MEMO_BYTES);
+            assert!(memo.resident_bytes() <= CALL_MEMO_BYTES);
         }
     }
 
@@ -904,7 +904,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .block_on(async {
                     let memo = Arc::new(Memo::new(
-                        memo::CALL_MEMO_BYTES,
+                        CALL_MEMO_BYTES,
                         Arc::new(tokio::sync::Semaphore::new(1)),
                         Arc::new(tokio::sync::Semaphore::new(1)),
                         shukuzo_store::SeedableRandomState::fixed(),
@@ -929,7 +929,7 @@ pub(crate) mod tests {
                         assert_eq!(answer, source);
                         assert_eq!(answer.as_ptr(), source.as_ptr());
                         assert!(memo.resident_bytes() >= length);
-                        assert!(memo.resident_bytes() <= memo::CALL_MEMO_BYTES);
+                        assert!(memo.resident_bytes() <= CALL_MEMO_BYTES);
                     }
                 });
         });
@@ -987,7 +987,7 @@ pub(crate) mod tests {
     async fn oversized_raw_memo_hits_allocate_only_their_refusal() {
         let length = 8 << 20;
         let memo = Arc::new(Memo::new(
-            memo::CALL_MEMO_BYTES,
+            CALL_MEMO_BYTES,
             Arc::new(tokio::sync::Semaphore::new(1)),
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),

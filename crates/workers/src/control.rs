@@ -1,4 +1,4 @@
-//! Each command is a 32-bit value. Two descriptors request a load or fork and none a kill.
+//! Each command is a 32-bit value. A load carries two descriptors, a fork one and a kill none.
 
 use core::mem;
 use std::io::{self, Error, ErrorKind, IoSlice};
@@ -10,59 +10,95 @@ use rustix::net::{self, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
 const SPACE: usize = rustix::cmsg_space!(ScmRights(2));
 
-pub(crate) fn send<F: AsFd>(pipe: &F, value: u32, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
+const fn send_flags() -> SendFlags {
+    cfg_select! {
+        target_os = "linux" => SendFlags::NOSIGNAL,
+        _ => SendFlags::empty(),
+    }
+}
+
+fn send_bytes<F: AsFd>(pipe: &F, payload: &[u8], rights: &[BorrowedFd<'_>]) -> io::Result<()> {
     #[expect(
         clippy::disallowed_types,
         reason = "rustix takes ancillary storage as MaybeUninit bytes"
     )]
     let mut space = [mem::MaybeUninit::uninit(); SPACE];
     let mut control = SendAncillaryBuffer::new(&mut space);
-    assert!(control.push(SendAncillaryMessage::ScmRights(rights)), "space for both descriptors");
-    let header = value.to_le_bytes();
-    let sent = net::sendmsg(pipe, &[IoSlice::new(&header)], &mut control, SendFlags::empty())?;
-    if sent != header.len() {
+    assert!(control.push(SendAncillaryMessage::ScmRights(rights)), "space for worker descriptors");
+    let sent = net::sendmsg(pipe, &[IoSlice::new(payload)], &mut control, send_flags())?;
+    if sent != payload.len() {
         return Err(Error::from(ErrorKind::WriteZero));
     }
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) enum Command {
-    Pair { calls: UnixStream, grants: UnixStream },
-    Kill,
+pub(crate) fn send<F: AsFd>(pipe: &F, value: u32, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
+    send_bytes(pipe, &value.to_le_bytes(), rights)
+}
+
+pub(crate) fn send_fd<F: AsFd>(pipe: &F, byte: u8, fd: BorrowedFd<'_>) -> io::Result<()> {
+    send_bytes(pipe, &[byte], &[fd])
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn receive(pipe: &UnixStream) -> io::Result<(u32, Command)> {
+fn recv_bytes<const N: usize>(socket: BorrowedFd<'_>) -> io::Result<([u8; N], Command)> {
     #[expect(
         clippy::disallowed_types,
         reason = "rustix takes ancillary storage as MaybeUninit bytes"
     )]
     let mut space = [mem::MaybeUninit::uninit(); SPACE];
     let mut control = net::RecvAncillaryBuffer::new(&mut space);
-    let mut header = [0_u8; size_of::<u32>()];
-    let message = net::recvmsg(
-        pipe,
-        &mut [io::IoSliceMut::new(&mut header)],
-        &mut control,
-        net::RecvFlags::empty(),
-    )?;
+    let mut header = [0_u8; N];
+    let message = rustix::io::retry_on_intr(|| {
+        net::recvmsg(
+            socket,
+            &mut [io::IoSliceMut::new(&mut header)],
+            &mut control,
+            net::RecvFlags::CMSG_CLOEXEC,
+        )
+    })?;
     if message.flags.contains(net::ReturnFlags::CTRUNC) {
-        return Err(Error::other("truncated worker descriptors"));
+        return Err(Error::from(ErrorKind::InvalidData));
     }
     if message.bytes == 0 {
         return Err(Error::from(ErrorKind::UnexpectedEof));
     }
-    if message.bytes != header.len() {
+    if message.bytes != N {
         return Err(Error::from(ErrorKind::InvalidData));
     }
     let command = match control.drain().next() {
         Some(net::RecvAncillaryMessage::ScmRights(mut rights)) => {
-            let calls = UnixStream::from(rights.next().ok_or(ErrorKind::InvalidData)?);
-            let grants = UnixStream::from(rights.next().ok_or(ErrorKind::InvalidData)?);
-            Command::Pair { calls, grants }
+            let first = UnixStream::from(rights.next().ok_or(ErrorKind::InvalidData)?);
+            match rights.next() {
+                Some(grants) => Command::Pair { calls: first, grants: UnixStream::from(grants) },
+                None => Command::Single(first),
+            }
         }
         _ => Command::Kill,
     };
+    Ok((header, command))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn receive_fd(socket: BorrowedFd<'_>) -> io::Result<Option<UnixStream>> {
+    match recv_bytes(socket) {
+        Ok(([1], Command::Single(calls))) => Ok(Some(calls)),
+        Ok(([0], Command::Kill)) => Ok(None),
+        Ok(_) => Err(Error::from(ErrorKind::InvalidData)),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum Command {
+    Pair { calls: UnixStream, grants: UnixStream },
+    Single(UnixStream),
+    Kill,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn receive(pipe: &UnixStream) -> io::Result<(u32, Command)> {
+    let (header, command) = recv_bytes(pipe.as_fd())?;
     Ok((u32::from_le_bytes(header), command))
 }

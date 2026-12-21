@@ -38,7 +38,7 @@ use crate::session::control::Cost;
 pub(crate) mod tests;
 
 /// Initial writable memory floor per admitted worker statement.
-pub const QUERY_BYTES: usize = 64 << 20;
+pub const QUERY_BYTES: usize = 24 << 20;
 /// Main stack limit per worker process, calibrated on x86-64 production builds.
 pub const STACK_BYTES: usize = 32 << 20;
 /// Largest Flight request message, ticket, or prepared statement handle.

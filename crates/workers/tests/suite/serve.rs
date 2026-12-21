@@ -11,7 +11,7 @@ use rustix::process::{self, Resource, Signal};
 use shukuzo_workers::pool::{Limits, ServingPool};
 use shukuzo_workers::serve::{self, Config, Generation, Inherited, Ready};
 use shukuzo_workers::shared_page::{
-    self, ChainUpdate, SharedPageReader, SharedPageWriter, Snapshot,
+    self, ChainEventUpdate, SharedPageReader, SharedPageWriter, Snapshot, StoreStateUpdate,
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::Builder;
@@ -420,8 +420,7 @@ fn burst_64_threads_and_preempt_youngest_sql() {
             let first_gen = gen_rx.wait_for(Option::is_some).await.unwrap().unwrap();
             assert_eq!(first_gen.number, 1);
 
-            shared_page.publish_chain(&ChainUpdate {
-                seq: 1,
+            shared_page.publish_store_state(&StoreStateUpdate {
                 best_hash: [0x22; 32],
                 best_number: 77,
                 finalized_hash: [0x22; 32],
@@ -429,8 +428,9 @@ fn burst_64_threads_and_preempt_youngest_sql() {
                 number_leaves: 1,
                 block_gap: None,
                 has_finalized_state: true,
-                is_babe: true,
+                first_kept_state: Some(0),
             });
+            shared_page.publish_chain_event(ChainEventUpdate { seq: 1, is_babe: true });
             let info = tokio::task::spawn_blocking(move || query_info(address)).await.unwrap();
             assert_eq!(u32::try_from(info.pid).unwrap(), first_gen.pid);
             assert_eq!(info.best, 77);
@@ -569,8 +569,7 @@ fn respawn_on_exit_75_same_listeners() {
         let driver = async {
             let gen1 = gen_rx.wait_for(Option::is_some).await.unwrap().unwrap();
             assert_eq!(gen1.number, 1);
-            shared_page.publish_chain(&ChainUpdate {
-                seq: 1,
+            shared_page.publish_store_state(&StoreStateUpdate {
                 best_hash: [0x44; 32],
                 best_number: 42,
                 finalized_hash: [0x44; 32],
@@ -578,8 +577,9 @@ fn respawn_on_exit_75_same_listeners() {
                 number_leaves: 1,
                 block_gap: None,
                 has_finalized_state: true,
-                is_babe: true,
+                first_kept_state: Some(0),
             });
+            shared_page.publish_chain_event(ChainEventUpdate { seq: 1, is_babe: true });
             let info1 = tokio::task::spawn_blocking(move || query_info(address)).await.unwrap();
             assert_eq!(u32::try_from(info1.pid).unwrap(), gen1.pid);
             assert_eq!((info1.fast, info1.control, info1.flight), (0, 0, 0));
@@ -603,8 +603,7 @@ fn respawn_on_exit_75_same_listeners() {
             .unwrap();
             assert_ne!(gen2.pid, gen1.pid, "respawned serving child must have a new PID");
 
-            shared_page.publish_chain(&ChainUpdate {
-                seq: 2,
+            shared_page.publish_store_state(&StoreStateUpdate {
                 best_hash: [0x55; 32],
                 best_number: 99,
                 finalized_hash: [0x55; 32],
@@ -612,8 +611,9 @@ fn respawn_on_exit_75_same_listeners() {
                 number_leaves: 1,
                 block_gap: None,
                 has_finalized_state: true,
-                is_babe: true,
+                first_kept_state: Some(0),
             });
+            shared_page.publish_chain_event(ChainEventUpdate { seq: 2, is_babe: true });
             let info2 = tokio::task::spawn_blocking(move || query_info(address)).await.unwrap();
             assert_eq!(u32::try_from(info2.pid).unwrap(), gen2.pid);
             assert_eq!((info2.fast, info2.control, info2.flight), (0, 0, 0));

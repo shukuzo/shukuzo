@@ -120,6 +120,10 @@ impl VersionPlanner {
         *self.0.lock() = Some(statement);
     }
 
+    pub(crate) fn clear(&self) {
+        *self.0.lock() = None;
+    }
+
     pub(crate) fn statement(&self) -> Option<Arc<Statement>> {
         self.0.lock().clone()
     }
