@@ -2552,50 +2552,6 @@ async fn missing_point_entry_refuses_with_all_declaring_runs() {
 }
 
 #[tokio::test]
-async fn expression_subquery_depth_refuses_above_limit_and_allows_derived() {
-    let (_directory, store) = tests::genesis_store(4);
-    let mut session = tests::session(&store, 64 << 20).await;
-    let cte_subquery =
-        (1..=12).fold(vec![String::from("c0 AS (SELECT 0 AS v)")], |mut list, level| {
-            list.push(format!("c{level} AS (SELECT (SELECT v FROM c{}) AS v)", level - 1));
-            list
-        });
-    let deep_words = "the statement nests expression subqueries more than 8 deep once each WITH name stands for its body; the engine's validation doubles per level.";
-    for (sql, expected) in [
-        (format!("SELECT {}7{}", "(SELECT ".repeat(8), ")".repeat(8)), Ok(7)),
-        (format!("SELECT {}7{}", "(SELECT ".repeat(9), ")".repeat(9)), Err(deep_words)),
-        (format!("{}SELECT 7 AS v{}", "SELECT v FROM (".repeat(9), ")".repeat(9)), Ok(7)),
-        (format!("WITH {} SELECT v FROM c12", cte_subquery.join(", ")), Err(deep_words)),
-        (
-            String::from(
-                "WITH a AS (SELECT 3 AS v) SELECT (SELECT v FROM a) + (SELECT v FROM a) + 1",
-            ),
-            Ok(7),
-        ),
-    ] {
-        match expected {
-            Ok(answer) => {
-                let rows = tests::rows(&mut session, &sql).await;
-                assert_eq!(
-                    rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
-                    answer,
-                    "{sql}"
-                );
-            }
-            Err(sentence) => {
-                let refused = session
-                    .prepare(&sql, Vec::new(), false)
-                    .await
-                    .expect_err("statement past bound refuses");
-                let wording = crate::error::wording(&refused);
-                assert_eq!(wording.to_string(), sentence, "{sql}");
-                assert_eq!(tonic::Status::from(wording).code(), tonic::Code::InvalidArgument);
-            }
-        }
-    }
-}
-
-#[tokio::test]
 async fn unread_runtime_refuses_even_without_storage_writes() {
     let old = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let states = [old.clone(), runtimes::failing(), old.clone(), old]

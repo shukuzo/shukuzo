@@ -8,8 +8,6 @@ use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
 
-use crate::session;
-
 #[cfg(test)]
 mod tests;
 
@@ -43,8 +41,6 @@ pub(crate) enum SqlError {
     },
     /// The store failed; the inner error says why.
     Read(StoreError),
-    /// The statement nests expression subqueries past the allowed depth.
-    SubqueriesTooDeep,
     /// The requested time lies outside the timed blocks of this session.
     TimeRange {
         /// What the statement wrote.
@@ -83,7 +79,6 @@ impl SqlError {
             Self::Defect(_) => ErrorKind::Backend,
             Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
-            | Self::SubqueriesTooDeep
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
@@ -122,11 +117,6 @@ impl fmt::Display for SqlError {
                 ),
             },
             Self::Read(source) => source.fmt_fact(f),
-            Self::SubqueriesTooDeep => write!(
-                f,
-                "the statement nests expression subqueries more than {} deep once each WITH name stands for its body; the engine's validation doubles per level.",
-                session::MAX_SUBQUERY_DEPTH
-            ),
             Self::Undeclared { written, first, last, spec, outcome } => {
                 write!(
                     f,
@@ -151,7 +141,6 @@ impl error::Error for SqlError {
             | Self::Defect(_)
             | Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
-            | Self::SubqueriesTooDeep
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }

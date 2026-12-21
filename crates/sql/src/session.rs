@@ -19,8 +19,7 @@ use datafusion::logical_expr::{AggregateUDF, LogicalPlan};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::sql::parser::{CopyToSource, CreateExternalTable, DFParserBuilder, Statement};
-use datafusion::sql::planner::IdentNormalizer;
+use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::ast::{self, DescribeAlias, Visit as _, Visitor};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::ParserError;
@@ -32,7 +31,6 @@ use shukuzo_store::code::declared::{Held, Kind};
 
 use crate::boundary::Client;
 use crate::call::Functions;
-use crate::error::SqlError;
 use crate::session::control::{Cost, StatementControl};
 use crate::session::dialect::SqlDialect;
 use crate::session::planner::ParameterFields;
@@ -54,12 +52,6 @@ pub(crate) mod tests;
 const JOIN_INLIST_MAX_VALUES: usize = 8_192;
 /// Maximum byte budget for build-side IN-list dynamic filters pushed into probe scans.
 const JOIN_INLIST_MAX_BYTES: usize = 512 * 1024;
-
-/// Deepest expression-subquery nesting after expanding each `WITH` name to its body.
-/// `DataFusion`'s invariant check validates each expression subquery once from every enclosing
-/// level's walk, doubling work per level (`datafusion-expr` 56.0.0
-/// `logical_plan/invariants.rs:120-165`, three times per statement in release).
-pub(crate) const MAX_SUBQUERY_DEPTH: usize = 8;
 
 /// Default catalog name registered by [`template`].
 pub(crate) const DEFAULT_CATALOG: &str = tables::Catalog::Chain.name();
@@ -369,7 +361,7 @@ impl Session {
         relations: Relations,
     ) -> Result<Option<(LogicalPlan, Arc<tables::Statement>)>, DataFusionError> {
         self.state.mark_start_execution();
-        let mut statement = statement(&self.state, sql, self.client.open().head.number)?;
+        let mut statement = statement(sql, self.client.open().head.number)?;
         let (values, fields) = match input {
             Parameters::Bound(values) => (values, None),
             Parameters::Unbound(fields) => (Vec::new(), Some(fields)),
@@ -460,11 +452,7 @@ fn attach(
 }
 
 /// Parses `sql` in the node's dialect, [`SqlDialect`].
-pub(crate) fn statement(
-    state: &SessionState,
-    sql: &str,
-    head: u32,
-) -> Result<Statement, DataFusionError> {
+fn statement(sql: &str, head: u32) -> Result<Statement, DataFusionError> {
     let dialect = &SqlDialect;
     let mut tokens =
         Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
@@ -498,7 +486,6 @@ pub(crate) fn statement(
             "No SQL statements were provided in the query string",
         )));
     };
-    check_statement_bounds(state, &statement)?;
     Ok(statement)
 }
 
@@ -628,174 +615,6 @@ impl Visitor for FunctionPlaceholders<'_> {
         }
         ControlFlow::Continue(())
     }
-}
-
-fn check_statement_bounds(
-    state: &SessionState,
-    statement: &Statement,
-) -> Result<(), DataFusionError> {
-    let mut bounds = StatementBounds {
-        normalize: state.config_options().sql_parser.enable_ident_normalization,
-        subquery_depth: 0,
-        ctes: Vec::new(),
-        bodies: vec![BodyBounds { max_depth: 0, base_depth: 0 }],
-        scopes: Vec::new(),
-    };
-    let mut current = statement;
-    // Bound: unwraps one Explain wrapper per pass until reaching the inner statement.
-    let flow = loop {
-        match current {
-            Statement::Explain(explain) => current = &explain.statement,
-            Statement::Statement(ast) => break ast.visit(&mut bounds),
-            Statement::CopyTo(copy) => match &copy.source {
-                CopyToSource::Query(query) => break query.visit(&mut bounds),
-                CopyToSource::Relation(_) => break ControlFlow::Continue(()),
-            },
-            Statement::CreateExternalTable(create) => {
-                break visit_external_table(create, &mut bounds);
-            }
-            Statement::CreateExternalCatalog(_) | Statement::Reset(_) => {
-                break ControlFlow::Continue(());
-            }
-        }
-    };
-    if let ControlFlow::Break(error) = flow {
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn visit_external_table(
-    create: &CreateExternalTable,
-    bounds: &mut StatementBounds,
-) -> ControlFlow<DataFusionError> {
-    for column in &create.columns {
-        column.visit(bounds)?;
-    }
-    for ordering in &create.order_exprs {
-        for item in ordering {
-            item.expr.visit(bounds)?;
-        }
-    }
-    ControlFlow::Continue(())
-}
-
-struct BodyBounds {
-    max_depth: usize,
-    base_depth: usize,
-}
-
-struct QueryScope {
-    saved_ctes: usize,
-    pending_ctes: Vec<String>,
-    cte_name: Option<String>,
-}
-const _: () = assert!(size_of::<BodyBounds>() <= 32, "a body bound stays compact on the stack");
-const _: () = assert!(size_of::<QueryScope>() <= 64, "a query scope stays compact on the stack");
-
-struct StatementBounds {
-    normalize: bool,
-    subquery_depth: usize,
-    ctes: Vec<(String, usize)>,
-    bodies: Vec<BodyBounds>,
-    scopes: Vec<QueryScope>,
-}
-
-impl StatementBounds {
-    fn record_depth(&mut self, extra: usize) -> ControlFlow<DataFusionError> {
-        let total = self.subquery_depth.saturating_add(extra);
-        if total > MAX_SUBQUERY_DEPTH {
-            return ControlFlow::Break(DataFusionError::External(Box::new(
-                SqlError::SubqueriesTooDeep,
-            )));
-        }
-        let body = self.bodies.last_mut().expect("root body stays on stack");
-        body.max_depth = body.max_depth.max(total - body.base_depth);
-        ControlFlow::Continue(())
-    }
-}
-
-impl Visitor for StatementBounds {
-    type Break = DataFusionError;
-
-    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<Self::Break> {
-        let cte_name = self.scopes.last_mut().and_then(|scope| scope.pending_ctes.pop());
-        if cte_name.is_some() {
-            self.bodies.push(BodyBounds { max_depth: 0, base_depth: self.subquery_depth });
-        }
-        let normalizer = IdentNormalizer::new(self.normalize);
-        let pending_ctes = match &query.with {
-            Some(with) => with
-                .cte_tables
-                .iter()
-                .rev()
-                .map(|cte| normalizer.normalize(cte.alias.name.clone()))
-                .collect(),
-            None => Vec::new(),
-        };
-        self.scopes.push(QueryScope { saved_ctes: self.ctes.len(), pending_ctes, cte_name });
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<Self::Break> {
-        let scope = self.scopes.pop().expect("every query scope closes once");
-        self.ctes.truncate(scope.saved_ctes);
-        if let Some(name) = scope.cte_name {
-            let body = self.bodies.pop().expect("every CTE body matches its scope");
-            self.ctes.push((name, body.max_depth));
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<Self::Break> {
-        if let ast::TableFactor::Table {
-            name,
-            alias: _,
-            args: None,
-            with_hints: _,
-            version: _,
-            with_ordinality: _,
-            partitions: _,
-            json_path: _,
-            sample: _,
-            index_hints: _,
-        } = table
-            && let Ok(reference) = datafusion::sql::planner::object_name_to_table_reference(
-                name.clone(),
-                self.normalize,
-            )
-        {
-            let target = format!("{reference}");
-            if let Some(&(_, depth)) = self.ctes.iter().rev().find(|(cte, _)| *cte == target) {
-                return self.record_depth(depth);
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expression: &ast::Expr) -> ControlFlow<Self::Break> {
-        if is_expression_subquery(expression) {
-            self.subquery_depth += 1;
-            self.record_depth(0)?;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_expr(&mut self, expression: &ast::Expr) -> ControlFlow<Self::Break> {
-        if is_expression_subquery(expression) {
-            self.subquery_depth -= 1;
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-const fn is_expression_subquery(expression: &ast::Expr) -> bool {
-    matches!(
-        expression,
-        ast::Expr::Subquery(_)
-            | ast::Expr::InSubquery { expr: _, subquery: _, negated: _ }
-            | ast::Expr::Exists { subquery: _, negated: _ }
-    )
 }
 
 /// Writes a number literal whose exponent exceeds its fraction digits as the digits it denotes:

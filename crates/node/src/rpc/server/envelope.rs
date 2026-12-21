@@ -1,5 +1,5 @@
 //! A request's envelope read in one pass over its bytes: it accepts exactly the bodies
-//! `serde_json` 1.0.145, with the workspace's `arbitrary_precision` and `raw_value` features,
+//! `serde_json` 1.0.157, with the workspace's `arbitrary_precision` and `raw_value` features,
 //! deserializes into jsonrpsee's `Request` fields
 //! (`jsonrpc` "2.0", `id`, `method`, optional raw `params`; unknown fields ignored, a repeated
 //! field refused, the fields also as a four-element array), with the same id, method and params.
@@ -299,9 +299,8 @@ impl<'body> Reader<'body> {
         self.string()
     }
 
-    /// An id as the `Identifier` visitor reads it through `deserialize_any`: null, a string, an
-    /// unsigned integer that fits `u64`, or `-0`, which `arbitrary_precision` parses as the
-    /// signed integer 0 (`parse_any_number`); every other number is visited as a map, refused.
+    /// An id as the `Identifier` visitor reads it through `deserialize_any`: null, a string, or an
+    /// unsigned integer that fits `u64`; every other number is visited as a map, refused.
     fn id(&mut self) -> Option<Id<'body>> {
         match self.whitespace()? {
             b'n' => {
@@ -311,10 +310,6 @@ impl<'body> Reader<'body> {
             b'"' => {
                 self.at += 1;
                 Some(Id::Str(self.string()?))
-            }
-            b'-' => {
-                self.at += 1;
-                if self.number()? == b"0" { Some(Id::Number(0)) } else { None }
             }
             b'0'..=b'9' => {
                 let Ok(digits) = core::str::from_utf8(self.number()?) else { return None };
