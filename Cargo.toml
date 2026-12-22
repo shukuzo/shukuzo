@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/redb"]
+exclude = ["vendor/redb", "vendor/litep2p"]
 members = [
     "crates/allocator",
     "crates/workers",
@@ -209,6 +209,7 @@ fips204 = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105a
 fips205 = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40" }
 hickory-proto-0244 = { package = "hickory-proto", version = "=0.24.4", git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40" }
 hickory-proto-0252 = { package = "hickory-proto", version = "=0.25.2", git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40" }
+litep2p = { path = "vendor/litep2p" }
 redb = { path = "vendor/redb" }
 sp-crypto-hashing = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40" }
 
