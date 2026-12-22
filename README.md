@@ -72,7 +72,7 @@ The [data directory](docs/OPERATING.md#data-directory) section describes base pa
 shukuzo
 ```
 
-The executor has 8 call slots and caches up to 16 runtimes, filled on demand (a node at the head holds one or two; each further runtime adds about 30 MiB resident, 1.1 GiB at 16 against 0.7 GiB idle). Bound the cores with the process's CPU affinity, such as systemd's `CPUAffinity`.
+The node's executor has 8 call slots, and the serving process's has one per CPU, at least 8, within its share of `--query-memory`. Each caches up to 16 runtimes, filled on demand (a node at the head holds one or two; each further runtime adds about 30 MiB resident, over the 0.95 to 1.05 GiB an archive holds idle). Bound the cores with the process's CPU affinity, such as systemd's `CPUAffinity`.
 
 See [options](docs/OPERATING.md#options) for the flags Shukuzo uses, ignores or refuses.
 

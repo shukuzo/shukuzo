@@ -45,7 +45,7 @@ fn a_bare_command_follows_finney_with_the_node_defaults() {
     assert_eq!(run.pruning, Retention::default());
     assert_eq!((run.rpc, run.prometheus), (Interfaces::Localhost, Interfaces::Localhost));
     assert!(matches!(run.rpc_methods, RpcMethods::Auto));
-    assert_eq!(run.rpc_max_connections, 10_000);
+    assert_eq!(run.rpc_max_connections, None);
     assert_eq!(run.rpc_max_subscriptions_per_connection, 10_000);
     assert_eq!(run.cors, None);
     assert_eq!(run.rate_limit.calls_per_minute, None);
@@ -119,7 +119,7 @@ fn every_fact_option_is_read_in_each_spelling() {
     );
     assert_eq!((run.rpc, run.prometheus), (Interfaces::All, Interfaces::All));
     assert!(matches!(run.rpc_methods, RpcMethods::Safe));
-    assert_eq!(run.rpc_max_connections, 250);
+    assert_eq!(run.rpc_max_connections, NonZeroU32::new(250));
     assert_eq!(run.cors, Some(Cors::Listed(vec![String::from("a"), String::from("b")])));
     assert_eq!(
         run.rate_limit,
@@ -170,7 +170,7 @@ fn every_fact_option_is_read_in_each_spelling() {
     assert_eq!(second.metrics, Metrics::Off);
     assert_eq!(second.listen.len(), 2);
     assert!(matches!(second.rpc_methods, RpcMethods::Unsafe));
-    assert_eq!(second.rpc_max_connections, 500);
+    assert_eq!(second.rpc_max_connections, NonZeroU32::new(500));
     assert_eq!(second.rpc_max_subscriptions_per_connection, 17);
     assert_eq!(second.cors, Some(Cors::All));
     assert_eq!(second.rate_limit.calls_per_minute, NonZeroU32::new(20));

@@ -88,18 +88,13 @@ const _: () = assert!(
 );
 
 impl Accounts {
-    pub(crate) fn decode(raw: &RawValue, input: &Arc<Budget>) -> Result<Self, RpcError> {
-        let bytes = raw.get().len();
-        let decoded = bytes.saturating_mul(4 + ENTRY_FACTOR);
-        let charge = input.charge(decoded).map_err(EthError::OverrideMemory)?;
-        let entries = serde_json::from_str(raw.get()).map_err(|source| {
-            RpcError::Refuse(Box::new(jsonrpsee::types::ErrorObjectOwned::owned(
-                -32602,
-                "Invalid params",
-                Some(format!("{source}")),
-            )))
-        })?;
-        Ok(Self { entries, charge })
+    pub(crate) async fn decode_async(
+        raw: &RawValue,
+        input: &Arc<Budget>,
+    ) -> Result<Self, RpcError> {
+        let decoded = raw.get().len().saturating_mul(4 + ENTRY_FACTOR);
+        let charge = input.charge_async(decoded).await.map_err(EthError::OverrideMemory)?;
+        Self::decode_charged(raw, charge)
     }
 
     pub(crate) fn apply(self, state: &mut Execution<'_>) -> Result<(), RpcError> {
@@ -120,6 +115,17 @@ impl Accounts {
         }
         state.retain_override_input(charge);
         result
+    }
+
+    fn decode_charged(raw: &RawValue, charge: Charge) -> Result<Self, RpcError> {
+        let entries = serde_json::from_str(raw.get()).map_err(|source| {
+            RpcError::Refuse(Box::new(jsonrpsee::types::ErrorObjectOwned::owned(
+                -32602,
+                "Invalid params",
+                Some(format!("{source}")),
+            )))
+        })?;
+        Ok(Self { entries, charge })
     }
 }
 

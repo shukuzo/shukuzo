@@ -52,9 +52,11 @@ use scan::{Batch, Postings, Progress, Scan, Version};
 pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
 /// Largest request, including its length.
 pub const MAX_REQUEST_BYTES: usize = 4 << 20;
-/// Socket buffers, page tables, one wire frame, and up to three encoded result messages in flight
-/// across tonic, hyper's `buffered_data`, and h2's queued stream buffers.
-const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES + 3 * crate::flight::MAX_RESULT_BYTES;
+/// Node-side Unix socket buffers, page tables, and one wire frame.
+///
+/// Serving-child HTTP/2 and tonic transport buffers live in `S` and are charged to `S`'s own
+/// grants rather than to SQL worker slots.
+const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES;
 /// Store reader cursors, open state, and bounded requests within one call (at least the prior
 /// ~29.9 MiB per-call reader share).
 const READER_BYTES: usize = 30 << 20;
@@ -734,6 +736,34 @@ impl DontWaitSocket {
         }?;
         Ok(Self(registered))
     }
+
+    async fn closed(&self) {
+        // Bound: waits until the worker closes its end of the Unix socket.
+        loop {
+            let Ok(mut guard) = self.0.readable().await else { return };
+            if guard.ready().is_read_closed() {
+                return;
+            }
+            let mut probe = [0_u8; 1];
+            match rustix::net::recv(
+                self.0.get_ref(),
+                &mut probe,
+                RecvFlags::PEEK | RecvFlags::DONTWAIT,
+            ) {
+                Ok((0, _)) => return,
+                Ok(_) => {
+                    // Unread worker bytes can only appear if the worker violated the send/ack
+                    // protocol; parking avoids a busy-spin, and preemption still releases the full
+                    // slot immediately in `Parent::report` via `release_all`.
+                    core::future::pending::<()>().await;
+                }
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                    guard.clear_ready();
+                }
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 impl AsyncRead for DontWaitSocket {
@@ -912,19 +942,26 @@ pub async fn serve_flight_call<S: Send + Sync + 'static>(
             return Ok(());
         }
     };
-    let task = match frame::read_request_async::<_, Task>(
-        &mut client_async,
-        MAX_TASK_FRAME_BYTES,
-        &mut task_charge,
-    )
-    .await
-    {
-        Ok(Some(task)) => task,
-        Ok(None) | Err(FrameError::Closed) => return Ok(()),
-        Err(error) => {
-            send_answer_failure_async(&mut client_async, &Failure::from(error)).await;
-            return Ok(());
-        }
+    let task = tokio::select! {
+        biased;
+        () = worker_async.closed() => return Ok(()),
+        outcome = frame::read_request_async::<_, Task>(
+            &mut client_async,
+            MAX_TASK_FRAME_BYTES,
+            &mut task_charge,
+        ) => match outcome {
+            Ok(Some(task)) => task,
+            Ok(None) | Err(FrameError::Closed) => return Ok(()),
+            Err(error) => {
+                let failure = Failure::from(error);
+                tokio::select! {
+                    biased;
+                    () = worker_async.closed() => {}
+                    () = send_answer_failure_async(&mut client_async, &failure) => {}
+                }
+                return Ok(());
+            }
+        },
     };
     write_reply_async(&mut worker_async, &Ok((open.as_ref(), &task))).await?;
     drop(task);
@@ -934,7 +971,11 @@ pub async fn serve_flight_call<S: Send + Sync + 'static>(
         serve_loop(node, worker_frames, &mut worker_async, Some(&mut client_async), &blocking).await
         && !matches!(error, Failure::Closed)
     {
-        send_answer_failure_async(&mut client_async, &error).await;
+        tokio::select! {
+            biased;
+            () = worker_async.closed() => {}
+            () = send_answer_failure_async(&mut client_async, &error) => {}
+        }
     }
     Ok(())
 }
@@ -943,6 +984,37 @@ pub async fn serve_flight_call<S: Send + Sync + 'static>(
 const WORKER_FRAME_ANSWER: u8 = 1;
 const ANSWER_FRAME_FLIGHT_DATA: u8 = 0;
 const ANSWER_FRAME_END: u8 = 1;
+
+async fn forward_answer(
+    bytes: Vec<u8>,
+    frame_charge: Charge,
+    charge: Charge,
+    worker_async: &mut DontWaitSocket,
+    client: &mut tokio::net::UnixStream,
+) -> Result<ControlFlow<()>, Failure> {
+    let answer = bytes.get(1..).ok_or(Failure::Malformed)?;
+    let is_end = match answer.first() {
+        Some(&ANSWER_FRAME_FLIGHT_DATA) => false,
+        Some(&ANSWER_FRAME_END) => true,
+        _ => return Err(Failure::Malformed),
+    };
+    tokio::select! {
+        biased;
+        () = worker_async.closed(), if !is_end => return Err(Failure::Closed),
+        sent = frame::write_framed_async(client, answer, ReplyKind::Reply) => sent?,
+    }
+    drop((bytes, frame_charge, charge));
+    if is_end {
+        return Ok(ControlFlow::Break(()));
+    }
+    tokio::select! {
+        biased;
+        () = worker_async.closed() => return Err(Failure::Closed),
+        acked = frame::read_ack_async(client) => acked?,
+    }
+    write_reply_async(worker_async, &Ok(())).await?;
+    Ok(ControlFlow::Continue(()))
+}
 
 async fn serve_loop<S: Send + Sync + 'static>(
     mut node: Node,
@@ -972,22 +1044,10 @@ async fn serve_loop<S: Send + Sync + 'static>(
             };
         if bytes.first() == Some(&WORKER_FRAME_ANSWER) {
             let Some(client) = client_async.as_deref_mut() else { return Err(Failure::Malformed) };
-            let answer = bytes.get(1..).ok_or(Failure::Malformed)?;
-            let is_end = match answer.first() {
-                Some(&ANSWER_FRAME_FLIGHT_DATA) => false,
-                Some(&ANSWER_FRAME_END) => true,
-                _ => return Err(Failure::Malformed),
-            };
-            frame::write_framed_async(client, answer, ReplyKind::Reply).await?;
-            drop(bytes);
-            drop(frame_charge);
-            drop(charge);
-            if is_end {
-                return Ok(());
+            match forward_answer(bytes, frame_charge, charge, worker_async, client).await? {
+                ControlFlow::Break(()) => return Ok(()),
+                ControlFlow::Continue(()) => continue,
             }
-            frame::read_ack_async(client).await?;
-            write_reply_async(worker_async, &Ok(())).await?;
-            continue;
         }
         let decoded = match frame::decode_charged_request::<WorkerFrame>(&bytes, &mut charge) {
             Ok(frame) => frame,

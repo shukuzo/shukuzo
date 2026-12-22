@@ -6,6 +6,12 @@ use jsonrpsee::core::server::ConnectionId;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
 pub(crate) use registry::Owner;
+
+/// Global maximum number of simultaneously active Ethereum filters across all clients.
+pub(crate) const MAX_FILTERS: usize = 4_096;
+
+/// Dedicated memory budget for Ethereum filter state and `eth_subscribe("logs")` filters.
+pub(crate) const FILTER_BUDGET_BYTES: usize = 32 << 20;
 use route::Head;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -338,7 +344,7 @@ async fn log_changes(
         })
         .await?;
     let next_floor = route.delivered(*delivered);
-    let mut output = logs::Output::started(clock, filter);
+    let mut output = logs::Output::started(clock);
     for (presence, heads) in
         [(LogInclusion::Removed, route.retracted), (LogInclusion::Included, route.enacted)]
     {

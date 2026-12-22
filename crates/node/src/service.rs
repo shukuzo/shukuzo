@@ -874,7 +874,7 @@ fn voter_keystore(
 )]
 fn new_full(
     p2p_flag: Option<&'static str>,
-    read_width: core::num::NonZeroUsize,
+    reads: shukuzo_store::frame::ReadGate,
     mut config: Configuration,
     parts: Parts,
     task_manager: &mut TaskManager,
@@ -1052,7 +1052,6 @@ fn new_full(
     let backfill_start = store.lowest_number();
     let (backfill_waiting, waiting) = tokio::sync::watch::channel(None);
     let (backfill_counts, counts) = tokio::sync::watch::channel(crate::backfill::Counts::default());
-    let reads = crate::boundary::server::read_gate(read_width);
     let unsafe_gate = crate::boundary::server::unsafe_ceiling(&config.rpc);
     let peer_flags = if net_config.network_config.boot_nodes.is_empty() {
         0
@@ -1499,15 +1498,24 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
     }
 }
 
-/// Starts the node without opening any client JSON-RPC or Prometheus sockets in the node process,
-/// returning the node task handles and the boundary context handed to the serving supervisor.
+/// Returns a store read-pass concurrency gate sized to `cores` concurrent passes.
+#[must_use]
+pub fn read_gate(cores: core::num::NonZeroUsize) -> shukuzo_store::frame::ReadGate {
+    shukuzo_store::frame::ReadGate::new(cores)
+}
+
+/// Starts the node over `reads` without opening client JSON-RPC or Prometheus sockets in the node
+/// process.
+///
+/// Returns the node task handles and the boundary context handed to the serving supervisor so RPC
+/// boundary lanes and Flight SQL workers share one read-pass gate.
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"
 )]
 pub fn start(
     p2p_flag: Option<&'static str>,
-    read_width: core::num::NonZeroUsize,
+    reads: shukuzo_store::frame::ReadGate,
     config: Configuration,
     service: Service,
     process_start: &Moment,
@@ -1515,7 +1523,7 @@ pub fn start(
 ) -> Result<(Started, Boundary), StartFailure> {
     let Service { mut task_manager, parts } = service;
     let started =
-        new_full(p2p_flag, read_width, config, parts, &mut task_manager, process_start, sealing);
+        new_full(p2p_flag, reads, config, parts, &mut task_manager, process_start, sealing);
     match started {
         Ok((network, shutdown, boundary)) => {
             Ok((Started { task_manager, network, shutdown }, boundary))
@@ -1584,13 +1592,9 @@ impl Boundary {
         fast: Vec<std::os::unix::net::UnixStream>,
         control: Vec<std::os::unix::net::UnixStream>,
         flight: Vec<std::os::unix::net::UnixStream>,
-    ) -> BoundaryServer {
-        BoundaryServer(crate::boundary::server::Server::spawn_lanes(
-            fast,
-            control,
-            flight,
-            &self.services,
-        ))
+    ) -> std::io::Result<BoundaryServer> {
+        crate::boundary::server::Server::try_spawn_lanes(fast, control, flight, &self.services)
+            .map(BoundaryServer)
     }
 
     /// Attaches the async Flight SQL statement admitter backing `FlightExec` on the Flight lane.

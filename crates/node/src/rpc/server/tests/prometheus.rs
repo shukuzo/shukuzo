@@ -417,8 +417,17 @@ async fn incomplete_input_and_idle_keep_alive_expire() {
         assert!(bytes.starts_with(b"# HELP shukuzo_requests"));
     }
     tokio::time::timeout(Duration::from_secs(3), async {
-        let _ = quiet.read_to_end(&mut Vec::new()).await.unwrap();
-        let _ = partial.read_to_end(&mut Vec::new()).await.unwrap();
+        for socket in [&mut quiet, &mut partial] {
+            let result = socket.read_to_end(&mut Vec::new()).await;
+            assert!(
+                result.is_ok()
+                    || matches!(
+                        result,
+                        Err(ref error) if error.kind() == std::io::ErrorKind::ConnectionReset
+                    ),
+                "expected close or reset on expired Prometheus socket, got {result:?}"
+            );
+        }
         clients.join_next().await.unwrap().unwrap();
     })
     .await

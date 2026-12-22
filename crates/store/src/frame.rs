@@ -99,7 +99,8 @@ pub enum FrameError {
 }
 
 impl FrameError {
-    fn from_io(error: io::Error) -> Self {
+    /// Classifies a socket I/O error into [`FrameError::Closed`] or [`FrameError::Io`].
+    pub fn from_io(error: io::Error) -> Self {
         if matches!(
             error.kind(),
             io::ErrorKind::BrokenPipe
@@ -259,9 +260,7 @@ async fn read_prefix_async<R: AsyncRead + Unpin>(
     Ok(Some(u32::from_le_bytes(prefix)))
 }
 
-/// Asynchronously reads one length-checked request body of `len` bytes into a charged buffer,
-/// returning the buffer with its charge so the caller keeps the bytes accounted until dropped.
-pub async fn read_raw_body_async<R: AsyncRead + Unpin>(
+async fn read_raw_body_async<R: AsyncRead + Unpin>(
     stream: &mut R,
     len: usize,
     max_request_bytes: usize,
@@ -535,12 +534,27 @@ impl Wire {
 
     /// Receives one `SCM_RIGHTS` file descriptor expected after a reply.
     pub fn receive_descriptor(&self) -> Result<OwnedFd, FrameError> {
-        receive_scm_rights(&self.socket)
+        receive_scm_rights(&self.socket, FrameError::Malformed)
+    }
+
+    /// Receives one `SCM_RIGHTS` file descriptor, classifying `MSG_CTRUNC` as `EMFILE` descriptor
+    /// exhaustion so boundary lanes can recover per call without tripping fatal wire handling.
+    pub fn receive_descriptor_or_exhausted(&self) -> Result<OwnedFd, FrameError> {
+        receive_scm_rights(&self.socket, FrameError::from_errno(Errno::MFILE))
     }
 
     /// Reads one server-initiated framed reply without sending a request first.
     pub fn read_raw(&mut self) -> Result<RawExchange, FrameError> {
-        let (bytes, failed) = self.read_frames()?;
+        self.read_raw_with(|_| Ok(()))
+    }
+
+    /// Reads one server-initiated framed reply, calling `charge` with the peak buffer bytes before
+    /// each growth allocation.
+    pub fn read_raw_with<E: From<FrameError>, F: FnMut(usize) -> Result<(), E>>(
+        &mut self,
+        mut charge: F,
+    ) -> Result<RawExchange, E> {
+        let (bytes, failed) = self.read_frames(&mut charge)?;
         if failed { Ok(Err(bytes)) } else { Ok(Ok(bytes)) }
     }
 
@@ -567,7 +581,10 @@ impl Wire {
         Ok(())
     }
 
-    fn read_frames(&mut self) -> Result<(Vec<u8>, bool), FrameError> {
+    fn read_frames<E: From<FrameError>, F: FnMut(usize) -> Result<(), E>>(
+        &mut self,
+        charge: &mut F,
+    ) -> Result<(Vec<u8>, bool), E> {
         let mut bytes = Vec::new();
         let mut failed = false;
         // Bound: each iteration reads one frame until `LAST` or peer EOF.
@@ -580,10 +597,20 @@ impl Wire {
             }
             let count = usize::try_from(header & LENGTH_MASK).expect("frame count fits usize");
             if count > FRAME_BYTES - PREFIX_BYTES {
-                return Err(FrameError::Malformed);
+                return Err(E::from(FrameError::Malformed));
             }
             let start = bytes.len();
-            bytes.resize(start + count, 0);
+            let needed = start.checked_add(count).ok_or(FrameError::Malformed)?;
+            if needed > bytes.capacity() {
+                let target = if header & LAST != 0 {
+                    needed
+                } else {
+                    bytes.capacity().saturating_mul(2).max(needed)
+                };
+                charge(bytes.capacity().saturating_add(target))?;
+                bytes.reserve_exact(target - start);
+            }
+            bytes.resize(needed, 0);
             self.socket
                 .read_exact(bytes.get_mut(start..).expect("frame tail was just appended"))
                 .map_err(FrameError::from_io)?;
@@ -594,7 +621,8 @@ impl Wire {
     }
 }
 
-fn read_prefix(socket: &mut &UnixStream) -> Result<Option<u32>, FrameError> {
+/// Reads one 4-byte little-endian frame prefix from `socket`, returning `Ok(None)` on clean EOF.
+pub fn read_prefix(socket: &mut &UnixStream) -> Result<Option<u32>, FrameError> {
     let mut prefix = [0_u8; PREFIX_BYTES];
     // Bound: retry only interrupted reads before any byte arrives.
     let read = loop {
@@ -646,7 +674,10 @@ const fn recv_scm_flags() -> RecvFlags {
     RecvFlags::empty()
 }
 
-fn receive_scm_rights(socket: &UnixStream) -> Result<OwnedFd, FrameError> {
+fn receive_scm_rights(
+    socket: &UnixStream,
+    on_truncation: FrameError,
+) -> Result<OwnedFd, FrameError> {
     let flags = recv_scm_flags();
     #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
     let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
@@ -663,7 +694,7 @@ fn receive_scm_rights(socket: &UnixStream) -> Result<OwnedFd, FrameError> {
                 }
                 if message.flags.contains(ReturnFlags::CTRUNC) {
                     drain_scm_rights(&mut control);
-                    return Err(FrameError::Malformed);
+                    return Err(on_truncation);
                 }
                 let Some(RecvAncillaryMessage::ScmRights(mut rights)) = control.drain().next()
                 else {

@@ -187,19 +187,20 @@ fn list_and_recursive_growth_is_admitted_before_allocation() {
     let requests = Arc::new(AtomicUsize::new(0));
     let hits = Arc::clone(&requests);
     let current = AtomicUsize::new(0);
+    let room = 8_000_000;
     let budget = Arc::new(
-        Budget::with_reservation(8_000_000, move |next| {
+        Budget::with_reservation(usize::MAX, move |next| {
             let previous = current.swap(next, Ordering::Relaxed);
             if next.checked_sub(previous) == Some(growth) {
                 let _ = hits.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(())
+            if next > room { Err(MemoryError::Exhausted) } else { Ok(()) }
         })
         .unwrap(),
     );
     let mut charge = budget.charge(0).unwrap();
     let decoder = program.decoder(1, &mut charge).unwrap();
-    let other = budget.charge(budget.limit() - charge.bytes() - growth + 1).unwrap();
+    let other = budget.charge(room - charge.bytes() - growth + 1).unwrap();
     let (result, calls) =
         shukuzo_test_utils::allocations::counted(|| decoder.append(&encoded, &mut charge));
     let error = result.unwrap_err();
@@ -238,9 +239,10 @@ fn skewed_byte_columns_admit_growth_before_allocation() {
 fn refuses(declared: &Declared, encoded: &[u8], escaped: &str, allocation: usize) {
     let rejected = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&rejected);
-    let budget = Budget::with_reservation(8191, move |size| {
+    let budget = Budget::with_reservation(usize::MAX, move |size| {
         if size > 8191 {
             observed.store(size, Ordering::Relaxed);
+            return Err(MemoryError::Exhausted);
         }
         Ok(())
     })

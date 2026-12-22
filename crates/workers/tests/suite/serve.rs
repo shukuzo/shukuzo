@@ -45,7 +45,14 @@ fn assert_serving_isolation() {
     assert!(stack.current.unwrap() >= (2 << 20));
     assert_eq!(stack.maximum, stack.current);
 }
-fn run_burst_64_threads() -> (u64, u64, u64) {
+struct BurstReport {
+    peak_data: u64,
+    peak_soft: u64,
+    final_data: u64,
+    final_soft: u64,
+}
+
+fn run_burst_64_threads() -> BurstReport {
     let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
     let reserve_before = shukuzo_allocator::reserve_bytes();
     let peak_data = core::sync::atomic::AtomicUsize::new(0);
@@ -140,11 +147,12 @@ fn run_burst_64_threads() -> (u64, u64, u64) {
     println!(
         "locked 64-thread 320 MiB burst: peak_data={peak_data_bytes} peak_soft={peak_soft_bytes} final_data={final_data} final_soft={final_soft} floor={floor} reserve_before={reserve_before} reserve_after={reserve_after}"
     );
-    (
-        u64::try_from(peak_data_bytes).unwrap(),
-        u64::try_from(peak_soft_bytes).unwrap(),
-        u64::try_from(final_soft).unwrap(),
-    )
+    BurstReport {
+        peak_data: u64::try_from(peak_data_bytes).unwrap(),
+        peak_soft: u64::try_from(peak_soft_bytes).unwrap(),
+        final_data: u64::try_from(final_data).unwrap(),
+        final_soft: u64::try_from(final_soft).unwrap(),
+    }
 }
 fn run_spawn_blocking_burst(blocking: usize) -> (u64, u64) {
     let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
@@ -239,6 +247,9 @@ pub(crate) fn child_entry() -> io::Result<()> {
             let mut gate = TcpStream::connect(addr)?;
             let mut action = [0_u8; 1];
             gate.read_exact(&mut action)?;
+            if action[0] == b'F' {
+                return Err(io::Error::other("simulated late-generation setup failure"));
+            }
             if action[0] == b'E' {
                 ready.signal()?;
                 return Ok(());
@@ -299,12 +310,13 @@ pub(crate) fn child_entry() -> io::Result<()> {
                     }
                 }
                 b'B' => {
-                    let (peak_data, peak_soft, final_soft) = run_burst_64_threads();
-                    let mut reply = [0_u8; 26];
+                    let report = run_burst_64_threads();
+                    let mut reply = [0_u8; 34];
                     reply[0..2].copy_from_slice(b"OK");
-                    reply[2..10].copy_from_slice(&peak_data.to_le_bytes());
-                    reply[10..18].copy_from_slice(&peak_soft.to_le_bytes());
-                    reply[18..26].copy_from_slice(&final_soft.to_le_bytes());
+                    reply[2..10].copy_from_slice(&report.peak_data.to_le_bytes());
+                    reply[10..18].copy_from_slice(&report.peak_soft.to_le_bytes());
+                    reply[18..26].copy_from_slice(&report.final_data.to_le_bytes());
+                    reply[26..34].copy_from_slice(&report.final_soft.to_le_bytes());
                     stream.write_all(&reply)?;
                 }
                 b'T' => {
@@ -347,17 +359,18 @@ fn query_info(address: SocketAddr) -> ChildReport {
         flight: u32::from_le_bytes(reply[16..20].try_into().unwrap()),
     }
 }
-fn trigger_burst(address: SocketAddr) -> (u64, u64, u64) {
+fn trigger_burst(address: SocketAddr) -> BurstReport {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.write_all(b"B").unwrap();
-    let mut reply = [0_u8; 26];
+    let mut reply = [0_u8; 34];
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(&reply[0..2], b"OK");
-    (
-        u64::from_le_bytes(reply[2..10].try_into().unwrap()),
-        u64::from_le_bytes(reply[10..18].try_into().unwrap()),
-        u64::from_le_bytes(reply[18..26].try_into().unwrap()),
-    )
+    BurstReport {
+        peak_data: u64::from_le_bytes(reply[2..10].try_into().unwrap()),
+        peak_soft: u64::from_le_bytes(reply[10..18].try_into().unwrap()),
+        final_data: u64::from_le_bytes(reply[18..26].try_into().unwrap()),
+        final_soft: u64::from_le_bytes(reply[26..34].try_into().unwrap()),
+    }
 }
 fn burst_64_threads_and_preempt_youngest_sql() {
     let (pool, sql_supervisor) = shukuzo_workers::pool::channel(&crate::BUDGET, 1_u8).unwrap();
@@ -413,6 +426,7 @@ fn burst_64_threads_and_preempt_youngest_sql() {
                 let _ = flight0.write_all(b"q");
             }
         }));
+        Ok(core::future::ready(()))
     };
 
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -482,7 +496,7 @@ fn burst_64_threads_and_preempt_youngest_sql() {
             assert!(refusal.free < refusal.budget);
             drop(sql_young.request);
 
-            let (peak_data, peak_soft, final_soft) =
+            let BurstReport { peak_data, peak_soft, final_data, final_soft } =
                 tokio::time::timeout(Duration::from_secs(30), burst_task).await.unwrap().unwrap();
             assert!(
                 peak_data >= (300 << 20),
@@ -492,11 +506,11 @@ fn burst_64_threads_and_preempt_youngest_sql() {
                 peak_data <= peak_soft,
                 "64-thread burst peak data {peak_data} exceeded granted soft limit {peak_soft}"
             );
+            let floor = u64::try_from(crate::BUDGET.query_bytes).unwrap();
+            let heads = u64::try_from(2 * shukuzo_allocator::HEAD_BYTES).unwrap();
             assert!(
-                final_soft
-                    <= u64::try_from(crate::BUDGET.query_bytes + 2 * shukuzo_allocator::HEAD_BYTES)
-                        .unwrap(),
-                "final soft limit {final_soft} did not settle back within floor + two heads"
+                final_soft <= final_data.max(floor) + heads,
+                "final soft limit {final_soft} did not settle back within data.max(floor) + two heads (final_data={final_data}, floor={floor})"
             );
 
             // Older SQL statement #1 must still be alive and finish cleanly.
@@ -629,7 +643,7 @@ fn respawn_on_exit_75_same_listeners() {
                 config,
                 stop_rx,
                 Some(gen_tx),
-                |_| {},
+                |_| Ok(core::future::ready(())),
                 &mut output,
             ),
             driver,
@@ -673,7 +687,10 @@ fn startup_failure_ends_supervise_without_respawning() {
                 config,
                 stop_rx,
                 Some(gen_tx),
-                |_| attached += 1,
+                |_| {
+                    attached += 1;
+                    Ok(core::future::ready(()))
+                },
                 &mut output,
             ),
         )
@@ -750,7 +767,7 @@ fn ready_then_immediate_exit_respawns_second_generation() {
                     config,
                     stop_rx,
                     Some(gen_tx),
-                    |_| {},
+                    |_| Ok(core::future::ready(())),
                     &mut output,
                 ),
                 driver,
@@ -817,7 +834,7 @@ fn spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation() {
                 config,
                 stop_rx,
                 Some(gen_tx),
-                |_| {},
+                |_| Ok(core::future::ready(())),
                 &mut output
             ),
             driver,
@@ -927,9 +944,174 @@ fn surviving_older_sql_grow_held_during_preemption_then_granted() {
     });
 }
 
+fn gen2_startup_failure_retries_with_backoff_and_joins_old_lanes() {
+    let limits = Limits { query_memory: 512 << 20, ..crate::BUDGET };
+    let serving_pool = ServingPool::try_standalone(&limits).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let gate_std = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gate_addr = gate_std.local_addr().unwrap();
+    gate_std.set_nonblocking(true).unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (gen_tx, mut gen_rx) = watch::channel::<Option<Generation>>(None);
+    let config = Config {
+        rpc: vec![listener],
+        flight: Vec::new(),
+        prometheus: None,
+        fast_connections: 0,
+        control_connections: 0,
+        flight_connections: 0,
+        payload: format!("ready-then-exit:{gate_addr}").into_bytes(),
+    };
+    let mut output = Vec::new();
+    let joined_gen1 = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let attach_count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let gate = tokio::net::TcpListener::from_std(gate_std).unwrap();
+        let joined_check = Arc::clone(&joined_gen1);
+        let attach_seen = Arc::clone(&attach_count);
+        let attach = move |_ends: serve::BoundaryEnds| {
+            let order = attach_seen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            if order > 0 {
+                assert!(
+                    joined_check.load(core::sync::atomic::Ordering::SeqCst),
+                    "previous generation boundary lanes must finish joining before attaching"
+                );
+            }
+            let joined_flag = Arc::clone(&joined_check);
+            Ok(async move {
+                if order == 0 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    joined_flag.store(true, core::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+
+        let driver = async {
+            let (mut g1, _) = tokio::time::timeout(Duration::from_secs(15), gate.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            g1.write_all(b"S").await.unwrap();
+            drop(g1);
+            let first =
+                tokio::time::timeout(Duration::from_secs(15), gen_rx.wait_for(Option::is_some))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(first.number, 1);
+
+            // End gen 1 cleanly, then fail gen 2 and gen 3 BEFORE READY; gen 4 must recover.
+            let started_retry = tokio::time::Instant::now();
+            tokio::task::spawn_blocking(move || {
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream.write_all(b"Q").unwrap();
+            })
+            .await
+            .unwrap();
+
+            for _ in 0..2 {
+                let (mut failing, _) = tokio::time::timeout(Duration::from_secs(15), gate.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                failing.write_all(b"F").await.unwrap();
+                drop(failing);
+            }
+
+            let (mut recovered, _) = tokio::time::timeout(Duration::from_secs(15), gate.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            recovered.write_all(b"S").await.unwrap();
+            drop(recovered);
+
+            let live = tokio::time::timeout(
+                Duration::from_secs(15),
+                gen_rx.wait_for(|state| state.is_some_and(|generation| generation.number >= 4)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            assert!(
+                started_retry.elapsed() >= Duration::from_millis(250),
+                "consecutive gen >= 2 retries must apply capped backoff"
+            );
+            let info = tokio::task::spawn_blocking(move || query_info(address)).await.unwrap();
+            assert_eq!(u32::try_from(info.pid).unwrap(), live.pid);
+            let _ = stop_tx.send_replace(true);
+        };
+
+        let (serve_res, ()) = tokio::join!(
+            serve::supervise(
+                serving_pool,
+                None,
+                config,
+                stop_rx,
+                Some(gen_tx),
+                attach,
+                &mut output,
+            ),
+            driver,
+        );
+        serve_res.unwrap();
+    });
+
+    assert!(joined_gen1.load(core::sync::atomic::Ordering::SeqCst));
+    assert_eq!(attach_count.load(core::sync::atomic::Ordering::SeqCst), 2);
+    let report = String::from_utf8(output).unwrap();
+    assert!(report.contains("failed at startup"), "expected startup failure log: {report}");
+    assert!(
+        report.contains("grant ") && report.contains("refused ") && report.contains("uptime "),
+        "expected grant/refused/uptime details in log: {report}"
+    );
+}
+
+fn preemption_releases_full_slot_without_waiting_for_request_drop() {
+    let limits = Limits { query_memory: 256 << 20, ..crate::BUDGET };
+    let (pool, sql_supervisor) = shukuzo_workers::pool::channel(&limits, 1_u8).unwrap();
+    let serving_pool = pool.serving();
+    let mut sql_output = Vec::new();
+
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let driver = async {
+            let hold = serving_pool.reserve_initial().await.unwrap();
+            let (sql_call, _, _) = crate::take(&pool, 1).await;
+            // Ask for memory that only fits if the preempted worker's ENTIRE slot (including
+            // call_cost) returns on reap while `sql_call.request` is still held by the caller.
+            let target = 190 << 20;
+            let granted = tokio::time::timeout(Duration::from_secs(10), hold.up(target, target))
+                .await
+                .expect(
+                    "preemption must release call_cost on reap without waiting on Request drop",
+                );
+            assert_eq!(granted, target);
+            let ending = tokio::time::timeout(Duration::from_secs(5), sql_call.status)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(ending.preempted, "SQL worker must report preemption: {ending:?}");
+            drop(sql_call.request);
+            drop(hold);
+            drop(pool);
+        };
+        let (sql_res, ()) = tokio::join!(
+            crate::run_supervisor(sql_supervisor, crate::declaration, &mut sql_output),
+            driver
+        );
+        let _ = sql_res.unwrap();
+    });
+}
+
 pub(crate) fn run() {
     startup_failure_ends_supervise_without_respawning();
     ready_then_immediate_exit_respawns_second_generation();
+    gen2_startup_failure_retries_with_backoff_and_joins_old_lanes();
+    preemption_releases_full_slot_without_waiting_for_request_drop();
     respawn_on_exit_75_same_listeners();
     spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation();
     surviving_older_sql_grow_held_during_preemption_then_granted();

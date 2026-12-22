@@ -1,13 +1,14 @@
 //! Run both sides of the serving boundary in one process for tests and benchmarks.
 
 use core::net::SocketAddr;
-use core::num::NonZero;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use jsonrpsee::core::BoxError;
 use sc_rpc_api::DenyUnsafe;
 use sc_service::RpcHandlers;
+use shukuzo_core::memory::Budget;
+use shukuzo_workers::budget::Serving;
 use substrate_prometheus_endpoint::Registry;
 
 use crate::rpc::serving::{Endpoint, Services, Started};
@@ -107,6 +108,7 @@ struct Connected {
 }
 
 fn connect(
+    memory: &Arc<Budget>,
     boundary: &service::Boundary,
     store: Arc<shukuzo_store::Store>,
     count: usize,
@@ -114,7 +116,7 @@ fn connect(
 ) -> Result<Connected, BoxError> {
     let (fast, fast_clients) = lanes(count)?;
     let (control, control_clients) = lanes(count)?;
-    let boundary_server = boundary.serve_lanes(fast, control, Vec::new());
+    let boundary_server = boundary.serve_lanes(fast, control, Vec::new())?;
     let shared_page = Arc::new(boundary.shared_page().reader()?);
     let on_fatal: crate::boundary::OnFatal = Arc::new(|_| {});
     let boundary_pool = Arc::new(crate::boundary::BoundaryPool::try_new(
@@ -127,6 +129,7 @@ fn connect(
         Arc::<crate::boundary::BoundaryPool>::clone(&boundary_pool),
     );
     let services = Services::try_new(
+        memory,
         &client_boundary,
         &shared_page,
         Arc::new(move |code_hash, _file| {
@@ -184,26 +187,35 @@ pub fn start(
         prometheus: prom_listener,
         registry: node_registry,
     } = serving_listeners.into_child_listeners();
-    let (started, boundary) = service::start(p2p_flag, width, config, partial, started, sealing)
-        .map_err(|failure| failure.error)?;
+    let (started, boundary) = service::start(
+        p2p_flag,
+        crate::boundary::server::read_gate(width),
+        config,
+        partial,
+        started,
+        sealing,
+    )
+    .map_err(|failure| failure.error)?;
 
-    let bound =
-        rpc::server::try_from_listeners(&serving_config.rpc, rpc_listeners, NonZero::<usize>::MIN)?;
+    let memory =
+        rpc::server::root_budget(Serving::of(width, serving_config.query_memory).budget_bytes())?;
+    let bound = rpc::server::try_from_listeners(&serving_config.rpc, rpc_listeners, width)?
+        .with_budget(Arc::clone(&memory));
     let count = bound.width().get();
     let Connected { services, client_boundary, wakeup, boundary_pool, boundary_server } =
-        connect(&boundary, store, count, &serving_config)?;
+        connect(&memory, &boundary, store, count, &serving_config)?;
     let serving = Arc::new(tokio::sync::Semaphore::new(count));
-    let runtime_slots = Arc::new(tokio::sync::Semaphore::new(
-        usize::try_from(serving_config.offchain_runtime_slots.get())
-            .expect("runtime slots fit in usize"),
-    ));
+    let slots = usize::try_from(serving_config.offchain_runtime_slots.get())
+        .expect("runtime slots fit in usize");
+    let runtime_slots = Arc::new(tokio::sync::Semaphore::new(slots));
+    let registry = match serving_registry {
+        Some(registry) => Some(registry),
+        None => node_registry.as_ref(),
+    };
     let Started { server, failed: _, captured: mut rpc_module } = services.start(
         Endpoint {
             bound,
-            registry: match serving_registry {
-                Some(registry) => Some(registry),
-                None => node_registry.as_ref(),
-            },
+            registry,
             runtime: &runtime,
             tasks: &started.task_manager,
             methods: &boundary.static_service_methods(),
@@ -219,23 +231,19 @@ pub fn start(
     let _ = rpc_module.extensions_mut().insert(DenyUnsafe::No);
     let prometheus = prom_listener
         .map(|listener| runtime.spawn(scrape(listener, client_boundary, Arc::clone(&serving))));
-    let listen_addrs: Vec<sc_network::Multiaddr> =
-        server.listen_addrs().iter().map(socket_multiaddr).collect();
-    let rpc = RpcHandlers::new(Arc::new(rpc_module), listen_addrs);
-    Ok((
-        started,
-        ServingRpc(Arc::new(ServingRpcInner {
-            rpc,
-            server: Some(server),
-            prometheus,
-            remote_client: services.client,
-            runtime_slots,
-            serving,
-            wakeup,
-            boundary_pool,
-            boundary_server: Some(boundary_server),
-        })),
-    ))
+    let listen_addrs = server.listen_addrs().iter().map(socket_multiaddr).collect();
+    let inner = ServingRpcInner {
+        rpc: RpcHandlers::new(Arc::new(rpc_module), listen_addrs),
+        server: Some(server),
+        prometheus,
+        remote_client: services.client,
+        runtime_slots,
+        serving,
+        wakeup,
+        boundary_pool,
+        boundary_server: Some(boundary_server),
+    };
+    Ok((started, ServingRpc(Arc::new(inner))))
 }
 
 fn wakeup(services: &Services, on_fatal: crate::boundary::OnFatal) -> Result<Wakeup, BoxError> {

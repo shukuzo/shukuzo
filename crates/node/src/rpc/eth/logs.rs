@@ -136,7 +136,7 @@ pub(crate) fn query(
     filter: &Filter,
     clock: fn() -> Instant,
 ) -> Result<Vec<Box<RawValue>>, RpcError> {
-    let mut output = Output::started(clock, filter);
+    let mut output = Output::started(clock);
     let Some(range) = range(calls, filter)? else { return Ok(output.rows) };
     let response = limit(extensions);
     let mut native = range.tip;
@@ -172,12 +172,11 @@ pub(crate) struct Output {
     bytes: usize,
     start: Instant,
     clock: fn() -> Instant,
-    bloom: Bloom,
 }
 
 impl Output {
-    pub(crate) fn started(clock: fn() -> Instant, filter: &Filter) -> Self {
-        Self { rows: Vec::new(), bytes: 2, start: clock(), clock, bloom: filter.bloom() }
+    pub(crate) fn started(clock: fn() -> Instant) -> Self {
+        Self { rows: Vec::new(), bytes: 2, start: clock(), clock }
     }
 
     pub(crate) fn check(&self, extensions: &Extensions) -> Result<(), RpcError> {
@@ -199,7 +198,7 @@ impl Output {
         let target = *native;
         let response = limit(extensions);
         let subscription = extensions.get::<Arc<Subscription>>().cloned();
-        let placeholder = Self::started(self.clock, &Filter::ALL);
+        let placeholder = Self::started(self.clock);
         let mut output = core::mem::replace(self, placeholder);
         let (updated, parent) = crate::rpc::concurrency::subscription_read(extensions, move || {
             let parent = output.block(
@@ -235,10 +234,10 @@ impl Output {
         presence: LogInclusion,
     ) -> Result<H256, RpcError> {
         let maximum = response.maximum();
-        let Self { rows, bytes, start, clock, bloom } = self;
+        let Self { rows, bytes, start, clock } = self;
         let mut adjusted = None;
         let header = calls.client.header(*native).map_err(read)?.ok_or(EthError::MissingHeader)?;
-        receipt::logs(calls, native, &header, bloom, |log| {
+        receipt::logs(calls, native, &header, filter.bloom(), |log| {
             let start = adjusted.get_or_insert_with(|| *start + wait_time(subscription));
             timed(*start, clock())?;
             if !filter.matches(&log.source.address, &log.source.topics) {

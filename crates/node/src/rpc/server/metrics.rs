@@ -256,15 +256,7 @@ impl Metrics {
 
     /// A call labelled `method`, a name of the method table or `UNKNOWN`, starts.
     pub(crate) fn started(&self, transport: Transport, method: &'static str) -> Call<'_> {
-        let series = self.methods.get(method).map(|series| {
-            choose(
-                match transport {
-                    Transport::Http => Side::First,
-                    Transport::Ws => Side::Second,
-                },
-                series,
-            )
-        });
+        let series = self.series(transport, method);
         let labels = [transport.label(), method];
         match series {
             Some(series) => {
@@ -274,9 +266,38 @@ impl Metrics {
         }
         Call { metrics: self, transport, method, series, started: now() }
     }
+
+    /// Resumes an already-started call from its original `started` timestamp without incrementing
+    /// `calls_started` a second time.
+    pub(crate) fn resume(
+        &self,
+        transport: Transport,
+        method: &'static str,
+        started: Instant,
+    ) -> Call<'_> {
+        let series = self.series(transport, method);
+        Call { metrics: self, transport, method, series, started }
+    }
+
+    fn series(&self, transport: Transport, method: &'static str) -> Option<&Series> {
+        self.methods.get(method).map(|series| {
+            choose(
+                match transport {
+                    Transport::Http => Side::First,
+                    Transport::Ws => Side::Second,
+                },
+                series,
+            )
+        })
+    }
 }
 
 impl Call<'_> {
+    /// Timestamp recorded when this call started.
+    pub(crate) const fn started_at(&self) -> Instant {
+        self.started
+    }
+
     /// The call is answered with `outcome`.
     pub(crate) fn finished(self, outcome: Outcome, limit: Limit) {
         let Call { metrics, transport, method, series, started } = self;

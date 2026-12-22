@@ -53,7 +53,7 @@ pub const GRANT_BYTES: usize = 2 << 20;
 pub const HEAD_BYTES: usize = 32 << 20;
 
 /// Denominator for proportional headroom (`count / 128`) above [`HEAD_BYTES`].
-const HEAD_DIVISOR: usize = 128;
+pub const HEAD_DIVISOR: usize = 128;
 
 /// Reserve kept above `count + want` for jemalloc's next unhooked `base` block and alignment.
 #[cfg(target_os = "linux")]
@@ -97,6 +97,9 @@ pub const OP_DOWN: u8 = 2;
 
 /// Grant socket operation reporting a cleanly reset worker awaiting reuse.
 pub const OP_IDLE: u8 = 3;
+
+/// Grant socket operation requesting immediately free pool memory without preempting SQL workers.
+pub const OP_TRY_UP: u8 = 4;
 
 /// Fixed wire size of a grant message: one opcode byte plus two little-endian `u64` limits.
 pub const MESSAGE_BYTES: usize = 1 + 2 * REPLY_BYTES;
@@ -165,6 +168,13 @@ pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
     attempt: F,
 ) -> Option<Result<T, E>> {
     Some(attempt())
+}
+
+/// The most writable data jemalloc maps for `bytes` of live allocations: its size classes round
+/// a request up by at most a quarter.
+#[must_use]
+pub const fn mapped_bytes(bytes: usize) -> usize {
+    bytes.saturating_add(bytes / 4)
 }
 
 // reason: barrier keeping the failure path out of successful allocations under LTO.
@@ -330,6 +340,9 @@ struct Ledger {
     soft_bytes: usize,
     in_flight: usize,
     grew: bool,
+    /// What the process maps beside its charged bytes, or zero until [`account`] states it.
+    fixed_bytes: usize,
+    charged_bytes: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -346,7 +359,16 @@ static GRANT: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
     soft_bytes: 0,
     in_flight: 0,
     grew: false,
+    fixed_bytes: 0,
+    charged_bytes: 0,
 });
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "serializes blocking grant-socket exchanges outside GRANT so covered charges and records never stall on OP_UP"
+)]
+static SOCKET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(target_os = "linux")]
 fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
@@ -354,6 +376,23 @@ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
         Ok(guard) => guard,
         Err(_) => exit_grant(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn socket_lock() -> std::sync::MutexGuard<'static, ()> {
+    match SOCKET.lock() {
+        Ok(guard) => guard,
+        Err(_) => exit_grant(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum Plan {
+    Inactive,
+    Refused,
+    Done(usize),
+    Up { fd: std::os::fd::RawFd, needed: usize, target: usize, count: usize },
+    Down { fd: std::os::fd::RawFd, target: usize },
 }
 
 #[cfg(target_os = "linux")]
@@ -386,73 +425,190 @@ impl Ledger {
         Ok(current)
     }
 
-    fn settle_inner(&mut self, want: usize) -> Settlement {
+    fn plan(&mut self, want: usize) -> Plan {
         // reason: reads the grant socket while serialized under `GRANT`.
         let grants_fd = GRANTS.load(Ordering::Acquire);
         if grants_fd < 0_i32 {
-            return Settlement::Inactive;
+            return Plan::Inactive;
         }
         let Some(count) = data_bytes() else { exit_grant() };
         record_peak(count);
         let current = self.soft_bytes;
+        let accounted = self.accounted(self.charged_bytes);
         // Any jemalloc `base` mapping runs under `RLIMIT_DATA`, so `count > current` can only come
         // from an external mapping (such as `MAP_FIXED` over `PROT_NONE`), never a `base` block.
         if count <= current {
             observe_base_rise(count, self.tracked_bytes);
         }
         let effective = if self.in_flight == 0 { count } else { count.max(self.tracked_bytes) };
-        let Some(sum) = effective.checked_add(want) else { return Settlement::Refused };
-        let Some(head) = head_bytes(effective) else { return Settlement::Refused };
+        let Some(sum) = effective.checked_add(want) else { return Plan::Refused };
+        let Some(head) = head_bytes(effective) else { return Plan::Refused };
         let reserve = if want == 0 { 0 } else { reserve_bytes() };
-        let Some(minimum) = sum.checked_add(reserve) else { return Settlement::Refused };
+        let Some(minimum) = sum.checked_add(reserve) else { return Plan::Refused };
         let floor = self.floor_bytes;
         if current >= minimum && (want != 0 || current == floor) {
-            return Settlement::Settled(count);
+            return Plan::Done(count);
         }
         let Some(min_rounded) = minimum.checked_next_multiple_of(GRANT_BYTES) else {
-            return Settlement::Refused;
+            return Plan::Refused;
         };
-        let Some(wanted) =
-            sum.checked_next_multiple_of(GRANT_BYTES).and_then(|rounded| rounded.checked_add(head))
+        // Charged bytes may not be mapped yet, so they stay granted beside what is.
+        let kept = sum.max(accounted);
+        let Some(wanted) = kept
+            .checked_next_multiple_of(GRANT_BYTES)
+            .and_then(|rounded| rounded.checked_add(head))
         else {
-            return Settlement::Refused;
+            return Plan::Refused;
         };
         let needed = min_rounded.max(floor);
         let target = wanted.max(floor);
-        // SAFETY: `GRANTS` owns this descriptor until `freeze` closes it under `GRANT`.
-        let socket = unsafe { BorrowedFd::borrow_raw(grants_fd) };
         if current < needed {
             self.grew = true;
-            let Some(granted) = exchange(socket, OP_UP, needed, target) else { exit_grant() };
-            if granted == 0 {
-                return Settlement::Refused;
-            }
-            if self.apply_limit(granted).is_err() {
-                exit_grant();
-            }
-        } else if current > target && current >= sum.saturating_add(head.saturating_mul(2)) {
-            if self.in_flight != 0 {
-                return Settlement::Settled(count);
-            }
-            if self.apply_limit(target).is_err() || exchange(socket, OP_DOWN, target, 0).is_none() {
-                exit_grant();
-            }
+            Plan::Up { fd: grants_fd, needed, target, count }
+        } else if current > target
+            && current >= kept.saturating_add(head.saturating_mul(2))
+            && self.in_flight == 0
+        {
+            Plan::Down { fd: grants_fd, target }
+        } else {
+            Plan::Done(count)
         }
-        Settlement::Settled(count)
+    }
+
+    /// The writable data that `charged` bytes and everything beside them may map.
+    const fn accounted(&self, charged: usize) -> usize {
+        self.fixed_bytes.saturating_add(mapped_bytes(charged))
+    }
+
+    /// The bytes to grant above `count` mapped ones for a charge of `bytes`. Data mapped beyond
+    /// the account pays for the growth again, so the charge is covered on top of it.
+    fn missing(&self, count: usize, bytes: usize) -> usize {
+        let accounted = self.accounted(bytes);
+        let growth = accounted.saturating_sub(self.accounted(self.charged_bytes));
+        accounted.saturating_sub(count).max(growth)
+    }
+
+    /// Whether a charge of `bytes` needs no exchange: no grant bounds the process, or the limit
+    /// covers it by the last observed count. That count misses a `base` block mapped since, so a
+    /// second reserve stands for it.
+    fn covers(&self, bytes: usize) -> bool {
+        // reason: reads the grant socket while serialized under `GRANT`.
+        if GRANTS.load(Ordering::Acquire) < 0_i32 {
+            return true;
+        }
+        let count = self.tracked_bytes;
+        let ahead = reserve_bytes().saturating_mul(2);
+        count.saturating_add(self.missing(count, bytes)).saturating_add(ahead) <= self.soft_bytes
+    }
+
+    fn cover_charged(&mut self, bytes: usize) -> bool {
+        if self.covers(bytes) {
+            self.charged_bytes = self.charged_bytes.max(bytes);
+            return true;
+        }
+        false
     }
 
     fn update_tracked(&mut self, count: usize, added: usize) {
         let base = if self.in_flight == 0 { count } else { self.tracked_bytes.max(count) };
         self.tracked_bytes = base.saturating_add(added);
     }
+}
 
-    fn settle(&mut self, want: usize) -> bool {
-        match self.settle_inner(want) {
-            Settlement::Inactive => true,
-            Settlement::Refused => false,
-            Settlement::Settled(count) => {
-                self.update_tracked(count, want);
-                true
+#[cfg(target_os = "linux")]
+enum Settlement {
+    Inactive(std::sync::MutexGuard<'static, Ledger>),
+    Refused,
+    Ready { lock: std::sync::MutexGuard<'static, Ledger>, count: usize },
+}
+
+#[cfg(target_os = "linux")]
+fn settle_with(
+    socket: &mut Option<std::sync::MutexGuard<'static, ()>>,
+    want: usize,
+    up_op: Option<u8>,
+) -> Settlement {
+    // Bound: each exchange moves `soft_bytes` toward `needed`/`target` until `Plan::Done`.
+    loop {
+        let mut lock = ledger();
+        match lock.plan(want) {
+            Plan::Inactive => return Settlement::Inactive(lock),
+            Plan::Refused => return Settlement::Refused,
+            Plan::Done(count) => {
+                lock.update_tracked(count, 0);
+                return Settlement::Ready { lock, count };
+            }
+            Plan::Up { fd, needed, target, count } => {
+                // Record the already-mapped count before raising `soft_bytes` so a `MAP_FIXED`
+                // jump above the old limit is not misattributed to a jemalloc `base` block on retry.
+                lock.update_tracked(count, 0);
+                let Some(op) = up_op else { return Settlement::Ready { lock, count } };
+                drop(lock);
+                if socket.is_none() {
+                    *socket = Some(socket_lock());
+                    continue;
+                }
+                // SAFETY: `SOCKET` serializes with `freeze`, so `fd` remains open during `exchange`.
+                let grants = unsafe { BorrowedFd::borrow_raw(fd) };
+                let Some(granted) = exchange(grants, op, needed, target) else { exit_grant() };
+                if granted == 0 {
+                    return Settlement::Refused;
+                }
+                if ledger().apply_limit(granted).is_err() {
+                    exit_grant();
+                }
+            }
+            Plan::Down { fd, target } => {
+                if socket.is_none() {
+                    drop(lock);
+                    *socket = Some(socket_lock());
+                    continue;
+                }
+                if lock.apply_limit(target).is_err() {
+                    exit_grant();
+                }
+                drop(lock);
+                // SAFETY: `SOCKET` serializes with `freeze`, so `fd` remains open during `exchange`.
+                let grants = unsafe { BorrowedFd::borrow_raw(fd) };
+                if exchange(grants, OP_DOWN, target, 0).is_none() {
+                    exit_grant();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn settle_down_nonblocking() {
+    let Ok(guard) = SOCKET.try_lock() else { return };
+    let mut socket = Some(guard);
+    drop(settle_with(&mut socket, 0, None));
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_with_socket(guard: std::sync::MutexGuard<'static, ()>, bytes: usize, up_op: u8) -> bool {
+    let mut socket = Some(guard);
+    // Bound: each OP_UP raises `soft_bytes` until `missing` on a fresh count is settled.
+    loop {
+        let missing = {
+            let mut lock = ledger();
+            if lock.cover_charged(bytes) {
+                return true;
+            }
+            let Some(count) = data_bytes() else { exit_grant() };
+            lock.missing(count, bytes)
+        };
+        match settle_with(&mut socket, missing, Some(up_op)) {
+            Settlement::Refused => return false,
+            Settlement::Inactive(mut lock) => {
+                lock.charged_bytes = lock.charged_bytes.max(bytes);
+                return true;
+            }
+            Settlement::Ready { mut lock, count } => {
+                if lock.missing(count, bytes) <= missing {
+                    lock.charged_bytes = lock.charged_bytes.max(bytes);
+                    return true;
+                }
             }
         }
     }
@@ -686,6 +842,7 @@ pub fn freeze() -> io::Result<usize> {
     if purge != 0_i32 {
         return Err(Error::from_raw_os_error(purge));
     }
+    let _socket_guard = socket_lock();
     let mut lock = ledger();
     let Some(image) = data_bytes() else {
         return Err(Error::from(io::ErrorKind::InvalidData));
@@ -761,9 +918,11 @@ struct InFlight;
 #[cfg(target_os = "linux")]
 impl Drop for InFlight {
     fn drop(&mut self) {
-        let mut lock = ledger();
-        lock.in_flight -= 1;
-        let _ = lock.settle(0);
+        {
+            let mut lock = ledger();
+            lock.in_flight -= 1;
+        }
+        settle_down_nonblocking();
     }
 }
 
@@ -786,21 +945,18 @@ pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
     attempt: F,
 ) -> Option<Result<T, E>> {
     let _in_flight_guard = {
-        let mut lock = ledger();
-        if !lock.settle(bytes) {
-            return None;
+        let mut socket = None;
+        match settle_with(&mut socket, bytes, Some(OP_UP)) {
+            Settlement::Refused => return None,
+            Settlement::Inactive(mut lock) => lock.in_flight += 1,
+            Settlement::Ready { mut lock, count } => {
+                lock.update_tracked(count, bytes);
+                lock.in_flight += 1;
+            }
         }
-        lock.in_flight += 1;
         InFlight
     };
     Some(attempt())
-}
-
-#[cfg(target_os = "linux")]
-enum Settlement {
-    Inactive,
-    Refused,
-    Settled(usize),
 }
 
 #[cfg(target_os = "linux")]
@@ -815,7 +971,57 @@ fn observe_base_rise(count: usize, expected: usize) {
 #[cfg(target_os = "linux")]
 /// Reconcile the kernel data limit with current mappings and release unused headroom.
 pub fn settle() -> bool {
-    ledger().settle(0)
+    let mut socket = None;
+    !matches!(settle_with(&mut socket, 0, Some(OP_UP)), Settlement::Refused)
+}
+
+#[cfg(target_os = "linux")]
+/// Starts accounting for charged bytes beside the `fixed` ones the process maps whatever it
+/// serves: its image, thread stacks and base heap.
+pub fn account(fixed: usize) {
+    ledger().fixed_bytes = fixed;
+}
+
+#[cfg(target_os = "linux")]
+/// Grants the memory that `bytes` charged in total may map, before any of it is allocated.
+///
+/// Returns `false` and changes nothing when the pool refuses. Bytes the grant already covers cost
+/// no exchange, and an `OP_UP` exchange releases `GRANT` while waiting on the parent.
+#[must_use]
+pub fn reserve(bytes: usize) -> bool {
+    if ledger().cover_charged(bytes) {
+        return true;
+    }
+    reserve_with_socket(socket_lock(), bytes, OP_UP)
+}
+
+#[cfg(target_os = "linux")]
+/// Like [`reserve`], taking already-granted headroom first and otherwise asking the pool for
+/// immediately free bytes via [`OP_TRY_UP`] without waiting on the pool or preempting SQL workers.
+#[must_use]
+pub fn reserve_free(bytes: usize) -> bool {
+    if ledger().cover_charged(bytes) {
+        return true;
+    }
+    let Ok(socket) = SOCKET.try_lock() else { return false };
+    reserve_with_socket(socket, bytes, OP_TRY_UP)
+}
+
+#[cfg(target_os = "linux")]
+/// Records the charged total after a release, or after an allocation that already grew, and
+/// returns grant headroom that no charge needs any more without blocking on an in-flight `OP_UP`.
+pub fn record(bytes: usize) {
+    let shrink = {
+        let mut lock = ledger();
+        lock.charged_bytes = bytes;
+        let kept = lock.accounted(bytes).max(lock.tracked_bytes);
+        lock.in_flight == 0
+            && head_bytes(kept)
+                .is_some_and(|head| lock.soft_bytes >= kept.saturating_add(head.saturating_mul(2)))
+    };
+    if shrink {
+        settle_down_nonblocking();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -840,23 +1046,23 @@ unsafe extern "C" fn extent_alloc(
     let Some(alloc_fn) = (unsafe { (*default).alloc }) else { return ptr::null_mut() };
     let extra = if new_addr.is_null() { alignment.saturating_sub(param::page_size()) } else { 0 };
     let Some(want) = size.checked_add(extra) else { return ptr::null_mut() };
-    let mut lock = ledger();
-    let settled = match lock.settle_inner(want) {
+    let mut socket = None;
+    let (mut lock, count) = match settle_with(&mut socket, want, Some(OP_UP)) {
         Settlement::Refused => return ptr::null_mut(),
-        Settlement::Inactive => None,
-        Settlement::Settled(count) => Some(count),
+        Settlement::Inactive(lock) => (lock, None),
+        Settlement::Ready { lock, count } => (lock, Some(count)),
     };
     // SAFETY: forwards jemalloc's arena-0 extent allocation request to its default hook.
     let mapped = unsafe { alloc_fn(default, new_addr, size, alignment, zero, commit, arena_ind) };
-    if let Some(count) = settled {
-        let added = if mapped.is_null() { 0 } else { size };
-        if added > 0 {
-            record_peak(count.saturating_add(added));
-        }
+    let Some(count) = count else { return mapped };
+    let added = if mapped.is_null() { 0 } else { size };
+    if added > 0 {
+        record_peak(count.saturating_add(added));
         lock.update_tracked(count, added);
-        if mapped.is_null() {
-            let _ = lock.settle(0);
-        }
+    }
+    drop(lock);
+    if mapped.is_null() && socket.is_some() {
+        drop(settle_with(&mut socket, 0, None));
     }
     mapped
 }
@@ -879,15 +1085,27 @@ unsafe extern "C" fn extent_dalloc(
     let default = DEFAULT_HOOKS.load(Ordering::Acquire);
     // SAFETY: jemalloc's default extent_hooks_t lives for the process lifetime.
     let Some(dalloc_fn) = (unsafe { (*default).dalloc }) else { return true };
-    let mut lock = ledger();
-    // SAFETY: forwards jemalloc's arena-0 extent deallocation request to its default hook.
-    let opted_out = unsafe { dalloc_fn(default, addr, size, committed, arena_ind) };
-    if opted_out {
-        return true;
-    }
-    lock.tracked_bytes = lock.tracked_bytes.saturating_sub(size);
-    if let Settlement::Settled(count) = lock.settle_inner(0) {
-        lock.update_tracked(count, 0);
+    let need_settle = {
+        let mut lock = ledger();
+        // SAFETY: forwards jemalloc's arena-0 extent deallocation request to its default hook.
+        let opted_out = unsafe { dalloc_fn(default, addr, size, committed, arena_ind) };
+        if opted_out {
+            return true;
+        }
+        lock.tracked_bytes = lock.tracked_bytes.saturating_sub(size);
+        match lock.plan(0) {
+            Plan::Done(count) => {
+                lock.update_tracked(count, 0);
+                false
+            }
+            Plan::Down { fd: _, target: _ } => true,
+            Plan::Inactive | Plan::Refused | Plan::Up { fd: _, needed: _, target: _, count: _ } => {
+                false
+            }
+        }
+    };
+    if need_settle {
+        settle_down_nonblocking();
     }
     false
 }

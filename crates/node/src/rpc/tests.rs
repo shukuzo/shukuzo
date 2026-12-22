@@ -379,7 +379,8 @@ impl RemoteFixture {
             ctrl_c.push(client_end);
         }
         let server =
-            crate::boundary::server::Server::spawn_lanes(fast_n, ctrl_n, Vec::new(), &services);
+            crate::boundary::server::Server::try_spawn_lanes(fast_n, ctrl_n, Vec::new(), &services)
+                .unwrap();
 
         let on_fatal: crate::boundary::OnFatal = Arc::new(|_| {});
         let boundary_pool = Arc::new(
@@ -400,6 +401,7 @@ impl RemoteFixture {
                 form_store.worker_form(code_hash).unwrap().wait(None).unwrap()
             });
         let remote = crate::rpc::serving::Services::try_new(
+            &crate::rpc::server::input().unwrap(),
             &boundary,
             &reader,
             receive_form,
@@ -889,7 +891,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
             remote.calls(Arc::clone(&memo)),
             Arc::clone(&remote.pool),
             Arc::clone(&pool),
-            Arc::clone(bound.input()),
+            Arc::clone(bound.budget()),
         ),
         Arc::clone(&remote.system),
         "Shukuzo/1".into(),
@@ -3043,7 +3045,7 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
         spawner,
         serving: Arc::new(tokio::sync::Semaphore::new(2)),
         runtime_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-        input: crate::rpc::server::input().unwrap(),
+        budget: crate::rpc::server::input().unwrap(),
         chain_spec,
         impl_name: String::from("shukuzo"),
         impl_version: String::from("0.1.0"),
@@ -3180,12 +3182,28 @@ async fn point_result(
     entry: &crate::rpc::point::Point,
     params: &str,
 ) -> (Vec<u8>, Result<(), crate::rpc::RpcError>) {
-    let mut output = Vec::new();
-    match entry.start(&Params::new(Some(params)), usize::MAX, &mut output) {
-        crate::rpc::point::PointStart::Done(result) => (output, result),
+    let root = crate::rpc::server::input().unwrap();
+    let connection =
+        crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+    let request = crate::rpc::answer::Request::admitted(16 << 20, params.len(), connection, &root)
+        .await
+        .unwrap();
+    let resolved = match entry.open(&Id::Null, &Params::new(Some(params)), 16 << 20, &request) {
+        crate::rpc::point::PointStart::Done(result) => result,
         crate::rpc::point::PointStart::Pending(read) => {
-            read.resolve(point_permits().await, usize::MAX, output).await
+            read.resolve_for(point_permits().await, &Id::Null, 16 << 20, &request).await
         }
+    };
+    match resolved {
+        Ok(answer) => {
+            let bytes = answer.into_bytes();
+            let body = bytes
+                .strip_prefix(br#"{"jsonrpc":"2.0","id":null,"result":"#)
+                .and_then(|rest| rest.strip_suffix(b"}"))
+                .unwrap_or(bytes.as_ref());
+            (Vec::from(body), Ok(()))
+        }
+        Err(error) => (Vec::new(), Err(error)),
     }
 }
 

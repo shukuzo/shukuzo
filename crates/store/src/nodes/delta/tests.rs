@@ -135,7 +135,7 @@ fn check<
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let mut source = crate::nodes::Table::with_hasher(crate::SeedableRandomState::fixed());
+    let mut source = tests::Table::with_hasher(crate::SeedableRandomState::fixed());
     let mut root = sp_core::H256::zero();
     {
         let mut trie = sp_trie::TrieDBMutBuilder::<L>::new(&mut source, &mut root).build();
@@ -235,7 +235,7 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
         "the parent's branch over the moved keys"
     );
     let mut nodes = Delta::over(
-        |hash: &sp_core::H256, _| Ok(crate::nodes::get(&parent, hash).map(Vec::from)),
+        |hash: &sp_core::H256, _| Ok(tests::get(&parent, hash).map(Vec::from)),
         crate::SeedableRandomState::fixed(),
     );
     let changes =

@@ -6,7 +6,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use futures::channel::mpsc::{self, UnboundedSender};
+use futures::channel::mpsc;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_rpc::system::{Health, SyncState};
@@ -172,9 +172,14 @@ impl CachedSnapshot {
     }
 }
 
+/// Statuses a watcher's stream holds for a client that has not read them yet.
+const QUEUED_STATUSES: usize = 64;
+
 struct Watcher {
     next_index: u64,
-    sink: UnboundedSender<TransactionStatus<H256, H256>>,
+    /// `None` once the client left or fell behind; the cursor still advances to the terminal
+    /// status, which is when the node frees the record.
+    sink: Option<mpsc::Sender<TransactionStatus<H256, H256>>>,
 }
 
 struct PoolCache {
@@ -277,11 +282,16 @@ impl RemotePool {
     /// Polls per-transaction `PoolStatuses` records for all watched transactions, requesting each
     /// hash's minimum next index in chunks of `DEFAULT_POOL_COUNT`.
     ///
-    /// Watchers whose client sinks closed remain active until their terminal status (or explicit
-    /// `TxStatusOutcome::Missing`) so the node frees every watched record without leaking.
+    /// A watcher whose client left drops its stream here and stays active until its terminal status
+    /// (or explicit `TxStatusOutcome::Missing`) so the node frees every watched record.
     pub fn poll_statuses(&self) -> Result<(), BoundaryError> {
         let watches: Vec<(H256, u64)> = {
-            let cache = self.cache.lock();
+            let mut cache = self.cache.lock();
+            for watcher in cache.watchers.values_mut().flatten() {
+                if watcher.sink.as_ref().is_some_and(mpsc::Sender::is_closed) {
+                    watcher.sink = None;
+                }
+            }
             cache
                 .watchers
                 .iter()
@@ -473,9 +483,12 @@ fn deliver_step(watcher: &mut Watcher, step: &StatusStep, progressed: &mut bool)
     }
     watcher.next_index = step.next_index;
     *progressed = true;
-    // reason: a disconnected subscriber's closed sink must not drop the watcher
-    // before terminal delivery so the node always frees its status record.
-    let _ = watcher.sink.unbounded_send(step.status.clone()).ok();
+    // A client that left or lets its queue fill loses the stream, never the cursor.
+    if let Some(sink) = &mut watcher.sink
+        && sink.try_send(step.status.clone()).is_err()
+    {
+        watcher.sink = None;
+    }
     !step.terminal
 }
 
@@ -659,13 +672,13 @@ impl TransactionPool for RemotePool {
         let watcher_notify = Arc::clone(&self.watcher_notify);
         let rx = tokio::task::spawn_blocking(move || {
             let submitted = client.call(request).map_err(RemotePoolError::from_boundary)?;
-            let (tx, rx) = mpsc::unbounded();
+            let (tx, rx) = mpsc::channel(QUEUED_STATUSES);
             cache
                 .lock()
                 .watchers
                 .entry(submitted.hash)
                 .or_insert(Vec::new())
-                .push(Watcher { next_index: submitted.start_index, sink: tx });
+                .push(Watcher { next_index: submitted.start_index, sink: Some(tx) });
             watcher_notify.notify_one();
             Ok::<_, RemotePoolError>(rx)
         })
@@ -864,5 +877,33 @@ impl RemoteSystem {
 impl fmt::Debug for RemoteSystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteSystem").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_watcher_without_a_reader_still_reaches_its_terminal_status() {
+        let step = |index, terminal| StatusStep {
+            index,
+            next_index: index + 1,
+            terminal,
+            status: TransactionStatus::Ready,
+        };
+        let (slow, unread) = mpsc::channel(QUEUED_STATUSES);
+        let (left, stream) = mpsc::channel(QUEUED_STATUSES);
+        drop(stream);
+        for sink in [slow, left] {
+            let mut watcher = Watcher { next_index: 0, sink: Some(sink) };
+            let last = 2 * u64::try_from(QUEUED_STATUSES).unwrap();
+            for index in 0..last {
+                assert!(deliver_step(&mut watcher, &step(index, false), &mut false));
+            }
+            assert!(watcher.sink.is_none());
+            assert!(!deliver_step(&mut watcher, &step(last, true), &mut false));
+        }
+        drop(unread);
     }
 }

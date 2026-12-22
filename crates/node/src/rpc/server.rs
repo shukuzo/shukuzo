@@ -14,47 +14,102 @@ use futures::FutureExt as _;
 use jsonrpsee::Methods;
 use jsonrpsee::core::BoxError;
 use jsonrpsee::core::traits::IdProvider;
+use parking_lot::Mutex;
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_server::{IpNetwork, SubscriptionIdProvider};
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
 use sc_service::{ChainSpec, ChainType, GenericChainSpec, NoExtension, Properties};
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Small};
 use shukuzo_store::StoreError;
+use shukuzo_workers::budget::{self, Serving};
 use substrate_prometheus_endpoint::Registry;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::listener::{self, Presence};
 
-mod call;
+pub(crate) mod call;
+pub(crate) use call::{AdmitOutcome, NotificationGate, NotificationPermit};
+
+/// Per-connection queued notification byte cap for multi-message bursts; a single notification
+/// up to `max_response` is still admitted when the connection's queue is empty.
+pub(crate) const PER_CONN_NOTIFICATION_BYTES: usize = 256 << 10;
 mod connection;
 mod envelope;
 mod framing;
-mod idle;
 mod input;
 mod metrics;
 pub mod prometheus;
 mod websocket;
 
 /// Stack size of each JSON-RPC serving thread, bounded so serving-child grants account for it once.
-pub const RPC_THREAD_STACK_BYTES: usize = 2 << 20;
+pub const RPC_THREAD_STACK_BYTES: usize = budget::THREAD_STACK_BYTES;
 
 const MEGABYTE: u32 = 1024 * 1024;
 const ID_LENGTH: usize = size_of::<u128>();
 /// The byte length of a subscription identifier formatted by `EthereumIds`.
 pub(crate) const SUBSCRIPTION_ID_BYTES: usize = 2 + 2 * ID_LENGTH;
-/// One node's JSON-RPC input allowance for transport and request-local Ethereum overrides.
-const INPUT_BYTES: usize = 512 << 20;
 const ACCEPT_BACKLOG: usize = 1024;
-/// One node's JSON-RPC answer allowance, independent of request input and socket counts.
-const ANSWER_BYTES: usize = 1 << 30;
+/// Default query memory used to size standalone test/fallback budgets when no pool-backed root is injected.
+const DEFAULT_QUERY_MEMORY: usize = 1 << 30;
+/// Reference response allowance ceiling used solely to derive the fixed 56 MiB response limit.
+const RESPONSE_CEILING_BYTES: usize = 1 << 30;
+/// Threshold for small requests and answers that may draw from `SMALL_RESERVE_BYTES` (covers
+/// fresh HTTP header credit, small completions, `system_health`, and `/health`).
+pub const SMALL_CREDIT_BYTES: usize = 64 << 10;
+/// Cap on simultaneously active subscriptions across all connections.
+const MAX_GLOBAL_SUBSCRIPTIONS: usize = 16_384;
+/// Floor for the global subscription cap on tiny synthetic test budgets.
+const MIN_GLOBAL_SUBSCRIPTIONS: usize = 64;
+/// Root budget bytes budgeted per global subscription slot.
+const SUBSCRIPTION_BUDGET_UNIT: usize = 64 << 10;
 
-pub(crate) fn input() -> Result<Arc<Budget>, StoreError> {
-    Budget::try_new(INPUT_BYTES).map(Arc::new).map_err(StoreError::from)
+/// Small-request reserve parameters applied to the serving process's root `Budget`.
+#[must_use]
+pub const fn small_reserve() -> Small {
+    Small { most: SMALL_CREDIT_BYTES, reserve: budget::SMALL_RESERVE_BYTES }
 }
 
-fn answers() -> Result<Arc<Budget>, StoreError> {
-    Budget::try_new(ANSWER_BYTES).map(Arc::new).map_err(StoreError::from)
+/// Builds a standalone root `Budget` of `limit` bytes with the `SMALL_RESERVE_BYTES` slice
+/// reserved for small requests (`system_health` / `/health`).
+pub fn root_budget(limit: usize) -> Result<Arc<Budget>, StoreError> {
+    let budget = Budget::try_new(limit)?;
+    let budget = if limit > budget::SMALL_RESERVE_BYTES {
+        budget.with_small(small_reserve())?
+    } else {
+        budget
+    };
+    Ok(Arc::new(budget))
+}
+
+/// Builds the default single-CPU root `Budget` with `SMALL_RESERVE_BYTES` reserved for small
+/// requests.
+pub fn input() -> Result<Arc<Budget>, StoreError> {
+    let limit = Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes();
+    root_budget(limit)
+}
+
+/// Builds a bounded Ethereum filter budget backed by `root` through non-blocking growth so
+/// filter state is capped at `FILTER_BUDGET_BYTES` and accounted in the serving root budget.
+pub(crate) fn filter_budget(root: &Arc<Budget>) -> Result<Arc<Budget>, StoreError> {
+    let held = Arc::new(Mutex::new(root.try_charge(0)?));
+    let limit = crate::rpc::eth::filters::FILTER_BUDGET_BYTES.min(root.limit());
+    let budget = Budget::with_reservation(limit, move |bytes| {
+        let mut guard = held.lock();
+        let current = guard.bytes();
+        if bytes <= current {
+            guard.shrink(current - bytes);
+            Ok(())
+        } else {
+            guard.try_grow(bytes - current)
+        }
+    })?;
+    Ok(Arc::new(budget))
+}
+
+pub(crate) fn global_subscriptions(budget_bytes: usize) -> usize {
+    (budget_bytes / SUBSCRIPTION_BUDGET_UNIT)
+        .clamp(MIN_GLOBAL_SUBSCRIPTIONS, MAX_GLOBAL_SUBSCRIPTIONS)
 }
 
 /// What the connections of one listener answer from, fixed at start.
@@ -70,10 +125,6 @@ pub(crate) struct Endpoint {
     batch: RpcBatchRequestConfig,
     max_subscriptions: u32,
     message_buffer: usize,
-    /// The listener's sockets: `--rpc-max-connections` open, each holding its place from accept
-    /// to close; a socket that sends nothing closes at its deadline.
-    sockets: crate::sockets::Sockets,
-    idle: idle::Idle,
     rate_limit: Option<NonZeroU32>,
     trust_proxy_headers: bool,
     whitelist: Vec<IpNetwork>,
@@ -104,10 +155,15 @@ enum ProxyHeader {
 /// What every listener's connections share.
 pub(crate) struct Shared {
     pool: Arc<Semaphore>,
-    /// Retained for the server's lifetime; transport allocation attaches to this same root.
-    input: Arc<Budget>,
-    answers: Arc<Budget>,
-    answer_slots: Arc<Semaphore>,
+    /// Single root budget shared by request input, responses, and notification queues.
+    budget: Arc<Budget>,
+    /// Dedicated bounded budget for Ethereum filters and `eth_subscribe("logs")`, backed by `budget`.
+    eth_filters: Arc<Budget>,
+    /// Shared socket permit pool and idle-eviction table across JSON-RPC IPv4/IPv6 and Flight SQL.
+    sockets: Arc<crate::sockets::Sockets>,
+    /// Global active subscription semaphore shared across all WebSocket connections.
+    subscriptions: Arc<Semaphore>,
+    max_global_subscriptions: u32,
     pool_exempt: Arc<crate::rpc::answer::PoolExempt>,
     ids: Arc<dyn IdProvider>,
     node: tokio::runtime::Handle,
@@ -146,12 +202,7 @@ pub(crate) enum Entry {
 pub(crate) type Entries = Vec<(&'static str, Entry)>;
 
 impl Endpoint {
-    fn try_new(
-        config: &RpcConfiguration,
-        address: &SocketAddr,
-        sockets: crate::sockets::Sockets,
-        hasher: shukuzo_store::SeedableRandomState,
-    ) -> Result<Arc<Self>, BoxError> {
+    fn try_new(config: &RpcConfiguration, address: &SocketAddr) -> Result<Arc<Self>, BoxError> {
         let cors = match &config.cors {
             Some(origins) => Cors::Listed(
                 origins
@@ -171,8 +222,6 @@ impl Endpoint {
             batch: config.batch_config,
             max_subscriptions: config.max_subs_per_conn,
             message_buffer: widen(config.message_buffer_capacity),
-            sockets,
-            idle: idle::Idle::new(hasher),
             rate_limit: config.rate_limit,
             trust_proxy_headers: config.rate_limit_trust_proxy_headers,
             whitelist: config.rate_limit_whitelisted_ips.clone(),
@@ -231,23 +280,6 @@ impl Endpoint {
                     buffer.extend_from_slice(b"access-control-expose-headers: *\r\n");
                 }
             }
-        }
-    }
-
-    /// At the limit, an arrival waits for a place only after claiming a connection to close.
-    /// Only the listener takes places, so the first place freed admits the arrival.
-    async fn replace(
-        &self,
-        address: &IpAddr,
-        stopping: &mut watch::Receiver<bool>,
-    ) -> Option<crate::sockets::Socket> {
-        if !self.idle.close_oldest(&address.to_canonical()) {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            _ = stopping.wait_for(|stopped| *stopped) => None,
-            () = self.sockets.freed() => self.sockets.admit(),
         }
     }
 
@@ -355,13 +387,14 @@ struct Thread {
     open: Arc<AtomicUsize>,
 }
 
-/// The node's bound RPC endpoints and the one input allowance they share with the method table.
+/// The node's bound RPC endpoints and the one root memory budget they share with the method table.
 pub struct Bound {
     width: NonZero<usize>,
     addresses: Vec<SocketAddr>,
     listeners: Vec<std::net::TcpListener>,
     config: RpcConfiguration,
-    input: Arc<Budget>,
+    budget: Arc<Budget>,
+    sockets: Option<Arc<crate::sockets::Sockets>>,
 }
 
 impl Bound {
@@ -377,10 +410,24 @@ impl Bound {
         &self.addresses
     }
 
-    /// Input memory allowance shared between the JSON-RPC server and Ethereum request overrides.
+    /// Root memory budget shared between the JSON-RPC server and Ethereum request overrides.
     #[must_use]
-    pub fn input(&self) -> &Arc<Budget> {
-        &self.input
+    pub fn budget(&self) -> &Arc<Budget> {
+        &self.budget
+    }
+
+    /// Injects the serving process's pool-backed root `Budget` shared across JSON-RPC and Flight SQL.
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<Budget>) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Injects the shared `Sockets` connection cap across JSON-RPC IPv4/IPv6 and Flight SQL listeners.
+    #[must_use]
+    pub fn with_sockets(mut self, sockets: Arc<crate::sockets::Sockets>) -> Self {
+        self.sockets = Some(sockets);
+        self
     }
 
     /// Consumes the bound wrapper, returning its underlying TCP listeners for inheritance.
@@ -478,16 +525,16 @@ impl ServingConfiguration {
         Ok(serde_json::from_slice(bytes)?)
     }
 
-    /// Retained runtime call results may use an eighth of the query budget.
+    /// Retained runtime call results cap derived from `Serving::of`.
     #[must_use]
     pub fn call_memo_bytes(&self) -> usize {
-        (self.query_memory / 8).clamp(64 << 20, 2 << 30)
+        Serving::of(NonZero::<usize>::MIN, self.query_memory).call_memo
     }
 
-    /// Serving-side read cache may use a sixteenth of the query budget.
+    /// Serving-side read cache cap derived from `Serving::of`.
     #[must_use]
     pub fn read_cache_bytes(&self) -> usize {
-        (self.query_memory / 16).clamp(16 << 20, 512 << 20)
+        Serving::of(NonZero::<usize>::MIN, self.query_memory).read_cache
     }
 
     /// Serializes the serving child's bootstrap payload.
@@ -583,12 +630,81 @@ pub fn try_from_listeners(
     let width = crate::rpc::serving_width(cpus);
     let addresses: Result<Vec<_>, _> =
         listeners.iter().map(std::net::TcpListener::local_addr).collect();
-    Ok(Bound { width, addresses: addresses?, listeners, config: policy(config), input: input()? })
+    let budget = root_budget(Serving::of(cpus, DEFAULT_QUERY_MEMORY).budget_bytes())?;
+    Ok(Bound {
+        width,
+        addresses: addresses?,
+        listeners,
+        config: policy(config),
+        budget,
+        sockets: None,
+    })
 }
 
-/// Starts serving `bound` endpoints over the assembled serving-process JSON-RPC surface, reporting
-/// any acceptor failure over the returned channel so a serving process can exit and respawn cleanly.
-pub fn start_serving(
+/// Bound JSON-RPC server whose threads, metrics, and endpoints are initialized and ready to start
+/// accepting connections without failing.
+pub struct PreparedServer {
+    shared: Arc<Shared>,
+    threads: Arc<[Thread]>,
+    stopping: watch::Receiver<bool>,
+    failed_tx: mpsc::Sender<BoxError>,
+    failed_rx: mpsc::Receiver<BoxError>,
+    server: Server,
+    endpoints: Vec<(std::net::TcpListener, Arc<Endpoint>)>,
+}
+
+impl PreparedServer {
+    /// Spawns the acceptor task for every prepared listener and returns the running server.
+    pub fn start(self) -> (Server, mpsc::Receiver<BoxError>) {
+        let Self { shared, threads, stopping, failed_tx, failed_rx, server, endpoints } = self;
+        for (listener, endpoint) in endpoints {
+            serve_endpoint(
+                &shared,
+                &server.methods,
+                &threads,
+                &stopping,
+                &failed_tx,
+                listener,
+                endpoint,
+            );
+        }
+        (server, failed_rx)
+    }
+}
+
+#[derive(Debug)]
+struct InputBudgetError {
+    large_limit: usize,
+}
+
+impl core::fmt::Display for InputBudgetError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "RPC request completion allowance for WebSocket input exceeds the {}-byte working budget",
+            self.large_limit
+        )
+    }
+}
+
+impl core::error::Error for InputBudgetError {}
+
+fn check_websocket_completion(config: &RpcConfiguration, budget: &Budget) -> Result<(), BoxError> {
+    let maximum = widen(config.max_request_size) * widen(MEGABYTE) + framing::HEAD_BYTES;
+    let large_limit = if budget.limit() > budget::SMALL_RESERVE_BYTES {
+        budget.limit() - budget::SMALL_RESERVE_BYTES
+    } else {
+        budget.limit()
+    };
+    if input::websocket_completion(maximum) > large_limit {
+        return Err(BoxError::from(InputBudgetError { large_limit }));
+    }
+    Ok(())
+}
+
+/// Initializes serving-process JSON-RPC threads, metrics, and endpoints without spawning accept
+/// loops yet, so callers can complete readiness handshakes before accepting client connections.
+pub fn prepare_serving(
     bound: Bound,
     registry: Option<&Registry>,
     runtime: &tokio::runtime::Handle,
@@ -596,17 +712,10 @@ pub fn start_serving(
     id_provider: Option<Box<dyn SubscriptionIdProvider>>,
     serving: Arc<Semaphore>,
     first_request: Duration,
-) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
-    let Bound { width, addresses, listeners, config, input } = bound;
+) -> Result<PreparedServer, BoxError> {
+    let Bound { width, addresses, listeners, config, budget, sockets } = bound;
     let (mut module, entries, hasher) = rpc.into_parts();
-    let maximum = widen(config.max_request_size) * widen(MEGABYTE) + framing::HEAD_BYTES;
-    if input::websocket_completion(maximum) > INPUT_BYTES {
-        // plainstyle-allow(io-error-constructor): a configuration variant would change the boxed `InvalidInput`.
-        return Err(BoxError::from(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "RPC request completion allowance for WebSocket input exceeds the node's 536870912-byte input ceiling",
-        )));
-    }
+    check_websocket_completion(&config, &budget)?;
     let pool_exempt = crate::rpc::take_pool_exempt(&mut module);
     for (name, _) in &entries {
         let _ = module.remove_method(name);
@@ -623,13 +732,23 @@ pub fn start_serving(
         Some(provider) => Arc::<dyn SubscriptionIdProvider>::from(provider),
         None => Arc::new(EthereumIds),
     };
+    let maximum_connections = widen(config.max_connections);
+    let sockets = match sockets {
+        Some(shared) => shared,
+        None => crate::sockets::Sockets::shared_seeded(maximum_connections, first_request, hasher),
+    };
+    let eth_filters = filter_budget(&budget)?;
+    let global_subs = global_subscriptions(budget.limit());
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
     let connections = AtomicUsize::new(0);
     let shared = Arc::new(Shared {
         pool: serving,
-        input,
-        answers: answers()?,
-        answer_slots: Arc::new(Semaphore::new(answer_slots(&config)?.get())),
+        budget,
+        eth_filters,
+        sockets,
+        subscriptions: Arc::new(Semaphore::new(global_subs)),
+        max_global_subscriptions: u32::try_from(global_subs)
+            .expect("global subscription cap fits u32"),
         pool_exempt: Arc::new(pool_exempt),
         ids,
         node: runtime.clone(),
@@ -638,67 +757,51 @@ pub fn start_serving(
         entries: Arc::new(entries),
     });
     let (stop, stopping) = watch::channel(false);
-    let maximum_connections = widen(config.max_connections);
     let threads = spawn_threads(width, &shared, &stopping)?;
     let (failed_tx, failed_rx) = mpsc::channel(listeners.len());
     let server = Server { addresses, stop: Stopped(Arc::new(stop)), methods };
+    let mut endpoints = Vec::with_capacity(listeners.len());
     // reason: each address came from the listener at the same index.
     for (listener, address) in listeners.into_iter().zip(server.listen_addrs()) {
-        let endpoint = Endpoint::try_new(
-            &config,
-            address,
-            crate::sockets::Sockets::new(maximum_connections, first_request),
-            hasher,
-        )?;
-        serve_endpoint(
-            &shared,
-            &server.methods,
-            &threads,
-            &stopping,
-            &failed_tx,
-            listener,
-            endpoint,
-        );
+        let endpoint = Endpoint::try_new(&config, address)?;
+        endpoints.push((listener, endpoint));
     }
-    Ok((server, failed_rx))
+    Ok(PreparedServer { shared, threads, stopping, failed_tx, failed_rx, server, endpoints })
 }
 
-/// The largest answer, in whole MiB, whose completion for requests of up to `request` MiB takes no
-/// more than a third of the shared answer allowance, so two such completions still leave a third
-/// for held bytes and small credits: the answer limit `answer_slots` checks, the same on every machine.
+/// Starts serving `bound` endpoints over the assembled serving-process JSON-RPC surface, reporting
+/// any acceptor failure over the returned channel so a serving process can exit and respawn cleanly.
+pub fn start_serving(
+    bound: Bound,
+    registry: Option<&Registry>,
+    runtime: &tokio::runtime::Handle,
+    rpc: crate::rpc::RemoteRpc,
+    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
+    serving: Arc<Semaphore>,
+    first_request: Duration,
+) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
+    Ok(prepare_serving(bound, registry, runtime, rpc, id_provider, serving, first_request)?.start())
+}
+
+/// The largest answer, in whole MiB, whose SDK completion for requests of up to `request` MiB
+/// fits within a third of `RESPONSE_CEILING_BYTES` (`1 GiB`), giving the fixed per-answer response
+/// limit (`56 MiB` at `15 MiB` requests), the same on every machine.
 pub(crate) fn answer_megabytes(request: u32) -> u32 {
-    let largest = ANSWER_BYTES / widen(MEGABYTE);
+    let largest = RESPONSE_CEILING_BYTES / widen(MEGABYTE);
     (request..=u32::try_from(largest).expect("the allowance in MiB fits u32"))
         .rev()
         .find(|&megabytes| fits(megabytes, request))
         .unwrap_or(request)
 }
 
-/// Whether the completion of answers of up to `megabytes` MiB to requests of up to `request` MiB
-/// takes no more than a third of the shared answer allowance.
+/// Whether the SDK completion of answers of up to `megabytes` MiB to requests of up to `request`
+/// MiB fits within a third of `RESPONSE_CEILING_BYTES`.
 fn fits(megabytes: u32, request: u32) -> bool {
     crate::rpc::answer::Request::allowance(
         widen(megabytes) * widen(MEGABYTE),
         widen(request) * widen(MEGABYTE),
         crate::rpc::answer::Rendering::Sdk,
-    ) <= ANSWER_BYTES / 3
-}
-
-/// The requests the shared answer allowance covers at once, each with its small answer credit,
-/// beside the largest answer's completion; a request beyond them waits for a slot.
-fn answer_slots(config: &RpcConfiguration) -> Result<NonZero<usize>, BoxError> {
-    let completion = crate::rpc::answer::Request::allowance(
-        widen(config.max_response_size) * widen(MEGABYTE),
-        widen(config.max_request_size) * widen(MEGABYTE),
-        crate::rpc::answer::Rendering::Sdk,
-    );
-    let slots = ANSWER_BYTES.saturating_sub(completion) / crate::rpc::answer::SMALL_BYTES;
-    let Some(slots) = NonZero::new(slots) else {
-        return Err(BoxError::from(
-            "JSON-RPC answer memory: --rpc-max-request-size and --rpc-max-response-size exceed the shared answer allowance",
-        ));
-    };
-    Ok(slots)
+    ) <= RESPONSE_CEILING_BYTES / 3
 }
 
 /// Starts the serving threads, each with the connections it is handed over a channel.
@@ -730,7 +833,7 @@ fn spawn_threads(
 
 /// Spawns the acceptor of one bound endpoint, reporting any failure or panic on `failed`.
 fn serve_endpoint(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     methods: &Arc<Methods>,
     threads: &Arc<[Thread]>,
     stopping: &watch::Receiver<bool>,
@@ -741,9 +844,9 @@ fn serve_endpoint(
     let task = accept(
         listener,
         endpoint,
+        Arc::clone(shared),
         Arc::downgrade(methods),
         Arc::clone(threads),
-        shared.metrics.clone(),
         stopping.clone(),
     );
     let failed = failed.clone();
@@ -786,6 +889,20 @@ impl IdProvider for EthereumIds {
     }
 }
 
+impl Shared {
+    pub(crate) async fn replace(
+        &self,
+        address: &IpAddr,
+        stopping: &mut watch::Receiver<bool>,
+    ) -> Option<crate::sockets::Socket> {
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopped| *stopped) => None,
+            socket = self.sockets.admit_or_replace(address) => socket,
+        }
+    }
+}
+
 /// Accepts connections until the server stops or its methods are dropped, each handed to the
 /// serving thread with the fewest open.
 #[expect(
@@ -795,9 +912,9 @@ impl IdProvider for EthereumIds {
 async fn accept(
     listener: std::net::TcpListener,
     endpoint: Arc<Endpoint>,
+    shared: Arc<Shared>,
     methods: Weak<Methods>,
     threads: Arc<[Thread]>,
-    metrics: Option<Arc<metrics::Metrics>>,
     mut stopping: watch::Receiver<bool>,
 ) -> Result<(), BoxError> {
     let listener = TcpListener::from_std(listener)?;
@@ -805,15 +922,18 @@ async fn accept(
     loop {
         let (stream, peer) = tokio::select! {
             _ = stopping.wait_for(|stopped| *stopped) => break,
-            accepted = listener::accept(&listener) => accepted,
+            accepted = listener::accept_with(
+                &listener,
+                listener::SendCap::Lowat(listener::SOCKET_BUFFER_BYTES),
+            ) => accepted,
         };
         let Some(methods) = methods.upgrade() else { break };
-        let socket = match endpoint.sockets.admit() {
+        let socket = match shared.sockets.admit() {
             Some(socket) => socket,
-            None => match endpoint.replace(&peer.ip(), &mut stopping).await {
+            None => match shared.replace(&peer.ip(), &mut stopping).await {
                 Some(socket) => socket,
                 None => {
-                    if let Some(metrics) = &metrics
+                    if let Some(metrics) = &shared.metrics
                         && !*stopping.borrow()
                     {
                         metrics.connection_rejected();
@@ -862,8 +982,6 @@ fn serve(
                     None => break,
                 },
             };
-            // reason: a socket that refuses no-delay still serves, as jsonrpsee serves it.
-            accepted.stream.set_nodelay(true).unwrap_or(());
             drop(tokio::task::spawn_local(
                 connection::Connection {
                     read: input::Buffer::default(),
@@ -873,7 +991,7 @@ fn serve(
                     methods: accepted.methods,
                     peer: accepted.peer,
                     stop: stopping.clone(),
-                    parking: idle::Parking::default(),
+                    parking: crate::sockets::idle::Parking::default(),
                     socket: accepted.socket,
                     stream: accepted.stream,
                     open: accepted.open,

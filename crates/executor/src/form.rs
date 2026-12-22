@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::hash::DefaultHasher;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io, thread};
 
@@ -97,37 +97,59 @@ impl Walk<'_> {
     }
 
     /// Removes earlier engines, interrupted writes and runtimes the store no longer holds.
+    ///
+    /// Only what predates this executor goes, so its compiler can write forms meanwhile.
     pub fn finish(self) -> Result<(), WasmError> {
-        let engine = self.directory.path();
-        // reason: directory always joins the engine digest onto the executor root.
-        let root = engine.parent().expect("the engine is under the executor directory");
-        for path in [root, engine] {
-            let entries = match fs::read_dir(path) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(access(error)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(access)?;
-                let name = entry.path();
-                let hash = name
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .and_then(|stem| stem.split_once('-'));
-                if name == engine
-                    || (path == engine && hash.is_some_and(|(hash, _)| self.kept.contains(hash)))
-                {
-                    continue;
-                }
-                if entry.file_type().map_err(access)?.is_dir() {
-                    fs::remove_dir_all(name).map_err(access)?;
-                } else {
-                    fs::remove_file(name).map_err(access)?;
-                }
+        let found = mem::take(&mut *self.found.lock());
+        for Found { path, directory } in found {
+            let hash = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.split_once('-'));
+            if path.parent() == Some(self.directory.path())
+                && hash.is_some_and(|(hash, _)| self.kept.contains(hash))
+            {
+                continue;
+            }
+            let removed =
+                if directory { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            if let Err(error) = removed
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(access(error));
             }
         }
         Ok(())
     }
+}
+
+/// An entry of the compile cache.
+pub(crate) struct Found {
+    path: PathBuf,
+    directory: bool,
+}
+
+/// Every entry of the executor's root and of this engine's `directory`, except that directory.
+pub(crate) fn found(directory: &Directory) -> Result<Vec<Found>, WasmError> {
+    let engine = directory.path();
+    // reason: directory always joins the engine digest onto the executor root.
+    let root = engine.parent().expect("the engine is under the executor directory");
+    let mut found = Vec::new();
+    for at in [root, engine] {
+        let entries = match fs::read_dir(at) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(access(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(access)?;
+            let path = entry.path();
+            if path != engine {
+                found.push(Found { path, directory: entry.file_type().map_err(access)?.is_dir() });
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) struct Completion {

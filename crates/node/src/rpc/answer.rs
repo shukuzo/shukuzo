@@ -48,6 +48,16 @@ pub(crate) fn borrowed_id<'request>(id: &'request Id<'_>) -> Id<'request> {
     }
 }
 
+/// Encoded JSON byte length of a request `Id` without allocating.
+pub(crate) fn id_len(id: &Id<'_>) -> Result<usize, RpcError> {
+    match id {
+        Id::Null => Ok(b"null".len()),
+        Id::Number(number) => Ok(usize::try_from(number.checked_ilog10().unwrap_or(0) + 1)
+            .expect("u64 decimal digit count fits usize")),
+        Id::Str(_) => length(id),
+    }
+}
+
 /// Field order releases decoded ID bytes before their input receipt.
 struct NativeId {
     value: Id<'static>,
@@ -132,8 +142,8 @@ async fn run_native(
         Ok(answer) => return answer,
         Err(join_error) => join_error,
     };
-    let (error, size) = limited_error(
-        &failed_response,
+    let (error, size) = bounded_error(
+        failed_response.maximum,
         &failed_id.0.value,
         ErrorObjectOwned::from(RpcError::Task(join_error)),
     );
@@ -174,7 +184,7 @@ fn render_blocking(
     })
 }
 
-fn render<F: FnOnce(&mut Writer<&[Extensions]>) -> Result<(), RpcError>>(
+pub(crate) fn render<F: FnOnce(&mut Writer<&[Extensions]>) -> Result<(), RpcError>>(
     response: &Response,
     id: &Id<'_>,
     work: &[Extensions],
@@ -202,7 +212,7 @@ fn failure(
     if response.budget.credit.lock().finished {
         return Ok(Answer { bytes: bytes::Bytes::new(), error: Some(error.code()), notify: None });
     }
-    let (error, maximum) = limited_error(response, id, error);
+    let (error, maximum) = bounded_error(response.maximum, id, error);
     let payload = jsonrpsee::types::Response::new(
         ResponsePayload::<()>::error_borrowed(error.borrow()),
         borrowed_id(id),
@@ -221,14 +231,14 @@ fn failure(
     }
 }
 
-fn limited_error(
-    response: &Response,
+fn bounded_error(
+    maximum: usize,
     id: &Id<'_>,
     error: ErrorObjectOwned,
 ) -> (ErrorObjectOwned, usize) {
     let measured = error_byte_len(&error, id);
-    if measured > response.maximum {
-        let refusal = ErrorObjectOwned::from(RpcError::Exceeded { maximum: response.maximum });
+    if measured > maximum {
+        let refusal = ErrorObjectOwned::from(RpcError::Exceeded { maximum });
         let refusal_size = error_byte_len(&refusal, id);
         (refusal, refusal_size)
     } else {
@@ -277,6 +287,41 @@ struct Credit {
     used: usize,
     finished: bool,
     returned: bool,
+    growing: bool,
+}
+
+#[clippy::has_significant_drop]
+struct Growing<'account> {
+    account: &'account Account,
+    charge: Option<Charge>,
+    granted: bool,
+}
+
+impl Growing<'_> {
+    fn charge_mut(&mut self) -> &mut Charge {
+        self.charge.as_mut().expect("the growing charge lives until drop")
+    }
+}
+
+impl Drop for Growing<'_> {
+    fn drop(&mut self) {
+        if let Some(held) = self.charge.take() {
+            let mut credit = self.account.credit.lock();
+            credit.charge.absorb(held);
+            credit.growing = false;
+            if credit.finished {
+                Account::trim(&mut credit, Account::metadata());
+            } else if !self.granted && credit.returned {
+                Account::trim(&mut credit, SMALL_BYTES);
+            }
+        }
+    }
+}
+
+enum Returned {
+    Admitted(Allocation),
+    Need { own: usize, extra: usize },
+    Refused,
 }
 
 fn cancelled() -> io::Error {
@@ -285,11 +330,21 @@ fn cancelled() -> io::Error {
 }
 
 impl Account {
+    pub(crate) const fn root(&self) -> &Arc<Budget> {
+        &self.root
+    }
+
     fn new(memory: usize, root: Arc<Budget>, charge: Charge) -> Self {
         Self {
             root,
             memory,
-            credit: Mutex::new(Credit { charge, used: 0, finished: false, returned: false }),
+            credit: Mutex::new(Credit {
+                charge,
+                used: 0,
+                finished: false,
+                returned: false,
+                growing: false,
+            }),
             cancelled: tokio::sync::Notify::new(),
         }
     }
@@ -312,19 +367,33 @@ impl Account {
         let cancellation = self.cancelled.notified();
         tokio::pin!(cancellation);
         let _ = cancellation.as_mut().enable();
+        let mut growing = {
+            let mut credit = self.credit.lock();
+            if credit.finished {
+                return Err(cancelled());
+            }
+            if credit.growing {
+                return Err(cancelled());
+            }
+            credit.growing = true;
+            let own = credit.charge.bytes();
+            Growing { account: self, charge: Some(credit.charge.split(own)), granted: false }
+        };
+        let result = tokio::select! {
+            biased;
+            () = &mut cancellation => Err(cancelled()),
+            grown = growing.charge_mut().grow_wait(extra) => {
+                grown.map_err(StoreError::from).map_err(io::Error::other)
+            }
+        };
+        if result.is_ok() {
+            growing.granted = true;
+        }
+        drop(growing);
+        result?;
         if self.credit.lock().finished {
             return Err(cancelled());
         }
-        let held = tokio::select! {
-            biased;
-            () = &mut cancellation => return Err(cancelled()),
-            held = self.root.charge_wait(extra) => held.map_err(StoreError::from).map_err(io::Error::other)?,
-        };
-        let mut credit = self.credit.lock();
-        if credit.finished {
-            return Err(cancelled());
-        }
-        credit.charge.absorb(held);
         Ok(())
     }
 
@@ -337,34 +406,25 @@ impl Account {
         bytes: usize,
         holds_permits: F,
     ) -> io::Result<()> {
-        let (extra, bounded) = {
+        let extra = {
             let mut credit = self.credit.lock();
             let extra = self.extra(&credit, bytes)?;
             if extra == 0 {
                 return Ok(());
-            }
-            // A returned SDK string cannot wait while retaining bytes needed by another
-            // construction. Native growth beside it either fits now or discards the answer.
-            if credit.returned && credit.used + Self::metadata() > SMALL_BYTES {
-                return Self::grow(&mut credit, extra);
             }
             if credit.finished {
                 return Err(cancelled());
             }
             let holds_permits = holds_permits();
             let extra = if holds_permits { self.allowance().max(extra) } else { extra };
-            if let Ok(added) = self.root.charge(extra) {
-                credit.charge.absorb(added);
+            if credit.charge.try_grow(extra).is_ok() {
                 return Ok(());
             }
-            (extra, holds_permits || credit.charge.bytes() > SMALL_BYTES)
+            extra
         };
-        // reason: the waiting state belongs only to a call that needs it. The root
-        // checks for space again when registering, including releases between polls.
+        // reason: the waiting state belongs only to a call that needs it, and is always bounded
+        // by `TARGET` so requests holding input credit on the shared root never deadlock.
         let waiting = Box::write(Box::new_uninit(), async {
-            if !bounded {
-                return self.completion(extra).await;
-            }
             tokio::task::coop::unconstrained(async {
                 tokio::select! {
                     biased;
@@ -388,21 +448,41 @@ impl Account {
         Ok(required.saturating_sub(credit.charge.bytes()))
     }
 
-    fn grow(credit: &mut Credit, extra: usize) -> io::Result<()> {
+    fn try_returned_or_need(self: &Arc<Self>, bytes: usize) -> Returned {
+        let mut credit = self.credit.lock();
+        if credit.finished {
+            return Returned::Refused;
+        }
+        let Ok(extra) = self.extra(&credit, bytes) else { return Returned::Refused };
+        if extra == 0 || credit.charge.try_grow(extra).is_ok() {
+            credit.returned = true;
+            credit.used += bytes;
+            return Returned::Admitted(Allocation { account: Arc::clone(self), bytes });
+        }
+        Returned::Need { own: credit.charge.bytes(), extra }
+    }
+
+    fn absorb_and_return(self: &Arc<Self>, added: Charge, bytes: usize) -> io::Result<Allocation> {
+        let mut credit = self.credit.lock();
         if credit.finished {
             return Err(cancelled());
         }
-        // plainstyle-allow(io-error-constructor): another wrapper would change the writer's error source.
-        credit.charge.grow(extra).map_err(StoreError::from).map_err(io::Error::other)
-    }
-
-    fn returned(self: &Arc<Self>, bytes: usize) -> io::Result<Allocation> {
-        let mut credit = self.credit.lock();
+        credit.charge.absorb(added);
         let extra = self.extra(&credit, bytes)?;
-        Self::grow(&mut credit, extra)?;
+        if extra > 0 {
+            // plainstyle-allow(io-error-constructor): another wrapper would change the writer's error source.
+            credit.charge.try_grow(extra).map_err(StoreError::from).map_err(io::Error::other)?;
+        }
         credit.returned = true;
         credit.used += bytes;
         Ok(Allocation { account: Arc::clone(self), bytes })
+    }
+
+    fn returned(self: &Arc<Self>, bytes: usize) -> io::Result<Allocation> {
+        match self.try_returned_or_need(bytes) {
+            Returned::Admitted(allocation) => Ok(allocation),
+            Returned::Need { own: _, extra: _ } | Returned::Refused => Err(cancelled()),
+        }
     }
 
     fn charge(self: &Arc<Self>, bytes: usize) -> io::Result<Allocation> {
@@ -494,13 +574,48 @@ impl Rendering {
     }
 }
 
+/// A finished SDK answer whose body awaits async grant admission before being charged.
+#[clippy::has_significant_drop]
+pub(crate) struct PendingAnswer {
+    request: Option<Request>,
+    bytes: Vec<u8>,
+    error: Option<i32>,
+    notify: Option<server::MethodResponseNotifyTx>,
+}
+
+impl PendingAnswer {
+    pub(crate) fn bytes_capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    pub(crate) fn take_request(&mut self) -> Option<Request> {
+        self.request.take()
+    }
+
+    pub(crate) fn attach_request(&mut self, request: Request) {
+        self.request = Some(request);
+    }
+
+    fn from_response(answer: MethodResponse) -> Self {
+        let error = answer.as_error_code();
+        let (text, notify) = answer.into_parts();
+        Self { request: None, bytes: text.into_bytes(), error, notify }
+    }
+}
+
+impl Drop for PendingAnswer {
+    fn drop(&mut self) {
+        if let Some(notify) = self.notify.take() {
+            notify.notify(false);
+        }
+    }
+}
+
 #[clippy::has_significant_drop]
 pub(crate) struct Request {
     maximum: usize,
     budget: Arc<Account>,
     connection: Connection,
-    #[expect(dead_code, reason = "the drop returns the request's answer slot")]
-    slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Drop for Request {
@@ -519,15 +634,22 @@ impl Request {
         body: usize,
         connection: Connection,
         root: &Arc<Budget>,
-        slots: &Arc<tokio::sync::Semaphore>,
     ) -> Result<Self, RpcError> {
-        let slot = concurrency::owned_permit(slots).await;
-        let small = root.charge_wait(SMALL_BYTES).await?;
+        let small = match root.try_charge(SMALL_BYTES) {
+            Ok(small) => small,
+            Err(_) => {
+                match tokio::time::timeout(concurrency::TARGET, root.charge_wait(SMALL_BYTES)).await
+                {
+                    Ok(Ok(small)) => small,
+                    Ok(Err(error)) => return Err(RpcError::from(error)),
+                    Err(_) => return Err(RpcError::Busy),
+                }
+            }
+        };
         Ok(Self {
             maximum,
             budget: Arc::new(Account::new(Self::memory(maximum, body), Arc::clone(root), small)),
             connection,
-            slot,
         })
     }
 
@@ -557,41 +679,96 @@ impl Request {
         Self::write_error(&self.budget, id, error)
     }
 
+    /// Method errors respect `self.maximum`, replacing oversized errors with `RpcError::Exceeded`.
+    pub(crate) fn limited_error(
+        &self,
+        id: Id<'_>,
+        error: ErrorObjectOwned,
+    ) -> impl Future<Output = Result<Answer, RpcError>> {
+        let (error, _) = bounded_error(self.maximum, &id, error);
+        Self::write_error(&self.budget, id, error)
+    }
+
     pub(crate) async fn refusal(&self, id: &Id<'_>) -> Result<(), RpcError> {
-        let length = exceeded_response_length(self.maximum) - b"null".len() + length(id)?;
+        let length = exceeded_response_length(self.maximum) - b"null".len() + id_len(id)?;
         let Ok(()) = self.budget.admit(length + Writer::metadata()).await else {
             return Err(RpcError::Busy);
         };
         Ok(())
     }
 
-    pub(crate) fn returned(&self, answer: MethodResponse) -> Result<Answer, RpcError> {
-        let error = answer.as_error_code();
-        let (text, notify) = answer.into_parts();
-        self.kept(text.into_bytes(), error, notify)
+    /// Charges a finished SDK answer immediately, returning it intact on refusal so an inline
+    /// caller can defer async admission without re-running the callback.
+    pub(crate) fn try_returned(
+        &self,
+        answer: MethodResponse,
+    ) -> Result<Answer, Box<PendingAnswer>> {
+        let pending = PendingAnswer::from_response(answer);
+        match self.budget.returned(pending.bytes.capacity() + Writer::metadata()) {
+            Ok(charge) => Ok(self.finish_answer(pending, charge)),
+            Err(_) => Err(Box::new(pending)),
+        }
     }
 
-    /// A finished answer, `bytes`, charged to the request's budget.
-    pub(crate) fn kept(
-        &self,
-        bytes: Vec<u8>,
-        error: Option<i32>,
-        notify: Option<server::MethodResponseNotifyTx>,
-    ) -> Result<Answer, RpcError> {
-        let Ok(charge) = self.budget.returned(bytes.capacity() + Writer::metadata()) else {
-            drop(bytes);
-            if let Some(notify) = notify {
-                notify.notify(false);
-            }
+    /// Charges a finished SDK answer, awaiting the background grower asynchronously when needed
+    /// without waiting on peer completion credit or blocking RPC threads on external grants.
+    pub(crate) async fn returned_async(&self, answer: MethodResponse) -> Result<Answer, RpcError> {
+        self.kept_async(PendingAnswer::from_response(answer)).await
+    }
+
+    /// Charges a previously computed [`PendingAnswer`], awaiting the background grower up to
+    /// `TARGET` without waiting on peer completion credit.
+    pub(crate) async fn kept_async(&self, pending: PendingAnswer) -> Result<Answer, RpcError> {
+        let needed = pending.bytes.capacity().saturating_add(Writer::metadata());
+        let (own, extra) = match self.budget.try_returned_or_need(needed) {
+            Returned::Admitted(charge) => return Ok(self.finish_answer(pending, charge)),
+            Returned::Need { own, extra } if self.budget.root().has_grower() => (own, extra),
+            Returned::Need { own: _, extra: _ } | Returned::Refused => return Err(RpcError::Busy),
+        };
+        let Ok(Ok(added)) = tokio::time::timeout(
+            concurrency::TARGET,
+            self.budget.root().charge_async_for(own, extra),
+        )
+        .await
+        else {
             return Err(RpcError::Busy);
         };
-        let maximum = self.maximum.max(bytes.len());
-        Ok(Answer {
-            bytes: Writer { bytes, charge: Arc::new(Mutex::new(charge)), maximum, work: [] }
-                .into_bytes(),
-            error,
-            notify,
-        })
+        let Ok(charge) = self.budget.absorb_and_return(added, needed) else {
+            return Err(RpcError::Busy);
+        };
+        Ok(self.finish_answer(pending, charge))
+    }
+
+    /// Charges `total` bytes in one account lock, allocates exact capacity, and populates the
+    /// answer through `write`.
+    pub(crate) fn try_answer<F: FnOnce(&mut Vec<u8>)>(
+        &self,
+        total: usize,
+        write: F,
+    ) -> Result<Answer, RpcError> {
+        let Ok(charge) = self.budget.returned(total.saturating_add(Writer::metadata())) else {
+            return Err(RpcError::Busy);
+        };
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(total).map_err(|_error| RpcError::Busy)?;
+        write(&mut bytes);
+        Ok(self.finish_answer(
+            PendingAnswer { request: None, bytes, error: None, notify: None },
+            charge,
+        ))
+    }
+
+    /// Admits `total` bytes asynchronously and writes the pre-sized answer in one allocation.
+    pub(crate) async fn answer_async<F: FnOnce(&mut Vec<u8>)>(
+        &self,
+        total: usize,
+        write: F,
+    ) -> Result<Answer, RpcError> {
+        self.budget
+            .admit(total.saturating_add(Writer::metadata()))
+            .await
+            .map_err(|_error| RpcError::Busy)?;
+        self.try_answer(total, write)
     }
 
     /// Restores small headroom and releases unused completion credit between batch elements.
@@ -603,6 +780,18 @@ impl Request {
         let mut credit = self.budget.credit.lock();
         Account::trim(&mut credit, SMALL_BYTES);
         Ok(())
+    }
+
+    fn finish_answer(&self, mut pending: PendingAnswer, charge: Allocation) -> Answer {
+        let bytes = core::mem::take(&mut pending.bytes);
+        let notify = pending.notify.take();
+        let maximum = self.maximum.max(bytes.len());
+        Answer {
+            bytes: Writer { bytes, charge: Arc::new(Mutex::new(charge)), maximum, work: [] }
+                .into_bytes(),
+            error: pending.error,
+            notify,
+        }
     }
 
     fn memory(maximum: usize, body: usize) -> usize {
@@ -623,7 +812,7 @@ impl Request {
             return Err(RpcError::Busy);
         };
         let mut writer = Writer::try_new(budget, length, [])?;
-        let Ok(()) = writer.reserve(length) else { return Err(RpcError::Busy) };
+        let Ok(()) = writer.grow(length) else { return Err(RpcError::Busy) };
         writer.value(&payload)?;
         Ok(Answer { bytes: writer.into_bytes(), error: Some(code), notify: None })
     }
@@ -697,6 +886,10 @@ impl Response {
         self.maximum
     }
 
+    pub(crate) fn root(&self) -> &Arc<Budget> {
+        self.budget.root()
+    }
+
     pub(crate) const fn connection(&self) -> &Connection {
         &self.connection
     }
@@ -739,12 +932,15 @@ pub(crate) struct Serialization {
 }
 
 impl Serialization {
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.charge, &other.charge)
+    pub(crate) fn key(&self) -> usize {
+        Arc::as_ptr(&self.charge).addr()
     }
 
-    pub(crate) fn queued(&self, bytes: usize, context: usize) -> Self {
-        let needed = bytes + context + Writer::metadata();
+    pub(crate) fn queued(&self, bytes: usize, context: usize) -> Result<Self, RpcError> {
+        let needed = bytes
+            .checked_add(context)
+            .and_then(|sum| sum.checked_add(Writer::metadata()))
+            .ok_or(RpcError::Busy)?;
         let charge = {
             let mut workspace = self.charge.lock();
             let taken = if needed <= workspace.bytes {
@@ -753,32 +949,31 @@ impl Serialization {
             } else {
                 let shortfall = needed - workspace.bytes;
                 let account = Arc::clone(&workspace.account);
-                match account.returned(shortfall) {
-                    Ok(mut extra) => {
-                        let added = core::mem::take(&mut extra.bytes);
-                        core::mem::take(&mut workspace.bytes) + added
-                    }
-                    Err(_) => core::mem::take(&mut workspace.bytes),
-                }
+                let mut extra = account.returned(shortfall).map_err(|_error| RpcError::Busy)?;
+                let added = core::mem::take(&mut extra.bytes);
+                core::mem::take(&mut workspace.bytes) + added
             };
             Allocation { account: Arc::clone(&workspace.account), bytes: taken }
         };
-        Self { charge: Arc::new(Mutex::new(charge)), maximum: self.maximum }
+        Ok(Self { charge: Arc::new(Mutex::new(charge)), maximum: self.maximum })
     }
 }
 
-pub(crate) fn encoded(bytes: Vec<u8>, reservation: Option<Serialization>) -> bytes::Bytes {
+pub(crate) fn encoded(
+    bytes: Vec<u8>,
+    reservation: Option<Serialization>,
+) -> Result<bytes::Bytes, RpcError> {
     match reservation {
         Some(reservation) => {
             let maximum = reservation.maximum.max(bytes.len());
-            let retained = reservation.queued(bytes.capacity(), 0);
+            let retained = reservation.queued(bytes.capacity(), 0)?;
             let mut workspace = reservation.charge.lock();
             let unused = workspace.bytes();
             workspace.shrink(unused);
             drop(workspace);
-            Writer { bytes, charge: retained.charge, maximum, work: [] }.into_bytes()
+            Ok(Writer { bytes, charge: retained.charge, maximum, work: [] }.into_bytes())
         }
-        None => bytes::Bytes::from(bytes),
+        None => Ok(bytes::Bytes::from(bytes)),
     }
 }
 
@@ -977,6 +1172,10 @@ impl io::Write for Length {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The retained byte overhead of one live `Account` after its `Request` finishes.
+    pub(crate) const fn account_metadata() -> usize {
+        Account::metadata()
+    }
     use shukuzo_test_utils::allocations;
 
     use super::*;
@@ -996,13 +1195,6 @@ pub(crate) mod tests {
     }
 
     impl Account {
-        fn funded(maximum: usize, body: usize) -> Arc<Self> {
-            let memory = Request::memory(maximum, body);
-            let root = Arc::new(Budget::try_new(Self::ceiling(memory)).unwrap());
-            let charge = root.charge(root.limit()).unwrap();
-            Arc::new(Self::new(memory, root, charge))
-        }
-
         pub(crate) fn bytes(&self) -> usize {
             Self::ceiling(self.memory)
         }
@@ -1010,12 +1202,18 @@ pub(crate) mod tests {
         pub(crate) fn remaining(&self) -> usize {
             self.bytes() - self.credit.lock().used
         }
+
+        fn funded(maximum: usize, body: usize) -> Arc<Self> {
+            let memory = Request::memory(maximum, body);
+            let root = Arc::new(Budget::try_new(Self::ceiling(memory)).unwrap());
+            let charge = root.charge(root.limit()).unwrap();
+            Arc::new(Self::new(memory, root, charge))
+        }
     }
 
     impl Request {
         fn new(maximum: usize, body: usize, connection: Connection) -> Self {
-            let slot = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap();
-            Self { maximum, connection, slot, budget: Account::funded(maximum, body) }
+            Self { maximum, connection, budget: Account::funded(maximum, body) }
         }
     }
 
@@ -1135,11 +1333,9 @@ pub(crate) mod tests {
         let connection = response(TEST_MAXIMUM, &id).connection;
         let allowance = Request::allowance(TEST_MAXIMUM, 0, Rendering::Native);
         let root = Arc::new(Budget::try_new(SMALL_BYTES + allowance).unwrap());
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
         for released in [true, false] {
-            let request = Request::admitted(TEST_MAXIMUM, 0, connection.clone(), &root, &slots)
-                .await
-                .unwrap();
+            let request =
+                Request::admitted(TEST_MAXIMUM, 0, connection.clone(), &root).await.unwrap();
             let view = request.response(&id).unwrap();
             let held = root.charge(allowance).unwrap();
             let work = connection.acquire().await;
@@ -1167,10 +1363,8 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_blocking_worker_observes_the_node_clock_for_its_grant() {
         let root = Arc::new(Budget::try_new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let connection = response(TEST_MAXIMUM, &Id::Null).connection;
-        let request =
-            Request::admitted(TEST_MAXIMUM, 0, connection.clone(), &root, &slots).await.unwrap();
+        let request = Request::admitted(TEST_MAXIMUM, 0, connection.clone(), &root).await.unwrap();
         let work = connection.acquire().await;
         let held = root.charge(2 * TEST_MAXIMUM).unwrap();
         let (started, pending) = tokio::sync::oneshot::channel();
@@ -1201,9 +1395,8 @@ pub(crate) mod tests {
         let connection = response(LONG_ID_MAXIMUM, &id).connection;
         let allowance = Request::allowance(LONG_ID_MAXIMUM, 0, Rendering::Native);
         let root = Arc::new(Budget::try_new(SMALL_BYTES + allowance).unwrap());
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let request =
-            Request::admitted(LONG_ID_MAXIMUM, 0, connection.clone(), &root, &slots).await.unwrap();
+            Request::admitted(LONG_ID_MAXIMUM, 0, connection.clone(), &root).await.unwrap();
         let view = request.response(&id).unwrap();
         let held = root.charge(allowance).unwrap();
         let error = {
@@ -1218,7 +1411,7 @@ pub(crate) mod tests {
         };
         let mut reply = Box::pin(request.error(borrowed_id(&id), ErrorObjectOwned::from(error)));
         assert!(futures::poll!(reply.as_mut()).is_pending());
-        tokio::time::advance(concurrency::TARGET * 2).await;
+        tokio::time::advance(concurrency::TARGET / 2).await;
         assert!(futures::poll!(reply.as_mut()).is_pending());
         let next = connection.acquire().await;
         drop(held);
@@ -1236,9 +1429,8 @@ pub(crate) mod tests {
     async fn shared_answer_admission_cancels_completion_credit() {
         let root = Arc::new(Budget::try_new(SMALL_BYTES + 2 * TEST_MAXIMUM).unwrap());
         let held = root.charge(2 * TEST_MAXIMUM).unwrap();
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let connection = response(TEST_MAXIMUM, &Id::Null).connection;
-        let request = Request::admitted(TEST_MAXIMUM, 0, connection, &root, &slots).await.unwrap();
+        let request = Request::admitted(TEST_MAXIMUM, 0, connection, &root).await.unwrap();
         let account = Arc::clone(&request.budget);
         let mut completing = Box::pin(account.completion(2 * TEST_MAXIMUM));
         assert!(futures::FutureExt::now_or_never(completing.as_mut()).is_none());
@@ -1247,7 +1439,6 @@ pub(crate) mod tests {
         assert!(completing.await.is_err());
         drop(account);
         assert_eq!(root.remaining(), SMALL_BYTES);
-        assert_eq!(slots.available_permits(), 1);
         drop(held);
         assert_eq!(root.remaining(), root.limit());
     }
@@ -1268,15 +1459,10 @@ pub(crate) mod tests {
             id.clone(),
         ))
         .unwrap();
-        let request = Request::admitted(
-            TEST_MAXIMUM,
-            0,
-            response(TEST_MAXIMUM, &id).connection,
-            &root,
-            &Arc::new(tokio::sync::Semaphore::new(1)),
-        )
-        .await
-        .unwrap();
+        let request =
+            Request::admitted(TEST_MAXIMUM, 0, response(TEST_MAXIMUM, &id).connection, &root)
+                .await
+                .unwrap();
         let view = request.response(&id).unwrap();
         let written = tokio::task::spawn_blocking(move || {
             render(&view, &id, &[], |writer| {
@@ -1422,7 +1608,10 @@ pub(crate) mod tests {
             let expected = callback(Id::Null, Params::new(None), 4096, Extensions::new());
             let expected_bytes = expected.as_result().as_bytes().to_vec();
             let pointer = expected.as_result().as_ptr();
-            let (answer, peak) = allocations::peak(|| request.returned(expected).unwrap());
+            let (answer, peak) = allocations::peak(|| match request.try_returned(expected) {
+                Ok(answer) => answer,
+                Err(_) => panic!("funded request must admit small SDK answer"),
+            });
             assert!(peak.unwrap() <= 4096, "return-time admission must not copy the SDK string");
             assert_eq!(answer.bytes.as_ptr(), pointer);
             assert_eq!(answer.bytes.as_ref(), expected_bytes);
@@ -1490,5 +1679,27 @@ pub(crate) mod tests {
             ErrorObjectOwned::from(short.admit(length(&value).unwrap()).unwrap_err()).code(),
             jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
         );
+    }
+
+    #[tokio::test]
+    async fn batch_growth_succeeds_when_credit_is_released_during_wait() {
+        let root = Arc::new(Budget::try_new(256 << 10).unwrap());
+        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let request = Request::admitted(128 << 10, 64, connection, &root).await.unwrap();
+        // Completing one element via `try_answer` sets `credit.returned = true`.
+        let first = request.try_answer(1024, |output| output.resize(1024, b'a')).unwrap();
+        let mut batch = request.writer().await.unwrap();
+        // Saturate the remaining root so `append_wait` must block in `Account::completion`.
+        let held = root.charge(root.remaining()).unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+            drop(held);
+        });
+        let payload = vec![b'b'; 64 << 10];
+        batch.append_wait(&payload).await.unwrap();
+        releaser.await.unwrap();
+        assert_eq!(batch.into_bytes().as_ref(), payload.as_slice());
+        drop((first, request));
+        assert_eq!(root.remaining(), root.limit());
     }
 }

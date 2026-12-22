@@ -69,6 +69,19 @@ impl Worker {
         Ok(())
     }
 
+    /// Asks an admission of its own for every page of each instance's linear memory. `admission`
+    /// runs once a call and what it returns drops with the instance.
+    pub fn with_admission<
+        F: Fn() -> A + Send + Sync + 'static,
+        A: FnMut(usize) -> bool + Send + 'static,
+    >(
+        mut self,
+        admission: F,
+    ) -> Self {
+        self.heap = Box::new(move || Growing::admitted(admission()));
+        self
+    }
+
     fn invoke(
         &self,
         form: &Linked,
@@ -83,7 +96,7 @@ impl Worker {
         Engine::tls_eager_initialize();
         let result = sc_executor::with_externalities_safe(
             ext,
-            AssertUnwindSafe(|| crate::invoke(&form.0, method, input)),
+            AssertUnwindSafe(|| crate::invoke(&form.0, (self.heap)(), method, input)),
         );
         let _ = shukuzo_allocator::settle();
         match result {
@@ -101,7 +114,7 @@ impl Worker {
             Some((hash, file)) => Some((*hash, Arc::new(attach(&linker, file)?))),
             None => None,
         };
-        Ok(Self { linker, head })
+        Ok(Self { linker, head, heap: Box::new(Growing::default) })
     }
 }
 

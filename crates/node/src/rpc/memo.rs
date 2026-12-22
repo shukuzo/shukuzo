@@ -1,12 +1,13 @@
 use core::hash::BuildHasher as _;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use futures::future::Either;
 use parking_lot::Mutex;
-use schnellru::{Limiter, LruMap};
+use shukuzo_core::memory::Budget;
 use shukuzo_store::SeedableRandomState;
+use shukuzo_store::cache::{PoolKey, Resident, SharedPool};
 use sp_core::H256;
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
@@ -16,9 +17,13 @@ use tokio::time::Instant;
 
 use crate::rpc::answer::Response;
 use crate::rpc::concurrency::{self, Permits, Subscription};
+use crate::rpc::remote::cache::{self, ReadCache};
 
 mod pending;
 pub(crate) use pending::{PendingKey, PendingPrefix};
+
+/// The most calls whose callers share one execution. Past it a call runs for its own caller.
+const RUNNING_KEYS: usize = 1024;
 
 const QUEUED: u8 = 0;
 const STARTED: u8 = 1;
@@ -65,59 +70,37 @@ impl<'response> Output<'response> {
     }
 }
 
-struct Bytes {
-    capacity: usize,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "retained answers on any thread release their bytes from the one payload count"
-    )]
-    payload: Arc<AtomicUsize>,
-    table: usize,
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct KeptKey(Arc<Key>);
+
+impl PoolKey for KeptKey {
+    type State = ();
 }
 
-fn bytes(key: &Key, answer: &bytes::Bytes) -> usize {
-    let owner = size_of::<CachedBytes>() + size_of::<usize>();
-    size_of::<Key>()
-        + key.method.capacity()
-        + key.arguments.capacity()
-        + answer.len()
-        // reason: the key's Arc and the source's shared allocation own at most six words.
-        // The table allocation is admitted separately by on_grow.
-        + 6 * size_of::<usize>()
-        + owner
-}
-
-#[clippy::has_significant_drop]
-struct Retained {
-    #[expect(dead_code, reason = "the charged key stays alive until the last answer is dropped")]
-    key: Arc<Key>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the count that the limiter's `payload` declares, shared with every retained answer"
-    )]
-    payload: Arc<AtomicUsize>,
-    bytes: usize,
-}
-
-impl Drop for Retained {
-    fn drop(&mut self) {
-        // reason: the payload is a statistic of the cache's size; no other memory is published through it.
-        let _ = self.payload.fetch_sub(self.bytes, Ordering::Relaxed);
+impl Resident for KeptKey {
+    fn bytes(&self) -> usize {
+        // reason: the key's Arc owns two counts beside it.
+        size_of::<Key>()
+            + 2 * size_of::<usize>()
+            + self.0.method.capacity()
+            + self.0.arguments.capacity()
     }
 }
 
-struct CachedBytes {
-    value: bytes::Bytes,
-    #[expect(dead_code, reason = "the last shared answer releases its payload charge on drop")]
-    retained: Retained,
-}
+#[derive(Clone)]
+struct KeptAnswer(bytes::Bytes);
 
-// plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the cached answer as its owner and requires `AsRef<[u8]>`.
-impl AsRef<[u8]> for CachedBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.value
+impl Resident for KeptAnswer {
+    fn bytes(&self) -> usize {
+        cache::leased_bytes(self.0.len())
+    }
+
+    fn leased(&self) -> usize {
+        self.bytes()
     }
 }
+
+type Answers = SharedPool<KeptKey, KeptAnswer, SeedableRandomState>;
 
 const SHORT_BYTES: usize = 32;
 /// Bytes as `sp_core::Bytes` serializes them: a `0x` hex string.
@@ -159,56 +142,12 @@ impl core::fmt::Display for Hex<'_> {
     }
 }
 
-impl Limiter<Arc<Key>, bytes::Bytes> for Bytes {
-    type KeyToInsert<'key> = Arc<Key>;
-    type LinkType = u32;
-
-    fn is_over_the_limit(&self, _: usize) -> bool {
-        // reason: the payload is a statistic of the cache's size; no other memory is published through it.
-        self.payload.load(Ordering::Relaxed) > self.capacity.saturating_sub(self.table)
-    }
-
-    fn on_insert(
-        &mut self,
-        _: usize,
-        key: Arc<Key>,
-        value: bytes::Bytes,
-    ) -> Option<(Arc<Key>, bytes::Bytes)> {
-        Some((key, value))
-    }
-
-    fn on_replace(
-        &mut self,
-        _: usize,
-        old_key: &mut Arc<Key>,
-        new_key: Arc<Key>,
-        _: &mut bytes::Bytes,
-        _: &mut bytes::Bytes,
-    ) -> bool {
-        *old_key = new_key;
-        true
-    }
-
-    fn on_removed(&mut self, _: &mut Arc<Key>, _: &mut bytes::Bytes) {}
-
-    fn on_cleared(&mut self) {}
-
-    fn on_grow(&mut self, new_memory_usage: usize) -> bool {
-        // reason: schnellru grows with the new table, old table and old-bucket index map
-        // alive together; each is bounded by the new allocation reported here.
-        let Some(table) = new_memory_usage.checked_mul(3) else { return false };
-        // reason: the payload is a statistic of the cache's size; no other memory is published through it.
-        if table > self.capacity.saturating_sub(self.payload.load(Ordering::Relaxed)) {
-            return false;
-        }
-        self.table = table;
-        true
-    }
-}
-
 /// Completed answers use one byte LRU; async waiters occupy no blocking thread or permit.
 pub(crate) struct Memo {
-    entries: Mutex<Entries>,
+    /// One shard, so that eviction follows the use of all answers.
+    answers: Arc<Answers>,
+    /// Locked before `answers`, so that a call finds either the producer or its answer.
+    running: Mutex<Producers>,
     pool: Arc<Semaphore>,
     runtime: Arc<Semaphore>,
     pending: pending::Prefix,
@@ -216,44 +155,7 @@ pub(crate) struct Memo {
     counts: crate::Counted,
 }
 
-struct Entries {
-    answers: LruMap<Arc<Key>, bytes::Bytes, Bytes, SeedableRandomState>,
-    running: HashMap<Arc<Key>, watch::Receiver<Publication>, SeedableRandomState>,
-}
-
-impl Entries {
-    fn kept(&mut self, key: &Key) -> Option<bytes::Bytes> {
-        // reason: both tables take the same state, so one precomputed hash finds the answer.
-        let hash = self.running.hasher().hash_one(key);
-        self.answers.get_by_hash(hash, |stored, _| stored.as_ref() == key).cloned()
-    }
-
-    fn retain(&mut self, key: Arc<Key>, answer: bytes::Bytes) -> bytes::Bytes {
-        let owned = bytes(&key, &answer);
-        let limiter = self.answers.limiter();
-        let available = limiter.capacity.saturating_sub(limiter.table);
-        if owned > available {
-            return answer;
-        }
-        // reason: the payload is a statistic of the cache's size; no other memory is published through it.
-        // Bound: evict one entry per pass until the answer fits or the cache is empty.
-        while owned
-            > available.saturating_sub(self.answers.limiter().payload.load(Ordering::Relaxed))
-        {
-            match self.answers.pop_oldest() {
-                Some(entry) => drop(entry),
-                None => return answer,
-            }
-        }
-        let payload = Arc::clone(&self.answers.limiter().payload);
-        // reason: the payload is a statistic of the cache's size; no other memory is published through it.
-        let _ = payload.fetch_add(owned, Ordering::Relaxed);
-        let retained = Retained { key: Arc::clone(&key), payload, bytes: owned };
-        let answer = bytes::Bytes::from_owner(CachedBytes { value: answer, retained });
-        let _ = self.answers.insert(key, answer.clone());
-        answer
-    }
-}
+type Producers = HashMap<Arc<Key>, watch::Receiver<Publication>, SeedableRandomState>;
 
 #[derive(Clone)]
 enum Outcome {
@@ -273,12 +175,16 @@ struct Running {
     memo: Arc<Memo>,
     key: Arc<Key>,
     sender: watch::Sender<Publication>,
+    /// Whether other callers can find this execution.
+    shared: bool,
     active: bool,
 }
 
 impl Running {
     fn finish(&mut self, outcome: Outcome) {
-        let _ = self.memo.entries.lock().running.remove(&self.key);
+        if self.shared {
+            let _ = self.memo.running.lock().remove(&self.key);
+        }
         self.active = false;
         self.sender.send_modify(|publication| {
             let _ = publication.admission_ended.get_or_insert_with(Instant::now);
@@ -326,57 +232,60 @@ impl Drop for Running {
     }
 }
 
-/// The memo's payload bytes, the figure its eviction counts, sampled at each gather without
-/// keeping the count between gathers; a dropped memo whose answers are all released reports
-/// nothing.
-struct Occupancy {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the registry keeps the collector for the process's life and must not keep the count alive"
-    )]
-    payload: Weak<AtomicUsize>,
+/// A cache's bytes, sampled at each gather. The registry keeps the collector for the process's
+/// life, so `sample` must not keep the cache alive; a cache that is gone reports nothing.
+struct Occupancy<F> {
+    sample: F,
     bytes: Gauge<U64>,
 }
 
 pub(crate) fn occupancy(registry: &Registry, memo: &Memo) -> Result<(), PrometheusError> {
-    let payload = Arc::downgrade(&memo.entries.lock().answers.limiter().payload);
+    let answers = Arc::downgrade(&memo.answers);
     registry.register(Box::new(Occupancy {
-        payload,
+        sample: move || Some(answers.upgrade()?.budget().used()),
+        bytes: Gauge::new("shukuzo_call_memo_bytes", "Bytes held by the JSON-RPC call memo")?,
+    }))
+}
+
+pub(crate) fn read_occupancy(
+    registry: &Registry,
+    cache: &Arc<ReadCache>,
+) -> Result<(), PrometheusError> {
+    let cache = Arc::downgrade(cache);
+    registry.register(Box::new(Occupancy {
+        sample: move || Some(cache.upgrade()?.used_bytes()),
         bytes: Gauge::new(
-            "shukuzo_call_memo_bytes",
-            "Payload bytes held by the JSON-RPC call memo",
+            "shukuzo_read_cache_bytes",
+            "Bytes held by the serving process's cache of store reads",
         )?,
     }))
 }
 
-impl Collector for Occupancy {
+impl<F: Fn() -> Option<u64> + Send + Sync> Collector for Occupancy<F> {
     fn desc(&self) -> Vec<&Desc> {
         self.bytes.desc()
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let Some(payload) = self.payload.upgrade() else { return Vec::new() };
-        // reason: the payload is a statistic of the cache's size; no other memory is published through it.
-        let bytes = payload.load(Ordering::Relaxed);
-        self.bytes.set(u64::try_from(bytes).expect("a byte count fits in sixty-four bits"));
+        let Some(bytes) = (self.sample)() else { return Vec::new() };
+        self.bytes.set(bytes);
         self.bytes.collect()
     }
 }
 
 impl Memo {
-    pub(crate) fn new(
+    /// Keeps answers of at most `capacity` bytes in room that `memory` holds free.
+    pub(crate) fn within(
+        memory: &Arc<Budget>,
         capacity: usize,
         pool: Arc<Semaphore>,
         runtime: Arc<Semaphore>,
         hasher: SeedableRandomState,
     ) -> Self {
-        #[expect(clippy::disallowed_types, reason = "the count that `Bytes::payload` declares")]
-        let payload = Arc::new(AtomicUsize::new(0));
+        let capacity = u64::try_from(capacity).expect("a byte count fits in sixty-four bits");
         Self {
-            entries: Mutex::new(Entries {
-                answers: LruMap::with_hasher(Bytes { capacity, payload, table: 0 }, hasher),
-                running: HashMap::with_hasher(hasher),
-            }),
+            answers: Arc::new(SharedPool::within(memory, capacity, 1, None, hasher)),
+            running: Mutex::new(HashMap::with_hasher(hasher)),
             pool,
             runtime,
             pending: pending::Prefix::default(),
@@ -411,9 +320,9 @@ impl Memo {
         verify: Verify,
         prepare: Prepare,
     ) -> impl Future<Output = Result<bytes::Bytes, Failure>> + Send {
-        let mut entries = self.entries.lock();
-        if let Some(answer) = entries.kept(&key) {
-            drop(entries);
+        let mut running = self.running.lock();
+        if let Some(answer) = self.kept(&running, &key) {
+            drop(running);
             return Either::Left(async move {
                 verify.await?;
                 response.admit(&answer)?;
@@ -421,7 +330,7 @@ impl Memo {
             });
         }
         let key = Arc::new(key);
-        let entry = self.waiting(&mut entries, &key);
+        let entry = self.waiting(&mut running, &key);
         Either::Right(self.answer_waiting(key, entry, response, verify, prepare))
     }
 
@@ -487,24 +396,43 @@ impl Memo {
     }
 
     fn enter(self: &Arc<Self>, key: &Arc<Key>) -> Entry {
-        let mut entries = self.entries.lock();
-        if let Some(answer) = entries.kept(key) {
+        let mut running = self.running.lock();
+        if let Some(answer) = self.kept(&running, key) {
             return Entry::Kept(answer);
         }
-        self.waiting(&mut entries, key)
+        self.waiting(&mut running, key)
+    }
+
+    fn kept(&self, running: &Producers, key: &Key) -> Option<bytes::Bytes> {
+        // reason: both tables take the same state, so one precomputed hash finds the answer.
+        let hash = running.hasher().hash_one(key);
+        let answer = self.answers.lookup_by_hash(0, hash, |stored, _| stored.0.as_ref() == key);
+        answer.map(|KeptAnswer(answer)| answer)
+    }
+
+    fn retain(&self, key: Arc<Key>, answer: bytes::Bytes) -> bytes::Bytes {
+        let answer = match cache::leased(&self.answers, answer) {
+            Ok(answer) => answer,
+            Err(answer) => return answer,
+        };
+        self.answers.replace(0, &KeptKey(key), &KeptAnswer(answer.clone()));
+        answer
     }
 
     /// Finds or elects a producer while still holding the lock from the cache lookup.
-    fn waiting(self: &Arc<Self>, entries: &mut Entries, key: &Arc<Key>) -> Entry {
-        if let Some(receiver) = entries.running.get(key) {
+    fn waiting(self: &Arc<Self>, running: &mut Producers, key: &Arc<Key>) -> Entry {
+        if let Some(receiver) = running.get(key) {
             return Entry::Waiting { receiver: receiver.clone(), producer: None };
         }
         let (sender, receiver) =
             watch::channel(Publication { outcome: Outcome::Pending, admission_ended: None });
-        let _ = entries.running.insert(Arc::clone(key), receiver.clone());
-        let running =
-            Running { memo: Arc::clone(self), key: Arc::clone(key), sender, active: true };
-        Entry::Waiting { receiver, producer: Some(running) }
+        let shared = running.len() < RUNNING_KEYS;
+        if shared {
+            let _ = running.insert(Arc::clone(key), receiver.clone());
+        }
+        let producer =
+            Running { memo: Arc::clone(self), key: Arc::clone(key), sender, shared, active: true };
+        Entry::Waiting { receiver, producer: Some(producer) }
     }
 
     /// Starts the call's execution when this call was elected producer.
@@ -566,11 +494,7 @@ impl Memo {
                     }
                     match executed {
                         Ok(answer) => {
-                            let answer = running
-                                .memo
-                                .entries
-                                .lock()
-                                .retain(Arc::clone(&running.key), answer);
+                            let answer = running.memo.retain(Arc::clone(&running.key), answer);
                             Outcome::Answer(Ok(answer))
                         }
                         Err(error) => Outcome::Answer(Err(Failure::Execution(Arc::from(error)))),
@@ -667,7 +591,6 @@ pub(crate) enum Failure {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use core::sync::atomic::Ordering;
     use core::time::Duration;
     use std::sync::Arc;
 
@@ -675,6 +598,7 @@ pub(crate) mod tests {
     use jsonrpsee::core::server::{MethodResponse, ResponsePayload};
     use jsonrpsee::types::{ErrorObjectOwned, Id};
     use parity_scale_codec::{DecodeAll as _, Encode as _};
+    use shukuzo_core::memory::Budget;
     use shukuzo_test_utils::{allocations, wait};
     use sp_core::{H256, U256};
     use substrate_prometheus_endpoint::Registry;
@@ -687,6 +611,16 @@ pub(crate) mod tests {
     const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
     impl Memo {
+        pub(crate) fn new(
+            capacity: usize,
+            pool: Arc<tokio::sync::Semaphore>,
+            runtime: Arc<tokio::sync::Semaphore>,
+            hasher: shukuzo_store::SeedableRandomState,
+        ) -> Self {
+            let memory = Arc::new(Budget::try_new(capacity.max(1)).unwrap());
+            Self::within(&memory, capacity, pool, runtime, hasher)
+        }
+
         pub(crate) async fn call<
             F: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
         >(
@@ -699,10 +633,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn resident_bytes(&self) -> usize {
-            let entries = self.entries.lock();
-            let bytes = entries.answers.limiter();
-            // reason: the count is read by tests after the call returns; no other memory is published through it.
-            bytes.payload.load(Ordering::Relaxed) + bytes.table
+            usize::try_from(self.answers.budget().used()).unwrap()
         }
 
         /// The executions the memo ran so far, on any thread.
@@ -937,50 +868,34 @@ pub(crate) mod tests {
 
     #[test]
     fn memo_residency_follows_borrowers_after_eviction_and_drop() {
-        let source = bytes::Bytes::from(vec![7; 3000]);
-        let memo = Memo::new(
-            8192,
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            shukuzo_store::SeedableRandomState::fixed(),
-        );
-        let key = |method: &str| {
-            Arc::new(Key { block: H256::zero(), method: method.to_owned(), arguments: Vec::new() })
-        };
-        let expected = source.clone();
-        let mut entries = memo.entries.lock();
-        let held = entries.retain(key("held"), source);
-        let payload = Arc::clone(&entries.answers.limiter().payload);
-        let charged = payload.load(Ordering::Relaxed);
-        assert!(charged > 3000);
-        drop(entries.answers.pop_oldest().unwrap());
-        assert_eq!(payload.load(Ordering::Relaxed), charged);
-        assert_eq!(held, expected);
-        let other = held.clone();
-        drop(held);
-        assert_eq!(payload.load(Ordering::Relaxed), charged);
+        let memory = Arc::new(Budget::try_new(8192).unwrap());
+        let permit = || Arc::new(tokio::sync::Semaphore::new(1));
+        let hasher = shukuzo_store::SeedableRandomState::fixed();
+        let memo = Memo::within(&memory, 8192, permit(), permit(), hasher);
+        let used = || memory.limit() - memory.remaining();
+        let retain = |method, length| memo.retain(Arc::new(key(method)), vec![7; length].into());
+        let kept = |method| memo.kept(&memo.running.lock(), &key(method)).is_some();
 
+        let held = retain("held", 3000);
         // reason: a borrower keeps the cache's allowance even after its entry is evicted.
-        let uncached = entries.retain(key("cannot_fit"), vec![8; 6000].into());
-        assert!(entries.answers.is_empty());
-        assert_eq!(payload.load(Ordering::Relaxed), charged);
-        assert_eq!(&uncached[..], &[8; 6000]);
-        drop(uncached);
-        drop(other);
-        assert_eq!(payload.load(Ordering::Relaxed), 0);
-
-        let held = entries.retain(key("after_release"), vec![9; 6000].into());
-        assert_eq!(entries.answers.len(), 1);
-        let charged = payload.load(Ordering::Relaxed);
-        assert!(charged > 6000);
-        drop(entries);
-        drop(memo);
-        assert_eq!(payload.load(Ordering::Relaxed), charged);
+        assert_eq!(retain("cannot_fit", 6000), vec![7; 6000]);
+        assert!(!kept("held") && !kept("cannot_fit"));
+        let evicted = used();
+        assert!((3000..6000).contains(&evicted));
+        assert_eq!(retain("cannot_fit", 6000), vec![7; 6000]);
+        assert_eq!(used(), evicted, "a refused answer takes no room");
         let other = held.clone();
         drop(held);
-        assert_eq!(payload.load(Ordering::Relaxed), charged);
+        assert_eq!(used(), evicted);
         drop(other);
-        assert_eq!(payload.load(Ordering::Relaxed), 0);
+        assert!(used() < 1000);
+
+        let held = retain("after_release", 6000);
+        assert!(kept("after_release"));
+        drop(memo);
+        assert!(used() > 6000);
+        drop(held);
+        assert_eq!(used(), 0);
     }
 
     #[tokio::test]
@@ -1088,10 +1003,8 @@ pub(crate) mod tests {
         assert_eq!(pool.available_permits(), 1);
     }
 
-    /// The memo's gauge reads the payload its eviction counts at each gather: per answer the key's
-    /// size and owned bytes, the answer and its shared owner, through
-    /// insertion and the eviction of the least recently used answer; a dropped memo whose answers are
-    /// all released reports nothing.
+    /// The memo's gauge reads what its eviction counts at each gather, through insertion and the
+    /// eviction of the least recently used answer; a dropped memo reports nothing.
     #[tokio::test]
     async fn memo_occupancy_follows_insertion_and_eviction() {
         let registry = Registry::new();
@@ -1106,8 +1019,6 @@ pub(crate) mod tests {
             sample.get_gauge().get_value() as u64
         };
         assert_eq!(gathered(), 0);
-        // reason: 8192 bytes hold two raw answers, their keys, owners and map.
-        let answer = |method: &str| memo::bytes(&key(method), &vec![7; 3000].into()) as u64;
         for method in ["hot", "cold"] {
             let _ = wait::completed(
                 "the memoized runtime call returns",
@@ -1116,7 +1027,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(gathered(), answer("hot") + answer("cold"));
+        // reason: 8192 bytes hold two raw answers, their keys, owners and map.
+        let both = gathered();
+        assert!((6000..=8192).contains(&both));
         let _ = wait::completed(
             "the memoized runtime call returns",
             memo.call(key("hot"), Output::Direct, |_| panic!("hot answer missed")),
@@ -1129,7 +1042,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(gathered(), answer("hot") + answer("new"));
+        assert_eq!(gathered(), both - 1, "the shorter key replaced the longer");
         drop(memo);
         assert_eq!(registry.gather(), []);
     }

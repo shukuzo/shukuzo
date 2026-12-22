@@ -1,11 +1,11 @@
 //! Stateless node-side boundary server answering every `wire::Request` without pinning state.
 
-use core::num::NonZeroUsize;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
+use std::io::{self, Read as _};
+use std::net::Shutdown;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
@@ -27,10 +27,12 @@ use sc_rpc::author::AuthorApiServer as _;
 use sc_rpc::system::{self, SystemApiServer as _};
 use sc_rpc_api::DenyUnsafe;
 use sc_service::config::RpcConfiguration;
+use sc_transaction_pool_api::InPoolTransaction as _;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use sc_utils::mpsc::TracingUnboundedSender;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::scale;
 use shukuzo_executor::PendingForm;
 use shukuzo_store::frame::{self, FrameError, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
@@ -45,8 +47,7 @@ use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::TransactionSource;
-use sp_state_machine::backend::AsTrieBackend as _;
-use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _, TrieBackendStorage as _};
+use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
 use sp_storage::ChildInfo;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
@@ -75,6 +76,21 @@ const MAX_PAGE_PAYLOAD_BYTES: usize = boundary::FRAME_BYTES - 1024;
 
 /// Maximum chain lifecycle events retained in the node's bounded chain event log.
 const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
+
+/// Shared node-side boundary memory budget across all Fast and Control lane threads.
+pub(crate) const BOUNDARY_TOTAL_BYTES: usize = shukuzo_workers::budget::BOUNDARY_BYTES;
+
+/// Initial shared-budget slice reserved for a store-gated boundary call before escalating.
+const GATED_SLICE_INITIAL_BYTES: usize = 256 << 10;
+
+/// Medium shared-budget slice reserved when a store-gated call exceeds `GATED_SLICE_INITIAL_BYTES`.
+const GATED_SLICE_MEDIUM_BYTES: usize = 4 << 20;
+
+/// Maximum encoded request frame accepted on the dedicated Flight lane (`FlightExec` is ~40 B).
+const MAX_FLIGHT_REQUEST_BYTES: usize = 1 << 10;
+
+/// Stack size for dedicated boundary lane OS threads.
+const BOUNDARY_THREAD_STACK_BYTES: usize = 2 << 20;
 
 /// Lowers the calling boundary lane thread's scheduling priority by 10 nice points on Linux so
 /// RPC reads yield to consensus and block import.
@@ -476,22 +492,14 @@ pub(crate) fn unsafe_ceiling(config: &RpcConfiguration) -> UnsafeGate {
 }
 
 #[clippy::has_significant_drop]
-struct ConnectionGuard {
+struct WatchGeneration {
     generation: u64,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "standalone counter tracking live sockets for one boundary generation"
-    )]
-    remaining: Arc<AtomicUsize>,
     pool: Arc<TransactionPool>,
 }
 
-impl Drop for ConnectionGuard {
+impl Drop for WatchGeneration {
     fn drop(&mut self) {
-        // reason: release-acquire ordering synchronizes prior socket drops before clearing watches.
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.pool.clear_watched_statuses(self.generation);
-        }
+        self.pool.clear_watched_statuses(self.generation);
     }
 }
 
@@ -502,25 +510,49 @@ pub(crate) struct Server {
     flight_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+fn abort_spawned_lanes(threads: Vec<thread::JoinHandle<()>>, sockets: &[Arc<UnixStream>]) {
+    for live_socket in sockets {
+        // reason: waking already-spawned lane threads lets them exit cleanly on partial spawn error.
+        live_socket.shutdown(Shutdown::Both).unwrap_or(());
+    }
+    for handle in threads {
+        // reason: partial spawn cleanup joins already-started lane threads before returning the OS error.
+        handle.join().unwrap_or(());
+    }
+}
+
+fn spawn_flight_tasks(
+    flight: Vec<UnixStream>,
+    services: &Arc<Services>,
+    watch: &Arc<WatchGeneration>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut flight_tasks = Vec::with_capacity(flight.len());
+    for stream in flight {
+        let services_clone = Arc::clone(services);
+        let runtime = services_clone.runtime.clone();
+        let guard = Arc::clone(watch);
+        flight_tasks.push(runtime.spawn(async move {
+            let _disconnect_guard = guard;
+            serve_flight_connection(stream, services_clone.flight.as_ref()).await;
+        }));
+    }
+    flight_tasks
+}
+
 impl Server {
     /// Spawns dedicated named OS threads for `fast` and `control` sockets and pure async Tokio
-    /// tasks for `flight` sockets, clearing only this server generation's watched pool status
-    /// records when all of its sockets disconnect.
-    pub(crate) fn spawn_lanes(
+    /// tasks for `flight` sockets, returning any OS thread spawn failure after shutting down
+    /// already-spawned lanes cleanly.
+    pub(crate) fn try_spawn_lanes(
         fast: Vec<UnixStream>,
         control: Vec<UnixStream>,
         flight: Vec<UnixStream>,
         services: &Arc<Services>,
-    ) -> Self {
-        let total = fast.len() + control.len() + flight.len();
+    ) -> io::Result<Self> {
         let generation = services.pool.begin_watch_generation();
-        #[expect(
-            clippy::disallowed_types,
-            reason = "standalone counter tracking live sockets for one boundary generation"
-        )]
-        let remaining = Arc::new(AtomicUsize::new(total));
+        let watch = Arc::new(WatchGeneration { generation, pool: Arc::clone(&services.pool) });
         let mut threads = Vec::with_capacity(fast.len() + control.len());
-        let mut flight_tasks = Vec::with_capacity(flight.len());
+        let mut sockets = Vec::with_capacity(fast.len() + control.len());
         let labeled = fast
             .into_iter()
             .enumerate()
@@ -531,41 +563,41 @@ impl Server {
                     .enumerate()
                     .map(|(index, stream)| (format!("boundary-ctrl-{index}"), stream)),
             );
+        let shared = Arc::new(
+            Budget::try_new(BOUNDARY_TOTAL_BYTES).expect("boundary total budget is positive"),
+        );
         for (name, stream) in labeled {
-            let services = Arc::clone(services);
-            let guard = ConnectionGuard {
-                generation,
-                remaining: Arc::clone(&remaining),
-                pool: Arc::clone(&services.pool),
-            };
+            let services_clone = Arc::clone(services);
+            let shared_clone = Arc::clone(&shared);
+            let socket = Arc::new(stream);
+            let thread_socket = Arc::clone(&socket);
+            let guard = Arc::clone(&watch);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "Server owns and joins every named boundary lane thread in join()"
             )]
-            let handle = thread::Builder::new()
+            let spawned = thread::Builder::new()
                 .name(name)
+                .stack_size(BOUNDARY_THREAD_STACK_BYTES)
                 .spawn(move || {
                     let _disconnect_guard = guard;
                     lower_lane_priority();
-                    serve_connection(stream, &services, generation);
-                })
-                .expect("spawning boundary lane OS thread succeeds");
-            threads.push(handle);
+                    serve_connection(&thread_socket, &services_clone, &shared_clone, generation);
+                });
+            match spawned {
+                Ok(handle) => {
+                    threads.push(handle);
+                    sockets.push(socket);
+                }
+                Err(error) => {
+                    drop(socket);
+                    abort_spawned_lanes(threads, &sockets);
+                    return Err(error);
+                }
+            }
         }
-        for stream in flight {
-            let services = Arc::clone(services);
-            let runtime = services.runtime.clone();
-            let guard = ConnectionGuard {
-                generation,
-                remaining: Arc::clone(&remaining),
-                pool: Arc::clone(&services.pool),
-            };
-            flight_tasks.push(runtime.spawn(async move {
-                let _disconnect_guard = guard;
-                serve_flight_connection(stream, services.flight.as_ref()).await;
-            }));
-        }
-        Self { threads, flight_tasks }
+        let flight_tasks = spawn_flight_tasks(flight, services, &watch);
+        Ok(Self { threads, flight_tasks })
     }
 
     /// Waits for every spawned boundary handler thread and async Flight task to exit after peer
@@ -599,20 +631,96 @@ impl Server {
     }
 }
 
+enum ReadOutcome {
+    Request { request: Box<Request>, charge: Charge, decoded_bytes: usize },
+    Limit,
+}
+
+fn decode_into_reserved(
+    bytes: &[u8],
+    reserved: &mut Charge,
+) -> Result<(Request, usize), FrameError> {
+    let wire_len = bytes.len();
+    let mut decoded_bytes: usize = 0;
+    let request = scale::decode_all_with(
+        bytes,
+        |amount| {
+            let next_decoded = decoded_bytes.checked_add(amount).ok_or(FrameError::Limit)?;
+            let total = wire_len.checked_add(next_decoded).ok_or(FrameError::Limit)?;
+            if total > boundary::CALL_BYTES {
+                return Err(FrameError::Limit);
+            }
+            if total > reserved.bytes() {
+                reserved.grow(total - reserved.bytes()).map_err(|_error| FrameError::Limit)?;
+            }
+            decoded_bytes = next_decoded;
+            Ok(())
+        },
+        |_error| FrameError::Malformed,
+    )?;
+    Ok((request, decoded_bytes))
+}
+
+fn read_request_waiting(
+    mut socket: &UnixStream,
+    shared: &Arc<Budget>,
+) -> Result<Option<ReadOutcome>, FrameError> {
+    let Some(size) = frame::read_prefix(&mut socket)? else { return Ok(None) };
+    let len = usize::try_from(size).expect("u32 request length fits usize");
+    frame::check_request_len(len, boundary::MAX_REQUEST_BYTES)?;
+    if len > boundary::CALL_BYTES {
+        return Err(FrameError::Limit);
+    }
+    // Wait while holding zero bytes so hold-and-wait deadlock is impossible by construction.
+    // Reserving at least `max(2 * len, GATED_SLICE_INITIAL_BYTES)` covers wire + decode plus the
+    // initial reply slice without a second waiting acquisition.
+    let initial = len.saturating_mul(2).clamp(GATED_SLICE_INITIAL_BYTES, boundary::CALL_BYTES);
+    let mut reserved = futures::executor::block_on(shared.charge_wait(initial))
+        .map_err(|_error| FrameError::Limit)?;
+    let mut bytes = vec![0_u8; len];
+    socket.read_exact(&mut bytes).map_err(FrameError::from_io)?;
+    let (request, decoded_bytes) = match decode_into_reserved(&bytes, &mut reserved) {
+        Ok(decoded) => decoded,
+        Err(FrameError::Limit) => {
+            drop(bytes);
+            drop(reserved);
+            return Ok(Some(ReadOutcome::Limit));
+        }
+        Err(error) => return Err(error),
+    };
+    drop(bytes);
+    let retained = decoded_bytes.max(initial);
+    reserved.shrink(reserved.bytes().saturating_sub(retained));
+    Ok(Some(ReadOutcome::Request { request: Box::new(request), charge: reserved, decoded_bytes }))
+}
+
 /// Serves one Fast- or Control-lane boundary socket statelessly until EOF or framing failure.
-pub(crate) fn serve_connection(stream: UnixStream, services: &Services, generation: u64) {
-    let socket = Arc::new(stream);
-    let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
-    let Ok(budget) = Budget::try_new(boundary::CALL_BYTES) else { return };
-    let budget = Arc::new(budget);
+///
+/// Charges only each active call's actual request and reply bytes from `shared` (capped at
+/// `CALL_BYTES`), wiring `frames.budget(...)` on store-gated reads so long reads yield turns on
+/// `ReadGate` and cancel early on peer EOF.
+pub(crate) fn serve_connection(
+    socket: &Arc<UnixStream>,
+    services: &Services,
+    shared: &Arc<Budget>,
+    generation: u64,
+) {
+    let mut frames = Frames::new(Arc::clone(socket), |sock| sock);
     // Bound: reads and answers one request per iteration until EOF or unrecoverable socket error.
     loop {
-        let Ok(mut charge) = budget.charge(0) else { return };
-        let request = match boundary::read_request(&socket, &mut charge) {
-            Ok(Some(request)) => request,
+        let (request, mut charge, decoded_bytes) = match read_request_waiting(socket, shared) {
+            Ok(Some(ReadOutcome::Request { request, charge, decoded_bytes })) => {
+                (*request, charge, decoded_bytes)
+            }
+            Ok(Some(ReadOutcome::Limit)) => {
+                if frames.reply(Err::<&(), _>(&WireError::Limit)).is_err() {
+                    return;
+                }
+                continue;
+            }
             Ok(None) | Err(FrameError::Closed | FrameError::Io(_)) => return,
             Err(FrameError::Limit) => {
-                // reason: the peer socket closes immediately after reporting a framing limit error.
+                // reason: frame body was not read when `len` exceeded the budget; close the socket.
                 frames.reply(Err::<&(), _>(&WireError::Limit)).unwrap_or(());
                 return;
             }
@@ -635,7 +743,9 @@ pub(crate) fn serve_connection(stream: UnixStream, services: &Services, generati
                 return;
             }
         };
-        if dispatch(request, &mut frames, services, &mut charge, generation).is_err() {
+        if dispatch(request, socket, &mut frames, services, &mut charge, decoded_bytes, generation)
+            .is_err()
+        {
             return;
         }
     }
@@ -662,7 +772,7 @@ impl FlightReader {
         // Bound: accumulates 4 little-endian prefix bytes across cancel-safe async reads.
         while self.filled < frame::PREFIX_BYTES {
             let rest = self.prefix.get_mut(self.filled..).expect("prefix offset stays within 4B");
-            let count = stream.read(rest).await.map_err(FrameError::Io)?;
+            let count = stream.read(rest).await.map_err(FrameError::from_io)?;
             if count == 0 {
                 return if self.filled == 0 { Ok(None) } else { Err(FrameError::Closed) };
             }
@@ -675,7 +785,6 @@ impl FlightReader {
     async fn read_next_flight_request(
         &mut self,
         stream: &mut tokio::net::UnixStream,
-        charge: &mut Charge,
     ) -> Result<Option<Request>, FrameError> {
         // Bound: skips stray zero-length `FLIGHT_CANCEL_PREFIX` words between requests until a
         // real request length arrives or EOF closes the socket.
@@ -686,12 +795,10 @@ impl FlightReader {
             }
         };
         let len = usize::try_from(size).expect("u32 request length fits usize");
-        let (bytes, frame_charge) =
-            frame::read_raw_body_async(stream, len, boundary::MAX_REQUEST_BYTES, charge).await?;
-        let request = frame::decode_charged_request(&bytes, charge)?;
-        drop(bytes);
-        drop(frame_charge);
-        Ok(Some(request))
+        frame::check_request_len(len, MAX_FLIGHT_REQUEST_BYTES)?;
+        let mut bytes = vec![0_u8; len];
+        let _ = stream.read_exact(&mut bytes).await.map_err(FrameError::from_io)?;
+        scale::decode_all(&bytes).map_err(|_error| FrameError::Malformed).map(Some)
     }
 
     async fn read_cancel_or_eof(&mut self, stream: &mut tokio::net::UnixStream) -> FlightSignal {
@@ -717,28 +824,14 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
         return;
     }
     let Ok(mut stream) = tokio::net::UnixStream::from_std(socket) else { return };
-    let Ok(budget) = Budget::try_new(boundary::CALL_BYTES) else { return };
-    let budget = Arc::new(budget);
     let mut reader = FlightReader::EMPTY;
 
     // Bound: processes one FlightExec lease cycle per iteration until peer EOF or wire failure.
     loop {
-        let Ok(mut charge) = budget.charge(0) else { return };
-        let request = match reader.read_next_flight_request(&mut stream, &mut charge).await {
+        let request = match reader.read_next_flight_request(&mut stream).await {
             Ok(Some(request)) => request,
             Ok(None) | Err(FrameError::Closed | FrameError::Io(_)) => return,
-            Err(FrameError::Limit) => {
-                // reason: peer closes immediately after reporting a framing limit error.
-                frame::write_framed_async(
-                    &mut stream,
-                    &WireError::Limit.encode(),
-                    ReplyKind::Error,
-                )
-                .await
-                .unwrap_or(());
-                return;
-            }
-            Err(FrameError::Oversized | FrameError::Malformed) => {
+            Err(FrameError::Oversized | FrameError::Malformed | FrameError::Limit) => {
                 let error = WireError::InvalidRequest(String::from("malformed Flight request"));
                 // reason: peer closes immediately after reporting a framing error.
                 frame::write_framed_async(&mut stream, &error.encode(), ReplyKind::Error)
@@ -842,108 +935,216 @@ async fn run_flight_lease(
 }
 
 struct CallReply<'call> {
+    socket: &'call Arc<UnixStream>,
     frames: &'call mut Frames<UnixStream>,
     services: &'call Services,
     charge: &'call mut Charge,
+    decoded_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SliceGate {
+    ReadGated,
+    Direct,
+}
+
+/// Grows `charge` to at least `target` bytes (`<= CALL_BYTES`).
+///
+/// If non-waiting growth fails under transient budget contention, releases all held bytes before
+/// waiting on `shared.charge_wait(target)`. This makes hold-and-wait deadlock impossible, at the
+/// cost that already-allocated request or reply bytes on waiting lanes are temporarily unaccounted
+/// while they wait, so `BOUNDARY_TOTAL_BYTES` is a soft concurrency cap rather than a hard bound.
+fn reserve_for_call(charge: &mut Charge, target: usize) -> Result<(), WireError> {
+    if target > boundary::CALL_BYTES {
+        return Err(WireError::Limit);
+    }
+    if target <= charge.bytes() {
+        return Ok(());
+    }
+    if charge.grow(target - charge.bytes()).is_ok() {
+        return Ok(());
+    }
+    let Some(shared) = charge.budget().cloned() else { return Err(WireError::Limit) };
+    charge.shrink(charge.bytes());
+    let fresh =
+        futures::executor::block_on(shared.charge_wait(target)).map_err(map_memory_error)?;
+    charge.absorb(fresh);
+    Ok(())
 }
 
 impl CallReply<'_> {
-    fn gated<
+    fn limit<Op: wire::Operation>(&mut self, op: Op) -> Result<(), FrameError> {
+        drop(op);
+        self.frames.reply(Err::<&Op::Reply, _>(&WireError::Limit))
+    }
+
+    fn sliced<
         Op: wire::Operation,
-        F: FnOnce(&Op, &Store, &mut Charge) -> Result<Op::Reply, WireError>,
+        F: Fn(&Op, &Services, &mut Charge) -> Result<Op::Reply, WireError>,
     >(
         &mut self,
-        op: &Op,
+        op: Op,
+        gate: SliceGate,
         work: F,
     ) -> Result<(), FrameError> {
-        self.frames.begin(&self.services.reads);
-        let outcome = work(op, &self.services.store, self.charge);
-        self.frames.reply(outcome.as_ref())
+        let available = boundary::CALL_BYTES.saturating_sub(self.decoded_bytes);
+        if available == 0 {
+            return self.limit(op);
+        }
+        let reserved_headroom = self.charge.bytes().saturating_sub(self.decoded_bytes);
+        let tiers = [reserved_headroom, GATED_SLICE_MEDIUM_BYTES, boundary::CALL_BYTES];
+        let mut tried = 0;
+        for target in tiers {
+            let slice = target.min(available);
+            if slice <= tried {
+                continue;
+            }
+            tried = slice;
+            let needed = self.decoded_bytes.saturating_add(slice);
+            if reserve_for_call(self.charge, needed).is_err() {
+                return self.limit(op);
+            }
+            let raw_budget = Budget::try_new(slice).expect("slice size is positive");
+            let budget =
+                match gate {
+                    SliceGate::ReadGated => {
+                        let active_socket = Arc::clone(self.socket);
+                        Arc::new(self.frames.budget(raw_budget, move || {
+                            shukuzo_store::import::waiting(&active_socket)
+                        }))
+                    }
+                    SliceGate::Direct => Arc::new(raw_budget),
+                };
+            let mut slice_charge = budget.charge(0).expect("zero charge always fits");
+            if matches!(gate, SliceGate::ReadGated) {
+                self.frames.begin(&self.services.reads);
+            }
+            let outcome = work(&op, self.services, &mut slice_charge);
+            if matches!(outcome, Err(WireError::Limit)) && slice < available {
+                if matches!(gate, SliceGate::ReadGated) {
+                    self.frames.pass().end();
+                }
+                continue;
+            }
+            drop(op);
+            let reply_bytes = match &outcome {
+                Ok(reply) => slice_charge.bytes().max(reply.encoded_size()),
+                Err(_) => 0,
+            };
+            self.charge.shrink(self.charge.bytes().saturating_sub(reply_bytes));
+            return self.frames.reply(outcome.as_ref());
+        }
+        self.limit(op)
+    }
+
+    fn gated<
+        Op: wire::Operation,
+        F: Fn(&Op, &Store, &mut Charge) -> Result<Op::Reply, WireError>,
+    >(
+        &mut self,
+        op: Op,
+        work: F,
+    ) -> Result<(), FrameError> {
+        self.sliced(op, SliceGate::ReadGated, |op, svc, budget| work(op, &svc.store, budget))
+    }
+
+    fn direct_read<
+        Op: wire::Operation,
+        F: Fn(&Op, &Services, &mut Charge) -> Result<Op::Reply, WireError>,
+    >(
+        &mut self,
+        op: Op,
+        work: F,
+    ) -> Result<(), FrameError> {
+        self.sliced(op, SliceGate::Direct, work)
     }
 
     fn direct<
         Op: wire::Operation,
-        F: FnOnce(&Op, &Services, &mut Charge) -> Result<Op::Reply, WireError>,
+        F: FnOnce(Op, &Services, &mut Charge) -> Result<Op::Reply, WireError>,
     >(
         &mut self,
-        op: &Op,
+        op: Op,
         work: F,
     ) -> Result<(), FrameError> {
-        let outcome = work(op, self.services, self.charge);
+        let outcome = match work(op, self.services, self.charge) {
+            Ok(reply) if self.charge.bytes() <= boundary::CALL_BYTES => Ok(reply),
+            Ok(_) => Err(WireError::Limit),
+            Err(error) => Err(error),
+        };
         self.frames.reply(outcome.as_ref())
     }
 }
 
 fn dispatch(
     request: Request,
+    socket: &Arc<UnixStream>,
     frames: &mut Frames<UnixStream>,
     services: &Services,
     charge: &mut Charge,
+    decoded_bytes: usize,
     generation: u64,
 ) -> Result<(), FrameError> {
     if let Err(denied) = services.unsafe_gate.check(&request) {
         return frames.reply(Err::<&(), _>(&denied));
     }
-    let mut reply = CallReply { frames, services, charge };
+    let mut reply = CallReply { socket, frames, services, charge, decoded_bytes };
     match request {
-        Request::StateCode(op) => reply.gated(&op, handle_state_code),
+        Request::StateCode(op) => reply.gated(op, handle_state_code),
         Request::StateForm(op) => match services.forms.resolve(&services.store, &op.code_hash) {
             Ok(file) => reply.frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(file.as_fd())),
             Err(error) => reply.frames.reply_with_fd(Err::<&(), _>(&error), None),
         },
-        Request::StateGet(op) => reply.gated(&op, |op, store, budget| {
+        Request::StateGet(op) => reply.gated(op, |op, store, budget| {
             let keys = core::slice::from_ref(&op.key);
             Ok(state_values(store, &op.block, op.child.as_deref(), keys, budget)?
                 .pop()
                 .unwrap_or(None))
         }),
-        Request::StateGetBatch(op) => reply.gated(&op, |op, store, budget| {
-            state_values(store, &op.block, op.child.as_deref(), &op.keys, budget)
-        }),
-        Request::StateHash(op) => reply.gated(&op, |op, store, _| handle_state_hash(op, store)),
-        Request::StatePage(op) => reply.gated(&op, handle_state_page),
-        Request::StateNode(op) => reply.gated(&op, handle_state_node),
-        Request::HaveState(op) => reply.gated(&op, |op, store, _| handle_have_state(op, store)),
-        Request::BlockChanges(op) => reply.gated(&op, handle_block_changes),
-        Request::StorageChanges(op) => reply.gated(&op, handle_storage_changes),
-        Request::TransitionKeys(op) => reply.gated(&op, handle_transition_keys),
+        Request::StateGetBatch(op) => reply.gated(op, handle_state_get_batch),
+        Request::StateHash(op) => reply.gated(op, |op, store, _| handle_state_hash(op, store)),
+        Request::StatePage(op) => reply.gated(op, handle_state_page),
+        Request::StateNode(op) => reply.gated(op, handle_state_node),
+        Request::HaveState(op) => reply.gated(op, |op, store, _| handle_have_state(op, store)),
+        Request::BlockChanges(op) => reply.gated(op, handle_block_changes),
+        Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
+        Request::TransitionKeys(op) => reply.gated(op, handle_transition_keys),
         Request::Header(op) => reply
-            .gated(&op, |op, store, _| store.header(op.block).map_err(map_blockchain_wire_error)),
-        Request::BlockNumber(op) => reply
-            .gated(&op, |op, store, _| store.number(op.hash).map_err(map_blockchain_wire_error)),
-        Request::BlockHash(op) => reply
-            .gated(&op, |op, store, _| store.hash(op.number).map_err(map_blockchain_wire_error)),
-        Request::BodyRaw(op) => reply.gated(&op, handle_body_raw),
-        Request::Justifications(op) => reply.gated(&op, |op, store, _| {
+            .gated(op, |op, store, _| store.header(op.block).map_err(map_blockchain_wire_error)),
+        Request::BlockNumber(op) => {
+            reply.gated(op, |op, store, _| store.number(op.hash).map_err(map_blockchain_wire_error))
+        }
+        Request::BlockHash(op) => {
+            reply.gated(op, |op, store, _| store.hash(op.number).map_err(map_blockchain_wire_error))
+        }
+        Request::BodyRaw(op) => reply.gated(op, handle_body_raw),
+        Request::Justifications(op) => reply.gated(op, |op, store, _| {
             store.justifications(op.block).map_err(map_blockchain_wire_error)
         }),
-        Request::TreeLinks(op) => reply.gated(&op, |op, store, _| handle_tree_links(op, store)),
-        Request::AuxGet(op) => reply.gated(&op, handle_aux_get),
-        Request::EthLookup(op) => reply.gated(&op, |op, store, _| {
+        Request::TreeLinks(op) => reply.gated(op, |op, store, _| handle_tree_links(op, store)),
+        Request::AuxGet(op) => reply.gated(op, handle_aux_get),
+        Request::EthLookup(op) => reply.gated(op, |op, store, _| {
             ethereum::lookup(store, op.target, &op.hash, op.scope).map_err(map_store_error)
         }),
-        Request::ChainEvents(op) => reply.direct(&op, |op, svc, budget| {
+        Request::ChainEvents(op) => reply.direct_read(op, |op, svc, budget| {
             svc.chain_events.poll(op.since_chain_seq, budget).map_err(map_memory_error)
         }),
-        Request::PoolSubmit(op) => {
-            reply.direct(&op, |op, svc, _| handle_pool_submit(op, svc, generation))
-        }
+        Request::PoolSubmit(op) => reply.direct(op, |op, svc, budget| {
+            handle_pool_submit(op, svc, budget, decoded_bytes, generation)
+        }),
         Request::PoolStatuses(op) => {
-            reply.direct(&op, |op, svc, budget| handle_pool_statuses(op, &svc.pool, budget))
+            reply.direct_read(op, |op, svc, budget| handle_pool_statuses(op, &svc.pool, budget))
         }
-        Request::PoolReady(op) => reply.direct(&op, |op, svc, budget| {
+        Request::PoolReady(op) => reply.direct_read(op, |op, svc, budget| {
             svc.pool.poll_ready(op.since_seq, budget).map_err(map_memory_error)
         }),
-        Request::PoolSnapshot(op) => reply.direct(&op, |_, svc, budget| {
+        Request::PoolSnapshot(op) => reply.direct_read(op, |_, svc, budget| {
             svc.pool.snapshot_reply(budget).map_err(map_memory_error)
         }),
-        Request::PoolRemove(op) => {
-            let outcome = handle_pool_remove(op, services, reply.charge);
-            reply.frames.reply(outcome.as_ref())
-        }
-        Request::ServiceCall(op) => reply.direct(&op, handle_service_call),
+        Request::PoolRemove(op) => reply.direct(op, handle_pool_remove),
+        Request::ServiceCall(op) => reply.direct(op, handle_service_call),
         Request::MetricsGather(op) => {
-            reply.direct(&op, |_, svc, budget| handle_metrics_gather(svc, budget))
+            reply.direct(op, |_, svc, budget| handle_metrics_gather(svc, budget))
         }
         Request::FlightExec(_) => reply.frames.reply(Err::<&(), _>(&WireError::InvalidRequest(
             String::from("FlightExec must use the dedicated Flight lane"),
@@ -952,11 +1153,19 @@ fn dispatch(
 }
 
 fn handle_service_call(
-    op: &ServiceCallRequest,
+    op: ServiceCallRequest,
     services: &Services,
     charge: &mut Charge,
 ) -> Result<ServiceCallReply, WireError> {
-    invoke_service_call(op, &services.methods, services.unsafe_gate, &services.runtime, charge)
+    let reply = invoke_service_call(
+        &op,
+        &services.methods,
+        services.unsafe_gate,
+        &services.runtime,
+        charge,
+    );
+    drop(op);
+    reply
 }
 
 fn handle_tree_links(op: &wire::TreeLinksRequest, store: &Store) -> Result<Vec<H256>, WireError> {
@@ -1084,6 +1293,21 @@ fn map_value_error(store: &Store, block: &H256, error: StoreError) -> WireError 
     mapped
 }
 
+fn handle_state_get_batch(
+    op: &wire::StateGetBatchRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Vec<Option<Vec<u8>>>, WireError> {
+    if op.keys.len() > boundary::PAGE {
+        return Err(WireError::InvalidRequest(format!(
+            "state batch {} exceeds limit {}",
+            op.keys.len(),
+            boundary::PAGE
+        )));
+    }
+    state_values(store, &op.block, op.child.as_deref(), &op.keys, charge)
+}
+
 fn state_values(
     store: &Store,
     block: &H256,
@@ -1171,14 +1395,10 @@ fn handle_state_node(
         return Err(WireError::InvalidRequest(String::from("invalid trie prefix nibble")));
     }
     let trie = open_state(store, &op.block)?;
-    let storage = trie.as_trie_backend().backend_storage();
-    let node = storage
-        .get(&op.node_hash, (bytes.as_slice(), *odd))
-        .map_err(|message| WireError::Blockchain(WireBlockchainError::Backend(message)))?;
+    let node = trie
+        .read_node(None, &op.node_hash, &(bytes.as_slice(), *odd), charge)
+        .map_err(map_store_error)?;
     drop(trie);
-    if let Some(raw) = &node {
-        charge.grow(raw.len()).map_err(map_memory_error)?;
-    }
     Ok(node)
 }
 
@@ -1352,18 +1572,7 @@ fn handle_body_raw(
     store: &Store,
     charge: &mut Charge,
 ) -> Result<Option<Vec<Vec<u8>>>, WireError> {
-    let Some(body) = store.body(op.block).map_err(map_blockchain_wire_error)? else {
-        return Ok(None);
-    };
-    let mut encoded = Vec::with_capacity(body.len());
-    for extrinsic in body {
-        let size = extrinsic.encoded_size();
-        charge.grow(size_of::<Vec<u8>>() + size).map_err(map_memory_error)?;
-        let mut bytes = Vec::with_capacity(size);
-        extrinsic.encode_to(&mut bytes);
-        encoded.push(bytes);
-    }
-    Ok(Some(encoded))
+    store.body_raw(&op.block, charge).map_err(map_store_error)
 }
 
 fn handle_aux_get(
@@ -1371,27 +1580,30 @@ fn handle_aux_get(
     store: &Store,
     charge: &mut Charge,
 ) -> Result<Option<Vec<u8>>, WireError> {
-    let value =
-        sc_client_api::AuxStore::get_aux(store, &op.key).map_err(map_blockchain_wire_error)?;
-    if let Some(bytes) = &value {
-        charge.grow(bytes.len()).map_err(map_memory_error)?;
-    }
-    Ok(value)
+    store.aux_charged(&op.key, charge).map_err(map_store_error)
 }
 
 fn handle_pool_submit(
-    op: &PoolSubmitRequest,
+    op: PoolSubmitRequest,
     services: &Services,
+    charge: &mut Charge,
+    decoded_bytes: usize,
     generation: u64,
 ) -> Result<PoolSubmitReply, WireError> {
+    let extrinsic_len = op.extrinsic.len();
+    let total = decoded_bytes.saturating_add(extrinsic_len);
+    reserve_for_call(charge, total)?;
     let extrinsic = OpaqueExtrinsic::from_bytes(&op.extrinsic)
         .map_err(|error| WireError::InvalidRequest(format!("malformed extrinsic: {error}")))?;
     let fallback_hash = BlakeTwo256::hash(&op.extrinsic);
+    let at = op.at;
     let source = TransactionSource::from(op.source);
     let watch = if op.watch { WatchMode::Watched { generation } } else { WatchMode::Unwatched };
+    drop(op);
+    charge.shrink(charge.bytes().saturating_sub(extrinsic_len));
     services
         .runtime
-        .block_on(services.pool.submit_boundary(&op.at, source, extrinsic, watch))
+        .block_on(services.pool.submit_boundary(&at, source, extrinsic, watch))
         .map_err(|error| map_sdk_pool_error(*error, &fallback_hash))
 }
 
@@ -1453,6 +1665,17 @@ fn handle_pool_statuses(
     pool.poll_statuses(&op.watches, charge).map_err(map_memory_error)
 }
 
+fn pooled_transaction_bytes(transaction: &crate::service::Valid) -> usize {
+    let requires_bytes: usize =
+        transaction.requires().iter().map(|tag| size_of::<Vec<u8>>() + tag.len()).sum();
+    let provides_bytes: usize =
+        transaction.provides().iter().map(|tag| size_of::<Vec<u8>>() + tag.len()).sum();
+    size_of::<PooledTransaction>()
+        .saturating_add(transaction.data().encoded_size())
+        .saturating_add(requires_bytes)
+        .saturating_add(provides_bytes)
+}
+
 fn handle_pool_remove(
     op: PoolRemoveRequest,
     services: &Services,
@@ -1465,15 +1688,28 @@ fn handle_pool_remove(
             crate::pool::DEFAULT_POOL_COUNT
         )));
     }
+    if op.is_noop() {
+        return Ok(Vec::new());
+    }
     let removed = services
         .runtime
         .block_on(services.pool.remove_invalid(op))
         .map_err(|_stopped| WireError::Internal(String::from("transaction pool stopped")))?;
+    let mut actual_reply_bytes = removed.len().saturating_mul(size_of::<PooledTransaction>());
+    for transaction in &removed {
+        actual_reply_bytes =
+            actual_reply_bytes.saturating_add(pooled_transaction_bytes(transaction));
+    }
+    reserve_for_call(charge, actual_reply_bytes)?;
+    let mut uncharged = Charge::default();
     let mut output = Vec::with_capacity(removed.len());
     for transaction in removed {
-        output
-            .push(crate::pool::pooled_transaction(&transaction, charge).map_err(map_memory_error)?);
+        output.push(
+            crate::pool::pooled_transaction(&transaction, &mut uncharged)
+                .map_err(map_memory_error)?,
+        );
     }
+    charge.shrink(charge.bytes().saturating_sub(actual_reply_bytes));
     Ok(output)
 }
 
@@ -1498,13 +1734,32 @@ pub(crate) fn invoke_service_call(
     };
     let mut ext = Extensions::new();
     let _ = ext.insert(effective);
-    let max_response =
-        usize::try_from(op.max_response).unwrap_or(usize::MAX).min(boundary::CALL_BYTES);
-    let params = Params::new(op.params.as_deref());
+    let param_bytes = op.params.as_ref().map(String::len).unwrap_or(0);
+    let request_bytes = op.method.len().saturating_add(param_bytes).min(charge.bytes());
+    let call_room =
+        boundary::CALL_BYTES.saturating_sub(request_bytes).min(boundary::CALL_BYTES / 2);
+    let max_response = usize::try_from(op.max_response).unwrap_or(usize::MAX).min(call_room);
+    // Keep the initial reply headroom reserved across the callback so side-effecting calls
+    // (such as keystore mutations) cannot succeed and then fail to reserve their reply.
+    let keep_bytes = request_bytes
+        .saturating_add(max_response)
+        .min(GATED_SLICE_INITIAL_BYTES)
+        .max(request_bytes.saturating_mul(2))
+        .min(boundary::CALL_BYTES);
     let response = match callback {
-        MethodCallback::Sync(sync_cb) => sync_cb(Id::Number(0), params, max_response, ext),
+        MethodCallback::Sync(sync_cb) => {
+            charge.shrink(charge.bytes().saturating_sub(keep_bytes));
+            sync_cb(Id::Number(0), Params::new(op.params.as_deref()), max_response, ext)
+        }
         MethodCallback::Async(async_cb) => {
-            let owned = params.into_owned();
+            let owned_peak = request_bytes.saturating_add(param_bytes);
+            if owned_peak > boundary::CALL_BYTES {
+                return Err(WireError::Limit);
+            }
+            let target = owned_peak.max(keep_bytes).min(boundary::CALL_BYTES);
+            reserve_for_call(charge, target)?;
+            charge.shrink(charge.bytes().saturating_sub(target));
+            let owned = Params::new(op.params.as_deref()).into_owned();
             runtime.block_on(async_cb(Id::Number(0), owned, ConnectionId(0), max_response, ext))
         }
         MethodCallback::Subscription(_) | MethodCallback::Unsubscription(_) => {
@@ -1518,20 +1773,23 @@ pub(crate) fn invoke_service_call(
     if let Some(notifier) = notify {
         notifier.notify(is_success);
     }
-    charge.grow(raw.len()).map_err(map_memory_error)?;
+    // `raw` is already allocated; reserve 2 * raw.len() for the extracted reply copy before parsing.
+    reserve_for_call(charge, raw.len().saturating_mul(2))?;
     let parsed: jsonrpsee::types::Response<'_, &serde_json::value::RawValue> =
         serde_json::from_str(&raw)
             .map_err(|error| WireError::Internal(format!("decode service reply: {error}")))?;
-    match parsed.payload {
-        ResponsePayload::Success(result) => {
-            Ok(ServiceCallReply::Result(String::from(result.get())))
-        }
-        ResponsePayload::Error(error) => Ok(ServiceCallReply::Error {
+    let reply = match parsed.payload {
+        ResponsePayload::Success(result) => ServiceCallReply::Result(String::from(result.get())),
+        ResponsePayload::Error(error) => ServiceCallReply::Error {
             code: error.code(),
             message: String::from(error.message()),
-            data: error.data().map(|raw_data| String::from(raw_data.get())),
-        }),
-    }
+            data: error.data().map(|data| String::from(data.get())),
+        },
+    };
+    let reply_bytes = raw.len();
+    drop(raw);
+    charge.shrink(charge.bytes().saturating_sub(request_bytes.saturating_add(reply_bytes)));
+    Ok(reply)
 }
 
 fn handle_metrics_gather(services: &Services, charge: &mut Charge) -> Result<Vec<u8>, WireError> {
@@ -1542,12 +1800,13 @@ fn handle_metrics_gather(services: &Services, charge: &mut Charge) -> Result<Vec
     TextEncoder::new()
         .encode(&registry.gather(), &mut bytes)
         .map_err(|error| WireError::Internal(format!("encode prometheus metrics: {error}")))?;
-    charge.grow(bytes.len()).map_err(map_memory_error)?;
+    reserve_for_call(charge, bytes.len())?;
     Ok(bytes)
 }
 
 /// Returns a `ReadGate` sized to `cores` concurrent store read passes.
-pub(crate) fn read_gate(cores: NonZeroUsize) -> ReadGate {
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn read_gate(cores: core::num::NonZeroUsize) -> ReadGate {
     ReadGate::new(cores)
 }
 
@@ -1571,6 +1830,7 @@ mod tests {
     use sc_transaction_pool_api::TransactionPool as _;
     use shukuzo_core::block::Block;
     use shukuzo_core::memory::Budget;
+    use shukuzo_store::frame::ReadGate;
     use shukuzo_store::{Store, StoreError};
     use shukuzo_test_support::generated::development;
     use shukuzo_test_support::{history, runtime};
@@ -1588,16 +1848,17 @@ mod tests {
 
     use crate::boundary::server::{
         AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, ServiceMethods,
-        Services, append_block_change, build_service_methods, read_gate, unsafe_ceiling,
+        Services, append_block_change, build_service_methods, unsafe_ceiling,
     };
     use crate::boundary::wire::{
-        self, BlockChangesCursor, BlockChangesRequest, BlockHashRequest, BlockImportRecord,
-        BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding, FlightExecRequest,
-        FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest,
-        PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest,
-        ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeRequest,
-        StateGetBatchRequest, StatePageRequest, StorageChangesRequest, TransitionKeysRequest,
-        TxStatus, TxStatusOutcome, WireBlockOrigin, WireError, WireRefusal, WireTransactionSource,
+        self, AuxGetRequest, BlockChangesCursor, BlockChangesRequest, BlockHashRequest,
+        BlockImportRecord, BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding,
+        FlightExecRequest, FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest,
+        PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest,
+        PoolSubmitRequest, ServiceCallReply, ServiceCallRequest, StateAvailability,
+        StateCodeRequest, StateGetBatchRequest, StatePageRequest, StorageChangesRequest,
+        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireError, WireRefusal,
+        WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -1801,7 +2062,9 @@ mod tests {
         let pool =
             BoundaryPool::try_new(fast_clients, control_clients, flight_clients, noop_fatal())
                 .unwrap();
-        let server = Server::spawn_lanes(fast_servers, control_servers, flight_servers, services);
+        let server =
+            Server::try_spawn_lanes(fast_servers, control_servers, flight_servers, services)
+                .unwrap();
         (BoundaryClient::new(Arc::new(pool)), server)
     }
 
@@ -1845,7 +2108,7 @@ mod tests {
             chain_events: Arc::new(ChainEventLog::default()),
             forms: Arc::new(FormTracker::new(None)),
             unsafe_gate,
-            reads: read_gate(NonZeroUsize::new(2).unwrap()),
+            reads: ReadGate::new(NonZeroUsize::new(2).unwrap()),
             runtime: tokio::runtime::Handle::current(),
             methods,
             registry: None,
@@ -1922,7 +2185,7 @@ mod tests {
             chain_events: Arc::new(ChainEventLog::default()),
             forms: Arc::new(FormTracker::new(None)),
             unsafe_gate: UnsafeGate::Deny,
-            reads: read_gate(NonZeroUsize::new(2).unwrap()),
+            reads: ReadGate::new(NonZeroUsize::new(2).unwrap()),
             runtime: tokio::runtime::Handle::current(),
             methods,
             registry: None,
@@ -2227,7 +2490,7 @@ mod tests {
             chain_events,
             forms,
             unsafe_gate: UnsafeGate::Allow,
-            reads: read_gate(NonZeroUsize::new(2).unwrap()),
+            reads: ReadGate::new(NonZeroUsize::new(2).unwrap()),
             runtime: tokio::runtime::Handle::current(),
             methods,
             registry: Some(registry),
@@ -3211,9 +3474,535 @@ mod tests {
             .unwrap_err();
         assert!(matches!(limit, BoundaryError::Remote(WireError::Limit)));
 
+        let too_many_keys = vec![b"k1".to_vec(); boundary::PAGE + 1];
+        let capped = client
+            .call(StateGetBatchRequest { block: header.hash(), child: None, keys: too_many_keys })
+            .unwrap_err();
+        assert!(matches!(capped, BoundaryError::Remote(WireError::InvalidRequest(_))));
+
         drop(client);
         server.join().await;
         drop((services, state, store));
+        node.shutdown().await;
+    }
+
+    struct SharedLanes {
+        client: BoundaryClient,
+        shared: Arc<Budget>,
+        handles: Vec<std::thread::JoinHandle<()>>,
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test counter verifying zero fatal boundary callbacks under budget pressure"
+        )]
+        fatal_count: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl SharedLanes {
+        fn spawn(
+            services: &Arc<Services>,
+            budget_bytes: usize,
+            fast_count: usize,
+            ctrl_count: usize,
+        ) -> Self {
+            let shared = Arc::new(Budget::try_new(budget_bytes).unwrap());
+            let mut handles = Vec::with_capacity(fast_count + ctrl_count);
+            let mut spawn_lane = |count| {
+                let mut clients = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let (client_sock, server_sock) = UnixStream::pair().unwrap();
+                    clients.push(client_sock);
+                    let svc = Arc::clone(services);
+                    let budget = Arc::clone(&shared);
+                    handles.push(std::thread::spawn(move || {
+                        boundary::server::serve_connection(
+                            &Arc::new(server_sock),
+                            &svc,
+                            &budget,
+                            1,
+                        );
+                    }));
+                }
+                clients
+            };
+            let fast = spawn_lane(fast_count);
+            let ctrl = spawn_lane(ctrl_count);
+            #[expect(
+                clippy::disallowed_types,
+                reason = "test counter verifying zero fatal boundary callbacks under budget pressure"
+            )]
+            let fatal_count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&fatal_count);
+            let pool = Arc::new(
+                BoundaryPool::try_new(
+                    fast,
+                    ctrl,
+                    Vec::new(),
+                    Arc::new(move |_error| {
+                        let _ = seen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                    }),
+                )
+                .unwrap(),
+            );
+            Self { client: BoundaryClient::new(pool), shared, handles, fatal_count }
+        }
+
+        fn fatal_count(&self) -> usize {
+            self.fatal_count.load(core::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn finish(self) {
+            drop(self.client);
+            for handle in self.handles {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boundary_lanes_share_one_bounded_budget() {
+        let node = TestNode::new();
+        let services = Arc::new(base_services(&node, UnsafeGate::Deny));
+        let lanes = SharedLanes::spawn(&services, boundary::CALL_BYTES, 2, 1);
+
+        // While all lane threads are idle, they hold zero bytes of the shared budget.
+        assert_eq!(lanes.shared.remaining(), boundary::CALL_BYTES);
+
+        // Holding the entire shared budget pauses incoming requests until the budget frees.
+        let held = lanes.shared.charge(boundary::CALL_BYTES).unwrap();
+        let genesis = node.store().chain().genesis().hash();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_client = lanes.client.clone();
+        let caller = std::thread::spawn(move || {
+            let reply = worker_client.call(HeaderRequest { block: genesis }).unwrap();
+            done_tx.send(reply.is_some()).unwrap();
+        });
+        let _ = done_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
+        drop(held);
+        assert!(done_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        caller.join().unwrap();
+
+        lanes.finish();
+        drop(services);
+        node.shutdown().await;
+    }
+
+    const SLOW_SERVICE_CALL_COUNT: usize = 8;
+    const TIGHT_SHARED_BUDGET_BYTES: usize = 1 << 20;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_service_calls_do_not_starve_fast_reads() {
+        let node = TestNode::new();
+        let entered = Arc::new(tokio::sync::Barrier::new(SLOW_SERVICE_CALL_COUNT + 1));
+        let (release_tx, release_rx) = watch::channel(false);
+        let mut module = jsonrpsee::RpcModule::new(());
+        let entered_cb = Arc::clone(&entered);
+        let _ = module
+            .register_async_method("test_slow", move |_params, _ctx, _ext| {
+                let entered_cb = Arc::clone(&entered_cb);
+                let mut release_cb = release_rx.clone();
+                async move {
+                    let _ = entered_cb.wait().await;
+                    let _ = release_cb.wait_for(|&released| released).await;
+                    Ok::<_, ErrorObjectOwned>("done")
+                }
+            })
+            .unwrap();
+        let mut services = base_services(&node, UnsafeGate::Deny);
+        services.methods = Arc::new(jsonrpsee::core::server::Methods::from(module));
+        let services = Arc::new(services);
+
+        // 8 slow ServiceCalls plus 1 fast reader sharing a 1 MiB budget: none reserve 32 MiB.
+        let lanes =
+            SharedLanes::spawn(&services, TIGHT_SHARED_BUDGET_BYTES, 1, SLOW_SERVICE_CALL_COUNT);
+
+        let mut slow_threads = Vec::with_capacity(SLOW_SERVICE_CALL_COUNT);
+        for _ in 0..SLOW_SERVICE_CALL_COUNT {
+            let call_client = lanes.client.clone();
+            slow_threads.push(std::thread::spawn(move || {
+                call_client
+                    .call(ServiceCallRequest {
+                        method: String::from("test_slow"),
+                        params: None,
+                        deny_unsafe: false,
+                        max_response: 4096,
+                    })
+                    .unwrap()
+            }));
+        }
+
+        // Wait until all 8 slow ServiceCalls are actively blocked in-flight.
+        let _ = tokio::time::timeout(Duration::from_secs(5), entered.wait()).await.unwrap();
+        assert!(
+            lanes.shared.remaining() > TIGHT_SHARED_BUDGET_BYTES / 2,
+            "8 slow ServiceCalls must hold only actual bytes, remaining={}",
+            lanes.shared.remaining()
+        );
+
+        // Concurrent fast read must complete immediately while all 8 slow calls remain blocked.
+        let genesis = node.store().chain().genesis().hash();
+        let fast_client = lanes.client.clone();
+        let fast_done =
+            tokio::task::spawn_blocking(move || fast_client.call(HeaderRequest { block: genesis }))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(fast_done.is_some());
+
+        let _ = release_tx.send(true);
+        for handle in slow_threads {
+            let reply = handle.join().unwrap();
+            assert!(matches!(reply, ServiceCallReply::Result(ref text) if text == "\"done\""));
+        }
+
+        lanes.finish();
+        drop(services);
+        node.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn state_node_serves_child_trie_proof_on_head_and_historical_blocks() {
+        let node = TestNode::new();
+        let store = node.store();
+        let genesis = store.chain().genesis().hash();
+        let child_key = b"proof-child".to_vec();
+        let child_info = ChildInfo::new_default(&child_key);
+
+        // Block 1 writes a child trie key and is finalized, then Block 2 advances head so Block 1
+        // is served through the historical node path while Block 2 is served from `head`.
+        let parent_zero = sc_client_api::HeaderBackend::header(&*store, genesis).unwrap().unwrap();
+        let b1_top = vec![(b"main1".to_vec(), Some(b"mv1".to_vec()))];
+        let b1_child = vec![(b"ck1".to_vec(), Some(b"cv1".to_vec()))];
+        let state0 = store.state_at(genesis, TrieCacheContext::Untrusted).unwrap();
+        let (root1, tx1) = state0.full_storage_root(
+            b1_top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            core::iter::once((
+                &child_info,
+                b1_child.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            )),
+            StateVersion::V1,
+        );
+        let header1 = history::child(&parent_zero, root1);
+        let hash1 = header1.hash();
+        let mut op1 = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut op1, genesis).unwrap();
+        op1.update_db_storage(tx1).unwrap();
+        op1.update_storage(b1_top, vec![(child_key.clone(), b1_child)]).unwrap();
+        op1.set_block_data(header1, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
+        store.commit_operation(op1).unwrap();
+        store.finalize_block(hash1, None).unwrap();
+
+        let parent_one = sc_client_api::HeaderBackend::header(&*store, hash1).unwrap().unwrap();
+        let b2_top = vec![(b"main2".to_vec(), Some(b"mv2".to_vec()))];
+        let b2_child = vec![(b"ck2".to_vec(), Some(b"cv2".to_vec()))];
+        let state1 = store.state_at(hash1, TrieCacheContext::Untrusted).unwrap();
+        let (root2, tx2) = state1.full_storage_root(
+            b2_top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            core::iter::once((
+                &child_info,
+                b2_child.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            )),
+            StateVersion::V1,
+        );
+        let header2 = history::child(&parent_one, root2);
+        let hash2 = header2.hash();
+        let mut op2 = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut op2, hash1).unwrap();
+        op2.update_db_storage(tx2).unwrap();
+        op2.update_storage(b2_top, vec![(child_key.clone(), b2_child)]).unwrap();
+        op2.set_block_data(header2, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
+        store.commit_operation(op2).unwrap();
+        store.finalize_block(hash2, None).unwrap();
+
+        let services = Arc::new(base_services(&node, UnsafeGate::Deny));
+        let (fast_c, fast_s) = UnixStream::pair().unwrap();
+        let (ctrl_c, ctrl_s) = UnixStream::pair().unwrap();
+        let server =
+            Server::try_spawn_lanes(vec![fast_s], vec![ctrl_s], Vec::new(), &services).unwrap();
+        let pool = Arc::new(
+            BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], Vec::new(), Arc::new(|_error| {}))
+                .unwrap(),
+        );
+        let client = BoundaryClient::new(pool);
+
+        // Verify child-trie proof on historical Block 1 through the real BoundaryServer.
+        let hist_trie =
+            crate::rpc::remote::backend::RemoteTrie::new(client.clone(), &hash1, &root1);
+        let hist_proof =
+            sp_state_machine::prove_child_read(hist_trie, &child_info, [b"ck1".as_slice()])
+                .unwrap();
+        let checked_hist = sp_state_machine::read_child_proof_check::<
+            sp_runtime::traits::BlakeTwo256,
+            _,
+        >(root1, hist_proof, &child_info, [b"ck1".as_slice()])
+        .unwrap();
+        assert_eq!(
+            checked_hist.get(b"ck1".as_slice()).unwrap().as_deref(),
+            Some(b"cv1".as_slice())
+        );
+
+        // Verify child-trie proof on head Block 2 through the real BoundaryServer.
+        let head_trie =
+            crate::rpc::remote::backend::RemoteTrie::new(client.clone(), &hash2, &root2);
+        let head_proof =
+            sp_state_machine::prove_child_read(head_trie, &child_info, [b"ck2".as_slice()])
+                .unwrap();
+        let checked_head = sp_state_machine::read_child_proof_check::<
+            sp_runtime::traits::BlakeTwo256,
+            _,
+        >(root2, head_proof, &child_info, [b"ck2".as_slice()])
+        .unwrap();
+        assert_eq!(
+            checked_head.get(b"ck2".as_slice()).unwrap().as_deref(),
+            Some(b"cv2".as_slice())
+        );
+
+        drop(client);
+        server.join().await;
+        drop((services, state0, state1, store));
+        node.shutdown().await;
+    }
+
+    const LARGE_CONCURRENT_CALLS: usize = 9;
+    const LARGE_CALL_PAYLOAD_BYTES: usize = 128 << 10;
+    const LARGE_CALL_SHARED_BYTES: usize = 512 << 10;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_large_requests_wait_and_keep_lanes_open_without_fatal() {
+        let node = TestNode::new();
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module
+            .register_async_method("test_echo_len", async |params, _ctx, _ext| {
+                let len = params.as_str().map(str::len).unwrap_or(0);
+                Ok::<_, ErrorObjectOwned>(len)
+            })
+            .unwrap();
+        let mut services = base_services(&node, UnsafeGate::Deny);
+        services.methods = Arc::new(jsonrpsee::core::server::Methods::from(module));
+        let services = Arc::new(services);
+
+        // 9 concurrent 128 KiB requests (~2.3 MiB wire+decode peak) sharing a 512 KiB budget.
+        let lanes =
+            SharedLanes::spawn(&services, LARGE_CALL_SHARED_BYTES, 1, LARGE_CONCURRENT_CALLS);
+
+        let payload = format!("[\"{}\"]", "a".repeat(LARGE_CALL_PAYLOAD_BYTES));
+        let expected_text = format!("{}", payload.len());
+        let mut callers = Vec::with_capacity(LARGE_CONCURRENT_CALLS);
+        for _ in 0..LARGE_CONCURRENT_CALLS {
+            let call_client = lanes.client.clone();
+            let call_payload = payload.clone();
+            callers.push(std::thread::spawn(move || {
+                call_client
+                    .call(ServiceCallRequest {
+                        method: String::from("test_echo_len"),
+                        params: Some(call_payload),
+                        deny_unsafe: false,
+                        max_response: 1024,
+                    })
+                    .unwrap()
+            }));
+        }
+        for handle in callers {
+            let reply = handle.join().unwrap();
+            assert!(
+                matches!(reply, ServiceCallReply::Result(ref text) if text == &expected_text),
+                "unexpected reply under concurrent budget pressure: {reply:?}"
+            );
+        }
+
+        // A request whose decoded structure exceeds `shared.limit()` returns `WireError::Limit`
+        // while keeping the single Fast lane socket open and healthy for the next call.
+        let oversized_decode =
+            vec![Vec::new(); (LARGE_CALL_SHARED_BYTES / size_of::<Vec<u8>>()) + 16];
+        let genesis = node.store().chain().genesis().hash();
+        let limited = lanes
+            .client
+            .call(StateGetBatchRequest { block: genesis, child: None, keys: oversized_decode })
+            .unwrap_err();
+        assert!(matches!(limited, BoundaryError::Remote(WireError::Limit)));
+        let header = lanes.client.call(HeaderRequest { block: genesis }).unwrap();
+        assert!(header.is_some());
+        assert_eq!(lanes.fatal_count(), 0);
+
+        lanes.finish();
+        drop(services);
+        node.shutdown().await;
+    }
+
+    const ECHO_ERROR_CALLS: usize = 12;
+    const ECHO_ERROR_PAYLOAD_BYTES: usize = 128 << 10;
+
+    struct BackgroundRuntime(Option<tokio::runtime::Runtime>);
+
+    impl Drop for BackgroundRuntime {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.0.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_echoing_service_errors_do_not_deadlock() {
+        let runtime = BackgroundRuntime(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        ));
+        runtime.0.as_ref().unwrap().block_on(async {
+            let node = TestNode::new();
+            let all_in_flight = Arc::new(tokio::sync::Barrier::new(ECHO_ERROR_CALLS));
+            let mut module = jsonrpsee::RpcModule::new(());
+            let barrier = Arc::clone(&all_in_flight);
+            let _ = module
+                .register_async_method("test_echo_error", move |params, _ctx, _ext| {
+                    let barrier = Arc::clone(&barrier);
+                    async move {
+                        let _ = barrier.wait().await;
+                        let raw = params.as_str().unwrap_or("");
+                        Err::<(), _>(ErrorObjectOwned::owned(
+                            -32602,
+                            format!("invalid type: string \"{raw}\", expected bytes"),
+                            None::<()>,
+                        ))
+                    }
+                })
+                .unwrap();
+            let mut services = base_services(&node, UnsafeGate::Deny);
+            services.methods = Arc::new(jsonrpsee::core::server::Methods::from(module));
+            let services = Arc::new(services);
+
+            // Size shared budget tightly around `12 * 2P` so all 12 lanes enter concurrently and
+            // return `~P` escaped error replies (total `2P` per lane); any 3P hold-and-wait growth
+            // would deadlock here.
+            let payload = format!("[\"{}\"]", "x".repeat(ECHO_ERROR_PAYLOAD_BYTES));
+            let shared_limit = ECHO_ERROR_CALLS * ((payload.len() * 2) + 4096);
+            let lanes = SharedLanes::spawn(&services, shared_limit, 1, ECHO_ERROR_CALLS);
+
+            let max_response = u32::try_from(shared_limit).unwrap();
+            let mut callers = Vec::with_capacity(ECHO_ERROR_CALLS);
+            for _ in 0..ECHO_ERROR_CALLS {
+                let call_client = lanes.client.clone();
+                let call_payload = payload.clone();
+                callers.push(tokio::task::spawn_blocking(move || {
+                    call_client
+                        .call(ServiceCallRequest {
+                            method: String::from("test_echo_error"),
+                            params: Some(call_payload),
+                            deny_unsafe: false,
+                            max_response,
+                        })
+                        .unwrap()
+                }));
+            }
+            for handle in callers {
+                let reply = tokio::time::timeout(Duration::from_secs(5), handle)
+                    .await
+                    .expect("concurrent echoing error replies must not deadlock")
+                    .unwrap();
+                assert!(
+                    matches!(
+                        reply,
+                        ServiceCallReply::Error { code: -32602, ref message, data: None }
+                            if message.len() > ECHO_ERROR_PAYLOAD_BYTES
+                    ),
+                    "unexpected service error reply: {reply:?}"
+                );
+            }
+
+            // Every control lane must stay open and healthy after budget contention.
+            for _ in 0..ECHO_ERROR_CALLS {
+                let reply = lanes
+                    .client
+                    .call(ServiceCallRequest {
+                        method: String::from("missing_method"),
+                        params: None,
+                        deny_unsafe: false,
+                        max_response: 1024,
+                    })
+                    .unwrap();
+                assert!(matches!(reply, ServiceCallReply::Error { code: -32601, .. }));
+            }
+            assert_eq!(lanes.fatal_count(), 0);
+
+            lanes.finish();
+            drop(services);
+            node.shutdown().await;
+        });
+    }
+
+    const ESCALATING_AUX_BYTES: usize = 384 << 10;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sliced_reads_and_pool_remove_wait_under_saturated_budget() {
+        let node = TestNode::new();
+        let big_aux_key = b"big-aux-escalation".to_vec();
+        let big_aux_value = vec![0x5A_u8; ESCALATING_AUX_BYTES];
+        sc_client_api::backend::AuxStore::insert_aux(
+            &*node.store(),
+            &[(big_aux_key.as_slice(), big_aux_value.as_slice())],
+            &[],
+        )
+        .unwrap();
+
+        let services = Arc::new(base_services(&node, UnsafeGate::Allow));
+        let genesis = node.store().chain().genesis().hash();
+        let shared_limit = boundary::server::GATED_SLICE_MEDIUM_BYTES + (512 << 10);
+        let lanes = SharedLanes::spawn(&services, shared_limit, 1, 1);
+
+        let submitted = lanes
+            .client
+            .call(PoolSubmitRequest {
+                at: genesis,
+                source: WireTransactionSource::External,
+                extrinsic: development::extrinsic(1).encode(),
+                watch: true,
+            })
+            .unwrap();
+
+        // Leave exactly `GATED_SLICE_INITIAL_BYTES` free so zero bytes remain after frame read:
+        // `PoolStatuses` must succeed using its already-reserved headroom, never failing `Limit`.
+        let held = lanes
+            .shared
+            .charge(shared_limit - boundary::server::GATED_SLICE_INITIAL_BYTES)
+            .unwrap();
+        let polled =
+            lanes.client.call(PoolStatusesRequest { watches: vec![(submitted.hash, 0)] }).unwrap();
+        assert_eq!(polled.records.len(), 1);
+
+        // A single-hash `PoolRemove` must reserve proportional reply bytes (not `CALL_BYTES`) and
+        // succeed immediately while only `GATED_SLICE_INITIAL_BYTES` is free.
+        let removed = lanes
+            .client
+            .call(PoolRemoveRequest {
+                at: Some(genesis),
+                momentary: Vec::new(),
+                invalid: vec![submitted.hash],
+            })
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].hash, submitted.hash);
+
+        // An `AuxGet` larger than `GATED_SLICE_INITIAL_BYTES` (`384 KiB`) must wait cleanly when
+        // escalating to `GATED_SLICE_MEDIUM_BYTES` (`4 MiB`), then succeed once `held` releases.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let aux_client = lanes.client.clone();
+        let aux_key = big_aux_key.clone();
+        let caller = std::thread::spawn(move || {
+            let reply = aux_client.call(AuxGetRequest { key: aux_key }).unwrap();
+            done_tx.send(reply).unwrap();
+        });
+        let _ = done_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
+        drop(held);
+        let fetched = done_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(fetched.len(), ESCALATING_AUX_BYTES);
+        caller.join().unwrap();
+
+        assert_eq!(lanes.fatal_count(), 0);
+
+        lanes.finish();
+        drop(services);
         node.shutdown().await;
     }
 

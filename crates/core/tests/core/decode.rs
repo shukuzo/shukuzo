@@ -969,7 +969,7 @@ fn admission_refusal_names_the_refused_request() {
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     let DecodeError::InsufficientMemory { requested } = error else { panic!("{error:?}") };
     assert!(requested > 1);
-    assert_eq!(*sizes.lock().unwrap(), [0, requested, 0]);
+    assert_eq!(*sizes.lock().unwrap(), [requested]);
     assert_eq!(charge.bytes(), 0);
 }
 

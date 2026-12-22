@@ -1,3 +1,5 @@
+use shukuzo_workers::budget::{MemoryPlan, Term};
+
 use crate::cli::logging;
 
 pub(crate) fn peers(count: usize) -> String {
@@ -17,6 +19,23 @@ pub(crate) fn speed(value: Option<f64>) -> String {
         Some(value) => format!(", {} blocks/s", rate(value)),
         None => String::new(),
     }
+}
+
+fn bytes(count: usize) -> String {
+    logging::size(crate::cast::widen_usize_to_u64(count))
+}
+
+fn terms(terms: &[Term]) -> String {
+    let mut text = String::new();
+    for term in terms {
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(term.name);
+        text.push(' ');
+        text.push_str(&bytes(term.bytes));
+    }
+    text
 }
 
 fn destination(block: u32) -> String {
@@ -152,8 +171,8 @@ pub enum Serving<'text> {
         pool: u64,
         workers: usize,
     },
-    /// Non-Linux platforms do not enforce the kernel query-memory account.
-    QueryMemoryUnbounded,
+    /// The memory the host has and every owner's part of it.
+    MemoryPlan(&'text MemoryPlan),
     Prometheus {
         addresses: &'text str,
     },
@@ -201,9 +220,18 @@ impl Serving<'_> {
                 logging::size(*image),
                 logging::size(*pool),
             ),
-            Self::QueryMemoryUnbounded => tracing::info!(
+            Self::MemoryPlan(plan) => tracing::info!(
                 target: "shukuzo::serve",
-                "Query memory is not bounded on this platform",
+                "Memory plan: {} from {}, {}, {} {}, query memory {}, of which requests may hold {}, call results {} and store reads {}",
+                bytes(plan.available),
+                plan.source,
+                terms(&plan.node),
+                logging::counted(u64::from(plan.connections), "connection"),
+                bytes(plan.socket_bytes()),
+                bytes(plan.query_memory),
+                bytes(plan.serving.working),
+                bytes(plan.serving.call_memo),
+                bytes(plan.serving.read_cache),
             ),
             Self::Prometheus { addresses } => {
                 tracing::info!(target: "shukuzo::serve", "Running Prometheus server: addr={addresses}")

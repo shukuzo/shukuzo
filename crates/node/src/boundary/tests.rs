@@ -894,3 +894,127 @@ fn state_get_batch_routes_on_fast_lane_and_checkout_hands_off_fifo() {
         handle.join().unwrap();
     }
 }
+
+/// Descriptor count exceeding `cmsg_space!(ScmRights(1))` on both 64-bit Linux (32 B = 4 FDs
+/// max) and macOS (20 B = 2 FDs max), forcing real kernel `MSG_CTRUNC`.
+const OVERFLOW_DESCRIPTOR_COUNT: usize = 6;
+const OVERFLOW_SCM_RIGHTS_SPACE: usize = rustix::cmsg_space!(ScmRights(OVERFLOW_DESCRIPTOR_COUNT));
+
+/// Sends `OVERFLOW_DESCRIPTOR_COUNT` descriptors in one message so the 1-descriptor receiver trips
+/// real kernel `MSG_CTRUNC` while still delivering the 1-byte marker.
+fn send_overflow_descriptors(socket: &UnixStream, fd: std::os::fd::BorrowedFd<'_>) {
+    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
+    let mut space = [core::mem::MaybeUninit::uninit(); OVERFLOW_SCM_RIGHTS_SPACE];
+    let rights = [fd; OVERFLOW_DESCRIPTOR_COUNT];
+    let sent = rustix::io::retry_on_intr(|| {
+        let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(rustix::net::SendAncillaryMessage::ScmRights(&rights)));
+        rustix::net::sendmsg(
+            socket,
+            &[std::io::IoSlice::new(&[0_u8])],
+            &mut control,
+            rustix::net::SendFlags::empty(),
+        )
+    })
+    .unwrap();
+    assert_eq!(sent, 1);
+}
+
+#[test]
+fn descriptor_exhaustion_ctrunc_fails_per_call_without_killing_lanes() {
+    let (fast_c, _fast_s) = UnixStream::pair().unwrap();
+    let (ctrl_c, ctrl_s) = UnixStream::pair().unwrap();
+    let (flight_c, flight_s) = UnixStream::pair().unwrap();
+    let fatal_count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&fatal_count);
+    let on_fatal: OnFatal = Arc::new(move |_error| {
+        let _ = seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let pool = Arc::new(
+        BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], vec![flight_c], on_fatal).unwrap(),
+    );
+    let client = BoundaryClient::new(pool);
+
+    // Control lane: StateForm hits MSG_CTRUNC on call 1, recovers without on_fatal, succeeds on call 2.
+    let ctrl_thread = thread::spawn(move || {
+        let socket = Arc::new(ctrl_s);
+        let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
+        let mut charge = call_charge();
+        let Some(Request::StateForm(_)) = boundary::read_request(&socket, &mut charge).unwrap()
+        else {
+            panic!("expected first StateForm");
+        };
+        frames.reply(Ok::<_, &WireError>(&())).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        send_overflow_descriptors(&socket, file.as_fd());
+
+        let mut charge = call_charge();
+        let Some(Request::StateForm(_)) = boundary::read_request(&socket, &mut charge).unwrap()
+        else {
+            panic!("expected second StateForm");
+        };
+        let mut ok_file = tempfile::tempfile().unwrap();
+        ok_file.write_all(b"ok-form").unwrap();
+        frames.reply_with_fd(Ok::<_, &WireError>(&()), Some(ok_file.as_fd())).unwrap();
+    });
+
+    // Flight lane: FlightExec hits MSG_CTRUNC on Reply 1, cancels cleanly, drains Reply 2, and reuses socket.
+    let flight_thread = thread::spawn(move || {
+        let socket = Arc::new(flight_s);
+        let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
+        let mut charge = call_charge();
+        let Some(Request::FlightExec(_)) = boundary::read_request(&socket, &mut charge).unwrap()
+        else {
+            panic!("expected first FlightExec");
+        };
+        let reply = FlightExecReply { head: (1, sp_core::H256::repeat_byte(0x11)) };
+        reply.encode_to(&mut frames);
+        frames.finish_streamed::<WireError>(Ok(())).unwrap();
+        let (worker, _worker_peer) = UnixStream::pair().unwrap();
+        send_overflow_descriptors(&socket, worker.as_fd());
+
+        let mut cancel_bytes = [0_u8; 4];
+        (&*socket).read_exact(&mut cancel_bytes).unwrap();
+        assert_eq!(cancel_bytes, boundary::FLIGHT_CANCEL_PREFIX);
+        boundary::reply_flight_ending(
+            &mut frames,
+            &FlightEnding { exit: FlightExit::Stopped, refusal: None },
+        )
+        .unwrap();
+
+        let mut charge = call_charge();
+        let Some(Request::FlightExec(_)) = boundary::read_request(&socket, &mut charge).unwrap()
+        else {
+            panic!("expected second FlightExec after CTRUNC drain");
+        };
+        boundary::reply_flight_open(&mut frames, Err(&WireError::EmptyPublication)).unwrap();
+        let mut eof_charge = call_charge();
+        assert!(boundary::read_request(&socket, &mut eof_charge).unwrap().is_none());
+    });
+
+    let err_form = client.state_form(&[0x11; 32]).unwrap_err();
+    assert!(matches!(err_form, BoundaryError::Frame(FrameError::Io(_))));
+    assert_eq!(fatal_count.load(Ordering::SeqCst), 0);
+
+    let recovered_fd = client.state_form(&[0x22; 32]).unwrap();
+    let mut recovered = std::fs::File::from(recovered_fd);
+    let _ = std::io::Seek::seek(&mut recovered, std::io::SeekFrom::Start(0)).unwrap();
+    let mut content = Vec::new();
+    let _ = recovered.read_to_end(&mut content).unwrap();
+    assert_eq!(content, b"ok-form");
+    assert_eq!(fatal_count.load(Ordering::SeqCst), 0);
+
+    let err_flight =
+        client.open_flight(&FlightExecRequest { head: None }).unwrap().admitted().unwrap_err();
+    assert!(matches!(err_flight, BoundaryError::Frame(FrameError::Io(_))));
+    assert_eq!(fatal_count.load(Ordering::SeqCst), 0);
+
+    let next_flight =
+        client.open_flight(&FlightExecRequest { head: None }).unwrap().admitted().unwrap_err();
+    assert!(matches!(next_flight, BoundaryError::Remote(WireError::EmptyPublication)));
+    assert_eq!(fatal_count.load(Ordering::SeqCst), 0);
+
+    drop(client);
+    ctrl_thread.join().unwrap();
+    flight_thread.join().unwrap();
+}

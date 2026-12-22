@@ -1,9 +1,11 @@
 //! Canonical Finney fee samples from the selected native ancestry.
+use core::fmt;
+
 use ethereum::BlockV3;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{Extensions, RpcModule};
-use serde::de::Error as _;
+use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeSeq as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shukuzo_core::block::Header;
@@ -16,6 +18,7 @@ use crate::rpc::eth::{EthError, stored};
 use crate::rpc::{RpcError, RuntimeCalls};
 
 const MAX_BLOCKS: u32 = 1024;
+const MAX_REWARD_PERCENTILES: usize = 100;
 const PRIORITY_BLOCKS: u32 = 20;
 const PRIORITY_PERCENTILE: f64 = 60.0;
 const PERCENT: u64 = 100;
@@ -31,8 +34,46 @@ struct Request {
     block_count: u32,
     #[serde(alias = "newestBlock")]
     newest_block: BlockNumberOrHash,
-    #[serde(alias = "rewardPercentiles")]
+    #[serde(alias = "rewardPercentiles", default, deserialize_with = "optional_percentiles")]
     reward_percentiles: Option<Vec<f64>>,
+}
+
+struct BoundedPercentiles(Vec<f64>);
+
+impl<'de> Deserialize<'de> for BoundedPercentiles {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(PercentilesVisitor).map(Self)
+    }
+}
+
+struct PercentilesVisitor;
+
+impl<'de> Visitor<'de> for PercentilesVisitor {
+    type Value = Vec<f64>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a sequence of at most 100 reward percentiles")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+        let mut points = Vec::new();
+        // Bound: reads at most `MAX_REWARD_PERCENTILES` elements before rejecting.
+        while points.len() < MAX_REWARD_PERCENTILES {
+            let Some(point) = seq.next_element::<f64>()? else { return Ok(points) };
+            points.push(point);
+        }
+        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(S::Error::custom("reward percentiles exceed 100 entries"));
+        }
+        Ok(points)
+    }
+}
+
+fn optional_percentiles<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<f64>>, D::Error> {
+    Option::<BoundedPercentiles>::deserialize(deserializer)
+        .map(|points| points.map(|BoundedPercentiles(points)| points))
 }
 
 #[derive(Deserialize)]
@@ -110,11 +151,12 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
     let _ = module.register_async_method("eth_feeHistory", async |params, calls, ext| {
         let request: Request = crate::rpc::parameters(&params, |seq| {
             let Bounded(block_count) = seq.next().map_err(Box::new)?;
-            Ok(Request {
-                block_count,
-                newest_block: seq.next().map_err(Box::new)?,
-                reward_percentiles: seq.optional_next().map_err(Box::new)?,
-            })
+            let newest_block = seq.next().map_err(Box::new)?;
+            let reward_percentiles = seq
+                .optional_next::<BoundedPercentiles>()
+                .map_err(Box::new)?
+                .map(|BoundedPercentiles(points)| points);
+            Ok(Request { block_count, newest_block, reward_percentiles })
         })?;
         if request.reward_percentiles.as_deref().is_some_and(|points| {
             points.iter().any(|point| !(0.0_f64..=100.0_f64).contains(point))

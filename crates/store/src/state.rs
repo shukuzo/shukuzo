@@ -822,6 +822,83 @@ pub(crate) struct TrieRows<'state> {
     held: Option<&'state parking_lot::Mutex<Charge>>,
 }
 
+struct ChargedSource<'state> {
+    state: &'state FlatStorage,
+    held: &'state parking_lot::Mutex<Charge>,
+}
+
+impl crate::nodes::head::Source for ChargedSource<'_> {
+    type Rows<'source>
+        = TrieRows<'source>
+    where
+        Self: 'source;
+
+    fn rows<'source>(&'source self, child: Option<&'source ChildInfo>) -> Self::Rows<'source> {
+        TrieRows { state: self.state, child, held: Some(self.held) }
+    }
+}
+
+/// Captures one target upper-trie node while streaming folded nodes directly into `SharedCache`
+/// without materializing an unbounded intermediate `MemoryDB`.
+struct NodeCapture<'cache> {
+    target: H256,
+    found: Option<Vec<u8>>,
+    cache: Option<&'cache SharedCache>,
+}
+
+impl hash_db::AsHashDB<BlakeTwo256, Vec<u8>> for NodeCapture<'_> {
+    fn as_hash_db(&self) -> &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> {
+        self
+    }
+
+    fn as_hash_db_mut(&mut self) -> &mut dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> {
+        self
+    }
+}
+
+impl hash_db::HashDB<BlakeTwo256, Vec<u8>> for NodeCapture<'_> {
+    fn get(&self, _key: &H256, _prefix: Prefix<'_>) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn contains(&self, _key: &H256, _prefix: Prefix<'_>) -> bool {
+        false
+    }
+
+    fn insert(&mut self, prefix: Prefix<'_>, value: &[u8]) -> H256 {
+        let hash = <BlakeTwo256 as sp_runtime::traits::Hash>::hash(value);
+        self.emplace(hash, prefix, Vec::from(value));
+        hash
+    }
+
+    fn emplace(&mut self, key: H256, _prefix: Prefix<'_>, value: Vec<u8>) {
+        if self.found.is_none() && key == self.target {
+            self.found = Some(value.clone());
+        }
+        if let Some(cache) = self.cache {
+            cache.insert(&key, value);
+        }
+    }
+
+    fn remove(&mut self, _key: &H256, _prefix: Prefix<'_>) {}
+}
+
+fn visit_historical_row(
+    workspace: &mut Option<Charge>,
+    pass: &mut crate::import::Pass,
+    lengths: &mut (usize, usize),
+    key: usize,
+    value: usize,
+) -> Result<(), StoreError> {
+    let Some(workspace) = workspace else { return Ok(()) };
+    pass.row(workspace, key + value + 1)?;
+    if key > lengths.0 || value > lengths.1 {
+        *lengths = (lengths.0.max(key), lengths.1.max(value));
+        workspace.resize(crate::verify::trie_workspace(lengths.0, lengths.1, usize::MAX)?)?;
+    }
+    Ok(())
+}
+
 impl crate::nodes::head::Rows for TrieRows<'_> {
     fn admit(&self, bytes: usize) -> Result<(), StoreError> {
         if let Some(held) = self.held {
@@ -1086,7 +1163,8 @@ impl FlatStorage {
         }
     }
 
-    /// The SDK may pass a child keyspace in a main prefix. A charged read always names its trie.
+    /// The SDK may pass a child keyspace in a main prefix; both uncharged and charged reads resolve
+    /// main and keyspaced child tries.
     fn lookup_node(
         &self,
         child: Option<&ChildInfo>,
@@ -1095,22 +1173,29 @@ impl FlatStorage {
         mut charge: Option<&mut Charge>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(head) = self.head() {
-            let trie = match child {
-                Some(child) => {
+            match (child, charge) {
+                (None, None) => return head.node(self, hash, prefix),
+                (None, Some(charge)) => {
+                    let held = parking_lot::Mutex::new(charge.split(0));
+                    let source = ChargedSource { state: self, held: &held };
+                    let node = head.node(&source, hash, prefix)?;
+                    charge.absorb(held.into_inner());
+                    return Ok(node);
+                }
+                (Some(child), charge) => {
                     let Some(trie) = head.children.get(child.storage_key()) else {
                         return Ok(None);
                     };
-                    trie
+                    let Some(charge) = charge else {
+                        return trie.node(hash, prefix, &self.rows(Some(child)));
+                    };
+                    let held = parking_lot::Mutex::new(charge.split(0));
+                    let rows = TrieRows { state: self, child: Some(child), held: Some(&held) };
+                    let node = trie.node(hash, prefix, &rows)?;
+                    charge.absorb(held.into_inner());
+                    return Ok(node);
                 }
-                None if charge.is_none() => return head.node(self, hash, prefix),
-                None => &head.main,
-            };
-            let Some(charge) = charge else { return trie.node(hash, prefix, &self.rows(child)) };
-            let held = parking_lot::Mutex::new(charge.split(0));
-            let rows = TrieRows { state: self, child, held: Some(&held) };
-            let node = trie.node(hash, prefix, &rows)?;
-            charge.absorb(held.into_inner());
-            return Ok(node);
+            }
         }
         let cached = match &mut charge {
             Some(charge) => self.cache.read(hash, charge)?,
@@ -1120,28 +1205,21 @@ impl FlatStorage {
             return Ok(cached);
         }
         let mut workspace = charge.as_mut().map(|charge| charge.split(0));
+        let mut pass = crate::import::Pass::default();
+        let mut lengths = (0_usize, 0_usize);
         let mut uncharged = Charge::default();
         let charge = charge.unwrap_or(&mut uncharged);
-        let mut pass = crate::import::Pass::default();
-        let mut lengths = (0, 0);
-        let result = self.historical_node(child, hash, prefix, charge, &mut |key, value| {
-            let Some(workspace) = &mut workspace else { return Ok(()) };
-            pass.row(workspace, key + value + 1)?;
-            if key > lengths.0 || value > lengths.1 {
-                lengths = (lengths.0.max(key), lengths.1.max(value));
-                workspace.resize(crate::verify::trie_workspace(
-                    lengths.0,
-                    lengths.1,
-                    usize::MAX,
-                )?)?;
-            }
-            Ok(())
+        let mut result = self.historical_node(child, hash, prefix, charge, &mut |key, value| {
+            visit_historical_row(&mut workspace, &mut pass, &mut lengths, key, value)
         })?;
+        if result.is_none() && child.is_none() {
+            result = self.keyspaced_node(hash, prefix, &mut |key, value| {
+                visit_historical_row(&mut workspace, &mut pass, &mut lengths, key, value)
+            })?;
+        }
         if let Some(workspace) = workspace {
             // The rebuild workspace includes the returned encoded node until it is sent.
             charge.absorb(workspace);
-        } else if result.is_none() && child.is_none() {
-            return self.keyspaced_node(hash, prefix);
         }
         Ok(result)
     }
@@ -1235,24 +1313,39 @@ impl FlatStorage {
         // reason: only prefixes shorter than an entry id, outside the child prefix, name nodes
         // above the elements.
         if let Key::Short(_) = entry {
-            if charge.budget().is_some() {
-                let count = merkle.elements().len();
-                charge.grow(
-                    crate::verify::retained(merkle.elements())?
-                        + crate::verify::trie_workspace(32, 0, count)?
-                        + count * 2 * size_of::<(H256, Vec<u8>, i32)>(),
-                )?;
+            let mut fold_charge = charge.split(0);
+            if fold_charge.budget().is_some() {
+                let max_key = merkle
+                    .elements()
+                    .iter()
+                    .map(|item| item.key().len())
+                    .fold(H256::len_bytes(), usize::max);
+                let max_inline = merkle
+                    .elements()
+                    .iter()
+                    .filter_map(|item| match item {
+                        Element::Short { key: _, hashed: false, value } => Some(value.len()),
+                        Element::Short { key: _, hashed: true, value: _ }
+                        | Element::Prefix { id: _, node: _ }
+                        | Element::ChildRoots { node: _ } => None,
+                    })
+                    .fold(0, usize::max);
+                fold_charge.grow(crate::verify::trie_workspace(
+                    max_key,
+                    max_inline,
+                    merkle.elements().len(),
+                )?)?;
             }
-            let nodes = crate::nodes::materialize(merkle, *self.cache.hasher(), charge)?;
-            let value = if let Some(bytes) = crate::nodes::get(&nodes, hash) {
-                charge.grow(bytes.len())?;
-                Some(Vec::from(bytes))
-            } else {
-                None
+            let mut capture = NodeCapture {
+                target: *hash,
+                found: None,
+                cache: if self.cache.enabled() { Some(&self.cache) } else { None },
             };
-            self.cache.consolidate(nodes, charge)?;
-            if value.is_some() {
-                return Ok(value);
+            let _ = crate::verify::fold(merkle, Some(&mut capture), &fold_charge)?;
+            drop(fold_charge);
+            if let Some(bytes) = capture.found {
+                charge.grow(bytes.len())?;
+                return Ok(Some(bytes));
             }
         }
         if let Some(
@@ -1289,10 +1382,11 @@ impl FlatStorage {
 
     /// The node at `hash` and `prefix` in the child trie of whichever SDK keyspace begins
     /// `prefix`, among the children of the finalized state.
-    fn keyspaced_node(
+    fn keyspaced_node<F: FnMut(usize, usize) -> Result<(), StoreError>>(
         &self,
         hash: &H256,
         prefix: &Prefix<'_>,
+        visit: &mut F,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         // reason: the historical reader is forward-only. Each possible SDK keyspace is
         // resolved at this captured block, including children since deleted from the head.
@@ -1310,7 +1404,7 @@ impl FlatStorage {
                 continue;
             }
             if let Some(value) =
-                self.rebuilt(Some(&child), hash, &(relative, prefix.1), 0, &mut |_, _| Ok(()))?
+                self.rebuilt(Some(&child), hash, &(relative, prefix.1), 0, visit)?
             {
                 return Ok(Some(value));
             }

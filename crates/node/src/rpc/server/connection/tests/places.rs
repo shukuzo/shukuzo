@@ -40,8 +40,8 @@ impl Listener {
         socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let listener = socket.listen(8).unwrap();
         let address = listener.local_addr().unwrap();
-        let endpoint =
-            tests::endpoint(address.port(), Sockets::new(limit, crate::sockets::FIRST_REQUEST));
+        let endpoint = tests::endpoint(address.port());
+        let shared = tests::shared_with(Sockets::shared(limit, crate::sockets::FIRST_REQUEST));
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let methods = Arc::new(Methods::from(module));
@@ -52,22 +52,12 @@ impl Listener {
         let accepting = tokio::spawn(crate::rpc::server::accept(
             listener.into_std().unwrap(),
             Arc::clone(&endpoint),
+            Arc::clone(&shared),
             Arc::downgrade(&methods),
             Arc::from([worker]),
-            None,
             stopping,
         ));
-        Self {
-            address,
-            endpoint,
-            shared: tests::shared(),
-            methods,
-            open,
-            limit,
-            stop,
-            receiver,
-            accepting,
-        }
+        Self { address, endpoint, shared, methods, open, limit, stop, receiver, accepting }
     }
 
     async fn connect(&self) -> TcpStream {
@@ -93,7 +83,7 @@ impl Listener {
             methods: accepted.methods,
             peer: accepted.peer,
             stop: self.stop.subscribe(),
-            parking: crate::rpc::server::idle::Parking::default(),
+            parking: crate::sockets::idle::Parking::default(),
             socket: accepted.socket,
             open: accepted.open,
         }
@@ -122,9 +112,9 @@ impl Listener {
         let _ = self.stop.send_replace(true);
         wait::completed("the listener stops", self.accepting).await.unwrap().unwrap();
         assert_eq!(self.open.load(Ordering::Relaxed), 0);
-        assert_eq!(self.endpoint.sockets.permits().available_permits(), self.limit);
-        assert!(!self.endpoint.idle.close_oldest(&self.address.ip()));
-        assert!(self.endpoint.sockets.admit().is_some());
+        assert_eq!(self.shared.sockets.permits().available_permits(), self.limit);
+        assert!(!self.shared.sockets.idle().close_oldest(&self.address.ip()));
+        assert!(self.shared.sockets.admit().is_some());
     }
 }
 
@@ -141,9 +131,13 @@ async fn echo(client: &mut TcpStream, mut serving: Pin<&mut impl Future<Output =
 }
 
 async fn eof(client: &mut TcpStream) {
-    assert_eq!(
-        wait::completed("the idle connection closes", client.read(&mut [0])).await.unwrap(),
-        0
+    let result = wait::completed("the idle connection closes", client.read(&mut [0])).await;
+    assert!(
+        matches!(result, Ok(0))
+            || result
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+        "expected closed or reset idle socket, got {result:?}"
     );
 }
 
@@ -188,8 +182,21 @@ async fn observed_http_input_keeps_its_place_while_waiting_for_credit() {
     let mut serving_idle = core::pin::pin!(listener.next().await.serve());
     echo(&mut idle, serving_idle.as_mut(), 2).await;
 
-    let input = Arc::clone(&listener.shared.input);
-    let held = input.charge(input.limit()).unwrap();
+    let input = Arc::clone(&listener.shared.budget);
+    let mut held = Vec::new();
+    let large = input.limit().saturating_sub(shukuzo_workers::budget::SMALL_RESERVE_BYTES);
+    if large > 0 {
+        held.push(input.charge(large).unwrap());
+    }
+    while let Ok(chunk) =
+        input.charge(crate::rpc::server::SMALL_CREDIT_BYTES.min(input.remaining()))
+    {
+        if chunk.bytes() == 0 {
+            break;
+        }
+        held.push(chunk);
+    }
+    assert_eq!(input.remaining(), 0);
     active.write_all(&tests::request(3)).await.unwrap();
     wait::completed(
         "the next request is waiting for input credit",
@@ -279,7 +286,7 @@ async fn replacement_waits_until_the_old_stream_and_its_places_have_closed() {
     let mut stop = listener.stop.subscribe();
     let addr = listener.address.ip();
     {
-        let admitted = listener.endpoint.replace(&addr, &mut stop);
+        let admitted = listener.shared.replace(&addr, &mut stop);
         let mut admitted = core::pin::pin!(admitted);
         assert!(futures::poll!(admitted.as_mut()).is_pending());
         assert!(
@@ -287,13 +294,13 @@ async fn replacement_waits_until_the_old_stream_and_its_places_have_closed() {
                 .try_read(&mut [0])
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
         );
-        assert!(listener.endpoint.sockets.admit().is_none());
+        assert!(listener.shared.sockets.admit().is_none());
         assert_eq!(listener.open.load(Ordering::Relaxed), 1);
 
         wait::completed("the selected connection closes", serving).await;
         eof(&mut client).await;
         let place = wait::completed("the place is available after close", admitted).await.unwrap();
-        assert!(listener.endpoint.sockets.admit().is_none());
+        assert!(listener.shared.sockets.admit().is_none());
         assert_eq!(listener.open.load(Ordering::Relaxed), 0);
         drop(place);
     }
@@ -313,7 +320,7 @@ async fn cancelled_idle_connections_free_capacity() {
     let mut stop = listener.stop.subscribe();
     let addr = listener.address.ip();
     {
-        let admitted = listener.endpoint.replace(&addr, &mut stop);
+        let admitted = listener.shared.replace(&addr, &mut stop);
         let mut admitted = core::pin::pin!(admitted);
         assert!(futures::poll!(admitted.as_mut()).is_pending());
         assert_eq!(listener.open.load(Ordering::Relaxed), 2);
@@ -342,7 +349,7 @@ async fn stopping_during_replacement_releases_every_place() {
     let mut stop = listener.stop.subscribe();
     let addr = listener.address.ip();
     {
-        let admitted = listener.endpoint.replace(&addr, &mut stop);
+        let admitted = listener.shared.replace(&addr, &mut stop);
         let mut admitted = core::pin::pin!(admitted);
         assert!(futures::poll!(admitted.as_mut()).is_pending());
         let _ = listener.stop.send_replace(true);
@@ -402,7 +409,7 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
     let mut stop = listener.stop.subscribe();
     let addr = listener.address.ip();
     {
-        let admitted = listener.endpoint.replace(&addr, &mut stop);
+        let admitted = listener.shared.replace(&addr, &mut stop);
         let mut admitted = core::pin::pin!(admitted);
         assert!(futures::poll!(admitted.as_mut()).is_pending());
         wait::completed("the chosen connection closes", serving).await;
@@ -439,21 +446,21 @@ async fn a_freed_place_admits_an_arrival_from_the_same_address() {
         let mut serving = Box::pin(listener.next().await.serve());
         echo(&mut client, serving.as_mut(), 1).await;
 
-        let endpoint = Arc::clone(&listener.endpoint);
+        let shared = Arc::clone(&listener.shared);
         let address = listener.address.ip();
         // Probe the kernel directly during the wake, before Tokio can update readiness.
         let probe = client.into_std().unwrap();
         let mut client = TcpStream::from_std(probe.try_clone().unwrap()).unwrap();
         let check = move || {
-            assert!(!endpoint.idle.close_oldest(&address));
+            assert!(!shared.sockets.idle().close_oldest(&address));
             assert_eq!(probe.peek(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
             assert!(
-                endpoint.sockets.admit().is_some(),
+                shared.sockets.admit().is_some(),
                 "the freed place refused an arrival from the same address"
             );
         };
-        let endpoint = Arc::clone(&listener.endpoint);
-        let mut freed = Box::pin(async move { endpoint.sockets.freed().await });
+        let shared = Arc::clone(&listener.shared);
+        let mut freed = Box::pin(async move { shared.sockets.freed().await });
         let observed = Arc::new(AtRelease { waiting: Mutex::new(None), check });
         let waker = Waker::from(Arc::clone(&observed));
         assert!(freed.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
@@ -461,11 +468,32 @@ async fn a_freed_place_admits_an_arrival_from_the_same_address() {
         if cancel {
             drop(serving);
         } else {
-            assert!(listener.endpoint.idle.close_oldest(&address));
+            assert!(listener.shared.sockets.idle().close_oldest(&address));
             wait::completed("the connection releases its place", serving).await;
         }
         assert!(observed.waiting.lock().take().is_none(), "release did not wake the waiter");
         eof(&mut client).await;
         listener.stop().await;
     }
+}
+
+#[tokio::test]
+async fn shared_sockets_evicts_idle_http_connection_for_other_listeners() {
+    let mut listener = Listener::new(1);
+    let mut client = listener.connect().await;
+    let mut serving = core::pin::pin!(listener.next().await.serve());
+    echo(&mut client, serving.as_mut(), 1).await;
+
+    let address = listener.address.ip();
+    assert!(listener.shared.sockets.admit().is_none());
+    let shared_sockets = Arc::clone(&listener.shared.sockets);
+    let mut flight_accept = core::pin::pin!(shared_sockets.admit_or_replace(&address));
+    assert!(futures::poll!(flight_accept.as_mut()).is_pending());
+    wait::completed("the idle HTTP connection closes for the shared listener", serving).await;
+    eof(&mut client).await;
+    let place = wait::completed("the shared listener acquires the evicted place", flight_accept)
+        .await
+        .unwrap();
+    drop(place);
+    listener.stop().await;
 }

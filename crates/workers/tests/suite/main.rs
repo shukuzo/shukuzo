@@ -280,6 +280,8 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     let (next, next_pid, second) = take(&pool, 2).await;
     assert_ne!(first, second);
     finish(busy).await;
+    linux::wait_reaped(&[first]).await;
+    tokio::task::yield_now().await;
     // Saturate the 1 GiB pool so held Requests keep their call-cost share until dropped.
     let mut saturated = vec![(next, next_pid)];
     saturate(&pool, &mut saturated).await;
@@ -296,6 +298,7 @@ async fn calls(pool: Pool<u8>, mode: &str) {
         killed_pids.push(pid);
     }
     linux::wait_reaped(&killed_pids).await;
+    tokio::task::yield_now().await;
     saturate(&pool, &mut saturated).await;
     for (_, released) in &mut held_requests {
         assert!(matches!(released.try_recv(), Err(TryRecvError::Empty)));
@@ -397,6 +400,45 @@ fn check_per_core_saturation() {
 }
 
 #[cfg(target_os = "linux")]
+fn check_zygote_reload_failure_retries() {
+    let (pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
+    let mut output = Vec::new();
+    let mut failures_left = 2_u32;
+    let load_with_transient_error = move |key: &u8| {
+        if *key == 2 && failures_left > 0 {
+            failures_left -= 1;
+            return Err(io::Error::other("simulated reload failure"));
+        }
+        declaration(key)
+    };
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let driver = async {
+            let (first, _, parent1) = take(&pool, 1).await;
+            finish(first).await;
+            pool.finalized(2);
+            let (second, _, parent2) =
+                tokio::time::timeout(core::time::Duration::from_secs(15), take(&pool, 2))
+                    .await
+                    .expect("zygote reload must retry past transient errors");
+            assert_ne!(parent1, parent2);
+            finish(second).await;
+            drop(pool);
+        };
+        let (outcome, ()) = tokio::join!(
+            run_supervisor(supervisor, load_with_transient_error, &mut output),
+            driver
+        );
+        let generations = outcome.unwrap();
+        assert_eq!(generations.len(), 2);
+    });
+    let report = String::from_utf8(output).unwrap();
+    assert!(
+        report.contains("query zygote reload failed") && report.contains("retrying in"),
+        "expected reload retry log: {report}"
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     #[expect(
         clippy::disallowed_methods,
@@ -420,6 +462,7 @@ fn main() {
         serve::run();
         check_minimum_budget();
         check_per_core_saturation();
+        check_zygote_reload_failure_retries();
         linux::node_death();
         linux::pre_fork_burst();
         linux::check_clean_reuse();

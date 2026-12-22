@@ -16,12 +16,12 @@ rustix = { workspace = true, features = ["event", "fs", "mm", "net", "param", "p
 shukuzo-allocator.workspace = true
 shukuzo-wasm-form.workspace = true
 signal-hook.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 shukuzo-allocator = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [[test]]
 name = "suite"

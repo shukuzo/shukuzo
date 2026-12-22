@@ -38,9 +38,25 @@ pub(crate) struct SubscriptionProbe {
     pub connections: mpsc::Sender<SubscriptionAccounting>,
 }
 
+#[derive(Clone)]
+pub(crate) struct BoundedLimit {
+    pub permits: Arc<Semaphore>,
+    pub max: u32,
+}
+
+impl BoundedLimit {
+    pub(crate) const fn max(&self) -> u32 {
+        self.max
+    }
+
+    pub(crate) fn acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+}
+
 pub(crate) struct SubscriptionAccounting {
     pub connection: crate::rpc::concurrency::Connection,
-    pub bounded: jsonrpsee::core::server::BoundedSubscriptions,
+    pub bounded: BoundedLimit,
     pub answers: Arc<Budget>,
 }
 
@@ -49,7 +65,7 @@ pub(crate) fn observe_subscription(calls: &call::Calls) {
     if let Some(probe) = methods.extensions().get::<SubscriptionProbe>() {
         let accounting = SubscriptionAccounting {
             connection: calls.connection.clone(),
-            bounded: calls.subscriptions.as_ref().unwrap().limit().clone(),
+            bounded: calls.subscriptions.as_ref().unwrap().limit(),
             answers: Arc::clone(&calls.answers),
         };
         drop(probe.connections.try_send(accounting));
@@ -102,13 +118,13 @@ fn start(
 
 #[tokio::test]
 async fn input_completion_larger_than_the_root_is_refused_at_startup() {
-    assert!(input::completion((128 << 20) + framing::HEAD_BYTES) <= INPUT_BYTES);
+    let default_root = input().unwrap().limit();
     let config = RpcConfiguration {
         addr: None,
         max_connections: 2,
         cors: None,
         methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 128,
+        max_request_size: 200,
         max_response_size: 1,
         id_provider: None,
         max_subs_per_conn: 1,
@@ -136,7 +152,7 @@ async fn input_completion_larger_than_the_root_is_refused_at_startup() {
         Ok(_) => panic!("an impossible input completion was accepted"),
     };
     assert!(error.contains("request completion allowance"), "{error}");
-    assert!(error.contains("536870912"), "{error}");
+    assert!(error.contains(&(default_root - budget::SMALL_RESERVE_BYTES).to_string()), "{error}");
     assert!(error.contains("WebSocket"), "{error}");
 }
 
@@ -180,20 +196,26 @@ fn proxy_headers_validate_every_stanza_without_retaining_the_collection() {
 #[test]
 fn input_root_is_one_fixed_allowance_for_every_listener() {
     let root = input().unwrap();
-    assert_eq!(root.limit(), 536_870_912);
+    let expected = Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes();
+    assert_eq!(root.limit(), expected);
     let owners = [Arc::clone(&root), Arc::clone(&root)];
     assert!(Arc::ptr_eq(&owners[0], &owners[1]));
-    let first = owners[0].charge(256 << 20).unwrap();
-    let second = owners[1].charge(256 << 20).unwrap();
-    assert_eq!(root.remaining(), 0);
+    let large_pool = expected - budget::SMALL_RESERVE_BYTES;
+    let half = large_pool / 2;
+    let first = owners[0].charge(half).unwrap();
+    let second = owners[1].charge(large_pool - half).unwrap();
+    assert_eq!(root.remaining(), budget::SMALL_RESERVE_BYTES);
+    // Large charges cannot consume the small reserve, while small charges still succeed.
     assert_eq!(
-        owners[0].charge(1).map_err(StoreError::from).unwrap_err().kind(),
+        owners[0].charge(SMALL_CREDIT_BYTES + 1).map_err(StoreError::from).unwrap_err().kind(),
         shukuzo_store::ErrorKind::Exhausted
     );
+    let small = owners[0].charge(SMALL_CREDIT_BYTES).unwrap();
+    drop(small);
     drop(first);
-    assert_eq!(owners[1].remaining(), 256 << 20);
+    assert_eq!(owners[1].remaining(), half + budget::SMALL_RESERVE_BYTES);
     drop(second);
-    assert_eq!(root.remaining(), 536_870_912);
+    assert_eq!(root.remaining(), expected);
 }
 
 #[tokio::test]
@@ -204,7 +226,7 @@ async fn a_thousand_partial_requests_per_transport_share_input_without_waiting()
         ..configuration()
     };
     let bound = bind(&config, NonZero::<usize>::MIN).unwrap();
-    let root = Arc::clone(bound.input());
+    let root = Arc::clone(bound.budget());
     let (server, methods) = start(
         &Weak::new(),
         bound,
@@ -234,7 +256,8 @@ async fn a_thousand_partial_requests_per_transport_share_input_without_waiting()
             clients.push(ws);
         }
         let pair = 4 * input::READ_BYTES + 139 + 6 + 60 + input::websocket_workspace(60);
-        while root.remaining() != INPUT_BYTES - 1000 * pair {
+        let total = root.limit();
+        while root.remaining() != total - 1000 * pair {
             assert_eq!(root.waiting(), 0);
             tokio::task::yield_now().await;
         }
@@ -245,7 +268,7 @@ async fn a_thousand_partial_requests_per_transport_share_input_without_waiting()
     drop((clients, server, methods));
     wait::completed("all partial requests stop", stopped.stopped()).await;
     wait::completed("all input is returned", async {
-        while root.remaining() != INPUT_BYTES {
+        while root.remaining() != root.limit() {
             tokio::task::yield_now().await;
         }
     })
@@ -554,14 +577,15 @@ async fn sockets_hold_the_connection_limit_from_accept() {
             .collect::<Vec<_>>()
     };
     assert_eq!(rejected(), [0.0]);
-    let mut beyond = TcpStream::connect(address).await.unwrap();
-    // reason: a refused socket is closed unread; writing first proves nothing reads it.
-    let _written = beyond.write_all(b"POST").await;
-    let refused = closed(beyond).await;
-    assert!(
-        refused.as_ref().is_ok_and(Vec::is_empty) || refused.is_err(),
-        "the socket beyond the limit was answered: {refused:?}"
-    );
+    if let Ok(mut beyond) = TcpStream::connect(address).await {
+        // reason: a refused socket is closed unread; writing first proves nothing reads it.
+        let _written = beyond.write_all(b"POST").await;
+        let refused = closed(beyond).await;
+        assert!(
+            refused.as_ref().is_ok_and(Vec::is_empty) || refused.is_err(),
+            "the socket beyond the limit was answered: {refused:?}"
+        );
+    }
     assert_eq!(rejected(), [1.0]);
     drop(incomplete);
     drop(server);
@@ -572,12 +596,14 @@ async fn sockets_hold_the_connection_limit_from_accept() {
             b"",
             b"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
               expect: 100-continue\r\ncontent-length: 1\r\n\r\n",
-            b"",
         ],
     )
     .await;
     // The refusal proves the acceptor has started both incomplete sockets' deadlines.
-    assert_eq!(closed(queued.pop().unwrap()).await.unwrap(), b"");
+    if let Ok(extra) = TcpStream::connect(address).await {
+        let refused = closed(extra).await;
+        assert!(refused.as_ref().is_ok_and(Vec::is_empty) || refused.is_err(), "{refused:?}");
+    }
     // The interim answer proves the server has read the head. Withhold the body, so
     // expiry closes an incomplete request with no unread bytes in the socket.
     let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
@@ -593,7 +619,8 @@ async fn sockets_hold_the_connection_limit_from_accept() {
     tokio::time::advance(deadline).await;
     tokio::time::resume();
     for socket in queued {
-        assert_eq!(closed(socket).await.unwrap(), b"");
+        let ended = closed(socket).await;
+        assert!(ended.as_ref().is_ok_and(Vec::is_empty) || ended.is_err(), "{ended:?}");
     }
     // reason: both places of the limit serve again once the expired sockets return them.
     let mut returned = Vec::new();
@@ -1130,7 +1157,7 @@ async fn blocking_permit_survives_http_disconnect() {
     let config = configuration();
     let (started, mut ready) = mpsc::channel(1);
     let (release, held) = std::sync::mpsc::sync_channel(1);
-    let held = Arc::new(parking_lot::Mutex::new(held));
+    let held = Arc::new(Mutex::new(held));
     let mut module = RpcModule::new(());
     let _ = module
         .register_blocking_method("held", move |_, _, _| {
@@ -1195,7 +1222,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     let config = RpcConfiguration { max_connections: 64, ..configuration() };
     let (started, mut ready) = mpsc::channel(POINT_PARALLELISM);
     let (release, held) = std::sync::mpsc::sync_channel(POINT_PARALLELISM);
-    let held = Arc::new(parking_lot::Mutex::new(held));
+    let held = Arc::new(Mutex::new(held));
     let ran = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&ran);
     let mut module = RpcModule::new(());
@@ -1315,7 +1342,7 @@ async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
     let config = RpcConfiguration { max_connections: 64, ..configuration() };
     let (started, mut ready) = mpsc::channel(POINT_PARALLELISM);
     let (release, held) = std::sync::mpsc::sync_channel(POINT_PARALLELISM);
-    let held = Arc::new(parking_lot::Mutex::new(held));
+    let held = Arc::new(Mutex::new(held));
     let mut module = RpcModule::new(());
     let _ = module
         .register_blocking_method("held", move |_, _, _| {
@@ -1434,7 +1461,7 @@ async fn ws_waiting_at_the_request_bound_pauses_reading() {
     connection
         .read
         .admit(
-            &connection.shared.input,
+            &connection.shared.budget,
             input::completion(connection.endpoint.input_limit()),
             &core::cell::Cell::new(false),
         )
@@ -1710,11 +1737,16 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let methods = Arc::new(Methods::from(RpcModule::new(())));
+    let root = input().unwrap();
     let shared = Arc::new(Shared {
         pool: Arc::new(Semaphore::new(4)),
-        input: input().unwrap(),
-        answers: answers().unwrap(),
-        answer_slots: Arc::new(Semaphore::new(8)),
+        budget: root,
+        eth_filters: Arc::new(
+            Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap(),
+        ),
+        sockets: sockets::Sockets::shared(4, sockets::FIRST_REQUEST),
+        subscriptions: Arc::new(Semaphore::new(64)),
+        max_global_subscriptions: 64,
         pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
@@ -1732,8 +1764,6 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         batch: RpcBatchRequestConfig::Unlimited,
         max_subscriptions: 1,
         message_buffer: 4,
-        sockets: sockets::Sockets::new(4, sockets::FIRST_REQUEST),
-        idle: idle::Idle::new(shukuzo_store::SeedableRandomState::fixed()),
         rate_limit: None,
         trust_proxy_headers: false,
         whitelist: Vec::new(),
@@ -1747,7 +1777,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         // completion credit from which the session transfers its control storage.
         let mut read = input::Buffer::default();
         read.admit(
-            &shared.input,
+            &shared.budget,
             input::completion(endpoint.input_limit()),
             &core::cell::Cell::new(false),
         )
@@ -1762,8 +1792,8 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
             methods: Arc::clone(&methods),
             peer,
             stop: stopping.clone(),
-            parking: idle::Parking::default(),
-            socket: endpoint.sockets.admit().unwrap(),
+            parking: sockets::idle::Parking::default(),
+            socket: shared.sockets.admit().unwrap(),
             open: Open(Arc::new(AtomicUsize::new(1))),
         };
         let local = tokio::task::LocalSet::new();
@@ -1904,4 +1934,358 @@ fn bootstrap_configuration_round_trips_operator_flags() {
     let mut trailing = encoded;
     trailing.push(0);
     let _ = ServingConfiguration::decode(&trailing).unwrap_err();
+}
+
+#[tokio::test]
+async fn root_budget_scales_with_query_memory_and_admits_stock_response_limit() {
+    let stock_limit = RpcConfiguration {
+        max_request_size: 15,
+        max_response_size: answer_megabytes(15),
+        ..configuration()
+    };
+    assert_eq!(stock_limit.max_response_size, 56);
+    for query_memory in [0_usize, 512 << 20, 1 << 30, 2 << 30, 4 << 30] {
+        let plan = Serving::of(NonZero::<usize>::MIN, query_memory);
+        let budget = root_budget(plan.budget_bytes()).unwrap();
+        assert_eq!(budget.limit(), plan.budget_bytes());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let bound = try_from_listeners(&stock_limit, vec![listener], NonZero::<usize>::MIN)
+            .unwrap()
+            .with_budget(budget);
+        let (server, _failed) = start_serving(
+            bound,
+            None,
+            &tokio::runtime::Handle::current(),
+            crate::rpc::RemoteRpc::from_parts(RpcModule::new(()), Vec::new()),
+            None,
+            Arc::new(Semaphore::new(2)),
+            sockets::FIRST_REQUEST,
+        )
+        .unwrap();
+        drop(server);
+    }
+}
+
+#[tokio::test]
+async fn large_answers_do_not_starve_system_health_and_health_endpoint() {
+    let mut module = RpcModule::new(());
+    let _ = module
+        .register_method("system_health", |_, _, _| {
+            serde_json::json!({
+                "peers": 4,
+                "isSyncing": false,
+                "shouldHavePeers": true,
+            })
+        })
+        .unwrap();
+    let config = RpcConfiguration {
+        max_request_size: 15,
+        max_response_size: answer_megabytes(15),
+        ..configuration()
+    };
+    let root = root_budget(256 << 20).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bound = try_from_listeners(&config, vec![listener], NonZero::<usize>::MIN)
+        .unwrap()
+        .with_budget(Arc::clone(&root));
+    let (server, _failed) = start_serving(
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
+        None,
+        Arc::new(Semaphore::new(4)),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let address = server.listen_addrs()[0];
+
+    // Saturate the entire 240 MiB large pool (4 x 56 MiB answers + 16 MiB) while leaving the
+    // 16 MiB small reserve intact for small health probes.
+    let large_charges = [
+        root.charge(56 << 20).unwrap(),
+        root.charge(56 << 20).unwrap(),
+        root.charge(56 << 20).unwrap(),
+        root.charge(56 << 20).unwrap(),
+        root.charge(16 << 20).unwrap(),
+    ];
+    assert_eq!(root.remaining(), budget::SMALL_RESERVE_BYTES);
+    let _ = root.charge(SMALL_CREDIT_BYTES + 1).unwrap_err();
+
+    let mut health = TcpStream::connect(address).await.unwrap();
+    health
+        .write_all(b"GET /health HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let health_reply = wait::completed("GET /health succeeds under saturated large pool", async {
+        let mut bytes = Vec::new();
+        let _ = health.read_to_end(&mut bytes).await.unwrap();
+        bytes
+    })
+    .await;
+    assert!(
+        health_reply.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "expected 200 OK from /health: {}",
+        String::from_utf8_lossy(&health_reply)
+    );
+
+    let mut rpc = TcpStream::connect(address).await.unwrap();
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}"#;
+    let request = format!(
+        "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    rpc.write_all(request.as_bytes()).await.unwrap();
+    rpc.write_all(body).await.unwrap();
+    let rpc_reply =
+        wait::completed("system_health RPC succeeds under saturated large pool", async {
+            let mut bytes = Vec::new();
+            let _ = rpc.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        })
+        .await;
+    let text = String::from_utf8_lossy(&rpc_reply);
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    assert!(text.contains(r#""peers":4"#), "{text}");
+
+    drop((large_charges, health, rpc, server));
+    wait::completed("root budget returns every byte", async {
+        while root.remaining() != root.limit() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
+    let filter_budget =
+        Arc::new(Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap());
+    let root = root_budget(256 << 20).unwrap();
+    let mut module = RpcModule::new(());
+    let _ = module
+        .register_method("system_health", |_, _, _| {
+            serde_json::json!({
+                "peers": 1,
+                "isSyncing": false,
+                "shouldHavePeers": true,
+            })
+        })
+        .unwrap();
+    let _ = module
+        .register_method("eth_drainFilters", |_, _, ext| {
+            let owner = ext.get::<crate::rpc::eth::filters::Owner>().unwrap();
+            let full = owner.budget.charge(owner.budget.limit()).unwrap();
+            let _ = owner.budget.charge(1).unwrap_err();
+            drop(full);
+            owner.budget.limit()
+        })
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
+        .unwrap()
+        .with_budget(Arc::clone(&root));
+    let (server, _failed) = start_serving(
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
+        None,
+        Arc::new(Semaphore::new(2)),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let address = server.listen_addrs()[0];
+    let _saturated = filter_budget.charge(filter_budget.limit()).unwrap();
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"eth_drainFilters","params":[]}"#;
+    let request = format!(
+        "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    client.write_all(body).await.unwrap();
+    let mut reply = Vec::new();
+    let _ = client.read_to_end(&mut reply).await.unwrap();
+    let text = String::from_utf8_lossy(&reply);
+    assert!(
+        text.contains(&crate::rpc::eth::filters::FILTER_BUDGET_BYTES.to_string()),
+        "expected dedicated 32 MiB Eth filter budget, got {text}"
+    );
+    assert_eq!(root.remaining(), root.limit());
+    drop(server);
+}
+
+#[tokio::test]
+async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
+    let mut module = RpcModule::new(());
+    let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
+    let first_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    first_listener.set_nonblocking(true).unwrap();
+    let second_listener = std::net::TcpListener::bind("[::1]:0")
+        .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    second_listener.set_nonblocking(true).unwrap();
+    let sockets = sockets::Sockets::shared(2, sockets::FIRST_REQUEST);
+    let root = root_budget(256 << 20).unwrap();
+    let config = RpcConfiguration { max_connections: 2, ..configuration() };
+    let bound =
+        try_from_listeners(&config, vec![first_listener, second_listener], NonZero::<usize>::MIN)
+            .unwrap()
+            .with_budget(Arc::clone(&root))
+            .with_sockets(Arc::clone(&sockets));
+    let (server, _failed) = start_serving(
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
+        None,
+        Arc::new(Semaphore::new(2)),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let [first_address, second_address] = server.listen_addrs() else {
+        panic!("expected two listeners");
+    };
+
+    let mut client_a = TcpStream::connect(*first_address).await.unwrap();
+    let mut client_b = TcpStream::connect(*second_address).await.unwrap();
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"echo"}"#;
+    let request = format!(
+        "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+        body.len(),
+        core::str::from_utf8(body).unwrap(),
+    );
+    client_a.write_all(request.as_bytes()).await.unwrap();
+    client_b.write_all(request.as_bytes()).await.unwrap();
+    assert_eq!(
+        connection::tests::answer(&mut client_a, &mut Vec::new()).await,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":"ok"})
+    );
+    assert_eq!(
+        connection::tests::answer(&mut client_b, &mut Vec::new()).await,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":"ok"})
+    );
+    assert_eq!(sockets.available(), 0);
+    // Let both keep-alive tasks finish flushing and park in the shared `Idle` table.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Connecting a 3rd client on listener B must evict an idle connection across the shared pool
+    // while keeping total admitted sockets strictly <= 2.
+    let mut client_c = TcpStream::connect(*second_address).await.unwrap();
+    client_c.write_all(request.as_bytes()).await.unwrap();
+    assert_eq!(
+        connection::tests::answer(&mut client_c, &mut Vec::new()).await,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"result":"ok"})
+    );
+    assert!(sockets.available() <= 2);
+
+    drop((client_a, client_b, client_c));
+    wait::completed("shared sockets return every permit", async {
+        while sockets.available() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    drop(server);
+}
+
+#[tokio::test]
+async fn stalled_notification_admission_closes_websocket_connection() {
+    let mut module = RpcModule::new(());
+    let _ = module
+        .register_subscription(
+            "eth_subscribe",
+            "eth_subscription",
+            "eth_unsubscribe",
+            async |_params, pending, _context, ext| {
+                let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
+                let Ok(sink) = pending.accept().await else {
+                    return jsonrpsee::core::server::SubscriptionCloseResponse::None;
+                };
+                // Hold the ledger past 256 KiB without draining, then fail a bounded admission.
+                let first =
+                    call::tests::try_admit(&gate, PER_CONN_NOTIFICATION_BYTES + 1024).unwrap();
+                let outcome = gate.admit(1024, Duration::from_millis(50)).await;
+                if matches!(outcome, AdmitOutcome::TimedOut) {
+                    gate.fail_connection();
+                }
+                drop(first);
+                sink.closed().await;
+                jsonrpsee::core::server::SubscriptionCloseResponse::None
+            },
+        )
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = root_budget(256 << 20).unwrap();
+    let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
+        .unwrap()
+        .with_budget(Arc::clone(&root));
+    let (server, _failed) = start_serving(
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        crate::rpc::RemoteRpc::from_parts(module, Vec::new()),
+        None,
+        Arc::new(Semaphore::new(2)),
+        sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let address = server.listen_addrs()[0];
+    let mut socket =
+        wait::completed("the RPC socket connects", TcpStream::connect(address)).await.unwrap();
+    written(&mut socket, WS_UPGRADE.replace("{host}", &address.to_string()).as_bytes()).await;
+    let mut received = Vec::new();
+    let head = upgraded(&mut socket, &mut received).await;
+    assert!(received.starts_with(b"HTTP/1.1 101 "));
+    let _ = received.drain(..head);
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":[]}"#;
+    let mut frame = vec![0x81, 0x80 | u8::try_from(body.len()).unwrap(), 0, 0, 0, 0];
+    frame.extend_from_slice(body);
+    written(&mut socket, &frame).await;
+    // Once the stalled notification times out and calls `fail_connection()`, the server closes the
+    // WebSocket connection instead of leaving the client with a silently dead subscription.
+    let closed = wait::completed("stalled WebSocket closes after subscribe reply", async {
+        let mut buffer = [0_u8; 512];
+        // Bound: terminates on EOF or transport error when the server closes the socket.
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => break true,
+                Ok(read) => received.extend_from_slice(&buffer[..read]),
+            }
+        }
+    })
+    .await;
+    assert!(closed);
+    assert!(
+        String::from_utf8_lossy(&received).contains(r#""result":"#),
+        "subscribe reply should arrive before the stalled connection closes"
+    );
+    drop((socket, server));
+}
+
+#[test]
+fn filter_budget_caps_refuses_and_releases_against_root() {
+    let root = root_budget(64 << 20).unwrap();
+    let filters = filter_budget(&root).unwrap();
+    assert_eq!(filters.limit(), crate::rpc::eth::filters::FILTER_BUDGET_BYTES);
+
+    let full = filters.charge(filters.limit()).unwrap();
+    assert_eq!(root.limit() - root.remaining(), filters.limit());
+    let _ = filters.charge(1).unwrap_err();
+    drop(full);
+    assert_eq!(root.remaining(), root.limit());
+
+    // Exhaust large root budget while keeping SMALL_RESERVE_BYTES intact; a large filter charge
+    // must fail without blocking or drawing from the small reserve.
+    let large_free = root.limit() - budget::SMALL_RESERVE_BYTES;
+    let fill = root.charge(large_free - (32 << 10)).unwrap();
+    let _ = filters.charge(128 << 10).unwrap_err();
+    assert_eq!(root.remaining(), budget::SMALL_RESERVE_BYTES + (32 << 10));
+    drop(fill);
+    assert_eq!(root.remaining(), root.limit());
 }

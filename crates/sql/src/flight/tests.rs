@@ -6,7 +6,9 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
-use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
+use arrow_flight::sql::{
+    CommandPreparedStatementQuery, CommandStatementQuery, ProstMessageExt as _,
+};
 use bytes::Bytes;
 use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
@@ -194,16 +196,22 @@ fn flight_rejects_malformed_tickets() {
         assert_eq!(refused.code(), Code::InvalidArgument);
     }
     let hash = sp_core::H256::repeat_byte(0xAB);
-    let query = QueryPayload::Sql { sql: String::from("SELECT 1"), parameters: Vec::new() };
-    let cmd = CommandStatementQuery { query: String::from("SELECT 1"), transaction_id: None }
+    let statement = CommandStatementQuery { query: String::from("SELECT 1"), transaction_id: None }
         .as_any()
         .encode_to_vec();
-    let ticket = flight::ticket(&hash, &query, &Bytes::from(cmd)).unwrap();
-    let (at, decoded) = flight::fetch(&ticket).unwrap();
-    assert_eq!(at, Some(BlockId::Hash(hash)));
-    assert!(
-        matches!(decoded, QueryPayload::Sql { sql, parameters } if sql == "SELECT 1" && parameters.is_empty())
-    );
+    let prepared = CommandPreparedStatementQuery {
+        prepared_statement_handle: flight::statement_handle(String::from("SELECT 1"), b"row"),
+    }
+    .as_any()
+    .encode_to_vec();
+    for (command, row) in [(statement, &b""[..]), (prepared, b"row")] {
+        let ticket = flight::ticket(&hash, &Bytes::from(command)).unwrap();
+        let (at, decoded) = flight::fetch(&ticket).unwrap();
+        assert_eq!(at, Some(BlockId::Hash(hash)));
+        assert!(
+            matches!(decoded, QueryPayload::Sql { sql, parameters } if sql == "SELECT 1" && parameters == row)
+        );
+    }
 }
 
 #[test]

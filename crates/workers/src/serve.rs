@@ -7,8 +7,14 @@
 
 #[cfg(target_os = "linux")]
 use core::mem;
+#[cfg(target_os = "linux")]
+use core::time::Duration;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
+#[cfg(target_os = "linux")]
+use std::io::Write;
+#[cfg(not(target_os = "linux"))]
+use std::io::Write as _;
 #[cfg(target_os = "linux")]
 use std::io::{Error, ErrorKind, IoSlice, IoSliceMut, Read as _};
 use std::net::TcpListener;
@@ -81,6 +87,10 @@ const FLAG_SHARED_PAGE: u32 = 1 << 1;
 
 /// Readiness byte sent by the serving child once isolation and allocator hooks are installed.
 const READY_BYTE: u8 = 1;
+
+/// Minimum healthy uptime before resetting the respawn backoff to [`pool::MIN_BACKOFF`].
+#[cfg(target_os = "linux")]
+const STABLE_UPTIME: Duration = Duration::from_secs(5);
 
 /// Listeners, three-lane boundary counts, and static payload retained across respawns.
 pub struct Config {
@@ -482,10 +492,29 @@ async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 #[cfg(target_os = "linux")]
+fn monotonic_now() -> std::time::Instant {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serving supervision measures generation uptime for backoff resets and logs"
+    )]
+    std::time::Instant::now()
+}
+
+#[cfg(target_os = "linux")]
+fn elapsed_since(started: std::time::Instant) -> Duration {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serving supervision measures generation uptime for backoff resets and logs"
+    )]
+    started.elapsed()
+}
+
+#[cfg(target_os = "linux")]
 async fn handle_grant_message(
     child: &mut Child,
     grants: &tokio::net::UnixStream,
     hold: &ServingReservation,
+    last_refused: &mut Option<usize>,
     stop: &mut watch::Receiver<bool>,
     message: &[u8; shukuzo_allocator::MESSAGE_BYTES],
 ) -> io::Result<GrantStep> {
@@ -493,16 +522,21 @@ async fn handle_grant_message(
         shukuzo_allocator::decode_message(message);
     let answer = match op {
         shukuzo_allocator::OP_UP => {
-            tokio::select! {
+            let granted = tokio::select! {
                 biased;
                 () = wait_stopped(stop) => {
                     stop_child(child).await;
                     return Ok(GrantStep::Done(DriveOutcome::Stopped));
                 }
-                granted = hold.up(first, second) => Some(granted),
+                granted = hold.up(first, second) => granted,
                 status = child.wait() => return Ok(GrantStep::Done(DriveOutcome::Exited(status?))),
+            };
+            if granted == 0 {
+                *last_refused = Some(first);
             }
+            Some(granted)
         }
+        shukuzo_allocator::OP_TRY_UP => Some(hold.try_up(first, second)),
         shukuzo_allocator::OP_DOWN => hold.down(first).ok(),
         _ => None,
     };
@@ -532,35 +566,41 @@ fn finish_exit(status: ExitStatus, startup: &Readiness) -> io::Result<DriveOutco
 }
 
 #[cfg(target_os = "linux")]
-async fn handle_ready_event<F: FnMut(BoundaryEnds)>(
+async fn handle_ready_event<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<Output = ()>>(
     spawned: &mut Spawned,
     generation: u64,
     generations: Option<&watch::Sender<Option<Generation>>>,
     attach: &mut F,
     event: io::Result<Option<u8>>,
-) -> io::Result<()> {
+) -> io::Result<Option<Fut>> {
     match event {
         Ok(Some(READY_BYTE)) => {
-            if let Readiness::Waiting(pending) =
-                mem::replace(&mut spawned.startup, Readiness::Ready)
-            {
-                let PendingReady { bootstrap, boundary } = *pending;
-                drop(bootstrap);
-                attach(boundary);
-                if let Some(sender) = generations {
-                    let _ = sender
-                        .send_replace(Some(Generation { number: generation, pid: spawned.pid }));
+            let Readiness::Waiting(pending) = mem::replace(&mut spawned.startup, Readiness::Ready)
+            else {
+                return Ok(None);
+            };
+            let PendingReady { bootstrap, boundary } = *pending;
+            drop(bootstrap);
+            let join = match attach(boundary) {
+                Ok(join) => join,
+                Err(error) => {
+                    stop_child(&mut spawned.child).await;
+                    return Err(error);
                 }
+            };
+            if let Some(sender) = generations {
+                let _ =
+                    sender.send_replace(Some(Generation { number: generation, pid: spawned.pid }));
             }
-            Ok(())
+            Ok(Some(join))
         }
         Ok(None) => {
             spawned.startup = Readiness::ClosedBeforeReady;
-            Ok(())
+            Ok(None)
         }
         Err(error) if error.kind() == ErrorKind::ConnectionReset => {
             spawned.startup = Readiness::ClosedBeforeReady;
-            Ok(())
+            Ok(None)
         }
         Ok(Some(_)) | Err(_) => {
             stop_child(&mut spawned.child).await;
@@ -570,70 +610,79 @@ async fn handle_ready_event<F: FnMut(BoundaryEnds)>(
 }
 
 #[cfg(target_os = "linux")]
-async fn drive_generation<F: FnMut(BoundaryEnds)>(
-    spawned: &mut Spawned,
-    hold: &ServingReservation,
-    stop: &mut watch::Receiver<bool>,
-    generation: u64,
-    generations: Option<&watch::Sender<Option<Generation>>>,
-    attach: &mut F,
-) -> io::Result<DriveOutcome> {
-    let mut grant_buf = [0_u8; shukuzo_allocator::MESSAGE_BYTES];
-    let mut grant_len = 0;
-    let mut grants_open = true;
-    // Bound: handles one readiness, grant exchange, exit, or stop notification per iteration.
-    loop {
-        let Some(rest) = grant_buf.get_mut(grant_len..) else {
-            return Err(Error::from(ErrorKind::InvalidData));
-        };
-        let waiting_ready = matches!(spawned.startup, Readiness::Waiting(_));
-        tokio::select! {
-            biased;
-            () = wait_stopped(stop) => {
-                stop_child(&mut spawned.child).await;
-                return Ok(DriveOutcome::Stopped);
-            }
-            status = spawned.child.wait() => match status {
-                Ok(status) => return finish_exit(status, &spawned.startup),
-                Err(error) => {
-                    stop_child(&mut spawned.child).await;
-                    return Err(error);
+impl Spawned {
+    async fn drive<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<Output = ()>>(
+        &mut self,
+        hold: &ServingReservation,
+        last_refused: &mut Option<usize>,
+        stop: &mut watch::Receiver<bool>,
+        generation: u64,
+        generations: Option<&watch::Sender<Option<Generation>>>,
+        attach: &mut F,
+    ) -> (io::Result<DriveOutcome>, Option<Fut>) {
+        let mut grant_buf = [0_u8; shukuzo_allocator::MESSAGE_BYTES];
+        let mut grant_len = 0;
+        let mut grants_open = true;
+        let mut active_join = None;
+        // Bound: handles one readiness, grant exchange, exit, or stop notification per iteration.
+        loop {
+            let Some(rest) = grant_buf.get_mut(grant_len..) else {
+                return (Err(Error::from(ErrorKind::InvalidData)), active_join);
+            };
+            let waiting_ready = matches!(self.startup, Readiness::Waiting(_));
+            tokio::select! {
+                biased;
+                () = wait_stopped(stop) => {
+                    stop_child(&mut self.child).await;
+                    return (Ok(DriveOutcome::Stopped), active_join);
                 }
-            },
-            ready = read_ready(&mut spawned.startup), if waiting_ready => {
-                handle_ready_event(spawned, generation, generations, attach, ready).await?;
-            }
-            read = spawned.grants.read(rest), if grants_open => match read {
-                Err(_) | Ok(0) => grants_open = false,
-                Ok(count) => {
-                    grant_len += count;
-                    if grant_len < shukuzo_allocator::MESSAGE_BYTES {
-                        continue;
+                status = self.child.wait() => return match status {
+                    Ok(status) => (finish_exit(status, &self.startup), active_join),
+                    Err(error) => {
+                        stop_child(&mut self.child).await;
+                        (Err(error), active_join)
                     }
-                    grant_len = 0;
-                    match handle_grant_message(
-                        &mut spawned.child,
-                        &spawned.grants,
-                        hold,
-                        stop,
-                        &grant_buf,
-                    )
-                    .await
-                    {
-                        Ok(GrantStep::Continue(open)) => grants_open = open,
-                        Ok(GrantStep::Done(DriveOutcome::Exited(status))) => {
-                            return finish_exit(status, &spawned.startup);
-                        }
-                        Ok(GrantStep::Done(DriveOutcome::Stopped)) => {
-                            return Ok(DriveOutcome::Stopped);
-                        }
-                        Err(error) => {
-                            stop_child(&mut spawned.child).await;
-                            return Err(error);
-                        }
+                },
+                ready = read_ready(&mut self.startup), if waiting_ready => {
+                    match handle_ready_event(self, generation, generations, attach, ready).await {
+                        Ok(Some(join)) => active_join = Some(join),
+                        Ok(None) => {}
+                        Err(error) => return (Err(error), active_join),
                     }
                 }
-            },
+                read = self.grants.read(rest), if grants_open => match read {
+                    Err(_) | Ok(0) => grants_open = false,
+                    Ok(count) => {
+                        grant_len += count;
+                        if grant_len < shukuzo_allocator::MESSAGE_BYTES {
+                            continue;
+                        }
+                        grant_len = 0;
+                        match handle_grant_message(
+                            &mut self.child,
+                            &self.grants,
+                            hold,
+                            last_refused,
+                            stop,
+                            &grant_buf,
+                        )
+                        .await
+                        {
+                            Ok(GrantStep::Continue(open)) => grants_open = open,
+                            Ok(GrantStep::Done(DriveOutcome::Exited(status))) => {
+                                return (finish_exit(status, &self.startup), active_join);
+                            }
+                            Ok(GrantStep::Done(DriveOutcome::Stopped)) => {
+                                return (Ok(DriveOutcome::Stopped), active_join);
+                            }
+                            Err(error) => {
+                                stop_child(&mut self.child).await;
+                                return (Err(error), active_join);
+                            }
+                        }
+                    }
+                },
+            }
         }
     }
 }
@@ -734,12 +783,7 @@ async fn spawn_generation(
     grants_node.set_nonblocking(true)?;
     let grants = tokio::net::UnixStream::from_std(grants_node)?;
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the serving child is the running executable, never an operator path"
-    )]
-    let binary = std::env::current_exe()?;
-    let mut command = Command::new(binary);
+    let mut command = Command::new("/proc/self/exe");
     let _ = command
         .kill_on_drop(true)
         .env(zygote::QUERY, format!("{}", pool.query_bytes()))
@@ -775,13 +819,89 @@ async fn spawn_generation(
 }
 
 #[cfg(target_os = "linux")]
+struct GenerationEnd {
+    pid: u32,
+    grant: usize,
+    refused: Option<usize>,
+    uptime: Duration,
+    ready: bool,
+    outcome: io::Result<DriveOutcome>,
+}
+
+#[cfg(target_os = "linux")]
+async fn run_generation<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<Output = ()>>(
+    pool: &ServingPool,
+    shared_page: Option<&Arc<SharedPageWriter>>,
+    config: &Config,
+    stop: &mut watch::Receiver<bool>,
+    generation: u64,
+    generations: Option<&watch::Sender<Option<Generation>>>,
+    attach: &mut F,
+) -> Option<GenerationEnd> {
+    let hold = tokio::select! {
+        biased;
+        () = wait_stopped(stop) => return None,
+        reserved = pool.reserve_initial() => match reserved {
+            Ok(hold) => hold,
+            Err(error) => {
+                return Some(GenerationEnd {
+                    pid: 0,
+                    grant: 0,
+                    refused: None,
+                    uptime: Duration::ZERO,
+                    ready: false,
+                    outcome: Err(error),
+                });
+            }
+        },
+    };
+    let started = monotonic_now();
+    let parent_pid = process::getpid().as_raw_pid();
+    let mut spawned = match spawn_generation(pool, shared_page, config, parent_pid).await {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            let grant = hold.granted_bytes();
+            drop(hold);
+            return Some(GenerationEnd {
+                pid: 0,
+                grant,
+                refused: None,
+                uptime: elapsed_since(started),
+                ready: false,
+                outcome: Err(error),
+            });
+        }
+    };
+    let pid = spawned.pid;
+    let mut last_refused = None;
+    let (outcome, active_join) =
+        spawned.drive(&hold, &mut last_refused, stop, generation, generations, attach).await;
+    let grant = hold.granted_bytes();
+    let uptime = elapsed_since(started);
+    drop(spawned);
+    drop(hold);
+    let ready = active_join.is_some();
+    if let Some(join) = active_join {
+        join.await;
+    }
+    Some(GenerationEnd { pid, grant, refused: last_refused, uptime, ready, outcome })
+}
+
+#[cfg(target_os = "linux")]
 /// Spawn and supervise the serving child `S`, respawning it on the same inherited listeners
 /// whenever it exits until `stop` becomes `true`.
 ///
 /// Each generation receives fresh three-lane boundary socket sets (with node ends handed to
-/// `attach`), fresh read-only shared page descriptors, and a priority memory reservation drawn
-/// from `pool`.
-pub async fn supervise<F: FnMut(BoundaryEnds), W: Write + Send>(
+/// `attach`, whose returned future joins the previous generation's lanes before the next
+/// generation attaches), fresh read-only shared page descriptors, and a priority memory
+/// reservation drawn from `pool`. Only a startup failure before any generation has attached stops
+/// supervision; later generations log grant, refusal, and uptime details and retry with capped
+/// backoff.
+pub async fn supervise<
+    F: FnMut(BoundaryEnds) -> io::Result<Fut>,
+    Fut: Future<Output = ()>,
+    W: Write + Send,
+>(
     pool: ServingPool,
     shared_page: Option<Arc<SharedPageWriter>>,
     config: Config,
@@ -801,45 +921,63 @@ pub async fn supervise<F: FnMut(BoundaryEnds), W: Write + Send>(
     if !counts.valid() {
         return Err(Error::from(ErrorKind::InvalidInput));
     }
-    let parent_pid = process::getpid().as_raw_pid();
     let mut generation: u64 = 0;
+    let mut ever_ready = false;
+    let mut backoff = pool::MIN_BACKOFF;
     // Bound: runs one serving-child generation per pass until `stop` becomes `true`.
     loop {
         if *stop.borrow() {
             return Ok(());
         }
-        let hold = tokio::select! {
-            reserved = pool.reserve_initial() => reserved?,
-            () = wait_stopped(&mut stop) => return Ok(()),
-        };
-        let mut spawned =
-            spawn_generation(&pool, shared_page.as_ref(), &config, parent_pid).await?;
         generation += 1;
-        let outcome = drive_generation(
-            &mut spawned,
-            &hold,
+        let Some(run) = run_generation(
+            &pool,
+            shared_page.as_ref(),
+            &config,
             &mut stop,
             generation,
             generations.as_ref(),
             &mut attach,
         )
-        .await?;
-        drop(hold);
-        match outcome {
-            DriveOutcome::Stopped => return Ok(()),
-            DriveOutcome::Exited(status) => {
-                if *stop.borrow() {
-                    return Ok(());
+        .await
+        else {
+            return Ok(());
+        };
+        ever_ready |= run.ready;
+        let reason = match run.outcome {
+            Ok(DriveOutcome::Stopped) => return Ok(()),
+            Ok(DriveOutcome::Exited(status)) => {
+                if run.uptime >= STABLE_UPTIME {
+                    backoff = pool::MIN_BACKOFF;
                 }
-                // reason: a closed log stream must not abort serving-child supervision.
-                writeln!(
-                    output,
-                    "serving child (generation {generation}, pid {}) exited ({status}), respawning",
-                    spawned.pid
-                )
-                .unwrap_or(());
+                format!("exited ({status})")
             }
+            Err(error) if !ever_ready => return Err(error),
+            Err(error) => format!("failed at startup ({error})"),
+        };
+        if *stop.borrow() {
+            return Ok(());
         }
+        let refused = match run.refused {
+            Some(bytes) => format!("{bytes} B"),
+            None => String::from("none"),
+        };
+        // reason: a closed log stream must not abort serving-child supervision.
+        writeln!(
+            output,
+            "serving child (generation {generation}, pid {}, grant {} B, refused {refused}, uptime {} ms) {reason}, respawning in {} ms",
+            run.pid,
+            run.grant,
+            run.uptime.as_millis(),
+            backoff.as_millis(),
+        )
+        .unwrap_or(());
+        tokio::select! {
+            biased;
+            () = wait_stopped(&mut stop) => return Ok(()),
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = pool::next_backoff(backoff);
     }
 }
 

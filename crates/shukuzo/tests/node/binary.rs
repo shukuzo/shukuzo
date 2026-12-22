@@ -47,20 +47,24 @@ fn limited(
     chain: &Path,
     base: &Path,
     limit: u32,
+    connections: u32,
 ) -> (Running, mpsc::Receiver<std::io::Result<String>>) {
     let mut shell = Command::new("/bin/sh");
     let _ = shell.args([
         "-c",
         &format!("ulimit -n {limit}; exec \"$0\" \"$@\""),
         env!("CARGO_BIN_EXE_shukuzo"),
-        // reason: an accept failure is a debug line, as sc-rpc-server's is
-        // (`rpc-servers/src/lib.rs:201`).
         "--log",
         "shukuzo_node::listener=debug",
         LOOPBACK,
     ]);
-    let max_connections = format!("--rpc-max-connections={limit}");
-    started(shell, chain, Some(base), &["--no-prometheus", "--flight-port=0", &max_connections])
+    let max_connections = format!("--rpc-max-connections={connections}");
+    started(
+        shell,
+        chain,
+        Some(base),
+        &["--no-prometheus", "--flight-port=0", "--query-memory=1G", &max_connections],
+    )
 }
 
 /// The first address after an announcement's `prefix`.
@@ -453,15 +457,16 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
     );
 }
 
-/// A limit below what any store needs beside the node's other descriptors.
+/// A limit below what the memory plan and store need beside the node's other descriptors.
 const REFUSED: u32 = 96;
-/// Descriptors above the refusal's figure, so the node starts and the held connections fill
-/// the rest.
-const SPARE: u32 = 32;
+/// An open-file limit above the store's and memory plan's reserved descriptors on any host.
+const SUFFICIENT_DESCRIPTORS: u32 = 4200;
+/// Explicit connection cap exercised under `SUFFICIENT_DESCRIPTORS`.
+const TEST_CONNECTIONS: u32 = 64;
 
-/// A hard open-file limit below the store's kept files and the node's other descriptors refuses
-/// the start and names the limit it needs; at that limit, WebSocket sessions that use up every
-/// descriptor fail later accepts without ending the service.
+/// Hard open-file limits below the memory plan's reserved descriptors or below the requested
+/// `--rpc-max-connections` refuse startup with itemized counts; once started within the plan,
+/// saturating the connection cap does not end the node or its serving child.
 #[test]
 fn accept_errors_do_not_end_service() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -473,60 +478,48 @@ fn accept_errors_do_not_end_service() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, document).unwrap();
     drop(store);
-    let needed = {
-        let (_refused, lines) = limited(&chain, &base, REFUSED);
+    for (nofile, asked) in [(REFUSED, REFUSED), (SUFFICIENT_DESCRIPTORS, SUFFICIENT_DESCRIPTORS)] {
+        let (_refused, lines) = limited(&chain, &base, nofile, asked);
         let deadline = wait::Deadline::new(wait::START);
         let mut seen = Vec::new();
         while !seen.last().is_some_and(|line: &String| line.contains(" Error ")) {
             seen.push(line(&lines, &deadline, "the descriptor refusal", &seen));
         }
         let refusal = seen.last().unwrap();
-        assert!(refusal.contains(&format!("the hard open-file limit of {REFUSED};")), "{refusal}");
-        let figure = refusal.split("raised to at least ").nth(1).unwrap();
-        figure.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().unwrap()
-    };
-    let descriptors_limit = needed + SPARE;
-    // reason: the test holds a connection for each of the node's descriptors.
+        assert!(
+            refusal.contains(&format!(
+                "{asked} connections do not fit the open-file limit of {nofile}"
+            )) && refusal.contains("raise LimitNOFILE or lower --rpc-max-connections"),
+            "{refusal}"
+        );
+    }
     let _ = fdlimit::raise_fd_limit().unwrap();
-    // reason: the RPC listener can hold more sockets than the process's descriptor limit; Flight's
-    // per-peer share cannot prevent genuine descriptor exhaustion.
-    let (mut process, lines) = limited(&chain, &base, descriptors_limit);
+    let (mut process, lines) = limited(&chain, &base, SUFFICIENT_DESCRIPTORS, TEST_CONNECTIONS);
     let [rpc, flight_address] = announcements(
         &lines,
         [" Running JSON-RPC server: addr=", " Running Flight SQL server: addr="],
     );
     let flight = format!("http://{flight_address}");
-    // reason: run one statement before opening the held connections so the worker pool has
-    // pre-forked before descriptor exhaustion.
     let _ = run(&["query", "--connect", &flight, "--format", "json", "SELECT 1 AS value"]);
     #[cfg(target_os = "linux")]
     let initial_children = direct_children(process.id());
-    // reason: a connection that sends nothing closes `FIRST_REQUEST` after its accept, sooner than
-    // a loaded host fills the rest, while a WebSocket session stays open under the SDK's keepalive.
     let upgrade = format!(
         "GET / HTTP/1.1\r\nHost: {rpc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     let mut held = Vec::new();
-    for _ in 0..descriptors_limit {
+    for _ in 0..(TEST_CONNECTIONS * 2) {
         let mut session = TcpStream::connect(&rpc).unwrap();
-        session.write_all(upgrade.as_bytes()).unwrap();
+        let _ = session.write_all(upgrade.as_bytes());
         held.push(session);
     }
-    held.push(TcpStream::connect(&rpc).unwrap());
     held.push(TcpStream::connect(&flight_address).unwrap());
-    // reason: sc-cli's logger also warns of the low descriptor limit the test sets.
-    let mut seen = Vec::new();
-    let deadline = wait::Deadline::new(wait::ANSWER);
-    while !seen.last().is_some_and(|line: &String| line.contains("accept failed")) {
-        seen.push(line(&lines, &deadline, "an accept failure", &seen));
-    }
     assert!(
         process.0.as_mut().unwrap().try_wait().unwrap().is_none(),
-        "descriptor exhaustion ended the service"
+        "connection saturation ended the service"
     );
     drop(held);
     wait::until(
-        "RPC service recovery after descriptor release",
+        "RPC service recovery after connection release",
         wait::ANSWER,
         || format!("JSON-RPC at {rpc} did not accept requests after releasing held connections"),
         || rpc_ready(&rpc),

@@ -250,10 +250,16 @@ async fn a_warp_authority_starts_before_genesis_state_and_keeps_its_worker_key()
         let width = listeners.width();
         let (serving_listeners, p2p_flag) = listeners.release();
         drop(serving_listeners);
-        let (service::Started { task_manager, shutdown, network: _ }, boundary) =
-            service::start(p2p_flag, width, config, partial, &service::Moment::now(), None)
-                .map_err(|failure| failure.error)
-                .unwrap();
+        let (service::Started { task_manager, shutdown, network: _ }, boundary) = service::start(
+            p2p_flag,
+            service::read_gate(width),
+            config,
+            partial,
+            &service::Moment::now(),
+            None,
+        )
+        .map_err(|failure| failure.error)
+        .unwrap();
         drop(boundary);
         if keys.is_empty() {
             keys = keystore.sr25519_public_keys(key);

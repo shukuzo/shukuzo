@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::listener::CleanClose;
 use crate::rpc::server::prometheus::{self, Progress, Route, Scrape, Socket};
 use crate::rpc::server::tests;
 
@@ -64,6 +65,7 @@ async fn admitted_requests_keep_input_wait_disarmed() {
         socket: sockets.admit().unwrap(),
         progress: Arc::clone(&progress),
         writing: None,
+        closing: CleanClose::default(),
     };
     socket.flush().await.unwrap();
     tokio::time::pause();
@@ -116,15 +118,13 @@ async fn gathering_waits_for_serving_capacity() {
     assert!(futures::poll!(bytes.as_mut()).is_pending());
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     drop(occupied);
-    let (_, collecting) =
-        tokio::time::timeout(Duration::from_secs(3), bytes).await.unwrap().unwrap();
+    let _bytes = tokio::time::timeout(Duration::from_secs(3), bytes).await.unwrap().unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    drop(collecting);
     assert_eq!(scrape.collecting.available_permits(), 1);
 }
 
 #[tokio::test]
-async fn gathering_waits_for_the_previous_scrape() {
+async fn collecting_releases_immediately_while_slow_client_reads() {
     let (scrape, calls, serving) = counted(2, None);
     let scrape = Arc::new(scrape);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,19 +169,23 @@ async fn gathering_waits_for_the_previous_scrape() {
             > 8
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(scrape.collecting.available_permits(), 0);
-    let second = sender.send_request(request());
-    tokio::pin!(second);
-    assert!(futures::poll!(second.as_mut()).is_pending());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(scrape.collecting.available_permits(), 1);
     assert_eq!(serving.available_permits(), 2);
+
+    // Second scrape succeeds immediately without waiting for the slow first reader to drain.
+    let second = tokio::time::timeout(Duration::from_secs(3), sender.send_request(request()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status(), http::StatusCode::OK);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(scrape.collecting.available_permits(), 1);
+
     let first = tokio::time::timeout(Duration::from_secs(3), first.into_body().collect())
         .await
         .unwrap()
         .unwrap()
         .to_bytes();
-    let second = tokio::time::timeout(Duration::from_secs(3), second).await.unwrap().unwrap();
-    assert_eq!(second.status(), http::StatusCode::OK);
     let second = tokio::time::timeout(Duration::from_secs(3), second.into_body().collect())
         .await
         .unwrap()
@@ -189,9 +193,7 @@ async fn gathering_waits_for_the_previous_scrape() {
         .to_bytes();
     assert_eq!(first, second);
     assert!(core::str::from_utf8(&first).unwrap().contains("\ncollections 7\n"));
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(serving.available_permits(), 2);
-    assert_eq!(scrape.collecting.available_permits(), 1);
     drop(sender);
     tasks.abort_all();
     while let Some(ended) = tasks.join_next().await {
@@ -202,24 +204,20 @@ async fn gathering_waits_for_the_previous_scrape() {
 }
 
 #[tokio::test]
-async fn constant_answers_wait_for_serving_capacity() {
+async fn not_found_returns_before_acquiring_serving_permit() {
     let (scrape, calls, serving) = counted(1, None);
     let occupied = serving.try_acquire().unwrap();
     let bytes = scrape.bytes(Route::Missing);
     tokio::pin!(bytes);
     let first = futures::poll!(bytes.as_mut());
-    let waiting = first.is_pending();
-    drop(occupied);
-    let (bytes, collecting) = match first {
-        Poll::Ready(result) => result.unwrap(),
-        Poll::Pending => {
-            tokio::time::timeout(Duration::from_secs(3), bytes).await.unwrap().unwrap()
-        }
+    let Poll::Ready(result) = first else {
+        panic!("404 response waited for a serving permit");
     };
-    assert!(waiting, "a constant answer bypassed serving admission");
+    let bytes = result.unwrap();
     assert_eq!(bytes.as_ref(), b"Not found.");
-    assert!(collecting.is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(serving.available_permits(), 0);
+    drop(occupied);
     assert_eq!(serving.available_permits(), 1);
 }
 

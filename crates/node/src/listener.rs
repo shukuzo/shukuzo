@@ -1,19 +1,52 @@
 //! TCP listeners of the node's servers.
 
 use core::net::SocketAddr;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
 use std::os::fd::OwnedFd;
 
 use rustix::io::Errno;
-use rustix::net::{AddressFamily, SocketType};
+use rustix::net::{AddressFamily, SocketType, sockopt};
 use sc_network::Multiaddr;
 use sc_network::multiaddr::Protocol;
+use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Finite listen backlog passed to `listen(2)`, bounding unaccepted socket memory.
+const ACCEPT_BACKLOG: i32 = 1024;
+
+/// Default per-socket receive and send buffer size (64 KiB requested; 128 KiB effective on Linux).
+pub const SOCKET_BUFFER_BYTES: usize = 64 << 10;
+
+/// Receive buffer size used while receiving a large JSON-RPC body (`> 64 KiB`).
+///
+/// Requests 3 MiB so large WAN uploads run at full speed (subject to the host's `rmem_max` clamp
+/// on Linux) before `pin_recv_buffer` restores `SOCKET_BUFFER_BYTES`.
+pub const UNLOCKED_RECV_BUFFER_BYTES: usize = 3 << 20;
 
 /// The wait before accepting again after a failure of the listener itself, such as descriptor
 /// exhaustion, as axum's server waits.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+/// Maximum trailing bytes discarded while waiting for peer EOF during a clean close.
+const CLEAN_CLOSE_DRAIN_CAP: usize = SOCKET_BUFFER_BYTES;
+
+/// Stack scratch buffer size used while draining peer bytes during a clean close.
+const CLEAN_CLOSE_SCRATCH_BYTES: usize = 256;
+
+/// Poll interval while waiting for a half-closed Linux peer to ACK our queued reply and `FIN`.
+const CLEAN_CLOSE_DRAIN_POLL: Duration = Duration::from_millis(5);
+
+/// Send-side kernel memory policy applied to an accepted client TCP socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendCap {
+    /// Caps unsent send-queue bytes via `TCP_NOTSENT_LOWAT` while keeping `SO_SNDBUF` autotuned.
+    Lowat(usize),
+    /// Pins `SO_SNDBUF` directly (used where bulk WAN download throughput is not needed).
+    Buffer(usize),
+}
 
 /// A P2P socket held without listening until litep2p takes over.
 #[derive(Debug)]
@@ -28,8 +61,8 @@ pub enum Presence {
     Required,
 }
 
-/// Binds and listens at `address`, ready for `TcpListener::from_std`. The kernel bounds the
-/// accept queue (`net.core.somaxconn` on Linux).
+/// Binds and listens at `address` with a finite backlog (`ACCEPT_BACKLOG`), ready for
+/// `TcpListener::from_std`.
 ///
 /// An IPv6 socket is bound to IPv6 alone: a dual-stack `[::]` holds its port on IPv4 too, so
 /// beside `0.0.0.0` at the same port its bind fails on Linux. An `Optional` address the host has no
@@ -51,7 +84,7 @@ pub fn bind(
 
 fn server(address: &SocketAddr) -> io::Result<std::net::TcpListener> {
     let Socket(socket) = reserve(address)?;
-    rustix::net::listen(&socket, i32::MAX)?;
+    rustix::net::listen(&socket, ACCEPT_BACKLOG)?;
     let listener = std::net::TcpListener::from(socket);
     listener.set_nonblocking(true)?;
     Ok(listener)
@@ -111,9 +144,9 @@ fn reserve(address: &SocketAddr) -> io::Result<Socket> {
     let socket = rustix::net::socket(domain, SocketType::STREAM, None)?;
     rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
     if address.is_ipv6() {
-        rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
+        sockopt::set_ipv6_v6only(&socket, true)?;
     }
-    rustix::net::sockopt::set_socket_reuseaddr(&socket, true)?;
+    sockopt::set_socket_reuseaddr(&socket, true)?;
     rustix::net::bind(&socket, address)?;
     Ok(Socket(socket))
 }
@@ -134,27 +167,198 @@ pub(crate) fn socket(address: &Multiaddr) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-/// Accepts the next connection on `listener`.
-///
-/// Skips failed queued connections at once. Other failures, including descriptor exhaustion,
-/// delay the next attempt by `ACCEPT_RETRY`.
-pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+async fn accept_next(listener: &TcpListener, exhausted: &mut bool) -> (TcpStream, SocketAddr) {
     // Bound: waits on incoming TCP connections until one is accepted or the caller cancels the future.
     loop {
         match listener.accept().await {
-            Ok(accepted) => return accepted,
+            Ok(accepted) => {
+                *exhausted = false;
+                return accepted;
+            }
             Err(error) if queued_failure(&error) => {}
             Err(error) => {
-                log_accept_error(&error);
+                log_accept_error(&error, exhausted);
                 tokio::time::sleep(ACCEPT_RETRY).await;
             }
         }
     }
 }
 
-fn log_accept_error(error: &io::Error) {
+/// Accepts the next connection on `listener` and applies the shared client socket policy before
+/// handing the socket to the caller.
+///
+/// Sets `TCP_NODELAY`, `SO_LINGER { onoff: 1, linger: 0 }`, `SO_RCVBUF = 64 KiB` (on the accepted
+/// socket, never on the listener so TCP window scale 7 holds), and `send`. Drops any socket whose
+/// configuration fails and continues accepting.
+pub async fn accept_with(listener: &TcpListener, send: SendCap) -> (TcpStream, SocketAddr) {
+    let mut exhausted = false;
+    // Bound: waits on incoming TCP connections until one is accepted and configured or cancelled.
+    loop {
+        let (stream, peer) = accept_next(listener, &mut exhausted).await;
+        if let Err(error) = configure_accepted(&stream, send) {
+            let cause: &dyn core::error::Error = &error;
+            tracing::debug!(error = cause, "dropping socket after option setup failed");
+            continue;
+        }
+        return (stream, peer);
+    }
+}
+
+fn configure_accepted(stream: &TcpStream, send: SendCap) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    sockopt::set_socket_linger(stream, Some(Duration::ZERO))?;
+    pin_recv_buffer(stream)?;
+    apply_send_cap(stream, send)?;
+    Ok(())
+}
+
+/// Pins an accepted socket's receive buffer to `SOCKET_BUFFER_BYTES` (64 KiB).
+///
+/// # Errors
+///
+/// Returns the OS error if `SO_RCVBUF` cannot be applied.
+pub fn pin_recv_buffer(stream: &TcpStream) -> io::Result<()> {
+    sockopt::set_socket_recv_buffer_size(stream, SOCKET_BUFFER_BYTES)?;
+    Ok(())
+}
+
+/// Temporarily raises an accepted socket's receive buffer for a large request body (`> 64 KiB`).
+///
+/// Callers must call [`pin_recv_buffer`] once the body ends so idle keep-alive sockets return to
+/// `SOCKET_BUFFER_BYTES`.
+///
+/// # Errors
+///
+/// Returns the OS error if `SO_RCVBUF` cannot be updated.
+pub fn unlock_recv_buffer(stream: &TcpStream) -> io::Result<()> {
+    sockopt::set_socket_recv_buffer_size(stream, UNLOCKED_RECV_BUFFER_BYTES)?;
+    Ok(())
+}
+
+fn apply_send_cap(stream: &TcpStream, send: SendCap) -> io::Result<()> {
+    cfg_select! {
+        target_os = "linux" => match send {
+            SendCap::Lowat(bytes) => {
+                let lowat = u32::try_from(bytes).unwrap_or(u32::MAX);
+                socket2::SockRef::from(stream).set_tcp_notsent_lowat(lowat)
+            }
+            SendCap::Buffer(bytes) => {
+                sockopt::set_socket_send_buffer_size(stream, bytes).map_err(io::Error::from)
+            }
+        },
+        _ => match send {
+            SendCap::Lowat(_) => Ok(()),
+            SendCap::Buffer(bytes) => {
+                sockopt::set_socket_send_buffer_size(stream, bytes).map_err(io::Error::from)
+            }
+        },
+    }
+}
+
+fn send_queue_unacked(stream: &TcpStream) -> bool {
+    cfg_select! {
+        // On Linux, `getpeername` stays `Ok` through `LAST_ACK`/`CLOSING` until the peer ACKs our
+        // queued reply bytes and `FIN`, transitioning the socket to `TCP_CLOSE` (`ENOTCONN`).
+        target_os = "linux" => stream.peer_addr().is_ok(),
+        _ => {
+            let _ = stream;
+            false
+        }
+    }
+}
+
+/// Pollable state machine driving a clean TCP half-close (`SHUT_WR`) followed by peer EOF and
+/// send-queue drain wait.
+///
+/// Callers must keep their [`crate::sockets::Socket`] permit alive while polling this state so
+/// `SO_LINGER { 1, 0 }` never truncates clean replies while stalled drops still reset immediately
+/// with zero TCP orphans.
+#[derive(Default)]
+pub struct CleanClose {
+    peer_eof: bool,
+    drained: usize,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    drain_wait: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl CleanClose {
+    /// Drives `SHUT_WR` and waits up to `timeout` for peer EOF and final ACK before returning
+    /// `Poll::Ready`.
+    pub fn poll(
+        &mut self,
+        stream: &mut TcpStream,
+        timeout: Duration,
+        context: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let deadline = match self.deadline.as_mut() {
+            Some(deadline) => deadline,
+            None => {
+                std::task::ready!(Pin::new(&mut *stream).poll_shutdown(context))?;
+                self.deadline.insert(Box::pin(tokio::time::sleep(timeout)))
+            }
+        };
+        if deadline.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        let mut scratch = [0_u8; CLEAN_CLOSE_SCRATCH_BYTES];
+        // Bound: exits on peer EOF, error, `CLEAN_CLOSE_DRAIN_CAP`, or pending read.
+        while !self.peer_eof {
+            let mut buffer = ReadBuf::new(&mut scratch);
+            let Ok(()) = std::task::ready!(Pin::new(&mut *stream).poll_read(context, &mut buffer))
+            else {
+                return Poll::Ready(Ok(()));
+            };
+            let read = buffer.filled().len();
+            if read == 0 {
+                self.peer_eof = true;
+                break;
+            }
+            self.drained = self.drained.saturating_add(read);
+            if self.drained >= CLEAN_CLOSE_DRAIN_CAP {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        // Bound: polls `send_queue_unacked` until peer ACKs our reply+FIN or `deadline` expires.
+        while send_queue_unacked(stream) {
+            let wait = self
+                .drain_wait
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(CLEAN_CLOSE_DRAIN_POLL)));
+            std::task::ready!(wait.as_mut().poll(context));
+            self.drain_wait = None;
+            if deadline.as_mut().poll(context).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Performs a clean half-close (`SHUT_WR`) and waits up to `timeout` for peer EOF.
+///
+/// Callers must hold their connection permit across this call. Stalled or crashed drops skip this
+/// function so `SO_LINGER { 1, 0 }` resets the socket immediately with zero orphans.
+pub async fn clean_close(stream: &mut TcpStream, timeout: Duration) {
+    let mut state = CleanClose::default();
+    // reason: clean close is best-effort before dropping the socket.
+    core::future::poll_fn(|context| state.poll(stream, timeout, context)).await.unwrap_or(());
+}
+
+fn log_accept_error(error: &io::Error, exhausted: &mut bool) {
     let cause: &dyn core::error::Error = error;
-    tracing::debug!(error = cause, "accept failed");
+    if is_descriptor_exhaustion(error) {
+        if !*exhausted {
+            *exhausted = true;
+            tracing::warn!(error = cause, "accept failed: file descriptor limit reached");
+        } else {
+            tracing::debug!(error = cause, "accept failed: file descriptor limit reached");
+        }
+    } else {
+        tracing::debug!(error = cause, "accept failed");
+    }
+}
+
+pub(crate) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
+    matches!(error.raw_os_error().map(Errno::from_raw_os_error), Some(Errno::MFILE | Errno::NFILE))
 }
 
 /// Whether `error` is the failure of one queued connection rather than of the listener.

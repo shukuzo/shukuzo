@@ -5,12 +5,17 @@
 //! HTTP starts a new input wait after each response's output;
 //! Flight's first complete message or completed response ends its input deadline.
 
+use core::fmt;
+use core::net::IpAddr;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::sync::Arc;
 
+use shukuzo_store::SeedableRandomState;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(crate) mod idle;
 
 /// Maximum wait for a complete request, starting again after each HTTP response's output.
 pub const FIRST_REQUEST: Duration = Duration::from_secs(10);
@@ -22,10 +27,25 @@ pub const KEEPALIVE: Duration = Duration::from_secs(30);
 /// Maximum wait for a keepalive pong, or for pending output to drain a byte.
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One listener's sockets: at most `limit` open, with input waits bounded by `timeout`.
+/// One or more listeners' shared sockets: at most `limit` open, with input waits bounded by `timeout`,
+/// and one shared idle-eviction table across JSON-RPC and Flight SQL listeners.
+#[derive(Clone)]
 pub struct Sockets {
     permits: Arc<Semaphore>,
+    idle: Arc<idle::Idle>,
+    evicting: Arc<tokio::sync::Mutex<()>>,
+    limit: usize,
     timeout: Duration,
+}
+
+impl fmt::Debug for Sockets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sockets")
+            .field("limit", &self.limit)
+            .field("available", &self.permits.available_permits())
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Sockets {
@@ -35,7 +55,39 @@ impl Sockets {
     ///
     /// Panics if `limit` exceeds [`Semaphore::MAX_PERMITS`].
     pub fn new(limit: usize, timeout: Duration) -> Self {
-        Self { permits: Arc::new(Semaphore::new(limit)), timeout }
+        Self::seeded(limit, timeout, SeedableRandomState::fixed())
+    }
+
+    /// Creates a shared socket pool suitable for sharing across IPv4, IPv6, and Flight SQL listeners.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` exceeds [`Semaphore::MAX_PERMITS`].
+    pub fn shared(limit: usize, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self::new(limit, timeout))
+    }
+
+    /// Creates a shared socket pool whose idle-eviction peer map uses `hasher`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` exceeds [`Semaphore::MAX_PERMITS`].
+    pub fn shared_seeded(
+        limit: usize,
+        timeout: Duration,
+        hasher: SeedableRandomState,
+    ) -> Arc<Self> {
+        Arc::new(Self::seeded(limit, timeout, hasher))
+    }
+
+    /// Configured maximum number of simultaneously admitted sockets.
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Number of currently free connection places.
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
     }
 
     /// The place of an accepted socket, unless the listener's limit is full; its first-request
@@ -47,17 +99,56 @@ impl Sockets {
     pub fn admit(&self) -> Option<Socket> {
         // reason: the semaphore is never closed, so a refusal is the listener's limit, full.
         let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
-        Some(Socket {
+        Some(self.wrap(permit))
+    }
+
+    /// Admits a socket immediately or evicts the oldest idle HTTP keep-alive connection (preferring
+    /// `address` first) under a single eviction lock shared across JSON-RPC and Flight SQL.
+    pub async fn admit_or_replace(&self, address: &IpAddr) -> Option<Socket> {
+        if let Some(socket) = self.admit() {
+            return Some(socket);
+        }
+        let _evicting_guard = self.evicting.lock().await;
+        let acquire = Arc::clone(&self.permits).acquire_owned();
+        tokio::pin!(acquire);
+        let permit = match core::future::poll_fn(|cx| Poll::Ready(acquire.as_mut().poll(cx))).await
+        {
+            Poll::Ready(permit) => permit.ok()?,
+            Poll::Pending => {
+                if !self.idle.close_oldest(&address.to_canonical()) {
+                    return match core::future::poll_fn(|cx| Poll::Ready(acquire.as_mut().poll(cx)))
+                        .await
+                    {
+                        Poll::Ready(Ok(permit)) => Some(self.wrap(permit)),
+                        Poll::Ready(Err(_)) | Poll::Pending => None,
+                    };
+                }
+                acquire.await.ok()?
+            }
+        };
+        Some(self.wrap(permit))
+    }
+
+    pub(crate) fn idle(&self) -> &Arc<idle::Idle> {
+        &self.idle
+    }
+
+    fn wrap(&self, permit: OwnedSemaphorePermit) -> Socket {
+        Socket {
             deadline: Some(Box::pin(tokio::time::sleep(self.timeout))),
             timeout: self.timeout,
             permit,
-        })
+        }
     }
 
-    /// Ready once the listener has a free place.
-    pub(crate) async fn freed(&self) {
-        // reason: the semaphore is never closed, so the acquisition waits for a free place.
-        drop(self.permits.acquire().await);
+    fn seeded(limit: usize, timeout: Duration, hasher: SeedableRandomState) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(limit)),
+            idle: Arc::new(idle::Idle::new(hasher)),
+            evicting: Arc::new(tokio::sync::Mutex::new(())),
+            limit,
+            timeout,
+        }
     }
 }
 
@@ -120,6 +211,10 @@ mod tests {
     impl Sockets {
         pub(crate) fn permits(&self) -> Arc<Semaphore> {
             Arc::clone(&self.permits)
+        }
+
+        pub(crate) async fn freed(&self) {
+            drop(self.permits.acquire().await);
         }
     }
 

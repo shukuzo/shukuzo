@@ -11,9 +11,9 @@ use parking_lot::{Mutex, RwLock};
 use sc_client_api::backend::{self, BlockImportOperation, NewBlockState, TrieCacheContext};
 use sc_client_api::{AuxStore, UsageInfo};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::SeedableRandomState;
-use shukuzo_store::cache::SharedPool;
+use shukuzo_store::cache::{self, SharedPool};
 use shukuzo_store::frame::FrameError;
 use shukuzo_store::ladder::{self, PageError, Seek, StateCache, StateFetch};
 use shukuzo_workers::shared_page::{SharedPageReader, Snapshot};
@@ -45,9 +45,51 @@ use crate::rpc::remote::cache::{
     FlightError, ReadCache, Reads, StateProvenance, StorageBytes, StorageRead,
 };
 
-const NODE_CACHE_BYTES: usize = shukuzo_store::frame::CALL_BYTES;
+/// The budget of a backend whose process gave it none of its own.
+const STANDALONE_BYTES: usize = 1 << 30;
+
+/// The values that all requests together keep of the state they read hold at most this part of the
+/// process's budget.
+const TRIE_SHARE: usize = 8;
+
+/// Trie nodes take this part of the read cache's bytes.
+const NODE_SHARE: usize = 8;
+
+/// Runtime metadata takes this part of the read cache's bytes, up to `METADATA_BYTES`.
+const METADATA_SHARE: usize = 2;
+const METADATA_BYTES: usize = 64 << 20;
 
 type NodeCache = SharedPool<H256, DBValue, BuildHasherDefault<DefaultHasher>>;
+
+/// An account of at most `limit` bytes drawn from the room `parent` holds free.
+fn share(parent: &Arc<Budget>, limit: usize) -> Arc<Budget> {
+    let held = Arc::new(Mutex::new(parent.charge(0).expect("a budget admits an empty charge")));
+    let budget = Budget::with_reservation(limit.max(1), move |bytes| {
+        if resize(&mut held.lock(), bytes) { Ok(()) } else { Err(MemoryError::Exhausted) }
+    });
+    Arc::new(budget.expect("the share is positive"))
+}
+
+fn resize(held: &mut Charge, bytes: usize) -> bool {
+    held.shrink(held.bytes().saturating_sub(bytes));
+    cache::cover(held, bytes)
+}
+
+/// What every state backend of the process shares: decoded trie nodes, which their hash identifies
+/// at any block, and the room for the values each backend has read, which it returns on drop.
+#[derive(Clone)]
+struct StateCaches {
+    nodes: Arc<NodeCache>,
+    values: Arc<Budget>,
+}
+
+impl StateCaches {
+    fn new(memory: &Arc<Budget>, node_bytes: usize) -> Self {
+        let nodes = u64::try_from(node_bytes).expect("usize fits inside u64");
+        let nodes = SharedPool::within(memory, nodes, 1, None, BuildHasherDefault::new());
+        Self { nodes: Arc::new(nodes), values: share(memory, memory.limit() / TRIE_SHARE) }
+    }
+}
 
 fn copy_error(error: &BoundaryError) -> BoundaryError {
     match error {
@@ -77,24 +119,14 @@ pub struct RemoteTrieDb {
 }
 
 impl RemoteTrieDb {
-    /// Creates a trie node reader targeting `block` with a bounded per-trie node cache.
-    pub(crate) fn new(client: BoundaryClient, block: &H256, capacity: usize) -> Self {
-        Self {
-            client,
-            block: *block,
-            nodes: Arc::new(SharedPool::with_hasher(
-                u64::try_from(capacity).expect("usize fits inside u64"),
-                1,
-                None,
-                BuildHasherDefault::new(),
-            )),
-            error: Arc::new(Mutex::new(None)),
-        }
-    }
-
     /// Takes the first boundary error observed during state or trie lookups, if any.
     pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
         self.error.lock().take()
+    }
+
+    /// Creates a trie node reader targeting `block` over the shared node cache.
+    fn new(client: BoundaryClient, block: &H256, nodes: Arc<NodeCache>) -> Self {
+        Self { client, block: *block, nodes, error: Arc::new(Mutex::new(None)) }
     }
 
     fn capture_error(&self, error: &BoundaryError) {
@@ -319,12 +351,33 @@ pub struct RemoteTrie {
         reason = "each trie initializes its ladder once on the first state read"
     )]
     cache: OnceLock<StateCache>,
+    values: Arc<Budget>,
 }
 
 impl RemoteTrie {
-    /// Creates a state backend at `block` with committed `state_root`.
+    /// Creates a state backend at `block` with committed `state_root` and caches of its own.
     pub fn new(client: BoundaryClient, block: &H256, state_root: &H256) -> Self {
-        let db = RemoteTrieDb::new(client.clone(), block, NODE_CACHE_BYTES);
+        Self::sharing(
+            client,
+            block,
+            state_root,
+            StateCaches::new(&standalone(), STANDALONE_BYTES / 32),
+        )
+    }
+
+    /// Takes the first boundary error observed during state or trie lookups, if any.
+    pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
+        self.trie.backend_storage().take_blockchain_error()
+    }
+
+    fn sharing(
+        client: BoundaryClient,
+        block: &H256,
+        state_root: &H256,
+        caches: StateCaches,
+    ) -> Self {
+        let StateCaches { nodes, values } = caches;
+        let db = RemoteTrieDb::new(client.clone(), block, nodes);
         let trie = TrieBackendBuilder::new(db, *state_root).build();
         Self {
             client,
@@ -335,21 +388,13 @@ impl RemoteTrie {
                 reason = "the per-trie ladder declared by RemoteTrie"
             )]
             cache: OnceLock::new(),
+            values,
         }
     }
 
-    /// Takes the first boundary error observed during state or trie lookups, if any.
-    pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
-        self.trie.backend_storage().take_blockchain_error()
-    }
-
     fn state_cache(&self) -> &StateCache {
-        self.cache.get_or_init(|| {
-            StateCache::new(&Arc::new(
-                Budget::try_new(shukuzo_store::frame::CALL_BYTES)
-                    .expect("the call budget is positive"),
-            ))
-        })
+        self.cache
+            .get_or_init(|| StateCache::new(&share(&self.values, shukuzo_store::frame::CALL_BYTES)))
     }
 
     const fn fetch(&self) -> RemoteFetch<'_> {
@@ -740,7 +785,7 @@ impl ReadSource {
         })?;
         let value = raw.map(bytes::Bytes::from);
         if let Some(provenance) = self.live_provenance(&read.block) {
-            self.cache.put_storage(Arc::clone(read), value.clone(), provenance);
+            return Ok(self.cache.put_storage(Arc::clone(read), value, provenance));
         }
         Ok(value)
     }
@@ -952,19 +997,57 @@ impl sp_blockchain::Backend<Block> for RemoteBlockchain {
 pub struct RemoteBackend {
     blockchain: RemoteBlockchain,
     import_lock: RwLock<()>,
+    memory: Arc<Budget>,
+    caches: StateCaches,
+    metadata_bytes: usize,
+}
+
+fn standalone() -> Arc<Budget> {
+    Arc::new(Budget::try_new(STANDALONE_BYTES).expect("the standalone budget is positive"))
 }
 
 impl RemoteBackend {
-    /// Creates a read-only backend with an explicitly sized, seeded serving read cache.
-    pub fn with_cache(
+    /// Creates a read-only backend bounded by `memory`. Runtime heaps charge `memory` as other
+    /// requests do; store reads, trie nodes and runtime metadata share `read_cache_bytes` from
+    /// the room `memory` holds free.
+    pub fn within(
+        memory: &Arc<Budget>,
         client: BoundaryClient,
         shared_page: Arc<SharedPageReader>,
         read_cache_bytes: usize,
         hasher: SeedableRandomState,
     ) -> Self {
-        let cache = ReadCache::new(read_cache_bytes, hasher);
+        let metadata_bytes = (read_cache_bytes / METADATA_SHARE).min(METADATA_BYTES);
+        let node_bytes = read_cache_bytes / NODE_SHARE;
+        let cache = ReadCache::new(memory, read_cache_bytes - metadata_bytes - node_bytes, hasher);
         let blockchain = RemoteBlockchain { source: ReadSource { client, shared_page, cache } };
-        Self { blockchain, import_lock: RwLock::new(()) }
+        Self {
+            blockchain,
+            import_lock: RwLock::new(()),
+            memory: Arc::clone(memory),
+            caches: StateCaches::new(memory, node_bytes),
+            metadata_bytes,
+        }
+    }
+
+    /// The budget that bounds what the process holds.
+    pub const fn memory(&self) -> &Arc<Budget> {
+        &self.memory
+    }
+
+    /// The part of the read cache's bytes that runtime metadata takes.
+    pub(crate) const fn metadata_bytes(&self) -> usize {
+        self.metadata_bytes
+    }
+
+    /// The state at `block` with committed `state_root`, read through the shared caches.
+    pub fn trie(&self, block: &H256, state_root: &H256) -> RemoteTrie {
+        RemoteTrie::sharing(self.boundary().clone(), block, state_root, self.caches.clone())
+    }
+
+    /// The read cache, whose occupancy the metrics endpoint reports.
+    pub(crate) const fn read_cache(&self) -> &Arc<ReadCache> {
+        &self.blockchain.source.cache
     }
 
     /// Returns a handle to the boundary client.
@@ -1186,12 +1269,9 @@ impl RemoteBackend {
         {
             for index in misses {
                 let key = keys.get(index).expect("miss index lies within keys");
-                let value = results.get(index).expect("one result per key");
-                source.cache.put_storage(
-                    StorageRead::new(block, child, &key.0),
-                    value.clone(),
-                    provenance,
-                );
+                let value = results.get_mut(index).expect("one result per key");
+                let read = StorageRead::new(block, child, &key.0);
+                *value = source.cache.put_storage(read, value.take(), provenance);
             }
         }
         Ok(Some(results))
@@ -1314,9 +1394,7 @@ impl backend::Backend<Block> for RemoteBackend {
         let availability =
             self.try_state_availability(&hash).map_err(BoundaryError::into_blockchain_error)?;
         match availability {
-            StateAvailability::Available(state_root) => {
-                Ok(RemoteTrie::new(self.boundary().clone(), &hash, &state_root))
-            }
+            StateAvailability::Available(state_root) => Ok(self.trie(&hash, &state_root)),
             StateAvailability::Discarded => {
                 Err(BoundaryError::Remote(WireError::StateDiscarded { hash })
                     .into_blockchain_error())
@@ -1358,11 +1436,16 @@ mod tests {
 
     impl RemoteBackend {
         pub(crate) fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
-            Self::with_cache(client, shared_page, 16 << 20, SeedableRandomState::fixed())
+            Self::within(&standalone(), client, shared_page, 16 << 20, SeedableRandomState::fixed())
         }
     }
 
     impl RemoteTrieDb {
+        pub(crate) fn within(client: BoundaryClient, block: &H256, limit: usize) -> Self {
+            let memory = Arc::new(Budget::try_new(limit).unwrap());
+            Self::new(client, block, StateCaches::new(&memory, limit).nodes)
+        }
+
         pub(crate) fn cached_node_bytes(&self) -> usize {
             usize::try_from(self.nodes.budget().used()).unwrap()
         }

@@ -356,6 +356,8 @@ async fn unread_flight_output_releases_its_statement() {
     let (server, supervisor, loopback) = server_over(store, Some(metrics)).await;
     let (address, task) = start(server, sockets::FIRST_REQUEST).await;
     let mut socket = open(address).await;
+    let mut unread = open(address).await;
+    let opened = tokio::time::Instant::now();
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
         .unwrap()
         .initial_stream_window_size(WINDOW);
@@ -370,6 +372,7 @@ async fn unread_flight_output_releases_its_statement() {
     let schema = client.get_schema(descriptor).await.unwrap().into_inner();
     assert!(!schema.schema.is_empty());
     assert_eq!(ended(), 0);
+    call(&mut unread, "DoGet", 1, &ticket).await;
     call(&mut socket, "DoGet", 1, &ticket).await;
     let received = shukuzo_test_utils::wait::completed(
         "DoGet finishes as the reader grants a window at a time",
@@ -377,7 +380,7 @@ async fn unread_flight_output_releases_its_statement() {
     )
     .await;
     assert_eq!(row_count(&received).await, rows);
-    assert_eq!(ended(), 3, "an unread DoGet still holds its statement");
+    assert_eq!(ended(), 4, "an unread DoGet still holds its statement");
     let status = stalled.try_collect::<Vec<_>>().await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert_eq!(
@@ -389,6 +392,10 @@ async fn unread_flight_output_releases_its_statement() {
     );
     drop(reset);
     drop(client);
+    // HTTP/2 still holds the piece the raw client has no window for; its connection frees it.
+    ping(&mut unread).await;
+    tokio::time::sleep_until(opened + sockets::KEEPALIVE).await;
+    closed(&mut unread).await;
     task.abort();
     let _ = task.await;
     drop(loopback);

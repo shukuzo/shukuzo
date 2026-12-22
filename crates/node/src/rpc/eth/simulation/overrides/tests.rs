@@ -87,11 +87,12 @@ async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
 fn two_request_limit_slot_maps_do_not_fit_the_input_budget_together() {
     let (request, raw, _) = crate::rpc::eth::tests::override_request_at_limit();
     let raw: &RawValue = serde_json::from_str(&request[raw]).unwrap();
-    let input = crate::rpc::server::input().unwrap();
+    let input = crate::rpc::server::root_budget(512 << 20).unwrap();
     let _bodies =
         [input.charge(request.capacity()).unwrap(), input.charge(request.capacity()).unwrap()];
-    let _first = overrides::Accounts::decode(raw, &input).unwrap();
-    let second = overrides::Accounts::decode(raw, &input);
+    let _first =
+        futures::executor::block_on(overrides::Accounts::decode_async(raw, &input)).unwrap();
+    let second = futures::executor::block_on(overrides::Accounts::decode_async(raw, &input));
     assert!(matches!(second, Err(RpcError::Eth(EthError::OverrideMemory(MemoryError::Exhausted)))));
 }
 
@@ -133,7 +134,8 @@ async fn measure_override(node: &Native, text: String, rows: usize, body: usize,
             let _transport = input.charge(body).unwrap();
             let raw: &RawValue = serde_json::from_str(&text).unwrap();
             let actual = shukuzo_test_utils::allocations::peak(1_usize);
-            let decoded = overrides::Accounts::decode(raw, &input)?;
+            let decoded =
+                futures::executor::block_on(overrides::Accounts::decode_async(raw, &input))?;
             let decode_charge = charged(&input, body);
             assert!(actual.bytes() <= decode_charge);
             let decode_peak = actual.bytes();

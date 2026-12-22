@@ -78,13 +78,14 @@ pub struct BoundStore<T: 'static, V: View> {
 
 impl<T: 'static, V: View> BoundStore<T, V> {
     /// Instantiates `pre` once in a fresh store and binds its exported linear memory
-    /// `memory_export`.
+    /// `memory_export` through `view`.
     pub fn instantiate(
         pre: &InstancePre<Bound<T, V>>,
         memory_export: &str,
+        view: V,
         data: T,
     ) -> Result<Self, InstantiateError> {
-        let mut store = Store::new(pre.module().engine(), Bound { view: V::default(), data });
+        let mut store = Store::new(pre.module().engine(), Bound { view, data });
         let instance = V::instantiate(pre, memory_export, &mut store)?;
         let Some(export) = instance.get_export(&mut store, memory_export) else {
             return Err(InstantiateError::MissingMemory);
@@ -187,7 +188,7 @@ impl<'borrow, T: 'static, V: View> Access<'borrow, T, V> {
 }
 
 /// The instance's linear memory policy.
-pub trait View: Default + Sized + 'static {
+pub trait View: Sized + 'static {
     /// Configures `store` and instantiates `pre` under this view's memory grant policy.
     fn instantiate<T: 'static>(
         pre: &InstancePre<Bound<T, Self>>,
@@ -279,7 +280,21 @@ impl View for FixedView {
 #[derive(Default)]
 pub struct Growing {
     memory: Option<Memory>,
-    heap_end: Option<usize>,
+    /// The bytes that the memory may take.
+    heap_end: usize,
+    admit: Option<Box<dyn FnMut(usize) -> bool + Send>>,
+}
+
+impl Growing {
+    /// A memory whose size `admit` accepts before it is mapped. A growth that then fails returns
+    /// to the size before it. What `admit` owns lives as long as the instance.
+    pub fn admitted<F: FnMut(usize) -> bool + Send + 'static>(admit: F) -> Self {
+        Self { admit: Some(Box::new(admit)), ..Self::default() }
+    }
+
+    fn admits(&mut self, bytes: usize) -> bool {
+        self.admit.as_mut().is_none_or(|admit| admit(bytes))
+    }
 }
 
 impl wasmtime::ResourceLimiter for Growing {
@@ -289,8 +304,7 @@ impl wasmtime::ResourceLimiter for Growing {
         desired: usize,
         _: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        let end = self.heap_end.get_or_insert(desired);
-        Ok(desired <= *end)
+        Ok(desired <= self.heap_end)
     }
 
     fn table_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> wasmtime::Result<bool> {
@@ -320,8 +334,14 @@ impl View for Growing {
             }
             _ => 0,
         };
-        let Some(result) = shukuzo_allocator::try_granted(initial, || pre.instantiate(store))
-        else {
+        let view = &mut store.data_mut().view;
+        let granted = if view.admits(initial) {
+            view.heap_end = initial;
+            shukuzo_allocator::try_granted(initial, || pre.instantiate(store))
+        } else {
+            None
+        };
+        let Some(result) = granted else {
             return Err(InstantiateError::Instantiate(wasmtime::Error::msg(
                 "memory grant refused",
             )));
@@ -352,7 +372,7 @@ impl View for Growing {
     fn grow<T, F: FnOnce(&T) -> u64>(access: &mut Access<'_, T, Self>, end: F) {
         let Some(memory) = access.0.data().view.memory else { return };
         let end = end(access.data());
-        let Some(current) = access.0.data().view.heap_end else { return };
+        let current = access.0.data().view.heap_end;
         let bytes = u64::try_from(current).expect("a slice length fits in u64");
         if end <= bytes {
             return;
@@ -364,13 +384,19 @@ impl View for Growing {
             return;
         }
         let limit = usize::try_from(pages * page.get()).expect("wasm32 memory fits the host");
-        access.0.data_mut().view.heap_end = Some(limit);
+        let view = &mut access.0.data_mut().view;
+        if !view.admits(limit) {
+            return;
+        }
+        view.heap_end = limit;
         let grown = shukuzo_allocator::try_granted(limit - current, || {
             memory.grow(&mut access.0, pages - bytes / page)
         });
         if !matches!(grown, Some(Ok(_))) {
             // The allocator reports out of space from the unchanged slice.
-            access.0.data_mut().view.heap_end = Some(current);
+            let refused = &mut access.0.data_mut().view;
+            let _ = refused.admits(current);
+            refused.heap_end = current;
         }
     }
 }
@@ -395,7 +421,8 @@ mod tests {
         let module = Module::new(&engine, wasm).unwrap();
         let pre =
             Linker::<Bound<(), crate::Growing>>::new(&engine).instantiate_pre(&module).unwrap();
-        let mut store = BoundStore::instantiate(&pre, "memory", ()).unwrap();
+        let mut store =
+            BoundStore::instantiate(&pre, "memory", crate::Growing::default(), ()).unwrap();
         let grow = store.export("grow").unwrap().into_func().unwrap();
         let grow = store.func_typed::<(), i32>(grow).unwrap();
         let base = store.memory().as_ptr();
@@ -410,6 +437,30 @@ mod tests {
         }
     }
 
+    const PAGE: usize = 65_536;
+
+    #[test]
+    fn admission_bounds_the_whole_memory() {
+        let engine = Engine::default();
+        let module = Module::new(
+            &engine,
+            wat::parse_str(r#"(module (memory (export "memory") 1 9))"#).unwrap(),
+        )
+        .unwrap();
+        let pre =
+            Linker::<Bound<(), crate::Growing>>::new(&engine).instantiate_pre(&module).unwrap();
+        let limited = |limit: usize| crate::Growing::admitted(move |bytes| bytes <= limit);
+        assert_matches!(
+            BoundStore::instantiate(&pre, "memory", limited(PAGE - 1), ()).map(drop),
+            Err(InstantiateError::Instantiate(_))
+        );
+        let mut store = BoundStore::instantiate(&pre, "memory", limited(3 * PAGE), ()).unwrap();
+        for (end, pages) in [(2 * PAGE, 2), (4 * PAGE, 2), (3 * PAGE, 3), (4 * PAGE, 3)] {
+            crate::Growing::grow(&mut store.context(), |()| u64::try_from(end).unwrap());
+            assert_eq!(store.memory().len(), pages * PAGE);
+        }
+    }
+
     #[test]
     fn instantiate_rejects_growable_memory() {
         let engine = Engine::default();
@@ -420,7 +471,7 @@ mod tests {
             let pre =
                 Linker::<Bound<(), FixedView>>::new(&engine).instantiate_pre(&module).expect("pre");
             assert_matches!(
-                BoundStore::instantiate(&pre, "memory", ()).map(drop),
+                BoundStore::instantiate(&pre, "memory", FixedView::default(), ()).map(drop),
                 Err(InstantiateError::MemoryNotFixed),
                 "{wat_src}"
             );
@@ -434,7 +485,7 @@ mod tests {
         let pre =
             Linker::<Bound<(), FixedView>>::new(&engine).instantiate_pre(&missing).expect("pre");
         assert_matches!(
-            BoundStore::instantiate(&pre, "memory", ()).map(drop),
+            BoundStore::instantiate(&pre, "memory", FixedView::default(), ()).map(drop),
             Err(InstantiateError::MissingMemory)
         );
 
@@ -446,7 +497,7 @@ mod tests {
         let pre =
             Linker::<Bound<(), FixedView>>::new(&engine).instantiate_pre(&wrong).expect("pre");
         assert_matches!(
-            BoundStore::instantiate(&pre, "memory", ()).map(drop),
+            BoundStore::instantiate(&pre, "memory", FixedView::default(), ()).map(drop),
             Err(InstantiateError::InvalidMemory)
         );
     }
@@ -491,7 +542,8 @@ mod tests {
             )
             .expect("wrap");
         let pre = linker.instantiate_pre(&module).expect("pre");
-        let mut store = BoundStore::instantiate(&pre, "memory", 0_u32).expect("store");
+        let mut store =
+            BoundStore::instantiate(&pre, "memory", FixedView::default(), 0_u32).expect("store");
         *store
             .memory_mut()
             .get_mut(16..)
@@ -535,7 +587,9 @@ mod tests {
                 )
                 .expect("wrap");
             let pre = linker.instantiate_pre(&module).expect("pre");
-            let mut store = BoundStore::instantiate(&pre, "memory", Vec::new()).expect("store");
+            let mut store =
+                BoundStore::instantiate(&pre, "memory", FixedView::default(), Vec::new())
+                    .expect("store");
             let run = store.export("run").and_then(wasmtime::Extern::into_func).expect("run");
             let run = store.func_typed::<(), ()>(run).expect("typed");
             store.call(&run, ()).expect("call");

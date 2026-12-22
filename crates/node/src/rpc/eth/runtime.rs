@@ -34,8 +34,7 @@ impl<'calls> Execution<'calls> {
     pub(crate) fn try_new(calls: &'calls RuntimeCalls, block: &H256) -> Result<Self, RpcError> {
         let resolved =
             calls.client.executor().resolve_code(block).map_err(|source| error(*source))?;
-        let state =
-            RemoteTrie::new(calls.client.backend().boundary().clone(), block, &resolved.root);
+        let state = calls.client.backend().trie(block, &resolved.root);
         Ok(Self {
             calls,
             block: *block,

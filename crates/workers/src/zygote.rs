@@ -47,7 +47,7 @@ pub(crate) const BUDGET: &str = "SHUKUZO_QUERY_BUDGET";
 #[cfg(target_os = "linux")]
 const EXIT_SETUP: i32 = 71;
 
-/// Each slot can contribute one pending child notification.
+/// Chunk size for draining the `SIGCHLD` self-pipe.
 #[cfg(target_os = "linux")]
 const NOTIFICATIONS: usize = 256;
 
@@ -375,9 +375,24 @@ struct Children {
 }
 
 #[cfg(target_os = "linux")]
+fn drain_notifications(exits: &mut UnixStream) -> io::Result<()> {
+    let mut buffer = [0_u8; NOTIFICATIONS];
+    // Bound: reads pending signal-pipe bytes in chunks until the non-blocking socket is empty.
+    loop {
+        match exits.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Children {
     fn reap(&mut self) -> io::Result<bool> {
-        let _ = self.exits.read(&mut [0; NOTIFICATIONS])?;
+        drain_notifications(&mut self.exits)?;
         // Bound: each pass reaps one child, ending when none has exited.
         loop {
             let (pid, status) =
@@ -506,6 +521,7 @@ pub fn run<T, E: core::fmt::Display>(
     };
     let (declaration, altstack) = declare(load, declaration_socket, grants)?;
     let (exits, write) = UnixStream::pair()?;
+    exits.set_nonblocking(true)?;
     let exits_write = write.as_raw_fd();
     let _ = low_level::pipe::register(libc::SIGCHLD, write)?;
     let slots = vec![None; usize::try_from(count).map_err(Error::other)?];
@@ -564,4 +580,28 @@ pub fn try_reuse() -> Option<UnixStream> {
 #[must_use]
 pub const fn try_reuse() -> Option<UnixStream> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use std::io::{ErrorKind, Read as _, Write as _};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::net::UnixStream;
+
+    #[cfg(target_os = "linux")]
+    use crate::zygote;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drain_notifications_empties_more_than_one_chunk() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let burst = vec![1_u8; zygote::NOTIFICATIONS * 3 + 17];
+        writer.write_all(&burst).unwrap();
+        zygote::drain_notifications(&mut reader).unwrap();
+        let mut probe = [0_u8; 1];
+        let error = reader.read(&mut probe).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    }
 }

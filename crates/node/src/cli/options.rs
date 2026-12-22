@@ -184,7 +184,8 @@ Options:
                                   alone; put a proxy in front
       --rpc-methods <METHOD SET>  JSON-RPC methods to expose: auto, safe or unsafe [default: auto]
       --rpc-max-connections <COUNT>
-                                  Maximum JSON-RPC connections per listener [default: 10000]
+                                  Maximum JSON-RPC and Flight SQL connections [default: 10000, or
+                                  fewer where memory or the open-file limit holds fewer]
       --rpc-max-subscriptions-per-connection <COUNT>
                                   Maximum subscriptions per JSON-RPC connection [default: 10000]
       --enable-warp-sync-checkpoint-rpc
@@ -204,7 +205,7 @@ Options:
       --flight-port <PORT>        The Flight SQL port [default: 8815]
       --query-memory <BYTES>      Memory budget for the serving child and SQL query workers
                                   (bytes, or K/M/G/T, KiB/MiB/GiB/TiB) [default: service memory
-                                  minus node reserve]
+                                  less what the node and its connections need]
       --prometheus-port <PORT>    The metrics port [default: 9615]
       --no-prometheus             Serve no metrics
       --public-addr <ADDR>...     Addresses peers reach this node at
@@ -1105,10 +1106,7 @@ impl Root {
             pruning: pruning::Retention { states: self.states, blocks: self.blocks },
             rpc: exposed(self.rpc_external),
             rpc_methods: self.rpc_methods.unwrap_or(Run::DEFAULT.rpc_methods),
-            rpc_max_connections: self
-                .rpc_max_connections
-                .map(NonZeroU32::get)
-                .unwrap_or(Run::DEFAULT.rpc_max_connections),
+            rpc_max_connections: self.rpc_max_connections,
             rpc_max_subscriptions_per_connection: self
                 .rpc_max_subscriptions_per_connection
                 .map(NonZeroU32::get)

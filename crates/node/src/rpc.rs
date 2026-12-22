@@ -25,11 +25,10 @@ mod subtensor;
 
 use core::num::NonZero;
 use core::ops::ControlFlow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map};
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures::FutureExt as _;
 use jsonrpsee::core::server::MethodCallback;
 use jsonrpsee::core::{BoxError, RegisterMethodError};
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Params, ParamsSequence};
@@ -56,7 +55,7 @@ use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
 use sp_consensus_grandpa::{GrandpaApi as _, PqGrandpaConsensusApi};
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
-use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
+use sp_core::storage::StorageKey;
 use sp_core::traits::CallContext;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
@@ -70,6 +69,7 @@ use crate::boundary::wire::{
     TransitionKeysRequest, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError};
+use crate::rpc::remote::archive::Reads;
 use crate::rpc::remote::backend::{RemoteStorageIter, RemoteTrie};
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
@@ -398,8 +398,8 @@ pub struct RemoteRpcParams<'registry, 'methods> {
     pub serving: Arc<tokio::sync::Semaphore>,
     /// Off-chain runtime-call concurrency semaphore.
     pub runtime_slots: Arc<tokio::sync::Semaphore>,
-    /// Input memory budget shared by the server and Ethereum override/filter state.
-    pub input: Arc<Budget>,
+    /// Root memory budget shared by the server, responses, and Ethereum override/filter state.
+    pub budget: Arc<Budget>,
     /// Minimal chain specification carrying name, id, type, and properties.
     pub chain_spec: Box<dyn ChainSpec>,
     /// Client implementation name (`system_name` / `web3_clientVersion`).
@@ -443,7 +443,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         spawner,
         serving,
         runtime_slots,
-        input,
+        budget,
         chain_spec,
         impl_name,
         impl_version,
@@ -460,7 +460,8 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     let transaction_metrics = prometheus_registry
         .map(sc_rpc_spec_v2::transaction::TransactionMetrics::new)
         .transpose()?;
-    let memo = Arc::new(memo::Memo::new(
+    let memo = Arc::new(memo::Memo::within(
+        client.backend().memory(),
         call_memo_bytes,
         Arc::clone(&serving),
         Arc::clone(&runtime_slots),
@@ -468,6 +469,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     ));
     if let Some(registry) = prometheus_registry {
         memo::occupancy(registry, &memo)?;
+        memo::read_occupancy(registry, client.backend().read_cache())?;
     }
 
     let (state_pruning, blocks_pruning) = crate::cli::pruning::sdk(&pruning);
@@ -502,6 +504,18 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         Arc::clone(&chain_spec_id),
         hasher,
     )?;
+    let chain_head = remote::chain_head::module(
+        &client,
+        spawner.clone(),
+        Arc::clone(&serving),
+        Arc::clone(&runtime_slots),
+    )
+    .map_err(application)?;
+    replace(&mut module, chain_head).map_err(application)?;
+    let broadcast =
+        remote::broadcast::module(Arc::clone(&client), Arc::clone(&pool), spawner.clone())
+            .map_err(application)?;
+    replace(&mut module, broadcast).map_err(application)?;
 
     let mut health = RpcModule::new(Arc::clone(&system));
     let _ = health
@@ -537,12 +551,8 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
 
     let calls = RuntimeCalls { client: Arc::clone(&client), memo, chain_spec_id };
     if warp_sync_checkpoint_rpc {
-        let recovery = calls.clone();
-        let _ = module
-            .register_blocking_method("grandpa_genRecoveryWarpSyncCheckpoint", move |args, _, _| {
-                recovery.checkpoint(&args.one().map_err(Box::new)?)
-            })
-            .map_err(application)?;
+        module.merge(recovery_module(calls.clone()).map_err(application)?).map_err(application)?;
+        module = answer::pool_exempt(module, &["grandpa_genRecoveryWarpSyncCheckpoint"]);
     }
 
     module
@@ -551,7 +561,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
 
     let internal_filters = eth::filters::Owner {
         maximum: usize::try_from(max_subs_per_conn).expect("subscription limit fits usize"),
-        budget: Arc::clone(&input),
+        budget: Arc::clone(&budget),
     };
     let subscriptions = eth::subscriptions::module(
         calls.clone(),
@@ -579,7 +589,7 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
             calls,
             pool: Arc::clone(&pool),
             serving,
-            input,
+            input: budget,
             shield: Arc::new(stc_shield::MemoryShieldKeystore::new()),
             timestamp: || {
                 sp_timestamp::InherentDataProvider::from_system_time().timestamp().as_millis()
@@ -723,7 +733,7 @@ fn replaced(
         kept_block_module(bodies.clone()).map_err(application)?,
         answer::pool_exempt(
             state_metadata_module(calls.clone()).map_err(application)?,
-            &["state_call"],
+            &["state_getMetadata", "state_call"],
         ),
         answer::pool_exempt(
             payment::register(calls.clone()).map_err(application)?,
@@ -743,6 +753,7 @@ fn replaced(
     let archive_replacements = [
         archive_body_module(bodies).map_err(application)?,
         answer::pool_exempt(archive_call_module(calls).map_err(application)?, &["archive_v1_call"]),
+        remote::archive::module(Arc::clone(client), executor.clone()).map_err(application)?,
         storage_diff_module(StorageDiff { client: Arc::clone(client), executor })
             .map_err(application)?,
     ];
@@ -810,6 +821,23 @@ struct RemoveExtrinsicParams {
     bytes_or_hash: Vec<sc_rpc_api::author::hash::ExtrinsicOrHash<H256>>,
 }
 
+/// Runs `work`, which executes the runtime, on the blocking pool under a runtime slot and a serving
+/// permit.
+async fn admitted<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> + Send + 'static>(
+    ext: &Extensions,
+    serving: &Arc<tokio::sync::Semaphore>,
+    runtime: &Arc<tokio::sync::Semaphore>,
+    work: F,
+) -> Result<T, RpcError> {
+    let permits = concurrency::admit_runtime(ext, serving, runtime).await;
+    crate::blocking::run(move || {
+        let _permits_guard = permits;
+        work()
+    })
+    .await
+    .map_err(RpcError::Task)?
+}
+
 struct BlockingRuntime {
     system: substrate_frame_rpc_system::System<RemotePool, RemoteClient, Block>,
     author: sc_rpc::author::Author<RemotePool, RemoteClient>,
@@ -823,14 +851,8 @@ impl BlockingRuntime {
         ext: &Extensions,
         work: F,
     ) -> Result<T, RpcError> {
-        let permits = concurrency::admit_runtime(ext, &self.serving, &self.runtime).await;
         let context = Arc::clone(self);
-        crate::blocking::run(move || {
-            let _permits_guard = permits;
-            work(&context)
-        })
-        .await
-        .map_err(RpcError::Task)?
+        admitted(ext, &self.serving, &self.runtime, move || work(&context)).await
     }
 
     fn register_system(module: &mut RpcModule<Self>) -> Result<(), RegisterMethodError> {
@@ -1141,6 +1163,19 @@ impl RuntimeCalls {
         crate::blocking::run(move || work(calls)).await.map_err(RpcError::Task)?
     }
 
+    /// Like [`RuntimeCalls::read`], for work that executes the runtime.
+    async fn execute_admitted<
+        T: Send + 'static,
+        F: FnOnce(Self) -> Result<T, RpcError> + Send + 'static,
+    >(
+        &self,
+        ext: &Extensions,
+        work: F,
+    ) -> Result<T, RpcError> {
+        let calls = self.clone();
+        admitted(ext, self.memo.serving(), self.memo.runtime_slots(), move || work(calls)).await
+    }
+
     fn checkpoint(&self, hash: &H256) -> Result<Recovery, RpcError> {
         let Some(header) = self.client.header(*hash).map_err(checkpoint_error)? else {
             return Err(checkpoint_error("unknown recovery checkpoint header"));
@@ -1327,12 +1362,26 @@ impl RuntimeCalls {
     }
 
     /// `state_getMetadata` at `hash`, or the best block, cached per `code_hash`.
-    fn metadata(&self, hash: Option<&H256>) -> Result<Arc<RawValue>, RpcError> {
+    async fn metadata(
+        &self,
+        ext: &Extensions,
+        hash: Option<&H256>,
+    ) -> Result<Arc<RawValue>, RpcError> {
         let block = match hash {
             Some(hash) => *hash,
             None => self.client.info().best_hash,
         };
-        self.client.executor().serialized_metadata(&block).map_err(|error| client_error(*error))
+        if let Some(kept) = self.client.executor().kept_metadata(&block) {
+            return Ok(kept);
+        }
+        self.execute_admitted(ext, move |calls| {
+            calls
+                .client
+                .executor()
+                .serialized_metadata(&block)
+                .map_err(|error| client_error(*error))
+        })
+        .await
     }
 }
 
@@ -1343,15 +1392,28 @@ struct CallParams {
     hash: Option<H256>,
 }
 
+/// `grandpa_genRecoveryWarpSyncCheckpoint`, which reads authorities from the runtime.
+fn recovery_module(context: RuntimeCalls) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_async_method(
+        "grandpa_genRecoveryWarpSyncCheckpoint",
+        async |params, calls, ext| {
+            let hash = params.one().map_err(|error| RpcError::Refuse(Box::new(error)))?;
+            calls.execute_admitted(&ext, move |calls| calls.checkpoint(&hash)).await
+        },
+    )?;
+    Ok(module.remove_context())
+}
+
 /// The SDK's metadata and runtime-call parameters and errors.
 fn state_metadata_module(context: RuntimeCalls) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(context);
-    let _ = module.register_blocking_method("state_getMetadata", |params, calls, _| {
+    let _ = module.register_async_method("state_getMetadata", async |params, calls, ext| {
         let hash = parameters(&params, |sequence| {
             Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
         })?
         .hash;
-        calls.metadata(hash.as_ref())
+        calls.metadata(&ext, hash.as_ref()).await
     })?;
     let _ = module.register_async_method("state_call", async |params, calls, ext| {
         let named = parameters(&params, |sequence| {
@@ -1382,6 +1444,103 @@ fn client_error(error: sp_blockchain::Error) -> RpcError {
 /// A state method's `error`, answered as the SDK's state API renders it.
 fn state_error(error: Error) -> RpcError {
     RpcError::State(Box::new(error))
+}
+
+/// A key and its value, printed as the SDK's pair.
+#[derive(Clone)]
+struct StorageChange {
+    key: Hex<Vec<u8>>,
+    value: Option<Hex<bytes::Bytes>>,
+}
+
+const _: () = assert!(
+    size_of::<StorageChange>() <= 2 * size_of::<bytes::Bytes>(),
+    "a change is no larger than the two buffers it holds",
+);
+
+impl Serialize for StorageChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (&self.key, &self.value).serialize(serializer)
+    }
+}
+
+/// The SDK's `StorageChangeSet`, holding each value as it was read.
+#[derive(Clone, Serialize)]
+struct ChangeSet {
+    block: H256,
+    changes: Vec<StorageChange>,
+}
+
+/// The JSON of a [`ChangeSet`] without changes. The comma after it stands in for the one that its
+/// last change lacks.
+const CHANGE_SET_BYTES: usize = 91;
+
+type LastValues<'key> =
+    HashMap<&'key StorageKey, Option<bytes::Bytes>, shukuzo_store::SeedableRandomState>;
+
+/// The changes one query answers, by the block's offset in its walk, refused by the change whose
+/// JSON no longer fits the response.
+struct Changes {
+    sets: BTreeMap<usize, ChangeSet>,
+    bytes: usize,
+    limit: answer::ResponseLimit,
+}
+
+impl Changes {
+    const fn new(limit: answer::ResponseLimit) -> Self {
+        // The list's brackets, less the comma that its last set lacks.
+        Self { sets: BTreeMap::new(), bytes: 1, limit }
+    }
+
+    /// Notes that `key` holds `value` at `hashes[offset]`.
+    fn record(
+        &mut self,
+        hashes: &[H256],
+        offset: usize,
+        key: &StorageKey,
+        value: Option<bytes::Bytes>,
+    ) -> Result<(), RpcError> {
+        let block = *hashes.get(offset).expect("a version lies inside the walked blocks");
+        let set = match self.sets.entry(offset) {
+            btree_map::Entry::Occupied(set) => set.into_mut(),
+            btree_map::Entry::Vacant(place) => {
+                self.bytes += CHANGE_SET_BYTES;
+                place.insert(ChangeSet { block, changes: Vec::new() })
+            }
+        };
+        // `["0x..","0x.."],`, or `null` for the value.
+        let digits = value.as_ref().map(|held| 2 * held.len()).unwrap_or(0);
+        self.bytes += 12 + 2 * key.0.len() + digits;
+        if !self.limit.fits(self.bytes) {
+            return Err(RpcError::Exceeded { maximum: self.limit.maximum() });
+        }
+        set.changes.push(StorageChange { key: Hex(key.0.clone()), value: value.map(Hex) });
+        Ok(())
+    }
+
+    /// Records those of `read` that differ from the `last` value of their key.
+    fn record_differing<'key, I: Iterator<Item = (&'key StorageKey, Option<bytes::Bytes>)>>(
+        &mut self,
+        hashes: &[H256],
+        offset: usize,
+        read: I,
+        last: &mut LastValues<'key>,
+    ) -> Result<(), RpcError> {
+        for (key, value) in read {
+            if last.get(key) == Some(&value) {
+                continue;
+            }
+            if hashes.len() > 1 {
+                let _ = last.insert(key, value.clone());
+            }
+            self.record(hashes, offset, key, value)?;
+        }
+        Ok(())
+    }
+
+    fn into_sets(self) -> Vec<ChangeSet> {
+        self.sets.into_values().collect()
+    }
 }
 
 /// `state_queryStorage` and `state_queryStorageAt` over `RemoteClient`.
@@ -1446,14 +1605,19 @@ impl QueryStorage {
         keys: Vec<StorageKey>,
         from: H256,
         to: Option<H256>,
-    ) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
+    ) -> Result<Vec<ChangeSet>, RpcError> {
         let client = Arc::clone(&self.client);
         let hasher = self.hasher;
         let (stopped, alive) = oneshot::channel::<()>();
         let permits = ext.get::<concurrency::Permits>().cloned();
+        let recorded = Changes::new(
+            ext.get::<answer::Response>()
+                .map(answer::Response::limit)
+                .unwrap_or(answer::ResponseLimit::new(usize::MAX, 0)),
+        );
         let changes = crate::blocking::run(move || {
             let _permits_guard = permits;
-            query_storage(&client, hasher, &stopped, &from, to.as_ref(), &keys)
+            query_storage(&client, hasher, &stopped, &from, to.as_ref(), &keys, recorded)
         })
         .await;
         drop(alive);
@@ -1471,15 +1635,16 @@ fn query_storage(
     from: &H256,
     to: Option<&H256>,
     keys: &[StorageKey],
-) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
+    mut changes: Changes,
+) -> Result<Vec<ChangeSet>, RpcError> {
     let Some(walk) = block_walk(client, stopped, from, to)? else { return Ok(Vec::new()) };
     if keys.is_empty() {
         return Ok(Vec::new());
     }
     if walk.hashes.len() == 1 {
-        return query_storage_values(client, hasher, stopped, &walk.hashes, keys);
+        return query_storage_values(client, hasher, stopped, &walk.hashes, keys, changes);
     }
-    let mut changes = BTreeMap::<u32, StorageChangeSet<H256>>::new();
+    let limit = changes.limit;
     let mut seen = HashSet::with_hasher(hasher);
     for key in keys {
         if stopped.is_closed() {
@@ -1489,13 +1654,15 @@ fn query_storage(
             continue;
         }
         if !query_key_changes(client, stopped, &walk, from, key, &mut changes)? {
-            return query_storage_values(client, hasher, stopped, &walk.hashes, keys);
+            drop(changes);
+            let restarted = Changes::new(limit);
+            return query_storage_values(client, hasher, stopped, &walk.hashes, keys, restarted);
         }
     }
     if stopped.is_closed() {
         return Ok(Vec::new());
     }
-    Ok(changes.into_values().collect())
+    Ok(changes.into_sets())
 }
 
 /// Fetches initial value at `from` and paged transitions for one key; returns `false` when the
@@ -1506,18 +1673,15 @@ fn query_key_changes(
     walk: &Walk,
     from: &H256,
     key: &StorageKey,
-    changes: &mut BTreeMap<u32, StorageChangeSet<H256>>,
+    changes: &mut Changes,
 ) -> Result<bool, RpcError> {
     let boundary = client.backend().boundary();
-    let mut previous = client
-        .backend()
-        .storage_sync(from, None, &key.0)
-        .map_err(|error| match error {
+    let mut previous =
+        client.backend().storage_sync(from, None, &key.0).map_err(|error| match error {
             remote::cache::FlightError::Boundary(inner) => boundary_state_error(&inner),
             remote::cache::FlightError::Aborted => store_error(error.into_blockchain_error()),
-        })?
-        .map(|bytes| StorageData(Vec::from(bytes.as_ref())));
-    record_change(changes, walk.from.number, from, key, previous.clone());
+        })?;
+    changes.record(&walk.hashes, 0, key, previous.clone())?;
     let mut cursor = None;
     // Bound: each `has_more` page strictly advances `cursor` within `from+1..=to`.
     loop {
@@ -1537,7 +1701,7 @@ fn query_key_changes(
             return Ok(false);
         };
         let last_number = reply.entries.last().map(|(number, _)| *number);
-        apply_storage_change_page(stopped, walk, key, reply.entries, &mut previous, changes);
+        apply_storage_change_page(stopped, walk, key, reply.entries, &mut previous, changes)?;
         if !reply.has_more {
             return Ok(true);
         }
@@ -1559,23 +1723,23 @@ fn apply_storage_change_page(
     walk: &Walk,
     key: &StorageKey,
     entries: Vec<(u32, Option<Vec<u8>>)>,
-    previous: &mut Option<StorageData>,
-    changes: &mut BTreeMap<u32, StorageChangeSet<H256>>,
-) {
+    previous: &mut Option<bytes::Bytes>,
+    changes: &mut Changes,
+) -> Result<(), RpcError> {
     for (number, value) in entries {
         if stopped.is_closed() {
-            return;
+            return Ok(());
         }
-        if value.as_deref() == previous.as_ref().map(|data| data.0.as_slice()) {
+        if value.as_deref() == previous.as_deref() {
             continue;
         }
-        let value = value.map(StorageData);
+        let value = value.map(bytes::Bytes::from);
         let offset = usize::try_from(number - walk.from.number)
             .expect("a block offset of the walk fits in usize");
-        let block = *walk.hashes.get(offset).expect("a version lies inside the walked blocks");
-        record_change(changes, number, &block, key, value.clone());
+        changes.record(&walk.hashes, offset, key, value.clone())?;
         *previous = value;
     }
+    Ok(())
 }
 
 fn boundary_state_error(error: &BoundaryError) -> RpcError {
@@ -1643,21 +1807,6 @@ fn block_walk(
     Ok(Some(Walk { from: from_meta, to: to_meta, hashes }))
 }
 
-/// Notes in `changes`, under the block `number`, that `key` holds `value` there.
-fn record_change(
-    changes: &mut BTreeMap<u32, StorageChangeSet<H256>>,
-    number: u32,
-    block: &H256,
-    key: &StorageKey,
-    value: Option<StorageData>,
-) {
-    changes
-        .entry(number)
-        .or_insert(StorageChangeSet { block: *block, changes: Vec::new() })
-        .changes
-        .push((key.clone(), value));
-}
-
 /// The SDK's `Error::Client` over `error`.
 fn store_error(error: sp_blockchain::Error) -> RpcError {
     state_error(Error::Client(Box::new(error)))
@@ -1679,7 +1828,8 @@ fn query_storage_values(
     stopped: &oneshot::Sender<()>,
     hashes: &[H256],
     keys: &[StorageKey],
-) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
+    mut changes: Changes,
+) -> Result<Vec<ChangeSet>, RpcError> {
     let mut unique = Vec::with_capacity(keys.len());
     let mut seen = HashSet::with_hasher(hasher);
     for key in keys {
@@ -1687,39 +1837,29 @@ fn query_storage_values(
             unique.push(key.clone());
         }
     }
-    let mut changes = Vec::new();
-    let mut last_values = HashMap::with_hasher(hasher);
-    for &hash in hashes {
-        if stopped.is_closed() {
-            return Ok(Vec::new());
-        }
-        let Some(values) = client
-            .backend()
-            .storage_batch_sync(&hash, None, &unique, &|| stopped.is_closed())
-            .map_err(|error| boundary_state_error(&error))?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut block_changes = StorageChangeSet { block: hash, changes: Vec::new() };
-        // reason: `storage_batch_sync` returns one value per requested key in order.
-        for (key, raw) in unique.iter().zip(values) {
-            if hashes.len() > 1 && last_values.get(key) == Some(&raw) {
-                continue;
+    let (full, rest) = unique.as_chunks::<{ remote::client::STORAGE_BATCH_CHUNK }>();
+    let trailing = if rest.is_empty() { None } else { Some(rest) };
+    let mut last = HashMap::with_hasher(hasher);
+    for (offset, hash) in hashes.iter().enumerate() {
+        for chunk in full.iter().map(<[_; _]>::as_slice).chain(trailing) {
+            if stopped.is_closed() {
+                return Ok(Vec::new());
             }
-            if hashes.len() > 1 {
-                let _ = last_values.insert(key, raw.clone());
-            }
-            let data = raw.map(|bytes| StorageData(Vec::from(bytes.as_ref())));
-            block_changes.changes.push((key.clone(), data));
-        }
-        if !block_changes.changes.is_empty() {
-            changes.push(block_changes);
+            let Some(values) = client
+                .backend()
+                .storage_batch_sync(hash, None, chunk, &|| stopped.is_closed())
+                .map_err(|error| boundary_state_error(&error))?
+            else {
+                return Ok(Vec::new());
+            };
+            // reason: `storage_batch_sync` returns one value per requested key in order.
+            changes.record_differing(hashes, offset, chunk.iter().zip(values), &mut last)?;
         }
     }
     if stopped.is_closed() {
         return Ok(Vec::new());
     }
-    Ok(changes)
+    Ok(changes.into_sets())
 }
 
 /// The SDK's `invalid_block_range` (`state_full.rs:637-645`).
@@ -1785,24 +1925,15 @@ impl StorageDiff {
         named: StorageDiffParams,
     ) {
         let client = Arc::clone(&self.client);
-        let admission = ext
-            .get::<concurrency::Connection>()
-            .cloned()
-            .map(concurrency::Connection::subscription);
-        let diff = async move {
-            let Ok(sink) = subscription_sink.accept().await.map(Subscription::from) else { return };
-            let (tx, rx) = mpsc::channel(STORAGE_QUERY_BUF);
-            let worker = run_storage_diff(client, named, tx, admission);
-            let forward = storage_diff_forward(sink, rx);
-            let ((), ()) = futures::future::join(worker, forward).await;
-        };
-        self.executor.spawn("substrate-rpc-subscription", Some("rpc"), diff.boxed());
+        remote::archive::serve(&self.executor, subscription_sink, ext, |tx, admission| {
+            run_storage_diff(client, named, tx, admission)
+        });
     }
 }
 
-/// Forwards the worker's events until the subscription or the worker ends; returning drops `rx`,
-/// whose closing stops the worker.
-async fn storage_diff_forward(sink: Subscription, mut rx: mpsc::Receiver<ArchiveStorageDiffEvent>) {
+/// Forwards the events of a storage worker until the subscription or the worker ends; returning
+/// drops `rx`, whose closing stops the worker.
+async fn storage_diff_forward<Event: Serialize>(sink: Subscription, mut rx: mpsc::Receiver<Event>) {
     // Bound: forward one event at a time until the worker or subscription closes.
     loop {
         tokio::select! {
@@ -1820,86 +1951,18 @@ async fn storage_diff_forward(sink: Subscription, mut rx: mpsc::Receiver<Archive
 /// The SDK's `STORAGE_QUERY_BUF` (`archive.rs:64`).
 const STORAGE_QUERY_BUF: usize = 16;
 
-/// Maximum unchanged keys inspected inside one `blocking::run` step before yielding the thread.
-const DIFF_KEYS_PER_STEP: usize = 256;
+/// Keys a storage subscription inspects in one `blocking::run` step before it yields the thread.
+const KEYS_PER_STEP: usize = 256;
 
 type DiffSender = mpsc::Sender<ArchiveStorageDiffEvent>;
 
-async fn diff_read<T: Send + 'static, F: FnOnce(&DiffSender) -> T + Send + 'static>(
-    tx: &DiffSender,
-    admission: Option<&concurrency::Subscription>,
-    read: F,
-) -> Option<T> {
-    let permits = match admission {
-        Some(admission) => tokio::select! {
-            work = admission.admit() => Some(work),
-            () = tx.closed() => return None,
-        },
-        None => None,
-    };
-    let sender = tx.clone();
-    let Ok(result) = crate::blocking::run(move || {
-        let _permits_guard = permits;
-        if sender.is_closed() {
-            return None;
-        }
-        Some(read(&sender))
-    })
-    .await
-    else {
-        return None;
-    };
-    result
-}
-
-/// Release blocking capacity before waiting for a slow subscriber.
 async fn run_storage_diff(
     client: Arc<RemoteClient>,
     params: StorageDiffParams,
     tx: DiffSender,
     admission: Option<concurrency::Subscription>,
 ) {
-    let open =
-        diff_read(&tx, admission.as_ref(), move |tx| DiffCursor::open(client, params, tx)).await;
-    let mut cursor = match open {
-        Some(Ok(Some(cursor))) => cursor,
-        Some(Err(error)) => {
-            drop(tx.send(ArchiveStorageDiffEvent::StorageDiffError(error)).await);
-            return;
-        }
-        Some(Ok(None)) | None => return,
-    };
-    // Bound: each step advances the scan or sends its terminal event.
-    loop {
-        let Ok(slot) = tx.reserve().await else { return };
-        let Some((next, batch)) = diff_read(&tx, admission.as_ref(), move |tx| {
-            // One key may emit both a value and a hash, followed by a terminal event.
-            let mut batch = Vec::with_capacity(STORAGE_QUERY_BUF + 2);
-            match cursor.step(tx, &mut batch) {
-                Ok(ControlFlow::Continue(())) => return (Some(cursor), batch),
-                Ok(ControlFlow::Break(())) => batch.push(ArchiveStorageDiffEvent::StorageDiffDone),
-                Err(error) => batch.push(ArchiveStorageDiffEvent::StorageDiffError(
-                    ArchiveStorageMethodErr::new(error),
-                )),
-            }
-            (None, batch)
-        })
-        .await
-        else {
-            return;
-        };
-        let mut events = batch.into_iter();
-        if let Some(first) = events.next() {
-            slot.send(first);
-        }
-        for event in events {
-            if tx.send(event).await.is_err() {
-                return;
-            }
-        }
-        let Some(next) = next else { return };
-        cursor = next;
-    }
+    remote::archive::run(move |tx| DiffCursor::open(client, params, tx), tx, admission).await;
 }
 
 const _: () = assert!(
@@ -1994,65 +2057,6 @@ impl DiffCursor {
         Ok(Some(Box::new(Self { client, state, previous, range, tries, scans, active: None })))
     }
 
-    fn step(
-        &mut self,
-        tx: &DiffSender,
-        batch: &mut Vec<ArchiveStorageDiffEvent>,
-    ) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>> {
-        for _ in 0..DIFF_KEYS_PER_STEP {
-            if tx.is_closed() {
-                return Ok(ControlFlow::Break(()));
-            }
-            if batch.len() >= STORAGE_QUERY_BUF {
-                break;
-            }
-            if self.active.is_none() {
-                let Some((index, prefix)) = self.scans.pop_front() else {
-                    return Ok(ControlFlow::Break(()));
-                };
-                let query = self.tries.get(index).expect("scan belongs to a query");
-                let scan = match self.range.common {
-                    Some(_) => ActiveScan::Candidates(Box::new(CandidateScan {
-                        prefix,
-                        child: query.child.as_ref().map(|info| Vec::from(info.storage_key())),
-                        cursor: None,
-                        buffered: VecDeque::new(),
-                        exhausted: false,
-                    })),
-                    None => self.open_merged(&prefix, query.child.clone())?,
-                };
-                self.active = Some((index, scan));
-            }
-            let (index, scan) = self.active.as_mut().expect("a scan was opened");
-            let query = self.tries.get(*index).expect("scan belongs to a query");
-            let next = match scan {
-                ActiveScan::Candidates(scan) if scan.buffered.is_empty() && !scan.exhausted => {
-                    let common = self.range.common.expect("candidate scans have a common ancestor");
-                    if let Some(prefix) =
-                        refill_candidates(&self.client, &self.range, common, scan)?
-                    {
-                        let current = *index;
-                        self.active =
-                            Some((current, self.open_merged(&prefix, query.child.clone())?));
-                    }
-                    continue;
-                }
-                ActiveScan::Candidates(scan) => {
-                    scan.buffered.pop_front().map(|key| (key, Sides::Both))
-                }
-                ActiveScan::Merged(scan) => next_merged_key(&self.state, &self.previous, scan)?,
-            };
-            let Some((key, sides)) = next else {
-                self.active = None;
-                continue;
-            };
-            if !self.emit_key(query, &key, sides, tx, batch)? {
-                return Ok(ControlFlow::Break(()));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
     fn open_merged(
         &self,
         prefix: &[u8],
@@ -2108,6 +2112,75 @@ impl DiffCursor {
         let result = StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref()));
         batch.push(query.event(key, operation, result));
         Ok(true)
+    }
+}
+
+impl Reads for DiffCursor {
+    type Event = ArchiveStorageDiffEvent;
+
+    const DONE: Self::Event = ArchiveStorageDiffEvent::StorageDiffDone;
+
+    fn failed(error: ArchiveStorageMethodErr) -> Self::Event {
+        ArchiveStorageDiffEvent::StorageDiffError(error)
+    }
+
+    fn step(
+        &mut self,
+        tx: &DiffSender,
+        batch: &mut Vec<ArchiveStorageDiffEvent>,
+    ) -> Result<ControlFlow<()>, Box<sp_blockchain::Error>> {
+        for _ in 0..KEYS_PER_STEP {
+            if tx.is_closed() {
+                return Ok(ControlFlow::Break(()));
+            }
+            if batch.len() >= STORAGE_QUERY_BUF {
+                break;
+            }
+            if self.active.is_none() {
+                let Some((index, prefix)) = self.scans.pop_front() else {
+                    return Ok(ControlFlow::Break(()));
+                };
+                let query = self.tries.get(index).expect("scan belongs to a query");
+                let scan = match self.range.common {
+                    Some(_) => ActiveScan::Candidates(Box::new(CandidateScan {
+                        prefix,
+                        child: query.child.as_ref().map(|info| Vec::from(info.storage_key())),
+                        cursor: None,
+                        buffered: VecDeque::new(),
+                        exhausted: false,
+                    })),
+                    None => self.open_merged(&prefix, query.child.clone())?,
+                };
+                self.active = Some((index, scan));
+            }
+            let (index, scan) = self.active.as_mut().expect("a scan was opened");
+            let query = self.tries.get(*index).expect("scan belongs to a query");
+            let next = match scan {
+                ActiveScan::Candidates(scan) if scan.buffered.is_empty() && !scan.exhausted => {
+                    let common = self.range.common.expect("candidate scans have a common ancestor");
+                    if let Some(prefix) =
+                        refill_candidates(&self.client, &self.range, common, scan)?
+                    {
+                        let current = *index;
+                        self.active =
+                            Some((current, self.open_merged(&prefix, query.child.clone())?));
+                    }
+                    continue;
+                }
+                ActiveScan::Candidates(scan) => {
+                    scan.buffered.pop_front().map(|key| (key, Sides::Both))
+                }
+                ActiveScan::Merged(scan) => next_merged_key(&self.state, &self.previous, scan)?,
+            };
+            let Some((key, sides)) = next else {
+                self.active = None;
+                continue;
+            };
+            if !self.emit_key(query, &key, sides, tx, batch)? {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -2474,7 +2547,7 @@ enum ArchiveStorageDiffEvent {
 /// The SDK's `ArchiveStorageMethodErr` (`events.rs:159-165`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchiveStorageMethodErr {
+pub(crate) struct ArchiveStorageMethodErr {
     error: String,
 }
 
@@ -2497,13 +2570,13 @@ struct ArchiveStorageDiffResult {
     child_trie_key: Option<String>,
 }
 
-/// The SDK's `StorageResultType` (`events.rs:87-97`), without the closest-descendant merkle value
-/// a storage diff never reports.
+/// The SDK's `StorageResultType` (`events.rs:87-97`).
 #[derive(PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum StorageResultType {
     Value(String),
     Hash(String),
+    ClosestDescendantMerkleValue(String),
 }
 
 /// The SDK's `ArchiveStorageDiffOperationType` (`events.rs:200-210`).

@@ -13,14 +13,18 @@ use arrow_flight::sql::{
     DoPutPreparedStatementResult, ProstMessageExt as _, TicketStatementQuery,
 };
 use arrow_flight::{
-    Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, Criteria,
-    Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
-    HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
+    Action, ActionType, CancelFlightInfoResult, CancelStatus, Criteria, Empty, FlightData,
+    FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest, HandshakeResponse, PollInfo,
+    PutResult, SchemaResult, Ticket,
 };
 use bytes::{Buf as _, Bytes};
 use futures::{Stream, stream};
+use parity_scale_codec::Encode as _;
+use parking_lot::Mutex;
 use prost::Message as _;
 use shukuzo_core::block::Block;
+pub use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_store::frame::{self, Wire};
 use shukuzo_store::{Store, StoreError};
 pub use shukuzo_workers::pool::Refusal;
 pub use sp_core::H256;
@@ -30,7 +34,7 @@ use substrate_prometheus_endpoint::{Counter, Histogram, Opts, PrometheusError, R
 use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::boundary::{self, QueryPayload, ReadGate, Task, Terminal};
+use crate::boundary::{self, AnswerFrame, Failure, QueryPayload, ReadGate, Task, Terminal};
 use crate::error;
 use crate::session::control::Cost;
 
@@ -138,21 +142,193 @@ pub type SingleFuture = Pin<Box<dyn Future<Output = Result<(Terminal, H256), Sta
 /// Boxed stream delivering `FlightData` messages for one `DoGet` statement.
 pub type DataStream = Pin<Box<dyn Stream<Item = Result<FlightData, Status>> + Send>>;
 
+/// The memory of one call's request, reply or piece of a reply, released when it drops.
+///
+/// The default is charged to no budget, for a [`Server`] called without a connection.
+#[derive(Debug, Default)]
+pub struct Memory(Mutex<Charge>);
+
+impl Memory {
+    /// Charges `bytes` to `budget` without blocking on an external preempting grant.
+    pub fn try_new(budget: &Arc<Budget>, bytes: usize) -> Result<Self, Status> {
+        budget
+            .try_charge(bytes)
+            .map(|charge| Self(Mutex::new(charge)))
+            .map_err(|error| used(&error))
+    }
+
+    /// Charges `bytes` to `budget`, awaiting the background grower if installed instead of
+    /// blocking the current thread on an external preempting grant.
+    pub async fn new_async(budget: &Arc<Budget>, bytes: usize) -> Result<Self, Status> {
+        Self::charge_async(budget, bytes).await.map(|charge| Self(Mutex::new(charge)))
+    }
+
+    /// Charges `bytes` directly from `budget`, awaiting the background grower if installed.
+    pub async fn charge_async(budget: &Arc<Budget>, bytes: usize) -> Result<Charge, Status> {
+        budget.charge_async(bytes).await.map_err(|error| used(&error))
+    }
+
+    /// The budget backing this memory charge, if any.
+    pub fn budget(&self) -> Option<Arc<Budget>> {
+        self.0.lock().budget().cloned()
+    }
+
+    /// Transfers an already-admitted charge on the same budget into this memory handle.
+    pub fn absorb(&self, charge: Charge) {
+        self.0.lock().absorb(charge);
+    }
+
+    /// Charges `bytes` more without blocking on an external preempting grant.
+    pub fn try_grow(&self, bytes: usize) -> Result<(), Status> {
+        self.0.lock().try_grow(bytes).map_err(|error| used(&error))
+    }
+
+    /// Changes what is charged to `bytes` (blocking external grant allowed).
+    pub fn resize(&self, bytes: usize) -> Result<(), Status> {
+        self.0.lock().resize(bytes).map_err(|error| used(&error))
+    }
+
+    /// Changes what is charged to `bytes`, awaiting the background grower if installed instead of
+    /// blocking the current thread on an external preempting grant.
+    pub async fn resize_async(&self, bytes: usize) -> Result<(), Status> {
+        let (budget, extra) = {
+            let mut charge = self.0.lock();
+            let held = charge.bytes();
+            if bytes <= held {
+                charge.shrink(held - bytes);
+                return Ok(());
+            }
+            let extra = bytes - held;
+            let Some(budget) = charge.budget().cloned() else {
+                charge.try_grow(extra).map_err(|error| used(&error))?;
+                return Ok(());
+            };
+            (budget, extra)
+        };
+        let added = Self::charge_async(&budget, extra).await?;
+        let mut charge = self.0.lock();
+        charge.absorb(added);
+        let held = charge.bytes();
+        if held > bytes {
+            charge.shrink(held - bytes);
+        }
+        Ok(())
+    }
+}
+
+fn used(error: &MemoryError) -> Status {
+    Status::resource_exhausted(format!("Flight memory is in use: {error}."))
+}
+
+/// The reply memory a connection attached to its call.
+fn reply(extensions: &tonic::Extensions) -> Arc<Memory> {
+    match extensions.get::<Arc<Memory>>() {
+        Some(memory) => Arc::clone(memory),
+        None => Arc::default(),
+    }
+}
+
+/// The answers of one statement's worker, each charged to the call's reply as frames arrive.
+#[derive(Debug)]
+pub struct Answers<'call> {
+    wire: Wire,
+    reply: &'call Memory,
+    /// The largest encoded message. The encoder keeps a buffer of up to twice its size.
+    largest: usize,
+}
+
+impl<'call> Answers<'call> {
+    /// Maximum SCALE-encoded task frame sent from the serving child to the worker.
+    const MAX_TASK_BYTES: usize = MAX_MESSAGE_BYTES + (1 << 10);
+
+    /// Sends `task` to the worker on `socket`.
+    pub fn send(
+        socket: &'call UnixStream,
+        task: &Task,
+        reply: &'call Memory,
+    ) -> Result<Self, Failure> {
+        let wire = Wire::new(socket.try_clone()?);
+        let mut answers = Self { wire, reply, largest: 0 };
+        let encoded = task.encode();
+        answers.charge(encoded.len())?;
+        if frame::check_request_len(encoded.len(), Self::MAX_TASK_BYTES).is_err() {
+            // reason: the peer socket may already be closed; returning Oversized ends the call.
+            answers.wire.socket().shutdown(std::net::Shutdown::Both).unwrap_or(());
+            return Err(Failure::Oversized);
+        }
+        answers.wire.send_raw(&encoded, Self::MAX_TASK_BYTES)?;
+        Ok(answers)
+    }
+
+    /// Lets the worker send its next message.
+    pub fn acknowledge(&self) -> Result<(), Failure> {
+        io::Write::write_all(&mut self.wire.socket(), &[1_u8]).map_err(Failure::from)
+    }
+
+    /// Reads the next answer, or `None` once the worker has closed. The last message must have
+    /// been encoded and its bytes taken.
+    pub fn read(&mut self) -> Result<Option<AnswerFrame>, Failure> {
+        let kept = 2 * self.largest;
+        // The wait for a worker holds no more than the encoder does.
+        self.charge(kept)?;
+        let reply = self.reply;
+        let raw = match self
+            .wire
+            .read_raw_with(|buffer| charge_reply(reply, kept.saturating_add(buffer)))
+        {
+            Ok(raw) => raw,
+            Err(Failure::Closed) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match raw {
+            Ok(bytes) => {
+                self.charge(kept.saturating_add(bytes.capacity()).saturating_add(bytes.len()))?;
+                let answer = frame::decode_reply(&bytes)?;
+                drop(bytes);
+                Ok(Some(answer))
+            }
+            Err(error_bytes) => Err(frame::decode_error::<Failure>(&error_bytes)?),
+        }
+    }
+
+    /// Charges what encoding `data` takes beside it.
+    pub fn encoding(&mut self, data: &FlightData) -> Result<(), Failure> {
+        let bytes = tonic::codec::HEADER_SIZE + data.encoded_len();
+        self.largest = self.largest.max(bytes);
+        self.charge(2 * (self.largest + bytes))
+    }
+
+    fn charge(&self, bytes: usize) -> Result<(), Failure> {
+        charge_reply(self.reply, bytes)
+    }
+}
+
+fn charge_reply(reply: &Memory, bytes: usize) -> Result<(), Failure> {
+    reply.resize(bytes).map_err(|status| Failure::Status {
+        code: i32::from(status.code()),
+        message: String::from(status.message()),
+    })
+}
+
 /// Executes Flight SQL statements either against a local worker pool or across the serving boundary.
 pub trait StatementBackend: Send + Sync {
-    /// Runs one single-reply statement (`Prepare` or `Describe`) and returns its terminal answer and head hash.
+    /// Runs one single-reply statement (`Prepare` or `Describe`) and returns its terminal answer
+    /// and head hash. `reply` still holds the answer's bytes.
     fn run_single_with_head(
         &self,
         at: Option<&BlockId<Block>>,
         task: Task,
+        reply: Arc<Memory>,
         metrics: Option<Arc<Metrics>>,
     ) -> SingleFuture;
 
-    /// Starts one streaming statement (`Execute`) and returns its `FlightData` stream.
+    /// Starts one streaming statement (`Execute`) and returns its `FlightData` stream. `reply`
+    /// holds each message until the next is polled.
     fn execute(
         &self,
         at: Option<&BlockId<Block>>,
         query: QueryPayload,
+        reply: Arc<Memory>,
         metrics: Option<Arc<Metrics>>,
         timers: (Option<HistogramTimer>, Option<HistogramTimer>),
     ) -> DataStream;
@@ -183,18 +359,16 @@ impl Server {
 
     async fn create_statement(&self, request: &Request<Action>) -> Result<Vec<u8>, Status> {
         let at = at(request.metadata())?;
-        let Command::ActionCreatePreparedStatementRequest(statement) =
-            command(&request.get_ref().body)?
-        else {
-            return Err(Status::invalid_argument("expected CreatePreparedStatement request"));
-        };
-        read_only(statement.transaction_id.as_ref())?;
-        let sql = statement.query;
-        let terminal = self.run_single(at.as_ref(), Task::Prepare { sql: sql.clone() }).await?;
+        let action = &request.get_ref().body;
+        let sql = created(action)?;
+        let reply = reply(request.extensions());
+        let terminal = self.run_single(at.as_ref(), Task::Prepare { sql }, &reply).await?;
         let Terminal::Prepared { dataset, parameters } = terminal else {
             return Err(Status::internal("unexpected worker answer for CreatePreparedStatement"));
         };
-        let handle = statement_handle(sql, &[]);
+        // The answer, its message and that message's encoding, each with the statement.
+        reply.resize_async(3 * (dataset.len() + parameters.len() + action.len())).await?;
+        let handle = statement_handle(created(action)?, &[]);
         let body = ActionCreatePreparedStatementResult {
             prepared_statement_handle: handle.clone(),
             dataset_schema: Bytes::from(dataset),
@@ -214,9 +388,12 @@ impl Server {
         &self,
         at: Option<&BlockId<Block>>,
         task: Task,
+        reply: &Arc<Memory>,
     ) -> Result<Terminal, Status> {
-        let (terminal, _) =
-            self.backend.run_single_with_head(at, task, self.metrics.clone()).await?;
+        let (terminal, _) = self
+            .backend
+            .run_single_with_head(at, task, Arc::clone(reply), self.metrics.clone())
+            .await?;
         Ok(terminal)
     }
 }
@@ -273,8 +450,8 @@ pub fn stopped_status() -> Status {
     Status::internal("query worker terminated without exit status")
 }
 
-/// Formats one boundary [`boundary::Failure`] into its canonical gRPC [`Status`].
-pub fn failure_status(error: boundary::Failure) -> Status {
+/// Formats one boundary [`Failure`] into its canonical gRPC [`Status`].
+pub fn failure_status(error: Failure) -> Status {
     Status::from(error::wording(&error.into_error()))
 }
 
@@ -291,13 +468,23 @@ pub fn trailers_status(blocks: u64, bytes: u64, peak: Option<u64>) -> Status {
     status
 }
 
-fn query(request: &Request<FlightDescriptor>) -> Result<QueryPayload, Status> {
-    let command = command(&request.get_ref().cmd)?;
+/// The SQL of a `CreatePreparedStatement` action. The statement takes it while it waits for its
+/// answer, and the handle reads it from the action again.
+fn created(action: &Bytes) -> Result<String, Status> {
+    let Command::ActionCreatePreparedStatementRequest(statement) = command(action)? else {
+        return Err(Status::invalid_argument("expected CreatePreparedStatement request"));
+    };
+    read_only(statement.transaction_id.as_ref())?;
+    Ok(statement.query)
+}
+
+fn query(raw: &Bytes) -> Result<QueryPayload, Status> {
+    let command = command(raw)?;
     if let Command::CommandPreparedStatementQuery(prepared) = command {
         let (sql, parameters) = prepared_query(prepared.prepared_statement_handle)?;
-        return Ok(QueryPayload::Sql { sql, parameters: Vec::from(parameters.as_ref()) });
+        return Ok(QueryPayload::Sql { sql, parameters });
     }
-    statement(command, &Bytes::new(), &request.get_ref().cmd)
+    statement(command, &Bytes::new(), raw)
 }
 
 fn statement(command: Command, row: &Bytes, raw: &[u8]) -> Result<QueryPayload, Status> {
@@ -322,9 +509,9 @@ fn parse_payload(mut bytes: Bytes) -> Result<QueryPayload, Status> {
     statement(command, &bytes, raw.as_ref())
 }
 
-fn prepared_query(handle: Bytes) -> Result<(String, Bytes), Status> {
+fn prepared_query(handle: Bytes) -> Result<(String, Vec<u8>), Status> {
     match parse_payload(handle)? {
-        QueryPayload::Sql { sql, parameters } => Ok((sql, Bytes::from(parameters))),
+        QueryPayload::Sql { sql, parameters } => Ok((sql, parameters)),
         QueryPayload::Discovery(_) => {
             Err(Status::invalid_argument("expected a prepared statement handle"))
         }
@@ -333,17 +520,12 @@ fn prepared_query(handle: Bytes) -> Result<(String, Bytes), Status> {
 
 const HASH_PREFIX_LEN: usize = 1 + size_of::<H256>();
 
-fn encoded(hash: Option<&H256>, command: &[u8], row: &[u8]) -> Vec<u8> {
-    let prefix = if hash.is_some() { HASH_PREFIX_LEN } else { 0 };
+/// The delimited `command` and its optional bound row, after `prefix`.
+fn encoded(prefix: &[u8], command: &[u8], row: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(
-        prefix + prost::length_delimiter_len(command.len()) + command.len() + row.len(),
+        prefix.len() + prost::length_delimiter_len(command.len()) + command.len() + row.len(),
     );
-    if let Some(hash) = hash {
-        bytes.push(
-            u8::try_from(hash.as_bytes().len()).expect("a block hash fits in one byte of length"),
-        );
-        bytes.extend_from_slice(hash.as_bytes());
-    }
+    bytes.extend_from_slice(prefix);
     prost::encode_length_delimiter(command.len(), &mut bytes)
         .expect("a Vec grows to fit its input");
     bytes.extend_from_slice(command);
@@ -354,7 +536,7 @@ fn encoded(hash: Option<&H256>, command: &[u8], row: &[u8]) -> Vec<u8> {
 fn statement_handle(sql: String, row: &[u8]) -> Bytes {
     let request =
         CommandStatementQuery { query: sql, transaction_id: None }.as_any().encode_to_vec();
-    Bytes::from(encoded(None, &request, row))
+    Bytes::from(encoded(&[], &request, row))
 }
 
 fn field_len(bytes: usize) -> usize {
@@ -374,18 +556,20 @@ pub fn request_too_large() -> Status {
     Status::resource_exhausted(format!("Flight request exceeds {MAX_MESSAGE_BYTES} bytes."))
 }
 
-/// A length-prefixed block hash followed by a delimited command and its optional bound row.
-fn ticket(hash: &H256, query: &QueryPayload, command: &Bytes) -> Result<Ticket, Status> {
-    let bytes = match query {
-        QueryPayload::Sql { sql, parameters } => {
-            let request = CommandStatementQuery { query: sql.clone(), transaction_id: None }
-                .as_any()
-                .encode_to_vec();
-            encoded(Some(hash), &request, parameters)
-        }
-        QueryPayload::Discovery(_) => encoded(Some(hash), command, &[]),
+/// A length-prefixed block hash followed by a delimited command and its optional bound row, both
+/// taken as `raw` holds them. [`query`] has already refused a command that cannot run.
+fn ticket(hash: &H256, raw: &Bytes) -> Result<Ticket, Status> {
+    let mut prefix = [0; HASH_PREFIX_LEN];
+    let [length, bytes @ ..] = &mut prefix;
+    *length = u8::try_from(bytes.len()).expect("a block hash's length fits in a byte");
+    *bytes = hash.0;
+    let handle = if let Command::CommandPreparedStatementQuery(prepared) = command(raw)? {
+        // A prepared statement's handle is the delimited command and row themselves.
+        [prefix.as_slice(), &prepared.prepared_statement_handle].concat()
+    } else {
+        encoded(&prefix, raw, &[])
     };
-    let result = TicketStatementQuery { statement_handle: Bytes::from(bytes) };
+    let result = TicketStatementQuery { statement_handle: Bytes::from(handle) };
     let ticket = Ticket::new(result.as_any().encode_to_vec());
     if tonic::codec::HEADER_SIZE + ticket.encoded_len() > MAX_MESSAGE_BYTES {
         return Err(request_too_large());
@@ -445,27 +629,40 @@ impl FlightService for Server {
         let _timer_guard = self.timer(|metrics| &metrics.get_flight_info);
         let at = at(request.metadata())?;
         descriptor(request.get_ref())?;
-        let query = query(&request)?;
+        let reply = reply(request.extensions());
         let descriptor = request.into_inner();
+        let query = query(&descriptor.cmd)?;
         let (terminal, head) = self
             .backend
             .run_single_with_head(
                 at.as_ref(),
-                Task::Describe { query: query.clone() },
+                Task::Describe { query },
+                Arc::clone(&reply),
                 self.metrics.clone(),
             )
             .await?;
         let Terminal::Schema(schema) = terminal else {
             return Err(Status::internal("unexpected worker answer for GetFlightInfo"));
         };
-        let ticket = ticket(&head, &query, &descriptor.cmd)?;
+        let answered = schema.len();
+        // The ticket is built from two more copies of the command.
+        reply.resize_async(2 * (answered + descriptor.cmd.len())).await?;
+        let ticket = ticket(&head, &descriptor.cmd)?;
         let mut info = FlightInfo::new();
         info.schema = Bytes::from(schema);
-        Ok(Response::new(
-            info.with_descriptor(descriptor)
-                .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
-                .with_ordered(true),
-        ))
+        let info = info
+            .with_descriptor(descriptor)
+            .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
+            .with_ordered(true);
+        let encoded = info.encoded_len();
+        if encoded > MAX_RESULT_BYTES {
+            // The code tonic gives such a message, once it has encoded it.
+            return Err(Status::out_of_range(format!(
+                "Flight reply too large: {encoded} bytes, past the limit of {MAX_RESULT_BYTES} bytes."
+            )));
+        }
+        reply.resize_async(answered + tonic::codec::HEADER_SIZE + encoded).await?;
+        Ok(Response::new(info))
     }
 
     // plainstyle-allow(accessor-prefix): the method name is `FlightService`'s own.
@@ -476,11 +673,14 @@ impl FlightService for Server {
         let _timer_guard = self.timer(|metrics| &metrics.get_schema);
         let at = at(request.metadata())?;
         descriptor(request.get_ref())?;
-        let query = query(&request)?;
-        let terminal = self.run_single(at.as_ref(), Task::Describe { query }).await?;
+        let query = query(&request.get_ref().cmd)?;
+        let reply = reply(request.extensions());
+        let terminal = self.run_single(at.as_ref(), Task::Describe { query }, &reply).await?;
         let Terminal::Schema(schema) = terminal else {
             return Err(Status::internal("unexpected worker answer for GetSchema"));
         };
+        // The schema and its encoding.
+        reply.resize_async(2 * schema.len()).await?;
         Ok(Response::new(SchemaResult { schema: Bytes::from(schema) }))
     }
 
@@ -498,6 +698,7 @@ impl FlightService for Server {
         let stream = self.backend.execute(
             at.as_ref(),
             query,
+            reply(request.extensions()),
             self.metrics.clone(),
             (call_timer, statement_timer),
         );
@@ -509,6 +710,7 @@ impl FlightService for Server {
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.do_put);
+        let reply = reply(request.extensions());
         let mut input = request.into_inner();
         let Some(mut first) = input.message().await? else {
             return Err(Status::invalid_argument("parameter stream is empty"));
@@ -525,7 +727,8 @@ impl FlightService for Server {
         let Some(row) = input.message().await? else {
             return Err(Status::invalid_argument("parameters require one Arrow row"));
         };
-        if first_bytes.saturating_add(row.encoded_len()) > MAX_MESSAGE_BYTES {
+        let bound = first_bytes.saturating_add(row.encoded_len());
+        if bound > MAX_MESSAGE_BYTES {
             return Err(request_too_large());
         }
         if input.message().await?.is_some() {
@@ -533,6 +736,8 @@ impl FlightService for Server {
                 "parameters require exactly one Arrow row in one batch",
             ));
         }
+        // The handle's message and its encoding.
+        reply.resize_async(2 * bound).await?;
         let handle = statement_handle(sql, &binding(first, row));
         let result = PutResult {
             app_metadata: Bytes::from(
@@ -566,8 +771,6 @@ impl FlightService for Server {
                 None
             }
             "CancelFlightInfo" => {
-                let _ = CancelFlightInfoRequest::decode(action.body.clone())
-                    .map_err(|error| invalid(&error))?;
                 Some(CancelFlightInfoResult::new(CancelStatus::NotCancellable).encode_to_vec())
             }
             _ => return Err(Status::unimplemented("unsupported Flight action")),

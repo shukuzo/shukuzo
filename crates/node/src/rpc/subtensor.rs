@@ -11,7 +11,7 @@ use serde::ser::SerializeSeq as _;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
 
-use crate::rpc::{RpcError, RuntimeCalls, answer};
+use crate::rpc::{RpcError, RuntimeCalls, answer, memo};
 
 #[cfg(test)]
 mod tests;
@@ -475,6 +475,13 @@ impl Method {
                     RpcError::from(SubtensorError::Query { message: self.error, source })
                 })
             })?;
+        if matches!(self.result, ResultEncoding::Bytes)
+            && let Some(response) = extensions.get::<answer::Response>()
+            && !response.fits(decimal_array_length(&answer))
+        {
+            let exceeded = memo::Failure::Exceeded { maximum: response.maximum() };
+            return Err(RpcError::Call(exceeded));
+        }
         self.result(answer)
     }
 
@@ -496,6 +503,19 @@ impl Method {
             })
         })
     }
+}
+
+/// The JSON length of `answer` as an array of numbers, up to four times its own.
+fn decimal_array_length(answer: &[u8]) -> usize {
+    let digits: usize = answer
+        .iter()
+        .map(|byte| match byte {
+            0..10 => 1,
+            10..100 => 2,
+            100.. => 3,
+        })
+        .sum();
+    digits + answer.len().saturating_sub(1) + 2
 }
 
 /// The error object of a Subtensor method whose runtime call failed with `failure`, its

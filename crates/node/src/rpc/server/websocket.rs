@@ -20,10 +20,13 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use jsonrpsee::core::server::{BoundedSubscriptions, ConnectionId, MethodResponse};
+use jsonrpsee::core::server::{ConnectionId, MethodResponse};
 use jsonrpsee::types::error::ErrorCode;
 use jsonrpsee::types::{ErrorObject, Id};
 use shukuzo_core::memory::{Budget, Charge};
+
+/// Static JSON-RPC fallback sent only when even the root small reserve is exhausted.
+const REFUSAL_FALLBACK: &[u8] = br#"{"jsonrpc":"2.0","error":{"code":-32009,"message":"Server is busy, try again later"},"id":null}"#;
 
 /// soketto's bound on one frame's payload (`base.rs:333`), refused as a protocol error.
 const FRAME_BYTES: u64 = 256 * 1024 * 1024;
@@ -87,6 +90,8 @@ pub(crate) enum End {
     Close(u16),
     /// The client's close is answered, already queued.
     Answered,
+    /// Output stalled, input expired, or subscriber lagged past budget: drop immediately (`RST`).
+    Stalled,
     /// The socket ended.
     Gone,
 }
@@ -101,10 +106,21 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
         return;
     }
     let opened = connection.shared.metrics.as_ref().map(|metrics| metrics.opened());
-    let limiter = limiter.as_ref();
-    let endpoint = Arc::clone(&connection.endpoint);
     let (output_full, paused) = tokio::sync::watch::channel(false);
     let calls = calls(&connection, id, paused);
+    let end = drive(&mut connection, &calls, limiter.as_ref(), &output_full).await;
+    // reason: the closed receiver ends the connection's subscriptions now, not after the flush.
+    drop(calls);
+    finish(&mut connection, end, opened).await;
+}
+
+async fn drive(
+    connection: &mut Connection,
+    calls: &Calls,
+    limiter: Option<&Limiter>,
+    output_full: &tokio::sync::watch::Sender<bool>,
+) -> End {
+    let endpoint = Arc::clone(&connection.endpoint);
     // reason: a WebSocket's calls hold its subscriptions.
     let subscriptions =
         calls.subscriptions.as_ref().expect("a WebSocket connection's calls hold subscriptions");
@@ -116,8 +132,8 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
     // Bound: one socket, timer or call event at a time until close, expiry or server stop.
     let end = loop {
         let pending = match prepare(
-            &mut connection,
-            &calls,
+            connection,
+            calls,
             &mut running,
             &mut session,
             limiter,
@@ -136,16 +152,26 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
         tokio::select! {
             biased;
             () = &mut stopped => break End::Close(NORMAL),
+            () = core::future::poll_fn(|context| subscriptions.poll_stalled(context)) => break End::Stalled,
             // reason: the timers come before the socket and the calls, which a busy client keeps
             // ready, so its pings and their deadlines are never starved.
             () = core::future::poll_fn(|context| {
-                if pacing.paused.get() { pacing.was_paused = true; }
-                if let Some(started) = pacing.data.get() { connection.socket.waiting_since(started); }
-                connection.socket.poll_expired(context)
-            }) => break End::Close(NORMAL),
+                if pacing.paused.get() {
+                    pacing.was_paused = true;
+                }
+                poll_input_deadline(
+                    pacing.data.get(),
+                    &mut pacing.last_data,
+                    &mut connection.socket,
+                    context,
+                )
+            }) => break End::Stalled,
             _ = pacing.ping.tick(), if !pacing.paused.get() && !holding => {
+                subscriptions.reconcile();
                 if let Err(end) = pacing.ping(&mut connection.output) { break end; }
             }
+            // reason: already-running calls must complete even when output is full so they release
+            // pool permits and answer headroom; `calls.connection.ready()` pauses new work.
             Some((answer, length)) = next_answer(&mut running), if running.as_ref().is_some_and(|running| !running.is_empty()) => {
                 session.waiting -= length;
                 queue(&mut connection.output, answer);
@@ -157,19 +183,32 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
                 if let Err(end) = ready { break end; }
                 if let Err(end) = pacing.write(&mut connection.output, &connection.stream) { break end; }
             }
-            received = session.receive(&mut connection.read, &connection.stream, &connection.shared.input,
+            received = session.receive(&mut connection.read, &connection.stream, &connection.shared.budget,
                 endpoint.max_body, &pacing.paused, &pacing.data), if !holding => {
                 pacing.heard = tokio::time::Instant::now();
                 if let Some(end) = answered(received, &mut connection.output, &mut session) { break end; }
             }
         }
     };
+    crate::rpc::server::connection::pin_recv(&connection.stream, &mut session.recv_unlocked);
     connection.read = Buffer::default();
-    drop(session);
-    drop(running);
-    // reason: the closed receiver ends the connection's subscriptions now, not after the flush.
-    drop(calls);
-    finish(&mut connection, end, opened).await;
+    end
+}
+
+fn poll_input_deadline(
+    started: Option<tokio::time::Instant>,
+    last_data: &mut Option<tokio::time::Instant>,
+    socket: &mut crate::sockets::Socket,
+    context: &mut core::task::Context<'_>,
+) -> Poll<()> {
+    if let Some(started) = started {
+        if *last_data != Some(started) {
+            *last_data = Some(started);
+            socket.requested();
+        }
+        socket.waiting_since(started);
+    }
+    socket.poll_expired(context)
 }
 
 /// The calls of a WebSocket connection, holding its subscriptions.
@@ -182,9 +221,13 @@ fn calls(
     let calls = connection.calls(
         id,
         Some(call::Subscriptions::new(
-            BoundedSubscriptions::new(endpoint.max_subscriptions),
+            endpoint.max_subscriptions,
+            Arc::clone(&connection.shared.subscriptions),
+            connection.shared.max_global_subscriptions,
             Arc::clone(&connection.shared.ids),
             endpoint.message_buffer,
+            endpoint.max_response,
+            Arc::clone(&connection.shared.budget),
         )),
         Some(paused),
     );
@@ -205,7 +248,7 @@ fn writable(
         if let Some(deadline) = stalled
             && deadline.as_mut().poll(context).is_ready()
         {
-            return Poll::Ready(Err(End::Close(NORMAL)));
+            return Poll::Ready(Err(End::Stalled));
         }
         stream.poll_write_ready(context).map_err(|_| End::Gone)
     })
@@ -218,14 +261,15 @@ fn next_answer(running: &mut Waiting<'_>) -> impl Future<Output = Option<(Option
     })
 }
 
-/// Queues a subscription's message, or ends the connection where it is too large.
+/// Queues a subscription's message, or ends the connection where it is too large or over budget.
 fn streamed(
-    message: Result<bytes::Bytes, MessageError>,
+    message: Result<Chunk, MessageError>,
     writer: &mut crate::rpc::server::connection::Output,
 ) -> Option<End> {
     match message {
-        Ok(message) => frame(writer, TEXT, Chunk::from(message)),
+        Ok(message) => frame(writer, TEXT, message),
         Err(MessageError::TooLarge) => return Some(End::Close(MESSAGE_TOO_BIG)),
+        Err(MessageError::BudgetExhausted) => return Some(End::Stalled),
     }
     None
 }
@@ -264,11 +308,14 @@ struct Pacing {
     )]
     paused: Cell<bool>,
     data: Observed,
+    last_data: Option<tokio::time::Instant>,
     was_paused: bool,
     ping: tokio::time::Interval,
-    /// When pending output closes the session unless the socket takes a byte of it, none
-    /// while nothing is pending.
+    /// When pending output closes the session unless the socket keeps pace, none while nothing is
+    /// pending.
     output: Option<Pin<Box<tokio::time::Sleep>>>,
+    drain_started: Option<tokio::time::Instant>,
+    drained_bytes: usize,
     /// When the session last received input.
     heard: tokio::time::Instant,
     /// The pings at which the session had received nothing for `INACTIVE`, never reset, as
@@ -294,9 +341,12 @@ impl Pacing {
         Self {
             paused,
             data: Observed::new(None),
+            last_data: None,
             was_paused: false,
             ping,
             output: None,
+            drain_started: None,
+            drained_bytes: 0,
             heard: tokio::time::Instant::now(),
             missed: 0,
         }
@@ -336,7 +386,7 @@ impl Pacing {
         deadline: tokio::time::Instant,
     ) -> Result<usize, End> {
         if tokio::time::Instant::now() >= deadline {
-            return Err(End::Close(NORMAL));
+            return Err(End::Stalled);
         }
         let before = writer.pending();
         let Ok(pending) = writer.write_pending(stream) else { return Err(End::Gone) };
@@ -344,15 +394,32 @@ impl Pacing {
         Ok(pending)
     }
 
-    /// Settles the output deadline after a write: restarted by any byte written, so a slow
-    /// reader is served at any rate and only a stalled one is closed.
+    /// Settles the output deadline after a write: extended while the client keeps pace with
+    /// `MIN_DRAIN_BYTES_PER_SEC` past the initial `KEEPALIVE_TIMEOUT` window.
     fn written(&mut self, written: usize, pending: usize) {
-        let deadline = tokio::time::Instant::now() + crate::sockets::KEEPALIVE_TIMEOUT;
+        if pending == 0 {
+            self.output = None;
+            self.drain_started = None;
+            self.drained_bytes = 0;
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let deadline = now + crate::sockets::KEEPALIVE_TIMEOUT;
         match &mut self.output {
-            _ if pending == 0 => self.output = None,
-            Some(stalled) if written > 0 => stalled.as_mut().reset(deadline),
-            Some(_) => {}
-            None => self.output = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            Some(stalled) => {
+                if written > 0 {
+                    let started = *self.drain_started.get_or_insert(now);
+                    self.drained_bytes = self.drained_bytes.saturating_add(written);
+                    if crate::rpc::server::connection::keeps_pace(started, self.drained_bytes) {
+                        stalled.as_mut().reset(deadline);
+                    }
+                }
+            }
+            None => {
+                self.drain_started = Some(now);
+                self.drained_bytes = written;
+                self.output = Some(Box::pin(tokio::time::sleep_until(deadline)));
+            }
         }
     }
 }
@@ -390,11 +457,21 @@ fn prepare<'calls>(
     }
     let between_frames =
         session.fragmented.is_none() && session.discard == 0 && session.probed == 0;
+    if between_frames && connection.read.bytes().is_empty() {
+        crate::rpc::server::connection::pin_recv(&connection.stream, &mut session.recv_unlocked);
+        session.upload_started = None;
+        session.upload_bytes = 0;
+    }
     // reason: unread messages held at the bound are not input the client withholds.
     if holding || between_frames && connection.read.bytes().is_empty() {
         pacing.data.set(None);
+        pacing.last_data = None;
     }
     if let Some(started) = pacing.data.get() {
+        if pacing.last_data != Some(started) {
+            pacing.last_data = Some(started);
+            connection.socket.requested();
+        }
         connection.socket.waiting_since(started);
     } else if !pacing.paused.get() {
         connection.socket.requested();
@@ -423,9 +500,20 @@ async fn finish(connection: &mut Connection, end: End, opened: Option<std::time:
         connection.output.abandon();
         frame(&mut connection.output, CLOSE, Chunk::from(Vec::from(code.to_be_bytes())));
     }
-    if !matches!(end, End::Gone) {
+    let clean = matches!(end, End::Answered | End::Close(_)) && !*connection.stop.borrow();
+    if !matches!(end, End::Gone | End::Stalled) {
         // reason: a client that stalls the close's output has gone (`Output::flush`).
-        Box::pin(connection.output.flush(&connection.stream)).await.unwrap_or(());
+        let flushed = Box::pin(connection.output.flush(&connection.stream)).await.is_ok();
+        if clean && flushed {
+            tokio::select! {
+                biased;
+                _ = connection.stop.wait_for(|stopped| *stopped) => {}
+                () = crate::listener::clean_close(
+                    &mut connection.stream,
+                    crate::sockets::KEEPALIVE_TIMEOUT,
+                ) => {}
+            }
+        }
     }
     if let (Some(metrics), Some(opened)) = (&connection.shared.metrics, opened) {
         metrics.closed(opened);
@@ -448,6 +536,10 @@ pub(crate) struct Session {
     probed: usize,
     input: Control,
     received: usize,
+    /// Receive-buffer unlock credit held while a large message (`> 64 KiB`) is arriving.
+    recv_unlocked: Option<Charge>,
+    upload_started: Option<tokio::time::Instant>,
+    upload_bytes: usize,
 }
 
 /// Free the control allocation before returning its root credit.
@@ -481,6 +573,9 @@ impl Session {
             probed: 0,
             input: Control { bytes: Box::new([0; CONTROL_INPUT_BYTES]), credit },
             received: 0,
+            recv_unlocked: None,
+            upload_started: None,
+            upload_bytes: 0,
         }
     }
 
@@ -529,14 +624,25 @@ impl Session {
                 .get(..self.probed)
                 .expect("the probed bytes lie in the control input");
             let header = Header::parse(probed).expect("probe completed the data header");
+            let total_payload = self.message.saturating_add(header.payload());
             let (limit, allowance) = self.frame_credit(&header, maximum, read);
             let Ok(()) = read.admit(root, allowance, paused).await else { return Err(End::Gone) };
             let Ok(()) = read.append(probed, limit) else { return Err(End::Gone) };
+            if total_payload > crate::listener::SOCKET_BUFFER_BYTES && total_payload <= maximum {
+                crate::rpc::server::connection::unlock_recv(stream, root, &mut self.recv_unlocked);
+                if self.upload_started.is_none() {
+                    self.upload_started = Some(tokio::time::Instant::now());
+                    self.upload_bytes = 0;
+                }
+            }
             self.probed = 0;
             return Ok(Received::Bytes);
         }
         let pending = read.bytes().get(self.message..).expect("the message is buffered");
         let (limit, allowance) = if self.discard > 0 {
+            crate::rpc::server::connection::pin_recv(stream, &mut self.recv_unlocked);
+            self.upload_started = None;
+            self.upload_bytes = 0;
             let limit = self.discard.min(input::READ_BYTES);
             (limit, 2 * limit)
         } else if let Some(header) = Header::parse(pending) {
@@ -551,7 +657,15 @@ impl Session {
             .await
         {
             Ok(0) | Err(_) => Err(End::Gone),
-            Ok(_) => Ok(Received::Bytes),
+            Ok(bytes) => {
+                if let Some(started) = self.upload_started {
+                    self.upload_bytes = self.upload_bytes.saturating_add(bytes);
+                    if crate::rpc::server::connection::keeps_pace(started, self.upload_bytes) {
+                        data.set(Some(tokio::time::Instant::now()));
+                    }
+                }
+                Ok(Received::Bytes)
+            }
         }
     }
 
@@ -802,7 +916,11 @@ fn wait<'calls>(
     mut message: Message,
     limiter: Option<&'calls Limiter>,
 ) {
-    let length = message.body.bytes().len();
+    let extra = match &shape {
+        Shape::Returned { name: _, started: _, answer } => answer.bytes_capacity(),
+        Shape::Single | Shape::Batch | Shape::Pending { id: _, point: _ } => 0,
+    };
+    let length = message.body.bytes().len().saturating_add(extra);
     hold(
         running,
         session,
@@ -822,19 +940,30 @@ fn refuse<'calls>(
     answer: MethodResponse,
     bytes: usize,
 ) {
+    let cost = bytes.max(answer.as_result().len());
+    let reply = charge_refusal(&calls.answers, answer);
     if writer.full() {
         hold(
             running,
             session,
             async move || {
                 calls.connection.ready().await;
-                Some(Reply::Call(answer))
+                Some(reply)
             },
-            bytes,
+            cost,
         );
         return;
     }
-    queue(writer, Some(Reply::Call(answer)));
+    queue(writer, Some(reply));
+}
+
+fn charge_refusal(answers: &Arc<Budget>, answer: MethodResponse) -> Reply {
+    let raw = answer.into_result().into_bytes();
+    let total = raw.capacity().saturating_add(Chunk::charged_metadata());
+    match answers.try_charge(total) {
+        Ok(charge) => Reply::Refusal(Chunk::charged(raw, charge)),
+        Err(_) => Reply::Refusal(Chunk::from(bytes::Bytes::from_static(REFUSAL_FALLBACK))),
+    }
 }
 
 /// Holds `call`, of a message of `bytes`, among the waiting calls; once they hold the message
@@ -868,6 +997,7 @@ fn queue(writer: &mut crate::rpc::server::connection::Output, answer: Option<Rep
             return;
         }
         Some(Reply::Batch(answers)) => return frame(writer, TEXT, Chunk::from(answers)),
+        Some(Reply::Refusal(chunk)) => return frame(writer, TEXT, chunk),
         Some(Reply::Subscription { bytes: _, success: _ }) | None => return,
     };
     if answer.is_subscription() {
@@ -886,6 +1016,7 @@ fn frame(writer: &mut crate::rpc::server::connection::Output, opcode: u8, payloa
     let length = match &payload {
         Chunk::Bytes(bytes) => bytes.len(),
         Chunk::Owned(bytes) => bytes.len(),
+        Chunk::Charged(chunk) => chunk.len(),
         Chunk::Header { bytes: _, length: _ } => unreachable!("a payload is not a header"),
     };
     let (bytes, size) = header(opcode, length);
@@ -1004,14 +1135,14 @@ mod tests {
     use std::sync::Arc;
 
     use jsonrpsee::RpcModule;
-    use jsonrpsee::core::server::{BoundedSubscriptions, ConnectionId, MethodResponse};
+    use jsonrpsee::core::server::{ConnectionId, MethodResponse};
     use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Id, Params};
     use shukuzo_test_utils::wait;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpSocket, TcpStream};
 
     use crate::rpc::server::call::{Reply, Shape, Subscriptions};
-    use crate::rpc::server::connection::{self, Chunk, Output};
+    use crate::rpc::server::connection::{self, Output};
     use crate::rpc::server::metrics::Transport;
 
     /// All pings are already in one read. The last arrives behind full output and the
@@ -1027,7 +1158,7 @@ mod tests {
         connection
             .read
             .admit(
-                &connection.shared.input,
+                &connection.shared.budget,
                 crate::rpc::server::input::websocket_completion(connection.endpoint.max_body),
                 &Default::default(),
             )
@@ -1095,7 +1226,7 @@ mod tests {
         tokio::time::advance(crate::sockets::KEEPALIVE_TIMEOUT).await;
         assert!(matches!(
             pacing.write(&mut output, &socket),
-            Err(crate::rpc::server::websocket::End::Close(crate::rpc::server::websocket::NORMAL))
+            Err(crate::rpc::server::websocket::End::Stalled)
         ));
         assert!(!output.is_empty());
     }
@@ -1116,9 +1247,13 @@ mod tests {
         let mut calls = crate::rpc::server::call::tests::calls(module, Vec::new(), 4 << 20);
         calls.transport = Transport::Ws;
         calls.subscriptions = Some(Subscriptions::new(
-            BoundedSubscriptions::new(1),
+            1,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             1,
+            4 << 20,
+            Arc::clone(&calls.answers),
         ));
         let root = Arc::clone(&calls.answers);
         let body = serde_json::json!({
@@ -1137,7 +1272,7 @@ mod tests {
                 assert!(*success);
                 bytes.to_vec()
             }
-            Reply::Call(_) | Reply::Native(_) | Reply::Batch(_) => {
+            Reply::Call(_) | Reply::Native(_) | Reply::Batch(_) | Reply::Refusal(_) => {
                 panic!("an SDK subscription response")
             }
         };
@@ -1166,7 +1301,7 @@ mod tests {
         crate::rpc::server::websocket::frame(
             &mut output,
             crate::rpc::server::websocket::TEXT,
-            Chunk::from(message),
+            message,
         );
         let charged = root.limit() - root.remaining();
         assert!(charged >= expected.len());
@@ -1234,9 +1369,13 @@ mod tests {
             .unwrap();
         let mut calls = crate::rpc::server::call::tests::calls(module, Vec::new(), 4096);
         calls.subscriptions = Some(Subscriptions::new(
-            BoundedSubscriptions::new(32),
+            32,
+            Arc::new(tokio::sync::Semaphore::new(64)),
+            64,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             32,
+            4096,
+            Arc::clone(&calls.answers),
         ));
         let root = Arc::clone(&calls.answers);
         let mut original = Vec::new();
@@ -1277,15 +1416,18 @@ mod tests {
                         original.push(reply);
                     }
                     None => {
-                        let Reply::Call(answer) = &reply else {
-                            panic!("a dropped pending subscription answers an ordinary error")
+                        let Reply::Native(answer) = reply else {
+                            panic!("a dropped pending subscription answers a budgeted error")
                         };
-                        assert!(!answer.is_subscription());
-                        assert_eq!(
-                            answer.as_result(),
-                            MethodResponse::error(id.clone(), ErrorCode::InternalError).as_result()
+                        assert!(!answer.is_success());
+                        let expected = MethodResponse::error(id.clone(), ErrorCode::InternalError);
+                        let (bytes, notify) = answer.into_parts();
+                        assert_eq!(bytes.as_ref(), expected.as_result().as_bytes());
+                        assert!(notify.is_none());
+                        crate::rpc::server::websocket::queue(
+                            &mut output,
+                            Some(Reply::Batch(bytes)),
                         );
-                        crate::rpc::server::websocket::queue(&mut output, Some(reply));
                     }
                 }
             }
@@ -1301,11 +1443,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            assert_eq!(message.as_ref(), expected.as_ref());
+            assert_eq!(message.as_slice(), expected.as_ref());
             crate::rpc::server::websocket::frame(
                 &mut output,
                 crate::rpc::server::websocket::TEXT,
-                Chunk::from(message),
+                message,
             );
         }
         drop(output);
@@ -1385,7 +1527,7 @@ mod tests {
         endpoint.max_subscriptions = 4;
         let shared = Arc::get_mut(&mut connection.shared).unwrap();
         shared.pool = Arc::new(tokio::sync::Semaphore::new(1));
-        shared.answers = answers;
+        shared.budget = answers;
         shared.entries = Arc::new(entries);
         shared.pool_exempt =
             Arc::new(crate::rpc::answer::PoolExempt(pool_exempt.iter().copied().collect()));
@@ -1393,7 +1535,7 @@ mod tests {
         connection
             .read
             .admit(
-                &connection.shared.input,
+                &connection.shared.budget,
                 crate::rpc::server::input::websocket_completion(connection.endpoint.max_body),
                 &Default::default(),
             )
@@ -1670,7 +1812,7 @@ mod tests {
                 )
                 .await;
                 let pool = Arc::clone(&connection.shared.pool);
-                let input = Arc::clone(&connection.shared.input);
+                let input = Arc::clone(&connection.shared.budget);
                 let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
                     connection,
                     ConnectionId(0),
@@ -1760,7 +1902,7 @@ mod tests {
                 }
             })
             .unwrap();
-        let answers = crate::rpc::server::answers().unwrap();
+        let answers = crate::rpc::server::input().unwrap();
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
@@ -1841,14 +1983,14 @@ mod tests {
                 }
             })
             .unwrap();
-        let answers = crate::rpc::server::answers().unwrap();
+        let answers = crate::rpc::server::input().unwrap();
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
                 let (mut client, owner, connection, filled, junk) =
                     stalled_connection(module, Vec::new(), Arc::clone(&answers), &[]).await;
                 let pool = Arc::clone(&connection.shared.pool);
-                let input = Arc::clone(&connection.shared.input);
+                let input = Arc::clone(&connection.shared.budget);
                 let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
                     connection,
                     ConnectionId(0),
@@ -1946,5 +2088,101 @@ mod tests {
                 assert_eq!(answers.remaining(), answers.limit());
             })
             .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_drip_output_below_min_drain_rate_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut output = Output::default();
+        let mut pacing = crate::rpc::server::websocket::Pacing::new(&mut output);
+        pacing.written(0, 1 << 20);
+        // First byte within the initial KEEPALIVE_TIMEOUT grace window extends the deadline.
+        let step = crate::sockets::KEEPALIVE_TIMEOUT - core::time::Duration::from_millis(100);
+        tokio::time::advance(step).await;
+        pacing.written(1, (1 << 20) - 1);
+        let extended = pacing.output.as_ref().unwrap().deadline();
+        // Once past KEEPALIVE_TIMEOUT total elapsed, a 1 B trickle is far below 16 KiB/s and
+        // must NOT extend the deadline again.
+        tokio::time::advance(step).await;
+        pacing.written(1, (1 << 20) - 2);
+        assert_eq!(pacing.output.as_ref().unwrap().deadline(), extended);
+        tokio::time::advance(core::time::Duration::from_millis(100)).await;
+        assert!(matches!(
+            pacing.write(&mut output, &socket),
+            Err(crate::rpc::server::websocket::End::Stalled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn global_subscription_cap_and_notification_gate_bound_subscriptions() {
+        let mut module = RpcModule::new(());
+        let _ = module
+            .register_subscription("sub", "item", "unsub", async |_, pending, _, _| {
+                if let Ok(sink) = pending.accept().await {
+                    sink.closed().await;
+                }
+            })
+            .unwrap();
+        let root = crate::rpc::server::root_budget(4 << 20).unwrap();
+        let global = Arc::new(tokio::sync::Semaphore::new(2));
+        let make_calls = || {
+            let mut calls =
+                crate::rpc::server::call::tests::calls(module.clone(), Vec::new(), 4096);
+            calls.transport = Transport::Ws;
+            calls.answers = Arc::clone(&root);
+            calls.subscriptions = Some(Subscriptions::new(
+                10,
+                Arc::clone(&global),
+                2,
+                Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
+                4,
+                4096,
+                Arc::clone(&root),
+            ));
+            calls
+        };
+        let conn1 = make_calls();
+        let conn2 = make_calls();
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"sub","params":[]}"#;
+        let sub1 = conn1.answer(Shape::Single, body, None, None).await.unwrap();
+        assert!(matches!(sub1, Reply::Subscription { success: true, bytes: _ }));
+        let sub2 = conn1.answer(Shape::Single, body, None, None).await.unwrap();
+        assert!(matches!(sub2, Reply::Subscription { success: true, bytes: _ }));
+        // A 3rd subscription on a second connection hits the global cap of 2.
+        let refused = conn2.answer(Shape::Single, body, None, None).await.unwrap();
+        let bytes = refused.into_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value.get("error").is_some(), "expected global cap refusal, got {value}");
+        drop((sub1, sub2, bytes, conn1));
+        assert_eq!(global.available_permits(), 2);
+        // Once connection 1 closes, connection 2 can subscribe again.
+        let sub3 = conn2.answer(Shape::Single, body, None, None).await.unwrap();
+        assert!(matches!(sub3, Reply::Subscription { success: true, bytes: _ }));
+        drop((sub3, conn2));
+        assert_eq!(global.available_permits(), 2);
+        wait::completed("subscription tasks return every root byte", async {
+            while root.remaining() != root.limit() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        // NotificationGate charges root and caps multi-message queued bursts.
+        let gate = crate::rpc::server::NotificationGate::new(Arc::clone(&root));
+        let p1 = crate::rpc::server::call::tests::try_admit(
+            &gate,
+            crate::rpc::server::PER_CONN_NOTIFICATION_BYTES,
+        )
+        .unwrap();
+        p1.commit();
+        assert!(crate::rpc::server::call::tests::try_admit(&gate, 1).is_none());
+        assert_eq!(
+            root.remaining(),
+            root.limit() - crate::rpc::server::PER_CONN_NOTIFICATION_BYTES
+        );
+        gate.close();
+        assert_eq!(root.remaining(), root.limit());
     }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use parity_scale_codec::Encode as _;
 use rustix::net::{self, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, MemoryError};
 use shukuzo_store::{Store, testing};
 use shukuzo_test_support::{generated, history, runtime, spec};
 use shukuzo_test_utils::wait;
@@ -321,9 +321,9 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
             let (_directory, store) = with_child(8);
             let peak = Arc::new(AtomicUsize::new(0));
             let observed = peak.clone();
-            let budget = Budget::with_reservation(limit, move |bytes| {
+            let budget = Budget::with_reservation(usize::MAX, move |bytes| {
                 let _ = observed.fetch_max(bytes, Ordering::Relaxed);
-                Ok(())
+                if bytes > limit { Err(MemoryError::Exhausted) } else { Ok(()) }
             })
             .unwrap();
             let mut node =
@@ -362,7 +362,7 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
             let measured = peak.load(Ordering::Relaxed);
             if success {
                 result.unwrap();
-                assert!(measured > limit - node.budget.remaining());
+                assert!(measured > usize::MAX - node.budget.remaining());
                 limit = measured - 1;
             } else {
                 assert_eq!(result, Err(Failure::Limit));

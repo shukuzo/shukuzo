@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use parking_lot::RwLock;
 use redb::{ReadTransaction, ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::UsageInfo;
@@ -475,6 +475,8 @@ struct ValueSource {
 struct CollectedValues {
     output: Vec<Option<Vec<u8>>>,
     missed: Vec<usize>,
+    #[expect(dead_code, reason = "holds the missed-index reservation until read_missed finishes")]
+    missed_charge: shukuzo_core::memory::Charge,
 }
 
 /// The number of the head when it is `hash`.
@@ -576,6 +578,62 @@ impl Store {
             Some(value) => value,
             None => None,
         })
+    }
+
+    /// Reads raw SCALE-encoded extrinsics of block `hash` under `charge` without decoding and
+    /// re-encoding `Vec<OpaqueExtrinsic>`.
+    pub fn body_raw(
+        &self,
+        hash: &H256,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
+        let files = self.core.files.read();
+        crate::store::blockchain::Read::new(self, files).encoded_body(hash, |encoded, refuse| {
+            let mut cursor = encoded;
+            let count =
+                usize::try_from(Compact::<u32>::decode(&mut cursor).map_err(|_decode| refuse())?.0)
+                    .map_err(|_overflow| StoreError::SizeOverflow)?;
+            let mut extrinsics = Vec::new();
+            charge.reserve(&mut extrinsics, count)?;
+            for _ in 0..count {
+                let start = cursor;
+                let body_len = usize::try_from(
+                    Compact::<u32>::decode(&mut cursor).map_err(|_decode| refuse())?.0,
+                )
+                .map_err(|_overflow| StoreError::SizeOverflow)?;
+                let Some(prefix_len) = start.len().checked_sub(cursor.len()) else {
+                    return Err(refuse());
+                };
+                let Some(total) = prefix_len.checked_add(body_len) else { return Err(refuse()) };
+                let Some(raw) = start.get(..total) else { return Err(refuse()) };
+                let Some(next_cursor) = cursor.get(body_len..) else { return Err(refuse()) };
+                cursor = next_cursor;
+                let mut bytes = Vec::new();
+                charge.reserve(&mut bytes, total)?;
+                bytes.extend_from_slice(raw);
+                extrinsics.push(bytes);
+            }
+            if !cursor.is_empty() {
+                return Err(refuse());
+            }
+            Ok(extrinsics)
+        })
+    }
+
+    /// Reads one auxiliary store value under `charge`, reserving bytes before copying out of redb.
+    pub fn aux_charged(
+        &self,
+        key: &[u8],
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let published = self.core.published.load();
+        let table = published.read.open_table(crate::store::blockchain::AUX)?;
+        let Some(value) = table.get(key)? else { return Ok(None) };
+        let raw = value.value();
+        let mut bytes = Vec::new();
+        charge.reserve(&mut bytes, raw.len())?;
+        bytes.extend_from_slice(raw);
+        Ok(Some(bytes))
     }
 
     /// Reads `keys` in order from the main trie (`child == None`) or from `child` in the state
@@ -1114,21 +1172,24 @@ impl Store {
         charge.grow(slots_bytes)?;
         let mut output = vec![None; keys.len()];
         let mut missed = Vec::new();
+        let mut missed_charge = charge.split(0);
         let child_key = child.map(sp_storage::ChildInfo::storage_key);
         let trie = crate::state::held::Trie::of(child_key);
         for (index, key) in keys.iter().enumerate() {
             let key = key.as_ref();
-            if let Some(found) =
-                self.cached_or_branch(block, child_key, trie, key, branch, charge)?
-            {
+            let found = self.cached_or_branch(block, child_key, trie, key, branch, charge)?;
+            if let Some(found) = found {
                 if let Some(slot) = output.get_mut(index) {
                     *slot = found;
                 }
             } else {
+                if missed.is_empty() {
+                    missed_charge.reserve(&mut missed, keys.len() - index)?;
+                }
                 missed.push(index);
             }
         }
-        Ok(CollectedValues { output, missed })
+        Ok(CollectedValues { output, missed, missed_charge })
     }
 
     /// Looks up one key in the value cache and, on miss, in `branch` (populating the value cache).
@@ -6995,6 +7056,21 @@ pub(crate) mod tests {
         let mut charge = tight.charge(0).unwrap();
         let error = store.values(&fork_b2.hash(), None, &top_keys, &mut charge).unwrap_err();
         assert!(matches!(error, StoreError::InsufficientMemory));
+
+        // Missed-index Vec<usize> is charged during collect_cached_and_branch.
+        let missed_keys: Vec<Vec<u8>> =
+            (0..32_u32).map(|index| index.to_le_bytes().to_vec()).collect();
+        let slots_only = missed_keys.len() * size_of::<Option<Vec<u8>>>();
+        let slots_budget = Arc::new(shukuzo_core::memory::Budget::try_new(slots_only).unwrap());
+        let mut slots_charge = slots_budget.charge(0).unwrap();
+        let missed_err =
+            store.values(&fork_b2.hash(), None, &missed_keys, &mut slots_charge).unwrap_err();
+        assert!(matches!(missed_err, StoreError::InsufficientMemory));
+        let with_missed = slots_only + missed_keys.len() * size_of::<usize>();
+        let full_budget = Arc::new(shukuzo_core::memory::Budget::try_new(with_missed).unwrap());
+        let mut full_charge = full_budget.charge(0).unwrap();
+        let results = store.values(&fork_b2.hash(), None, &missed_keys, &mut full_charge).unwrap();
+        assert_eq!(results.len(), missed_keys.len());
     }
 
     #[test]

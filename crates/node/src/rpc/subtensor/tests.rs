@@ -366,3 +366,12 @@ async fn swap_amount_parameters_match_jsonrpsee() {
         .await;
     }
 }
+
+#[test]
+fn decimal_array_length_matches_the_rendered_answer() {
+    let every: Vec<u8> = (0..=u8::MAX).collect();
+    for answer in [&every[..0], &every[..1], &every] {
+        let rendered = serde_json::to_string(answer).unwrap();
+        assert_eq!(crate::rpc::subtensor::decimal_array_length(answer), rendered.len());
+    }
+}

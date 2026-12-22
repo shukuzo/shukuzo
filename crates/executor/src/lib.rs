@@ -108,6 +108,7 @@ pub struct Executor {
 /// The files retained by one importing store at open.
 pub struct Walk<'engine> {
     directory: &'engine Directory,
+    found: &'engine Mutex<Vec<form::Found>>,
     kept: BTreeSet<String>,
 }
 
@@ -115,6 +116,8 @@ pub struct Walk<'engine> {
 pub struct Worker {
     linker: Linker<Bound<Guest, Growing>>,
     head: Option<([u8; form::HASH_BYTES], Arc<Linked>)>,
+    /// Makes the empty linear memory of each instance.
+    heap: Box<dyn Fn() -> Growing + Send + Sync>,
 }
 
 /// A runtime ready for calls in this worker.
@@ -128,6 +131,8 @@ struct Shared {
     /// One engine for every runtime: under a static heap no engine value depends on the runtime.
     linker: Linker<Bound<Guest, FixedView>>,
     directory: Option<Arc<Directory>>,
+    /// What earlier processes left beside this engine's directory and in it, until a walk ends.
+    found: Mutex<Vec<form::Found>>,
     worker: Engine,
     background: shukuzo_wasm_form::Background,
     forms: Mutex<form::Forms>,
@@ -530,10 +535,16 @@ impl Executor {
         let worker = engine(compiler().parallel_compilation(false))?;
         let engine = engine(&config)?;
         let background = shukuzo_wasm_form::capture_background();
+        let directory = cache_path.map(|path| Arc::new(form::directory(path, &engine, &worker)));
+        let found = match &directory {
+            Some(directory) => form::found(directory)?,
+            None => Vec::new(),
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 linker: linker(&engine)?,
-                directory: cache_path.map(|path| Arc::new(form::directory(path, &engine, &worker))),
+                directory,
+                found: Mutex::new(found),
                 worker,
                 background,
                 forms: Mutex::default(),
@@ -574,7 +585,12 @@ impl Executor {
 
     /// Starts the importing store's walk of its compiled runtimes.
     pub fn walk(&self) -> Option<Walk<'_>> {
-        self.shared.directory.as_ref().map(|directory| Walk { directory, kept: BTreeSet::new() })
+        let shared = &*self.shared;
+        shared.directory.as_ref().map(|directory| Walk {
+            directory,
+            found: &shared.found,
+            kept: BTreeSet::new(),
+        })
     }
 
     /// `CodeExecutor::call`, failing with the refusal of code this binary cannot prepare as its
@@ -701,7 +717,9 @@ impl Executor {
             .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
             ext,
-            AssertUnwindSafe(|| invoke(&instance_pre, export_name, call_data)),
+            AssertUnwindSafe(|| {
+                invoke(&instance_pre, FixedView::default(), export_name, call_data)
+            }),
         ) {
             Ok(result) => result,
             Err(unwound) => Err(CallError::Unwind(Box::new(unwound))),
@@ -870,7 +888,7 @@ impl Runtime {
         context: CallContext,
     ) -> Result<Vec<u8>, CallError> {
         let _slot_guard = shared.instances.take(context);
-        invoke(&self.instance_pre, method, data)
+        invoke(&self.instance_pre, FixedView::default(), method, data)
     }
 }
 
@@ -911,10 +929,11 @@ impl Drop for Slot<'_> {
 /// One call of `method` with `data` in a new instance (`runtime.rs:163-176,679-742`).
 fn invoke<V: View>(
     instance_pre: &InstancePre<Bound<Guest, V>>,
+    view: V,
     method: &str,
     data: &[u8],
 ) -> Result<Vec<u8>, CallError> {
-    let mut store = match BoundStore::instantiate(instance_pre, "memory", Guest::default()) {
+    let mut store = match BoundStore::instantiate(instance_pre, "memory", view, Guest::default()) {
         Ok(store) => store,
         Err(InstantiateError::Instantiate(error)) => return Err(CallError::Instantiate(error)),
         Err(InstantiateError::MissingMemory) => return Err(CallError::MissingMemory),

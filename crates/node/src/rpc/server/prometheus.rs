@@ -18,10 +18,11 @@ use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::boundary::BoundaryClient;
 use crate::boundary::wire::MetricsGatherRequest;
+use crate::listener::{self, CleanClose, SendCap};
 use crate::rpc::concurrency;
 
 /// Scrapers hold their places between requests; excess sockets close before HTTP parsing.
@@ -62,11 +63,8 @@ impl Scrape {
         Self { registry, boundary, serving, collecting: Arc::new(Semaphore::new(1)) }
     }
 
-    async fn bytes(&self, route: Route) -> Result<(Bytes, Option<OwnedSemaphorePermit>), BoxError> {
-        let Route::Metrics = route else {
-            let _serving_guard = concurrency::owned_permit(&self.serving).await;
-            return Ok((Bytes::from_static(b"Not found."), None));
-        };
+    async fn bytes(&self, route: Route) -> Result<Bytes, BoxError> {
+        let Route::Metrics = route else { return Ok(Bytes::from_static(b"Not found.")) };
         let collecting = concurrency::owned_permit(&self.collecting).await;
         let serving = concurrency::owned_permit(&self.serving).await;
         let registry = self.registry.clone();
@@ -74,10 +72,11 @@ impl Scrape {
         crate::blocking::run(move || {
             // reason: a collector panic must unwind into the join and the listener's supervisor.
             let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
+            let _collecting_guard = collecting;
             let _serving_guard = serving;
             let mut bytes = Vec::new();
             encode_metrics(&registry, &boundary, &mut bytes)?;
-            Ok((Bytes::from(bytes), Some(collecting)))
+            Ok(Bytes::from(bytes))
         })
         .await?
     }
@@ -85,13 +84,8 @@ impl Scrape {
 
 pub(crate) fn bind(address: &SocketAddr) -> io::Result<std::net::TcpListener> {
     // reason: a non-optional listener either binds or returns its error.
-    Ok(crate::listener::bind(
-        "Prometheus",
-        "--prometheus-port",
-        address,
-        crate::listener::Presence::Required,
-    )?
-    .expect("a non-optional listener yields a socket"))
+    Ok(listener::bind("Prometheus", "--prometheus-port", address, listener::Presence::Required)?
+        .expect("a non-optional listener yields a socket"))
 }
 
 /// Hyper's stream futures arrive at their listener, which polls and drops all of them itself.
@@ -165,23 +159,28 @@ pub async fn serve_remote(
         .keep_alive_timeout(crate::sockets::KEEPALIVE_TIMEOUT);
     let mut tasks = FuturesUnordered::new();
     // reason: keep the accept retry delay while the listener services other connections.
-    let mut accepted = core::pin::pin!(crate::listener::accept(&listener));
+    let mut accepted = core::pin::pin!(listener::accept_with(
+        &listener,
+        SendCap::Buffer(listener::SOCKET_BUFFER_BYTES),
+    ));
     // Bound: one socket or task event at a time until the task manager stops the listener.
     loop {
         tokio::select! {
             (io, _) = accepted.as_mut() => {
-                accepted.set(crate::listener::accept(&listener));
+                accepted.set(listener::accept_with(
+                    &listener,
+                    SendCap::Buffer(listener::SOCKET_BUFFER_BYTES),
+                ));
                 let Some(socket) = sockets.admit() else {
                     continue;
                 };
-                // reason: a socket that refuses no-delay still serves, as jsonrpsee serves it.
-                io.set_nodelay(true).unwrap_or(());
                 let progress = Arc::new(Progress::default());
                 let io = Socket {
                     io,
                     socket,
                     progress: Arc::clone(&progress),
                     writing: None,
+                    closing: CleanClose::default(),
                 };
                 let scrape = Arc::clone(&scrape);
                 let (outputs, waiting) = mpsc::channel(usize::from(STREAMS));
@@ -223,7 +222,7 @@ async fn answer(
         }
         Route::Missing => response = response.status(http::StatusCode::NOT_FOUND),
     }
-    let (bytes, collecting) = scrape.bytes(route).await?;
+    let bytes = scrape.bytes(route).await?;
     let bytes = if head {
         // reason: HTTP/2 forbids DATA for HEAD, while Content-Length describes the GET body.
         response = response.header(http::header::CONTENT_LENGTH, bytes.len());
@@ -236,7 +235,7 @@ async fn answer(
     } else {
         let (held, released) = oneshot::channel();
         output.send(tokio::time::timeout(crate::sockets::KEEPALIVE_TIMEOUT, released));
-        Bytes::from_owner(Output { bytes, held, collecting })
+        Bytes::from_owner(Output { bytes, held })
     };
     Ok(response.body(Full::new(bytes))?)
 }
@@ -246,11 +245,6 @@ struct Output {
     bytes: Bytes,
     #[expect(dead_code, reason = "the drop signals hyper finished holding the response bytes")]
     held: oneshot::Sender<()>,
-    #[expect(
-        dead_code,
-        reason = "the drop releases the collection permit after the response bytes"
-    )]
-    collecting: Option<OwnedSemaphorePermit>,
 }
 
 // plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the output as its owner and requires `AsRef<[u8]>`.
@@ -303,6 +297,7 @@ struct Socket {
     socket: crate::sockets::Socket,
     progress: Arc<Progress>,
     writing: Option<Pin<Box<tokio::time::Sleep>>>,
+    closing: CleanClose,
 }
 
 impl Socket {
@@ -333,13 +328,14 @@ impl AsyncRead for Socket {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.requested();
-        if self.socket.poll_expired(cx).is_ready() {
+        let this = self.as_mut().get_mut();
+        if this.socket.poll_expired(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Prometheus input deadline",
             )));
         }
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        Pin::new(&mut this.io).poll_read(cx, buf)
     }
 }
 
@@ -381,6 +377,7 @@ impl AsyncWrite for Socket {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        let this = self.as_mut().get_mut();
+        this.closing.poll(&mut this.io, crate::sockets::KEEPALIVE_TIMEOUT, cx)
     }
 }

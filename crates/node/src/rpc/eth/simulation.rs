@@ -92,10 +92,10 @@ impl Simulation {
                     state_overrides: seq.optional_next().map_err(Box::new)?,
                 })
             })?;
-            let overrides = named
-                .state_overrides
-                .map(|raw| overrides::Accounts::decode(raw, &context.input))
-                .transpose()?;
+            let overrides = match named.state_overrides {
+                Some(raw) => Some(overrides::Accounts::decode_async(raw, &context.input).await?),
+                None => None,
+            };
             let fees = Fees::try_new(&named.request)?;
             let is_pending = matches!(named.number_or_hash, Some(BlockNumberOrHash::Pending));
             context

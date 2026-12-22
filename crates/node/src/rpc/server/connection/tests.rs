@@ -37,7 +37,7 @@ impl Owner {
 static ALLOCATOR: shukuzo_test_utils::allocations::Counting<std::alloc::System> =
     shukuzo_test_utils::allocations::Counting(std::alloc::System);
 
-fn endpoint(port: u16, sockets: Sockets) -> Arc<Endpoint> {
+fn endpoint(port: u16) -> Arc<Endpoint> {
     Arc::new(Endpoint {
         port,
         hosts: false,
@@ -48,8 +48,6 @@ fn endpoint(port: u16, sockets: Sockets) -> Arc<Endpoint> {
         batch: RpcBatchRequestConfig::Unlimited,
         max_subscriptions: 1,
         message_buffer: 1,
-        sockets,
-        idle: crate::rpc::server::idle::Idle::new(shukuzo_store::SeedableRandomState::fixed()),
         rate_limit: None,
         trust_proxy_headers: false,
         whitelist: Vec::new(),
@@ -67,10 +65,10 @@ async fn lost_worker_fails_the_acceptor() {
     drop(receiver);
     let error = crate::rpc::server::accept(
         listener.into_std().unwrap(),
-        endpoint(address.port(), Sockets::new(1, Duration::from_secs(1))),
+        endpoint(address.port()),
+        shared_with(Sockets::shared(1, Duration::from_secs(1))),
         Arc::downgrade(&methods),
         Arc::from([Thread { sender, open: Arc::default() }]),
-        None,
         stopping,
     )
     .await
@@ -78,12 +76,19 @@ async fn lost_worker_fails_the_acceptor() {
     assert_eq!(error.to_string(), "JSON-RPC worker stopped");
 }
 
-fn shared() -> Arc<Shared> {
+pub(crate) fn shared_with(sockets: Arc<Sockets>) -> Arc<Shared> {
+    let root = crate::rpc::server::input().unwrap();
+    let eth_filters = Arc::new(
+        Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES)
+            .expect("positive filter cap"),
+    );
     Arc::new(Shared {
         pool: Arc::new(Semaphore::new(4)),
-        input: crate::rpc::server::input().unwrap(),
-        answers: crate::rpc::server::answers().unwrap(),
-        answer_slots: Arc::new(Semaphore::new(8)),
+        budget: root,
+        eth_filters,
+        sockets,
+        subscriptions: Arc::new(Semaphore::new(64)),
+        max_global_subscriptions: 64,
         pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(crate::rpc::server::ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
@@ -98,8 +103,9 @@ pub(crate) fn connection(
     peer: SocketAddr,
     timeout: Duration,
 ) -> (Connection, Owner) {
-    let endpoint = endpoint(stream.local_addr().unwrap().port(), Sockets::new(1, timeout));
-    let socket = endpoint.sockets.admit().unwrap();
+    let endpoint = endpoint(stream.local_addr().unwrap().port());
+    let shared = shared_with(Sockets::shared(1, timeout));
+    let socket = shared.sockets.admit().unwrap();
     let (stop, stopping) = watch::channel(false);
     let open = Arc::new(AtomicUsize::new(1));
     (
@@ -108,11 +114,11 @@ pub(crate) fn connection(
             read: Buffer::default(),
             output: Output::default(),
             endpoint,
-            shared: shared(),
+            shared,
             methods: Arc::new(Methods::from(RpcModule::new(()))),
             peer,
             stop: stopping,
-            parking: crate::rpc::server::idle::Parking::default(),
+            parking: sockets::idle::Parking::default(),
             socket,
             open: Open(Arc::clone(&open)),
         },
@@ -142,7 +148,7 @@ async fn http(timeout: Duration) -> (Connection, TcpStream, Owner) {
     (connection, client, owner)
 }
 
-async fn answer(client: &mut TcpStream, received: &mut Vec<u8>) -> Value {
+pub(crate) async fn answer(client: &mut TcpStream, received: &mut Vec<u8>) -> Value {
     wait::completed("the HTTP response completes", async {
         loop {
             let mut headers = [httparse::EMPTY_HEADER; 16];
@@ -179,7 +185,7 @@ async fn idle(period: Duration) {
 #[tokio::test]
 async fn incomplete_http_requests_keep_the_input_deadline() {
     let (connection, mut client, owner) = http(Duration::from_millis(500)).await;
-    let endpoint = Arc::clone(&connection.endpoint);
+    let shared = Arc::clone(&connection.shared);
     let open = Arc::clone(&owner.open);
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
@@ -190,7 +196,7 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
                 answer(&mut client, &mut received).await,
                 json!({"jsonrpc":"2.0", "id":1, "result":"ok"})
             );
-            assert!(endpoint.sockets.admit().is_none());
+            assert!(shared.sockets.admit().is_none());
             let next = request(2);
             client.write_all(&next[..next.len() - 1]).await.unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut received))
@@ -200,7 +206,7 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
             assert_eq!(received, b"");
             tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
             assert_eq!(open.load(Ordering::Relaxed), 0);
-            assert!(endpoint.sockets.admit().is_some());
+            assert!(shared.sockets.admit().is_some());
         })
         .await;
 }
@@ -208,7 +214,7 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
 #[tokio::test]
 async fn idle_http_connections_release_their_places_when_the_client_closes() {
     let (connection, mut client, owner) = http(sockets::FIRST_REQUEST).await;
-    let endpoint = Arc::clone(&connection.endpoint);
+    let shared = Arc::clone(&connection.shared);
     let open = Arc::clone(&owner.open);
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
@@ -220,11 +226,11 @@ async fn idle_http_connections_release_their_places_when_the_client_closes() {
             );
             idle(Duration::from_secs(60)).await;
             assert!(!served.is_finished());
-            assert!(endpoint.sockets.admit().is_none());
+            assert!(shared.sockets.admit().is_none());
             drop(client);
             wait::completed("the connection ends after its client closes", served).await.unwrap();
             assert_eq!(open.load(Ordering::Relaxed), 0);
-            assert!(endpoint.sockets.admit().is_some());
+            assert!(shared.sockets.admit().is_some());
         })
         .await;
 }
@@ -271,7 +277,7 @@ async fn http_admission_drains_earlier_output() {
     let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     Arc::get_mut(&mut connection.endpoint).unwrap().max_response = ADMISSION_MAXIMUM;
     let shared = Arc::get_mut(&mut connection.shared).unwrap();
-    shared.answers = Arc::clone(&root);
+    shared.budget = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
     shared.entries = Arc::new(vec![("page", page)]);
     let mut pipeline = Vec::new();
@@ -338,7 +344,7 @@ async fn pipelined_input_preserves_disconnect_cancellation() {
         tokio::time::timeout(Duration::from_secs(3), waiting)
             .await
             .expect("pipelined input detached the call from its connection"),
-        None
+        connection::InFlight::PeerClosed
     );
     assert_eq!(dropped.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
     assert_eq!(queued, request(2));
@@ -379,7 +385,7 @@ async fn pipelined_input_preserves_stop_cancellation() {
         tokio::time::timeout(Duration::from_secs(3), waiting)
             .await
             .expect("pipelined input detached the call from server shutdown"),
-        None
+        connection::InFlight::Aborted
     );
     assert_eq!(dropped.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
 }
@@ -414,7 +420,10 @@ async fn pipelined_input_keeps_the_completed_call_and_bytes() {
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     let result = json!({"jsonrpc":"2.0", "id":1, "result":"ok"});
     answer.send(result.clone()).unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(3), waiting).await.unwrap(), Some(result));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), waiting).await.unwrap(),
+        connection::InFlight::Answered(result)
+    );
     assert_eq!(queued, expected);
 }
 
@@ -448,7 +457,7 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
             tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(sending, waiting) })
                 .await
                 .expect("unlike the SDK's unbounded pipeline, excess input must cancel the call");
-        assert_eq!(ended, None);
+        assert_eq!(ended, connection::InFlight::Aborted);
         assert!(queued.bytes().capacity() <= maximum);
         assert!(queued.bytes().len() <= maximum);
 
@@ -464,8 +473,8 @@ fn default_input_completion_fits_the_shared_ceiling() {
         * crate::rpc::server::MEGABYTE as usize
         + framing::HEAD_BYTES;
     assert_eq!(maximum, 16_146_432);
-    assert!(crate::rpc::server::input::completion(maximum) <= crate::rpc::server::INPUT_BYTES);
-    assert_eq!(crate::rpc::server::INPUT_BYTES, 536_870_912);
+    let root = crate::rpc::server::input().unwrap();
+    assert!(crate::rpc::server::input::completion(maximum) <= root.limit());
 }
 
 #[test]
@@ -568,7 +577,7 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
     client.write_all(&request(2)).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
     let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
-    let endpoint = Arc::clone(&connection.endpoint);
+    let shared = Arc::clone(&connection.shared);
     let started = Arc::new(tokio::sync::Notify::new());
     let entered = Arc::clone(&started);
     let active = Arc::new(AtomicUsize::new(0));
@@ -598,7 +607,7 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
             drop(client);
             tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
             assert_eq!(active.load(Ordering::Relaxed), 0);
-            assert!(endpoint.sockets.admit().is_some());
+            assert!(shared.sockets.admit().is_some());
         })
         .await;
 }
@@ -624,9 +633,9 @@ pub(crate) async fn fixed_buffers() -> (TcpStream, TcpStream, SocketAddr, usize)
 async fn stalled_http_output_releases_its_connection() {
     let (client, stream, peer, _) = fixed_buffers().await;
     let (mut connection, owner) = connection(stream, peer, sockets::FIRST_REQUEST);
-    let endpoint = Arc::clone(&connection.endpoint);
+    let shared = Arc::clone(&connection.shared);
     let open = Arc::clone(&owner.open);
-    assert!(endpoint.sockets.admit().is_none());
+    assert!(shared.sockets.admit().is_none());
     connection.socket.requested();
     connection.stream.writable().await.unwrap();
     let filler = vec![0; connection::WRITE_BYTES];
@@ -648,7 +657,7 @@ async fn stalled_http_output_releases_its_connection() {
     assert_eq!(open.load(Ordering::Relaxed), 1);
     drop(connection);
     assert_eq!(open.load(Ordering::Relaxed), 0);
-    assert!(endpoint.sockets.admit().is_some());
+    assert!(shared.sockets.admit().is_some());
     drop(client);
 }
 

@@ -3,7 +3,7 @@
 use core::fmt;
 use core::num::NonZero;
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -104,7 +104,7 @@ impl LaneCounts {
     }
 
     /// Derives all three lane widths directly from `workers::pool::Limits` with one worker-bound formula.
-    pub fn try_from_limits(limits: &shukuzo_workers::pool::Limits) -> std::io::Result<Self> {
+    pub fn try_from_limits(limits: &shukuzo_workers::pool::Limits) -> io::Result<Self> {
         Ok(Self::from_cpus(limits.cpus, limits.max_workers()?))
     }
 }
@@ -527,8 +527,15 @@ impl PendingFlightHandle for PooledPendingFlight {
                 return Err(lease.fail(error));
             }
         };
-        let worker = match lease.wire_mut().receive_descriptor() {
+        let worker = match lease.wire().receive_descriptor_or_exhausted() {
             Ok(fd) => fd,
+            Err(FrameError::Io(io_error))
+                if crate::listener::is_descriptor_exhaustion(&io_error) =>
+            {
+                self.cancel.cancel();
+                lease.release_with_drain(FlightDrain::PendingEnding);
+                return Err(BoundaryError::Frame(FrameError::Io(io_error)));
+            }
             Err(error) => {
                 self.cancel.disarm();
                 return Err(lease.fail(error));
@@ -629,8 +636,12 @@ fn drain_flight_lease(lease: &mut Lease) -> Result<(), FrameError> {
         FlightDrain::Clean => Ok(()),
         FlightDrain::PendingAdmit => {
             if lease.wire_mut().read_raw()?.is_ok() {
-                let descriptor = lease.wire_mut().receive_descriptor()?;
-                drop(descriptor);
+                match lease.wire().receive_descriptor_or_exhausted() {
+                    Ok(descriptor) => drop(descriptor),
+                    Err(FrameError::Io(io_error))
+                        if crate::listener::is_descriptor_exhaustion(&io_error) => {}
+                    Err(error) => return Err(error),
+                }
                 drop(lease.wire_mut().read_raw()?);
             }
             lease.mark_clean();
@@ -656,9 +667,15 @@ impl BoundaryTransport for BoundaryPool {
         encoded_request: &[u8],
         lane: CallLane,
     ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
-        let (mut lease, bytes) = self.exchange_inner(encoded_request, lane)?;
-        let passed = match lease.wire_mut().receive_descriptor() {
+        let (lease, bytes) = self.exchange_inner(encoded_request, lane)?;
+        let passed = match lease.wire().receive_descriptor_or_exhausted() {
             Ok(fd) => fd,
+            Err(FrameError::Io(io_error))
+                if crate::listener::is_descriptor_exhaustion(&io_error) =>
+            {
+                lease.release();
+                return Err(BoundaryError::Frame(FrameError::Io(io_error)));
+            }
             Err(error) => return Err(lease.fail(error)),
         };
         lease.release();
@@ -675,13 +692,17 @@ impl BoundaryTransport for BoundaryPool {
         if let Err(error) = drain_flight_lease(&mut lease) {
             return Err(lease.fail(error));
         }
+        let cancel_socket = match lease.wire().socket().try_clone() {
+            Ok(socket) => socket,
+            Err(io_error) if crate::listener::is_descriptor_exhaustion(&io_error) => {
+                lease.release();
+                return Err(BoundaryError::Frame(FrameError::Io(io_error)));
+            }
+            Err(io_error) => return Err(lease.fail(FrameError::Io(io_error))),
+        };
         if let Err(error) = lease.wire_mut().send_raw(encoded_request, MAX_REQUEST_BYTES) {
             return Err(lease.fail(error));
         }
-        let cancel_socket = match lease.wire().socket().try_clone() {
-            Ok(socket) => socket,
-            Err(io_error) => return Err(lease.fail(FrameError::Io(io_error))),
-        };
         let cancel = FlightCancel::from_socket(cancel_socket);
         Ok(Box::new(PooledPendingFlight { lease: Some(lease), cancel }))
     }

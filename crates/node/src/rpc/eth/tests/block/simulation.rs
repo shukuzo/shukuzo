@@ -106,7 +106,7 @@ async fn call_admits_a_slot_override_at_the_http_request_limit() {
     configuration.max_request_size = tests::OVERRIDE_REQUEST_MIB;
     let runtime = tokio::runtime::Handle::current();
     let bound = crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap();
-    let (rpc, node) = call_on(0, Arc::clone(bound.input()));
+    let (rpc, node) = call_on(0, Arc::clone(bound.budget()));
     let (server, _methods) = crate::rpc::tests::start_test_server(
         bound,
         &runtime,

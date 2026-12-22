@@ -1,4 +1,5 @@
 use core::hash::{BuildHasherDefault, Hash};
+use core::time::Duration;
 use std::collections::HashMap;
 use std::collections::hash_map::{DefaultHasher, Entry};
 use std::sync::Arc;
@@ -10,10 +11,10 @@ use jsonrpsee::core::server::{SubscriptionCloseResponse, SubscriptionMessage, Su
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{Extensions, RpcModule};
 use parking_lot::Mutex;
-use schnellru::{ByLength, LruMap};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use shukuzo_core::memory::Charge;
+use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_store::cache::{PoolKey, Resident, SharedPool};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, H256};
 use tokio::sync::{Semaphore, broadcast, watch};
@@ -21,20 +22,21 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use crate::rpc::answer::Response;
 use crate::rpc::concurrency::{self, Connection, Subscription};
 use crate::rpc::eth::filters::route::{self, Head, Route};
-use crate::rpc::eth::logs::{self, Bloom, Filter};
+use crate::rpc::eth::logs::{self, Filter};
 use crate::rpc::eth::receipt::{self, BlockMeta, LogInclusion};
 use crate::rpc::eth::{EthError, block, submit};
 use crate::rpc::remote::services::{ReadyEvent, RemotePool, RemoteSystem};
+use crate::rpc::server::{NotificationGate, call};
+use crate::rpc::subscriptions::{self, SendOutcome};
 use crate::rpc::{RpcError, RuntimeCalls};
 
-const HEAD_CACHE_BLOCKS: u32 = 64;
-const LOG_META_CACHE_BLOCKS: u32 = 64;
-const LOGS_CACHE_BLOCKS: u32 = 64;
+const HEAD_CACHE_BYTES: usize = 2 << 20;
+const LOG_META_CACHE_BYTES: usize = 2 << 20;
 const MAX_LOG_CACHE_BYTES: usize = 16 << 20;
-const SHARED_ROUTE_MAX_BYTES: usize = 16 << 20;
-const ROUTE_CACHE_ENTRIES: u32 = 64;
-const PENDING_CACHE_ENTRIES: u32 = 256;
-const SYNC_CACHE_ENTRIES: u32 = 4;
+const SHARED_ROUTE_MAX_BYTES: usize = 4 << 20;
+const ROUTE_CACHE_BYTES: usize = 4 << 20;
+const PENDING_CACHE_BYTES: usize = 2 << 20;
+const SYNC_CACHE_BYTES: usize = 64 << 10;
 const REMOVED_FALSE: &str = r#","removed":false"#;
 const REMOVED_TRUE: &str = r#","removed":true"#;
 
@@ -77,46 +79,39 @@ enum Claim<K: Clone + Eq + Hash, V: Clone> {
     Lead { guard: FlightGuard<K, V>, receiver: watch::Receiver<Option<FlightOutcome<V>>> },
 }
 
-struct CacheEntries<K, V> {
-    completed: LruMap<K, (V, usize), ByLength>,
-    in_flight:
-        HashMap<K, watch::Receiver<Option<FlightOutcome<V>>>, BuildHasherDefault<DefaultHasher>>,
-    max_entries: usize,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FeedKey<K>(K);
+
+impl<K: Eq + Hash> PoolKey for FeedKey<K> {
+    type State = ();
+}
+
+impl<K> Resident for FeedKey<K> {
+    fn bytes(&self) -> usize {
+        0
+    }
+}
+
+#[derive(Clone)]
+struct Cached<V> {
+    value: V,
+    bytes: usize,
+}
+
+impl<V> Resident for Cached<V> {
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+type InFlight<K, V> =
+    HashMap<K, watch::Receiver<Option<FlightOutcome<V>>>, BuildHasherDefault<DefaultHasher>>;
+
+/// Bounded single-flight LRU cache backed by `SharedPool::within` on the serving root budget.
+struct SharedCache<K: Eq + Hash, V> {
+    completed: SharedPool<FeedKey<K>, Cached<V>, BuildHasherDefault<DefaultHasher>>,
+    in_flight: Mutex<InFlight<K, V>>,
     max_bytes: usize,
-    used_bytes: usize,
-}
-
-impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
-    fn evict_to_fit(&mut self, incoming_entries: usize, incoming_bytes: usize) {
-        // Bound: removes at most `self.completed.len()` entries until capacity and byte caps hold.
-        while !self.completed.is_empty()
-            && (self.completed.len().saturating_add(incoming_entries) > self.max_entries
-                || self.used_bytes.saturating_add(incoming_bytes) > self.max_bytes)
-        {
-            let Some((_, (_, evicted))) = self.completed.pop_oldest() else { break };
-            self.used_bytes = self.used_bytes.saturating_sub(evicted);
-        }
-    }
-
-    fn insert(&mut self, key: K, value: V, cost_bytes: usize) {
-        if cost_bytes > self.max_bytes || self.max_entries == 0 {
-            return;
-        }
-        if let Some((_, previous)) = self.completed.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(previous);
-        }
-        self.evict_to_fit(1, cost_bytes);
-        if self.used_bytes.saturating_add(cost_bytes) > self.max_bytes {
-            return;
-        }
-        let _ = self.completed.insert(key, (value, cost_bytes));
-        self.used_bytes = self.used_bytes.saturating_add(cost_bytes);
-    }
-}
-
-/// Bounded single-flight LRU cache shared across concurrent Ethereum subscriptions.
-struct SharedCache<K, V> {
-    state: Mutex<CacheEntries<K, V>>,
 }
 
 #[clippy::has_significant_drop]
@@ -130,18 +125,21 @@ impl<K: Clone + Eq + Hash, V: Clone> FlightGuard<K, V> {
     fn complete(mut self, outcome: Result<(V, usize), RpcError>) {
         match outcome {
             Ok((value, cost_bytes)) => {
-                {
-                    let mut state = self.cache.state.lock();
-                    state.insert(self.key.clone(), value.clone(), cost_bytes);
-                    let _ = state.in_flight.remove(&self.key);
+                if cost_bytes <= self.cache.max_bytes {
+                    self.cache.completed.replace(
+                        0,
+                        &FeedKey(self.key.clone()),
+                        &Cached { value: value.clone(), bytes: cost_bytes },
+                    );
                 }
+                let _ = self.cache.in_flight.lock().remove(&self.key);
                 if let Some(sender) = self.sender.take() {
                     // reason: all waiters may have disconnected before the leader completed.
                     sender.send(Some(FlightOutcome::Ready(value))).unwrap_or(());
                 }
             }
             Err(error) => {
-                let _ = self.cache.state.lock().in_flight.remove(&self.key);
+                let _ = self.cache.in_flight.lock().remove(&self.key);
                 let object = ErrorObjectOwned::from(error);
                 if let Some(sender) = self.sender.take() {
                     // reason: all waiters may have disconnected before the leader failed.
@@ -155,7 +153,7 @@ impl<K: Clone + Eq + Hash, V: Clone> FlightGuard<K, V> {
 impl<K: Clone + Eq + Hash, V: Clone> Drop for FlightGuard<K, V> {
     fn drop(&mut self) {
         if let Some(sender) = self.sender.take() {
-            let _ = self.cache.state.lock().in_flight.remove(&self.key);
+            let _ = self.cache.in_flight.lock().remove(&self.key);
             let error = ErrorObjectOwned::from(RpcError::from(EthError::Internal(
                 "subscription work aborted",
             )));
@@ -165,36 +163,43 @@ impl<K: Clone + Eq + Hash, V: Clone> Drop for FlightGuard<K, V> {
     }
 }
 
-impl<K: Clone + Eq + Hash + Send + 'static, V: Clone + Send + Sync + 'static> SharedCache<K, V> {
-    fn by_entries(max_entries: u32) -> Arc<Self> {
-        Self::with_limits(max_entries, usize::MAX)
-    }
+enum Peek<V> {
+    Hit(V),
+    Wait(watch::Receiver<Option<FlightOutcome<V>>>),
+    Miss,
+}
 
-    fn with_limits(max_entries: u32, max_bytes: usize) -> Arc<Self> {
-        let cap = usize::try_from(max_entries).expect("cache entry cap fits usize");
+impl<K: Clone + Eq + Hash + Send + Sync + 'static, V: Clone + Send + Sync + 'static>
+    SharedCache<K, V>
+{
+    fn within(memory: &Arc<Budget>, max_bytes: usize) -> Arc<Self> {
+        let cap = u64::try_from(max_bytes).expect("cache byte cap fits u64");
         Arc::new(Self {
-            state: Mutex::new(CacheEntries {
-                completed: LruMap::new(ByLength::new(max_entries)),
-                in_flight: HashMap::with_hasher(BuildHasherDefault::new()),
-                max_entries: cap,
-                max_bytes,
-                used_bytes: 0,
-            }),
+            completed: SharedPool::within(memory, cap, 1, None, BuildHasherDefault::new()),
+            in_flight: Mutex::new(HashMap::with_hasher(BuildHasherDefault::new())),
+            max_bytes,
         })
     }
 
-    fn clear_completed(&self) {
-        let mut state = self.state.lock();
-        state.completed.clear();
-        state.used_bytes = 0;
+    fn peek(&self, key: &K) -> Peek<V> {
+        if let Some(cached) = self.completed.lookup(0, &FeedKey(key.clone())) {
+            return Peek::Hit(cached.value);
+        }
+        match self.in_flight.lock().get(key) {
+            Some(receiver) => Peek::Wait(receiver.clone()),
+            None => Peek::Miss,
+        }
     }
 
     fn claim(self: &Arc<Self>, key: K) -> Claim<K, V> {
-        let mut state = self.state.lock();
-        if let Some((cached, _)) = state.completed.get(&key) {
-            return Claim::Hit(cached.clone());
+        if let Some(cached) = self.completed.lookup(0, &FeedKey(key.clone())) {
+            return Claim::Hit(cached.value);
         }
-        match state.in_flight.entry(key.clone()) {
+        let mut in_flight = self.in_flight.lock();
+        if let Some(cached) = self.completed.lookup(0, &FeedKey(key.clone())) {
+            return Claim::Hit(cached.value);
+        }
+        match in_flight.entry(key.clone()) {
             Entry::Occupied(entry) => Claim::Wait(entry.get().clone()),
             Entry::Vacant(slot) => {
                 let (sender, receiver) = watch::channel(None);
@@ -237,35 +242,42 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: Clone + Send + Sync + 'static> Sh
         self: &Arc<Self>,
         key: K,
         subscription: &Subscription,
-        pool: &Arc<Semaphore>,
         make_work: W,
     ) -> Result<V, RpcError> {
-        self.load_or_spawn(key, subscription, || {
-            let neutral = neutral_extensions(pool);
-            let work = make_work();
-            async move { concurrency::subscription_read(&neutral, work).await }
-        })
-        .await
+        match self.peek(&key) {
+            Peek::Hit(cached) => return Ok(cached),
+            Peek::Wait(receiver) => return wait_flight(receiver, subscription).await,
+            Peek::Miss => {}
+        }
+        let permit = subscription.admit().await;
+        let receiver = match self.claim(key) {
+            Claim::Hit(cached) => {
+                drop(permit);
+                return Ok(cached);
+            }
+            Claim::Wait(receiver) => {
+                drop(permit);
+                receiver
+            }
+            Claim::Lead { guard, receiver } => {
+                let work = make_work();
+                spawn_blocking_load(guard, permit, work);
+                receiver
+            }
+        };
+        wait_flight(receiver, subscription).await
     }
 
     fn charge_extra(&self, key: &K, extra_bytes: usize) -> bool {
-        let mut state = self.state.lock();
-        let max_bytes = state.max_bytes;
-        if extra_bytes > max_bytes {
+        let wrapped = FeedKey(key.clone());
+        let Some(existing) = self.completed.lookup(0, &wrapped) else { return false };
+        let Some(updated) = existing.bytes.checked_add(extra_bytes) else { return false };
+        if updated > self.max_bytes {
+            self.completed.remove(0, &wrapped);
             return false;
         }
-        let Some((_, current)) = state.completed.get(key) else { return false };
-        let old = *current;
-        let Some(updated) = old.checked_add(extra_bytes) else { return false };
-        if updated > max_bytes {
-            let _ = state.completed.remove(key);
-            state.used_bytes = state.used_bytes.saturating_sub(old);
-            return false;
-        }
-        *current = updated;
-        state.used_bytes = state.used_bytes.saturating_add(extra_bytes);
-        state.evict_to_fit(0, 0);
-        true
+        self.completed.replace(0, &wrapped, &Cached { value: existing.value, bytes: updated });
+        self.completed.lookup(0, &wrapped).is_some()
     }
 }
 
@@ -273,6 +285,28 @@ fn neutral_extensions(pool: &Arc<Semaphore>) -> Extensions {
     let mut ext = Extensions::new();
     let _ = ext.insert(Arc::new(Subscription::new(None, Arc::clone(pool))));
     ext
+}
+
+fn spawn_blocking_load<
+    K: Clone + Eq + Hash + Send + 'static,
+    V: Clone + Send + Sync + 'static,
+    F: FnOnce() -> Result<(V, usize), RpcError> + Send + 'static,
+>(
+    guard: FlightGuard<K, V>,
+    permit: concurrency::Permits,
+    work: F,
+) {
+    drop(tokio::spawn(async move {
+        let outcome = crate::blocking::run(work)
+            .await
+            .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))));
+        drop(permit);
+        let outcome = match outcome {
+            Ok(result) => result,
+            Err(error) => Err(error),
+        };
+        guard.complete(outcome);
+    }));
 }
 
 async fn wait_flight<V: Clone>(
@@ -339,16 +373,16 @@ struct SharedEthFeeds {
 }
 
 impl SharedEthFeeds {
-    fn with_log_cache_bytes(log_cache_bytes: usize) -> Self {
+    fn within(memory: &Arc<Budget>, log_cache_bytes: usize) -> Self {
         let synced_raw =
             serde_json::value::to_raw_value(&false).expect("boolean false serializes infallibly");
         Self {
-            routes: SharedCache::by_entries(ROUTE_CACHE_ENTRIES),
-            headers: SharedCache::by_entries(HEAD_CACHE_BLOCKS),
-            log_meta: SharedCache::by_entries(LOG_META_CACHE_BLOCKS),
-            logs: SharedCache::with_limits(LOGS_CACHE_BLOCKS, log_cache_bytes),
-            pending: SharedCache::by_entries(PENDING_CACHE_ENTRIES),
-            sync_progress: SharedCache::by_entries(SYNC_CACHE_ENTRIES),
+            routes: SharedCache::within(memory, ROUTE_CACHE_BYTES),
+            headers: SharedCache::within(memory, HEAD_CACHE_BYTES),
+            log_meta: SharedCache::within(memory, LOG_META_CACHE_BYTES),
+            logs: SharedCache::within(memory, log_cache_bytes),
+            pending: SharedCache::within(memory, PENDING_CACHE_BYTES),
+            sync_progress: SharedCache::within(memory, SYNC_CACHE_BYTES),
             synced_json: Arc::<RawValue>::from(synced_raw),
         }
     }
@@ -409,17 +443,11 @@ struct LogCollector {
     rows: Vec<Arc<RawValue>>,
     bytes: usize,
     deadline: logs::Output,
-    bloom: Bloom,
 }
 
 impl LogCollector {
-    fn started(clock: fn() -> Instant, filter: &Filter) -> Self {
-        Self {
-            rows: Vec::new(),
-            bytes: 2,
-            deadline: logs::Output::started(clock, &Filter::ALL),
-            bloom: filter.bloom(),
-        }
+    fn started(clock: fn() -> Instant) -> Self {
+        Self { rows: Vec::new(), bytes: 2, deadline: logs::Output::started(clock) }
     }
 
     fn check(&self, ext: &Extensions) -> Result<(), RpcError> {
@@ -472,14 +500,8 @@ pub(crate) fn module(
     local: crate::rpc::eth::filters::Owner,
     clock: fn() -> Instant,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(Subscriptions {
-        calls,
-        pool,
-        system,
-        local,
-        clock,
-        shared: SharedEthFeeds::with_log_cache_bytes(MAX_LOG_CACHE_BYTES),
-    });
+    let shared = SharedEthFeeds::within(calls.client.backend().memory(), MAX_LOG_CACHE_BYTES);
+    let mut module = RpcModule::new(Subscriptions { calls, pool, system, local, clock, shared });
     let _ = module.register_subscription(
         "eth_subscribe",
         "eth_subscription",
@@ -500,7 +522,7 @@ async fn handle_subscribe(
     let mut reservation = match owner.budget.charge(decode) {
         Ok(charge) => charge,
         Err(error) => {
-            pending.reject(ErrorObjectOwned::from(RpcError::ChargeAnswer(error))).await;
+            pending.reject(ErrorObjectOwned::from(RpcError::from(error))).await;
             return SubscriptionCloseResponse::None;
         }
     };
@@ -545,10 +567,34 @@ async fn handle_subscribe(
     };
     match result {
         Ok(()) => SubscriptionCloseResponse::None,
-        Err(error) => SubscriptionCloseResponse::NotifErr(SubscriptionMessage::from(String::from(
-            ErrorObjectOwned::from(error).message(),
-        ))),
+        Err(error) => close_with_error(&sink, &ext, error, logs::TIMEOUT).await,
     }
+}
+
+pub(crate) async fn close_with_error(
+    sink: &SubscriptionSink,
+    ext: &Extensions,
+    error: RpcError,
+    timeout: Duration,
+) -> SubscriptionCloseResponse {
+    let text = String::from(ErrorObjectOwned::from(error).message());
+    let gate = ext.get::<Arc<NotificationGate>>().map(Arc::as_ref);
+    let Ok(encoded_len) = crate::rpc::answer::length(&text) else {
+        return SubscriptionCloseResponse::None;
+    };
+    // `"error"` is one byte shorter than `"result"` in the wire envelope.
+    let wire_len =
+        call::notification_wire_len(sink.method_name(), &sink.subscription_id(), encoded_len)
+            .saturating_sub(1);
+    let bytes = call::notification_charge_bytes(wire_len);
+    let Ok(permit) = subscriptions::admit_or_close(sink, gate, bytes, timeout).await else {
+        return SubscriptionCloseResponse::None;
+    };
+    let message = SubscriptionMessage::from(text);
+    if let Some(permit) = permit {
+        permit.commit();
+    }
+    SubscriptionCloseResponse::NotifErr(message)
 }
 
 impl Subscriptions {
@@ -588,10 +634,9 @@ impl Subscriptions {
                 // Bound: One transaction per pass until a gap, closure or cancellation.
                 loop {
                     let event = updates.recv().await.map_err(|error| gap(&error))?;
-                    drop(subscription.admit().await);
                     let hashes = self.shared_pending(subscription, &event).await?;
                     for hash in hashes.iter() {
-                        send_raw(sink, hash).await?;
+                        send_raw(sink, hash, ext).await?;
                     }
                 }
             }
@@ -634,11 +679,10 @@ impl Subscriptions {
         let rows = match filter {
             Some(filter) => {
                 subscription.start_update();
-                Some((filter, LogCollector::started(self.clock, filter)))
+                Some((filter, LogCollector::started(self.clock)))
             }
             None => None,
         };
-        drop(subscription.admit().await);
         let path = self.shared_route(subscription, previous, next).await?;
         let response = logs::limit(ext);
         if path.enacted.len().saturating_add(path.retracted.len())
@@ -655,7 +699,7 @@ impl Subscriptions {
                 if !response.fits(raw.get().len()) {
                     return Err(RpcError::Exceeded { maximum: response.maximum() });
                 }
-                send_raw(sink, &raw).await?;
+                send_raw(sink, &raw, ext).await?;
             }
             return Ok(next_floor);
         };
@@ -675,7 +719,7 @@ impl Subscriptions {
                 if log_filter.block_hash().is_some_and(|hash| meta.ethereum_hash != *hash) {
                     continue;
                 }
-                if meta.transactions.is_empty() || !rows.bloom.admits(&meta.bloom) {
+                if meta.transactions.is_empty() || !log_filter.bloom().admits(&meta.bloom) {
                     continue;
                 }
                 let block_logs = self.shared_block_logs(subscription, &head.hash, &meta).await?;
@@ -689,7 +733,7 @@ impl Subscriptions {
         }
         rows.check(ext)?;
         for row in &rows.rows {
-            send_raw(sink, row).await?;
+            send_raw(sink, row, ext).await?;
         }
         Ok(next_floor)
     }
@@ -710,11 +754,11 @@ impl Subscriptions {
         let clock = self.clock;
         self.shared
             .routes
-            .load_or_read(key, subscription, self.calls.memo.serving(), || {
+            .load_or_read(key, subscription, || {
                 let calls = self.calls.clone();
                 move || {
                     route::to(&calls, old.as_ref(), &target, 0, SHARED_ROUTE_MAX_BYTES, clock)
-                        .map(|route| (Arc::new(route), 1))
+                        .map(cost_route)
                 }
             })
             .await
@@ -734,7 +778,7 @@ impl Subscriptions {
                 async move {
                     let value = block::header(&calls, &neutral, &block).await?;
                     serde_json::value::to_raw_value(&value)
-                        .map(|raw| (Arc::<RawValue>::from(raw), 1))
+                        .map(cost_raw_value)
                         .map_err(RpcError::Encode)
                 }
             })
@@ -749,9 +793,9 @@ impl Subscriptions {
         let block = *native;
         self.shared
             .log_meta
-            .load_or_read(block, subscription, self.calls.memo.serving(), || {
+            .load_or_read(block, subscription, || {
                 let calls = self.calls.clone();
-                move || load_block_log_meta(&calls, &block).map(|meta| (Arc::new(meta), 1))
+                move || load_block_log_meta(&calls, &block).map(cost_block_meta)
             })
             .await
     }
@@ -765,7 +809,7 @@ impl Subscriptions {
         let block = *native;
         self.shared
             .logs
-            .load_or_read(block, subscription, self.calls.memo.serving(), || {
+            .load_or_read(block, subscription, || {
                 let calls = self.calls.clone();
                 let meta = Arc::clone(meta);
                 move || {
@@ -793,7 +837,7 @@ impl Subscriptions {
                 async move {
                     let transactions =
                         submit::filtered(&calls, &neutral, &block, &[extrinsic.as_ref()]).await?;
-                    encode_tx_hashes(&transactions).map(|rows| (rows, 1))
+                    encode_tx_hashes(&transactions).map(cost_tx_hashes)
                 }
             })
             .await
@@ -819,7 +863,7 @@ impl Subscriptions {
                         current_block: state.current_block,
                         highest_block: Some(state.highest_block),
                     })
-                    .map(|raw| (Arc::<RawValue>::from(raw), 1))
+                    .map(cost_raw_value)
                     .map_err(RpcError::Encode)
                 }
             })
@@ -861,22 +905,49 @@ impl Subscriptions {
         status: SyncStatus,
     ) -> Result<(), RpcError> {
         match status {
-            SyncStatus::Synced => {
-                self.shared.sync_progress.clear_completed();
-                send_raw(sink, &self.shared.synced_json).await
-            }
+            SyncStatus::Synced => send_raw(sink, &self.shared.synced_json, ext).await,
             SyncStatus::Syncing => {
                 let subscription = ext
                     .get::<Arc<Subscription>>()
                     .expect("acceptance installs the subscription admission");
-                drop(subscription.admit().await);
 
                 let best = self.calls.client.info().best_hash;
                 let progress = self.shared_sync_progress(subscription, &best).await?;
-                send_raw(sink, &progress).await
+                send_raw(sink, &progress, ext).await
             }
         }
     }
+}
+
+fn cost_route(route: Route) -> (Arc<Route>, usize) {
+    let cost = size_of::<Route>().saturating_add(
+        route
+            .enacted
+            .capacity()
+            .saturating_add(route.retracted.capacity())
+            .saturating_mul(size_of::<Head>()),
+    );
+    (Arc::new(route), cost)
+}
+
+fn cost_raw_value(raw: Box<RawValue>) -> (Arc<RawValue>, usize) {
+    let cost = raw.get().len().saturating_add(size_of::<Arc<RawValue>>());
+    (Arc::<RawValue>::from(raw), cost)
+}
+
+fn cost_block_meta(meta: BlockMeta) -> (Arc<BlockMeta>, usize) {
+    let cost = size_of::<BlockMeta>()
+        .saturating_add(meta.transactions.len().saturating_mul(size_of::<H256>()));
+    (Arc::new(meta), cost)
+}
+
+fn cost_tx_hashes(rows: Arc<[Box<RawValue>]>) -> (Arc<[Box<RawValue>]>, usize) {
+    let cost = rows
+        .iter()
+        .map(|row| row.get().len())
+        .sum::<usize>()
+        .saturating_add(rows.len().saturating_mul(size_of::<Box<RawValue>>()));
+    (rows, cost)
 }
 
 fn encode_tx_hashes(transactions: &[TransactionV3]) -> Result<Arc<[Box<RawValue>]>, RpcError> {
@@ -937,13 +1008,21 @@ fn gap(error: &broadcast::error::RecvError) -> RpcError {
     RpcError::from(EthError::Internal(message))
 }
 
-async fn send_raw(sink: &SubscriptionSink, raw: &RawValue) -> Result<(), RpcError> {
-    let message = SubscriptionMessage::new(sink.method_name(), sink.subscription_id(), &raw)
-        .map_err(RpcError::Encode)?;
-    let Ok(()) = sink.send_timeout(message, logs::TIMEOUT).await else {
-        return Err(RpcError::from(EthError::Internal("Ethereum subscription delivery failed")));
-    };
-    Ok(())
+async fn send_raw(
+    sink: &SubscriptionSink,
+    raw: &RawValue,
+    ext: &Extensions,
+) -> Result<(), RpcError> {
+    let gate = ext.get::<Arc<NotificationGate>>().map(Arc::as_ref);
+    match subscriptions::send_gated(sink, raw, gate, logs::TIMEOUT).await {
+        SendOutcome::Sent => Ok(()),
+        SendOutcome::Closed => {
+            Err(RpcError::from(EthError::Internal("Ethereum subscription closed")))
+        }
+        SendOutcome::TimedOut => Err(RpcError::from(EthError::Internal(
+            "Ethereum subscription notification budget exhausted",
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -984,16 +1063,18 @@ mod tests {
 
     #[test]
     fn retracted_log_json_matches_serde_byte_for_byte() {
+        let memory = Arc::new(Budget::try_new(64 << 20).unwrap());
         let (block_logs, expected) = make_block_logs(0x42, 4);
-        let shared = SharedEthFeeds::with_log_cache_bytes(MAX_LOG_CACHE_BYTES);
+        let shared = SharedEthFeeds::within(&memory, MAX_LOG_CACHE_BYTES);
         let retracted = shared.retracted_logs(&H256::repeat_byte(0x42), &block_logs);
         assert_eq!(retracted[0].get(), expected);
     }
 
     #[test]
     fn byte_bounded_log_cache_evicts_and_skips_oversized_blocks_including_retracted() {
+        let memory = Arc::new(Budget::try_new(64 << 20).unwrap());
         let cap = 2048_usize;
-        let shared = SharedEthFeeds::with_log_cache_bytes(cap);
+        let shared = SharedEthFeeds::within(&memory, cap);
 
         // Insert several blocks whose cumulative size exceeds `cap`: LRU evicts to keep bytes <= cap.
         for seed in 1..=6_u8 {
@@ -1004,26 +1085,30 @@ mod tests {
                 panic!("expected cold cache lead for seed {seed}");
             };
             guard.complete(Ok((Arc::clone(&block), cost)));
-            let used = shared.logs.state.lock().used_bytes;
+            let used = usize::try_from(shared.logs.completed.budget().used()).unwrap();
             assert!(used <= cap, "canonical insert exceeded byte cap: {used} > {cap}");
             let _retracted = shared.retracted_logs(&key, &block);
-            let used_after = shared.logs.state.lock().used_bytes;
+            let used_after = usize::try_from(shared.logs.completed.budget().used()).unwrap();
             assert!(used_after <= cap, "retracted charge exceeded byte cap: {used_after} > {cap}");
         }
-        assert!(shared.logs.state.lock().completed.len() < 6, "oldest blocks must evict under cap");
+        assert!(memory.remaining() < memory.limit(), "shared eth feeds must charge root budget");
+        assert!(
+            shared.logs.completed.lookup(0, &FeedKey(H256::repeat_byte(1))).is_none(),
+            "oldest blocks must evict under cap"
+        );
 
         // A single block larger than `cap` is returned to callers without being retained in cache.
         let huge_key = H256::repeat_byte(99);
         let huge = Arc::new(make_block_logs(99, 2000).0);
         assert!(huge.included_bytes > cap);
-        let before_bytes = shared.logs.state.lock().used_bytes;
+        let before_bytes = shared.logs.completed.budget().used();
         let Claim::Lead { guard, receiver: mut rx } = shared.logs.claim(huge_key) else {
             panic!("expected cold lead for oversized block");
         };
         let huge_cost = huge.included_bytes;
         guard.complete(Ok((Arc::clone(&huge), huge_cost)));
         assert!(matches!(rx.borrow_and_update().as_ref(), Some(FlightOutcome::Ready(_))));
-        assert_eq!(shared.logs.state.lock().used_bytes, before_bytes);
-        assert!(matches!(shared.logs.claim(huge_key), Claim::Lead { .. }));
+        assert_eq!(shared.logs.completed.budget().used(), before_bytes);
+        assert!(matches!(shared.logs.claim(huge_key), Claim::Lead { guard: _, receiver: _ }));
     }
 }

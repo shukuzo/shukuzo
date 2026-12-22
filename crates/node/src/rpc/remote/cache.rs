@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Budget;
 use shukuzo_store::SeedableRandomState;
-use shukuzo_store::cache::{PoolKey, Resident, SharedPool};
+use shukuzo_store::cache::{Lease, PoolKey, Resident, SharedPool};
 use shukuzo_workers::shared_page::Snapshot;
 use sp_core::H256;
 use sp_runtime::generic::DigestItem;
@@ -29,6 +30,9 @@ pub(crate) const SHARDS: usize = 32;
 // Keep hashbrown's low bucket bits and top seven tag bits independent of the shard.
 const SHARD_SHIFT: u32 = 64 - 7 - SHARDS.trailing_zeros();
 const API_ID_BYTES: usize = 8;
+
+/// Reads a shard keeps room for once a burst has drained.
+const IDLE_FLIGHTS: usize = 16;
 
 fn widen(bytes: usize) -> u64 {
     u64::try_from(bytes).expect("usize fits inside u64 on 64-bit targets")
@@ -54,7 +58,7 @@ fn header_bytes(header: &Header) -> usize {
     shared(size_of::<Header>().saturating_add(digest))
 }
 
-fn version_bytes(version: &RuntimeVersion) -> usize {
+fn version_bytes(version: &RuntimeVersion, json_len: usize) -> usize {
     let spec = version.spec_name.len();
     let impl_name = version.impl_name.len();
     let apis = version.apis.len().saturating_mul(size_of::<([u8; API_ID_BYTES], u32)>());
@@ -64,6 +68,7 @@ fn version_bytes(version: &RuntimeVersion) -> usize {
             .saturating_add(impl_name)
             .saturating_add(apis),
     )
+    .saturating_add(shared(json_len))
 }
 
 /// Finality provenance recorded on cached storage values and runtime code metadata.
@@ -171,7 +176,7 @@ enum CachedEntry {
     BlockHash(H256),
     CanonicalNumber(u32),
     Storage { provenance: StateProvenance, value: StorageBytes },
-    StateCode { provenance: StateProvenance, reply: Arc<StateCodeReply> },
+    StateCode { provenance: StateProvenance, reply: Arc<StateCodeReply>, version_json: Arc<[u8]> },
 }
 
 impl Resident for CachedEntry {
@@ -180,10 +185,52 @@ impl Resident for CachedEntry {
             Self::Header(header) => header_bytes(header),
             Self::BlockHash(_) | Self::CanonicalNumber(_) => 0,
             Self::Storage { provenance: _, value } => {
-                value.as_ref().map(|bytes| shared(bytes.len())).unwrap_or(0)
+                value.as_ref().map(|bytes| leased_bytes(bytes.len())).unwrap_or(0)
             }
-            Self::StateCode { provenance: _, reply } => version_bytes(&reply.version.0),
+            Self::StateCode { provenance: _, reply, version_json } => {
+                version_bytes(&reply.version.0, version_json.len())
+            }
         }
+    }
+
+    fn leased(&self) -> usize {
+        match self {
+            Self::Storage { provenance: _, value: _ } => self.bytes(),
+            Self::Header(_)
+            | Self::BlockHash(_)
+            | Self::CanonicalNumber(_)
+            | Self::StateCode { provenance: _, reply: _, version_json: _ } => 0,
+        }
+    }
+}
+
+/// Returns `value` as `pool` accounts it, so that a reader still holding it after its eviction
+/// keeps its bytes counted, or unchanged when the pool lacks the room.
+pub(crate) fn leased<K: PoolKey, V: Resident, S: BuildHasher + Clone>(
+    pool: &SharedPool<K, V, S>,
+    value: bytes::Bytes,
+) -> Result<bytes::Bytes, bytes::Bytes> {
+    match pool.lease(leased_bytes(value.len())) {
+        Some(lease) => Ok(bytes::Bytes::from_owner(Leased { value, lease })),
+        None => Err(value),
+    }
+}
+
+/// The bytes behind a leased value: its own allocation and the owner that leases it.
+pub(crate) const fn leased_bytes(length: usize) -> usize {
+    shared(length) + shared(size_of::<Leased>())
+}
+
+struct Leased {
+    value: bytes::Bytes,
+    #[expect(dead_code, reason = "the last reader of the value returns its bytes on drop")]
+    lease: Lease,
+}
+
+// plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the leased value as its owner and requires `AsRef<[u8]>`.
+impl AsRef<[u8]> for Leased {
+    fn as_ref(&self) -> &[u8] {
+        &self.value
     }
 }
 
@@ -273,7 +320,13 @@ impl<K: Eq + Hash, V: Clone, S: BuildHasher> Drop for FlightGuard<K, V, S> {
             None if self.flight.claim() => Err(FlightError::Aborted),
             None => return,
         };
-        let _ = self.shard.lock().remove(&self.key);
+        {
+            let mut flights = self.shard.lock();
+            let _ = flights.remove(&self.key);
+            if flights.is_empty() {
+                flights.shrink_to(IDLE_FLIGHTS);
+            }
+        }
         *self.flight.result.lock() = Some(outcome);
         let _ = self.flight.ready.notify_all();
         self.flight.notified.notify_waiters();
@@ -398,10 +451,14 @@ pub(crate) struct ReadCache {
 }
 
 impl ReadCache {
-    pub(crate) fn new(capacity_bytes: usize, hasher: SeedableRandomState) -> Arc<Self> {
+    pub(crate) fn new(
+        memory: &Arc<Budget>,
+        capacity_bytes: usize,
+        hasher: SeedableRandomState,
+    ) -> Arc<Self> {
         let capacity = widen(capacity_bytes);
         let table_cap = capacity / 4 / widen(SHARDS);
-        let entries = SharedPool::with_hasher(capacity, SHARDS, Some(table_cap), hasher);
+        let entries = SharedPool::within(memory, capacity, SHARDS, Some(table_cap), hasher);
         Arc::new(Self {
             entries,
             hasher,
@@ -412,6 +469,11 @@ impl ReadCache {
                 codes: InFlight::new(hasher),
             },
         })
+    }
+
+    /// Bytes of entries, tables and evicted values that readers still hold.
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.entries.budget().used()
     }
 
     pub(crate) const fn pending(&self) -> &PendingReads {
@@ -524,41 +586,78 @@ impl ReadCache {
             return None;
         };
         self.check_or_upgrade(block, snap, provenance, |upgraded| {
-            self.put_storage(StorageRead::new(block, child, key), value.clone(), upgraded);
+            let entry = CachedEntry::Storage { provenance: upgraded, value: value.clone() };
+            self.insert(&CacheKey::Storage(StorageRead::new(block, child, key)), &entry);
         })?;
         Some(value)
     }
 
+    /// Caches a storage value and returns it as the cache accounts it.
     pub(crate) fn put_storage(
         &self,
         read: Arc<StorageRead>,
         value: StorageBytes,
         provenance: StateProvenance,
-    ) {
-        self.insert(&CacheKey::Storage(read), &CachedEntry::Storage { provenance, value });
+    ) -> StorageBytes {
+        let value = match value {
+            Some(bytes) => match leased(&self.entries, bytes) {
+                Ok(bytes) => Some(bytes),
+                Err(bytes) => return Some(bytes),
+            },
+            None => None,
+        };
+        let entry = CachedEntry::Storage { provenance, value: value.clone() };
+        self.insert(&CacheKey::Storage(read), &entry);
+        value
     }
 
     /// Looks up a cached `StateCodeReply` if proven live and unpruned against `snap`.
     pub(crate) fn state_code(&self, block: &H256, snap: &Snapshot) -> Option<Arc<StateCodeReply>> {
-        let Some(CachedEntry::StateCode { provenance, reply }) =
-            self.lookup_raw(&CacheKeyRef::StateCode(*block))
-        else {
-            return None;
-        };
-        self.check_or_upgrade(block, snap, provenance, |upgraded| {
-            self.put_state_code(block, Arc::clone(&reply), upgraded);
-        })?;
-        Some(reply)
+        self.state_code_entry(block, snap).map(|(reply, _)| reply)
     }
 
-    /// Stores a `StateCodeReply` tagged with its `StateProvenance`.
+    /// Looks up pre-encoded `RuntimeVersion` JSON bytes if proven live and unpruned against `snap`.
+    pub(crate) fn runtime_version_json(&self, block: &H256, snap: &Snapshot) -> Option<Arc<[u8]>> {
+        self.state_code_entry(block, snap).map(|(_, json)| json)
+    }
+
+    /// Stores a `StateCodeReply` tagged with its `StateProvenance` and pre-encoded version JSON.
     pub(crate) fn put_state_code(
         &self,
         block: &H256,
         reply: Arc<StateCodeReply>,
         provenance: StateProvenance,
     ) {
-        self.insert(&CacheKey::StateCode(*block), &CachedEntry::StateCode { provenance, reply });
+        let version_json = Arc::<[u8]>::from(
+            serde_json::to_vec(&reply.version.0).expect("RuntimeVersion serializes to JSON"),
+        );
+        self.insert(
+            &CacheKey::StateCode(*block),
+            &CachedEntry::StateCode { provenance, reply, version_json },
+        );
+    }
+
+    fn state_code_entry(
+        &self,
+        block: &H256,
+        snap: &Snapshot,
+    ) -> Option<(Arc<StateCodeReply>, Arc<[u8]>)> {
+        let Some(CachedEntry::StateCode { provenance, reply, version_json }) =
+            self.lookup_raw(&CacheKeyRef::StateCode(*block))
+        else {
+            return None;
+        };
+        self.check_or_upgrade(block, snap, provenance, |upgraded| {
+            self.insert(
+                &CacheKey::StateCode(*block),
+                &CachedEntry::StateCode {
+                    provenance: upgraded,
+                    reply: Arc::clone(&reply),
+                    version_json: Arc::clone(&version_json),
+                },
+            );
+        })?;
+        Some((reply, version_json))
     }
 
     fn check_or_upgrade<F: FnOnce(StateProvenance)>(
@@ -600,9 +699,13 @@ impl ReadCache {
 mod tests {
     use super::*;
 
+    fn memory() -> Arc<Budget> {
+        Arc::new(Budget::try_new(32 << 20).unwrap())
+    }
+
     #[tokio::test]
     async fn blocking_reader_claims_a_queued_flight_once() {
-        let cache = ReadCache::new(4096, SeedableRandomState::fixed());
+        let cache = ReadCache::new(&memory(), 4096, SeedableRandomState::fixed());
         let Claim { flight, owner: queued } = cache.pending.hashes.enter_flight(1, Reader::Async);
         let found = H256::repeat_byte(1);
         assert_eq!(
@@ -615,7 +718,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_leader_keeps_admission_until_fetch_returns() {
-        let cache = ReadCache::new(4096, SeedableRandomState::fixed());
+        let cache = ReadCache::new(&memory(), 4096, SeedableRandomState::fixed());
         let pool = Arc::new(tokio::sync::Semaphore::new(2));
         let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 2);
         let (start, started) = tokio::sync::oneshot::channel();
@@ -647,20 +750,82 @@ mod tests {
 
     #[test]
     fn finalized_hash_sweep_leaves_room_for_runtime_code() {
-        let cache = ReadCache::new(16 << 20, SeedableRandomState::fixed());
+        let cache = ReadCache::new(&memory(), 16 << 20, SeedableRandomState::fixed());
         let snap = Snapshot::initial(&[0x11; 32], 0);
         let block = H256(snap.best_hash);
         for number in 1..=50_000 {
             cache.put_finalized_block_hash(number, &H256::from_low_u64_be(u64::from(number)));
         }
         let code = bytes::Bytes::from(vec![0xAB; 2 << 20]);
-        cache.put_storage(
+        let _ = cache.put_storage(
             StorageRead::new(&block, None, b":code"),
             Some(code.clone()),
             StateProvenance::Unfinalized,
         );
         cache.put_finalized_block_hash(50_001, &H256::from_low_u64_be(50_001));
         assert_eq!(cache.storage(&block, None, b":code", &snap), Some(Some(code)));
-        assert!(cache.entries.budget().used() <= 16 << 20);
+        assert!(cache.used_bytes() <= 16 << 20);
+    }
+
+    const VALUE: usize = 1 << 20;
+
+    #[test]
+    fn a_reader_keeps_an_evicted_value_counted() {
+        let memory = memory();
+        let cache = ReadCache::new(&memory, 4 * VALUE, SeedableRandomState::fixed());
+        let put = |key: u8| {
+            let read = StorageRead::new(&H256::zero(), None, &[key]);
+            let value = Some(bytes::Bytes::from(vec![key; VALUE]));
+            cache.put_storage(read, value, StateProvenance::Unfinalized).unwrap()
+        };
+        let held: Vec<_> = (0..3).map(put).collect();
+        let _ = (3..32).map(put).count();
+        assert!(cache.used_bytes() > widen(3 * VALUE), "held values left the count");
+        assert!(cache.used_bytes() <= widen(4 * VALUE));
+        drop(held);
+        assert!(cache.used_bytes() <= widen(2 * VALUE));
+        assert!(memory.limit() - memory.remaining() <= 4 * VALUE);
+    }
+
+    #[test]
+    fn a_refused_value_displaces_and_charges_nothing() {
+        let memory = Arc::new(Budget::try_new(8 * VALUE).unwrap());
+        let cache = ReadCache::new(&memory, 4 * VALUE, SeedableRandomState::fixed());
+        let put = |key: u8, bytes: usize| {
+            let read = StorageRead::new(&H256::zero(), None, &[key]);
+            let value = Some(bytes::Bytes::from(vec![key; bytes]));
+            cache.put_storage(read, value, StateProvenance::Unfinalized).unwrap()
+        };
+        let charged = || widen(memory.limit() - memory.remaining());
+        let held: Vec<_> = (0..3).map(|key| put(key, VALUE)).collect();
+        for key in 3..32 {
+            let _ = put(key, VALUE);
+        }
+        assert_eq!(charged(), cache.used_bytes());
+
+        let before = charged();
+        let hash = H256::repeat_byte(1);
+        let snap = Snapshot { finalized_number: 9, ..Snapshot::initial(&[0; 32], 0) };
+        cache.put_finalized_block_hash(1, &hash);
+        let _ = put(32, 2 * VALUE);
+        assert_eq!(cache.block_hash(1, &snap), Some(hash));
+        assert!(charged() < before + 4096 && charged() == cache.used_bytes());
+        drop(held);
+        assert_eq!(charged(), cache.used_bytes());
+        assert!(charged() < widen(VALUE));
+    }
+
+    #[test]
+    fn the_cache_fills_only_room_its_budget_holds_free() {
+        let memory = Arc::new(Budget::try_new(1 << 20).unwrap());
+        let request = memory.charge(1 << 20).unwrap();
+        let cache = ReadCache::new(&memory, 1 << 20, SeedableRandomState::fixed());
+        let hash = H256::repeat_byte(1);
+        let snap = Snapshot { finalized_number: 9, ..Snapshot::initial(&[0; 32], 0) };
+        cache.put_finalized_block_hash(1, &hash);
+        assert_eq!(cache.block_hash(1, &snap), None);
+        drop(request);
+        cache.put_finalized_block_hash(1, &hash);
+        assert_eq!(cache.block_hash(1, &snap), Some(hash));
     }
 }

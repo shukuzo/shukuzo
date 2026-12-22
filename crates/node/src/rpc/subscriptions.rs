@@ -5,36 +5,101 @@
 //! wrap their own JSON-RPC notification envelope. All initial snapshots run asynchronously off the
 //! connection event-loop threads.
 
-use std::collections::VecDeque;
+use core::fmt;
+use core::time::Duration;
 use std::sync::Arc;
 
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::core::server::{
-    SubscriptionCloseResponse, SubscriptionMessage, SubscriptionSink, TrySendError,
+    SendTimeoutError, SubscriptionCloseResponse, SubscriptionMessage, SubscriptionSink,
 };
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule};
 use sc_rpc_api::{DenyUnsafe, state};
-use serde::Deserialize;
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde_json::value::RawValue;
+use shukuzo_core::memory::{Budget, Charge};
 use sp_core::storage::StorageKey;
 use tokio::sync::broadcast;
 
 use crate::rpc::RpcError;
 use crate::rpc::answer::{Response, ResponseLimit};
-use crate::rpc::concurrency::{Connection, Subscription};
+use crate::rpc::concurrency::{self, Connection, Subscription};
 use crate::rpc::remote::client::{
-    self, BlockTopChanges, EncodedHeader, HeadFeedKind, RemoteClient, RuntimeVersionUpdate,
-    StorageSnapshotError,
+    self, BlockTopChanges, ChargedRaw, EncodedHeader, HeadFeedKind, RemoteClient,
+    RuntimeVersionUpdate, StorageSnapshotError,
 };
+use crate::rpc::server::{AdmitOutcome, NotificationGate, NotificationPermit, call};
 
-/// Maximum queued notifications per slow subscriber before dropping the subscription, matching
-/// `sc-rpc`'s `DEFAULT_BUF_SIZE = 16`.
-const MAX_BUFFERED_ITEMS: usize = 16;
+/// Maximum storage keys a single `state_subscribeStorage` subscription may watch.
+const MAX_WATCHED_STORAGE_KEYS: usize = 1_024;
 
-#[derive(Deserialize)]
+/// Maximum aggregate raw key bytes a single `state_subscribeStorage` subscription may watch.
+const MAX_WATCHED_STORAGE_BYTES: usize = 128 << 10;
+
+struct BoundedStorageKeys(Vec<StorageKey>);
+
+struct KeysVisitor;
+
+impl<'de> Visitor<'de> for KeysVisitor {
+    type Value = BoundedStorageKeys;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a bounded array of storage keys")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut keys = Vec::new();
+        let mut total_bytes: usize = 0;
+        // Bound: terminates when `seq` ends or `MAX_WATCHED_STORAGE_KEYS` / `MAX_WATCHED_STORAGE_BYTES` is exceeded.
+        while let Some(key) = seq.next_element::<StorageKey>()? {
+            if keys.len() >= MAX_WATCHED_STORAGE_KEYS {
+                return Err(de::Error::custom(format!(
+                    "storage subscription exceeds {MAX_WATCHED_STORAGE_KEYS} keys"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(key.0.len());
+            if total_bytes > MAX_WATCHED_STORAGE_BYTES {
+                return Err(de::Error::custom(format!(
+                    "storage subscription keys exceed {MAX_WATCHED_STORAGE_BYTES} bytes"
+                )));
+            }
+            keys.push(key);
+        }
+        Ok(BoundedStorageKeys(keys))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoundedStorageKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(KeysVisitor)
+    }
+}
+
+enum FeedPayload {
+    Shared(Arc<RawValue>),
+    Charged(Arc<ChargedRaw>),
+}
+
+impl FeedPayload {
+    fn as_raw(&self) -> &RawValue {
+        match self {
+            Self::Shared(raw) => raw,
+            Self::Charged(charged) => charged.as_raw(),
+        }
+    }
+}
+
+/// Result of admitting and delivering one gated subscription notification.
+pub(crate) enum SendOutcome {
+    Sent,
+    Closed,
+    TimedOut,
+}
+
+#[derive(serde::Deserialize)]
 struct StorageSubscriptionParams {
-    keys: Option<Vec<StorageKey>>,
+    keys: Option<BoundedStorageKeys>,
 }
 
 /// Builds the Substrate subscription RPC module with all exact SDK method and unsubscribe aliases.
@@ -51,8 +116,9 @@ fn register_heads(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
         "chain_newHead",
         "chain_unsubscribeNewHeads",
         async |_params, pending, client, ext| {
+            let gate = ext.get::<Arc<NotificationGate>>().cloned();
             drop(ext);
-            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::New, pending).await
+            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::New, gate, pending).await
         },
     )?;
     rpc.register_alias("subscribe_newHead", "chain_subscribeNewHeads")?;
@@ -65,8 +131,9 @@ fn register_heads(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
         "chain_allHead",
         "chain_unsubscribeAllHeads",
         async |_params, pending, client, ext| {
+            let gate = ext.get::<Arc<NotificationGate>>().cloned();
             drop(ext);
-            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::All, pending).await
+            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::All, gate, pending).await
         },
     )?;
 
@@ -75,8 +142,9 @@ fn register_heads(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
         "chain_finalizedHead",
         "chain_unsubscribeFinalizedHeads",
         async |_params, pending, client, ext| {
+            let gate = ext.get::<Arc<NotificationGate>>().cloned();
             drop(ext);
-            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::Finalized, pending).await
+            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::Finalized, gate, pending).await
         },
     )?;
     rpc.register_alias("chain_subscribeFinalisedHeads", "chain_subscribeFinalizedHeads")?;
@@ -90,8 +158,9 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
         "state_runtimeVersion",
         "state_unsubscribeRuntimeVersion",
         async |_params, pending, client, ext| {
+            let gate = ext.get::<Arc<NotificationGate>>().cloned();
             drop(ext);
-            serve_runtime_version(Arc::clone(client.as_ref()), pending).await
+            serve_runtime_version(Arc::clone(client.as_ref()), gate, pending).await
         },
     )?;
     rpc.register_alias("chain_subscribeRuntimeVersion", "state_subscribeRuntimeVersion")?;
@@ -105,13 +174,19 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
             let deny_unsafe = ext.get::<DenyUnsafe>().copied().unwrap_or(DenyUnsafe::Yes);
             let limit = response_limit(&ext);
             let admission = ext.get::<Connection>().cloned().map(Connection::subscription);
-            drop(ext);
+            let gate = ext.get::<Arc<NotificationGate>>().cloned();
+            let root = match ext.get::<Response>() {
+                Some(response) => Some(Arc::clone(response.root())),
+                None => gate.as_ref().map(|gate| Arc::clone(gate.root())),
+            };
+            // Keep `ext` (and its input `Charge`) alive through parameter deserialization.
             let parsed = crate::rpc::parameters(&params, |sequence| {
                 Ok(StorageSubscriptionParams { keys: sequence.optional_next().map_err(Box::new)? })
             });
             drop(params);
+            drop(ext);
             let keys = match parsed {
-                Ok(StorageSubscriptionParams { keys }) => keys,
+                Ok(StorageSubscriptionParams { keys }) => keys.map(|bounded| bounded.0),
                 Err(error) => {
                     pending.reject(*error).await;
                     return SubscriptionCloseResponse::None;
@@ -119,19 +194,12 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
             };
             match keys {
                 None => {
-                    if let Err(error) = deny_unsafe.check_if_safe() {
-                        pending.reject(ErrorObjectOwned::from(error)).await;
-                        return SubscriptionCloseResponse::None;
-                    }
-                    let mut updates = client.subscribe_storage_wildcard();
-                    let Ok(sink) = pending.accept().await else {
-                        return SubscriptionCloseResponse::None;
-                    };
-                    drive_feed(sink, None, &mut updates, Some).await
+                    serve_storage_wildcard(client.as_ref(), deny_unsafe, gate.as_deref(), pending)
+                        .await
                 }
                 Some(keys) if keys.is_empty() => {
                     let limit = limit.expect("dispatch installs the response limit");
-                    serve_storage_empty(client.as_ref(), limit, pending).await
+                    serve_storage_empty(client.as_ref(), limit, gate.as_deref(), pending).await
                 }
                 Some(keys) => {
                     let limit = limit.expect("dispatch installs the response limit");
@@ -139,6 +207,8 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
                         Arc::clone(client.as_ref()),
                         limit,
                         admission,
+                        gate,
+                        root,
                         keys,
                         pending,
                     )
@@ -148,6 +218,24 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
         },
     )?;
     Ok(())
+}
+
+async fn serve_storage_wildcard(
+    client: &RemoteClient,
+    deny_unsafe: DenyUnsafe,
+    gate: Option<&NotificationGate>,
+    pending: PendingSubscriptionSink,
+) -> SubscriptionCloseResponse {
+    if let Err(error) = deny_unsafe.check_if_safe() {
+        pending.reject(ErrorObjectOwned::from(error)).await;
+        return SubscriptionCloseResponse::None;
+    }
+    let mut updates = client.subscribe_storage_wildcard();
+    let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
+    drive_feed(sink, None, gate, &mut updates, |item: Arc<ChargedRaw>| {
+        Some(FeedPayload::Charged(item))
+    })
+    .await
 }
 
 fn state_client_error(error: Box<sp_blockchain::Error>) -> ErrorObjectOwned {
@@ -164,6 +252,7 @@ fn response_limit(extensions: &Extensions) -> Option<ResponseLimit> {
 async fn serve_heads(
     client: Arc<RemoteClient>,
     kind: HeadFeedKind,
+    gate: Option<Arc<NotificationGate>>,
     pending: PendingSubscriptionSink,
 ) -> SubscriptionCloseResponse {
     let (initial_hash, cached, mut updates) = client.subscribe_head_feed(kind);
@@ -179,15 +268,20 @@ async fn serve_heads(
         }
     };
     let mut skip = initial.as_ref().map(|header| header.hash);
-    let raw = initial.as_ref().map(|header| header.json.as_ref());
-    drive_feed(sink, raw, &mut updates, |item: EncodedHeader| {
-        if skip.take().is_some_and(|sent| sent == item.hash) { None } else { Some(item.json) }
+    let raw = initial.map(|header| FeedPayload::Shared(header.json));
+    drive_feed(sink, raw, gate.as_deref(), &mut updates, |item: EncodedHeader| {
+        if skip.take().is_some_and(|sent| sent == item.hash) {
+            None
+        } else {
+            Some(FeedPayload::Shared(item.json))
+        }
     })
     .await
 }
 
 async fn serve_runtime_version(
     client: Arc<RemoteClient>,
+    gate: Option<Arc<NotificationGate>>,
     pending: PendingSubscriptionSink,
 ) -> SubscriptionCloseResponse {
     let (best, cached, mut updates) = client.subscribe_runtime_version();
@@ -204,20 +298,27 @@ async fn serve_runtime_version(
     let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
     let mut code_hash = initial.code_hash;
     let mut json = Arc::clone(&initial.json);
-    drive_feed(sink, Some(&initial.json), &mut updates, |item: RuntimeVersionUpdate| {
-        if item.code_hash == code_hash || item.json.get() == json.get() {
-            return None;
-        }
-        code_hash = item.code_hash;
-        json = Arc::clone(&item.json);
-        Some(item.json)
-    })
+    drive_feed(
+        sink,
+        Some(FeedPayload::Shared(initial.json)),
+        gate.as_deref(),
+        &mut updates,
+        |item: RuntimeVersionUpdate| {
+            if item.code_hash == code_hash || item.json.get() == json.get() {
+                return None;
+            }
+            code_hash = item.code_hash;
+            json = Arc::clone(&item.json);
+            Some(FeedPayload::Shared(item.json))
+        },
+    )
     .await
 }
 
 async fn serve_storage_empty(
     client: &RemoteClient,
     limit: ResponseLimit,
+    gate: Option<&NotificationGate>,
     pending: PendingSubscriptionSink,
 ) -> SubscriptionCloseResponse {
     let block = client.storage_snapshot_head();
@@ -228,18 +329,76 @@ async fn serve_storage_empty(
             .await;
         return SubscriptionCloseResponse::None;
     }
+    let wire_len = call::notification_wire_len(
+        pending.method_name(),
+        &pending.subscription_id(),
+        initial.get().len(),
+    );
+    let permit = match admit_initial(gate, call::notification_charge_bytes(wire_len)).await {
+        Ok(permit) => permit,
+        Err(error) => {
+            pending.reject(ErrorObjectOwned::from(error)).await;
+            return SubscriptionCloseResponse::None;
+        }
+    };
     let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
-    if sink.send(notification_message(&sink, &initial)).await.is_err() {
+    let message = notification_message(&sink, &initial);
+    drop(initial);
+    let sent = send_message(&sink, message, permit, gate, crate::sockets::KEEPALIVE_TIMEOUT).await;
+    if !matches!(sent, SendOutcome::Sent) {
         return SubscriptionCloseResponse::None;
     }
     sink.closed().await;
     SubscriptionCloseResponse::None
 }
 
+async fn prepare_watched_keys(
+    keys: &[StorageKey],
+    root: Option<&Arc<Budget>>,
+) -> Result<(Vec<Vec<u8>>, Option<Charge>), RpcError> {
+    let mut watched: Vec<Vec<u8>> = keys.iter().map(|key| key.0.clone()).collect();
+    watched.sort_unstable();
+    watched.dedup();
+    watched.shrink_to_fit();
+    let watched_bytes = watched
+        .capacity()
+        .saturating_mul(size_of::<Vec<u8>>())
+        .saturating_add(watched.iter().map(Vec::capacity).sum::<usize>());
+    let charge = match root {
+        Some(budget) => match budget.try_charge(watched_bytes) {
+            Ok(charge) => Some(charge),
+            Err(_) => {
+                match tokio::time::timeout(concurrency::TARGET, budget.charge_wait(watched_bytes))
+                    .await
+                {
+                    Ok(Ok(charge)) => Some(charge),
+                    Ok(Err(error)) => return Err(RpcError::ChargeAnswer(error)),
+                    Err(_) => return Err(RpcError::Busy),
+                }
+            }
+        },
+        None => None,
+    };
+    Ok((watched, charge))
+}
+
+async fn admit_initial(
+    gate: Option<&NotificationGate>,
+    bytes: usize,
+) -> Result<Option<NotificationPermit<'_>>, RpcError> {
+    let Some(gate) = gate else { return Ok(None) };
+    match gate.admit(bytes, concurrency::TARGET).await {
+        AdmitOutcome::Admitted(permit) => Ok(Some(permit)),
+        AdmitOutcome::Closed | AdmitOutcome::TimedOut => Err(RpcError::Busy),
+    }
+}
+
 async fn serve_storage_filtered(
     client: Arc<RemoteClient>,
     limit: ResponseLimit,
     admission: Option<Subscription>,
+    gate: Option<Arc<NotificationGate>>,
+    root: Option<Arc<Budget>>,
     keys: Vec<StorageKey>,
     pending: PendingSubscriptionSink,
 ) -> SubscriptionCloseResponse {
@@ -248,27 +407,62 @@ async fn serve_storage_filtered(
         None => None,
     };
     let (initial_block, mut updates) = client.subscribe_storage_filtered();
-
-    let mut watched: Vec<Vec<u8>> = keys.iter().map(|key| key.0.clone()).collect();
-    watched.sort_unstable();
-    watched.dedup();
-
+    let (watched, _watched_charge_guard) = match prepare_watched_keys(&keys, root.as_ref()).await {
+        Ok(parts) => parts,
+        Err(error) => {
+            drop((permit, admission));
+            pending.reject(ErrorObjectOwned::from(error)).await;
+            return SubscriptionCloseResponse::None;
+        }
+    };
     let reader = Arc::clone(&client);
+    let read_root = root.clone();
     let initial = crate::blocking::run(move || {
-        reader.read_storage_snapshot(&initial_block, &keys, limit).map(Arc::<RawValue>::from)
+        reader.read_storage_snapshot(&initial_block, &keys, limit, read_root.as_ref())
     })
     .await;
-    drop(permit);
-    drop(admission);
-    let initial_json = match initial {
-        Ok(Ok(json)) => json,
+    drop((permit, admission));
+    let Some((pending, snapshot)) = unwrap_or_reject_snapshot(initial, pending).await else {
+        return SubscriptionCloseResponse::None;
+    };
+    let Some(sink) = send_initial_snapshot(pending, snapshot, gate.as_deref()).await else {
+        return SubscriptionCloseResponse::None;
+    };
+    let mut skip = Some(initial_block);
+    // Bound: exits when the subscriber closes, unsubscribes, lags, or exceeds response limits.
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = sink.closed() => return SubscriptionCloseResponse::None,
+            event = updates.recv() => event,
+        };
+        let Ok(batch) = next else { return SubscriptionCloseResponse::None };
+        if skip.take().is_some_and(|sent| sent == batch.block) {
+            continue;
+        }
+        if !send_filtered_diff(&sink, &batch, &watched, limit, gate.as_deref()).await {
+            return SubscriptionCloseResponse::None;
+        }
+    }
+}
+
+async fn unwrap_or_reject_snapshot(
+    initial: Result<Result<client::StorageSnapshot, StorageSnapshotError>, tokio::task::JoinError>,
+    pending: PendingSubscriptionSink,
+) -> Option<(PendingSubscriptionSink, client::StorageSnapshot)> {
+    match initial {
+        Ok(Ok(snapshot)) => Some((pending, snapshot)),
         Ok(Err(StorageSnapshotError::Exceeded { maximum })) => {
             pending.reject(ErrorObjectOwned::from(RpcError::Exceeded { maximum })).await;
-            return SubscriptionCloseResponse::None;
+            None
+        }
+        Ok(Err(StorageSnapshotError::Busy)) => {
+            pending.reject(ErrorObjectOwned::from(RpcError::Busy)).await;
+            None
         }
         Ok(Err(StorageSnapshotError::Boundary(error))) => {
             pending.reject(state_client_error(Box::new(error.into_blockchain_error()))).await;
-            return SubscriptionCloseResponse::None;
+            None
         }
         Err(error) => {
             pending
@@ -276,19 +470,158 @@ async fn serve_storage_filtered(
                     "{error}"
                 )))))
                 .await;
-            return SubscriptionCloseResponse::None;
+            None
         }
-    };
+    }
+}
 
-    let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
-    let mut skip = Some(initial_block);
-    drive_feed(sink, Some(&initial_json), &mut updates, |batch: Arc<BlockTopChanges>| {
-        if skip.take().is_some_and(|sent| sent == batch.block) {
-            return None;
-        }
-        batch.encode_filtered(&watched).map(Arc::<RawValue>::from)
-    })
+async fn send_initial_snapshot(
+    pending: PendingSubscriptionSink,
+    snapshot: client::StorageSnapshot,
+    gate: Option<&NotificationGate>,
+) -> Option<SubscriptionSink> {
+    // Admit notification bytes plus transient encoding copy in one wait while `snapshot` keeps its
+    // own raw bytes charged on `root`, then trim the transient copy once `initial_raw` drops.
+    let encoded_len = snapshot.encoded_len();
+    let wire_len =
+        call::notification_wire_len(pending.method_name(), &pending.subscription_id(), encoded_len);
+    let admit_bytes = call::notification_charge_bytes(wire_len);
+    let mut initial_permit =
+        match admit_initial(gate, admit_bytes.saturating_add(encoded_len)).await {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                drop(snapshot);
+                pending.reject(ErrorObjectOwned::from(error)).await;
+                return None;
+            }
+        };
+    let sink = pending.accept().await.ok()?;
+    let initial_raw = snapshot.encode();
+    drop(snapshot);
+    let message = notification_message(&sink, &initial_raw);
+    drop(initial_raw);
+    if let Some(permit) = &mut initial_permit {
+        permit.trim(encoded_len);
+    }
+    let sent =
+        send_message(&sink, message, initial_permit, gate, crate::sockets::KEEPALIVE_TIMEOUT).await;
+    if matches!(sent, SendOutcome::Sent) { Some(sink) } else { None }
+}
+
+async fn send_filtered_diff(
+    sink: &SubscriptionSink,
+    batch: &BlockTopChanges,
+    watched: &[Vec<u8>],
+    limit: ResponseLimit,
+    gate: Option<&NotificationGate>,
+) -> bool {
+    let encoded_len = match filtered_encoded_len(batch, watched, limit) {
+        FilteredSize::Send(bytes) => bytes,
+        FilteredSize::Skip => return true,
+        FilteredSize::Close => return false,
+    };
+    let wire_len =
+        call::notification_wire_len(sink.method_name(), &sink.subscription_id(), encoded_len);
+    let admit_bytes = call::notification_charge_bytes(wire_len);
+    let Ok(mut permit) = admit_or_close(
+        sink,
+        gate,
+        admit_bytes.saturating_add(encoded_len),
+        crate::sockets::KEEPALIVE_TIMEOUT,
+    )
     .await
+    else {
+        return false;
+    };
+    let Some(raw) = batch.encode_filtered(watched) else { return true };
+    let message = notification_message(sink, &raw);
+    drop(raw);
+    if let Some(permit) = &mut permit {
+        permit.trim(encoded_len);
+    }
+    matches!(
+        send_message(sink, message, permit, gate, crate::sockets::KEEPALIVE_TIMEOUT).await,
+        SendOutcome::Sent
+    )
+}
+
+enum FilteredSize {
+    Send(usize),
+    Skip,
+    Close,
+}
+
+fn add_matched_entry(
+    total: &mut usize,
+    matched: &mut usize,
+    pair_len: usize,
+    limit: ResponseLimit,
+) -> bool {
+    *total = total.saturating_add(usize::from(*matched > 0)).saturating_add(pair_len);
+    if !limit.fits(*total) {
+        return false;
+    }
+    *matched += 1;
+    true
+}
+
+fn scan_sorted_entries(
+    batch: &BlockTopChanges,
+    watched: &[Vec<u8>],
+    limit: ResponseLimit,
+    total: &mut usize,
+    matched: &mut usize,
+) -> bool {
+    let mut left: usize = 0;
+    let mut right: usize = 0;
+    // Bound: advances at least one index toward `batch.entries.len()` or `watched.len()`.
+    while let (Some(entry), Some(key)) = (batch.entries.get(left), watched.get(right)) {
+        match entry.key.as_slice().cmp(key.as_slice()) {
+            core::cmp::Ordering::Less => left += 1,
+            core::cmp::Ordering::Greater => right += 1,
+            core::cmp::Ordering::Equal => {
+                if !add_matched_entry(total, matched, entry.pair_json.len(), limit) {
+                    return false;
+                }
+                left += 1;
+                right += 1;
+            }
+        }
+    }
+    true
+}
+
+/// Checks whether a filtered JSON `StorageChangeSet` fits `limit` and returns its exact byte
+/// length before allocating or encoding it.
+fn filtered_encoded_len(
+    batch: &BlockTopChanges,
+    watched: &[Vec<u8>],
+    limit: ResponseLimit,
+) -> FilteredSize {
+    if batch.entries.is_empty() || watched.is_empty() {
+        return FilteredSize::Skip;
+    }
+    let mut matched: usize = 0;
+    let mut total = batch.prefix_json.len().saturating_add(2);
+    if watched.len().saturating_mul(8) < batch.entries.len() {
+        for key in watched {
+            let Ok(index) =
+                batch.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key.as_slice()))
+            else {
+                continue;
+            };
+            let Some(entry) = batch.entries.get(index) else { continue };
+            if !add_matched_entry(&mut total, &mut matched, entry.pair_json.len(), limit) {
+                return FilteredSize::Close;
+            }
+        }
+    } else if !scan_sorted_entries(batch, watched, limit, &mut total, &mut matched) {
+        return FilteredSize::Close;
+    }
+    if matched == 0 {
+        return FilteredSize::Skip;
+    }
+    FilteredSize::Send(total)
 }
 
 fn notification_message(sink: &SubscriptionSink, raw: &RawValue) -> SubscriptionMessage {
@@ -296,18 +629,93 @@ fn notification_message(sink: &SubscriptionSink, raw: &RawValue) -> Subscription
         .expect("pre-encoded RawValue serializes infallibly")
 }
 
-async fn drive_feed<T: Clone, F: FnMut(T) -> Option<Arc<RawValue>>>(
-    mut sink: SubscriptionSink,
-    initial: Option<&RawValue>,
+pub(crate) async fn admit_or_close<'gate>(
+    sink: &SubscriptionSink,
+    gate: Option<&'gate NotificationGate>,
+    bytes: usize,
+    timeout: Duration,
+) -> Result<Option<NotificationPermit<'gate>>, SendOutcome> {
+    let Some(gate) = gate else { return Ok(None) };
+    let outcome = tokio::select! {
+        biased;
+        () = sink.closed() => return Err(SendOutcome::Closed),
+        outcome = gate.admit(bytes, timeout) => outcome,
+    };
+    match outcome {
+        AdmitOutcome::Admitted(permit) => Ok(Some(permit)),
+        AdmitOutcome::Closed => Err(SendOutcome::Closed),
+        AdmitOutcome::TimedOut => {
+            gate.fail_connection();
+            Err(SendOutcome::TimedOut)
+        }
+    }
+}
+
+async fn send_message(
+    sink: &SubscriptionSink,
+    message: SubscriptionMessage,
+    permit: Option<NotificationPermit<'_>>,
+    gate: Option<&NotificationGate>,
+    timeout: Duration,
+) -> SendOutcome {
+    match sink.send_timeout(message, timeout).await {
+        Ok(()) => {
+            if let Some(permit) = permit {
+                permit.commit();
+            }
+            SendOutcome::Sent
+        }
+        Err(SendTimeoutError::Timeout(_)) => {
+            if let Some(gate) = gate {
+                gate.fail_connection();
+            }
+            SendOutcome::TimedOut
+        }
+        Err(SendTimeoutError::Closed(_)) => SendOutcome::Closed,
+    }
+}
+
+/// Admits exact notification bytes on `gate`, wraps `raw` into a JSON-RPC notification, and
+/// delivers it to `sink` within `timeout`, failing the connection on stall.
+pub(crate) async fn send_gated(
+    sink: &SubscriptionSink,
+    raw: &RawValue,
+    gate: Option<&NotificationGate>,
+    timeout: Duration,
+) -> SendOutcome {
+    let wire_len =
+        call::notification_wire_len(sink.method_name(), &sink.subscription_id(), raw.get().len());
+    let permit = match admit_or_close(
+        sink,
+        gate,
+        call::notification_charge_bytes(wire_len),
+        timeout,
+    )
+    .await
+    {
+        Ok(permit) => permit,
+        Err(outcome) => return outcome,
+    };
+    let message = notification_message(sink, raw);
+    send_message(sink, message, permit, gate, timeout).await
+}
+
+async fn drive_feed<T: Clone, F: FnMut(T) -> Option<FeedPayload>>(
+    sink: SubscriptionSink,
+    initial: Option<FeedPayload>,
+    gate: Option<&NotificationGate>,
     updates: &mut broadcast::Receiver<T>,
     mut accept: F,
 ) -> SubscriptionCloseResponse {
-    if let Some(raw) = initial
-        && !send_raw(&mut sink, raw, updates, &mut accept).await
-    {
-        return SubscriptionCloseResponse::None;
+    if let Some(payload) = initial {
+        let sent =
+            send_gated(&sink, payload.as_raw(), gate, crate::sockets::KEEPALIVE_TIMEOUT).await;
+        drop(payload);
+        if !matches!(sent, SendOutcome::Sent) {
+            return SubscriptionCloseResponse::None;
+        }
     }
-    // Bound: exits when the subscriber closes, unsubscribes, or lags past buffer capacity.
+    // Bound: exits when the subscriber closes, unsubscribes, or lags past broadcast capacity.
     loop {
         let next = tokio::select! {
             biased;
@@ -315,70 +723,19 @@ async fn drive_feed<T: Clone, F: FnMut(T) -> Option<Arc<RawValue>>>(
             event = updates.recv() => event,
         };
         let Ok(item) = next else { return SubscriptionCloseResponse::None };
-        let Some(json) = accept(item) else { continue };
-        if !send_raw(&mut sink, &json, updates, &mut accept).await {
+        let Some(payload) = accept(item) else { continue };
+        if !matches!(
+            send_gated(&sink, payload.as_raw(), gate, crate::sockets::KEEPALIVE_TIMEOUT).await,
+            SendOutcome::Sent
+        ) {
             return SubscriptionCloseResponse::None;
         }
     }
 }
 
-/// Sends `initial` on the fast path via `try_send`; if the sink is backpressured, drains incoming
-/// broadcast items into a bounded buffer (`MAX_BUFFERED_ITEMS`) and closes slow subscribers.
-async fn send_raw<T: Clone, F: FnMut(T) -> Option<Arc<RawValue>>>(
-    sink: &mut SubscriptionSink,
-    initial: &RawValue,
-    updates: &mut broadcast::Receiver<T>,
-    accept: &mut F,
-) -> bool {
-    let message = notification_message(sink, initial);
-    match sink.try_send(message) {
-        Ok(()) => true,
-        Err(TrySendError::Closed(_)) => false,
-        Err(TrySendError::Full(first)) => send_buffered(sink, first, updates, accept).await,
-    }
-}
-
-async fn send_buffered<T: Clone, F: FnMut(T) -> Option<Arc<RawValue>>>(
-    sink: &SubscriptionSink,
-    first: SubscriptionMessage,
-    updates: &mut broadcast::Receiver<T>,
-    accept: &mut F,
-) -> bool {
-    let mut queued: VecDeque<Arc<RawValue>> = VecDeque::new();
-    let mut current = Some(first);
-    // Bound: drains at most `MAX_BUFFERED_ITEMS` queued messages per slow stall before closing.
-    while let Some(message) = current.take() {
-        let send_fut = sink.send(message);
-        tokio::pin!(send_fut);
-        // Bound: exits when `send_fut` completes, sink closes, or `queued` overflows.
-        loop {
-            tokio::select! {
-                biased;
-                () = sink.closed() => return false,
-                result = &mut send_fut => match result {
-                    Ok(()) => break,
-                    Err(_disconnect) => return false,
-                },
-                event = updates.recv() => {
-                    let Ok(item) = event else { return false };
-                    if let Some(raw) = accept(item) {
-                        if queued.len() >= MAX_BUFFERED_ITEMS {
-                            return false;
-                        }
-                        queued.push_back(raw);
-                    }
-                }
-            }
-        }
-        current = queued.pop_front().map(|raw| notification_message(sink, &raw));
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use core::time::Duration;
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::fd::OwnedFd;
 
@@ -959,7 +1316,7 @@ mod tests {
 
         let _ = next_json("initial fast head", &mut fast).await;
         let mut parent = test.genesis.hash();
-        let total_blocks = u32::try_from(MAX_BUFFERED_ITEMS + 6).unwrap();
+        let total_blocks = u32::try_from(client::SHARED_FEED_CAPACITY + 2).unwrap();
         for number in 1..=total_blocks {
             let header = make_header(&parent, number, u8::try_from(number + 20).unwrap());
             let hash = header.hash();
@@ -1291,5 +1648,267 @@ mod tests {
             next_json("subsequent upgrade on late without duplicate v101", &mut late).await,
             serde_json::to_value(&v102).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn storage_subscription_bounds_keys_and_drops_initial_snapshot_after_send() {
+        let test = harness(DenyUnsafe::No);
+        let genesis_hash = test.genesis.hash();
+        let big_value: Vec<u8> = vec![0xAB; 128 << 10];
+        let _ = test.state.lock().storage.insert((genesis_hash, b":code".to_vec()), big_value);
+
+        // Over MAX_WATCHED_STORAGE_KEYS must be rejected during deserialization.
+        let too_many: Vec<String> =
+            (0..=MAX_WATCHED_STORAGE_KEYS).map(|index| format!("0x{index:04x}")).collect();
+        let error = test
+            .module
+            .subscribe("state_subscribeStorage", [json!(too_many)], 4)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MethodsError::JsonRpc(_)), "expected param error, got {error:?}");
+
+        // Large watched snapshot (`:code`) is delivered and dropped immediately after send.
+        let mut rpc = test.module.clone();
+        let root = crate::rpc::server::root_budget(4 << 20).unwrap();
+        let gate = Arc::new(NotificationGate::new(Arc::clone(&root)));
+        let _ = rpc.extensions_mut().insert(Arc::clone(&gate));
+        let mut subscription =
+            rpc.subscribe("state_subscribeStorage", [json!(["0x3a636f6465"])], 4).await.unwrap();
+        let initial = next_json("initial :code snapshot", &mut subscription).await;
+        assert_eq!(initial["block"], json!(genesis_hash));
+        let hex_len = initial["changes"][0][1].as_str().unwrap().len();
+        assert_eq!(hex_len, 2 + (128 << 10) * 2);
+        // After draining from NotificationGate (simulating WS poll_message), gate holds 0 bytes.
+        let encoded_len = serde_json::to_string(&initial).unwrap().len();
+        let wire_len = call::notification_wire_len(
+            "state_storage",
+            subscription.subscription_id(),
+            encoded_len,
+        );
+        let expected = call::notification_charge_bytes(wire_len);
+        let taken = take_ready(&gate, expected, expected);
+        drop(taken);
+        // Only the watched-key vector remains charged while the subscription stays open.
+        assert_eq!(root.limit() - root.remaining(), size_of::<Vec<u8>>() + b":code".len());
+        drop(subscription);
+        shukuzo_test_utils::wait::completed("subscription releases watched keys", async {
+            while root.remaining() != root.limit() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        // Filtered diff exceeding ResponseLimit is rejected before allocation.
+        let huge_pair = format!(r#"["0x01","0x{}"]"#, "ab".repeat(4096));
+        let batch = BlockTopChanges {
+            block: genesis_hash,
+            prefix_json: Box::from(r#"{"block":"0x00","changes":["#),
+            entries: vec![client::EncodedStorageEntry {
+                key: vec![0x01],
+                pair_json: huge_pair.into_boxed_str(),
+            }],
+            held: Charge::default(),
+        };
+        assert!(matches!(
+            filtered_encoded_len(&batch, &[vec![0x01]], ResponseLimit::new(512, 0)),
+            FilteredSize::Close
+        ));
+    }
+
+    #[tokio::test]
+    async fn notification_gate_waits_for_drain_and_rejects_unadmitted_initial_snapshot() {
+        let root = crate::rpc::server::root_budget(4 << 20).unwrap();
+        let gate = Arc::new(NotificationGate::new(Arc::clone(&root)));
+        let large = crate::rpc::server::PER_CONN_NOTIFICATION_BYTES + 4096;
+
+        // Fill the connection ledger past 256 KiB with one large in-flight notification.
+        let first = call::tests::try_admit(&gate, large).unwrap();
+        first.commit();
+        assert!(call::tests::try_admit(&gate, 1024).is_none());
+
+        // A sibling notification waits for ledger drain and succeeds once `take` frees it.
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = tokio::spawn(async move {
+            let AdmitOutcome::Admitted(permit) =
+                waiter_gate.admit(1024, Duration::from_secs(5)).await
+            else {
+                panic!("expected waiting notification to be admitted after drain");
+            };
+            permit.commit();
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        let drained = take_ready(&gate, large, large);
+        drop(drained);
+        waiter.await.unwrap();
+        let second = take_ready(&gate, 1024, 1024);
+        drop(second);
+        assert_eq!(root.remaining(), root.limit());
+
+        // Initial storage snapshot admission failure rejects before accept with Busy.
+        let test = harness(DenyUnsafe::No);
+        let genesis_hash = test.genesis.hash();
+        let _ = test
+            .state
+            .lock()
+            .storage
+            .insert((genesis_hash, b":code".to_vec()), vec![0xAB; 64 << 10]);
+        let mut rpc = test.module.clone();
+        let closed_gate = Arc::new(NotificationGate::new(Arc::clone(&root)));
+        closed_gate.close();
+        let _ = rpc.extensions_mut().insert(closed_gate);
+        let error = rpc
+            .subscribe("state_subscribeStorage", [json!(["0x3a636f6465"])], 4)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MethodsError::JsonRpc(_)), "expected Busy error, got {error:?}");
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    fn take_ready(gate: &NotificationGate, actual: usize, expected: usize) -> Charge {
+        match gate.take_or_wait(actual, expected) {
+            call::Taken::Ready(charge) => charge,
+            call::Taken::Wait { taken: _, wait: _ } | call::Taken::Exhausted => {
+                panic!("expected ready notification charge")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_gate_zero_shortfall_and_small_reserve_isolation() {
+        let root = crate::rpc::server::root_budget(32 << 20).unwrap();
+        let gate = Arc::new(NotificationGate::new(Arc::clone(&root)));
+        let sub_id = jsonrpsee::types::SubscriptionId::from(String::from(
+            "0x0123456789abcdef0123456789abcdef",
+        ));
+        // Verify serde_json capacity stays within the upper bound across small, medium, and large payloads.
+        for pad in [0_usize, 10, 120, 200, 1024, 128 << 10] {
+            let text = format!(r#"{{"pad":"{}"}}"#, "x".repeat(pad));
+            let raw = RawValue::from_string(text).unwrap();
+            let serialized = serde_json::to_string(&jsonrpsee::types::SubscriptionResponse::new(
+                std::borrow::Cow::Borrowed("state_storage"),
+                jsonrpsee::types::SubscriptionPayload {
+                    subscription: sub_id.clone(),
+                    result: &raw,
+                },
+            ))
+            .unwrap();
+            let wire_len = call::notification_wire_len("state_storage", &sub_id, raw.get().len());
+            assert_eq!(wire_len, serialized.len());
+            let expected = call::notification_charge_bytes(wire_len);
+            let bytes = serialized.into_bytes();
+            let actual =
+                bytes.capacity().saturating_add(call::tests::notification_chunk_metadata());
+            assert!(actual <= expected, "pad={pad}: actual={actual} > expected={expected}");
+            let permit = call::tests::try_admit(&gate, expected).unwrap();
+            permit.commit();
+            // Even with zero remaining large budget, take_or_wait has zero shortfall and clears excess.
+            let taken = take_ready(&gate, actual, expected);
+            drop(taken);
+            assert_eq!(root.remaining(), root.limit(), "pad={pad}");
+        }
+        assert_eq!(root.remaining(), root.limit());
+
+        // A connection already holding > 64 KiB cannot drain SMALL_RESERVE_BYTES for another small notification.
+        let large_free = root.limit() - shukuzo_workers::budget::SMALL_RESERVE_BYTES;
+        let _fill = root.charge(large_free - (80 << 10)).unwrap();
+        let first = call::tests::try_admit(&gate, 80 << 10).unwrap();
+        first.commit();
+        assert_eq!(
+            root.remaining(),
+            shukuzo_workers::budget::SMALL_RESERVE_BYTES,
+            "large pool is now exhausted while small reserve stays intact"
+        );
+        let blocked = gate.admit(4096, Duration::from_millis(20)).await;
+        assert!(
+            matches!(blocked, AdmitOutcome::TimedOut),
+            "slow subscriber holding > 64 KiB must not draw from SMALL_RESERVE_BYTES"
+        );
+        drop(take_ready(&gate, 80 << 10, 80 << 10));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_slow_large_storage_subscriptions_stay_within_budget() {
+        let test = harness(DenyUnsafe::No);
+        let genesis_hash = test.genesis.hash();
+        let code_value = vec![0xAB_u8; 256 << 10];
+        let _ = test
+            .state
+            .lock()
+            .storage
+            .insert((genesis_hash, Vec::from(b":code".as_slice())), code_value);
+
+        // Budget fits at most 1-2 concurrent large `:code` snapshots (~1.75 MiB peak each: raw +
+        // encoded + doubled notification buffer), forcing excess concurrent subscribers to reject
+        // with Busy while every raw and encoded snapshot stays charged against `root`.
+        let limit = 3 << 20;
+        let peak_charged = Arc::new(AtomicUsize::new(0));
+        let peak_seen = Arc::clone(&peak_charged);
+        let root = Arc::new(
+            Budget::with_account(
+                limit,
+                move |bytes| {
+                    let _ = peak_seen.fetch_max(bytes, Ordering::AcqRel);
+                    Ok(())
+                },
+                |_bytes| {},
+            )
+            .unwrap(),
+        );
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let mut rpc = test.module.clone();
+            let gate = Arc::new(NotificationGate::new(Arc::clone(&root)));
+            let _ = rpc.extensions_mut().insert(Arc::clone(&gate));
+            handles.push(tokio::spawn(async move {
+                let outcome =
+                    rpc.subscribe("state_subscribeStorage", [json!(["0x3a636f6465"])], 1).await;
+                (outcome, gate)
+            }));
+        }
+
+        let mut accepted = Vec::new();
+        let mut rejected = 0_usize;
+        for handle in handles {
+            let (outcome, gate) = handle.await.unwrap();
+            match outcome {
+                Ok(sub) => accepted.push((sub, gate)),
+                Err(MethodsError::JsonRpc(error)) => {
+                    assert_eq!(
+                        error.code(),
+                        jsonrpsee::types::error::ErrorCode::ServerIsBusy.code()
+                    );
+                    rejected += 1;
+                }
+                Err(other) => panic!("unexpected subscription error: {other:?}"),
+            }
+        }
+        assert!(!accepted.is_empty(), "at least one subscription fits within the budget");
+        assert!(rejected > 0, "excess concurrent slow snapshots must refuse with Busy");
+        let peak = peak_charged.load(Ordering::Acquire);
+        assert!(peak <= limit, "peak charged bytes {peak} exceeded budget {limit}");
+        assert!(
+            peak >= accepted.len() * (512 << 10),
+            "peak charged bytes {peak} did not account for {} admitted snapshots",
+            accepted.len()
+        );
+        let live_charged = root.limit() - root.remaining();
+        assert!(
+            live_charged >= accepted.len() * (512 << 10) && live_charged <= limit,
+            "live unread snapshots charged {live_charged} bytes outside expected range"
+        );
+
+        for (mut sub, gate) in accepted {
+            let initial = next_json("admitted :code snapshot", &mut sub).await;
+            assert_eq!(initial["block"], json!(genesis_hash));
+            gate.close();
+            drop(sub);
+        }
+        shukuzo_test_utils::wait::completed("subscription tasks release watched keys", async {
+            while root.remaining() != root.limit() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     }
 }

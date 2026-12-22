@@ -53,6 +53,12 @@ impl Connection {
         drop(paused.wait_for(|full| !*full).await);
     }
 
+    /// Completes once the connection's output watch closes; stays pending without one.
+    pub(crate) async fn closed(&self) {
+        let Some(paused) = &self.paused else { return core::future::pending().await };
+        drop(paused.clone().wait_for(|_| false).await);
+    }
+
     pub(crate) async fn slot(&self) -> OwnedSemaphorePermit {
         owned_permit(&self.calls).await
     }

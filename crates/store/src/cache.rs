@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use schnellru::LruMap;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::StorageBytes;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -48,6 +49,12 @@ pub(crate) fn split(bytes: u64) -> Shares {
 pub trait Resident {
     /// Returns the heap charge beyond the table slot.
     fn bytes(&self) -> usize;
+
+    /// The part of [`Resident::bytes`] that a [`Lease`] holds, so that removal leaves it charged
+    /// until the last reader drops the value.
+    fn leased(&self) -> usize {
+        0
+    }
 }
 
 impl Resident for H256 {
@@ -139,8 +146,94 @@ struct Key {
     crc: u32,
 }
 
+/// Raises a cache's charge to `bytes` from room its budget holds free. A cache keeps what it
+/// has taken and evicts its own entries first, so it never takes room from other owners.
+pub fn cover(held: &mut Charge, bytes: usize) -> bool {
+    let more = bytes.saturating_sub(held.bytes());
+    if more == 0 {
+        return true;
+    }
+    let charged = match held.budget() {
+        Some(budget) => budget.charge_spare(more),
+        None => return true,
+    };
+    match charged {
+        Some(charge) => {
+            held.absorb(charge);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Bytes of a cached value that readers may hold after its entry is gone.
+#[clippy::has_significant_drop]
+#[derive(Debug)]
+pub struct Lease {
+    budget: Arc<SharedBudget>,
+    bytes: u64,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _operation_guard = self.budget.operation();
+        self.budget.adjust_fixed(self.bytes, 0);
+        self.budget.release(self.bytes);
+    }
+}
+
+/// A cache's account with the process budget. It holds what the cache uses, and during an
+/// operation also what the operation has freed, so that eviction makes room for the insertion.
+trait Account: Send + Sync {
+    fn enter(&self);
+
+    /// Whether the account holds `bytes` in all, which it takes from room that the budget holds free.
+    fn cover(&self, bytes: u64) -> bool;
+
+    /// Ends an operation. The last one returns what the cache does not use.
+    fn leave(&self, used: &dyn Fn() -> u64);
+}
+
+struct Held {
+    charge: Charge,
+    operations: usize,
+}
+
+impl Account for Mutex<Held> {
+    fn enter(&self) {
+        self.lock().operations += 1;
+    }
+
+    fn cover(&self, bytes: u64) -> bool {
+        usize::try_from(bytes).is_ok_and(|bytes| cover(&mut self.lock().charge, bytes))
+    }
+
+    fn leave(&self, used: &dyn Fn() -> u64) {
+        let mut held = self.lock();
+        held.operations -= 1;
+        if held.operations == 0 {
+            // reason: every byte in use was covered as a usize.
+            let used = usize::try_from(used()).expect("the bytes in use fit usize");
+            let unused = held.charge.bytes().saturating_sub(used);
+            held.charge.shrink(unused);
+        }
+    }
+}
+
+/// Keeps what the cache frees in its account until the last operation ends.
+#[clippy::has_significant_drop]
+struct Operation<'budget>(&'budget SharedBudget);
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        if let Some(account) = &self.0.account {
+            account.leave(&|| self.0.used());
+        }
+    }
+}
+
 /// Accounts payload and peak table storage across independently locked shards.
-#[derive(Debug, Default)]
+#[derive(Default)]
 #[expect(
     clippy::disallowed_types,
     reason = "standalone counters shared across independently locked shards"
@@ -148,9 +241,18 @@ struct Key {
 pub struct SharedBudget {
     capacity: u64,
     table_cap: Option<u64>,
+    /// `None` for a cache of fixed size.
+    account: Option<Box<dyn Account>>,
     used: core::sync::atomic::AtomicU64,
-    tables: core::sync::atomic::AtomicU64,
+    /// The used bytes that evicting every entry leaves: tables, and leases that no entry holds.
+    fixed: core::sync::atomic::AtomicU64,
     cursor: core::sync::atomic::AtomicUsize,
+}
+
+impl core::fmt::Debug for SharedBudget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedBudget").field("capacity", &self.capacity).finish_non_exhaustive()
+    }
 }
 
 impl SharedBudget {
@@ -164,9 +266,22 @@ impl SharedBudget {
         self.capacity.saturating_sub(self.used())
     }
 
-    fn max_payload(&self) -> u64 {
-        // reason: exact byte-budget precheck needs only atomic visibility of table bytes.
-        self.capacity.saturating_sub(self.tables.load(core::sync::atomic::Ordering::Relaxed))
+    fn operation(&self) -> Operation<'_> {
+        if let Some(account) = &self.account {
+            account.enter();
+        }
+        Operation(self)
+    }
+
+    /// Whether emptying every shard could make room for a payload of `bytes`.
+    fn attainable(&self, bytes: u64) -> bool {
+        // reason: the precheck needs only atomic visibility of the bytes that eviction leaves.
+        let fixed = self.fixed.load(core::sync::atomic::Ordering::Relaxed);
+        fixed.checked_add(bytes).is_some_and(|total| total <= self.capacity && self.cover(total))
+    }
+
+    fn cover(&self, bytes: u64) -> bool {
+        self.account.as_ref().is_none_or(|account| account.cover(bytes))
     }
 
     fn try_reserve(&self, bytes: u64) -> bool {
@@ -188,10 +303,15 @@ impl SharedBudget {
                 core::sync::atomic::Ordering::Relaxed,
                 core::sync::atomic::Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => break,
                 Err(observed) => current = observed,
             }
         }
+        let covered = self.cover(current + bytes);
+        if !covered {
+            self.release(bytes);
+        }
+        covered
     }
 
     fn release(&self, bytes: u64) {
@@ -201,9 +321,12 @@ impl SharedBudget {
         }
     }
 
-    fn adjust_tables(&self, old: u64, new: u64) {
-        // reason: table storage is a standalone counter, updated by the owning shard.
-        let _ = self.tables.fetch_add(new.wrapping_sub(old), core::sync::atomic::Ordering::Relaxed);
+    fn adjust_fixed(&self, old: u64, new: u64) {
+        if old != new {
+            // reason: a standalone counter, whose changes each have one owner.
+            let _ =
+                self.fixed.fetch_add(new.wrapping_sub(old), core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn next_shard(&self, count: usize) -> usize {
@@ -218,6 +341,8 @@ pub(crate) struct ShardBytes<T> {
     state: T,
     budget: Arc<SharedBudget>,
     payload: u64,
+    /// The part of `payload` that leases hold.
+    leased: u64,
     table: u64,
     reserved: u64,
 }
@@ -228,7 +353,7 @@ impl<T> ShardBytes<T> {
     }
 
     fn new(budget: Arc<SharedBudget>, state: T) -> Self {
-        Self { state, budget, payload: 0, table: 0, reserved: 0 }
+        Self { state, budget, payload: 0, leased: 0, table: 0, reserved: 0 }
     }
 
     fn take_budget(&mut self, bytes: u64) -> bool {
@@ -250,12 +375,13 @@ impl<T> ShardBytes<T> {
         self.budget.release(unused);
     }
 
-    fn reconcile(&mut self, memory_usage: usize, actual_payload: u64) {
+    fn reconcile(&mut self, memory_usage: usize, actual_payload: u64, actual_leased: u64) {
         let actual_table = 3 * cast::widen_usize_to_u64(memory_usage);
-        let old_total = self.payload + self.table + self.reserved;
-        let new_total = actual_payload + actual_table;
-        self.budget.adjust_tables(self.table, actual_table);
+        let old_total = self.payload - self.leased + self.table + self.reserved;
+        let new_total = actual_payload - actual_leased + actual_table;
+        self.budget.adjust_fixed(self.table + actual_leased, actual_table + self.leased);
         self.payload = actual_payload;
+        self.leased = actual_leased;
         self.table = actual_table;
         self.reserved = 0;
         if old_total > new_total {
@@ -274,10 +400,13 @@ impl<K: PoolKey, V: Resident> schnellru::Limiter<K, V> for ShardBytes<K::State> 
 
     fn on_insert(&mut self, _: usize, key: K, value: V) -> Option<(K, V)> {
         let bytes = cast::widen_usize_to_u64(key.bytes() + value.bytes());
-        if !self.take_budget(bytes) {
+        let leased = cast::widen_usize_to_u64(value.leased());
+        if !self.take_budget(bytes - leased) {
             return None;
         }
         self.payload += bytes;
+        self.leased += leased;
+        self.budget.adjust_fixed(leased, 0);
         Some((key, value))
     }
 
@@ -291,29 +420,34 @@ impl<K: PoolKey, V: Resident> schnellru::Limiter<K, V> for ShardBytes<K::State> 
     ) -> bool {
         let old_bytes = cast::widen_usize_to_u64(old_key.bytes() + old_value.bytes());
         let new_bytes = cast::widen_usize_to_u64(new_key.bytes() + new_value.bytes());
-        if new_bytes > old_bytes {
-            let delta = new_bytes - old_bytes;
-            if !self.take_budget(delta) {
-                return false;
-            }
-            self.payload += delta;
-        } else {
-            let freed = old_bytes - new_bytes;
-            self.payload -= freed;
-            self.budget.release(freed);
+        let old_leased = cast::widen_usize_to_u64(old_value.leased());
+        let new_leased = cast::widen_usize_to_u64(new_value.leased());
+        let (old_own, new_own) = (old_bytes - old_leased, new_bytes - new_leased);
+        if !self.take_budget(new_own.saturating_sub(old_own)) {
+            return false;
         }
+        self.budget.release(old_own.saturating_sub(new_own));
+        *old_key = new_key;
+        self.payload = self.payload - old_bytes + new_bytes;
+        self.leased = self.leased - old_leased + new_leased;
+        self.budget.adjust_fixed(new_leased, old_leased);
         true
     }
 
     fn on_removed(&mut self, key: &mut K, value: &mut V) {
         let bytes = cast::widen_usize_to_u64(key.bytes() + value.bytes());
+        let leased = cast::widen_usize_to_u64(value.leased());
         self.payload -= bytes;
-        self.budget.release(bytes);
+        self.leased -= leased;
+        self.budget.adjust_fixed(0, leased);
+        self.budget.release(bytes - leased);
     }
 
     fn on_cleared(&mut self) {
-        let freed = self.payload;
+        let freed = self.payload - self.leased;
+        self.budget.adjust_fixed(0, self.leased);
         self.payload = 0;
+        self.leased = 0;
         self.budget.release(freed);
     }
 
@@ -331,7 +465,7 @@ impl<K: PoolKey, V: Resident> schnellru::Limiter<K, V> for ShardBytes<K::State> 
             if !self.take_budget(delta) {
                 return false;
             }
-            self.budget.adjust_tables(self.table, new_table);
+            self.budget.adjust_fixed(self.table, new_table);
             self.table = new_table;
         }
         true
@@ -356,7 +490,8 @@ fn insert_reserved<K: PoolKey, V: Resident, S: core::hash::BuildHasher>(
         .iter()
         .map(|(held, entry)| cast::widen_usize_to_u64(held.bytes() + entry.bytes()))
         .sum();
-    map.limiter_mut().reconcile(table, payload);
+    let leased = map.iter().map(|(_, entry)| cast::widen_usize_to_u64(entry.leased())).sum();
+    map.limiter_mut().reconcile(table, payload, leased);
     false
 }
 
@@ -399,11 +534,10 @@ pub(crate) type Shard<K, V, S> = Mutex<Map<K, V, S>>;
 /// Byte-bounded LRU shards. Eviction holds only one shard lock at a time.
 #[expect(
     clippy::field_scoped_visibility_modifiers,
-    reason = "historical node reads charge the caller under the shard lock and share its hasher"
+    reason = "historical node reads charge the caller under the shard lock"
 )]
 pub struct SharedPool<K: PoolKey, V: Resident, S> {
     pub(crate) nodes: Vec<Shard<K, V, S>>,
-    pub(crate) hasher: S,
     first_table: u64,
     budget: Arc<SharedBudget>,
 }
@@ -421,28 +555,21 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
     /// Deducts shard storage from `bytes`. The optional per-shard cap limits table
     /// growth after the first allocation, leaving room for large payloads.
     pub fn with_hasher(bytes: u64, count: usize, table_cap: Option<u64>, hasher: S) -> Self {
-        assert!(count > 0, "a cache needs at least one shard");
-        let headers = cast::widen_usize_to_u64(count.saturating_mul(size_of::<Shard<K, V, S>>()));
-        let capacity = bytes.saturating_sub(headers);
-        let budget = Arc::new(SharedBudget { capacity, table_cap, ..SharedBudget::default() });
-        let count = if bytes < headers { 0 } else { count };
-        let nodes = core::iter::repeat_with(|| {
-            Mutex::new(LruMap::with_hasher(
-                ShardBytes::new(Arc::clone(&budget), K::State::default()),
-                hasher.clone(),
-            ))
-        })
-        .take(count)
-        .collect();
-        // Reserve the first table with its payload. A refused first allocation consumes
-        // the value, whereas later growth can always evict in place.
-        let first = (0..usize::BITS)
-            .map(|shift| {
-                Map::<K, V, S>::memory_usage_for_memory_budget(1_usize.unbounded_shl(shift))
-            })
-            .find(|&size| size != 0)
-            .expect("one table fits in the address space");
-        Self { nodes, hasher, first_table: 3 * cast::widen_usize_to_u64(first), budget }
+        Self::with_account(bytes, count, table_cap, hasher, None)
+    }
+
+    /// As [`SharedPool::with_hasher`], taking what the entries and tables use from room that
+    /// `memory` holds free.
+    pub fn within(
+        memory: &Arc<Budget>,
+        bytes: u64,
+        count: usize,
+        table_cap: Option<u64>,
+        hasher: S,
+    ) -> Self {
+        let charge = memory.charge(0).expect("a budget admits an empty charge");
+        let account = Box::new(Mutex::new(Held { charge, operations: 0 }));
+        Self::with_account(bytes, count, table_cap, hasher, Some(account))
     }
 
     /// Shared accounting, excluding the fixed shard headers.
@@ -453,6 +580,17 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
     /// Total heap bytes owned by keys and values.
     pub fn payload(&self) -> u64 {
         self.nodes.iter().map(|shard| shard.lock().limiter().payload()).sum()
+    }
+
+    /// Reserves `bytes` for a value that readers may hold after its entry is evicted.
+    pub fn lease(&self, bytes: usize) -> Option<Lease> {
+        let leased = cast::widen_usize_to_u64(bytes);
+        let _operation_guard = self.budget.operation();
+        if !self.budget.try_reserve(leased) && !self.evict_for(leased) {
+            return None;
+        }
+        self.budget.adjust_fixed(0, leased);
+        Some(Lease { budget: Arc::clone(&self.budget), bytes: leased })
     }
 
     /// Returns a copy of a resident value and promotes the entry.
@@ -479,6 +617,7 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
     /// Removes an entry, returning its byte charge to the pool.
     pub fn remove(&self, index: usize, key: &K) {
         if let Some(shard) = self.nodes.get(index) {
+            let _operation_guard = self.budget.operation();
             let _ = shard.lock().remove(key);
         }
     }
@@ -493,7 +632,7 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
             index,
             |shard| {
                 let _ = shard.remove(key);
-                Some((key.bytes().saturating_add(value.bytes()), ()))
+                Some((key.bytes() + value.bytes() - value.leased(), ()))
             },
             |()| (key.clone(), value.clone()),
         );
@@ -511,6 +650,7 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
         make: G,
     ) {
         let Some(shard) = self.nodes.get(index) else { return };
+        let _operation_guard = self.budget.operation();
         let mut reserved: u64 = 0;
         for attempt in 0..=2_u8 {
             let mut state = shard.lock();
@@ -536,8 +676,40 @@ impl<K: PoolKey, V: Resident, S: core::hash::BuildHasher + Clone> SharedPool<K, 
         }
     }
 
+    fn with_account(
+        bytes: u64,
+        count: usize,
+        table_cap: Option<u64>,
+        hasher: S,
+        account: Option<Box<dyn Account>>,
+    ) -> Self {
+        assert!(count > 0, "a cache needs at least one shard");
+        let headers = cast::widen_usize_to_u64(count.saturating_mul(size_of::<Shard<K, V, S>>()));
+        let capacity = bytes.saturating_sub(headers);
+        let budget =
+            Arc::new(SharedBudget { capacity, table_cap, account, ..SharedBudget::default() });
+        let count = if bytes < headers { 0 } else { count };
+        let nodes = core::iter::repeat_n(hasher, count)
+            .map(|shard_hasher| {
+                Mutex::new(LruMap::with_hasher(
+                    ShardBytes::new(Arc::clone(&budget), K::State::default()),
+                    shard_hasher,
+                ))
+            })
+            .collect();
+        // Reserve the first table with its payload. A refused first allocation consumes
+        // the value, whereas later growth can always evict in place.
+        let first = (0..usize::BITS)
+            .map(|shift| {
+                Map::<K, V, S>::memory_usage_for_memory_budget(1_usize.unbounded_shl(shift))
+            })
+            .find(|&size| size != 0)
+            .expect("one table fits in the address space");
+        Self { nodes, first_table: 3 * cast::widen_usize_to_u64(first), budget }
+    }
+
     fn evict_for(&self, needed: u64) -> bool {
-        if needed > self.budget.max_payload() {
+        if !self.budget.attainable(needed) {
             return false;
         }
         if self.budget.try_reserve(needed) {

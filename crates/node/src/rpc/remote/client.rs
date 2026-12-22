@@ -19,6 +19,7 @@ use sc_client_api::{
 use sc_utils::mpsc::{self, TracingUnboundedSender};
 use serde_json::value::RawValue;
 use shukuzo_core::block::{Block, Header};
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::SharedPageReader;
 #[cfg(target_os = "linux")]
@@ -86,11 +87,14 @@ pub enum HeadRole {
 /// Capacity of the best-head broadcast channel driving Ethereum `newHeads` and `logs` subscriptions.
 const BEST_HEAD_ANNOUNCEMENTS: usize = 64;
 
-/// Capacity of shared Substrate head, runtime-version, and storage broadcast feeds.
-const SHARED_FEED_CAPACITY: usize = 64;
+/// Capacity of shared Substrate head and runtime-version broadcast feeds.
+pub(crate) const SHARED_FEED_CAPACITY: usize = 64;
+
+/// Blocks of storage changes a subscriber may fall behind; one block's changes reach megabytes.
+const STORAGE_FEED_CAPACITY: usize = 16;
 
 /// Maximum storage keys batched in a single `StateGetBatchRequest` initial snapshot.
-const STORAGE_BATCH_CHUNK: usize = 256;
+pub(crate) const STORAGE_BATCH_CHUNK: usize = 256;
 
 /// Initial buffer capacity for encoding a Substrate block header into JSON.
 const HEADER_JSON_CAPACITY: usize = 256;
@@ -141,6 +145,9 @@ const _: () = assert!(
     "EncodedStorageEntry stays compact inside BlockTopChanges vectors",
 );
 
+/// The JSON punctuation around one pair, `["0x","0x"]`.
+const PAIR_PUNCTUATION: usize = 11;
+
 /// All top-level storage mutations of one imported block, pre-encoded once for fan-out.
 #[derive(Debug)]
 pub(crate) struct BlockTopChanges {
@@ -150,6 +157,8 @@ pub(crate) struct BlockTopChanges {
     pub prefix_json: Box<str>,
     /// Top-level entries sorted ascending by `key`.
     pub entries: Vec<EncodedStorageEntry>,
+    #[expect(dead_code, reason = "the last reader of the changes returns their bytes on drop")]
+    pub held: Charge,
 }
 
 impl BlockTopChanges {
@@ -191,7 +200,19 @@ impl BlockTopChanges {
         Some(assemble_storage_change_set(&self.prefix_json, &matched))
     }
 
-    fn from_top(block: &H256, top: &[(Vec<u8>, Option<Vec<u8>>)]) -> Self {
+    /// The bytes `top` takes once encoded: both hex strings and their punctuation, beside the key.
+    fn encoded_bytes(top: &[(Vec<u8>, Option<Vec<u8>>)]) -> usize {
+        top.iter()
+            .map(|(key, value)| {
+                size_of::<EncodedStorageEntry>()
+                    + PAIR_PUNCTUATION
+                    + 3 * key.len()
+                    + 2 * value.as_ref().map(Vec::len).unwrap_or(0)
+            })
+            .sum()
+    }
+
+    fn from_top(block: &H256, top: &[(Vec<u8>, Option<Vec<u8>>)], held: Charge) -> Self {
         let mut entries: Vec<EncodedStorageEntry> = top
             .iter()
             .map(|(key, value)| EncodedStorageEntry {
@@ -200,12 +221,60 @@ impl BlockTopChanges {
             })
             .collect();
         entries.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-        Self { block: *block, prefix_json: encode_storage_prefix(block).into_boxed_str(), entries }
+        Self {
+            block: *block,
+            prefix_json: encode_storage_prefix(block).into_boxed_str(),
+            entries,
+            held,
+        }
     }
 
-    fn encode_all(&self) -> Arc<RawValue> {
+    /// The bytes [`Self::encode_all`] writes: the prefix, the separated pairs and `]}`.
+    fn json_bytes(&self) -> usize {
+        let pairs: usize = self.entries.iter().map(|entry| entry.pair_json.len() + 1).sum();
+        self.prefix_json.len() + pairs + 1
+    }
+
+    fn encode_all(&self) -> Box<RawValue> {
         let pairs: Vec<&str> = self.entries.iter().map(|entry| entry.pair_json.as_ref()).collect();
-        Arc::<RawValue>::from(assemble_storage_change_set(&self.prefix_json, &pairs))
+        assemble_storage_change_set(&self.prefix_json, &pairs)
+    }
+}
+
+/// Raw initial snapshot values and exact encoded JSON byte length for `state_subscribeStorage`,
+/// encoded only after notification budget admission succeeds; field order drops raw buffers before
+/// releasing their budget charge.
+pub(crate) struct StorageSnapshot {
+    block: H256,
+    unique: Vec<(Vec<u8>, Option<bytes::Bytes>)>,
+    requested_order: Vec<usize>,
+    encoded_len: usize,
+    #[expect(dead_code, reason = "raw snapshot bytes stay charged until the buffers drop")]
+    held: Charge,
+}
+
+impl StorageSnapshot {
+    pub(crate) const fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
+
+    /// Encodes the snapshot directly into one exact-capacity `StorageChangeSet` JSON value.
+    pub(crate) fn encode(&self) -> Box<RawValue> {
+        let mut output = Vec::with_capacity(self.encoded_len);
+        output.extend_from_slice(br#"{"block":"0x"#);
+        crate::rpc::answer::hex(&mut output, self.block.as_bytes());
+        output.extend_from_slice(br#"","changes":["#);
+        for (position, &index) in self.requested_order.iter().enumerate() {
+            if position > 0 {
+                output.push(b',');
+            }
+            let (key, value) =
+                self.unique.get(index).expect("deduplicated index points to a fetched entry");
+            write_storage_pair(key, value.as_deref(), &mut output);
+        }
+        output.extend_from_slice(b"]}");
+        let json = String::from_utf8(output).expect("storage snapshot is ASCII JSON");
+        RawValue::from_string(json).expect("assembled storage snapshot is valid JSON")
     }
 }
 
@@ -214,6 +283,8 @@ impl BlockTopChanges {
 pub(crate) enum StorageSnapshotError {
     /// Boundary IPC or backend read failed.
     Boundary(BoundaryError),
+    /// Serving root budget refused raw snapshot bytes.
+    Busy,
     /// Encoded snapshot would exceed the caller's configured response byte limit.
     Exceeded { maximum: usize },
 }
@@ -263,13 +334,28 @@ impl<T: Clone, C: Default> TrackedFeed<T, C> {
     }
 }
 
+/// Pre-encoded wildcard storage notification paired with its root budget charge; field order frees
+/// the JSON before returning its bytes to the budget.
+#[derive(Debug)]
+pub(crate) struct ChargedRaw {
+    json: Box<RawValue>,
+    #[expect(dead_code, reason = "the last reader of the notification returns its bytes on drop")]
+    held: Charge,
+}
+
+impl ChargedRaw {
+    pub(crate) fn as_raw(&self) -> &RawValue {
+        &self.json
+    }
+}
+
 struct SharedFeeds {
     best_heads: broadcast::Sender<(u32, H256)>,
     new_heads: TrackedFeed<EncodedHeader, Option<EncodedHeader>>,
     all_heads: broadcast::Sender<EncodedHeader>,
     finalized_heads: TrackedFeed<EncodedHeader, Option<EncodedHeader>>,
     runtime_version: TrackedFeed<RuntimeVersionUpdate, Option<CachedRuntimeVersion>>,
-    storage_wildcard: broadcast::Sender<Arc<RawValue>>,
+    storage_wildcard: broadcast::Sender<Arc<ChargedRaw>>,
     storage_filtered: TrackedFeed<Arc<BlockTopChanges>, ()>,
 }
 
@@ -277,7 +363,7 @@ impl SharedFeeds {
     fn with_capacity(capacity: usize) -> Self {
         let (best_heads, _) = broadcast::channel(BEST_HEAD_ANNOUNCEMENTS);
         let (all_heads, _) = broadcast::channel(capacity);
-        let (storage_wildcard, _) = broadcast::channel(capacity);
+        let (storage_wildcard, _) = broadcast::channel(STORAGE_FEED_CAPACITY);
         Self {
             best_heads,
             new_heads: TrackedFeed::with_capacity(capacity),
@@ -285,7 +371,7 @@ impl SharedFeeds {
             finalized_heads: TrackedFeed::with_capacity(capacity),
             runtime_version: TrackedFeed::with_capacity(capacity),
             storage_wildcard,
-            storage_filtered: TrackedFeed::with_capacity(capacity),
+            storage_filtered: TrackedFeed::with_capacity(STORAGE_FEED_CAPACITY),
         }
     }
 
@@ -320,6 +406,12 @@ impl SharedFeeds {
 
     fn has_storage_subscribers(&self) -> bool {
         self.storage_wildcard.receiver_count() > 0 || self.storage_filtered.has_subscribers()
+    }
+
+    /// Ends every storage subscription, as falling behind the feed does.
+    fn close_storage(&mut self) {
+        self.storage_wildcard = broadcast::channel(STORAGE_FEED_CAPACITY).0;
+        self.storage_filtered.tx = broadcast::channel(STORAGE_FEED_CAPACITY).0;
     }
 
     fn advance_best_anchors(&mut self, hash: &H256) {
@@ -376,21 +468,25 @@ fn encode_storage_prefix(block: &H256) -> String {
     String::from_utf8(output).expect("storage prefix is ASCII")
 }
 
-fn encode_storage_pair(key: &[u8], value: Option<&[u8]>) -> String {
-    let value_len = value.map(|bytes| bytes.len().saturating_mul(2).saturating_add(4)).unwrap_or(4);
-    let mut output = Vec::with_capacity(key.len().saturating_mul(2).saturating_add(value_len) + 8);
+fn write_storage_pair(key: &[u8], value: Option<&[u8]>, output: &mut Vec<u8>) {
     output.extend_from_slice(br#"["0x"#);
-    crate::rpc::answer::hex(&mut output, key);
+    crate::rpc::answer::hex(output, key);
     output.extend_from_slice(br#"","#);
     match value {
         Some(bytes) => {
             output.extend_from_slice(br#""0x"#);
-            crate::rpc::answer::hex(&mut output, bytes);
+            crate::rpc::answer::hex(output, bytes);
             output.push(b'"');
         }
         None => output.extend_from_slice(b"null"),
     }
     output.push(b']');
+}
+
+fn encode_storage_pair(key: &[u8], value: Option<&[u8]>) -> String {
+    let value_len = value.map(|bytes| bytes.len().saturating_mul(2).saturating_add(4)).unwrap_or(4);
+    let mut output = Vec::with_capacity(key.len().saturating_mul(2).saturating_add(value_len) + 8);
+    write_storage_pair(key, value, &mut output);
     String::from_utf8(output).expect("storage pair is ASCII")
 }
 
@@ -629,7 +725,7 @@ impl RemoteClient {
     }
 
     /// Subscribes to pre-encoded wildcard top-level storage change notifications.
-    pub(crate) fn subscribe_storage_wildcard(&self) -> broadcast::Receiver<Arc<RawValue>> {
+    pub(crate) fn subscribe_storage_wildcard(&self) -> broadcast::Receiver<Arc<ChargedRaw>> {
         self.feeds.lock().storage_wildcard.subscribe()
     }
 
@@ -644,20 +740,35 @@ impl RemoteClient {
     }
 
     /// Reads an ordered initial snapshot of top-level storage keys at `block` through the shared
-    /// serving cache and batched boundary reads, deduplicating repeated keys and bounding encoded
-    /// output strictly within `limit`.
+    /// serving cache and batched boundary reads, deduplicating repeated keys and checking the exact
+    /// encoded byte length against `limit` without allocating the JSON string yet.
     pub(crate) fn read_storage_snapshot(
         &self,
         block: &H256,
         keys: &[StorageKey],
         limit: ResponseLimit,
-    ) -> Result<Box<RawValue>, StorageSnapshotError> {
-        let prefix = encode_storage_prefix(block);
-        let dedup = deduplicate_storage_keys(keys, prefix.len().saturating_add(2), limit)?;
-        let mut encoder = SnapshotEncoder {
+        root: Option<&Arc<Budget>>,
+    ) -> Result<StorageSnapshot, StorageSnapshotError> {
+        let prefix_len = br#"{"block":"0x"#.len()
+            + 2 * H256::len_bytes()
+            + br#"","changes":["#.len()
+            + b"]}".len();
+        let dedup = deduplicate_storage_keys(keys, prefix_len, limit)?;
+        let mut held = match root {
+            Some(budget) => budget.try_charge(0).map_err(|_error| StorageSnapshotError::Busy)?,
+            None => Charge::default(),
+        };
+        let table_bytes = dedup
+            .unique_keys
+            .len()
+            .saturating_mul(size_of::<(Vec<u8>, Option<bytes::Bytes>)>())
+            .saturating_add(dedup.requested_order.capacity().saturating_mul(size_of::<usize>()));
+        held.grow(table_bytes).map_err(|_error| StorageSnapshotError::Busy)?;
+        let mut collector = SnapshotCollector {
             limit,
             projected: dedup.min_bytes,
-            unique_pairs: Vec::with_capacity(dedup.unique_keys.len()),
+            unique: Vec::with_capacity(dedup.unique_keys.len()),
+            held,
         };
         let (key_chunks, key_rem) = dedup.unique_keys.as_chunks::<STORAGE_BATCH_CHUNK>();
         let (count_chunks, count_rem) = dedup.occurrences.as_chunks::<STORAGE_BATCH_CHUNK>();
@@ -675,24 +786,15 @@ impl RemoteClient {
                 .backend
                 .storage_batch_sync(block, None, &batch_keys, &|| false)?
                 .expect("uncancellable storage batch always returns values");
-            encoder.append_chunk(chunk, counts, batch)?;
+            collector.append_chunk(chunk, counts, batch)?;
         }
-        let refs: Vec<&str> = dedup
-            .requested_order
-            .into_iter()
-            .map(|index| {
-                encoder
-                    .unique_pairs
-                    .get(index)
-                    .map(String::as_str)
-                    .expect("deduplicated index points to a fetched storage pair")
-            })
-            .collect();
-        let assembled = assemble_storage_change_set(&prefix, &refs);
-        if !limit.fits(assembled.get().len()) {
-            return Err(StorageSnapshotError::Exceeded { maximum: limit.maximum() });
-        }
-        Ok(assembled)
+        Ok(StorageSnapshot {
+            block: *block,
+            unique: collector.unique,
+            requested_order: dedup.requested_order,
+            encoded_len: collector.projected,
+            held: collector.held,
+        })
     }
 
     /// Returns a reference to the read-only remote backend.
@@ -1225,17 +1327,17 @@ impl RemoteClient {
             return;
         }
         let mut batch: Option<Arc<BlockTopChanges>> = None;
-        let mut wildcard_json: Option<Arc<RawValue>> = None;
-        // Bound: runs at most three iterations (each miss builds `batch` and/or `wildcard_json`).
+        let mut wildcard: Option<Arc<ChargedRaw>> = None;
+        // Bound: runs at most three iterations, each miss building `batch` or `wildcard`.
         loop {
             let mut feeds = self.feeds.lock();
             let want_wildcard = feeds.storage_wildcard.receiver_count() > 0;
             let want_filtered = feeds.storage_filtered.has_subscribers();
             let need_batch = (want_wildcard || want_filtered) && batch.is_none();
-            let need_wildcard = want_wildcard && wildcard_json.is_none();
+            let need_wildcard = want_wildcard && wildcard.is_none();
             if !need_batch && !need_wildcard {
-                if want_wildcard && let Some(json) = wildcard_json {
-                    broadcast_send(&feeds.storage_wildcard, json);
+                if want_wildcard && let Some(charged) = wildcard {
+                    broadcast_send(&feeds.storage_wildcard, charged);
                 }
                 if want_filtered && let Some(encoded) = batch {
                     feeds.storage_filtered.send(encoded);
@@ -1246,11 +1348,23 @@ impl RemoteClient {
                 return;
             }
             drop(feeds);
-            if need_batch {
-                batch = Some(Arc::new(BlockTopChanges::from_top(block, top)));
-            }
-            if need_wildcard && let Some(encoded) = batch.as_ref() {
-                wildcard_json = Some(encoded.encode_all());
+            let bytes = match &batch {
+                Some(encoded) => encoded.json_bytes(),
+                None => BlockTopChanges::encoded_bytes(top),
+            };
+            let Ok(held) = self.backend.memory().charge(bytes) else {
+                let mut closing = self.feeds.lock();
+                closing.close_storage();
+                if head_role == HeadRole::NewBest {
+                    closing.storage_filtered.last_delivered = Some(*block);
+                }
+                return;
+            };
+            match &batch {
+                Some(encoded) => {
+                    wildcard = Some(Arc::new(ChargedRaw { json: encoded.encode_all(), held }));
+                }
+                None => batch = Some(Arc::new(BlockTopChanges::from_top(block, top, held))),
             }
         }
     }
@@ -1276,13 +1390,14 @@ struct DeduplicatedKeys<'keys> {
     min_bytes: usize,
 }
 
-struct SnapshotEncoder {
+struct SnapshotCollector {
     limit: ResponseLimit,
     projected: usize,
-    unique_pairs: Vec<String>,
+    unique: Vec<(Vec<u8>, Option<bytes::Bytes>)>,
+    held: Charge,
 }
 
-impl SnapshotEncoder {
+impl SnapshotCollector {
     fn append_chunk(
         &mut self,
         chunk: &[&[u8]],
@@ -1303,7 +1418,10 @@ impl SnapshotEncoder {
                     return Err(StorageSnapshotError::Exceeded { maximum: self.limit.maximum() });
                 }
             }
-            self.unique_pairs.push(encode_storage_pair(key, value.as_deref()));
+            let raw_bytes =
+                key.len().saturating_add(value.as_ref().map(bytes::Bytes::len).unwrap_or(0));
+            self.held.grow(raw_bytes).map_err(|_error| StorageSnapshotError::Busy)?;
+            self.unique.push((Vec::from(*key), value));
         }
         Ok(())
     }
@@ -1852,7 +1970,7 @@ mod tests {
             (b"alpha".to_vec(), Some(vec![0x01, 0xAB, 0xFF])),
             (b"mid".to_vec(), Some(Vec::new())),
         ];
-        let batch = BlockTopChanges::from_top(&block, &top);
+        let batch = BlockTopChanges::from_top(&block, &top, Charge::default());
 
         let expected_all = StorageChangeSet {
             block,
@@ -1863,6 +1981,7 @@ mod tests {
             ],
         };
         assert_eq!(batch.encode_all().get(), serde_json::to_string(&expected_all).unwrap());
+        assert_eq!(batch.encode_all().get().len(), batch.json_bytes());
 
         let filtered = batch.encode_filtered(&[b"alpha".to_vec(), b"zeta".to_vec()]).unwrap();
         let expected_filtered = StorageChangeSet {
@@ -1877,5 +1996,37 @@ mod tests {
 
         let snapshot = encode_storage_change_set(&block, &expected_filtered.changes);
         assert_eq!(snapshot.get(), serde_json::to_string(&expected_filtered).unwrap());
+    }
+
+    #[test]
+    fn storage_subscriptions_end_when_no_room_is_spare() {
+        let memory = Arc::new(Budget::try_new(1 << 20).unwrap());
+        let (client, _pool) = RemoteClient::point_client_within(&memory);
+        let mut wildcard = client.subscribe_storage_wildcard();
+        let (_, mut filtered) = client.subscribe_storage_filtered();
+        let block = H256::repeat_byte(1);
+        let top = [(b"key".to_vec(), Some(vec![7; 1 << 10]))];
+        client.broadcast_storage_changes(&block, &top, HeadRole::NewBest);
+        let json = wildcard.try_recv().unwrap();
+        let _ = filtered.try_recv().unwrap();
+        let spare = memory.remaining();
+        drop(json);
+        assert_eq!(
+            memory.remaining(),
+            spare + BlockTopChanges::from_top(&block, &top, Charge::default()).json_bytes()
+        );
+        client.broadcast_storage_changes(&H256::repeat_byte(2), &top, HeadRole::NewBest);
+        assert_eq!(memory.remaining(), spare - BlockTopChanges::encoded_bytes(&top));
+        let _ = (wildcard.try_recv().unwrap(), filtered.try_recv().unwrap());
+
+        // Room for the batch and none for the notification written from it.
+        let batch = BlockTopChanges::encoded_bytes(&top);
+        let _other = memory.charge(memory.remaining() - batch).unwrap();
+        let last = H256::repeat_byte(3);
+        client.broadcast_storage_changes(&last, &top, HeadRole::NewBest);
+        assert_eq!(wildcard.try_recv().unwrap_err(), broadcast::error::TryRecvError::Closed);
+        assert!(matches!(filtered.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
+        assert_eq!(client.storage_snapshot_head(), last);
+        assert_eq!(memory.remaining(), batch);
     }
 }

@@ -406,11 +406,12 @@ fn proven_code_identities_are_charged_before_the_fold() {
         let calls = Arc::new(AtomicUsize::new(usize::MAX));
         let observed = Arc::clone(&calls);
         let admitted = Arc::new(
-            shukuzo_core::memory::Budget::with_reservation(slots - 1, move |bytes| {
-                if bytes == slots {
-                    observed.store(crate::tests::calls(), Ordering::Relaxed);
+            shukuzo_core::memory::Budget::with_reservation(usize::MAX, move |bytes| {
+                if bytes < slots {
+                    return Ok(());
                 }
-                Ok(())
+                observed.store(crate::tests::calls(), Ordering::Relaxed);
+                Err(shukuzo_core::memory::MemoryError::Exhausted)
             })
             .unwrap(),
         );

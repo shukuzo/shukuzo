@@ -3830,6 +3830,12 @@ impl Store {
         &self.core.pruning
     }
 
+    /// Number of kept store range files currently pinned open.
+    #[must_use]
+    pub fn open_file_count(&self) -> usize {
+        self.core.shared.pins.lock().len()
+    }
+
     /// The chain inputs the store was opened with.
     pub fn chain(&self) -> &Arc<Chain> {
         &self.chain

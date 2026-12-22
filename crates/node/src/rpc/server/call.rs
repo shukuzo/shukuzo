@@ -4,25 +4,31 @@
 //! `src/middleware/rpc/layer/rpc_service.rs:82-149`).
 
 use core::cell::{Cell, RefCell};
+use core::hash::BuildHasherDefault;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::hash::DefaultHasher;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use jsonrpsee::Extensions;
 use jsonrpsee::core::server::{
-    BoundedSubscriptions, ConnectionId, MethodCallback, MethodResponse, MethodSink, Methods,
-    ResponsePayload, SubscriptionMethod, SubscriptionState,
+    ConnectionId, MethodCallback, MethodResponse, MethodSink, Methods, SubscriptionMethod,
+    SubscriptionState,
 };
 use jsonrpsee::core::traits::IdProvider;
 use jsonrpsee::types::error::{self, ErrorCode};
 use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, Params};
+use parking_lot::Mutex;
 use sc_service::config::RpcBatchRequestConfig;
 use shukuzo_core::memory::{Budget, Charge};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serialization, Writer};
 use crate::rpc::point::{PointStart, Prepared};
+use crate::rpc::server::connection::Chunk;
 use crate::rpc::server::envelope::{self, CallKind, Envelope};
 use crate::rpc::server::metrics::{self, Limit, Limiter, Metrics, Outcome};
 use crate::rpc::server::{CachedPoint, Entry};
@@ -31,17 +37,384 @@ use crate::rpc::{RpcError, concurrency};
 /// The bytes jsonrpsee reads to tell a single call from a batch (`http_helpers.rs:155-170`).
 const SHAPE_BYTES: usize = 128;
 
-/// A request body or a point read already parsed by the inline caller.
+/// Minimum retained capacity before shrinking per-connection reply tracking maps.
+const MIN_MAP_CAPACITY: usize = 16;
+
+/// Fixed JSON punctuation of a `jsonrpsee` `SubscriptionResponse` envelope:
+/// `{"jsonrpc":"2.0","method":"","params":{"subscription":,"result":}}`.
+const NOTIFICATION_ENVELOPE_BYTES: usize =
+    br#"{"jsonrpc":"2.0","method":"","params":{"subscription":,"result":}}"#.len();
+
+/// Maximum retained slack in a notification's `Vec<u8>` buffer before `poll_message` shrinks it.
+const NOTIFICATION_SLACK_BYTES: usize = 64;
+
+/// Whether a subscription method pre-admits every notification through `NotificationGate`.
+#[derive(Clone, Copy)]
+enum Delivery {
+    Gated,
+    Ungated,
+}
+
+fn subscription_delivery(name: &str) -> Delivery {
+    if matches!(
+        name,
+        "chain_subscribeNewHeads"
+            | "chain_subscribeNewHead"
+            | "subscribe_newHead"
+            | "chain_subscribeAllHeads"
+            | "chain_subscribeFinalizedHeads"
+            | "chain_subscribeFinalisedHeads"
+            | "state_subscribeRuntimeVersion"
+            | "chain_subscribeRuntimeVersion"
+            | "state_subscribeStorage"
+            | "eth_subscribe"
+    ) {
+        Delivery::Gated
+    } else {
+        Delivery::Ungated
+    }
+}
+
+/// Exact UTF-8 wire length of `SubscriptionMessage::new(method, sub_id, &raw)`.
+pub(crate) fn notification_wire_len(
+    method: &str,
+    sub_id: &jsonrpsee::types::SubscriptionId<'_>,
+    result_len: usize,
+) -> usize {
+    let id_len = match sub_id {
+        jsonrpsee::types::SubscriptionId::Num(number) => {
+            usize::try_from(number.checked_ilog10().unwrap_or(0) + 1)
+                .expect("u64 decimal digit count fits usize")
+        }
+        jsonrpsee::types::SubscriptionId::Str(text) => match crate::rpc::answer::length(text) {
+            Ok(len) => len,
+            Err(_) => text.len().saturating_add(2),
+        },
+    };
+    NOTIFICATION_ENVELOPE_BYTES
+        .saturating_add(method.len())
+        .saturating_add(id_len)
+        .saturating_add(result_len)
+}
+
+/// Initial `Vec` capacity allocated by `serde_json::to_string`.
+const SERDE_INITIAL_CAPACITY: usize = 128;
+
+/// Upper bound on heap + metadata bytes charged for one queued notification of `wire_len` bytes.
+///
+/// `serde_json::to_string` starts at `SERDE_INITIAL_CAPACITY` bytes and doubles on growth, so a
+/// queued `String` can retain up to `2 * wire_len` bytes of mapped capacity until `poll_message`
+/// dequeues and trims it.
+pub(crate) const fn notification_charge_bytes(wire_len: usize) -> usize {
+    let doubled = wire_len.saturating_mul(2);
+    let capacity = if doubled < SERDE_INITIAL_CAPACITY { SERDE_INITIAL_CAPACITY } else { doubled };
+    capacity.saturating_add(Chunk::charged_metadata())
+}
+
+struct NotificationLedger {
+    charge: Charge,
+    gated: usize,
+    closed: bool,
+    stalled: bool,
+    stalled_waker: Option<Waker>,
+}
+
+impl NotificationLedger {
+    fn exceeds_per_conn(&self, bytes: usize) -> bool {
+        let current = self.charge.bytes();
+        current > 0
+            && current.saturating_add(bytes) > crate::rpc::server::PER_CONN_NOTIFICATION_BYTES
+    }
+
+    fn reset(&mut self) {
+        self.closed = true;
+        self.gated = 0;
+        let queued = self.charge.bytes();
+        if queued > 0 {
+            self.charge.shrink(queued);
+        }
+    }
+}
+
+/// Outcome of waiting for per-connection and root notification budget room.
+pub(crate) enum AdmitOutcome<'gate> {
+    Admitted(NotificationPermit<'gate>),
+    Closed,
+    TimedOut,
+}
+
+enum Step<'gate> {
+    Admitted(NotificationPermit<'gate>),
+    Closed,
+    WaitLedger,
+    WaitRoot { own: usize },
+}
+
+/// Byte budget gate for one WebSocket connection's outbound subscription notifications, backed by
+/// the serving process's root `Budget`.
+pub(crate) struct NotificationGate {
+    root: Arc<Budget>,
+    ledger: Mutex<NotificationLedger>,
+    drained: Notify,
+}
+
+/// Reserved notification bytes held until the notification enters `MethodSink`.
+#[clippy::has_significant_drop]
+pub(crate) struct NotificationPermit<'gate> {
+    gate: &'gate NotificationGate,
+    bytes: usize,
+}
+
+impl NotificationGate {
+    pub(crate) fn new(root: Arc<Budget>) -> Self {
+        let charge = root.try_charge(0).expect("a zero-byte charge never fails");
+        Self {
+            root,
+            ledger: Mutex::new(NotificationLedger {
+                charge,
+                gated: 0,
+                closed: false,
+                stalled: false,
+                stalled_waker: None,
+            }),
+            drained: Notify::new(),
+        }
+    }
+
+    pub(crate) const fn root(&self) -> &Arc<Budget> {
+        &self.root
+    }
+
+    pub(crate) fn poll_stalled(&self, context: &Context<'_>) -> Poll<()> {
+        let mut ledger = self.ledger.lock();
+        if ledger.stalled {
+            return Poll::Ready(());
+        }
+        let replace =
+            ledger.stalled_waker.as_ref().is_none_or(|waiting| !waiting.will_wake(context.waker()));
+        if replace {
+            ledger.stalled_waker = Some(context.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// Admits `bytes` for one queued notification on this connection, waiting up to `timeout` for
+    /// either the connection's ledger to drain or `root` to have room.
+    pub(crate) async fn admit(&self, bytes: usize, timeout: Duration) -> AdmitOutcome<'_> {
+        if let Step::Admitted(permit) = self.try_step(bytes) {
+            return AdmitOutcome::Admitted(permit);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Bound: exits once admitted, closed, or `deadline` elapses.
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            match self.try_step(bytes) {
+                Step::Admitted(permit) => return AdmitOutcome::Admitted(permit),
+                Step::Closed => return AdmitOutcome::Closed,
+                Step::WaitLedger => {
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        return AdmitOutcome::TimedOut;
+                    }
+                }
+                Step::WaitRoot { own } => {
+                    if let Some(outcome) =
+                        self.wait_root_charge(own, bytes, deadline, notified).await
+                    {
+                        return outcome;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Transfers `actual` bytes of charge from the queued notification account into an outbound
+    /// `Output` chunk, releasing any excess back to `root` and clearing residual credit when the
+    /// last gated notification drains.
+    pub(crate) fn take_or_wait(&self, actual: usize, expected: usize) -> Taken {
+        let mut ledger = self.ledger.lock();
+        let current = ledger.charge.bytes();
+        let from_queue = current.min(actual);
+        let taken = ledger.charge.split(from_queue);
+        ledger.gated = ledger.gated.saturating_sub(1);
+        let excess = if ledger.gated == 0 {
+            ledger.charge.bytes()
+        } else {
+            expected.saturating_sub(actual).min(ledger.charge.bytes())
+        };
+        if excess > 0 {
+            ledger.charge.shrink(excess);
+        }
+        drop(ledger);
+        if from_queue > 0 || excess > 0 {
+            self.drained.notify_waiters();
+        }
+        let shortfall = actual - from_queue;
+        if shortfall == 0 {
+            return Taken::Ready(taken);
+        }
+        take_from_root(&self.root, current, shortfall, Some(taken))
+    }
+
+    /// Closes the gate and returns all queued notification credit immediately to `root`.
+    pub(crate) fn close(&self) {
+        self.ledger.lock().reset();
+        self.drained.notify_waiters();
+    }
+
+    /// Closes the gate and signals the owning WebSocket connection to close as stalled.
+    pub(crate) fn fail_connection(&self) {
+        let waker = {
+            let mut ledger = self.ledger.lock();
+            ledger.reset();
+            ledger.stalled = true;
+            ledger.stalled_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        self.drained.notify_waiters();
+    }
+
+    fn try_step(&self, bytes: usize) -> Step<'_> {
+        let mut ledger = self.ledger.lock();
+        if ledger.closed {
+            return Step::Closed;
+        }
+        if ledger.exceeds_per_conn(bytes) {
+            return Step::WaitLedger;
+        }
+        let current = ledger.charge.bytes();
+        if ledger.charge.try_grow(bytes).is_ok() {
+            ledger.gated += 1;
+            return Step::Admitted(NotificationPermit { gate: self, bytes });
+        }
+        Step::WaitRoot { own: current }
+    }
+
+    async fn wait_root_charge(
+        &self,
+        own: usize,
+        bytes: usize,
+        deadline: tokio::time::Instant,
+        notified: Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) -> Option<AdmitOutcome<'_>> {
+        let waited = tokio::select! {
+            biased;
+            () = notified => return None,
+            waited = tokio::time::timeout_at(deadline, self.root.charge_wait_for(own, bytes)) => {
+                waited
+            }
+        };
+        let Ok(Ok(added)) = waited else { return Some(AdmitOutcome::TimedOut) };
+        let mut ledger = self.ledger.lock();
+        if ledger.closed {
+            return Some(AdmitOutcome::Closed);
+        }
+        if ledger.exceeds_per_conn(bytes) {
+            drop((ledger, added));
+            return None;
+        }
+        ledger.charge.absorb(added);
+        ledger.gated += 1;
+        Some(AdmitOutcome::Admitted(NotificationPermit { gate: self, bytes }))
+    }
+
+    fn trim(&self, bytes: usize) {
+        let mut ledger = self.ledger.lock();
+        let drop_bytes = ledger.charge.bytes().min(bytes);
+        if drop_bytes > 0 {
+            ledger.charge.shrink(drop_bytes);
+        }
+        drop(ledger);
+        if drop_bytes > 0 {
+            self.drained.notify_waiters();
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut ledger = self.ledger.lock();
+        ledger.gated = ledger.gated.saturating_sub(1);
+        let drop_bytes = if ledger.gated == 0 {
+            ledger.charge.bytes()
+        } else {
+            ledger.charge.bytes().min(bytes)
+        };
+        if drop_bytes > 0 {
+            ledger.charge.shrink(drop_bytes);
+        }
+        drop(ledger);
+        if drop_bytes > 0 {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
+impl NotificationPermit<'_> {
+    pub(crate) fn trim(&mut self, bytes: usize) {
+        let drop_bytes = self.bytes.min(bytes);
+        if drop_bytes > 0 {
+            self.bytes -= drop_bytes;
+            self.gate.trim(drop_bytes);
+        }
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for NotificationPermit<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.gate.release(self.bytes);
+        }
+    }
+}
+
+fn take_from_root(root: &Arc<Budget>, own: usize, bytes: usize, taken: Option<Charge>) -> Taken {
+    match root.try_charge_for(own, bytes) {
+        Ok(added) => Taken::Ready(match taken {
+            Some(mut base) => {
+                base.absorb(added);
+                base
+            }
+            None => added,
+        }),
+        Err(_) if root.has_grower() => {
+            let taken = match taken {
+                Some(base) => base,
+                None => root.try_charge(0).expect("a zero-byte charge never fails"),
+            };
+            let root = Arc::clone(root);
+            Taken::Wait {
+                taken,
+                wait: Box::pin(async move { root.charge_async_for(own, bytes).await }),
+            }
+        }
+        Err(_) => Taken::Exhausted,
+    }
+}
+
+/// A request body, parsed point read, or finished inline answer awaiting async admission.
 pub(crate) enum Shape {
     Single,
     Batch,
-    Pending { id: Id<'static>, point: Box<PendingPoint> },
+    Pending {
+        id: Id<'static>,
+        point: Box<PendingPoint>,
+    },
+    Returned {
+        name: &'static str,
+        started: Option<std::time::Instant>,
+        answer: Box<crate::rpc::answer::PendingAnswer>,
+    },
 }
 
 pub(crate) struct PendingPoint {
     name: &'static str,
     read: Prepared,
-    output: Vec<u8>,
 }
 
 const _: () = assert!(size_of::<PendingPoint>() <= 128, "a deferred point read stays compact");
@@ -71,6 +444,7 @@ pub(crate) enum Reply {
     Native(Answer),
     Subscription { bytes: bytes::Bytes, success: bool },
     Batch(bytes::Bytes),
+    Refusal(Chunk),
 }
 
 impl Reply {
@@ -79,6 +453,7 @@ impl Reply {
             Self::Call(answer) => bytes::Bytes::from(answer.into_result().into_bytes()),
             Self::Native(answer) => answer.into_bytes(),
             Self::Batch(answers) | Self::Subscription { bytes: answers, success: _ } => answers,
+            Self::Refusal(chunk) => bytes::Bytes::copy_from_slice(chunk.as_slice()),
         }
     }
 
@@ -92,6 +467,7 @@ impl Reply {
             Self::Native(answer) => answer.is_success(),
             Self::Batch(_) => true,
             Self::Subscription { success, bytes: _ } => *success,
+            Self::Refusal(_) => false,
         }
     }
 }
@@ -107,16 +483,36 @@ async fn refuse(
 /// Why a subscription message is not delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageError {
+    /// The serving root budget refused outbound notification bytes.
+    BudgetExhausted,
     /// The message is longer than the connection's response limit.
     TooLarge,
 }
 
 /// The subscription state of a WebSocket connection; an HTTP connection has none.
+#[clippy::has_significant_drop]
 pub(crate) struct Subscriptions {
-    bounded: BoundedSubscriptions,
+    local: Arc<Semaphore>,
+    max_per_conn: u32,
+    global: Arc<Semaphore>,
+    max_global: u32,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the connection's one task reconciles global permits against its local semaphore"
+    )]
+    global_held: RefCell<Vec<OwnedSemaphorePermit>>,
     ids: Arc<dyn IdProvider>,
     /// `--rpc-message-buffer-capacity-per-connection`.
     capacity: usize,
+    max_response: usize,
+    root: Arc<Budget>,
+    /// Allocated lazily on the first subscription so idle WebSocket connections neither allocate a
+    /// gate nor touch the root budget.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the connection's one task initializes the gate through `&self`, never across an await"
+    )]
+    notifications: RefCell<Option<Arc<NotificationGate>>>,
     /// The sink and the receiver the connection drains, made by its first subscription: a
     /// channel's first block is most of an idle connection's bytes.
     #[expect(
@@ -130,14 +526,52 @@ pub(crate) struct Subscriptions {
         reason = "the connection's one task takes and sets the waker through `&self`"
     )]
     waiting: Cell<Option<Waker>>,
+    /// The connection's task while it waits for the lazy gate to be created so it can watch stalls.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the connection's one task takes and sets the stall waker through `&self`"
+    )]
+    stalled_waiting: Cell<Option<Waker>>,
+}
+
+type ChargeFuture =
+    Pin<Box<dyn Future<Output = Result<Charge, shukuzo_core::memory::MemoryError>>>>;
+
+struct PendingChunk {
+    raw: Vec<u8>,
+    taken: Charge,
+    wait: ChargeFuture,
+}
+
+pub(crate) enum Taken {
+    Ready(Charge),
+    Wait { taken: Charge, wait: ChargeFuture },
+    Exhausted,
+}
+
+struct Pipe {
+    sink: MethodSink,
+    receiver: mpsc::Receiver<String>,
+}
+
+impl Pipe {
+    fn new(capacity: usize, max_response: usize) -> Self {
+        let (sender, receiver) = mpsc::channel(capacity);
+        let max_size = u32::try_from(max_response).unwrap_or(u32::MAX);
+        Self { sink: MethodSink::new_with_limit(sender, max_size), receiver }
+    }
 }
 
 struct Channel {
-    sink: MethodSink,
-    receiver: mpsc::Receiver<String>,
+    gated: Option<Pipe>,
+    ungated: Option<Pipe>,
+    prefer_gated: bool,
     // reason: a dequeued SDK clone must drop before the reservation that covers it.
-    pending: Option<String>,
-    replies: Vec<(Option<bytes::Bytes>, Serialization)>,
+    pending: Option<(String, Delivery)>,
+    pending_chunk: Option<PendingChunk>,
+    in_flight: HashMap<usize, Serialization, BuildHasherDefault<DefaultHasher>>,
+    ready_replies:
+        HashMap<bytes::Bytes, VecDeque<Serialization>, BuildHasherDefault<DefaultHasher>>,
 }
 
 impl Subscriptions {
@@ -146,19 +580,64 @@ impl Subscriptions {
         reason = "builds the cells of the fields above, which hold their reasons"
     )]
     pub(crate) fn new(
-        bounded: BoundedSubscriptions,
+        max_per_conn: u32,
+        global: Arc<Semaphore>,
+        max_global: u32,
         ids: Arc<dyn IdProvider>,
         capacity: usize,
+        max_response: usize,
+        root: Arc<Budget>,
     ) -> Self {
-        Self { bounded, ids, capacity, channel: RefCell::new(None), waiting: Cell::new(None) }
+        let local_permits = usize::try_from(max_per_conn).expect("per-conn sub limit fits usize");
+        Self {
+            local: Arc::new(Semaphore::new(local_permits)),
+            max_per_conn,
+            global,
+            max_global,
+            global_held: RefCell::new(Vec::new()),
+            ids,
+            capacity,
+            max_response,
+            root,
+            notifications: RefCell::new(None),
+            channel: RefCell::new(None),
+            waiting: Cell::new(None),
+            stalled_waiting: Cell::new(None),
+        }
     }
 
-    /// The next SDK message; an oversized one is dropped before its reservation is released.
+    /// Releases global subscription permits for subscriptions that have ended on this connection.
+    pub(crate) fn reconcile(&self) {
+        let max = usize::try_from(self.max_per_conn).expect("per-conn sub limit fits usize");
+        let active = max.saturating_sub(self.local.available_permits());
+        let mut held = self.global_held.borrow_mut();
+        if held.len() > active {
+            held.truncate(active);
+            if held.is_empty() && held.capacity() > MIN_MAP_CAPACITY {
+                *held = Vec::new();
+            }
+        }
+    }
+
+    pub(crate) fn poll_stalled(&self, context: &Context<'_>) -> Poll<()> {
+        if let Some(gate) = self.notifications.borrow().as_ref() {
+            return gate.poll_stalled(context);
+        }
+        let waiting = match self.stalled_waiting.take() {
+            Some(waiting) if waiting.will_wake(context.waker()) => waiting,
+            _ => context.waker().clone(),
+        };
+        self.stalled_waiting.set(Some(waiting));
+        Poll::Pending
+    }
+
+    /// The next SDK message; an oversized or unbudgeted one is rejected before delivery.
     pub(crate) fn poll_message(
         &self,
         context: &mut Context<'_>,
         maximum: usize,
-    ) -> Poll<Option<Result<bytes::Bytes, MessageError>>> {
+    ) -> Poll<Option<Result<Chunk, MessageError>>> {
+        self.reconcile();
         let mut owner = self.channel.borrow_mut();
         let Some(channel) = owner.as_mut() else {
             let waiting = match self.waiting.take() {
@@ -168,10 +647,14 @@ impl Subscriptions {
             self.waiting.set(Some(waiting));
             return Poll::Pending;
         };
-        let message = match channel.pending.take() {
-            Some(message) => message,
-            None => match channel.receiver.poll_recv(context) {
-                Poll::Ready(Some(message)) => message,
+        if let Some(pending) = channel.pending_chunk.take() {
+            drop(owner);
+            return self.poll_pending_chunk(pending, context);
+        }
+        let (message, delivery) = match channel.pending.take() {
+            Some(item) => item,
+            None => match channel.poll_next(context) {
+                Poll::Ready(Some(item)) => item,
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
             },
@@ -179,85 +662,209 @@ impl Subscriptions {
         if message.len() > maximum {
             return Poll::Ready(Some(Err(MessageError::TooLarge)));
         }
-        let reservation = if message.starts_with(crate::rpc::answer::PREFIX) {
-            let Some(index) = channel.replies.iter().position(|(expected, _)| {
-                expected.as_ref().is_some_and(|expected| expected.as_ref() == message.as_bytes())
-            }) else {
+        if message.starts_with(crate::rpc::answer::PREFIX) {
+            let ReadyReply::Ready(reserved) = channel.take_ready_reply(message.as_bytes()) else {
                 // reason: the SDK enqueues its clone before completing the callback's response.
-                channel.pending = Some(message);
+                channel.pending = Some((message, delivery));
                 self.waiting.set(Some(context.waker().clone()));
                 return Poll::Pending;
             };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the index came from position over these same replies"
-            )]
-            let (_, reserved) = channel.replies.remove(index);
-            Some(reserved)
-        } else {
-            None
-        };
+            drop(owner);
+            let encoded = crate::rpc::answer::encoded(message.into_bytes(), reserved)
+                .map(Chunk::from)
+                .map_err(|_error| MessageError::BudgetExhausted);
+            return Poll::Ready(Some(encoded));
+        }
         drop(owner);
-        Poll::Ready(Some(Ok(crate::rpc::answer::encoded(message.into_bytes(), reservation))))
+        let wire_len = message.len();
+        let mut raw = message.into_bytes();
+        if raw.capacity() > raw.len().saturating_add(NOTIFICATION_SLACK_BYTES) {
+            raw.shrink_to_fit();
+        }
+        let actual = raw.capacity().saturating_add(Chunk::charged_metadata());
+        let outcome = match delivery {
+            Delivery::Gated => {
+                let expected = notification_charge_bytes(wire_len);
+                self.gate().take_or_wait(actual, expected)
+            }
+            Delivery::Ungated => take_from_root(&self.root, 0, actual, None),
+        };
+        match outcome {
+            Taken::Ready(charge) => Poll::Ready(Some(Ok(Chunk::charged(raw, charge)))),
+            Taken::Wait { taken, wait } => {
+                self.poll_pending_chunk(PendingChunk { raw, taken, wait }, context)
+            }
+            Taken::Exhausted => Poll::Ready(Some(Err(MessageError::BudgetExhausted))),
+        }
     }
 
-    /// The connection's sink; the first wakes the connection to drain it.
-    fn sink(&self, reservation: Serialization) -> MethodSink {
+    /// Lazily initializes and returns this connection's notification gate on first subscription.
+    fn gate(&self) -> Arc<NotificationGate> {
+        let mut slot = self.notifications.borrow_mut();
+        if let Some(gate) = slot.as_ref() {
+            return Arc::clone(gate);
+        }
+        let gate = Arc::new(NotificationGate::new(Arc::clone(&self.root)));
+        *slot = Some(Arc::clone(&gate));
+        drop(slot);
+        if let Some(waker) = self.stalled_waiting.take() {
+            waker.wake();
+        }
+        gate
+    }
+
+    fn poll_pending_chunk(
+        &self,
+        mut pending: PendingChunk,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Chunk, MessageError>>> {
+        match pending.wait.as_mut().poll(context) {
+            Poll::Ready(Ok(added)) => {
+                pending.taken.absorb(added);
+                Poll::Ready(Some(Ok(Chunk::charged(pending.raw, pending.taken))))
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(Some(Err(MessageError::BudgetExhausted))),
+            Poll::Pending => {
+                if let Some(channel) = self.channel.borrow_mut().as_mut() {
+                    channel.pending_chunk = Some(pending);
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    /// The connection's sink for a gated or ungated subscription; the first wakes the connection
+    /// to drain it.
+    fn sink(&self, reservation: Serialization, delivery: Delivery) -> MethodSink {
         let mut owner = self.channel.borrow_mut();
         if owner.is_none() {
-            if let Some(waiting) = self.waiting.take() {
-                waiting.wake();
-            }
-            let (sender, receiver) = mpsc::channel(self.capacity);
             // reason: subscription state is allocated only when needed, outside the idle
             // WebSocket's future.
             *owner = Some(Box::new(Channel {
-                sink: MethodSink::new(sender),
-                receiver,
+                gated: None,
+                ungated: None,
+                prefer_gated: false,
                 pending: None,
-                replies: Vec::new(),
+                pending_chunk: None,
+                in_flight: HashMap::with_hasher(BuildHasherDefault::new()),
+                ready_replies: HashMap::with_hasher(BuildHasherDefault::new()),
             }));
         }
         let channel = owner.as_mut().expect("the channel exists once its first sink is made");
-        channel.replies.push((None, reservation));
-        channel.sink.clone()
+        let _ = channel.in_flight.insert(reservation.key(), reservation);
+        let slot = match delivery {
+            Delivery::Gated => &mut channel.gated,
+            Delivery::Ungated => &mut channel.ungated,
+        };
+        let created = slot.is_none();
+        let sink =
+            slot.get_or_insert_with(|| Pipe::new(self.capacity, self.max_response)).sink.clone();
+        drop(owner);
+        if created && let Some(waiting) = self.waiting.take() {
+            waiting.wake();
+        }
+        sink
     }
 
-    fn completed(
+    async fn completed(
         &self,
+        request: &Request,
         reservation: &Serialization,
         answer: MethodResponse,
         maximum: usize,
-    ) -> Reply {
+    ) -> Result<Reply, RpcError> {
+        let key = reservation.key();
         if !answer.is_subscription() || answer.as_result().len() > maximum {
-            self.channel
-                .borrow_mut()
-                .as_mut()
-                .expect("a subscription call made the channel before its completion")
-                .replies
-                .retain(|(_, pending)| !pending.same(reservation));
-            return Reply::Call(answer);
+            {
+                let mut owner = self.channel.borrow_mut();
+                let channel = owner
+                    .as_mut()
+                    .expect("a subscription call made the channel before its completion");
+                let _ = channel.in_flight.remove(&key);
+                if channel.in_flight.is_empty() && channel.in_flight.capacity() > MIN_MAP_CAPACITY {
+                    channel.in_flight.shrink_to_fit();
+                }
+            }
+            self.reconcile();
+            if answer.as_result().len() > maximum {
+                return Err(RpcError::Exceeded { maximum });
+            }
+            return request.returned_async(answer).await.map(Reply::Native);
         }
         let queued = reservation
-            .queued(answer.as_result().len(), size_of::<(Option<bytes::Bytes>, Serialization)>());
+            .queued(answer.as_result().len(), size_of::<(bytes::Bytes, Serialization)>())?;
         let success = answer.is_success();
         let mut raw = answer.into_result().into_bytes();
         raw.shrink_to_fit();
-        let bytes = crate::rpc::answer::encoded(raw, Some(reservation.clone()));
+        let bytes = crate::rpc::answer::encoded(raw, Some(reservation.clone()))?;
         let mut owner = self.channel.borrow_mut();
-        let pending = owner
-            .as_mut()
-            .expect("a subscription call made the channel before its completion")
-            .replies
-            .iter_mut()
-            .find(|(_, pending)| pending.same(reservation))
-            .expect("a subscription's response reservation stays until its completion");
-        *pending = (Some(bytes.clone()), queued);
+        let channel =
+            owner.as_mut().expect("a subscription call made the channel before its completion");
+        let _ = channel.in_flight.remove(&key);
+        if channel.in_flight.is_empty() && channel.in_flight.capacity() > MIN_MAP_CAPACITY {
+            channel.in_flight.shrink_to_fit();
+        }
+        channel.ready_replies.entry(bytes.clone()).or_insert(VecDeque::new()).push_back(queued);
         drop(owner);
+        self.reconcile();
         if let Some(waiting) = self.waiting.take() {
             waiting.wake();
         }
-        Reply::Subscription { bytes, success }
+        Ok(Reply::Subscription { bytes, success })
+    }
+}
+
+enum ReadyReply {
+    Ready(Option<Serialization>),
+    Pending,
+}
+
+impl Channel {
+    fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<(String, Delivery)>> {
+        let order = if self.prefer_gated {
+            [Delivery::Gated, Delivery::Ungated]
+        } else {
+            [Delivery::Ungated, Delivery::Gated]
+        };
+        let mut any_open = false;
+        for delivery in order {
+            let slot = match delivery {
+                Delivery::Gated => &mut self.gated,
+                Delivery::Ungated => &mut self.ungated,
+            };
+            let Some(pipe) = slot.as_mut() else { continue };
+            match pipe.receiver.poll_recv(context) {
+                Poll::Ready(Some(message)) => {
+                    self.prefer_gated = matches!(delivery, Delivery::Ungated);
+                    return Poll::Ready(Some((message, delivery)));
+                }
+                Poll::Ready(None) => *slot = None,
+                Poll::Pending => any_open = true,
+            }
+        }
+        if any_open { Poll::Pending } else { Poll::Ready(None) }
+    }
+
+    fn take_ready_reply(&mut self, key: &[u8]) -> ReadyReply {
+        let Some(queue) = self.ready_replies.get_mut(key) else { return ReadyReply::Pending };
+        let reserved = queue.pop_front();
+        if queue.is_empty() {
+            let _ = self.ready_replies.remove(key);
+            if self.ready_replies.is_empty() && self.ready_replies.capacity() > MIN_MAP_CAPACITY {
+                self.ready_replies.shrink_to_fit();
+            }
+        }
+        ReadyReply::Ready(reserved)
+    }
+}
+
+impl Drop for Subscriptions {
+    fn drop(&mut self) {
+        if let Some(gate) = self.notifications.get_mut().take() {
+            gate.close();
+        }
+        *self.channel.get_mut() = None;
+        self.global_held.get_mut().clear();
     }
 }
 
@@ -287,7 +894,6 @@ pub(crate) struct Calls {
     pub extensions: RefCell<Extensions>,
     pub connection: concurrency::Connection,
     pub answers: Arc<Budget>,
-    pub answer_slots: Arc<tokio::sync::Semaphore>,
     /// The names in `methods` that dispatch runs without acquiring a serving-pool permit.
     pub pool_exempt: Arc<PoolExempt>,
     pub id: ConnectionId,
@@ -306,25 +912,34 @@ impl Calls {
     /// The answer to one request body of `shape`; `None` for a notification or a batch of them.
     pub(crate) async fn answer(
         &self,
-        shape: Shape,
+        mut shape: Shape,
         body: &[u8],
         limiter: Option<&Limiter>,
         input: Option<&mut Arc<Charge>>,
     ) -> Option<Reply> {
+        let returned_call = self.resume_returned_metrics(&shape);
+        let held_request = match &mut shape {
+            Shape::Returned { name: _, started: _, answer } => answer.take_request(),
+            Shape::Pending { id: _, point: _ } | Shape::Single | Shape::Batch => None,
+        };
         self.connection.ready().await;
-        let request = match Request::admitted(
-            self.max_response,
-            body.len(),
-            self.connection.clone(),
-            &self.answers,
-            &self.answer_slots,
-        )
-        .await
-        {
+        let request = match self.admit_request(held_request, body.len()).await {
             Ok(request) => request,
-            Err(error) => return Some(Reply::Call(MethodResponse::error(Id::Null, error))),
+            Err(error) => {
+                finished(returned_call, Outcome::Error, Limit::Passed);
+                return Some(Reply::Call(MethodResponse::error(Id::Null, error)));
+            }
         };
         let answer = match shape {
+            Shape::Returned { name: _, started: _, answer } => {
+                let replied = request.kept_async(*answer).await.map(Reply::Native);
+                let outcome = match &replied {
+                    Ok(reply) => reply.outcome(),
+                    Err(_) => Outcome::Error,
+                };
+                finished(returned_call, outcome, Limit::Passed);
+                replied
+            }
             Shape::Pending { id, point } => {
                 self.call(
                     &request,
@@ -389,7 +1004,6 @@ impl Calls {
             body.len(),
             self.connection.clone(),
             &self.answers,
-            &self.answer_slots,
         )
         .now_or_never() else {
             return Inline::Deferred(Shape::Single);
@@ -400,7 +1014,31 @@ impl Calls {
                 self.cached_point(&request, envelope, name, point, limiter)
             }
             Some(InlineMethod::Sdk { name, callback }) => {
-                self.inline_sdk(&request, envelope, name, callback, limiter)
+                self.inline_sdk(request, envelope, name, callback, limiter)
+            }
+        }
+    }
+
+    fn resume_returned_metrics(&self, shape: &Shape) -> Option<metrics::Call<'_>> {
+        let Shape::Returned { name, started: Some(at), answer: _ } = shape else { return None };
+        self.metrics.as_deref().map(|metrics| metrics.resume(self.transport, name, *at))
+    }
+
+    async fn admit_request(
+        &self,
+        held: Option<Request>,
+        body_len: usize,
+    ) -> Result<Request, RpcError> {
+        match held {
+            Some(request) => Ok(request),
+            None => {
+                Request::admitted(
+                    self.max_response,
+                    body_len,
+                    self.connection.clone(),
+                    &self.answers,
+                )
+                .await
             }
         }
     }
@@ -409,17 +1047,17 @@ impl Calls {
     /// account without touching the serving pool.
     fn inline_sdk(
         &self,
-        request: &Request,
+        request: Request,
         envelope: Envelope<'_>,
         name: &'static str,
         callback: &MethodCallback,
         limiter: Option<&Limiter>,
     ) -> Inline {
         let Envelope { id, params, method: _ } = envelope;
-        let extensions = match self.extensions(request, None, &id, Called::Sdk(callback), None) {
+        let extensions = match self.extensions(&request, None, &id, Called::Sdk(callback), None) {
             Ok(extensions) => extensions,
             Err(error) => {
-                return Self::error(request, id, ErrorObjectOwned::from(error), limiter);
+                return Self::error(&request, id, ErrorObjectOwned::from(error), limiter);
             }
         };
         if !matches!(request.refusal(&id).now_or_never(), Some(Ok(())))
@@ -429,7 +1067,21 @@ impl Calls {
         }
         let started = self.started(name);
         let answer = self.ready(&id, Params::new(params), callback, extensions);
-        inline_answer(request, &id, started, request.returned(answer))
+        match request.try_returned(answer) {
+            Ok(answer) => inline_answer(&request, &id, started, Ok(answer)),
+            Err(mut pending) if self.answers.has_grower() => {
+                pending.attach_request(request);
+                Inline::Deferred(Shape::Returned {
+                    name,
+                    started: started.map(|call| call.started_at()),
+                    answer: pending,
+                })
+            }
+            Err(pending) => {
+                drop(pending);
+                inline_answer(&request, &id, started, Err(RpcError::Busy))
+            }
+        }
     }
 
     /// The answer to one parsed single call, once its input credit is split from the body's.
@@ -617,11 +1269,12 @@ impl Calls {
             && limiter.is_none_or(Limiter::admits)
         {
             let started = self.started(name);
-            let (output, error) =
-                self.point_answer(&envelope.id, &Params::new(envelope.params), point).await;
-            let outcome = if error.is_none() { Outcome::Success } else { Outcome::Error };
+            let answer = self
+                .point_answer(request, &envelope.id, &Params::new(envelope.params), point)
+                .await?;
+            let outcome = if answer.is_success() { Outcome::Success } else { Outcome::Error };
             finished(started, outcome, Limit::Passed);
-            return Ok(bytes::Bytes::from(output));
+            return Ok(answer.into_bytes());
         }
         let Envelope { id, method, params } = envelope;
         drop(method);
@@ -684,48 +1337,52 @@ impl Calls {
         if !matches!(request.refusal(&envelope.id).now_or_never(), Some(Ok(()))) {
             return Inline::Deferred(Shape::Single);
         }
-        let mut output = open_envelope(&envelope.id);
-        let result =
-            match point.start(&Params::new(envelope.params), self.max_response, &mut output) {
-                PointStart::Pending(read) => {
-                    return Inline::Deferred(Shape::Pending {
-                        id: envelope.id.into_owned(),
-                        point: Box::new(PendingPoint { name, read, output }),
-                    });
-                }
-                PointStart::Done(result) => result,
-            };
+        let result = match point.open(
+            &envelope.id,
+            &Params::new(envelope.params),
+            self.max_response,
+            request,
+        ) {
+            PointStart::Pending(read) => {
+                return Inline::Deferred(Shape::Pending {
+                    id: envelope.id.into_owned(),
+                    point: Box::new(PendingPoint { name, read }),
+                });
+            }
+            PointStart::Done(result) => result,
+        };
         if !limiter.is_none_or(Limiter::admits) {
+            drop(result);
             return Inline::Deferred(Shape::Single);
         }
-        let (output, error) = finalize_written(self.max_response, &envelope.id, output, result);
-        inline_answer(request, &envelope.id, self.started(name), request.kept(output, error, None))
+        inline_answer(request, &envelope.id, self.started(name), result)
     }
 
     async fn point_answer(
         &self,
+        request: &Request,
         id: &Id<'_>,
         params: &Params<'_>,
         point: &CachedPoint,
-    ) -> (Vec<u8>, Option<i32>) {
+    ) -> Result<Answer, RpcError> {
         self.connection.ready().await;
-        let mut output = open_envelope(id);
-        match point.start(params, self.max_response, &mut output) {
-            PointStart::Done(result) => finalize_written(self.max_response, id, output, result),
-            PointStart::Pending(read) => self.resolve(id, read, output).await,
-        }
+        let result = match point.open(id, params, self.max_response, request) {
+            PointStart::Done(result) => result,
+            PointStart::Pending(read) => return self.resolve(request, id, read).await,
+        };
+        point_result(request, id, result).await
     }
 
     async fn resolve(
         &self,
+        request: &Request,
         id: &Id<'_>,
         read: Prepared,
-        output: Vec<u8>,
-    ) -> (Vec<u8>, Option<i32>) {
+    ) -> Result<Answer, RpcError> {
         let permits = self.connection.acquire().await;
-        let future = Box::pin(read.resolve(permits, self.max_response, output));
-        let (written, result) = Entered { node: &self.node, future }.await;
-        finalize_written(self.max_response, id, written, result)
+        let future = Box::pin(read.resolve_for(permits, id, self.max_response, request));
+        let result = (Entered { node: &self.node, future }).await;
+        point_result(request, id, result).await
     }
 
     /// The SDK's call metrics: a call starts.
@@ -789,13 +1446,19 @@ impl Calls {
                 let _ = self.extensions.replace(returned);
                 answer
             }
-            MethodCallback::Unsubscription(unsubscribe) => unsubscribe(
-                crate::rpc::answer::borrowed_id(id),
-                params,
-                self.id,
-                self.max_response,
-                extensions,
-            ),
+            MethodCallback::Unsubscription(unsubscribe) => {
+                let answer = unsubscribe(
+                    crate::rpc::answer::borrowed_id(id),
+                    params,
+                    self.id,
+                    self.max_response,
+                    extensions,
+                );
+                if let Some(subscriptions) = &self.subscriptions {
+                    subscriptions.reconcile();
+                }
+                answer
+            }
             // reason: `inline` and `call` hand only these two kinds here.
             MethodCallback::Async(_) | MethodCallback::Subscription(_) => {
                 unreachable!("a callback answered at once")
@@ -866,20 +1529,21 @@ impl Calls {
     ) -> Result<Reply, RpcError> {
         let (callback, admission) = match method {
             Method::Sdk {
-                name: _,
+                name,
                 callback: MethodCallback::Subscription(subscribe),
                 admission: _,
             } => {
-                return self.subscribed(request, id, params, subscribe, input).await;
+                return self.subscribed(request, id, params, name, subscribe, input).await;
             }
             Method::Sdk { name: _, callback, admission } => (callback, admission),
             Method::CachedPoint { name: _, point } => {
-                let (output, error) = self.point_answer(&id.value, &params, point).await;
-                return request.kept(output, error, None).map(Reply::Native);
+                return self
+                    .point_answer(request, &id.value, &params, point)
+                    .await
+                    .map(Reply::Native);
             }
             Method::Pending(point) => {
-                let (output, error) = self.resolve(&id.value, point.read, point.output).await;
-                return request.kept(output, error, None).map(Reply::Native);
+                return self.resolve(request, &id.value, point.read).await.map(Reply::Native);
             }
             Method::Native { name: _, producer } => {
                 return self.native(request, id, params, producer, input).await;
@@ -920,7 +1584,7 @@ impl Calls {
                 }
             }
         };
-        request.returned(answer).map(Reply::Native)
+        request.returned_async(answer).await.map(Reply::Native)
     }
 
     /// A native method's call, holding its permits.
@@ -962,6 +1626,7 @@ impl Calls {
         request: &Request,
         id: InputId<'_>,
         params: Params<'_>,
+        name: &'static str,
         subscribe: &SubscriptionMethod<'static>,
         input: Option<&Arc<Charge>>,
     ) -> Result<Reply, RpcError> {
@@ -969,24 +1634,39 @@ impl Calls {
             return refuse(request, &id.value, ErrorObjectOwned::from(ErrorCode::InternalError))
                 .await;
         };
-        let Some(permit) = subscriptions.bounded.acquire() else {
+        subscriptions.reconcile();
+        let Ok(permit) = Arc::clone(&subscriptions.local).try_acquire_owned() else {
             return refuse(
                 request,
                 &id.value,
-                error::reject_too_many_subscriptions(subscriptions.bounded.max()),
+                error::reject_too_many_subscriptions(subscriptions.max_per_conn),
             )
             .await;
         };
-        let prepared = self.prepare_subscription(request, &id.value, input).await;
+        let Ok(global_permit) = Arc::clone(&subscriptions.global).try_acquire_owned() else {
+            drop(permit);
+            return refuse(
+                request,
+                &id.value,
+                error::reject_too_many_subscriptions(subscriptions.max_global),
+            )
+            .await;
+        };
+        let delivery = subscription_delivery(name);
+        let prepared =
+            self.prepare_subscription(request, subscriptions, &id.value, delivery, input).await;
         let (reservation, extensions) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                drop(global_permit);
+                drop(permit);
                 return refuse(request, &id.value, ErrorObjectOwned::from(error)).await;
             }
         };
+        subscriptions.global_held.borrow_mut().push(global_permit);
         let permits = self.connection.acquire().await;
         let InputId { value, decoded } = id;
-        let sink = subscriptions.sink(reservation.clone());
+        let sink = subscriptions.sink(reservation.clone(), delivery);
         let future = {
             let _node_guard = self.node.enter();
             let state = SubscriptionState {
@@ -1005,21 +1685,26 @@ impl Calls {
             future: SubscriptionResponse { future: Some(future), node: self.node.clone() },
         }
         .await;
-        Ok(subscriptions.completed(&reservation, answer, self.max_response))
+        subscriptions.completed(request, &reservation, answer, self.max_response).await
     }
 
     async fn prepare_subscription(
         &self,
         request: &Request,
+        subscriptions: &Subscriptions,
         id: &Id<'_>,
+        delivery: Delivery,
         input: Option<&Arc<Charge>>,
     ) -> Result<(Serialization, Extensions), RpcError> {
         let borrowed = crate::rpc::answer::borrowed_id(id);
         let response = request.response(&borrowed)?;
-        let entry = size_of::<(Option<bytes::Bytes>, Serialization)>();
+        let entry = size_of::<(bytes::Bytes, Serialization)>();
         let reservation = response.subscription_reply(&borrowed, entry).await?;
         let mut extensions = self.extensions.borrow().clone();
         let _ = extensions.insert(response);
+        if matches!(delivery, Delivery::Gated) {
+            let _ = extensions.insert(subscriptions.gate());
+        }
         if let Some(input) = input {
             let _ = extensions.insert(Arc::clone(input));
         }
@@ -1035,13 +1720,37 @@ fn inline_answer(
 ) -> Inline {
     let answer = match answer {
         Ok(answer) => Reply::Native(answer),
-        Err(error) => refuse(request, id, ErrorObjectOwned::from(error))
-            .now_or_never()
-            .expect("an inline call has admitted refusal credit")
-            .expect("the inline refusal fits its credit"),
+        Err(error) => {
+            let reply = request
+                .limited_error(crate::rpc::answer::borrowed_id(id), ErrorObjectOwned::from(error))
+                .now_or_never();
+            match reply {
+                Some(Ok(refusal)) => Reply::Native(refusal),
+                Some(Err(_)) | None => refuse(request, id, ErrorObjectOwned::from(RpcError::Busy))
+                    .now_or_never()
+                    .expect("an inline call has admitted refusal credit")
+                    .expect("the inline refusal fits its credit"),
+            }
+        }
     };
     finished(started, answer.outcome(), Limit::Passed);
     Inline::Answered(Some(answer))
+}
+
+async fn point_result(
+    request: &Request,
+    id: &Id<'_>,
+    result: Result<Answer, RpcError>,
+) -> Result<Answer, RpcError> {
+    match result {
+        Ok(answer) => Ok(answer),
+        Err(RpcError::Busy) => Err(RpcError::Busy),
+        Err(error) => {
+            request
+                .limited_error(crate::rpc::answer::borrowed_id(id), ErrorObjectOwned::from(error))
+                .await
+        }
+    }
 }
 
 fn finished(started: Option<metrics::Call<'_>>, outcome: Outcome, limit: Limit) {
@@ -1098,42 +1807,6 @@ fn listed(params: Option<&str>) -> bool {
     }
 }
 
-fn open_envelope(id: &Id<'_>) -> Vec<u8> {
-    let mut output = Vec::new();
-    output.extend_from_slice(crate::rpc::answer::PREFIX.as_bytes());
-    // reason: an id serializes to memory without failing.
-    serde_json::to_writer(&mut output, id).expect("an id serializes to memory without failing");
-    output.extend_from_slice(br#","result":"#);
-    output
-}
-
-fn finalize_written(
-    maximum: usize,
-    id: &Id<'_>,
-    mut output: Vec<u8>,
-    result: Result<(), RpcError>,
-) -> (Vec<u8>, Option<i32>) {
-    // reason: an error answer is bounded as the generated wrapper bounds it, through
-    // `MethodResponse::response` (`rpc_module.rs` `register_method`).
-    let refusal = match result {
-        Ok(()) if output.len() < maximum => {
-            output.push(b'}');
-            return (output, None);
-        }
-        Ok(()) | Err(RpcError::Exceeded { maximum: _ }) => MethodResponse::error(
-            crate::rpc::answer::borrowed_id(id),
-            RpcError::Exceeded { maximum },
-        ),
-        Err(error) => MethodResponse::response(
-            crate::rpc::answer::borrowed_id(id),
-            ResponsePayload::<()>::error(error),
-            maximum,
-        ),
-    };
-    let code = refusal.as_error_code();
-    (refusal.into_result().into_bytes(), code)
-}
-
 /// A raw SDK callback can hand its pending sink to a worker without retaining Extensions.
 /// Keep the response receipt until that sink accepts, rejects or ends, even after disconnect.
 #[clippy::has_significant_drop]
@@ -1187,18 +1860,35 @@ impl<F: Future + Unpin> Future for Entered<'_, F> {
 pub(crate) mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    use jsonrpsee::core::server::ResponsePayload;
     use shukuzo_test_utils::allocations;
     use tokio::io::AsyncReadExt as _;
+    use tokio::sync::watch;
 
     use super::*;
     use crate::rpc::answer::Rendering;
     use crate::rpc::memo::{Key, Memo};
-    use crate::rpc::server::connection::{Chunk, Output};
+    use crate::rpc::server::connection::Output;
 
-    pub(crate) fn point_entry<F>(render: F) -> Entry
-    where
+    pub(crate) const fn notification_chunk_metadata() -> usize {
+        Chunk::charged_metadata()
+    }
+
+    pub(crate) fn try_admit(
+        gate: &NotificationGate,
+        bytes: usize,
+    ) -> Option<NotificationPermit<'_>> {
+        match gate.try_step(bytes) {
+            Step::Admitted(permit) => Some(permit),
+            Step::Closed | Step::WaitLedger | Step::WaitRoot { own: _ } => None,
+        }
+    }
+
+    pub(crate) fn point_entry<
         F: Fn(Params<'_>, &mut Vec<u8>, usize) -> Result<(), RpcError> + Send + Sync + 'static,
-    {
+    >(
+        render: F,
+    ) -> Entry {
         Entry::CachedPoint(Arc::new(crate::rpc::point::Point::Render(Arc::new(render))))
     }
 
@@ -1230,9 +1920,8 @@ pub(crate) mod tests {
             methods: Arc::new(Methods::from(module)),
             entries: Arc::new(entries),
             extensions: RefCell::new(Extensions::new()),
-            connection: concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1),
-            answers: crate::rpc::server::answers().unwrap(),
-            answer_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            connection: concurrency::Connection::new(Arc::new(Semaphore::new(1)), 1),
+            answers: crate::rpc::server::input().unwrap(),
             id: ConnectionId(0),
             max_response: maximum,
             batch: RpcBatchRequestConfig::Unlimited,
@@ -1249,18 +1938,22 @@ pub(crate) mod tests {
     }
 
     impl Subscriptions {
-        pub(crate) fn limit(&self) -> &BoundedSubscriptions {
-            &self.bounded
+        pub(crate) fn limit(&self) -> crate::rpc::server::tests::BoundedLimit {
+            crate::rpc::server::tests::BoundedLimit {
+                permits: Arc::clone(&self.local),
+                max: self.max_per_conn,
+            }
         }
     }
 
     #[tokio::test]
-    async fn deferring_at_the_answer_slot_charges_only_one_rate_credit() {
+    async fn deferring_when_answer_budget_is_busy_charges_only_one_rate_credit() {
         let mut module = jsonrpsee::RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let mut calls = calls(module, Vec::new(), 4096);
-        calls.answer_slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let held = calls.answer_slots.acquire().await.unwrap();
+        let small_root = Arc::new(Budget::try_new(4096).unwrap());
+        let held = small_root.charge(4096).unwrap();
+        calls.answers = Arc::clone(&small_root);
         let limiter = Limiter::per_minute(core::num::NonZeroU32::new(2).unwrap());
         let request = br#"{"jsonrpc":"2.0","id":1,"method":"echo"}"#;
         assert!(matches!(
@@ -1546,7 +2239,7 @@ pub(crate) mod tests {
     async fn dropped_lists_hold_admission_and_panics_return_internal_errors() {
         let (entered, mut started) = mpsc::unbounded_channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let wait = parking_lot::Mutex::new(wait);
+        let wait = Mutex::new(wait);
         let point = point_entry(move |_, _, _| {
             entered.send(()).unwrap();
             wait.lock().recv().unwrap();
@@ -1586,7 +2279,7 @@ pub(crate) mod tests {
             ])
             .unwrap();
             let reply = tokio::time::timeout(
-                core::time::Duration::from_secs(3),
+                Duration::from_secs(3),
                 calls.answer(Shape::Batch, &body, None, None),
             )
             .await
@@ -1628,7 +2321,7 @@ pub(crate) mod tests {
         .unwrap();
         let grant = Request::allowance(SMALL_MAXIMUM, batch_body.len(), Rendering::Native);
         let root = Arc::new(Budget::try_new(2 * crate::rpc::answer::SMALL_BYTES + grant).unwrap());
-        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let pool = Arc::new(Semaphore::new(1));
         let (open, gate) = futures::channel::oneshot::channel::<()>();
         let gate = gate.map(|_| ()).shared();
         let batch_native = native(Arc::new(move |params, _, writer| {
@@ -1722,15 +2415,10 @@ pub(crate) mod tests {
         let held = root.charge(5 * small).unwrap();
         let mut calls = calls(jsonrpsee::RpcModule::new(()), vec![("point", point)], LARGE_MAXIMUM);
         calls.answers = Arc::clone(&root);
-        let small_request = Request::admitted(
-            LARGE_MAXIMUM,
-            10 * small,
-            calls.connection.clone(),
-            &root,
-            &calls.answer_slots,
-        )
-        .await
-        .unwrap();
+        let small_request =
+            Request::admitted(LARGE_MAXIMUM, 10 * small, calls.connection.clone(), &root)
+                .await
+                .unwrap();
         let long_id = "x".repeat(10 * small);
         let body = br#"[{"jsonrpc":"2.0","id":1,"method":"point"},{"jsonrpc":"2.0","id":2,"method":"point"}]"#;
         let mut batched = Box::pin(calls.answer(Shape::Batch, body, None, None));
@@ -1768,11 +2456,17 @@ pub(crate) mod tests {
         drop(batched);
         assert_eq!(root.remaining(), root.limit() - held.bytes() - small);
 
-        tokio::time::advance(2 * concurrency::TARGET).await;
-        assert!(waiting.as_mut().now_or_never().is_none());
+        // Both waiters are bounded by `TARGET` so holding input credit can never deadlock.
+        assert!(matches!(waiting.await, Err(RpcError::Busy)));
 
         drop(held);
-        let answer = waiting.await.unwrap();
+        let answer = small_request
+            .error(
+                Id::Str(long_id.as_str().into()),
+                ErrorObjectOwned::from(ErrorCode::InvalidRequest),
+            )
+            .await
+            .unwrap();
         drop((answer, small_request));
         assert_eq!(root.remaining(), root.limit());
     }
@@ -1816,20 +2510,19 @@ pub(crate) mod tests {
         let small = crate::rpc::answer::SMALL_BYTES;
         let grant = Request::allowance(LARGE_MAXIMUM, 0, Rendering::Native);
         let root = Arc::new(Budget::try_new(2 * (small + grant)).unwrap());
-        let pool = Arc::new(tokio::sync::Semaphore::new(2));
+        let pool = Arc::new(Semaphore::new(2));
         let entered = Arc::new(tokio::sync::Barrier::new(3));
-        let (open, gate) = tokio::sync::watch::channel(false);
+        let (open, gate) = watch::channel(false);
         let payload = "a".repeat(2 * small);
-        let producer = |entered: Arc<tokio::sync::Barrier>,
-                        gate: tokio::sync::watch::Receiver<bool>,
-                        payload: String| {
-            native(Arc::new(move |_, _, writer| {
-                let written = writer.value(&payload);
-                let _ = futures::executor::block_on(entered.wait());
-                let _ = futures::executor::block_on(gate.clone().wait_for(|open| *open));
-                written
-            }))
-        };
+        let producer =
+            |entered: Arc<tokio::sync::Barrier>, gate: watch::Receiver<bool>, payload: String| {
+                native(Arc::new(move |_, _, writer| {
+                    let written = writer.value(&payload);
+                    let _ = futures::executor::block_on(entered.wait());
+                    let _ = futures::executor::block_on(gate.clone().wait_for(|open| *open));
+                    written
+                }))
+            };
         let mut first = calls(
             jsonrpsee::RpcModule::new(()),
             producer(Arc::clone(&entered), gate.clone(), payload.clone()),
@@ -1887,9 +2580,13 @@ pub(crate) mod tests {
         let mut calls = calls(module, Vec::new(), SMALL_MAXIMUM);
         calls.answers = Arc::clone(&root);
         calls.subscriptions = Some(Subscriptions::new(
-            BoundedSubscriptions::new(1),
+            1,
+            Arc::new(Semaphore::new(4)),
+            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             2,
+            SMALL_MAXIMUM,
+            Arc::clone(&root),
         ));
         let body = serde_json::to_vec(&serde_json::json!([
             {"jsonrpc":"2.0", "id":1, "method":"health"},
@@ -2009,33 +2706,29 @@ pub(crate) mod tests {
     async fn subscription_channel_matches_reused_ids_before_callback_completion() {
         let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), SMALL_MAXIMUM);
         let subscriptions = Subscriptions::new(
-            BoundedSubscriptions::new(2),
+            2,
+            Arc::new(Semaphore::new(4)),
+            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             2,
+            SMALL_MAXIMUM,
+            Arc::clone(&calls.answers),
         );
         let mut requests = Vec::new();
         let mut reservations = Vec::new();
         let mut sinks = Vec::new();
         for _ in 0..2 {
-            let request = Request::admitted(
-                SMALL_MAXIMUM,
-                0,
-                calls.connection.clone(),
-                &calls.answers,
-                &calls.answer_slots,
-            )
-            .await
-            .unwrap();
+            let request =
+                Request::admitted(SMALL_MAXIMUM, 0, calls.connection.clone(), &calls.answers)
+                    .await
+                    .unwrap();
             let reservation = request
                 .response(&Id::Number(7))
                 .unwrap()
-                .subscription_reply(
-                    &Id::Number(7),
-                    size_of::<(Option<bytes::Bytes>, Serialization)>(),
-                )
+                .subscription_reply(&Id::Number(7), size_of::<(bytes::Bytes, Serialization)>())
                 .await
                 .unwrap();
-            sinks.push(subscriptions.sink(reservation.clone()));
+            sinks.push(subscriptions.sink(reservation.clone(), Delivery::Ungated));
             reservations.push(reservation);
             requests.push(request);
         }
@@ -2058,10 +2751,16 @@ pub(crate) mod tests {
         let waker = Arc::new(Wake(Arc::clone(&wakes))).into();
         let mut context = Context::from_waker(&waker);
         assert!(subscriptions.poll_message(&mut context, SMALL_MAXIMUM).is_pending());
-        let large = subscriptions.completed(&reservations[0], large, SMALL_MAXIMUM);
+        let large = subscriptions
+            .completed(&requests[0], &reservations[0], large, SMALL_MAXIMUM)
+            .await
+            .unwrap();
         assert!(wakes.load(Ordering::SeqCst) > 0);
         assert!(subscriptions.poll_message(&mut context, SMALL_MAXIMUM).is_pending());
-        let small = subscriptions.completed(&reservations[1], small, SMALL_MAXIMUM);
+        let small = subscriptions
+            .completed(&requests[1], &reservations[1], small, SMALL_MAXIMUM)
+            .await
+            .unwrap();
         let mut output = Vec::new();
         for expected in &expected {
             let Poll::Ready(Some(Ok(bytes))) =
@@ -2069,7 +2768,7 @@ pub(crate) mod tests {
             else {
                 panic!("the matching SDK response must release the queued acknowledgement")
             };
-            assert_eq!(bytes.as_ref(), expected.as_bytes());
+            assert_eq!(bytes.as_slice(), expected.as_bytes());
             output.push(bytes);
         }
         drop(reservations);
@@ -2085,26 +2784,24 @@ pub(crate) mod tests {
     async fn oversized_subscription_rejection_releases_reply_entry() {
         let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), SMALL_MAXIMUM);
         let subscriptions = Subscriptions::new(
-            BoundedSubscriptions::new(1),
+            1,
+            Arc::new(Semaphore::new(4)),
+            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             1,
-        );
-        let request = Request::admitted(
             SMALL_MAXIMUM,
-            0,
-            calls.connection.clone(),
-            &calls.answers,
-            &calls.answer_slots,
-        )
-        .await
-        .unwrap();
+            Arc::clone(&calls.answers),
+        );
+        let request = Request::admitted(SMALL_MAXIMUM, 0, calls.connection.clone(), &calls.answers)
+            .await
+            .unwrap();
         let reservation = request
             .response(&Id::Number(7))
             .unwrap()
-            .subscription_reply(&Id::Number(7), size_of::<(Option<bytes::Bytes>, Serialization)>())
+            .subscription_reply(&Id::Number(7), size_of::<(bytes::Bytes, Serialization)>())
             .await
             .unwrap();
-        let _sink = subscriptions.sink(reservation.clone());
+        let _sink = subscriptions.sink(reservation.clone(), Delivery::Ungated);
         let oversized = MethodResponse::subscription_response(
             Id::Number(7),
             ResponsePayload::<()>::error(ErrorObjectOwned::owned(
@@ -2116,7 +2813,8 @@ pub(crate) mod tests {
         );
         assert!(oversized.is_subscription());
         assert!(oversized.as_result().len() > SMALL_MAXIMUM);
-        let reply = subscriptions.completed(&reservation, oversized, SMALL_MAXIMUM);
+        let reply = subscriptions.completed(&request, &reservation, oversized, SMALL_MAXIMUM).await;
+        assert!(matches!(reply, Err(RpcError::Exceeded { maximum: SMALL_MAXIMUM })));
         drop(reservation);
         drop(request);
         drop(reply);
@@ -2258,7 +2956,6 @@ pub(crate) mod tests {
             Budget::try_new(REQUESTS * crate::rpc::answer::SMALL_BYTES + 2 * MEDIUM_MAXIMUM)
                 .unwrap(),
         );
-        let slots = Arc::new(tokio::sync::Semaphore::new(REQUESTS));
         let started = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let (release, released) = futures::channel::oneshot::channel::<()>();
@@ -2283,7 +2980,6 @@ pub(crate) mod tests {
             }));
             let mut connection = calls(jsonrpsee::RpcModule::new(()), entries, MEDIUM_MAXIMUM);
             connection.answers = Arc::clone(&root);
-            connection.answer_slots = Arc::clone(&slots);
             connections.push(connection);
         }
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"native","params":[]}"#;
@@ -2326,7 +3022,6 @@ pub(crate) mod tests {
         assert_eq!(completed, REQUESTS);
         assert!(peak.load(Ordering::Relaxed) <= root.limit());
         assert_eq!(root.remaining(), root.limit());
-        assert_eq!(slots.available_permits(), REQUESTS);
         eprintln!(
             "unfinished answers: {REQUESTS} completed; peak {} <= root {}",
             peak.load(Ordering::Relaxed),
@@ -2561,7 +3256,7 @@ pub(crate) mod tests {
         for method in ["native", "alias", "inherited"] {
             let request = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":[{"Ok":"kept"}]}).to_string();
             let answer = tokio::time::timeout(
-                core::time::Duration::from_secs(3),
+                Duration::from_secs(3),
                 calls.answer(Shape::Single, request.as_bytes(), None, None),
             )
             .await
@@ -2624,9 +3319,8 @@ pub(crate) mod tests {
             methods: Arc::new(Methods::from(module)),
             entries: Arc::new(Vec::new()),
             extensions: RefCell::new(Extensions::new()),
-            connection: concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1),
-            answers: crate::rpc::server::answers().unwrap(),
-            answer_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            connection: concurrency::Connection::new(Arc::new(Semaphore::new(1)), 1),
+            answers: crate::rpc::server::input().unwrap(),
             pool_exempt: Arc::default(),
             id: ConnectionId(0),
             max_response: MAX_RESPONSE_BYTES,
@@ -2708,11 +3402,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn serialized_answers_are_charged_through_the_output_queue() {
-        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let pool = Arc::new(Semaphore::new(1));
         let memo = Arc::new(Memo::new(
             64 << 20,
             Arc::clone(&pool),
-            Arc::new(tokio::sync::Semaphore::new(7)),
+            Arc::new(Semaphore::new(7)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
         let key = || Key {
@@ -2753,8 +3447,7 @@ pub(crate) mod tests {
             entries: Arc::new(Vec::new()),
             extensions: RefCell::new(Extensions::new()),
             connection: concurrency::Connection::new(pool, 1),
-            answers: crate::rpc::server::answers().unwrap(),
-            answer_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            answers: crate::rpc::server::input().unwrap(),
             pool_exempt: Arc::default(),
             id: ConnectionId(0),
             max_response: RESPONSE_BYTES,
@@ -2810,35 +3503,48 @@ pub(crate) mod tests {
             panic!("chain_getBlockHash is a cached point entry");
         };
         let mut params = String::from("[[");
-        for index in 0..10_000_usize {
+        for index in 0..100_000_usize {
             if index > 0 {
                 params.push(',');
             }
             params.push('0');
         }
         params.push_str("]]");
-        let mut output = open_envelope(&Id::Number(1));
-        let PointStart::Pending(read) = point.start(&Params::new(Some(&params)), 1024, &mut output)
+        let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), 1024);
+        let request =
+            Request::admitted(1024, params.len(), calls.connection.clone(), &calls.answers)
+                .await
+                .unwrap();
+        let peak = allocations::peak(1);
+        let PointStart::Pending(read) =
+            point.open(&Id::Number(1), &Params::new(Some(&params)), 1024, &request)
         else {
             panic!("a list runs on the blocking pool")
         };
-        let (output, result) =
-            read.resolve(crate::rpc::tests::point_permits().await, 1024, output).await;
-        assert!(result.is_ok());
-        assert!(
-            output.capacity() < 2 * 1024 + 128,
-            "response buffer grew to {} bytes before refusing",
-            output.capacity()
-        );
-        let (output, code) = finalize_written(1024, &Id::Number(1), output, result);
-        assert_eq!(code, Some(error::OVERSIZED_RESPONSE_CODE));
-        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(value["error"]["code"], error::OVERSIZED_RESPONSE_CODE);
-        assert!(
-            output.capacity() <= crate::rpc::answer::SMALL_BYTES,
-            "oversized refusal retained {} bytes of buffer capacity",
-            output.capacity()
-        );
+        let resolved = read
+            .resolve_for(crate::rpc::tests::point_permits().await, &Id::Number(1), 1024, &request)
+            .await;
+        let peak_bytes = peak.bytes();
+        drop(peak);
+        let bytes = match resolved {
+            Ok(answer) => {
+                assert!(!answer.is_success());
+                answer.into_bytes()
+            }
+            Err(error) => {
+                assert_eq!(ErrorObjectOwned::from(error).code(), error::OVERSIZED_RESPONSE_CODE);
+                bytes::Bytes::new()
+            }
+        };
+        if !bytes.is_empty() {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"]["code"], error::OVERSIZED_RESPONSE_CODE);
+            drop(bytes);
+        }
+        // Streaming parse must not materialize a 100k `Vec<NumberOrHex>` (~2.4 MiB) before failing.
+        assert!(peak_bytes < 512 << 10, "streaming block hash list allocated {peak_bytes} bytes");
+        drop(request);
+        assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
 
     #[tokio::test]
@@ -2977,7 +3683,7 @@ pub(crate) mod tests {
         let limiter = Limiter::per_minute(core::num::NonZeroU32::new(2).unwrap());
         let request = br#"{"jsonrpc":"2.0","id":1,"method":"chain_getHeader","params":[]}"#;
 
-        let Inline::Deferred(pending @ Shape::Pending { .. }) =
+        let Inline::Deferred(pending @ Shape::Pending { id: _, point: _ }) =
             calls.inline(Shape::Single, request, Some(&limiter))
         else {
             panic!("the cold call carries its prepared lookup")
@@ -2994,5 +3700,406 @@ pub(crate) mod tests {
         assert!(hit.is_success());
         drop(hit);
         assert!(!limiter.admits(), "exactly two rate credits were charged across miss + hit");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ungated_notification_does_not_steal_gated_credit() {
+        let (tx_u, rx_u) = tokio::sync::oneshot::channel();
+        let (tx_g, rx_g) = tokio::sync::oneshot::channel();
+        let (tx_u, tx_g) = (Arc::new(Mutex::new(Some(tx_u))), Arc::new(Mutex::new(Some(tx_g))));
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module
+            .register_subscription(
+                "author_submitAndWatchExtrinsic",
+                "author_extrinsicUpdate",
+                "author_unwatchExtrinsic",
+                move |_, pending, _, ext| {
+                    let tx_u = Arc::clone(&tx_u);
+                    async move {
+                        assert!(ext.get::<Arc<NotificationGate>>().is_none());
+                        let sink = pending.accept().await.unwrap();
+                        tx_u.lock().take().unwrap().send(sink).ok().unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        let _ = module
+            .register_subscription(
+                "eth_subscribe",
+                "eth_subscription",
+                "eth_unsubscribe",
+                move |_, pending, _, ext| {
+                    let tx_g = Arc::clone(&tx_g);
+                    async move {
+                        let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
+                        let sink = pending.accept().await.unwrap();
+                        tx_g.lock().take().unwrap().send((sink, gate)).ok().unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        let root = Arc::new(Budget::try_new(4 << 20).unwrap());
+        let mut calls = calls(module, Vec::new(), LARGE_MAXIMUM);
+        calls.answers = Arc::clone(&root);
+        calls.subscriptions = Some(Subscriptions::new(
+            4,
+            Arc::new(Semaphore::new(4)),
+            4,
+            Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
+            8,
+            LARGE_MAXIMUM,
+            Arc::clone(&root),
+        ));
+        let reply_u = calls
+            .answer(
+                Shape::Single,
+                br#"{"jsonrpc":"2.0","id":1,"method":"author_submitAndWatchExtrinsic","params":[]}"#,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reply_g = calls
+            .answer(
+                Shape::Single,
+                br#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":[]}"#,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (sink_u, (sink_g, gate)) = (rx_u.await.unwrap(), rx_g.await.unwrap());
+        let subs = calls.subscriptions.as_ref().unwrap();
+        let poll_next =
+            || match subs.poll_message(&mut Context::from_waker(Waker::noop()), LARGE_MAXIMUM) {
+                Poll::Ready(Some(Ok(chunk))) => chunk,
+                other => panic!("expected ready chunk, got {:?}", other.is_ready()),
+            };
+        drop((poll_next(), poll_next(), reply_u, reply_g));
+
+        // Queue both so the ungated message dequeues ahead of the large gated notification.
+        let raw = serde_json::value::to_raw_value(&"x".repeat(8192)).unwrap();
+        let expected = notification_charge_bytes(notification_wire_len(
+            sink_g.method_name(),
+            &sink_g.subscription_id(),
+            raw.get().len(),
+        ));
+        let permit = try_admit(&gate, expected).unwrap();
+        sink_g
+            .send(
+                jsonrpsee::core::server::SubscriptionMessage::new(
+                    sink_g.method_name(),
+                    sink_g.subscription_id(),
+                    &raw,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        permit.commit();
+        sink_u
+            .send(
+                jsonrpsee::core::server::SubscriptionMessage::new(
+                    sink_u.method_name(),
+                    sink_u.subscription_id(),
+                    &"ready",
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let first = poll_next();
+        assert!(core::str::from_utf8(first.as_slice()).unwrap().contains("author_extrinsicUpdate"));
+        assert_eq!(gate.ledger.lock().gated, 1);
+        assert_eq!(gate.ledger.lock().charge.bytes(), expected);
+        let second = poll_next();
+        assert!(core::str::from_utf8(second.as_slice()).unwrap().contains("eth_subscription"));
+        assert_eq!(gate.ledger.lock().gated, 0);
+        assert_eq!(gate.ledger.lock().charge.bytes(), 0);
+        drop((first, second, sink_u, sink_g, gate, calls));
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_inline_sdk_answer_counts_once_and_runs_callback_once() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let body = "x".repeat(64 << 10);
+        let mut module = jsonrpsee::RpcModule::new(());
+        let seen = Arc::clone(&invocations);
+        let payload = body.clone();
+        let _ = module
+            .register_method("big_sync", move |_, _, _| {
+                let _ = seen.fetch_add(1, Ordering::AcqRel);
+                payload.clone()
+            })
+            .unwrap();
+        let registry = substrate_prometheus_endpoint::Registry::new();
+        let metrics = Arc::new(Metrics::try_new(&registry, ["big_sync"].into_iter()).unwrap());
+
+        let root = Arc::new(
+            Budget::with_account(
+                256 << 10,
+                |bytes| {
+                    if bytes <= (16 << 10) {
+                        Ok(())
+                    } else {
+                        Err(shukuzo_core::memory::MemoryError::Exhausted)
+                    }
+                },
+                |_bytes| {},
+            )
+            .unwrap()
+            .with_grower(),
+        );
+        let mut calls = calls(module, Vec::new(), 256 << 10);
+        calls.answers = Arc::clone(&root);
+        calls.metrics = Some(metrics);
+        let request = br#"{"jsonrpc":"2.0","id":1,"method":"big_sync"}"#;
+
+        let metric_values = |name: &str, is_error: Option<&str>| -> Vec<f64> {
+            registry
+                .gather()
+                .iter()
+                .filter(|family| family.get_name() == name)
+                .flat_map(
+                    substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric,
+                )
+                .filter(|metric| {
+                    is_error.is_none_or(|expected| {
+                        metric.get_label().iter().any(|label| {
+                            label.get_name() == "is_error" && label.get_value() == expected
+                        })
+                    })
+                })
+                .map(|metric| metric.get_counter().get_value())
+                .collect()
+        };
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. Success path: deferred when grower spare is exceeded, then admitted asynchronously.
+        let Inline::Deferred(deferred @ Shape::Returned { name: _, started: Some(_), answer: _ }) =
+            calls.inline(Shape::Single, request, None)
+        else {
+            panic!("large inline answer should defer when grower spare is exceeded");
+        };
+        assert_eq!(invocations.load(Ordering::Acquire), 1);
+        assert_eq!(metric_values("substrate_rpc_calls_started", None), [1.0]);
+        assert_eq!(metric_values("substrate_rpc_calls_finished", None), Vec::<f64>::new());
+
+        let mut answering = core::pin::pin!(calls.answer(deferred, request, None, None));
+        assert!(answering.as_mut().poll(&mut cx).is_pending());
+        assert!(root.step_grower(|_target| true).is_some(), "grower received target");
+        let reply = answering.await.unwrap();
+        assert!(reply.is_success());
+        drop(reply);
+        assert_eq!(invocations.load(Ordering::Acquire), 1, "callback must not re-run");
+        assert_eq!(metric_values("substrate_rpc_calls_started", None), [1.0]);
+        assert_eq!(metric_values("substrate_rpc_calls_finished", Some("false")), [1.0]);
+        assert_eq!(metric_values("substrate_rpc_calls_finished", Some("true")), Vec::<f64>::new());
+
+        // 2. Refusal path: grower rejects, reply becomes Busy error, finished counts once as error.
+        let Inline::Deferred(deferred @ Shape::Returned { name: _, started: Some(_), answer: _ }) =
+            calls.inline(Shape::Single, request, None)
+        else {
+            panic!("large inline answer should defer on second call");
+        };
+        let mut answering = core::pin::pin!(calls.answer(deferred, request, None, None));
+        assert!(answering.as_mut().poll(&mut cx).is_pending());
+        assert!(root.step_grower(|_target| false).is_some(), "grower received target");
+        let reply = answering.await.unwrap();
+        assert!(!reply.is_success());
+        drop(reply);
+        assert_eq!(invocations.load(Ordering::Acquire), 2);
+        assert_eq!(metric_values("substrate_rpc_calls_started", None), [2.0]);
+        assert_eq!(metric_values("substrate_rpc_calls_finished", Some("false")), [1.0]);
+        assert_eq!(metric_values("substrate_rpc_calls_finished", Some("true")), [1.0]);
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn eth_subscribe_error_close_keeps_sibling_gated_credit_intact() {
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let (live_tx, live_rx) = tokio::sync::oneshot::channel();
+        let fail_rx = Arc::new(Mutex::new(Some(fail_rx)));
+        let live_tx = Arc::new(Mutex::new(Some(live_tx)));
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module
+            .register_subscription(
+                "eth_subscribe",
+                "eth_subscription",
+                "eth_unsubscribe",
+                move |params, pending, _, ext| {
+                    let kind: String = params.one().unwrap();
+                    let fail_rx = Arc::clone(&fail_rx);
+                    let live_tx = Arc::clone(&live_tx);
+                    async move {
+                        let sink = pending.accept().await.unwrap();
+                        if kind == "fail" {
+                            let rx = fail_rx.lock().take().unwrap();
+                            let _ = rx.await;
+                            return crate::rpc::eth::subscriptions::close_with_error(
+                                &sink,
+                                &ext,
+                                RpcError::Busy,
+                                Duration::from_secs(1),
+                            )
+                            .await;
+                        }
+                        let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
+                        live_tx.lock().take().unwrap().send((sink, gate)).ok().unwrap();
+                        jsonrpsee::SubscriptionCloseResponse::None
+                    }
+                },
+            )
+            .unwrap();
+        let root = Arc::new(Budget::try_new(4 << 20).unwrap());
+        let mut calls = calls(module, Vec::new(), LARGE_MAXIMUM);
+        calls.answers = Arc::clone(&root);
+        calls.subscriptions = Some(Subscriptions::new(
+            4,
+            Arc::new(Semaphore::new(4)),
+            4,
+            Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
+            8,
+            LARGE_MAXIMUM,
+            Arc::clone(&root),
+        ));
+        let reply_fail = calls
+            .answer(
+                Shape::Single,
+                br#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["fail"]}"#,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reply_live = calls
+            .answer(
+                Shape::Single,
+                br#"{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["live"]}"#,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (sink_live, gate) = live_rx.await.unwrap();
+        let subs = calls.subscriptions.as_ref().unwrap();
+        let poll_next =
+            || match subs.poll_message(&mut Context::from_waker(Waker::noop()), LARGE_MAXIMUM) {
+                Poll::Ready(Some(Ok(chunk))) => chunk,
+                other => panic!("expected ready chunk, got {:?}", other.is_ready()),
+            };
+        drop((poll_next(), poll_next(), reply_fail, reply_live));
+
+        // 1. Trigger failing eth_subscribe -> admits and enqueues NotifErr onto the gated pipe.
+        fail_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // 2. Sibling live eth_subscribe queues a large gated notification behind it.
+        let payload = serde_json::value::RawValue::from_string(format!(
+            r#"{{"pad":"{}"}}"#,
+            "a".repeat(32 << 10)
+        ))
+        .unwrap();
+        let wire_len = notification_wire_len(
+            sink_live.method_name(),
+            &sink_live.subscription_id(),
+            payload.get().len(),
+        );
+        let expected_live = notification_charge_bytes(wire_len);
+        let permit = try_admit(&gate, expected_live).unwrap();
+        let message = jsonrpsee::SubscriptionMessage::new(
+            sink_live.method_name(),
+            sink_live.subscription_id(),
+            &payload,
+        )
+        .unwrap();
+        sink_live.send(message).await.unwrap();
+        permit.commit();
+
+        // 3. Draining the error notification must keep the sibling's exact charge intact.
+        let err_chunk = poll_next();
+        assert!(core::str::from_utf8(err_chunk.as_slice()).unwrap().contains("\"error\""));
+        assert_eq!(gate.ledger.lock().charge.bytes(), expected_live);
+        assert_eq!(gate.ledger.lock().gated, 1);
+        drop(err_chunk);
+
+        // 4. Draining the live notification returns the ledger and root to zero.
+        let live_chunk = poll_next();
+        assert!(core::str::from_utf8(live_chunk.as_slice()).unwrap().contains("eth_subscription"));
+        assert_eq!(gate.ledger.lock().charge.bytes(), 0);
+        assert_eq!(gate.ledger.lock().gated, 0);
+        drop((live_chunk, sink_live, gate, calls));
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn eth_subscribe_error_close_timeout_fails_connection() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module
+            .register_subscription(
+                "eth_subscribe",
+                "eth_subscription",
+                "eth_unsubscribe",
+                move |_, pending, _, ext| {
+                    let tx = Arc::clone(&tx);
+                    async move {
+                        let sink = pending.accept().await.unwrap();
+                        tx.lock().take().unwrap().send((sink, ext)).ok().unwrap();
+                        jsonrpsee::SubscriptionCloseResponse::None
+                    }
+                },
+            )
+            .unwrap();
+        let root = Arc::new(Budget::try_new(4 << 20).unwrap());
+        let mut calls = calls(module, Vec::new(), LARGE_MAXIMUM);
+        calls.answers = Arc::clone(&root);
+        calls.subscriptions = Some(Subscriptions::new(
+            4,
+            Arc::new(Semaphore::new(4)),
+            4,
+            Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
+            8,
+            LARGE_MAXIMUM,
+            Arc::clone(&root),
+        ));
+        let reply = calls
+            .answer(
+                Shape::Single,
+                br#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":[]}"#,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (sink, ext) = rx.await.unwrap();
+        let gate = ext.get::<Arc<NotificationGate>>().cloned().unwrap();
+        let subs = calls.subscriptions.as_ref().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = subs.poll_message(&mut cx, LARGE_MAXIMUM);
+        drop(reply);
+
+        // Fill the per-connection ledger so error-close admission times out.
+        let full = try_admit(&gate, crate::rpc::server::PER_CONN_NOTIFICATION_BYTES).unwrap();
+        full.commit();
+        assert!(subs.poll_stalled(&cx).is_pending());
+
+        let close = crate::rpc::eth::subscriptions::close_with_error(
+            &sink,
+            &ext,
+            RpcError::Busy,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(matches!(close, jsonrpsee::SubscriptionCloseResponse::None));
+        assert!(subs.poll_stalled(&cx).is_ready());
+        drop((sink, ext, gate, calls));
+        assert_eq!(root.remaining(), root.limit());
     }
 }

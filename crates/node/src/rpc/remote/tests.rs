@@ -18,6 +18,8 @@ use sc_client_api::{
 };
 use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _, TransactionStatus};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Budget;
+use shukuzo_store::SeedableRandomState;
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::{self, SharedPageReader, Snapshot};
 use sp_blockchain::HeaderMetadata as _;
@@ -46,6 +48,7 @@ use crate::boundary::wire::{
 use crate::boundary::{
     BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
 };
+use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
 #[cfg(target_os = "linux")]
 use crate::rpc::remote::client::{ChainTracker, WatcherPoll};
@@ -54,6 +57,7 @@ use crate::rpc::remote::executor::{self, RemoteCallExecutor};
 #[cfg(target_os = "linux")]
 use crate::rpc::remote::services::RemoteSystem;
 use crate::rpc::remote::services::{self, RemotePool};
+use crate::rpc::{Changes, RpcError};
 
 struct FnTransport<F>(F);
 
@@ -89,7 +93,7 @@ impl<F: Fn(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryErro
     fn notify_fatal(&self, _error: &BoundaryError) {}
 }
 
-fn scripted<F>(responder: F) -> Arc<dyn BoundaryTransport>
+pub(crate) fn scripted<F>(responder: F) -> Arc<dyn BoundaryTransport>
 where
     F: FnMut(Request, CallLane) -> Result<Vec<u8>, BoundaryError> + Send + 'static,
 {
@@ -109,7 +113,7 @@ where
     Arc::new(FnTransport(move |request, lane| (responder.lock())(request, lane)))
 }
 
-fn make_reader(snapshot: &Snapshot) -> Arc<SharedPageReader> {
+pub(crate) fn make_reader(snapshot: &Snapshot) -> Arc<SharedPageReader> {
     #[cfg(target_os = "linux")]
     {
         let writer = shared_page::SharedPageWriter::try_new(snapshot).unwrap();
@@ -501,7 +505,7 @@ fn remote_storage_iter_malformed_empty_page_and_direct_trie_db_forwarding() {
     assert!(bad_iter.next_key(&trie).is_none());
 
     // RemoteTrieDb forwards raw SDK prefixes directly in one round trip.
-    let db = RemoteTrieDb::new(client, &H256::zero(), shukuzo_store::frame::CALL_BYTES);
+    let db = RemoteTrieDb::within(client, &H256::zero(), shukuzo_store::frame::CALL_BYTES);
     let mut prefixed = child_info.keyspace().to_vec();
     prefixed.extend_from_slice(b"abc");
     assert_eq!(db.get(&H256::zero(), (&prefixed, None)).unwrap(), Some(b"node-bytes".to_vec()));
@@ -1600,7 +1604,7 @@ fn remote_trie_cache_is_lazy_and_node_cache_is_bounded() {
     assert!(!trie.has_state_cache(), "raw_iter must not allocate StateCache");
 
     let budget = 8192;
-    let db = RemoteTrieDb::new(client, &H256::zero(), budget);
+    let db = RemoteTrieDb::within(client, &H256::zero(), budget);
     for index in 0..32_u64 {
         let key = H256::from_low_u64_be(index + 1);
         let node = db.get(&key, (&[], None)).unwrap().unwrap();
@@ -2080,17 +2084,33 @@ fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
 
 impl RemoteClient {
     pub(crate) fn point_client() -> Arc<Self> {
+        Self::point_client_with_pool().0
+    }
+
+    pub(crate) fn point_client_with_pool() -> (Arc<Self>, Arc<RemotePool>) {
+        Self::point_client_within(&Arc::new(Budget::try_new(1 << 30).unwrap()))
+    }
+
+    /// A client whose process budget is `memory`.
+    pub(crate) fn point_client_within(memory: &Arc<Budget>) -> (Arc<Self>, Arc<RemotePool>) {
         let transport = scripted(|request, _| match request {
             Request::Header(_) => Ok(Some(build_header(H256::zero(), 0, H256::zero())).encode()),
             other => panic!("unexpected point request: {other:?}"),
         });
         let reader = make_reader(&Snapshot::initial(&[1; 32], 0));
-        let backend =
-            Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+        let boundary = BoundaryClient::new(transport);
+        let backend = Arc::new(RemoteBackend::within(
+            memory,
+            boundary.clone(),
+            Arc::clone(&reader),
+            16 << 20,
+            SeedableRandomState::fixed(),
+        ));
         let executor =
             RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
                 .unwrap();
-        Arc::new(Self::new(backend, executor, reader))
+        let client = Arc::new(Self::new(backend, executor, Arc::clone(&reader)));
+        (client, Arc::new(RemotePool::new(boundary, reader)))
     }
 }
 
@@ -2118,4 +2138,25 @@ fn block_reads_short_circuits_on_missing_header() {
     let reads = crate::rpc::BlockReads::new(client);
     assert!(reads.read(&missing).unwrap().is_none());
     assert_eq!(header_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn storage_query_counts_the_json_it_answers() {
+    let hashes = [H256::repeat_byte(1), H256::repeat_byte(2)];
+    let changes = [
+        (0, StorageKey(vec![0xAB; 3]), Some(bytes::Bytes::from(vec![0xCD; 5]))),
+        (0, StorageKey(Vec::new()), None),
+        (1, StorageKey(vec![0xAB; 3]), Some(bytes::Bytes::new())),
+    ];
+    let record = |maximum| {
+        let mut recorded = Changes::new(ResponseLimit::new(maximum, 0));
+        for (offset, key, value) in &changes {
+            recorded.record(&hashes, *offset, key, value.clone())?;
+        }
+        Ok::<_, RpcError>(serde_json::to_string(&recorded.into_sets()).unwrap())
+    };
+    let answer = record(usize::MAX).unwrap();
+    assert_eq!(record(answer.len()).unwrap(), answer);
+    let refused = record(answer.len() - 1).unwrap_err();
+    assert!(matches!(refused, RpcError::Exceeded { maximum } if maximum == answer.len() - 1));
 }

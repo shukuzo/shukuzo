@@ -71,8 +71,8 @@ pub const USAGE: u8 = 2;
 /// 0, a failure's 1, a usage error's 2 and an interrupted command's 130.
 pub const REPAIRED: u8 = 3;
 
-/// Default number of JSON-RPC connections per listener.
-pub const RPC_MAX_CONNECTIONS: u32 = 10_000;
+/// Default number of client connections on a host with room for them.
+pub const RPC_MAX_CONNECTIONS: u32 = shukuzo_workers::budget::MOST_CONNECTIONS;
 
 /// Default number of subscriptions per JSON-RPC connection.
 pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 10_000;
@@ -319,7 +319,8 @@ pub struct Run {
     /// Who may read the chain from this node: JSON-RPC and Flight SQL.
     pub rpc: Interfaces,
     pub rpc_methods: RpcMethods,
-    pub rpc_max_connections: u32,
+    /// `--rpc-max-connections`; without it the memory plan sizes the limit.
+    pub rpc_max_connections: Option<NonZeroU32>,
     pub rpc_max_subscriptions_per_connection: u32,
     pub warp_sync_checkpoint_rpc: Option<()>,
     pub cors: Option<Cors>,
@@ -358,7 +359,7 @@ impl Run {
         pruning: pruning::Retention { states: None, blocks: None },
         rpc: Interfaces::Localhost,
         rpc_methods: RpcMethods::Auto,
-        rpc_max_connections: RPC_MAX_CONNECTIONS,
+        rpc_max_connections: None,
         rpc_max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
         warp_sync_checkpoint_rpc: None,
         cors: None,
@@ -713,8 +714,8 @@ pub fn base_path(base: Option<&PathBuf>) -> BasePath {
 /// Every value the command line does not state is the node's own: the SDK's peer slots and
 /// transport, warp sync for a live chain and full sync for a local or development
 /// one (`service::new_full` follows in full over a store holding finalized state), the configured
-/// JSON-RPC connection limit with the largest answer the shared answer allowance holds, and the
-/// SDK's runtime limits.
+/// JSON-RPC connection limit, answers of at most the fixed response size, and the SDK's runtime
+/// limits.
 pub fn configuration(
     run: &Run,
     spec: Box<dyn ChainSpec>,
@@ -927,11 +928,13 @@ fn rpc(run: &Run) -> RpcConfiguration {
     };
     let (ipv4, ipv6) = address(run.rpc);
     let port = run.ports.rpc;
+    let max_connections =
+        run.rpc_max_connections.map(NonZeroU32::get).unwrap_or(RPC_MAX_CONNECTIONS);
     let max_response_size = crate::rpc::server::answer_megabytes(RPC_MAX_REQUEST_MEGABYTES);
     let first = RpcEndpoint {
         listen_addr: SocketAddr::new(IpAddr::from(ipv4), port),
         batch_config: RpcBatchRequestConfig::Unlimited,
-        max_connections: run.rpc_max_connections,
+        max_connections,
         max_payload_in_mb: RPC_MAX_REQUEST_MEGABYTES,
         max_payload_out_mb: max_response_size,
         max_subscriptions_per_connection: run.rpc_max_subscriptions_per_connection,
@@ -951,7 +954,7 @@ fn rpc(run: &Run) -> RpcConfiguration {
     RpcConfiguration {
         addr: Some(vec![first, second]),
         methods: run.rpc_methods,
-        max_connections: run.rpc_max_connections,
+        max_connections,
         cors,
         max_request_size: RPC_MAX_REQUEST_MEGABYTES,
         max_response_size,

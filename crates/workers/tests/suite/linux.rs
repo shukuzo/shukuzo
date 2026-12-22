@@ -745,7 +745,7 @@ pub(crate) fn check_small_6g() {
                 figures[0], figures[1], figures[2], figures[3]
             );
             // Force exact-need grants across the 40 MiB base block using a holder in the same pool.
-            let (walker, _, _) = crate::take(&pool, 1).await;
+            let (walker, walker_pid, _) = crate::take(&pool, 1).await;
             let (holder, holder_pid, _) = crate::take(&pool, 1).await;
             walker.request.socket().write_all(b"T").unwrap();
             assert_eq!(reply(&walker).await, Some(b'R'));
@@ -753,14 +753,22 @@ pub(crate) fn check_small_6g() {
             assert_eq!(reply(&holder).await, Some(b'H'));
             walker.request.socket().write_all(b"D").unwrap();
             assert_eq!(reply(&walker).await, Some(b'D'));
+            let initial_sum = proc_soft_data_limit(walker_pid)
+                .saturating_add(proc_soft_data_limit(holder_pid));
             let mut exhausted_on_block = false;
             for _ in 0..48 {
-                let before_drop = proc_soft_data_limit(holder_pid);
-                for _ in 0..10 {
-                    holder.request.socket().write_all(b"-").unwrap();
-                    assert_eq!(reply(&holder).await, Some(b'-'));
-                    if proc_soft_data_limit(holder_pid) < before_drop {
-                        break;
+                let current_sum = proc_soft_data_limit(walker_pid)
+                    .saturating_add(proc_soft_data_limit(holder_pid));
+                // Only shrink holder when pool headroom is below 36 MiB so free space stays
+                // below walker's 84 MiB head grant even when holder's Plan::Down exceeds 32 MiB.
+                if initial_sum.saturating_sub(current_sum) < (36 << 20) {
+                    let before_drop = proc_soft_data_limit(holder_pid);
+                    for _ in 0..10 {
+                        holder.request.socket().write_all(b"-").unwrap();
+                        assert_eq!(reply(&holder).await, Some(b'-'));
+                        if proc_soft_data_limit(holder_pid) < before_drop {
+                            break;
+                        }
                     }
                 }
                 walker.request.socket().write_all(b"+").unwrap();

@@ -11,7 +11,10 @@ use parking_lot::Mutex;
 use shukuzo_store::SeedableRandomState;
 use tokio::net::TcpStream;
 
-use crate::rpc::server::input;
+fn peek_socket(stream: &TcpStream, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {
+    let mut byte = [0];
+    stream.poll_peek(cx, &mut tokio::io::ReadBuf::new(&mut byte))
+}
 
 /// Minimum retained capacity before shrinking the peer map.
 const MIN_CAPACITY: usize = 16;
@@ -159,6 +162,11 @@ pub(crate) struct Parking {
 }
 
 impl Parking {
+    /// Whether this connection was chosen for idle eviction by the acceptor.
+    pub(crate) fn evicted(&self) -> bool {
+        self.registered.as_ref().is_some_and(Registered::chosen)
+    }
+
     /// Polls for the first byte as `poll_peek` does, marked idle meanwhile: `Ok(0)` once the
     /// acceptor has chosen this connection, even if input arrived at the same time.
     pub(crate) fn poll_peek(
@@ -171,14 +179,14 @@ impl Parking {
         if let Some(registered) = self.registered.as_mut()
             && registered.mark.is_some()
         {
-            let Poll::Ready(result) = input::poll_peek(stream, cx) else {
+            let Poll::Ready(result) = peek_socket(stream, cx) else {
                 registered.entry.waker.register(cx.waker());
                 return if registered.chosen() { Poll::Ready(Ok(0)) } else { Poll::Pending };
             };
             return Poll::Ready(if registered.resume() { result } else { Ok(0) });
         }
         // Fast path: already-readable keep-alive sockets avoid the idle mutex altogether.
-        if let Poll::Ready(result) = input::poll_peek(stream, cx) {
+        if let Poll::Ready(result) = peek_socket(stream, cx) {
             return Poll::Ready(result);
         }
         let registered =
@@ -197,8 +205,7 @@ mod tests {
     use shukuzo_store::SeedableRandomState;
     use tokio::io::AsyncWriteExt as _;
 
-    use crate::rpc::server::idle::{Idle, Parking};
-    use crate::rpc::server::input;
+    use crate::sockets::idle::{Idle, Parking, peek_socket};
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -314,9 +321,9 @@ mod tests {
         assert!(parking.poll_peek(&idle, &peer, &server, &mut cx).is_pending());
         client.write_all(b"x").await.unwrap();
         server.readable().await.unwrap();
-        assert!(matches!(input::poll_peek(&server, &mut cx), Poll::Ready(Ok(1))));
+        assert!(matches!(peek_socket(&server, &mut cx), Poll::Ready(Ok(1))));
         assert!(idle.close_oldest(&peer.ip()));
         assert!(matches!(parking.poll_peek(&idle, &peer, &server, &mut cx), Poll::Ready(Ok(0))));
-        assert!(matches!(input::poll_peek(&server, &mut cx), Poll::Ready(Ok(1))));
+        assert!(matches!(peek_socket(&server, &mut cx), Poll::Ready(Ok(1))));
     }
 }

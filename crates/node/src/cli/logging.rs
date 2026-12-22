@@ -125,8 +125,6 @@ impl<
 /// Reasons the event stream is not installed.
 #[derive(Debug)]
 pub enum LoggingError {
-    /// The `log` records were not routed to `tracing`: a logger is already installed.
-    InstallLogger(log::SetLoggerError),
     /// The subscriber was not installed: another is already the global default.
     InstallSubscriber(tracing::subscriber::SetGlobalDefaultError),
     /// A directive of `RUST_LOG` does not parse.
@@ -141,7 +139,6 @@ pub enum LoggingError {
 impl fmt::Display for LoggingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InstallLogger(source) => fmt::Display::fmt(source, f),
             Self::InstallSubscriber(source) => fmt::Display::fmt(source, f),
             Self::InvalidDirective { directive, source: _ } => {
                 write!(f, "log filter directive {directive}")
@@ -153,14 +150,25 @@ impl fmt::Display for LoggingError {
 impl error::Error for LoggingError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::InstallLogger(source) => error::Error::source(source),
             Self::InstallSubscriber(source) => error::Error::source(source),
             Self::InvalidDirective { directive: _, source } => Some(source),
         }
     }
 }
 
-/// Installs the logger and raises the open-file limit.
+/// Raises the process's open-file soft limit to its hard limit, emitting a diagnostic event on
+/// refusal.
+pub fn raise_fd_limit() {
+    if let Err(error) = fdlimit::raise_fd_limit() {
+        event::Diagnostic::Descriptors { error: &error }.emit();
+    }
+}
+
+/// Installs the global tracing subscriber and routes `log` records into it.
+///
+/// If a `log` logger is already installed, its max level is updated and subscriber installation
+/// still proceeds. Raising the open-file descriptor limit is handled separately by
+/// [`raise_fd_limit`].
 ///
 /// This is sc-cli's `CliConfiguration::init` (`config.rs:636-688`). sc-tracing's `LoggerBuilder`
 /// builds only its own format, so the subscriber is assembled here from its parts: an `EnvFilter`
@@ -192,12 +200,12 @@ pub fn init(
         Some(level) => level,
         None => tracing::level_filters::LevelFilter::INFO,
     };
-    // reason: the runtime's `max_level` host call reads this level, so it formats no record a production
-    // build compiles out.
-    tracing_log::LogTracer::builder()
-        .with_max_level(level.as_log().min(log::STATIC_MAX_LEVEL))
-        .init()
-        .map_err(LoggingError::InstallLogger)?;
+    // reason: the runtime's `max_level` host call reads this level, so it formats no record a
+    // production build compiles out; an already-installed `log` logger must not skip subscriber setup.
+    let max_log_level = level.as_log().min(log::STATIC_MAX_LEVEL);
+    if tracing_log::LogTracer::builder().with_max_level(max_log_level).init().is_err() {
+        log::set_max_level(max_log_level);
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "the global subscriber owns standard error for the life of the process; main's handle is borrowed by `run`"
@@ -212,9 +220,6 @@ pub fn init(
         tracing_subscriber::registry().with(filter).with(output),
     )
     .map_err(LoggingError::InstallSubscriber)?;
-    if let Err(error) = fdlimit::raise_fd_limit() {
-        event::Diagnostic::Descriptors { error: &error }.emit();
-    }
     Ok(())
 }
 

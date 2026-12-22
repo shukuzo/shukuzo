@@ -64,8 +64,13 @@ fn host_bounds_errors_allocate_only_their_message() {
     let engine = wasmtime::Engine::default();
     let module = wasmtime::Module::new(&engine, crate::PROBE).unwrap();
     let pre = crate::linker::<crate::FixedView>(&engine).unwrap().instantiate_pre(&module).unwrap();
-    let mut store =
-        crate::BoundStore::instantiate(&pre, "memory", crate::Guest::default()).unwrap();
+    let mut store = crate::BoundStore::instantiate(
+        &pre,
+        "memory",
+        crate::FixedView::default(),
+        crate::Guest::default(),
+    )
+    .unwrap();
     store.data_mut().heap = Some(crate::allocator::HeapAllocator::new(0));
     let mut context = crate::HostCall(store.context());
     let (read, read_calls) = shukuzo_test_utils::allocations::counted(|| {
@@ -954,6 +959,33 @@ fn reopened_forms_skip_compilation() {
     let reader = opened(directory.path());
     let _ = reader.call(&mut ext, &substitute, "empty", &[], CallContext::Onchain).0.unwrap();
     assert!(reader.shared.forms.lock().announce(&sp_core::hashing::blake2_256(&old)));
+}
+
+#[test]
+fn a_walk_spares_forms_written_since_the_executor_opened() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let wasm = tagged(14);
+    run(&opened(directory.path()), &wasm);
+    let engine = std::fs::read_dir(directory.path()).unwrap().next().unwrap().unwrap().path();
+    let names = || {
+        std::fs::read_dir(&engine)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let held = names();
+    for stale in [".tmpstale", ".tmpgone", "unheld.cwasm"] {
+        std::fs::write(engine.join(stale), []).unwrap();
+    }
+    let executor = opened(directory.path());
+    std::fs::remove_file(engine.join(".tmpgone")).unwrap();
+    std::fs::write(engine.join(".tmplive"), []).unwrap();
+    let mut walk = executor.walk().unwrap();
+    walk.retain(&sp_core::hashing::blake2_256(&wasm));
+    walk.finish().unwrap();
+    let mut expected = held;
+    assert!(expected.insert(String::from(".tmplive")));
+    assert_eq!(names(), expected);
 }
 
 #[test]

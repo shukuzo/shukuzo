@@ -183,10 +183,6 @@ impl Visitor<'_> for IndexVisitor {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "serde's derive buffers the flattened fields with to_string and to_vec"
-)]
 mod request;
 
 pub(crate) use request::TransactionRequest;
@@ -201,23 +197,6 @@ fn chain_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D
         return Err(D::Error::custom("chainId must contain 1 to 16 hexadecimal digits"));
     }
     U256::deserialize(StringDeserializer::<D::Error>::new(text)).map(|value| Some(value.as_u64()))
-}
-
-#[derive(Deserialize)]
-struct Payload {
-    input: Option<Bytes>,
-    data: Option<Bytes>,
-}
-
-fn data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-    let Payload { input, data } = Payload::deserialize(deserializer)?;
-    match (input, data) {
-        (Some(input), Some(data)) if input.0 != data.0 => {
-            Err(D::Error::custom("Ambiguous value for `data` and `input`"))
-        }
-        (Some(input), _) | (None, Some(input)) => Ok(input.into_vec()),
-        (None, None) => Ok(Vec::new()),
-    }
 }
 
 #[derive(Deserialize, parity_scale_codec::Encode)]

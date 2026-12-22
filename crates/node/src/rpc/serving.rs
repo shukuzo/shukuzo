@@ -9,6 +9,7 @@ use std::time::Instant;
 use jsonrpsee::core::BoxError;
 use sc_rpc_server::SubscriptionIdProvider;
 use sc_service::{ChainSpec, TaskManager};
+use shukuzo_core::memory::Budget;
 use shukuzo_store::SeedableRandomState;
 use shukuzo_workers::shared_page::SharedPageReader;
 use substrate_prometheus_endpoint::Registry;
@@ -26,6 +27,19 @@ pub struct Started<T> {
     pub server: server::Server,
     pub failed: mpsc::Receiver<BoxError>,
     pub captured: T,
+}
+
+pub struct Prepared<T> {
+    server: server::PreparedServer,
+    captured: T,
+}
+
+impl<T> Prepared<T> {
+    /// Spawns all prepared accept loops without failing.
+    pub fn start(self) -> Started<T> {
+        let (server, failed) = self.server.start();
+        Started { server, failed, captured: self.captured }
+    }
 }
 
 pub struct Services {
@@ -50,13 +64,15 @@ pub struct Endpoint<'startup> {
 
 impl Services {
     pub fn try_new(
+        memory: &Arc<Budget>,
         boundary: &BoundaryClient,
         shared_page: &Arc<SharedPageReader>,
         receive_form: FormReceiver,
         read_cache_bytes: usize,
         hasher: SeedableRandomState,
     ) -> Result<Self, BoxError> {
-        let backend = Arc::new(RemoteBackend::with_cache(
+        let backend = Arc::new(RemoteBackend::within(
+            memory,
             boundary.clone(),
             Arc::clone(shared_page),
             read_cache_bytes,
@@ -77,12 +93,12 @@ impl Services {
         self.client.spawn_wakeup_thread(Arc::clone(&self.pool), Arc::clone(&self.system), on_fatal)
     }
 
-    /// Capture the in-memory method table before the server takes its native entries.
-    pub fn start<T, F: FnOnce(&jsonrpsee::RpcModule<()>) -> T>(
+    /// Builds the RPC surface and spawns serving threads without starting accept loops yet.
+    pub fn prepare<T, F: FnOnce(&jsonrpsee::RpcModule<()>) -> T>(
         &self,
         endpoint: Endpoint<'_>,
         capture: F,
-    ) -> Result<Started<T>, BoxError> {
+    ) -> Result<Prepared<T>, BoxError> {
         let Endpoint {
             bound,
             registry,
@@ -106,7 +122,7 @@ impl Services {
             spawner: tasks.spawn_handle(),
             serving: Arc::clone(&serving),
             runtime_slots,
-            input: Arc::clone(bound.input()),
+            budget: Arc::clone(bound.budget()),
             chain_spec,
             impl_name: config.impl_name,
             impl_version: config.impl_version,
@@ -120,7 +136,7 @@ impl Services {
             prometheus_registry: registry,
         })?;
         let captured = capture(remote.module());
-        let (server, failed) = server::start_serving(
+        let server = server::prepare_serving(
             bound,
             registry,
             runtime,
@@ -129,7 +145,16 @@ impl Services {
             serving,
             crate::sockets::FIRST_REQUEST,
         )?;
-        Ok(Started { server, failed, captured })
+        Ok(Prepared { server, captured })
+    }
+
+    /// Capture the in-memory method table before the server takes its native entries.
+    pub fn start<T, F: FnOnce(&jsonrpsee::RpcModule<()>) -> T>(
+        &self,
+        endpoint: Endpoint<'_>,
+        capture: F,
+    ) -> Result<Started<T>, BoxError> {
+        Ok(self.prepare(endpoint, capture)?.start())
     }
 }
 

@@ -9778,6 +9778,7 @@ dependencies = [
  "shukuzo-workers",
  "signal-hook",
  "smallvec",
+ "socket2 0.6.5",
  "soketto",
  "sp-api",
  "sp-block-builder",

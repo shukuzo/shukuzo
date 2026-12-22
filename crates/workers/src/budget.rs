@@ -1,17 +1,101 @@
-//! Default query memory budget derived from machine memory and cgroup v2 limits.
+//! The node's memory plan, derived from machine memory, cgroup v2 limits and the open-file limit.
 
 use core::fmt;
+use core::num::NonZero;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
-/// Memory reserved for the node process outside the query worker pool.
-pub const NODE_BYTES: usize = 2 << 30;
+use rustix::process::{self, Resource};
+
+use crate::pool;
+
+/// Further runtimes an archive's calls can make the node keep beside the head's own.
+pub const ARCHIVE_RUNTIMES: usize = 15;
+
+/// Further runtimes a node keeping a window of recent states needs: such a window crosses one
+/// upgrade.
+pub const WINDOW_RUNTIMES: usize = 1;
+
+/// Connections the node serves by default on a host with room for them.
+pub const MOST_CONNECTIONS: u32 = 10_000;
+
+/// Stack of each thread in the serving process.
+pub const THREAD_STACK_BYTES: usize = 2 << 20;
+
+/// Request memory only small requests may take, so slow readers of large answers cannot make a
+/// health check wait.
+pub const SMALL_RESERVE_BYTES: usize = 16 << 20;
+
+/// The node's private memory at the head of an archive, measured at 948 MiB. It holds the store
+/// cache and the head's runtimes.
+const NODE_HEAP_BYTES: usize = 948 << 20;
+
+/// Private memory of one more cached runtime, measured.
+const RUNTIME_BYTES: usize = 30 << 20;
+
+/// One history answer to each of the 8 outgoing, 32 incoming and 100 incoming light peers.
+const HISTORY_BYTES: usize = (8 + 32 + 100) * (2 << 20);
+
+/// The transaction pool's ready and future limits and its validation metadata.
+const TRANSACTIONS_BYTES: usize = 86 << 20;
+
+/// Two whole frames between the node and its serving process.
+pub const BOUNDARY_BYTES: usize = 64 << 20;
+
+/// Page tables, kernel stacks and slabs, measured at no more than 10 MiB.
+const KERNEL_BYTES: usize = 16 << 20;
+
+/// Page cache left to the node: 123 MiB of executable pages measured resident in its processes,
+/// and as much again for the store's.
+const PAGE_CACHE_BYTES: usize = 256 << 20;
+
+/// Kernel memory a stalled connection holds: 128 KiB of answer, and the 69,632 bytes the kernel
+/// accepts on an empty receive queue whatever its limit.
+const SOCKET_BYTES: usize = 131_072 + 69_632;
+
+/// Sockets take at most this part of the memory the node leaves, the query memory the others.
+const SOCKET_SHARE: usize = 3;
+
+/// A zygote's image, measured at 10.3 MiB. A new zygote loads while the old one still runs.
+const IMAGE_BYTES: usize = 16 << 20;
+
+/// The serving process's heap at rest, measured at 10 MiB, with its slabs and allocator metadata.
+pub const SERVING_HEAP_BYTES: usize = 32 << 20;
+
+/// Memory one statement costs the pool at least (`QUERY_BYTES + STACK_BYTES + CALL_BYTES`), which
+/// bounds how many run at once.
+const STATEMENT_BYTES: usize = 96 << 20;
+
+/// The largest WebSocket request while it is decoded, the largest answer while a native method
+/// completes it, and the small requests' own part.
+const LEAST_REQUEST_BYTES: usize = 65_454_080 + (112 << 20) + SMALL_RESERVE_BYTES;
+
+/// Threads for the metrics listeners, one per address family.
+const METRICS_THREADS: usize = 2;
+
+/// Descriptors of one statement in the serving process, beside its lane.
+const STATEMENT_DESCRIPTORS: usize = 3;
+
+/// Listeners, event queues, logs and the grant socket.
+const PROCESS_DESCRIPTORS: usize = 1024;
+
+/// Owners of memory beside the connections and the query memory.
+const NODE_TERMS: usize = 7;
+
+/// Owners of the memory serving cannot do without.
+const SERVING_TERMS: usize = 7;
+
+/// The most memory kept runtime call results take from a large pool.
+const CALL_MEMO_BYTES: usize = 2 << 30;
+
+/// The most memory kept store reads take from a large pool.
+const READ_CACHE_BYTES: usize = 512 << 20;
 
 /// Maximum bytes read from small procfs and cgroup control files.
 const CONTROL_READ_BYTES: u64 = 16 << 10;
 
-/// Failure to determine the query memory budget from host limits or `--query-memory`.
+/// Failure to plan the node's memory from host limits and the operator's options.
 #[derive(Debug)]
 pub enum BudgetError {
     /// A cgroup v2 limit file contained an unparseable byte count.
@@ -19,19 +103,21 @@ pub enum BudgetError {
         /// Path of the malformed control file.
         path: PathBuf,
     },
-    /// Explicit `--query-memory` exceeded the memory available after [`NODE_BYTES`].
-    ExceedsAvailable {
-        /// Byte count requested by `--query-memory`.
-        requested: usize,
-        /// Maximum query memory available from host or cgroup limits less [`NODE_BYTES`].
-        available: usize,
-        /// Source of `available`.
-        source: Source,
+    /// The open-file limit does not hold the connections beside the descriptors the node needs.
+    DescriptorsExceeded {
+        /// The hard `RLIMIT_NOFILE`.
+        limit: usize,
+        /// Descriptors reserved for what the node opens itself.
+        reserved: Descriptors,
+        /// Connections asked for, or one where none was.
+        connections: u32,
     },
     /// Reading a procfs or cgroup control file failed.
     Io(io::Error),
     /// `/proc/meminfo` was missing `MemTotal:` or contained an unparseable or overflowing value.
     MemTotalInvalid,
+    /// The plan needs more memory than there is, or gives serving less than it needs.
+    MemoryExceeded(Box<MemoryPlan>),
 }
 
 impl fmt::Display for BudgetError {
@@ -42,10 +128,17 @@ impl fmt::Display for BudgetError {
             Self::CgroupLimitInvalid { path } => {
                 write!(f, "invalid cgroup memory limit in {}", path.display())
             }
-            Self::ExceedsAvailable { requested, available, source } => write!(
+            Self::DescriptorsExceeded { limit, reserved, connections } => write!(
                 f,
-                "--query-memory ({requested} bytes) exceeds available query memory \
-                 ({available} bytes from {source})"
+                "{connections} connections do not fit the open-file limit of {limit} beside {} \
+                 store files, {} boundary lanes, {} for statements and {PROCESS_DESCRIPTORS} for \
+                 the process; raise LimitNOFILE or lower --rpc-max-connections",
+                reserved.store_files, reserved.lanes, reserved.statements
+            ),
+            Self::MemoryExceeded(plan) => write!(
+                f,
+                "the node does not fit its memory, {plan}; raise the memory limit, or change \
+                 --query-memory or --rpc-max-connections"
             ),
         }
     }
@@ -57,7 +150,8 @@ impl core::error::Error for BudgetError {
             Self::Io(error) => Some(error),
             Self::MemTotalInvalid
             | Self::CgroupLimitInvalid { path: _ }
-            | Self::ExceedsAvailable { requested: _, available: _, source: _ } => None,
+            | Self::DescriptorsExceeded { limit: _, reserved: _, connections: _ }
+            | Self::MemoryExceeded(_) => None,
         }
     }
 }
@@ -68,17 +162,17 @@ impl From<io::Error> for BudgetError {
     }
 }
 
-/// How the node's query memory budget was determined.
+/// Where a memory figure comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// Explicitly supplied via `--query-memory`.
     Option,
-    /// Derived from machine memory (`/proc/meminfo`) less [`NODE_BYTES`].
+    /// Machine memory (`/proc/meminfo`).
     Machine {
         /// Total machine memory in bytes.
         total: usize,
     },
-    /// Derived from a cgroup v2 limit file (`memory.max` or `memory.high`) less [`NODE_BYTES`].
+    /// A cgroup v2 limit file (`memory.max` or `memory.high`).
     Cgroup {
         /// Control file name (`"memory.max"` or `"memory.high"`).
         file: &'static str,
@@ -91,40 +185,278 @@ impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Option => f.write_str("--query-memory"),
-            Self::Machine { total } => {
-                write!(f, "machine memory ({total} bytes) less {NODE_BYTES}-byte node reserve")
-            }
-            Self::Cgroup { file, limit } => {
-                write!(f, "cgroup {file} ({limit} bytes) less {NODE_BYTES}-byte node reserve")
-            }
+            Self::Machine { total } => write!(f, "machine memory ({total} bytes)"),
+            Self::Cgroup { file, limit } => write!(f, "cgroup {file} ({limit} bytes)"),
         }
     }
 }
 
-/// Resolves the query memory budget and its source from Linux host and cgroup limits.
-pub fn resolve(explicit: Option<usize>) -> Result<(usize, Source), BudgetError> {
-    resolve_with(
-        explicit,
-        Path::new("/proc/meminfo"),
-        Path::new("/proc/self/cgroup"),
-        Path::new("/sys/fs/cgroup"),
-    )
+/// What the host and the operator decide, known before the store opens or a listener binds.
+#[derive(Debug, Clone, Copy)]
+pub struct Needs {
+    /// CPUs available to the node.
+    pub cpus: NonZero<usize>,
+    /// Further runtimes the kept states need: [`ARCHIVE_RUNTIMES`] or [`WINDOW_RUNTIMES`].
+    pub runtimes: usize,
+    /// Files the store keeps open.
+    pub store_files: usize,
+    /// `--query-memory`.
+    pub query_memory: Option<usize>,
+    /// `--rpc-max-connections`.
+    pub connections: Option<NonZero<u32>>,
 }
 
-fn resolve_with(
-    explicit: Option<usize>,
-    meminfo: &Path,
-    cgroup_file: &Path,
-    cgroup_root: &Path,
-) -> Result<(usize, Source), BudgetError> {
-    let (derived, source) = resolve_from(meminfo, cgroup_file, cgroup_root)?;
-    match explicit {
-        Some(requested) if requested > derived => {
-            Err(BudgetError::ExceedsAvailable { requested, available: derived, source })
+/// Descriptors the node opens beside its connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Descriptors {
+    /// Files the store keeps open.
+    pub store_files: usize,
+    /// Sockets between the node and its serving process.
+    pub lanes: usize,
+    /// Descriptors of the statements that can run at once.
+    pub statements: usize,
+}
+
+impl Descriptors {
+    /// The most any query memory within `available` bytes can need.
+    fn most(needs: &Needs, available: usize) -> Self {
+        let statements = statements(needs.cpus, available);
+        let cpus = needs.cpus.get();
+        Self {
+            store_files: needs.store_files,
+            lanes: cpus.saturating_add(cpus.max(2)).saturating_add(statements),
+            statements: STATEMENT_DESCRIPTORS * statements,
         }
-        Some(requested) => Ok((requested, Source::Option)),
-        None => Ok((derived, source)),
     }
+
+    const fn total(self) -> usize {
+        self.store_files
+            .saturating_add(self.lanes)
+            .saturating_add(self.statements)
+            .saturating_add(PROCESS_DESCRIPTORS)
+    }
+}
+
+/// One named part of a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Term {
+    /// The owner of the bytes.
+    pub name: &'static str,
+    /// The most it holds.
+    pub bytes: usize,
+}
+
+impl fmt::Display for Term {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.name, self.bytes)
+    }
+}
+
+/// Every byte the node may use, by owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPlan {
+    /// The least of machine memory and the cgroup limits.
+    pub available: usize,
+    /// Where `available` comes from.
+    pub source: Source,
+    /// The node process and the kernel memory of everything but connections.
+    pub node: [Term; NODE_TERMS],
+    /// Connections all JSON-RPC and Flight SQL listeners share.
+    pub connections: u32,
+    /// The pool the serving process and the query workers share.
+    pub query_memory: usize,
+    /// How the serving process divides its part of the pool.
+    pub serving: Serving,
+}
+
+impl MemoryPlan {
+    /// Plans the memory of this host or cgroup for `needs`.
+    pub fn resolve(needs: &Needs) -> Result<Self, BudgetError> {
+        let (available, source) = available_memory(
+            Path::new("/proc/meminfo"),
+            Path::new("/proc/self/cgroup"),
+            Path::new("/sys/fs/cgroup"),
+        )?;
+        let descriptors = process::getrlimit(Resource::Nofile)
+            .maximum
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(usize::MAX);
+        Self::of(needs, available, &source, descriptors)
+    }
+
+    /// Kernel memory the connections can hold.
+    #[must_use]
+    pub fn socket_bytes(&self) -> usize {
+        kernel_bytes(self.connections)
+    }
+
+    fn of(
+        needs: &Needs,
+        available: usize,
+        source: &Source,
+        descriptors: usize,
+    ) -> Result<Self, BudgetError> {
+        let node = [
+            Term { name: "node heap", bytes: NODE_HEAP_BYTES },
+            Term { name: "cached runtimes", bytes: needs.runtimes.saturating_mul(RUNTIME_BYTES) },
+            Term { name: "history answers", bytes: HISTORY_BYTES },
+            Term { name: "transaction pool", bytes: TRANSACTIONS_BYTES },
+            Term { name: "boundary frames", bytes: BOUNDARY_BYTES },
+            Term { name: "kernel", bytes: KERNEL_BYTES },
+            Term { name: "page cache", bytes: PAGE_CACHE_BYTES },
+        ];
+        // A plan that leaves nothing is refused below with these terms.
+        let room = available.saturating_sub(total(&node));
+        let reserved = Descriptors::most(needs, available);
+        let held = u32::try_from(descriptors.saturating_sub(reserved.total())).unwrap_or(u32::MAX);
+        let connections = match needs.connections {
+            Some(asked) => asked.get(),
+            None => {
+                let sockets = match needs.query_memory {
+                    Some(query) => room.saturating_sub(query),
+                    None => room
+                        .saturating_sub(Serving::least_query(needs.cpus))
+                        .min(room / SOCKET_SHARE),
+                };
+                let fit = u32::try_from(sockets / SOCKET_BYTES).unwrap_or(u32::MAX);
+                fit.min(held).clamp(1, MOST_CONNECTIONS)
+            }
+        };
+        if connections > held {
+            return Err(BudgetError::DescriptorsExceeded {
+                limit: descriptors,
+                reserved,
+                connections,
+            });
+        }
+        let left = room.saturating_sub(kernel_bytes(connections));
+        let query_memory = needs.query_memory.unwrap_or(left);
+        let serving = Serving::of(needs.cpus, query_memory);
+        let plan = Self { available, source: *source, node, connections, query_memory, serving };
+        if query_memory > left || total(&serving.least) > query_memory {
+            return Err(BudgetError::MemoryExceeded(Box::new(plan)));
+        }
+        Ok(plan)
+    }
+}
+
+impl fmt::Display for MemoryPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.source)?;
+        for term in self.node {
+            write!(f, "{term}, ")?;
+        }
+        write!(
+            f,
+            "{} connections {}, query memory {}, of which serving needs {} (",
+            self.connections,
+            self.socket_bytes(),
+            self.query_memory,
+            total(&self.serving.least)
+        )?;
+        for (index, term) in self.serving.least.into_iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            write!(f, "{separator}{term}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// The serving process's part of the query memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Serving {
+    /// What the process needs to answer the largest request.
+    pub least: [Term; SERVING_TERMS],
+    /// Runtime workers, RPC threads and fast lanes.
+    pub width: NonZero<usize>,
+    /// Threads the process can run at once.
+    pub threads: usize,
+    /// Most bytes requests, answers and connections hold at once.
+    pub working: usize,
+    /// Most bytes of kept runtime call results.
+    pub call_memo: usize,
+    /// Most bytes of kept store reads.
+    pub read_cache: usize,
+}
+
+impl Serving {
+    /// Computes the serving child's sub-budgets and width for `cpus` and `query_memory`.
+    #[must_use]
+    pub fn of(cpus: NonZero<usize>, query_memory: usize) -> Self {
+        let call_memo = (query_memory / 8).min(CALL_MEMO_BYTES);
+        let read_cache = (query_memory / 16).min(READ_CACHE_BYTES);
+        let headroom = shukuzo_allocator::HEAD_BYTES
+            .max(query_memory / shukuzo_allocator::HEAD_DIVISOR)
+            .next_multiple_of(shukuzo_allocator::GRANT_BYTES);
+        let others = [
+            Term { name: "zygote images", bytes: 2 * IMAGE_BYTES },
+            Term { name: "page tables", bytes: query_memory / 512 },
+            Term { name: "grant headroom", bytes: headroom },
+            Term { name: "serving heap", bytes: SERVING_HEAP_BYTES },
+            Term { name: "caches", bytes: shukuzo_allocator::mapped_bytes(call_memo + read_cache) },
+            Term { name: "requests", bytes: shukuzo_allocator::mapped_bytes(LEAST_REQUEST_BYTES) },
+        ];
+        // Each unit of width needs a runtime worker, an RPC thread and two blocking threads. Two
+        // auxiliary threads beside them wake remote calls and request memory grants asynchronously.
+        let services = statements(cpus, query_memory) + METRICS_THREADS + 2;
+        let stacks = query_memory.saturating_sub(total(&others)).min(query_memory / 4);
+        let most = NonZero::new((stacks / THREAD_STACK_BYTES).saturating_sub(services) / 4)
+            .unwrap_or(NonZero::<usize>::MIN);
+        let width = cpus.min(most);
+        let threads = width.get() + 3 * width.get().max(2) + services;
+        let [images, tables, free, heap, caches, requests] = others;
+        let threaded = Term { name: "thread stacks", bytes: threads * THREAD_STACK_BYTES };
+        let least = [images, tables, free, heap, threaded, caches, requests];
+        // Statements keep half of a pool that holds more than the least.
+        let spare = query_memory.saturating_sub(total(&least)) / 5 * 4;
+        let share = (query_memory / 2).saturating_sub(LEAST_REQUEST_BYTES);
+        let working = LEAST_REQUEST_BYTES + spare.min(share);
+        Self { least, width, threads, working, call_memo, read_cache }
+    }
+
+    /// The limit of the process's one budget: its requests, and caches that never take their part.
+    #[must_use]
+    pub const fn budget_bytes(&self) -> usize {
+        self.working + self.call_memo + self.read_cache
+    }
+
+    /// Bytes reserved for all serving process thread stacks.
+    #[must_use]
+    pub const fn stack_bytes(&self) -> usize {
+        self.threads * THREAD_STACK_BYTES
+    }
+
+    /// Bytes the process maps whatever it serves.
+    #[must_use]
+    pub const fn fixed_bytes(&self) -> usize {
+        SERVING_HEAP_BYTES + self.stack_bytes()
+    }
+
+    /// The least query memory that holds what it makes the process need.
+    fn least_query(cpus: NonZero<usize>) -> usize {
+        let mut query = 0;
+        // Bound: each byte adds less than half a byte of need, so the shortfall halves until none is left.
+        loop {
+            let least = total(&Self::of(cpus, query).least);
+            if least <= query {
+                return query;
+            }
+            query = least;
+        }
+    }
+}
+
+/// Statements a pool of `query_memory` bytes can run at once.
+fn statements(cpus: NonZero<usize>, query_memory: usize) -> usize {
+    pool::max_workers(cpus).min((query_memory / STATEMENT_BYTES).max(1))
+}
+
+fn kernel_bytes(connections: u32) -> usize {
+    usize::try_from(connections).unwrap_or(usize::MAX).saturating_mul(SOCKET_BYTES)
+}
+
+fn total(terms: &[Term]) -> usize {
+    terms.iter().fold(0, |sum, term| sum.saturating_add(term.bytes))
 }
 
 fn read_bounded(path: &Path) -> io::Result<String> {
@@ -202,7 +534,8 @@ fn apply_cgroup_limits(
     Ok(())
 }
 
-fn resolve_from(
+/// The least of machine memory and the cgroup limits.
+fn available_memory(
     meminfo: &Path,
     cgroup_file: &Path,
     cgroup_root: &Path,
@@ -211,14 +544,15 @@ fn resolve_from(
     let mut best = machine;
     let mut source = Source::Machine { total: machine };
     apply_cgroup_limits(cgroup_file, cgroup_root, &mut best, &mut source)?;
-    Ok((best.saturating_sub(NODE_BYTES), source))
+    Ok((best, source))
 }
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZero;
     use std::fs;
 
-    use crate::budget::{self, Source};
+    use crate::budget::{self, BudgetError, MemoryPlan, Needs, Serving, Source};
 
     #[test]
     fn picks_smallest_of_machine_and_cgroup_v2_ancestors() {
@@ -235,66 +569,147 @@ mod tests {
         fs::write(&cgroup_file, "0::/user.slice/shukuzo.service\n").unwrap();
 
         // No cgroup limits -> machine memory.
-        let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
-        assert_eq!(limit, (32 << 30) - budget::NODE_BYTES);
+        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        assert_eq!(limit, 32 << 30);
         assert_eq!(source, Source::Machine { total: 32 << 30 });
 
         // Parent memory.max = 16 GiB, leaf memory.max = max -> picks parent 16 GiB.
         fs::write(parent.join("memory.max"), format!("{}\n", 16_u64 << 30)).unwrap();
         fs::write(leaf.join("memory.max"), "max\n").unwrap();
-        let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
-        assert_eq!(limit, (16 << 30) - budget::NODE_BYTES);
+        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        assert_eq!(limit, 16 << 30);
         assert_eq!(source, Source::Cgroup { file: "memory.max", limit: 16 << 30 });
 
         // Leaf memory.high = 10 GiB -> picks leaf memory.high.
         fs::write(leaf.join("memory.high"), format!("{}\n", 10_u64 << 30)).unwrap();
-        let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
-        assert_eq!(limit, (10 << 30) - budget::NODE_BYTES);
+        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        assert_eq!(limit, 10 << 30);
         assert_eq!(source, Source::Cgroup { file: "memory.high", limit: 10 << 30 });
 
         // Machine smaller than cgroup -> picks machine.
         fs::write(&meminfo, "MemTotal:        8388608 kB\n").unwrap();
-        let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
-        assert_eq!(limit, (8 << 30) - budget::NODE_BYTES);
+        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        assert_eq!(limit, 8 << 30);
         assert_eq!(source, Source::Machine { total: 8 << 30 });
 
         // cgroup v1 line only -> ignores cgroup, uses machine.
         fs::write(&cgroup_file, "1:memory:/docker/abc\n").unwrap();
         fs::write(&meminfo, "MemTotal:       33554432 kB\n").unwrap();
-        let (limit, source) = budget::resolve_from(&meminfo, &cgroup_file, &root).unwrap();
-        assert_eq!(limit, (32 << 30) - budget::NODE_BYTES);
+        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        assert_eq!(limit, 32 << 30);
         assert_eq!(source, Source::Machine { total: 32 << 30 });
     }
 
-    #[test]
-    fn explicit_budget_cannot_exceed_available() {
-        let dir = tempfile::tempdir().unwrap();
-        let meminfo = dir.path().join("meminfo");
-        let cgroup_file = dir.path().join("cgroup");
-        let root = dir.path().join("sys_cgroup");
-        fs::create_dir_all(&root).unwrap();
-        // 8 GiB machine memory -> 6 GiB available after NODE_BYTES.
-        fs::write(&meminfo, "MemTotal:        8388608 kB\n").unwrap();
-        fs::write(&cgroup_file, "0::/\n").unwrap();
+    const GIB: usize = 1 << 30;
 
-        let available = (8 << 30) - budget::NODE_BYTES;
-        assert_eq!(
-            budget::resolve_with(Some(available), &meminfo, &cgroup_file, &root).unwrap(),
-            (available, Source::Option)
-        );
-        assert_eq!(
-            budget::resolve_with(Some(1 << 30), &meminfo, &cgroup_file, &root).unwrap(),
-            (1 << 30, Source::Option)
-        );
-        let too_large =
-            budget::resolve_with(Some(available + 1), &meminfo, &cgroup_file, &root).unwrap_err();
-        assert!(
-            matches!(
-                too_large,
-                budget::BudgetError::ExceedsAvailable { requested, available: avail, .. }
-                    if requested == available + 1 && avail == available
-            ),
-            "{too_large}"
-        );
+    fn needs(cpus: usize) -> Needs {
+        Needs {
+            cpus: NonZero::new(cpus).unwrap(),
+            runtimes: budget::ARCHIVE_RUNTIMES,
+            store_files: 500,
+            query_memory: None,
+            connections: None,
+        }
+    }
+
+    fn plan(needs: &Needs, available: usize) -> Result<MemoryPlan, BudgetError> {
+        MemoryPlan::of(needs, available, &Source::Machine { total: available }, 1 << 20)
+    }
+
+    #[test]
+    fn hosts_get_the_connections_and_query_memory_they_have_room_for() {
+        for cpus in [1, 4, 8, 16, 32, 64] {
+            let small = plan(&needs(cpus), 4 * GIB).unwrap();
+            assert_eq!(small.connections, 3476);
+            assert!(small.query_memory > 1300 << 20);
+            for gib in [8, 16, 64] {
+                assert_eq!(plan(&needs(cpus), gib * GIB).unwrap().connections, 10_000);
+            }
+        }
+        let refused = plan(&needs(4), 2 * GIB).unwrap_err().to_string();
+        assert!(refused.contains("cached runtimes 471859200, "), "{refused}");
+        assert!(refused.contains("query memory 0, of which serving needs "), "{refused}");
+    }
+
+    #[test]
+    fn every_byte_has_one_owner() {
+        let node = budget::total(&plan(&needs(1), 8 * GIB).unwrap().node);
+        for cpus in 1..=64 {
+            let least = Serving::least_query(NonZero::new(cpus).unwrap());
+            let smallest = node + budget::SOCKET_BYTES + least;
+            let _ = plan(&needs(cpus), smallest - 1).unwrap_err();
+            for available in (smallest..=64 * GIB).step_by(100 << 20) {
+                let plan = plan(&needs(cpus), available).unwrap();
+                assert_eq!(node + plan.socket_bytes() + plan.query_memory, available);
+            }
+            for query in (least..=64 * GIB).step_by(64 << 20) {
+                let serving = Serving::of(NonZero::new(cpus).unwrap(), query);
+                let [images, tables, headroom, .., _, _] = serving.least;
+                let used = budget::total(&[images, tables, headroom])
+                    + serving.fixed_bytes()
+                    + shukuzo_allocator::mapped_bytes(serving.budget_bytes());
+                assert!(used <= query, "{cpus} CPUs, {query} bytes: {used}");
+                assert!(serving.working >= budget::LEAST_REQUEST_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_values_trade_with_each_other_and_never_exceed_the_host() {
+        let host = 8 * GIB;
+        let asked = |query_memory, connections: Option<u32>| Needs {
+            query_memory,
+            connections: connections.map(|count| NonZero::new(count).unwrap()),
+            ..needs(4)
+        };
+        let room = host - budget::total(&plan(&needs(4), host).unwrap().node);
+
+        let query = plan(&asked(Some(GIB), None), host).unwrap();
+        assert_eq!((query.query_memory, query.connections), (GIB, 10_000));
+        let query = plan(&asked(Some(room - (200 << 20)), None), host).unwrap();
+        assert_eq!(query.connections, 1044);
+        let few = plan(&asked(None, Some(100)), host).unwrap();
+        assert_eq!(few.query_memory, room - few.socket_bytes());
+
+        for needs in [
+            asked(Some(room), None),
+            asked(Some(64 << 20), None),
+            asked(None, Some(40_000)),
+            asked(Some(4 * GIB), Some(12_000)),
+        ] {
+            assert!(matches!(plan(&needs, host), Err(BudgetError::MemoryExceeded(_))));
+        }
+    }
+
+    #[test]
+    fn connections_fit_the_open_file_limit() {
+        let host = &Source::Machine { total: 8 * GIB };
+        let plan = |needs: &Needs, limit| MemoryPlan::of(needs, 8 * GIB, host, limit);
+        // 500 store files, 4 + 4 + 85 lanes, 3 * 85 statement descriptors, 1,024 for the process.
+        assert_eq!(plan(&needs(4), 4096).unwrap().connections, 4096 - 1872);
+        let asked = Needs { connections: NonZero::new(5000), ..needs(4) };
+        for (needs, limit) in [(asked, 4096), (needs(4), 1024)] {
+            let refused = plan(&needs, limit).unwrap_err();
+            assert!(matches!(refused, BudgetError::DescriptorsExceeded { .. }), "{refused}");
+        }
+    }
+
+    #[test]
+    fn extreme_needs_are_refused() {
+        let extreme = Needs {
+            runtimes: usize::MAX,
+            query_memory: Some(usize::MAX),
+            connections: NonZero::new(u32::MAX),
+            ..needs(64)
+        };
+        let source = &Source::Machine { total: usize::MAX };
+        let plan = |needs: &Needs| MemoryPlan::of(needs, usize::MAX, source, usize::MAX);
+        assert!(matches!(plan(&extreme), Err(BudgetError::MemoryExceeded(_))));
+        for needs in [
+            Needs { store_files: usize::MAX, ..extreme },
+            Needs { cpus: NonZero::<usize>::MAX, ..extreme },
+        ] {
+            assert!(matches!(plan(&needs), Err(BudgetError::DescriptorsExceeded { .. })));
+        }
     }
 }

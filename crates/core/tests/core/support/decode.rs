@@ -4,7 +4,7 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::FieldRef;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
 use crate::support::schema::Declared;
 
@@ -65,9 +65,9 @@ pub fn limited(limit: usize) -> Charge {
 pub fn reservations(limit: usize) -> (Charge, Arc<std::sync::Mutex<Vec<usize>>>) {
     let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = Arc::clone(&sizes);
-    let account = Budget::with_reservation(limit, move |size| {
+    let account = Budget::with_reservation(usize::MAX, move |size| {
         observed.lock().unwrap().push(size);
-        Ok(())
+        if size > limit { Err(MemoryError::Exhausted) } else { Ok(()) }
     })
     .unwrap();
     (Arc::new(account).charge(0).unwrap(), sizes)

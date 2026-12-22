@@ -2,9 +2,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use jsonrpsee::core::server::{
-    BoundedSubscriptions, ConnectionId, MethodResponse, Methods, ResponsePayload,
-};
+use jsonrpsee::core::server::{ConnectionId, MethodResponse, Methods, ResponsePayload};
 use jsonrpsee::types::error::ErrorCode;
 use jsonrpsee::types::{ErrorObject, Id};
 use jsonrpsee::{PendingSubscriptionSink, RpcModule};
@@ -35,7 +33,7 @@ const BODY_BYTES: usize = MAX_BODY - 8192;
 const LARGE_ID_BYTES: usize = 14 << 20;
 const TEST_ID_BYTES: usize = 256 << 10;
 const MAX_BODY_BYTES: usize = 15 << 20;
-const LARGE_ROOT_BYTES: usize = 80 << 20;
+const LARGE_ROOT_BYTES: usize = 96 << 20;
 
 /// How a client reaches the server.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,7 +65,7 @@ async fn half_closed_complete_request_waits_for_input_credit() {
     let (stream, peer) = listener.accept().await.unwrap();
     let (mut connection, _stop) =
         crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     let mut module = RpcModule::new(());
     let _ = module.register_method("system_name", |_, _, _| "Shukuzo").unwrap();
     connection.methods = Arc::new(Methods::from(module));
@@ -212,14 +210,18 @@ async fn subscription_id_credit(escaping: Escaping) {
     let (stream, peer) = listener.accept().await.unwrap();
     let (mut connection, _owner) =
         crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
     let calls = connection.calls(
         ConnectionId(0),
         Some(Subscriptions::new(
-            BoundedSubscriptions::new(1),
+            1,
+            Arc::clone(&connection.shared.subscriptions),
+            connection.shared.max_global_subscriptions,
             Arc::clone(&connection.shared.ids),
             1,
+            connection.endpoint.max_response,
+            Arc::clone(&connection.shared.budget),
         )),
         None,
     );
@@ -236,19 +238,20 @@ async fn subscription_id_credit(escaping: Escaping) {
     assert!(pending.lock().is_some(), "the SDK subscription callback ran");
     // reason: the count is a statistic; no other memory is published through it.
     let retained = retained.load(Ordering::Relaxed);
-    assert_eq!(
-        root.remaining(),
-        INPUT_BYTES - retained,
-        "temporary decoding credit is returned before the response waits"
-    );
     let peak = measured.bytes();
     let live = usize::try_from(measured.live()).unwrap();
     drop(measured);
     drop(answering);
+    assert_eq!(
+        credit.bytes(),
+        retained,
+        "temporary decoding credit is returned before the response waits"
+    );
     drop(credit);
+    drop(calls);
     assert_eq!(
         root.remaining(),
-        INPUT_BYTES - retained,
+        INPUT_BYTES - retained - crate::rpc::answer::tests::account_metadata(),
         "the pending SDK sink still owns its ID credit after caller cancellation"
     );
     let ended = pending.lock().take();
@@ -290,9 +293,9 @@ async fn large_subscription_ids_wait_for_four_buffer_credit_before_serving() {
     let endpoint = Arc::get_mut(&mut connection.endpoint).unwrap();
     endpoint.max_body = MAX_BODY_BYTES;
     endpoint.max_response = MAX_BODY_BYTES;
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
-    let sockets = connection.endpoint.sockets.permits();
+    let sockets = connection.shared.sockets.permits();
     let serving = Arc::clone(&connection.shared.pool);
     let busy = Arc::clone(&serving).acquire_many_owned(4).await.unwrap();
     let mut body = Vec::from(br#"{"jsonrpc":"2.0","id":""#);
@@ -407,7 +410,7 @@ async fn cancelled_transport_keeps_receipt<T>(
     assert!(pending.lock().is_some());
     assert_eq!(
         root.remaining(),
-        LARGE_ROOT_BYTES - retained,
+        LARGE_ROOT_BYTES - retained - crate::rpc::answer::tests::account_metadata(),
         "cancelled transport cannot refund the SDK worker's ID receipt"
     );
     let ended = pending.lock().take();
@@ -589,7 +592,7 @@ async fn queued_upgrade_preserves_large_websocket_messages_after_the_pending_ans
     let counted = Arc::clone(&entered);
     let released = Arc::clone(&release);
     connection.methods = Arc::new(Methods::from(held_module(counted, released)));
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     Arc::get_mut(&mut connection.endpoint).unwrap().message_buffer = 2;
     let (first, first_value) = sized_request(1, Transport::Http, 128);
     let (mut pipeline, second_value) = sized_request(2, Transport::WebSocket, 64 << 10);
@@ -663,7 +666,7 @@ async fn idle_websocket_keepalive_uses_its_charged_control_storage_when_input_is
         peer,
         crate::sockets::FIRST_REQUEST,
     );
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     let (packet, _) = request(1, Transport::WebSocket);
     let head = packet.array_windows::<4>().position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
     client.write_all(&packet[..head]).await.unwrap();
@@ -720,7 +723,6 @@ async fn every_socket(occupancy: Occupancy) {
     let mut clients = Vec::new();
     let mut stops = Vec::new();
     let mut packets = Vec::new();
-    let mut endpoints = Vec::new();
     let mut shared: Option<Arc<Shared>> = None;
     for listener in 0..LISTENERS {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -746,10 +748,9 @@ async fn every_socket(occupancy: Occupancy) {
             clients.push(local.spawn_local(exchange(client, packet, transport, id, value_bytes)));
             stops.push(stop);
         }
-        let endpoint = endpoint.unwrap();
-        assert!(endpoint.sockets.admit().is_none());
-        endpoints.push(endpoint);
     }
+    let shared = shared.unwrap();
+    assert!(shared.sockets.admit().is_none());
     let observed = shukuzo_test_utils::allocations::peak(crate::rpc::server::input::READ_BYTES);
     local
         .run_until(wait::completed("the two listeners return every admitted request", async {
@@ -761,10 +762,8 @@ async fn every_socket(occupancy: Occupancy) {
             admission_is_paused(&root, &entered, &observed, occupancy);
             drop(occupied);
             release_one_by_one(&release, &completed).await;
-            returns_every_request(clients, serving, &root, &endpoints, &entered, &observed).await;
-            for endpoint in &endpoints {
-                assert_eq!(endpoint.sockets.permits().available_permits(), SOCKETS);
-            }
+            returns_every_request(clients, serving, &root, &shared, &entered, &observed).await;
+            assert_eq!(shared.sockets.permits().available_permits(), CONNECTIONS);
         }))
         .await;
     drop(observed);
@@ -784,19 +783,20 @@ fn share(
         None => {
             let configuration = Arc::get_mut(&mut connection.endpoint).unwrap();
             configuration.max_body = MAX_BODY;
-            configuration.sockets = Sockets::new(SOCKETS, wait::START);
             *endpoint = Some(Arc::clone(&connection.endpoint));
         }
     }
-    connection.socket = connection.endpoint.sockets.admit().unwrap();
     match shared.as_ref() {
         Some(shared) => connection.shared = Arc::clone(shared),
         None => {
-            Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(root);
+            let state = Arc::get_mut(&mut connection.shared).unwrap();
+            state.budget = Arc::clone(root);
+            state.sockets = Sockets::shared(CONNECTIONS, wait::START);
             *shared = Some(Arc::clone(&connection.shared));
         }
     }
-    assert!(Arc::ptr_eq(&connection.shared.input, root));
+    connection.socket = connection.shared.sockets.admit().unwrap();
+    assert!(Arc::ptr_eq(&connection.shared.budget, root));
 }
 
 /// The state once the input root has paused admission.
@@ -845,7 +845,7 @@ async fn returns_every_request<T>(
     clients: Vec<JoinHandle<()>>,
     serving: Vec<JoinHandle<T>>,
     root: &Budget,
-    endpoints: &[Arc<Endpoint>],
+    shared: &Arc<Shared>,
     entered: &AtomicUsize,
     observed: &Peak,
 ) {
@@ -857,9 +857,7 @@ async fn returns_every_request<T>(
     }
     wait::completed("closed sockets return their input and admission places", async {
         while root.remaining() != INPUT_BYTES
-            || endpoints
-                .iter()
-                .any(|endpoint| endpoint.sockets.permits().available_permits() != SOCKETS)
+            || shared.sockets.permits().available_permits() != CONNECTIONS
         {
             tokio::task::yield_now().await;
         }
@@ -989,7 +987,7 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
     let endpoint = crate::rpc::server::tests::endpoint(&config, "127.0.0.1:0".parse().unwrap());
     config.addr = Some(vec![endpoint; LISTENERS]);
     let bound = crate::rpc::server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap();
-    let root = Arc::clone(bound.input());
+    let root = Arc::clone(bound.budget());
     #[expect(clippy::disallowed_types, reason = "the listener callbacks count entries and answers")]
     let (entered, completed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let release = Arc::new(Semaphore::new(0));
@@ -1019,7 +1017,9 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
         http.write_all(&post).await.unwrap();
         until_completed(&entered, 2).await;
         assert!(root.remaining() <= root.limit() - ws_bytes - http_bytes);
-        let mut grant = std::pin::pin!(root.charge_wait(root.remaining() + 1));
+        let large_free =
+            root.remaining().saturating_sub(shukuzo_workers::budget::SMALL_RESERVE_BYTES);
+        let mut grant = std::pin::pin!(root.charge_wait(large_free + 1));
         assert!(futures::poll!(grant.as_mut()).is_pending());
         release.add_permits(2);
         assert_eq!(
@@ -1066,8 +1066,8 @@ async fn partial_input_finishes(transport: Transport, finish: Finish) {
         crate::sockets::FIRST_REQUEST,
     );
     Arc::get_mut(&mut connection.endpoint).unwrap().max_body = MAX_BODY;
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
-    let sockets = connection.endpoint.sockets.permits();
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
+    let sockets = connection.shared.sockets.permits();
     let (packet, _) = request(1, transport);
     if transport == Transport::WebSocket {
         let head = packet.array_windows::<4>().position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
@@ -1138,7 +1138,7 @@ async fn stopping_input_admission_cancels_its_wait_without_consuming_credit() {
     let (stream, peer) = listener.accept().await.unwrap();
     let (mut connection, owner) =
         crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
     client.write_all(&crate::rpc::server::connection::tests::request(1)).await.unwrap();
@@ -1208,7 +1208,7 @@ async fn cancelled_sdk_parameters_keep_their_input_credit_until_the_worker_ends(
     let (mut connection, _stop) =
         crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     Arc::get_mut(&mut connection.endpoint).unwrap().max_body = MAX_BODY;
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
@@ -1265,7 +1265,7 @@ async fn pipelined_disconnect_cancels_the_call_while_queued_input_waits_for_cred
     let (stream, peer) = listener.accept().await.unwrap();
     let (mut connection, _stop) =
         crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
-    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
@@ -1325,7 +1325,7 @@ async fn chunked_holders_filling_input_root_expire_instead_of_deadlocking() {
             crate::sockets::FIRST_REQUEST,
         );
         Arc::get_mut(&mut connection.endpoint).unwrap().max_body = MAX_BODY;
-        Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+        Arc::get_mut(&mut connection.shared).unwrap().budget = Arc::clone(&root);
         served.push(local.spawn_local(connection.serve()));
         owners.push(owner);
         clients.push(client);

@@ -22,7 +22,6 @@ use datafusion::common::ScalarValue;
 #[cfg(target_os = "linux")]
 use frame_metadata::v15;
 use futures::{StreamExt as _, TryStreamExt as _};
-#[cfg(target_os = "linux")]
 use parity_scale_codec::Encode;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
@@ -39,6 +38,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 #[cfg(target_os = "linux")]
 use sp_storage::{StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::{Code, Request, Status};
@@ -93,6 +93,8 @@ fn main() -> ExitCode {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     runtime.block_on(async {
         flight_service_end_to_end().await;
+        flight_bridge_aborts_on_worker_exit_while_client_stalls().await;
+        flight_bridge_aborts_on_worker_exit_during_ack_wait().await;
         read_only_wording_and_decimal_division().await;
         stack_positive_controls().await;
         result_message_above_max_result_bytes_refused().await;
@@ -245,6 +247,7 @@ impl flight::StatementBackend for WorkerBackend {
         &self,
         at: Option<&flight::BlockTarget>,
         task: shukuzo_sql::boundary::Task,
+        _reply: Arc<flight::Memory>,
         metrics: Option<Arc<Metrics>>,
     ) -> flight::SingleFuture {
         let backend = self.clone();
@@ -311,6 +314,7 @@ impl flight::StatementBackend for WorkerBackend {
         &self,
         at: Option<&flight::BlockTarget>,
         query: shukuzo_sql::boundary::QueryPayload,
+        _reply: Arc<flight::Memory>,
         metrics: Option<Arc<Metrics>>,
         timers: (Option<flight::HistogramTimer>, Option<flight::HistogramTimer>),
     ) -> flight::DataStream {
@@ -1160,3 +1164,108 @@ async fn clean_worker_reuse_and_retirement() {
 
 #[cfg(not(target_os = "linux"))]
 async fn clean_worker_reuse_and_retirement() {}
+
+async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
+    // CALL_BYTES must exclude the serving child's 3 * MAX_RESULT_BYTES transport buffers.
+    assert_eq!(
+        shukuzo_sql::boundary::CALL_BYTES,
+        (2 << 20) + shukuzo_sql::boundary::FRAME_BYTES + flight::MAX_RESULT_BYTES + (30 << 20),
+    );
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = make_store(directory.path());
+    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &head);
+    let (worker_node, worker_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (client_node, _client_stalled) = std::os::unix::net::UnixStream::pair().unwrap();
+    let worker = Arc::new(worker_node);
+    let forms = shukuzo_sql::boundary::forms_for(&store, &worker, |socket| socket);
+    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
+    let publication =
+        shukuzo_sql::boundary::Publication::capture(store.read_view(), None, forms, reads)
+            .unwrap()
+            .unwrap();
+    let bridge = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
+        worker,
+        |socket| socket,
+        client_node,
+        publication,
+        tokio::runtime::Handle::current(),
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!bridge.is_finished(), "bridge must wait while both worker and client are open");
+    // Simulate worker preemption while client (S) is stalled on GRANT without sending a Task.
+    drop(worker_peer);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), bridge)
+        .await
+        .expect("bridge must abort promptly on worker exit without waiting on stalled client")
+        .unwrap();
+    assert!(outcome.is_ok(), "worker exit must abort bridge cleanly: {outcome:?}");
+}
+
+async fn flight_bridge_aborts_on_worker_exit_during_ack_wait() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = make_store(directory.path());
+    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &head);
+    let (worker_node, worker_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (client_node, client_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    worker_peer.set_nonblocking(true).unwrap();
+    client_peer.set_nonblocking(true).unwrap();
+    let mut worker_peer = tokio::net::UnixStream::from_std(worker_peer).unwrap();
+    let mut client_peer = tokio::net::UnixStream::from_std(client_peer).unwrap();
+
+    let worker = Arc::new(worker_node);
+    let forms = shukuzo_sql::boundary::forms_for(&store, &worker, |socket| socket);
+    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
+    let publication =
+        shukuzo_sql::boundary::Publication::capture(store.read_view(), None, forms, reads)
+            .unwrap()
+            .unwrap();
+    let bridge = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
+        worker,
+        |socket| socket,
+        client_node,
+        publication,
+        tokio::runtime::Handle::current(),
+    ));
+
+    // Send a Task from client so the bridge forwards Open+Task to the worker and enters serve_loop.
+    let task_bytes =
+        Encode::encode(&shukuzo_sql::boundary::Task::Prepare { sql: String::from("SELECT 1") });
+    let task_len = u32::try_from(task_bytes.len()).unwrap();
+    client_peer.write_all(&task_len.to_le_bytes()).await.unwrap();
+    client_peer.write_all(&task_bytes).await.unwrap();
+
+    // Drain the forwarded Open+Task frame on the worker socket.
+    let mut worker_hdr = [0_u8; 4];
+    let _ = worker_peer.read_exact(&mut worker_hdr).await.unwrap();
+    let open_len = usize::try_from(u32::from_le_bytes(worker_hdr) & 0x3FFF_FFFF).unwrap();
+    let mut open_body = vec![0_u8; open_len];
+    let _ = worker_peer.read_exact(&mut open_body).await.unwrap();
+
+    // Send a non-terminal WorkerFrame::Answer(AnswerFrame::FlightData) from the worker.
+    let answer_frame = [1_u8, 0_u8, 0xAA_u8];
+    let answer_len = u32::try_from(answer_frame.len()).unwrap();
+    worker_peer.write_all(&answer_len.to_le_bytes()).await.unwrap();
+    worker_peer.write_all(&answer_frame).await.unwrap();
+
+    // Client reads the forwarded AnswerFrame::FlightData so forward_answer advances to read_ack_async,
+    // then intentionally stalls without sending the ack byte.
+    let mut client_hdr = [0_u8; 4];
+    let _ = client_peer.read_exact(&mut client_hdr).await.unwrap();
+    let reply_len = usize::try_from(u32::from_le_bytes(client_hdr) & 0x3FFF_FFFF).unwrap();
+    let mut reply_body = vec![0_u8; reply_len];
+    let _ = client_peer.read_exact(&mut reply_body).await.unwrap();
+    assert_eq!(reply_body, [0_u8, 0xAA_u8]);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!bridge.is_finished(), "bridge must wait for client ack while worker is alive");
+
+    // Preempt/kill the worker while the bridge is parked in read_ack_async.
+    drop(worker_peer);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), bridge)
+        .await
+        .expect("bridge must abort promptly on worker exit during ack wait")
+        .unwrap();
+    assert!(outcome.is_ok(), "worker exit during ack wait must abort cleanly: {outcome:?}");
+}
