@@ -474,30 +474,30 @@ impl QueryEngine {
                 KademliaMessage::FindNode { peers, .. } => {
                     context.register_response(peer, peers);
                 }
-                _ => unreachable!(),
+                _ => context.register_response_failure(peer),
             },
             Some(QueryType::PutRecord { context, .. }) => match message {
                 KademliaMessage::FindNode { peers, .. } => {
                     context.register_response(peer, peers);
                 }
-                _ => unreachable!(),
+                _ => context.register_response_failure(peer),
             },
             Some(QueryType::PutRecordToPeers { context, .. }) => match message {
                 KademliaMessage::FindNode { peers, .. } => {
                     context.register_response(peer, peers);
                 }
-                _ => unreachable!(),
+                _ => context.register_response_failure(peer),
             },
             Some(QueryType::GetRecord { context }) => match message {
                 KademliaMessage::GetRecord { record, peers, .. } =>
                     context.register_response(peer, record, peers),
-                _ => unreachable!(),
+                _ => context.register_response_failure(peer),
             },
             Some(QueryType::AddProvider { context, .. }) => match message {
                 KademliaMessage::FindNode { peers, .. } => {
                     context.register_response(peer, peers);
                 }
-                _ => unreachable!(),
+                _ => context.register_response_failure(peer),
             },
             Some(QueryType::GetProviders { context }) => match message {
                 KademliaMessage::GetProviders {
@@ -507,7 +507,7 @@ impl QueryEngine {
                 } => {
                     context.register_response(peer, providers, peers);
                 }
-                _ => unreachable!(),
+                _ => context.register_response_failure(peer),
             },
         }
 
@@ -658,6 +658,52 @@ mod tests {
         }
 
         assert!(engine.next_action().is_none());
+    }
+
+    /// A peer may answer a request with a message of another type.
+    #[test]
+    fn mismatched_responses_fail_the_peer() {
+        let key = RecordKey::new(&vec![1, 2, 3, 4]);
+        let record = Record::new(key.clone(), vec![5]);
+        let provider = ContentProvider {
+            peer: PeerId::random(),
+            addresses: vec![],
+        };
+        let candidate =
+            || KademliaPeer::new(PeerId::random(), vec![], ConnectionType::NotConnected);
+        let find_node = || KademliaMessage::FindNode {
+            target: Vec::new(),
+            peers: vec![candidate()],
+        };
+        let get_providers = || KademliaMessage::GetProviders {
+            key: None,
+            peers: vec![candidate()],
+            providers: vec![candidate()],
+        };
+
+        let mut engine = QueryEngine::new(PeerId::random(), 20usize, 3usize);
+        let one = || vec![candidate()].into();
+        engine.start_find_node(QueryId(0), PeerId::random(), one());
+        engine.start_put_record(QueryId(1), record.clone(), one());
+        engine.start_add_provider(QueryId(2), key.clone(), provider, one());
+        engine.start_get_record(QueryId(3), key.clone(), one(), Quorum::One, false);
+        engine.start_get_providers(QueryId(4), key, one(), vec![]);
+
+        let mut failed = std::collections::BTreeSet::new();
+        while let Some(action) = engine.next_action() {
+            match action {
+                QueryAction::SendMessage { query, peer, .. } => {
+                    let wrong = if query.0 < 3 { get_providers() } else { find_node() };
+                    engine.register_response(query, peer, wrong);
+                }
+                QueryAction::QueryFailed { query } => assert!(failed.insert(query.0)),
+                action => panic!("unexpected action {action:?}"),
+            }
+        }
+        assert_eq!(failed, (0..5).collect());
+
+        engine.start_put_record_to_peers(QueryId(5), record, vec![candidate()]);
+        engine.register_response(QueryId(5), PeerId::random(), get_providers());
     }
 
     #[test]
