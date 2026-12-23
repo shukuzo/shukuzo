@@ -462,7 +462,7 @@ impl TransportManager {
 
         // The addresses are sorted by score and contain the remote peer ID.
         // We double checked above that the remote peer is not the local peer.
-        let dial_addresses = context.addresses.addresses(limit);
+        let dial_addresses = context.addresses.dial_addresses(limit);
         if dial_addresses.is_empty() {
             return Err(Error::NoAddressAvailable(peer));
         }
@@ -639,6 +639,17 @@ impl TransportManager {
         // We need a valid context for this peer to keep track of failed addresses.
         let context = peers.entry(peer_id).or_default();
         context.addresses.insert(AddressRecord::new(&peer_id, address.clone(), score));
+    }
+
+    /// Dial the addresses of the peer of `failed` that have not failed, if any are left.
+    async fn dial_remaining(&mut self, failed: &Multiaddr) -> bool {
+        let Some(peer) = PeerId::try_from_multiaddr(failed) else {
+            return false;
+        };
+        let usable =
+            self.peers.read().get(&peer).is_some_and(|context| context.addresses.has_usable());
+
+        usable && self.dial(peer).await.is_ok()
     }
 
     /// Handle dial failure.
@@ -870,13 +881,6 @@ impl TransportManager {
         let mut peers = self.peers.write();
         let context = peers.entry(peer).or_default();
 
-        // Keep track of the address.
-        context.addresses.insert(AddressRecord::new(
-            &peer,
-            address.clone(),
-            scores::CONNECTION_ESTABLISHED,
-        ));
-
         let previous_state = context.state.clone();
         let record = ConnectionRecord::new(peer, address.clone(), connection_id);
         let state_advanced = context.state.on_connection_opened(record);
@@ -1080,6 +1084,11 @@ impl TransportManager {
                             self.update_address_on_dial_failure(address.clone(), &error);
 
                             if let Ok(()) = self.on_dial_failure(connection_id) {
+                                // The first address to open cancelled the others.
+                                if self.dial_remaining(&address).await {
+                                    continue;
+                                }
+
                                 match address.iter().last() {
                                     Some(Protocol::P2p(hash)) => match PeerId::from_multihash(hash) {
                                         Ok(peer) => {

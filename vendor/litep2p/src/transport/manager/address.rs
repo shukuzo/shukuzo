@@ -120,9 +120,11 @@ impl AddressRecord {
         &self.address
     }
 
-    /// Update score of an address.
+    /// Replace the score with the outcome of the last attempt. Zero is no outcome.
     pub fn update_score(&mut self, score: i32) {
-        self.score = self.score.saturating_add(score);
+        if score != 0 {
+            self.score = score;
+        }
     }
 }
 
@@ -259,6 +261,22 @@ impl AddressStore {
         records.sort_by(|lhs, rhs| rhs.score.cmp(&lhs.score));
         records.into_iter().take(limit).map(|record| record.address).collect()
     }
+
+    /// Whether an address did not fail its last attempt.
+    pub fn has_usable(&self) -> bool {
+        self.addresses.values().any(|record| record.score >= 0)
+    }
+
+    /// Return the addresses to dial, without failed ones. Once all have failed, all are untried
+    /// again.
+    pub fn dial_addresses(&mut self, limit: usize) -> Vec<Multiaddr> {
+        if !self.has_usable() {
+            self.addresses.values_mut().for_each(|record| record.score = 0);
+        }
+        let mut addresses = self.addresses(limit);
+        addresses.retain(|address| self.addresses[address].score >= 0);
+        addresses
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +395,29 @@ mod tests {
     }
 
     #[test]
+    fn every_address_is_dialed_before_a_failed_one() {
+        let mut store = AddressStore::new();
+        let mut rng = rand::thread_rng();
+        for _ in 0..20 {
+            store.insert(tcp_address_record(&mut rng));
+        }
+
+        for _ in 0..2 {
+            let mut dialed = std::collections::HashSet::new();
+            while dialed.len() < 20 {
+                for address in store.dial_addresses(8) {
+                    let failed = AddressRecord::from_raw_multiaddr_with_score(
+                        address.clone(),
+                        scores::CONNECTION_FAILURE,
+                    );
+                    store.insert(failed);
+                    assert!(dialed.insert(address));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn attempt_to_take_excess_records() {
         let mut store = AddressStore::new();
         let mut rng = rand::thread_rng();
@@ -484,7 +525,7 @@ mod tests {
 
         assert_eq!(store.addresses.len(), 1);
         let store_record = store.addresses.get(record.address()).unwrap();
-        assert_eq!(store_record.score, record.score * 2);
+        assert_eq!(store_record.score, record.score);
     }
 
     #[test]

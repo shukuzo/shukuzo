@@ -664,4 +664,47 @@ mod tests {
             _ => panic!("invalid event received"),
         }
     }
+
+    #[cfg(feature = "websocket")]
+    #[tokio::test]
+    async fn dial_connects_when_another_address_opens_and_fails() {
+        let ws = || crate::transport::websocket::config::Config {
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/0/ws".parse().unwrap()],
+            ..Default::default()
+        };
+        let (ping1, _events1) = ping::Config::default();
+        let (ping2, _events2) = ping::Config::default();
+        let mut listener = Litep2p::new(
+            ConfigBuilder::new().with_websocket(ws()).with_libp2p_ping(ping1).build(),
+        )
+        .unwrap();
+        let mut dialer = Litep2p::new(
+            ConfigBuilder::new()
+                .with_tcp(Default::default())
+                .with_websocket(ws())
+                .with_libp2p_ping(ping2)
+                .build(),
+        )
+        .unwrap();
+
+        let peer = *listener.local_peer_id();
+        let address = listener.listen_addresses().next().unwrap().clone();
+        let tcp = address
+            .iter()
+            .filter(|part| !matches!(part, Protocol::Ws(_)))
+            .collect::<Multiaddr>();
+        // The lookup lets the TCP address open first.
+        let websocket = std::iter::once(Protocol::Dns4("localhost".into()))
+            .chain(address.iter().skip(1))
+            .collect::<Multiaddr>();
+        dialer.add_known_address(peer, [tcp, websocket.clone()].into_iter());
+        tokio::spawn(async move { while listener.next_event().await.is_some() {} });
+
+        dialer.dial(&peer).await.unwrap();
+        match dialer.next_event().await.unwrap() {
+            Litep2pEvent::ConnectionEstablished { endpoint, .. } =>
+                assert_eq!(endpoint.address(), &websocket),
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
 }
