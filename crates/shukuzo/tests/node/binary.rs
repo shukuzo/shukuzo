@@ -1178,7 +1178,7 @@ fn bind_errors_name_the_listener() {
 /// The running node owns its P2P port exclusively despite litep2p's `SO_REUSEPORT`.
 /// After it stops, `TIME_WAIT` must not prevent an immediate restart on that port.
 #[test]
-fn a_restart_within_a_second_binds_its_p2p_port() {
+fn an_immediate_restart_binds_its_p2p_port() {
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = generated_chain(directory.path());
     let base = directory.path().join("base");
@@ -1209,7 +1209,7 @@ fn a_restart_within_a_second_binds_its_p2p_port() {
     assert!(!second.exists(), "a refused start created {}", second.display());
     let accepted = TcpStream::connect(("127.0.0.1", port)).unwrap();
     assert!(first.stop("-INT", wait::STOP).success());
-    let restart = wait::Deadline::new(Duration::from_secs(1));
+    let restart = wait::Deadline::new(wait::ANSWER);
     drop(accepted);
     let (second, lines) = started(
         command(&["--flight-port=0"]),
