@@ -1326,12 +1326,20 @@ const _: () = assert!(
     "each decoder scratch holds five vector headers",
 );
 
+/// Reserves room in `list` for `additional` items, returning a decode error on allocator refusal.
+fn reserve_slots<T>(list: &mut Vec<T>, additional: usize) -> Result<(), DecodeError> {
+    if list.try_reserve_exact(additional).is_err() {
+        return Err(DecodeError::Memory(MemoryError::Allocation));
+    }
+    Ok(())
+}
+
 /// Empties `list` and admits room for `count` elements before it grows.
 fn room<T>(admit: &mut Charge, list: &mut Vec<T>, count: usize) -> Result<(), DecodeError> {
     list.clear();
     if list.capacity() < count {
         admission::vector::<T>(admit, count)?;
-        list.reserve_exact(count);
+        reserve_slots(list, count)?;
     }
     Ok(())
 }
@@ -2153,7 +2161,7 @@ fn report(
     if position == values.capacity() {
         let additional = position.max(8);
         admission::vector::<ScannedMember>(admit, additional)?;
-        values.reserve_exact(additional);
+        reserve_slots(values, additional)?;
     }
     values.push(value);
     Ok(position)
@@ -2744,11 +2752,16 @@ impl<'input> Run<'_, '_, 'input> {
             *scratch.slot(self.scratch) = lists;
             return Ok(());
         }
-        room(self.admit, &mut lists.cursors, items)
-            .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
+        lists.cursors.clear();
+        if lists.cursors.capacity() < items {
+            admission::vector::<&'input [u8]>(self.admit, items)
+                .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
+        }
         let list_at = if lists.rows.is_empty() { At::From(first) } else { At::Each(&lists.rows) };
         match size {
             Some(size) if whole => {
+                reserve_slots(&mut lists.cursors, items)
+                    .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
                 // reason: the choices hold one count for each input.
                 for (input, &count) in inputs.iter_mut().zip(&lists.choices) {
                     if count == 0 {
@@ -2780,10 +2793,14 @@ impl<'input> Run<'_, '_, 'input> {
         // reason: the counts hold one item count for each input.
         for (row, (input, &count)) in inputs.iter_mut().zip(counts).enumerate() {
             for _ in 0..count {
-                cursors.push(*input);
+                let start = *input;
                 if let Err(error) = self.cut_item(cut, input) {
                     return Err(error.remap(|_| row));
                 }
+                if cursors.try_reserve(1).is_err() {
+                    return Err(DecodeError::Memory(MemoryError::Allocation));
+                }
+                cursors.push(start);
             }
         }
         Ok(())

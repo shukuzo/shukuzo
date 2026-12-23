@@ -761,3 +761,19 @@ fn a_selected_variant_keeps_its_optional_fields() {
     );
     compare_selections(&[Some(vec![(7_u64, 2_u32), (8, 3)]), None], &[vec![vec![0, 1]]]);
 }
+
+/// A truncated sequence claiming a huge count fails on its first missing item instead of
+/// pre-allocating a cursor slice proportional to the unverified count.
+#[test]
+fn truncated_huge_sequence_does_not_preallocate_cursors() {
+    let truncated: [u8; 4] = [0x02, 0x00, 0x01, 0xFF];
+    for (registry, id) in [registered::<Vec<u32>>(), registered::<Vec<String>>()] {
+        let declared = declared_of(registry, id);
+        let program = declared.program(None);
+        let skip = declared.skip();
+        let decoded = programmed(&program, &[&truncated]);
+        let passed = skipped(&skip, &[&truncated]);
+        assert!(decoded.is_err());
+        same_pass_prefix(&decoded, &passed, "truncated huge sequence");
+    }
+}
