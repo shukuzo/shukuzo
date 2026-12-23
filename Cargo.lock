@@ -9439,7 +9439,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "shukuzo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -9530,7 +9530,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-allocator"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "rustix 1.1.6",
@@ -9540,7 +9540,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow",
  "ethereum",
@@ -9571,7 +9571,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-core_bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow",
  "frame-decode",
@@ -9598,7 +9598,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-executor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cumulus-primitives-proof-size-hostfunction",
  "frame-benchmarking",
@@ -9645,7 +9645,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-executor_bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "parity-scale-codec",
@@ -9675,7 +9675,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-flight"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-flight",
  "bytes",
@@ -9700,11 +9700,11 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-kernel"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shukuzo-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "array-bytes",
  "async-channel",
@@ -9821,7 +9821,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-node_bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-flight",
  "async-channel",
@@ -9873,7 +9873,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-replay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fdlimit",
  "frame-metadata",
@@ -9899,7 +9899,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-sql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -9950,7 +9950,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-sql_bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -9983,7 +9983,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -10055,7 +10055,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-store_bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parity-scale-codec",
  "redb",
@@ -10083,7 +10083,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-test-support"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "finality-grandpa",
  "frame-metadata",
@@ -10120,7 +10120,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-test-utils"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "nix 0.31.3",
@@ -10136,7 +10136,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-wasm-form"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -10145,7 +10145,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-wasm-memory"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "shukuzo-allocator",
  "wasmtime 50.0.4",
@@ -10154,7 +10154,7 @@ dependencies = [
 
 [[package]]
 name = "shukuzo-workers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "rustix 1.1.6",
