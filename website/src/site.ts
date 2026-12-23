@@ -1,7 +1,7 @@
 export const version = '0.1.0';
 
-// The source repository. A placeholder until the address is public.
-export const repo = 'https://github.com/shukuzo/node';
+// The source repository.
+export const repo = 'https://github.com/shukuzo/shukuzo';
 
 // The masthead's links. `phone` keeps a link in the narrow bar.
 export const siteNav = [

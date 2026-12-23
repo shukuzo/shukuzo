@@ -6,10 +6,10 @@ lede: Run a Shukuzo node on Finney with one Docker command.
 
 ```sh
 docker run -d --name shukuzo --restart unless-stopped --stop-timeout 300 \
-  --network host -v shukuzo:/data ghcr.io/shukuzo/node
+  --network host -v shukuzo:/data ghcr.io/shukuzo/shukuzo
 ```
 
-The node warp-syncs to the head. Flags after the image name pass to `shukuzo`, as in `ghcr.io/shukuzo/node --state-pruning 100000` ([Pruning](/docs/keeping)).
+The node warp-syncs to the head. Flags after the image name pass to `shukuzo`, as in `ghcr.io/shukuzo/shukuzo --state-pruning 100000` ([Pruning](/docs/keeping)).
 
 | Flag | Why |
 |---|---|
@@ -33,7 +33,7 @@ JSON-RPC answers at `http://127.0.0.1:9944` and Flight SQL at `http://127.0.0.1:
 ## Upgrade
 
 ```sh
-docker pull ghcr.io/shukuzo/node
+docker pull ghcr.io/shukuzo/shukuzo
 docker stop shukuzo
 docker rm shukuzo
 ```

@@ -9,7 +9,7 @@ lede: Build Shukuzo, start a node on Finney and run a first query.
 ## 1. Build the binary
 
 ```sh
-git clone https://github.com/shukuzo/node shukuzo
+git clone https://github.com/shukuzo/shukuzo
 cd shukuzo
 cargo build --locked --release -p shukuzo
 ```

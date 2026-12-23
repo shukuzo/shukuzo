@@ -5,7 +5,7 @@
 import { repo } from './site';
 
 export const start = [
-  { name: 'Clone', lines: [`git clone ${repo} shukuzo`] },
+  { name: 'Clone', lines: [`git clone ${repo}`] },
   { lines: ['cd shukuzo'] },
   { name: 'Build', lines: ['cargo build --locked --release -p shukuzo'] },
   {
@@ -34,7 +34,7 @@ export const docker = [
     lines: [
       'docker run -d --name shukuzo --restart unless-stopped \\',
       '  --stop-timeout 300 --network host \\',
-      '  -v shukuzo:/data ghcr.io/shukuzo/node',
+      '  -v shukuzo:/data ghcr.io/shukuzo/shukuzo',
     ],
   },
   { name: 'Follow logs', lines: ['docker logs -f shukuzo'] },

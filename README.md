@@ -26,7 +26,7 @@ Every kept state is verified against its block header before commit. `btcli`, th
 
 ```sh
 docker run -d --name shukuzo --restart unless-stopped --stop-timeout 300 \
-  --network host -v shukuzo:/data ghcr.io/shukuzo/node
+  --network host -v shukuzo:/data ghcr.io/shukuzo/shukuzo
 ```
 
 The default sync keeps the last 256 finalized states and all block bodies. Pass `--state-pruning archive-canonical` for the full archive from genesis.
