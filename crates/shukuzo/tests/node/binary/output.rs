@@ -438,7 +438,10 @@ fn status(rpc: &str, prometheus: &str) {
     }
     let text = status();
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[0].starts_with("Shukuzo 0.1.0  running "), "{text}");
+    assert!(
+        lines[0].starts_with(concat!("Shukuzo ", env!("CARGO_PKG_VERSION"), "  running ")),
+        "{text}"
+    );
     assert_eq!(lines[1], "", "{text}");
     assert_eq!(lines[2], "Chain     best #0  finalized #0  0 peers", "{text}");
     assert_eq!(lines[3], format!("Store     drained #{}  applied #0", drained as u64), "{text}");
