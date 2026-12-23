@@ -2,8 +2,8 @@
 //! parts over history's protocol into history's `received/`, which is emptied at start.
 //!
 //! A range's candidates, in order: the providers whose file replayed to its range's end in this
-//! run, the connected peers, reserved nodes first, and the providers the DHT names, looked up once
-//! per range when no candidate is left. A range has at most one fetch by a known provider and,
+//! run, the reserved nodes, connected or not, the other connected peers, and the providers the DHT
+//! names, looked up once per range when no candidate is left. A range has at most one fetch by a known provider and,
 //! while no other serves it, one by a peer not yet known; a provider sends one part at a time. The
 //! first complete file of a range is replayed and its other fetch dropped, and a range the cursor
 //! has left drops its fetches and files. A failed request is sent once more and a second failure
@@ -198,8 +198,8 @@ impl Files {
     }
 
     /// Follows the cursor into range `cursor`, the target in range `last`: drops the ranges below
-    /// it with their files, and starts the fetches the idle providers and the `connected` peers
-    /// take.
+    /// it with their files, and starts the fetches the idle providers, the reserved nodes and the
+    /// `connected` peers take.
     pub(crate) fn follow(
         &mut self,
         cursor: u32,
@@ -237,9 +237,8 @@ impl Files {
             .collect();
         for number in unserved {
             let asked = &self.ranges.get(&number).expect("an unserved range is followed").asked;
-            let reserved = connected.keys().filter(|peer| self.reserved.contains(*peer));
             let others = connected.keys().filter(|peer| !self.reserved.contains(*peer));
-            let candidate = (reserved.chain(others).chain(&self.found))
+            let candidate = (self.reserved.iter().chain(others).chain(&self.found))
                 .filter(|peer| !asked.contains(peer) && self.unasked(peer))
                 .min_by_key(|peer| self.failed.contains(*peer))
                 .copied();

@@ -75,6 +75,24 @@ async fn a_known_provider_joins_a_new_fetch_and_the_first_file_wins() {
     assert_eq!(fs::read_dir(&received).unwrap().count(), 2, "range 1's file and range 2's fetch");
 }
 
+/// A reserved node is asked first though no block-announce stream to it is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reserved_node_is_asked_without_being_connected() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let peer = shukuzo_test_support::network::polled_peer(&GENESIS);
+    let mut files =
+        Files::open(Arc::clone(peer.network()), &protocol(), directory.path().join("received"))
+            .await
+            .unwrap();
+    let reserved = PeerId::random();
+    assert!(files.reserved.insert(reserved));
+
+    files.follow(0, 1, &connected(1)).unwrap();
+    assert_eq!(fetching(&files, 0), (None, Some(reserved)));
+    let (None, Some(other)) = fetching(&files, 1) else { panic!("range 1 has one new fetch") };
+    assert_ne!(other, reserved);
+}
+
 /// An answer of the wrong size refuses its provider for the run; a changed length, 0 included,
 /// drops the fetch; a peer is asked for a range once, and a range no peer is left for is looked
 /// up in the DHT.
