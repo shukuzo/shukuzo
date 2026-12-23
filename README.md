@@ -39,7 +39,7 @@ shukuzo query "SELECT block, timestamp, encode(hash, 'hex') AS hash FROM blocks 
 
 ## Benchmarks
 
-Measured on Finney against `node-subtensor` on the same hardware ([methodology](https://shukuzo.dev/docs/numbers)).
+Measured on Finney against `node-subtensor` on the same hardware ([methodology](https://shukuzo.org/docs/numbers)).
 
 | Metric | Shukuzo | `node-subtensor` |
 |---|---|---|
@@ -61,7 +61,7 @@ cargo build --locked --release -p shukuzo
 
 ## Docs
 
-Documentation lives in [website/src/content/docs](website/src/content/docs) and is published at [shukuzo.dev/docs](https://shukuzo.dev/docs).
+Documentation lives in [website/src/content/docs](website/src/content/docs) and is published at [shukuzo.org/docs](https://shukuzo.org/docs).
 
 - [Quick start](website/src/content/docs/quick-start.md)
 - [SQL](website/src/content/docs/sql.md)
