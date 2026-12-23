@@ -39,6 +39,7 @@ const docs = {
 };
 
 export default defineConfig({
+  site: 'https://shukuzo.org',
   // The toolbar would cover drawings in preview screenshots.
   devToolbar: { enabled: false },
   // The other page is fetched while the pointer rests on its link, so it
