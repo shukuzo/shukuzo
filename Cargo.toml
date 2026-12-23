@@ -39,7 +39,7 @@ default-members = [
 ]
 
 [workspace.package]
-license = "Apache-2.0"
+license = "MIT"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"

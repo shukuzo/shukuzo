@@ -3,7 +3,7 @@ ARG VERSION=0.1.0
 LABEL org.opencontainers.image.title="shukuzo" \
       org.opencontainers.image.description="Bittensor full node with verified history, JSON-RPC, and Arrow Flight SQL" \
       org.opencontainers.image.source="https://github.com/shukuzo/node" \
-      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}"
 COPY target/release/shukuzo /usr/local/bin/shukuzo
 ENV XDG_DATA_HOME=/data

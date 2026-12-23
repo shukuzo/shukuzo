@@ -56,7 +56,7 @@ jobs:
           ARCHIVE="shukuzo-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
 
           ./target/release/shukuzo --version
-          tar -czf "${ARCHIVE}" -C target/release shukuzo -C "${GITHUB_WORKSPACE}" LICENSE README.md
+          tar -czf "${ARCHIVE}" -C target/release shukuzo -C "${GITHUB_WORKSPACE}" LICENSE THIRD_PARTY_LICENSES README.md
           sha256sum "${ARCHIVE}" > SHA256SUMS
 
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"

@@ -66,8 +66,6 @@ cargo build --locked --release -p shukuzo
 - [Building on the crates](docs/CRATES.md)
 - [Specification](SHUKUZO.md)
 
-This project follows PlainStyle.
-
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
