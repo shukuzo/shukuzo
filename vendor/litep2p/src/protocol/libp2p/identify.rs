@@ -191,6 +191,12 @@ pub(crate) struct Identify {
     pending_inbound: FuturesStream<BoxFuture<'static, ()>>,
 }
 
+/// Whether `address` is a WebSocket address.
+fn is_websocket(address: &Multiaddr) -> bool {
+    use multiaddr::Protocol::{Ws, Wss};
+    address.iter().any(|protocol| matches!(protocol, Ws(_) | Wss(_)))
+}
+
 impl Identify {
     /// Create new [`Identify`] protocol.
     pub(crate) fn new(service: TransportService, config: Config) -> Self {
@@ -324,6 +330,8 @@ impl Identify {
         );
 
         let local_peer_id = self.local_peer_id;
+        let listen_websocket: HashSet<_> =
+            self.service.listen_addresses().iter().map(is_websocket).collect();
 
         self.pending_outbound.push(Box::pin(async move {
             let payload =
@@ -381,6 +389,12 @@ impl Identify {
                             tracing::debug!(target: LOG_TARGET, ?peer, ?address, "peer identified provided observed address with peer ID not matching our peer ID; discarding address");
                             return None;
                         }
+                    }
+
+                    // Some peers report a WebSocket listener's port as plain TCP.
+                    if !listen_websocket.contains(&is_websocket(&address)) {
+                        tracing::debug!(target: LOG_TARGET, ?peer, ?address, "peer identified provided observed address of a transport without a listener; discarding address");
+                        return None;
                     }
 
                     Some(address)
