@@ -268,6 +268,20 @@ impl WebSocketTransport {
                 Ok(()) => {}
                 Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                // The last connection from the listen port to this address is not gone yet:
+                // `AddrNotAvailable` on Linux, `AddrInUse` on macOS.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
+                    ) && matches!(dial_addresses, DialAddresses::Reuse { .. }) =>
+                    return Box::pin(Self::dial_peer(
+                        address,
+                        DialAddresses::NoReuse,
+                        connection_open_timeout,
+                        nodelay,
+                    ))
+                    .await,
                 Err(err) => return Err(DialError::from(err)),
             }
 

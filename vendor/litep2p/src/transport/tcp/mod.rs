@@ -227,14 +227,28 @@ impl TcpTransport {
                 Ok(()) => {}
                 Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(err) => return Err(err),
+                // The last connection from the listen port to this address is not gone yet:
+                // `AddrNotAvailable` on Linux, `AddrInUse` on macOS.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
+                    ) && matches!(dial_addresses, DialAddresses::Reuse { .. }) =>
+                    return Box::pin(Self::dial_peer(
+                        address,
+                        DialAddresses::NoReuse,
+                        connection_open_timeout,
+                        nodelay,
+                    ))
+                    .await,
+                Err(err) => return Err(DialError::from(err)),
             }
 
             let stream = TcpStream::try_from(Into::<std::net::TcpStream>::into(socket))?;
             stream.writable().await?;
 
             if let Some(e) = stream.take_error()? {
-                return Err(e);
+                return Err(DialError::from(e));
             }
 
             Ok((address, stream))
@@ -249,7 +263,7 @@ impl TcpTransport {
                 );
                 Err(DialError::Timeout)
             }
-            Ok(Err(error)) => Err(error.into()),
+            Ok(Err(error)) => Err(error),
             Ok(Ok((address, stream))) => {
                 tracing::debug!(
                     target: LOG_TARGET,
@@ -1005,5 +1019,21 @@ mod tests {
             Some(TransportEvent::DialFailure { .. })
         ));
         assert!(transport.pending_dials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn redials_an_address_the_listen_port_is_connected_to() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = TcpAddress::socket_address_to_multiaddr(&listener.local_addr().unwrap());
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let dial = || {
+            let reuse = DialAddresses::Reuse { listen_addresses: Arc::new(vec![local]) };
+            TcpTransport::dial_peer(address.clone(), reuse, Duration::from_secs(5), false)
+        };
+
+        let (_, first) = dial().await.unwrap();
+        let (_, second) = dial().await.unwrap();
+        assert_eq!(first.local_addr().unwrap().port(), local.port());
+        assert_ne!(second.local_addr().unwrap().port(), local.port());
     }
 }
