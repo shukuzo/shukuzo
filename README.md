@@ -23,25 +23,25 @@ On macOS, the Xcode command line tools provide clang and the C++ compiler. Insta
 Build the release binary.
 
 ```sh
-cargo build --locked --profile production -p shukuzo
+cargo build --locked --release -p shukuzo
 ```
 
-The binary is `target/production/shukuzo`. The `production` profile links with LTO. To build a debug binary at `target/debug/shukuzo`, use the default profile.
+The binary is `target/release/shukuzo`. The `release` profile links with LTO. To build a debug binary at `target/debug/shukuzo`, use the default profile.
 
 ```sh
 cargo build --locked -p shukuzo
 ```
 
-From the checkout root, add the production directory to this shell's PATH and check the version.
+From the checkout root, add the release directory to this shell's PATH and check the version.
 
 ```sh
-export PATH="$PWD/target/production:$PATH"
+export PATH="$PWD/target/release:$PATH"
 command shukuzo --version
 git rev-parse HEAD
-sha256sum target/production/shukuzo
+sha256sum target/release/shukuzo
 ```
 
-Expect version `0.1.0`. Keep the commit and executable SHA-256 to identify the build. On macOS use `shasum -a 256` for the executable. If you set a custom Cargo target directory, use its production subdirectory in both paths.
+Expect version `0.1.0`. Keep the commit and executable SHA-256 to identify the build. On macOS use `shasum -a 256` for the executable. If you set a custom Cargo target directory, use its release subdirectory in both paths.
 
 ## Docker
 

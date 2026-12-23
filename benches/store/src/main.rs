@@ -1,4 +1,4 @@
-//! The store's benchmarks, one module per subject: `cargo run --locked --profile production -p shukuzo-store_bench -- value` runs
+//! The store's benchmarks, one module per subject: `cargo run --locked --release -p shukuzo-store_bench -- value` runs
 //! one. Without a selection each subject runs in a process of its own.
 
 #[path = "../../allocator.rs"]

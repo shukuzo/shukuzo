@@ -1,5 +1,5 @@
 //! The SQL library's benchmarks, one module per subject, each in a process of its own:
-//! `cargo run --locked --profile production -p shukuzo-sql_bench -- point` runs one.
+//! `cargo run --locked --release -p shukuzo-sql_bench -- point` runs one.
 
 mod actions;
 mod addresses;

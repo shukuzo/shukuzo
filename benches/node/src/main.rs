@@ -1,4 +1,4 @@
-//! The node's benchmarks, one module per subject: `cargo run --locked --profile production -p shukuzo-node_bench -- rpc` runs one.
+//! The node's benchmarks, one module per subject: `cargo run --locked --release -p shukuzo-node_bench -- rpc` runs one.
 //! Without a selection each subject runs in a process of its own.
 
 #[path = "../../allocator.rs"]

@@ -14,7 +14,7 @@ COPY --chmod=755 <<'EOF' /target/fast-runtime/release/node-subtensor
 export SUBTENSOR_LOCALNET_RUNTIME_WASM="${SUBTENSOR_LOCALNET_RUNTIME_WASM-/target/fast-runtime/release/node_subtensor_runtime.compact.compressed.wasm}"
 exec /usr/local/bin/node-subtensor "$@"
 EOF
-COPY target/production/shukuzo /usr/local/bin/node-subtensor
+COPY target/release/shukuzo /usr/local/bin/node-subtensor
 
 ENV BUILD_BINARY=0 RUN_IN_DOCKER=1
 EXPOSE 30334-30336 9944-9946

@@ -283,11 +283,6 @@ opt-level = 1
 [profile.release-test.package.shukuzo-test-utils]
 opt-level = 1
 
-# The SDK and Subtensor ship their node under this profile.
-[profile.production]
-inherits = "release"
-debug = false
-
 # plainstyle:begin  The lint tables and profiles of PlainStyle, replaced by `plainstyle update`.
 
 # ---------------------------------------------------------------------------
