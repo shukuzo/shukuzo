@@ -6,6 +6,8 @@ lede: Find the message the node printed and what to do about it.
 
 Failed commands print one `Error` line and exit 1. Usage errors print before logging starts and exit 2.
 
+If your problem is not here, ask on [Discord](https://discord.gg/EbV428WbZk).
+
 ## Starting
 
 ### Refused or unknown option
