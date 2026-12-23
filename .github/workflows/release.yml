@@ -13,22 +13,33 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Free runner disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+        run: sudo rm -rf /usr/local/lib/android
 
-      - name: Install build dependencies
+      - name: Install build dependencies and mold
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang libclang-dev protobuf-compiler
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev mold protobuf-compiler
+          mkdir -p "${HOME}/.cargo"
+          cat >> "${HOME}/.cargo/config.toml" <<'EOF'
+          [target.x86_64-unknown-linux-gnu]
+          linker = "clang"
+          rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+          EOF
 
       - name: Ensure pinned Rust toolchain
         run: rustc --version && cargo --version
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-mold-v1
+          cache-on-failure: true
 
       - name: Build release binary
         run: cargo build --locked --release -p shukuzo
