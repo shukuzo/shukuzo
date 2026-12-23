@@ -27,6 +27,7 @@ jobs:
       fmt: ${{ steps.filter.outputs.fmt }}
       deny: ${{ steps.filter.outputs.deny }}
       test: ${{ steps.filter.outputs.test }}
+      website: ${{ steps.filter.outputs.website }}
     steps:
       - name: Classify changed files
         id: filter
@@ -35,13 +36,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
-            printf 'fmt=true\ndeny=true\ntest=true\n' >> "${GITHUB_OUTPUT}"
+            printf 'fmt=true\ndeny=true\ntest=true\nwebsite=true\n' >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"
           fmt=false
           deny=false
           test=false
+          website=false
           while IFS= read -r path; do
             [[ -z "${path}" ]] && continue
             case "${path}" in
@@ -58,12 +60,23 @@ jobs:
                 deny=true
                 test=true
                 ;;
-              crates/*|benches/*|vendor/*|vectors/*|clippy.toml|.github/workflows/ci.yml|README.md|SHUKUZO.md|docs/*)
+              website/src/content/docs/*)
+                test=true
+                website=true
+                ;;
+              website/*)
+                website=true
+                ;;
+              .github/workflows/ci.yml)
+                test=true
+                website=true
+                ;;
+              crates/*|benches/*|vendor/*|vectors/*|clippy.toml|README.md)
                 test=true
                 ;;
             esac
           done <<< "${files}"
-          printf 'fmt=%s\ndeny=%s\ntest=%s\n' "${fmt}" "${deny}" "${test}" >> "${GITHUB_OUTPUT}"
+          printf 'fmt=%s\ndeny=%s\ntest=%s\nwebsite=%s\n' "${fmt}" "${deny}" "${test}" "${website}" >> "${GITHUB_OUTPUT}"
 
   fmt:
     needs: changes
@@ -86,11 +99,33 @@ jobs:
         with:
           command: check advisories licenses sources
 
+  website:
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+      - name: Install dependencies
+        working-directory: website
+        run: pnpm install --frozen-lockfile
+      - name: Build site and check docs
+        working-directory: website
+        run: pnpm build
+
   build:
     needs: changes
     if: needs.changes.outputs.test == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -98,8 +133,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/local/lib/android
+      - name: Ensure runner disk space
+        run: |
+          avail=$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')
+          if (( avail < 14 )); then
+            sudo rm -rf /usr/local/lib/android
+          fi
 
       - name: Install build dependencies and mold
         run: |
@@ -191,7 +230,7 @@ jobs:
 
   ci:
     if: always()
-    needs: [changes, fmt, deny, build, test]
+    needs: [changes, fmt, deny, website, build, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -200,10 +239,11 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           FMT: ${{ needs.fmt.result }}
           DENY: ${{ needs.deny.result }}
+          WEBSITE: ${{ needs.website.result }}
           BUILD: ${{ needs.build.result }}
           TEST: ${{ needs.test.result }}
         run: |
-          for result in "${CHANGES}" "${FMT}" "${DENY}" "${BUILD}" "${TEST}"; do
+          for result in "${CHANGES}" "${FMT}" "${DENY}" "${WEBSITE}" "${BUILD}" "${TEST}"; do
             case "${result}" in
               success|skipped) ;;
               *) exit 1 ;;
