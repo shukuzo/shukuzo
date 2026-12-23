@@ -1,4 +1,4 @@
-export const version = '0.1.0';
+export const version = '0.1.2';
 
 // The source repository.
 export const repo = 'https://github.com/shukuzo/shukuzo';

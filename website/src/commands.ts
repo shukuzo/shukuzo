@@ -2,7 +2,7 @@
 // built binary by its path, so the three steps run as they stand. A command's
 // later lines continue its first; a command without a name belongs to the
 // step before it.
-import { repo } from './site';
+import { repo, version } from './site';
 
 export const start = [
   { name: 'Clone', lines: [`git clone ${repo}`] },
@@ -16,7 +16,7 @@ export const start = [
 
 // Selected startup lines without timestamps.
 export const running = [
-  '   Starting Shukuzo 0.1.0 on Bittensor as a full node',
+  `   Starting Shukuzo ${version} on Bittensor as a full node`,
   '    Syncing in warp mode',
   '    Running Prometheus server: addr=127.0.0.1:9615',
   '    Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944',

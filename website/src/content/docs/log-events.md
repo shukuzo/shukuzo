@@ -15,7 +15,7 @@ Library messages and debug or trace lines keep their level, target, message and 
 ## Start
 
 ```text
-2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.1 on Bittensor as a full node
+2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.2 on Bittensor as a full node
 2026-12-18 16:01:27.684Z   Compiling runtime 0x47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f, 60,000 heap pages
 2026-12-18 16:01:28.038Z     Genesis 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03
 2026-12-18 16:01:28.543Z     Created store at /srv/shukuzo/chains/bittensor/store
