@@ -221,6 +221,22 @@ jobs:
           rm -f "${RUNNER_TEMP}/nextest.tar.gz"
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
+      - name: Run custom harness tests
+        if: matrix.shard == 1
+        run: |
+          cargo-nextest nextest list \
+            --archive-file tests.tar.zst \
+            --extract-to . \
+            --extract-overwrite \
+            --workspace-remap . \
+            --list-type binaries-only \
+            --message-format json > binaries.json
+          for id in shukuzo-executor::worker shukuzo-flight::flight shukuzo-sql::worker shukuzo-workers::suite; do
+            bin="$(jq -er --arg id "${id}" '.["rust-binaries"][$id]["binary-path"]' binaries.json)"
+            echo "==> ${id} (${bin})"
+            "${bin}"
+          done
+
       - name: Run test shard ${{ matrix.shard }}/6
         run: |
           cargo-nextest nextest run \
@@ -228,6 +244,7 @@ jobs:
             --extract-to . \
             --extract-overwrite \
             --workspace-remap . \
+            -E 'not (binary_id(=shukuzo-executor::worker) | binary_id(=shukuzo-flight::flight) | binary_id(=shukuzo-sql::worker) | binary_id(=shukuzo-workers::suite))' \
             --partition "count:${{ matrix.shard }}/6" \
             --no-fail-fast
 
