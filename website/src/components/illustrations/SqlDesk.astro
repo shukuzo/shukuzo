@@ -1,0 +1,710 @@
+---
+// These queries follow the storage and block examples. The first rows of each
+// result were read on Finney at finalized block 8,874,496.
+//
+// Motion: choosing a question marks its answer `data-active`; the selectors
+// that animate an answer's lines and rows match only then, so every
+// choice replays them. Keyframes run from a start state to the plain style,
+// which is the finished answer. Without JavaScript the first question shows.
+// `?q=2` (1 to 4) starts on another question, for checking each state.
+//
+// A small solid block stands on the top edge of the questions, above the
+// result, and looks toward whichever side changed last: at the SQL while it
+// prints, then at the result as its rows arrive.
+import Block from '../cast/Block.astro';
+import { blockUnit } from '../cast/cast';
+
+type Kind = 'block' | 'num' | 'text' | 'hex' | 'name';
+interface Question {
+  ask: string;
+  sql: string;
+  reads: string[];
+  range: string;
+  // `wide`: shown only where the result is wide enough for every column.
+  columns: { name: string; kind: Kind; wide?: true }[];
+  // One entry per cell: a block number for a block column, any other value
+  // as it prints. An address prints by its ends.
+  rows: (number | string)[][];
+}
+
+const range = { from: 8870576, to: 8870703 };
+const blocks = `#${range.from.toLocaleString('en-US')} to #${range.to.toLocaleString('en-US')}`;
+const account = '5DUVmdoXELPDF3aKQJ3i1dojMgMhjvF5Zxxs5grEMafE5XpU';
+const questions: Question[] = [
+  {
+    ask: 'What were subnet 99’s reserves at each block?',
+    sql: `SELECT block,
+  SubtensorModule.SubnetTAO(
+    99, block => block) AS tao_rao,
+  SubtensorModule.SubnetAlphaIn(
+    99, block => block) AS alpha_rao
+FROM blocks
+WHERE block BETWEEN ${range.from} AND ${range.to}
+ORDER BY block`,
+    reads: ['SubtensorModule.SubnetTAO', 'SubtensorModule.SubnetAlphaIn'],
+    range: blocks,
+    columns: [
+      { name: 'block', kind: 'block' },
+      { name: 'tao_rao', kind: 'num' },
+      { name: 'alpha_rao', kind: 'num' },
+    ],
+    rows: [
+      [8870576, '693731010869', '205258626226249'],
+      [8870577, '693731241338', '205258694416738'],
+      [8870578, '693731471802', '205258762605787'],
+      [8870579, '693731702261', '205258830793394'],
+      [8870580, '693731932715', '205258898979561'],
+    ],
+  },
+  {
+    ask: 'How much TAO does this coldkey hold?',
+    sql: `SELECT value.data.free AS free_rao,
+  value.data.reserved AS reserved_rao
+FROM System.Account
+WHERE key_0 = '${account}'`,
+    reads: ['System.Account'],
+    range: 'at #8,874,496',
+    columns: [
+      { name: 'free_rao', kind: 'num' },
+      { name: 'reserved_rao', kind: 'num' },
+    ],
+    rows: [
+      ['12343365', '0'],
+    ],
+  },
+  {
+    ask: 'What did this account sign?',
+    sql: `SELECT block, extrinsic, pallet, name
+FROM calls
+WHERE address.Id = '${account}'
+  AND call = 0
+  AND block BETWEEN ${range.from} AND ${range.to}
+ORDER BY block, extrinsic`,
+    reads: ['calls'],
+    range: blocks,
+    columns: [
+      { name: 'block', kind: 'block' },
+      { name: 'extrinsic', kind: 'num', wide: true },
+      { name: 'pallet', kind: 'text' },
+      { name: 'name', kind: 'name' },
+    ],
+    rows: [
+      [8870661, '25', 'SubtensorModule', 'swap_stake'],
+      [8870672, '13', 'SubtensorModule', 'move_stake'],
+    ],
+  },
+  {
+    ask: 'What does subnet 13’s metagraph look like?',
+    sql: `SELECT n.uid AS uid,
+  n.hotkey AS hotkey,
+  n.incentive AS incentive,
+  n.emission AS emission_rao
+FROM UNNEST(NeuronInfoRuntimeApi.
+  get_neurons_lite(13)) AS neurons(n)
+ORDER BY uid`,
+    reads: ['NeuronInfoRuntimeApi.get_neurons_lite'],
+    range: 'at #8,874,496',
+    columns: [
+      { name: 'uid', kind: 'num' },
+      { name: 'hotkey', kind: 'hex', wide: true },
+      { name: 'incentive', kind: 'num' },
+      { name: 'emission_rao', kind: 'num' },
+    ],
+    rows: [
+      ['0', '5HKUWPLxToNpCdZ1GCLmqDpE6vWdwBhVRda9W8JJVbKMnus7', '87', '197963594'],
+      ['1', '5DPnPzuBov7BFLY8D39qXkbaNpB5pcX5LBxHkZGcro52kHTU', '77', '173831518'],
+      ['2', '5Eq6jTeFeixzNUd4qNTAsiHJdt5M283sSnAUszdKPdcq7du3', '79', '179163883'],
+      ['3', '5HEU7ksVSKoCHY3SVcRkJYyGRKTUtKEfCDk5m5QgJUBA4F3F', '0', '2863262376'],
+      ['4', '5DVHdNJeMjpsKVrzZ1C7WGzF9chiqD253HY3wu2iyKwbhEDa', '67', '152025332'],
+    ],
+  },
+];
+
+// SQL to marked-up lines: keywords heavier, byte literals soft. A line that
+// does not fit wraps only between clauses: before AND, ON, AS, OR or BETWEEN,
+// after a comma, before a quoted name or literal, or after the dot between a
+// quoted pallet and its entry; never inside a call's parentheses or between
+// BETWEEN's bounds. A full address can wrap inside its quotes on a phone.
+const keywords = new Set(
+  'SELECT FROM JOIN LEFT USING ON AND WHERE UNNEST BETWEEN GROUP BY ORDER AS IS NOT NULL IN DESC'.split(' '),
+);
+const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function markup(line: string): string {
+  const token = /(X'[0-9a-f…]*')|('[^']*'|"[^"]*")|([A-Za-z_][A-Za-z0-9_]*)|([^A-Za-z_'"]+)/g;
+  let out = '';
+  for (const [, bytes, quoted, word, rest] of line.matchAll(token)) {
+    if (bytes) out += `<span class="sqldesk-bytes">${bytes}</span>`;
+    else if (quoted) out += escape(quoted);
+    else if (word) out += keywords.has(word) ? `<b>${word}</b>` : word;
+    else out += escape(rest);
+  }
+  return out;
+}
+const breaks = / (?=(?:AND|ON|AS|OR|BETWEEN)\b|"|'|X')|(?<=,) |(?<="\.)(?=")/g;
+const bounds = /BETWEEN \d+$/;
+const depth = (text: string) => (text.match(/\(/g)?.length ?? 0) - (text.match(/\)/g)?.length ?? 0);
+function pieces(line: string): string {
+  const unit = (text: string) =>
+    text.startsWith("'") ? escape(text) : `<span class="sqldesk-unit">${markup(text)}</span>`;
+  let out = '';
+  let from = 0;
+  for (const m of line.matchAll(breaks)) {
+    const before = line.slice(0, m.index);
+    if (depth(before) > 0 || bounds.test(before)) continue;
+    out += unit(line.slice(from, m.index)) + (m[0] === ' ' ? ' ' : '<wbr>');
+    from = m.index + m[0].length;
+  }
+  return out + unit(line.slice(from));
+}
+// Each line's leading spaces become its indent, so its wrapped rest can hang
+// under it.
+const lines = (sql: string) =>
+  sql.split('\n').map((line) => {
+    const indent = line.length - line.trimStart().length;
+    return { indent, html: pieces(line.slice(indent)) };
+  });
+
+const blockNumber = (n: number | string) => n.toLocaleString('en-US');
+const shortHex = (hex: string) => `${hex.slice(0, 8)}…${hex.slice(-6)}`;
+
+// The block that stands on the questions: its lowest corner rests on the
+// bottom of its little drawing, which is placed on a button's top rule.
+const sitter = { size: 48, w: 60, h: 56 };
+const sitterUnit = blockUnit(sitter.size);
+const sitterFoot = [sitter.w / 2, sitter.h - sitterUnit / 2 - 1.5];
+// How far its eyes glance along their face, in px.
+const glance = Math.round(sitterUnit * 0.13 * 10) / 10;
+---
+
+<div class="sqldesk" data-scene data-q="1" style={`--sqldesk-glance: ${glance}px`}>
+  <div class="sqldesk-desk">
+    <div class="sqldesk-asks" role="group" aria-label="Questions">
+      <svg
+        class="ill sqldesk-sitter"
+        viewBox={`0 0 ${sitter.w} ${sitter.h}`}
+        width={sitter.w}
+        height={sitter.h}
+        aria-hidden="true"
+      >
+        <Block x={sitterFoot[0]} y={sitterFoot[1]} size={sitter.size} tone="solid" blink />
+      </svg>
+      {
+        questions.map((q, i) => (
+          <button
+            type="button"
+            class="sqldesk-ask cut cut-open"
+            data-q={i + 1}
+            aria-pressed={i === 0 ? 'true' : 'false'}
+            aria-controls="sqldesk-answers"
+          >
+            {q.ask}
+          </button>
+        ))
+      }
+    </div>
+
+    <div class="sqldesk-answers" id="sqldesk-answers">
+      {
+        questions.map((q, i) => (
+          <div class="sqldesk-answer" data-a={i + 1} data-active={i === 0 ? '' : undefined}>
+            <div class="sqldesk-sql">
+              <p class="sqldesk-label caps">SQL</p>
+              <pre class="sqldesk-code"><code>{lines(q.sql).map((line, n) => (
+                <span class="sqldesk-line" style={`--l: ${n}; --i: ${line.indent}`} set:html={line.html} />
+              ))}</code></pre>
+            </div>
+            <div class="sqldesk-result">
+              <p class="sqldesk-label caps">Result</p>
+              <div class="sqldesk-rows">
+                <table class="sqldesk-table">
+                  <thead>
+                    <tr>
+                      {q.columns.map((c) => (
+                        <th scope="col" class:list={[(c.kind === 'num' || c.kind === 'block') && 'is-num', c.wide && 'sqldesk-wide']}>
+                          {c.name}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {q.rows.map((row, r) => (
+                      <tr class="sqldesk-row" style={`--r: ${r}`}>
+                        {row.map((v, c) =>
+                          q.columns[c].kind === 'block' ? (
+                            <td class="is-num">{blockNumber(v)}</td>
+                          ) : (
+                            <td
+                              class:list={[
+                                q.columns[c].kind === 'num' && 'is-num',
+                                q.columns[c].kind === 'hex' && 'sqldesk-hex',
+                                q.columns[c].wide && 'sqldesk-wide',
+                              ]}
+                            >
+                              {q.columns[c].kind === 'hex' ? shortHex(String(v)) : v}
+                            </td>
+                          ),
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p class="sqldesk-status">
+                <span class="sqldesk-reads">
+                  {q.reads.map((name) => (
+                    <code set:html={escape(name).replace(/"\."/g, '".<wbr>"')} />
+                  ))}
+                </span>
+                <span class="sqldesk-range">{q.range}</span>
+              </p>
+            </div>
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</div>
+
+<script is:inline>
+  // Choosing a question marks its answer active and its button pressed.
+  // `?q=` (1 to 4) picks the starting question.
+  (function () {
+    var desk = document.currentScript.previousElementSibling;
+    var asks = desk.querySelectorAll('.sqldesk-ask');
+    var answers = desk.querySelectorAll('.sqldesk-answer');
+    function choose(q) {
+      desk.dataset.q = q;
+      asks.forEach(function (b) {
+        b.setAttribute('aria-pressed', String(b.dataset.q === q));
+      });
+      answers.forEach(function (a) {
+        a.toggleAttribute('data-active', a.dataset.a === q);
+      });
+    }
+    var start = new URLSearchParams(location.search).get('q');
+    if (start && desk.querySelector('.sqldesk-answer[data-a="' + start + '"]')) choose(start);
+    asks.forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (b.getAttribute('aria-pressed') !== 'true') choose(b.dataset.q);
+      });
+    });
+  })();
+</script>
+
+<style>
+  /* Flat: no frame and no outer border. The questions, the SQL and the
+     result are set apart by space and alignment; only the table is ruled.
+     Phones first; wider desks below. */
+
+  /* Room above the questions for the block that stands on them. */
+  .sqldesk {
+    padding-top: 3rem;
+  }
+
+  .sqldesk-desk {
+    /* One mono character's advance, with Yuma Mono's tracking. */
+    --cw: calc(1ch + 0.03em);
+    container: sqldesk / inline-size;
+    display: grid;
+    gap: 1.5rem;
+  }
+
+  /* The questions: one choice at a time. Pressed is solid. */
+
+  .sqldesk-asks {
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+
+  .sqldesk-ask {
+    position: relative;
+    padding: 0.55rem 0.7rem 0.6rem;
+    color: var(--ink);
+    font-family: var(--text);
+    font-size: var(--size-body);
+    font-weight: 500;
+    line-height: 1.3;
+    text-align: left;
+    text-wrap: pretty;
+    cursor: pointer;
+  }
+  /* Phones stack the questions, one or two lines each, so a long name
+     such as SubtensorModule keeps whole inside its button. */
+  @container sqldesk (max-width: 35.98rem) {
+    .sqldesk-asks {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  .sqldesk-ask:hover::after {
+    inset: var(--line);
+  }
+  .sqldesk-ask:active {
+    translate: 0 1px;
+  }
+  .sqldesk-ask[aria-pressed='true'] {
+    color: var(--field);
+    cursor: default;
+    translate: none;
+  }
+  .sqldesk-ask[aria-pressed='true']::after {
+    visibility: hidden;
+  }
+
+  /* The block stands on the top edge of the last question in the first row,
+     its lowest corner (1.5px above its drawing's foot) on the button's rule. */
+  .sqldesk-sitter {
+    position: absolute;
+    right: 1rem;
+    bottom: calc(100% - 1.5px);
+    margin: 0;
+    pointer-events: none;
+  }
+
+  /* Its eyes rest looking right, at the result, which changes last. Each
+     choice names its own glance, so a new choice plays it again. */
+  .sqldesk-sitter :global(.cast-eyes) {
+    translate: var(--sqldesk-glance) 0;
+  }
+  .sqldesk[data-q='1'] .sqldesk-sitter :global(.cast-eyes) {
+    animation:
+      cast-blink var(--cast-blink-period) linear var(--cast-blink-delay) infinite,
+      sqldesk-look-1 1600ms linear both;
+  }
+  .sqldesk[data-q='2'] .sqldesk-sitter :global(.cast-eyes) {
+    animation:
+      cast-blink var(--cast-blink-period) linear var(--cast-blink-delay) infinite,
+      sqldesk-look-2 1600ms linear both;
+  }
+  .sqldesk[data-q='3'] .sqldesk-sitter :global(.cast-eyes) {
+    animation:
+      cast-blink var(--cast-blink-period) linear var(--cast-blink-delay) infinite,
+      sqldesk-look-3 1600ms linear both;
+  }
+  .sqldesk[data-q='4'] .sqldesk-sitter :global(.cast-eyes) {
+    animation:
+      cast-blink var(--cast-blink-period) linear var(--cast-blink-delay) infinite,
+      sqldesk-look-4 1600ms linear both;
+  }
+  /* Eyes jump, they do not slide: over to the SQL as it starts to print,
+     back to the result as its first rows land. */
+  @keyframes sqldesk-look-1 {
+    0%,
+    100% {
+      translate: var(--sqldesk-glance) 0;
+    }
+    5%,
+    24% {
+      translate: calc(var(--sqldesk-glance) * -1) 0;
+    }
+    29% {
+      translate: var(--sqldesk-glance) 0;
+    }
+  }
+  @keyframes sqldesk-look-2 {
+    0%,
+    100% {
+      translate: var(--sqldesk-glance) 0;
+    }
+    5%,
+    24% {
+      translate: calc(var(--sqldesk-glance) * -1) 0;
+    }
+    29% {
+      translate: var(--sqldesk-glance) 0;
+    }
+  }
+  @keyframes sqldesk-look-3 {
+    0%,
+    100% {
+      translate: var(--sqldesk-glance) 0;
+    }
+    5%,
+    24% {
+      translate: calc(var(--sqldesk-glance) * -1) 0;
+    }
+    29% {
+      translate: var(--sqldesk-glance) 0;
+    }
+  }
+  @keyframes sqldesk-look-4 {
+    0%,
+    100% {
+      translate: var(--sqldesk-glance) 0;
+    }
+    5%,
+    24% {
+      translate: calc(var(--sqldesk-glance) * -1) 0;
+    }
+    29% {
+      translate: var(--sqldesk-glance) 0;
+    }
+  }
+
+  /* Answers: only the chosen one shows. On wide desks they share one cell,
+     so the desk keeps one height. */
+
+  .sqldesk-answers {
+    display: grid;
+  }
+  .sqldesk-answer {
+    grid-area: 1 / 1;
+    display: grid;
+    gap: 1.5rem;
+    align-content: start;
+  }
+  .sqldesk-answer:not([data-active]) {
+    display: none;
+  }
+
+  .sqldesk-label {
+    margin-bottom: 0.5rem;
+    color: var(--ink-soft);
+  }
+
+  /* The SQL. A line too long for the desk wraps, its rest hanging two
+     characters in from where the line itself starts. */
+
+  .sqldesk-sql,
+  .sqldesk-result {
+    min-width: 0;
+  }
+  .sqldesk-result {
+    container: sqldesk-result / inline-size;
+  }
+
+  .sqldesk-code {
+    font-size: var(--size-small);
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .sqldesk-code code {
+    font-size: inherit;
+    letter-spacing: inherit;
+    line-height: inherit;
+  }
+  .sqldesk-line {
+    display: block;
+    padding-left: calc((var(--i) + 2) * var(--cw));
+    text-indent: calc(-2 * var(--cw));
+  }
+  .sqldesk-line :global(.sqldesk-unit) {
+    white-space: nowrap;
+  }
+  /* Phones set the SQL a little smaller, so its lines keep whole. */
+  @container sqldesk (max-width: 26rem) {
+    .sqldesk-code {
+      font-size: 0.8125rem;
+    }
+  }
+  .sqldesk-line :global(b) {
+    font-weight: 650;
+  }
+  .sqldesk-line :global(.sqldesk-bytes) {
+    color: var(--ink-soft);
+  }
+
+  /* The result: a ruled table. A result narrower than every column needs
+     leaves out the columns marked wide. */
+
+  @container sqldesk-result (max-width: 37.5rem) {
+    .sqldesk-wide {
+      display: none;
+    }
+  }
+  /* Phones, and a result beside its SQL, set the printed values a little
+     smaller and closer, so the metagraph's four columns of figures keep
+     inside the result. */
+  @container sqldesk-result (max-width: 26rem) {
+    .sqldesk-result .sqldesk-table {
+      font-size: 0.75rem;
+      letter-spacing: 0;
+    }
+    .sqldesk-result .sqldesk-table :is(th, td):not(:first-child) {
+      padding-left: 0.4rem;
+    }
+  }
+
+  /* Separate borders belong to their cells, so a row's rule arrives with the
+     row: a collapsed border is painted by the table and would show the
+     empty ruled table before any row has come in. */
+  .sqldesk-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    letter-spacing: 0.03em;
+    line-height: 1.3;
+  }
+
+  .sqldesk-table th,
+  .sqldesk-table td {
+    padding: 0.4rem 0 0.4rem 0.5rem;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .sqldesk-table :is(th, td):first-child {
+    padding-left: 0;
+  }
+  /* The last column keeps off the desk's right edge by the space that sets
+     columns apart. */
+  .sqldesk-table :is(th, td):last-child {
+    padding-right: 0.5rem;
+  }
+  .sqldesk-table .is-num {
+    text-align: right;
+  }
+
+  .sqldesk-table th {
+    padding-top: 0;
+    border-bottom: 1.5px solid var(--ink);
+    font-weight: 500;
+  }
+  .sqldesk-table td {
+    border-bottom: 1.5px solid var(--ink-faint);
+  }
+
+  /* Only result cells shorten addresses. */
+  .sqldesk-hex {
+    color: var(--ink-soft);
+  }
+
+  /* The status line: the blocks read over, then the relations, one a line. */
+
+  .sqldesk-status {
+    display: grid;
+    gap: 0.125rem;
+    margin-top: 0.625rem;
+    color: var(--ink-soft);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    letter-spacing: 0.03em;
+    line-height: 1.45;
+  }
+  .sqldesk-reads code {
+    display: block;
+    font-size: inherit;
+    line-height: inherit;
+    overflow-wrap: anywhere;
+  }
+  .sqldesk-range {
+    order: -1;
+  }
+
+  /* Motion: the SQL prints line by line, then the rows come in, all within
+     about 300ms of the press, so the answer is
+     read at once and the print only says where it came from. Each starts
+     from a third of the way there, so the answer is legible from the first
+     frame, before the drawing has come far enough into view to play. */
+
+  .sqldesk-answer[data-active] .sqldesk-line {
+    animation: sqldesk-print 120ms var(--ease) calc(var(--l) * 12ms) both;
+  }
+  @keyframes sqldesk-print {
+    from {
+      opacity: 0.35;
+      transform: translateX(-0.25rem);
+    }
+  }
+
+  .sqldesk-answer[data-active] thead,
+  .sqldesk-answer[data-active] .sqldesk-status {
+    animation: sqldesk-show 140ms var(--ease) 40ms both;
+  }
+  .sqldesk-answer[data-active] .sqldesk-status {
+    animation-delay: 140ms;
+  }
+  @keyframes sqldesk-show {
+    from {
+      opacity: 0.35;
+    }
+  }
+
+  .sqldesk-answer[data-active] .sqldesk-row {
+    animation: sqldesk-row 160ms var(--ease) calc(40ms + var(--r) * 12ms) both;
+  }
+  @keyframes sqldesk-row {
+    from {
+      opacity: 0.35;
+      transform: translateY(0.25rem);
+    }
+  }
+
+  /* Without JavaScript only the first question shows, so the others go,
+     and with them the button the block stands on. */
+  :global(html:not(.js)) .sqldesk-ask:not([aria-pressed='true']),
+  :global(html:not(.js)) .sqldesk-sitter {
+    display: none;
+  }
+
+  /* Tablets: larger type, the range at the right of the status line. */
+  @container sqldesk (min-width: 36rem) {
+    .sqldesk-asks {
+      gap: 0.75rem;
+    }
+    .sqldesk-ask {
+      padding: 0.65rem 0.9rem 0.7rem;
+      font-size: var(--size-body);
+    }
+    .sqldesk-sitter {
+      right: 1.5rem;
+    }
+    .sqldesk-code {
+      font-size: var(--size-small);
+    }
+    .sqldesk-table {
+      font-size: var(--size-small);
+    }
+    .sqldesk-table th,
+    .sqldesk-table td {
+      padding-left: 1rem;
+    }
+    .sqldesk-table :is(th, td):last-child {
+      padding-right: 1rem;
+    }
+    .sqldesk-status {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0 1.5rem;
+      font-size: var(--size-small);
+    }
+    .sqldesk-range {
+      order: 0;
+      text-align: right;
+    }
+  }
+
+  /* From a tablet's width, or a phone held sideways, the SQL beside the
+     result. The answers share one cell, so the desk keeps one height. */
+  @container sqldesk (min-width: 46rem) {
+    .sqldesk-answer {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      column-gap: clamp(1.5rem, 4vw, 3.5rem);
+      visibility: hidden;
+    }
+    .sqldesk-answer:not([data-active]) {
+      display: grid;
+    }
+    .sqldesk-answer[data-active] {
+      visibility: visible;
+    }
+  }
+
+  /* Wide desks: the four questions in one row, and two steps down from the
+     pressed one, pointing at its answer. */
+  @container sqldesk (min-width: 64rem) {
+    .sqldesk-asks {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    .sqldesk-ask[aria-pressed='true']::after {
+      inset: calc(100% + var(--line)) auto auto 1.25rem;
+      width: 1.5rem;
+      height: 0.75rem;
+      background: var(--ink);
+      clip-path: polygon(0 0, 100% 0, 100% 50%, 75% 50%, 75% 100%, 25% 100%, 25% 50%, 0 50%);
+      visibility: visible;
+    }
+  }
+</style>

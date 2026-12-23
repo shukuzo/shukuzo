@@ -21,7 +21,14 @@ use crate::session::tests::Head;
 const MAX_ANSWER_TIME: Duration = Duration::from_secs(10);
 const CANCELLED: &str = "cancelled at the bound";
 
-const QUERYING: &str = include_str!("../../../../../../docs/QUERYING.md");
+const QUERY_GUIDES: [&str; 6] = [
+    include_str!("../../../../../../website/src/content/docs/sql.md"),
+    include_str!("../../../../../../website/src/content/docs/relations.md"),
+    include_str!("../../../../../../website/src/content/docs/storage-entries.md"),
+    include_str!("../../../../../../website/src/content/docs/functions.md"),
+    include_str!("../../../../../../website/src/content/docs/recipes.md"),
+    include_str!("../../../../../../website/src/content/docs/block-examples.md"),
+];
 /// Statements a person wrote against Finney, each of which ended the process through `1e9`.
 const QUESTIONS: [&str; 14] = [
     "SELECT value.data.free / 1e9 AS free_tao,
@@ -162,12 +169,19 @@ async fn corpus<'a>(head: &'a Head, recorded: &'a Head) -> Vec<(&'a Head, String
             }
         }
     }
-    let blocks = QUERYING.split("```sql").skip(1).filter_map(|block| block.split_once("```"));
+    let blocks = QUERY_GUIDES.into_iter().flat_map(|guide| {
+        guide.split("```sql").skip(1).filter_map(|block| block.split_once("```"))
+    });
     let written: Vec<_> = blocks
         .map(|(block, _)| block)
         .flat_map(|text| text.split(';'))
         .map(str::trim)
-        .filter(|statement| !statement.is_empty())
+        .filter(|statement| {
+            !statement.is_empty()
+                && !statement.starts_with('\\')
+                && statement.contains("SELECT ")
+                && !statement.starts_with("EXPLAIN ")
+        })
         .chain(QUESTIONS)
         .collect();
     for sql in &written {

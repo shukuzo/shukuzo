@@ -1,0 +1,29 @@
+---
+// 6 Coil at 24 px and below, on a 16 grid: stroke 2 px, gaps 1 px, 14 × 14.
+import { stroke } from './yuma';
+
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+const d = stroke(
+  [
+    [1, 2],
+    [14, 2],
+    [14, 14],
+    [2, 14],
+    [2, 5],
+    [11, 5],
+    [11, 11],
+    [5, 11],
+    [5, 8],
+    [9, 8],
+  ],
+  2,
+  { radius: [2.5, 2.5, 2.5, 1.5, 1.5, 1.5, 1.5, 1] },
+);
+---
+
+<svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+  <path fill="currentColor" d={d} />
+</svg>

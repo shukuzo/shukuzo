@@ -1,0 +1,33 @@
+---
+// A run of text whose backticked spans are code: "per `state_getStorage`", and
+// whose starred spans are stressed: "small, *lean* and queryable".
+// A hyphenated word (node-subtensor, JSON-RPC, --state-pruning) never breaks at
+// its hyphen.
+// Props:
+//   text: string
+interface Props {
+  text: string;
+}
+const { text } = Astro.props;
+// [text, word, text, word, …]: the hyphenated words at the odd places.
+const words = (part: string) => part.split(/(\S*-\S*)/);
+// [code or plain, …]; a plain run splits again into [text, stressed, text, …].
+const spans = text.split('`').flatMap((part, i) =>
+  i % 2 === 1
+    ? [{ code: true, stress: false, words: words(part) }]
+    : part.split('*').map((run, j) => ({ code: false, stress: j % 2 === 1, words: words(run) })),
+);
+---
+
+{
+  spans.map(({ code, stress, words }) => {
+    const run = words.map((word, j) => (j % 2 ? <span class="whole">{word}</span> : word));
+    return code ? <code>{run}</code> : stress ? <strong class="stress">{run}</strong> : run;
+  })
+}
+
+<style>
+  .whole {
+    white-space: nowrap;
+  }
+</style>

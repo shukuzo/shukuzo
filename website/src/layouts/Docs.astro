@@ -1,0 +1,157 @@
+---
+// A documentation page: the navigation, the page, and its sections ("On this
+// page"), in three columns on wide screens. Narrow screens keep one column
+// under a bar that names the page and opens the navigation as a sheet.
+// Props:
+//   slug: string                 the page's slug in the navigation
+//   title, lede: string          the page's heading and the sentence under it
+//   documentTitle: string        what a search result and the browser's tab show
+//   spot?: string                a small drawing beside the heading
+//   headings: { depth: number; slug: string; text: string }[]
+// Slot: the page's text.
+import Base from './Base.astro';
+import Spot from '../components/page/Spot.astro';
+import Search from '../components/docs/Search.astro';
+import Toc from '../components/docs/Toc.astro';
+import { groups, pages, href } from '../lib/docs-nav';
+import { markdownHref } from '../lib/docs-text';
+import '../styles/docs.css';
+
+interface Props {
+  slug: string;
+  title: string;
+  documentTitle: string;
+  lede: string;
+  spot?: string;
+  headings: { depth: number; slug: string; text: string }[];
+}
+const { slug, title, documentTitle, lede, spot, headings } = Astro.props;
+
+const at = pages.findIndex((page) => page.slug === slug);
+const markdown = markdownHref(slug);
+const here = pages[at];
+const previous = pages[at - 1];
+const next = pages[at + 1];
+
+// The rail's list: each `##` with the `###` under it; a `###` with no `##`
+// above it stands alone.
+const sections: { depth: number; slug: string; text: string; children: { slug: string; text: string }[] }[] = [];
+for (const { depth, slug, text } of headings) {
+  if (depth !== 2 && depth !== 3) continue;
+  const parent = sections.at(-1);
+  if (depth === 3 && parent?.depth === 2) parent.children.push({ slug, text });
+  else sections.push({ depth, slug, text, children: [] });
+}
+const toc = headings.filter(({ depth }) => depth === 2 || depth === 3).length >= 2;
+---
+
+<Base title={documentTitle} description={lede} card={`/social/${slug}.png`} start="/docs/quick-start" docs>
+  <Fragment slot="head">
+    <link rel="alternate" type="text/markdown" href={markdown} />
+    {slug === 'index' && <link rel="alternate" type="text/plain" title="llms.txt" href="/llms.txt" />}
+  </Fragment>
+  <div class="docs wrap">
+    <div class="docs-bar">
+      <button class="button menu" type="button" popovertarget="docs-nav">Menu</button>
+      <p class="where">
+        <span class="where-group">{here.group}</span>
+        <span class="slash" aria-hidden="true">/</span>
+        <span class="page">{here.title}</span>
+      </p>
+      <button class="find" type="button" data-find>Search</button>
+    </div>
+
+    <nav class="docs-nav" id="docs-nav" aria-label="Documentation" popover>
+      <div class="sheet-top">
+        <Search id="sheet-search" inline />
+        <button class="button close" type="button" popovertarget="docs-nav" popovertargetaction="hide">
+          Close
+        </button>
+      </div>
+      <div class="nav-groups">
+        {
+          groups.map((group, i) => (
+            <div class="nav-group">
+              <p class="nav-group-name" id={`docs-group-${i}`}>
+                {group.name}
+              </p>
+              <ul role="list" aria-labelledby={`docs-group-${i}`}>
+                {group.pages.map((page) => (
+                  <li>
+                    <a href={href(page.slug)} aria-current={page.slug === slug ? 'page' : undefined}>
+                      {page.title}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))
+        }
+      </div>
+    </nav>
+
+    <main id="main" class="docs-main">
+      <article class="docs-page">
+        <header class="page-head">
+          {
+            spot && (
+              <div class="page-spot" aria-hidden="true">
+                <Spot name={spot} size={88} />
+              </div>
+            )
+          }
+          <h1>{title}</h1>
+          <p class="lede">{lede}</p>
+        </header>
+        {
+          toc && (
+            <details class="toc-here">
+              <summary>On this page</summary>
+              <Toc sections={sections} />
+            </details>
+          )
+        }
+        <div class="prose">
+          <slot />
+        </div>
+        <p class="page-tools">
+          <button class="copy-page" type="button" data-markdown={markdown}>Copy page</button>
+          <a href={markdown}>Markdown</a>
+        </p>
+        <nav class="pager" aria-label="Previous and next pages">
+          {
+            previous && (
+              <a class="previous" href={href(previous.slug)} rel="prev">
+                <span class="dir">Previous</span>
+                <span class="title">{previous.title}</span>
+              </a>
+            )
+          }
+          {
+            next && (
+              <a class="next" href={href(next.slug)} rel="next">
+                <span class="dir">Next</span>
+                <span class="title">{next.title}</span>
+              </a>
+            )
+          }
+        </nav>
+      </article>
+    </main>
+
+    {
+      toc && (
+        <nav class="rail" aria-labelledby="docs-rail-title">
+          <p class="rail-title" id="docs-rail-title">
+            On this page
+          </p>
+          <Toc sections={sections} />
+        </nav>
+      )
+    }
+  </div>
+</Base>
+
+<script>
+  import '../scripts/docs.ts';
+</script>

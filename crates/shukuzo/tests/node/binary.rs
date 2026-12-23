@@ -1632,7 +1632,7 @@ fn documented_backup_check_preserves_the_backup_and_restores_reads() {
         .map(|name| sp_crypto_hashing::blake2_256(&fs::read(backup_store.join(name)).unwrap()));
     let working = directory.path().join("working");
     shukuzo_test_utils::directory::copy(&backup, &working);
-    let document = include_str!("../../../../docs/OPERATING.md");
+    let document = include_str!("../../../../website/src/content/docs/data.md");
     let example = document.lines().find(|text| text.starts_with("shukuzo check-store ")).unwrap();
     // reason: the guide's line checks a Finney store; this store's chain is the generated one.
     let mut args: Vec<_> = example
@@ -1640,7 +1640,7 @@ fn documented_backup_check_preserves_the_backup_and_restores_reads() {
         .skip(1)
         .map(
             |argument| {
-                if argument == "WORKING_BASE" { working.to_str().unwrap() } else { argument }
+                if argument == "/var/lib/shukuzo" { working.to_str().unwrap() } else { argument }
             },
         )
         .collect();

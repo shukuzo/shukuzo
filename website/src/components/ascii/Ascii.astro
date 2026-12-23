@@ -1,0 +1,110 @@
+---
+// One master of a text-mode piece as a <pre>, in Yuma Mono alone, sized in
+// whole cells so nothing wraps. Runs of a tone are short elements: <u> soft,
+// <i> faint, <b> solid (an ink cell with its character cut out, a digit of
+// the block hashes); ink is bare text. src/scripts/ascii.ts decodes every
+// <pre data-ascii> once; the characters here are the final state.
+// Props:
+//   master: Master  (src/ascii/types.ts)
+//   class?: string
+import type { Master } from '../../ascii/types';
+import { hashed } from '../../ascii/blocks';
+
+interface Props {
+  master: Master;
+  class?: string;
+}
+const { master, class: className } = Astro.props;
+const { cols, rows, size, line, tone } = master;
+const text = hashed(master);
+
+const tag: Record<string, string> = { '2': 'u', '3': 'i', '4': 'b' };
+const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+// A blank cell joins whatever run it is in, except a solid one, which would
+// show it as a solid cell.
+const html = text
+  .map((chars, r) => {
+    let out = '';
+    let run = '';
+    let open = '1';
+    const close = () => {
+      if (run) out += tag[open] ? `<${tag[open]}>${escape(run)}</${tag[open]}>` : escape(run);
+      run = '';
+    };
+    for (let c = 0; c < cols; c++) {
+      let t = tone[r][c];
+      if (t === '0') t = open === '4' ? '1' : open;
+      if (t !== open) {
+        close();
+        open = t;
+      }
+      run += chars[c];
+    }
+    close();
+    return out;
+  })
+  .join('\n');
+const style = `width:${(cols * size * 0.6).toFixed(1)}px;height:${rows * line}px;font-size:${size}px;line-height:${line}px`;
+---
+
+<pre
+  class:list={['ascii', { 'cut-soft': master.cut === 'soft' }, className]}
+  data-ascii
+  aria-hidden="true"
+  style={style}
+  set:html={html}
+/>
+
+<style is:global>
+  .ascii {
+    display: block;
+    flex: none;
+    margin: 0;
+    overflow: hidden;
+    color: var(--ink);
+    font-weight: 600;
+    font-variation-settings: 'GRAD' -50;
+    font-variant-ligatures: none;
+    font-kerning: none;
+    letter-spacing: 0;
+    white-space: pre;
+    contain: strict;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  /* Where a cell spans a fraction of a device pixel (pixel ratios such as
+     1.25 or 2.625), block glyphs and solid cells side by side leave hairline
+     gaps; a hairline of their own colour closes them. Hex digits, soft or
+     faint or cut out of a solid cell, keep their weight. */
+  .ascii {
+    -webkit-text-stroke: 0.3px currentColor;
+  }
+  .ascii u,
+  .ascii i,
+  .ascii b {
+    -webkit-text-stroke: 0;
+  }
+  .ascii b {
+    box-shadow: 0 0 0 0.5px var(--ink);
+  }
+  .ascii u,
+  .ascii i,
+  .ascii b {
+    font-style: inherit;
+    font-weight: inherit;
+    text-decoration: none;
+  }
+  .ascii u {
+    color: var(--ink-soft);
+  }
+  .ascii i {
+    color: var(--ink-faint);
+  }
+  .ascii b {
+    background: var(--ink);
+    color: var(--field);
+  }
+  .ascii.cut-soft b {
+    color: var(--ink-soft);
+  }
+</style>

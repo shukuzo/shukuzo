@@ -1,0 +1,134 @@
+---
+// The first screen, as a split: the headline, its paragraph and the two
+// buttons at the left, the storehouse drawing at the right, and the three
+// figures in one row across the foot of the screen.
+// Props:
+//   headline: string[]  the headline's lines, each a phrase, whole where the
+//                       column allows; its *starred* words in ink, the words
+//                       that join them a step softer
+//   text: string        one paragraph under the headline; *starred* words
+//                       are stressed, backticked spans are code
+//   start, docs: { href: string; label: string }   the two buttons
+//   stats: Stats items
+import Drawing from './Drawing.astro';
+import Stats from '../Stats.astro';
+import Inline from '../Inline.astro';
+
+interface Props {
+  headline: string[];
+  text: string;
+  start: { href: string; label: string };
+  docs: { href: string; label: string };
+  stats: { name?: string; value: string; unit?: string; label: string; note?: string }[];
+}
+const { headline, text, start, docs, stats } = Astro.props;
+---
+
+<section class="hero-section wrap" aria-labelledby="headline">
+  <div class="split">
+    <div class="words">
+      <h1 id="headline" class="hero">
+        {headline.map((line, i) => [i > 0 && ' ', <span class="line"><Inline text={line} /></span>])}
+      </h1>
+      <p class="lede"><Inline text={text} /></p>
+      <div class="buttons">
+        <a class="button" href={start.href}>{start.label}</a>
+        <a class="button quiet" href={docs.href}>{docs.label}</a>
+      </div>
+    </div>
+    <div class="art">
+      <Drawing name="HeroKura" width={760} height={520} />
+    </div>
+  </div>
+  <Stats class="stats" inline items={stats} />
+</section>
+
+<style>
+  .hero-section {
+    display: grid;
+    gap: clamp(1.5rem, 3vw, 2rem);
+    padding-top: clamp(1.25rem, 2.5vw, 1.75rem);
+  }
+
+  .split {
+    display: grid;
+    gap: clamp(1.5rem, 3vw, 2rem) clamp(2rem, 3.5vw, 3rem);
+  }
+
+  .hero {
+    line-height: 1.02;
+  }
+  .hero .line {
+    display: block;
+  }
+  /* The joining words a step toward the field, nearer the ink than soft
+     text, so the line reads as one sentence with its stressed words in ink. */
+  .hero {
+    color: color-mix(in srgb, var(--ink) 80%, var(--field));
+  }
+  .hero :global(.stress) {
+    color: var(--ink);
+    font-weight: inherit;
+  }
+
+  .lede {
+    max-width: var(--measure);
+    margin-top: clamp(0.875rem, 1.5vw, 1.25rem);
+    color: var(--text-soft);
+    font-size: var(--size-lede);
+    line-height: 1.5;
+  }
+
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: clamp(1.25rem, 2vw, 1.75rem);
+  }
+  .buttons .button {
+    min-height: 2.75rem;
+    padding-inline: 1.25em;
+  }
+
+  /* Wide screens: the words in half the width, so each headline phrase
+     keeps its line, the drawing in the other half, centred against them,
+     and the figures at the foot of the first screen. */
+  @media (min-width: 64rem) {
+    .hero-section {
+      /* The split and the figures as one block, centred in the first screen:
+         the same space above the words as under the figures. */
+      align-content: center;
+      row-gap: clamp(2rem, 7svh, 4.5rem);
+      min-height: min(calc(100svh - var(--bar)), 56rem);
+      padding-block: 2.5rem;
+    }
+    .split {
+      grid-template-columns: minmax(0, 6fr) minmax(0, 6fr);
+      align-items: center;
+    }
+    .art :global(svg.ill) {
+      width: auto;
+      max-width: 100%;
+      max-height: min(30rem, 100svh - var(--bar) - 14rem);
+      margin-inline: auto;
+    }
+  }
+  /* A phone held sideways: the words and the drawing side by side, as on a
+     wide screen, the drawing as tall as the screen leaves it, and the
+     figures under them. */
+  @media (max-width: 63.99rem) and (min-width: 40rem) and (orientation: landscape) {
+    .split {
+      grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);
+      align-items: center;
+    }
+    .hero {
+      font-size: clamp(1.75rem, 4.4vw, 2.5rem);
+    }
+    .art :global(svg.ill) {
+      width: auto;
+      max-width: 100%;
+      max-height: calc(100svh - var(--bar) - 3rem);
+      margin-inline: auto;
+    }
+  }
+</style>

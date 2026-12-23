@@ -192,9 +192,10 @@ async fn assert_answer(node: &Node, method: &str, params: Value, expected: &Valu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
-    let document = include_str!("../../../../../docs/OPERATING.md");
-    let section = document.split("\n## Subtensor queries\n").nth(1).unwrap();
-    let mut request: Value =
+    let document = include_str!("../../../../../website/src/content/docs/json-rpc.md");
+    let section =
+        document.split("\n## Subtensor custom methods and Ethereum RPC\n").nth(1).unwrap();
+    let request: Value =
         serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
             .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
@@ -204,8 +205,6 @@ async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
         generated::runtime_calls(&APIS, &calls(&cases, u64::MAX)),
     );
     let best = node.client.info().best_hash;
-    assert_eq!(request["params"][0], "BLOCK_HASH");
-    request["params"][0] = json!(best);
     let method = request["method"].as_str().unwrap();
     let case = cases.iter().find(|case| case.method == method).unwrap();
     let expected = answer(&node, case, best);

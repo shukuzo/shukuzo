@@ -1,0 +1,148 @@
+---
+// The footer: the storehouse scene, and under it three short groups of
+// links, side by side at every width.
+import Drawing from './page/Drawing.astro';
+import { repo } from '../site';
+
+const groups = [
+  {
+    label: 'Run',
+    links: [
+      { href: '/docs/quick-start', label: 'Quick start' },
+      { href: '/docs/from-node-subtensor', label: 'Migration' },
+      { href: '/docs/keeping', label: 'Pruning' },
+    ],
+  },
+  {
+    label: 'Query',
+    links: [
+      { href: '/docs/sql', label: 'SQL' },
+      { href: '/docs/recipes', label: 'Examples' },
+      { href: '/docs/json-rpc', label: 'JSON-RPC' },
+    ],
+  },
+  {
+    label: 'Project',
+    links: [
+      { href: repo, label: 'Source' },
+      { href: '/docs/numbers', label: 'Comparison' },
+      { href: '/docs', label: 'Docs' },
+    ],
+  },
+];
+---
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="scene">
+      <Drawing name="FooterKura" width={1218} height={212} />
+    </div>
+    <nav class="groups" aria-label="Footer">
+      {
+        groups.map((group) => (
+          <div class="group">
+            <p class="label" id={`footer-${group.label.toLowerCase()}`}>
+              {group.label}
+            </p>
+            <ul class="links" role="list" aria-labelledby={`footer-${group.label.toLowerCase()}`}>
+              {group.links.map((link) => (
+                <li>
+                  <a class="mono" href={link.href}>
+                    {link.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))
+      }
+    </nav>
+  </div>
+</footer>
+
+<style>
+  .footer {
+    margin-top: clamp(5rem, 10vw, 9rem);
+    padding-bottom: clamp(1.5rem, 3vw, 2.5rem);
+  }
+
+  /* The building stands on its own plinth; no ground line under it. */
+  .scene :global(.fk-hair) {
+    visibility: hidden;
+  }
+
+  /* Three columns at every width: equal ones until the groups fit one
+     line. */
+  .groups {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0 clamp(1rem, 3vw, 3rem);
+    margin-top: clamp(0.75rem, 1.75vw, 1.5rem);
+  }
+
+  .label {
+    color: var(--text-soft);
+    font-size: var(--size-small);
+    font-weight: 600;
+    line-height: 2.75rem;
+  }
+
+  .links {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    color: var(--text-ink);
+    text-decoration: none;
+    background: linear-gradient(currentColor, currentColor) 0 calc(50% + 0.7em) / 0 var(--line) no-repeat;
+  }
+  .links a:hover {
+    background-size: 100% var(--line);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .links a {
+      transition: background-size 120ms steps(4, end);
+    }
+  }
+
+  /* Wider than a phone, a group's links run in a row under its name; wide
+     screens set the name first on the same line, so the footer stays about
+     as short as one row of links. */
+  @media (min-width: 40.0625rem) {
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      column-gap: 1.25rem;
+    }
+  }
+  @media (min-width: 80rem) {
+    .group {
+      display: flex;
+      align-items: center;
+      gap: 1.25rem;
+    }
+    /* One line: Run at the left edge, Project ending at the right edge and
+       Query on the page's centre line between them. */
+    .groups {
+      grid-template-columns: 1fr auto 1fr;
+    }
+    .group:nth-child(2) {
+      justify-self: center;
+    }
+    .group:nth-child(3) {
+      justify-self: end;
+    }
+  }
+
+  /* Phones: three narrow columns, so the links a size smaller. */
+  @media (max-width: 40rem) {
+    .links a {
+      font-size: var(--size-small);
+      letter-spacing: 0;
+    }
+  }
+</style>

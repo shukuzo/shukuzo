@@ -1,0 +1,284 @@
+---
+// The masthead: the mark and name, the site's links, the call to start a
+// node, and the theme switch. On a documentation page the search field takes
+// the links' place, and a link leads home. Narrow screens keep only the links
+// marked `phone`. On the home page at those widths the bar leaves "Start a
+// node" to the hero's own button.
+// Props:
+//   nav?: { href: string; label: string; phone?: boolean }[]  the links
+//                                           (default: the site's own)
+//   start: string                           where "Start a node" leads
+//   docs?: boolean                          a documentation page
+import Mark from './Mark.astro';
+import Search from './docs/Search.astro';
+import { siteNav } from '../site';
+
+interface Props {
+  nav?: { href: string; label: string; phone?: boolean }[];
+  start: string;
+  docs?: boolean;
+}
+const { nav: given, start, docs = false } = Astro.props;
+const nav = docs ? [] : given?.length ? given : siteNav;
+const home = Astro.url.pathname === '/';
+---
+
+<header class:list={['masthead', { 'on-home': home }]}>
+  <div class:list={['bar wrap', { docs }]}>
+    <a class="brand" href="/">
+      <Mark variant="gate" size={16} />
+      <span>Shukuzo</span>
+    </a>
+    {docs && <Search id="masthead-search" class="masthead-search" />}
+    {
+      nav.length > 0 && (
+        <nav aria-label="Sections">
+          <ul>
+            {nav.map((item) => (
+              <li class:list={[{ wide: !item.phone }]}>
+                <a href={item.href} aria-current={item.href === Astro.url.pathname ? 'page' : undefined}>
+                  {item.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      )
+    }
+    <div class="actions">
+      {docs && <a class="home" href="/">Home</a>}
+      <a class="button" href={start}>Start a node</a>
+      <button class="theme-switch" type="button" aria-label="Use the dark theme"></button>
+    </div>
+  </div>
+</header>
+
+<script>
+  const root = document.documentElement;
+  const button = document.querySelector<HTMLButtonElement>('.theme-switch')!;
+  const prefersDark = matchMedia('(prefers-color-scheme: dark)');
+  const theme = () => root.dataset.theme ?? (prefersDark.matches ? 'dark' : 'light');
+  const label = () =>
+    button.setAttribute('aria-label', theme() === 'dark' ? 'Use the light theme' : 'Use the dark theme');
+
+  button.addEventListener('click', () => {
+    const next = theme() === 'dark' ? 'light' : 'dark';
+    root.dataset.theme = next;
+    localStorage.setItem('theme', next);
+    label();
+  });
+  prefersDark.addEventListener('change', label);
+  label();
+</script>
+
+<style>
+  /* One slim row. Wide screens keep it on top of the page; narrow ones drop
+     the links into the page's own sections, which are reached by scrolling,
+     and keep the rest. */
+  .masthead {
+    position: relative;
+    z-index: 10;
+    background: var(--field);
+  }
+  @media (min-width: 64rem) {
+    .masthead {
+      position: sticky;
+      top: 0;
+    }
+  }
+
+  .bar {
+    display: flex;
+    align-items: center;
+    column-gap: 2rem;
+    min-height: var(--bar);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    margin-right: auto;
+    color: var(--ink);
+    text-decoration: none;
+    font-family: var(--display);
+    font-size: var(--size-lede);
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1;
+  }
+
+  ul {
+    display: flex;
+    gap: 1.75rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  nav a,
+  .home {
+    font-size: var(--size-body);
+    font-weight: 500;
+    line-height: 1.4;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  /* The underline is a ruled line, which draws itself in steps under the
+     pointer. */
+  nav a,
+  .home {
+    background: linear-gradient(currentColor, currentColor) 0 calc(50% + 0.7em) / 0 var(--line) no-repeat;
+  }
+  nav a:hover,
+  nav a[aria-current],
+  .home:hover {
+    background-size: 100% var(--line);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    nav a,
+    .home {
+      transition: background-size 120ms steps(4, end);
+    }
+  }
+  nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+  .home {
+    margin-right: 0.75rem;
+  }
+
+  /* Documentation: the search field sits in the middle of the bar, and on
+     wide screens starts where the page's text starts, in the documentation's
+     columns. */
+  .docs :global(.masthead-search) {
+    flex: 0 1 20rem;
+  }
+  @media (min-width: 68.75rem) {
+    .bar.docs {
+      display: grid;
+      grid-template-columns: var(--docs-columns);
+      justify-content: space-between;
+      column-gap: var(--docs-gap);
+    }
+    .docs .brand {
+      margin-right: 0;
+    }
+    .docs :global(.masthead-search) {
+      grid-column: 2;
+      width: min(100%, 22rem);
+    }
+    .docs .actions {
+      grid-column: 3;
+      justify-self: end;
+    }
+  }
+  .actions .button {
+    padding: 0.5em 0.95em;
+    font-size: var(--size-body);
+  }
+
+  /* The switch: a square half filled and half outlined, split down a stair
+     on its diagonal, at the middle of a 44px target. It is drawn on a grid of
+     ten, 2px to the unit, its frame one unit thick and cut at the top-left
+     and bottom-right as every solid is. The target's side margin stands in
+     the page's margin, so the square keeps to the text's edge. */
+  .actions {
+    margin-right: -0.75rem;
+  }
+  .theme-switch {
+    position: relative;
+    flex: none;
+    width: 2.75rem;
+    height: 2.75rem;
+    margin-left: -0.75rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+  }
+  .theme-switch::after {
+    content: '';
+    position: absolute;
+    inset: 0.75rem;
+    background: var(--ink);
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' shape-rendering='crispEdges'%3E%3Cpath d='M1 0H10V9H9V10H0V1H1ZM7 1V3H5V5H3V7H1V9H9V1Z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+  }
+  .theme-switch:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: -4px;
+  }
+  :global(html:not(.js)) .theme-switch {
+    display: none;
+  }
+
+  @media (max-width: 64rem) {
+    .bar {
+      column-gap: 1rem;
+    }
+    .brand {
+      min-height: 2.75rem;
+    }
+    /* Touch targets stay 44px tall. */
+    .actions .button {
+      min-height: 2.75rem;
+    }
+    /* Narrow screens reach the documentation's search through its bar, and
+       home through the mark. */
+    .docs :global(.masthead-search),
+    .home,
+    .wide {
+      display: none;
+    }
+    /* Home: the bar scrolls away with the page here, and the hero right
+       under it has its own "Start a node". */
+    .on-home .actions .button {
+      display: none;
+    }
+  }
+  /* A phone held sideways has room for every link again. */
+  @media (min-width: 50rem) and (max-width: 64rem) and (orientation: landscape) {
+    .wide {
+      display: list-item;
+    }
+  }
+  /* A documentation page under 600px starts a node from its menu, where
+     Quick start comes first; the bar keeps the name and the theme. */
+  @media (max-width: 37.5rem) {
+    .docs .actions .button {
+      display: none;
+    }
+  }
+  /* Phones keep the name, Docs, the button and the switch on one row: the
+     button's sides narrow first, then the gaps and the switch's margin. */
+  @media (max-width: 24rem) {
+    .bar {
+      column-gap: 0.75rem;
+    }
+    .actions .button {
+      padding-inline: 0.625em;
+    }
+  }
+  /* The narrowest phones set Docs and the button a size smaller. */
+  @media (max-width: 21rem) {
+    .bar {
+      column-gap: 0.5rem;
+    }
+    .brand {
+      gap: 0.5rem;
+    }
+    /* The hero's own "Read the docs" button sits just below, so the
+       smallest phones drop the bar's link and keep the row uncrowded. */
+    nav {
+      display: none;
+    }
+  }
+</style>

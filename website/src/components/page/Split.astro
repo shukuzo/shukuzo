@@ -1,0 +1,131 @@
+---
+// One idea told twice: a heading and its paragraph on one side, the drawing on
+// the other, centred against each other; on phones, one under the other.
+// Props:
+//   title: string
+//   name?: string          the attribute the idea shows, over its heading
+//   text?: string          the paragraph; backticked spans are code
+//   id?: string            the heading's id, when a section is labelled by it
+//   level?: 2 | 3          a section's first idea is 2; a later one 3
+//   flip?: boolean         the drawing at the left, the text at the right
+//   wide?: boolean         the drawing in 7.5 of 12 columns instead of 7
+//   class?: string
+// Slots: the drawing; "after", under the paragraph (a single point).
+import Inline from '../Inline.astro';
+
+interface Props {
+  title: string;
+  name?: string;
+  text?: string;
+  id?: string;
+  level?: 2 | 3;
+  flip?: boolean;
+  wide?: boolean;
+  class?: string;
+}
+const { title, name, text, id, level = 2, flip = false, wide = false, class: className } = Astro.props;
+const Heading = level === 2 ? 'h2' : 'h3';
+---
+
+<div class:list={['split', { flip, wide }, className]}>
+  <div class="words">
+    {
+      name ? (
+        <div class="head">
+          <p class="attribute">{name}</p>
+          <Heading id={id} class:list={['title', `level-${level}`]}>{title}</Heading>
+        </div>
+      ) : (
+        <Heading id={id} class:list={['title', `level-${level}`]}>{title}</Heading>
+      )
+    }
+    {text && <p class="lede"><Inline text={text} /></p>}
+    <slot name="after" />
+  </div>
+  <div class="drawing">
+    <slot />
+  </div>
+</div>
+
+<style>
+  .split {
+    display: grid;
+    gap: clamp(1.5rem, 3vw, 2rem) clamp(2rem, 3.5vw, 3rem);
+  }
+
+  .words {
+    display: grid;
+    align-content: center;
+    gap: clamp(0.875rem, 1.5vw, 1.25rem);
+  }
+
+  .head {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  .title {
+    max-width: 16ch;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+  }
+  .level-2 {
+    font-size: var(--size-heading);
+  }
+  .level-3 {
+    font-size: var(--size-subheading);
+  }
+  @media (min-resolution: 2dppx) {
+    .title {
+      font-variation-settings: 'GRAD' 0;
+    }
+  }
+
+  .lede {
+    max-width: var(--measure);
+    color: var(--text-soft);
+    font-size: var(--size-lede);
+    line-height: 1.5;
+    text-wrap: pretty;
+  }
+
+  /* Wide screens, and phones held sideways: text in 5 of 12 columns and the
+     drawing in 7, centred against each other; the drawing sizes itself to
+     its column. */
+  @media (min-width: 64rem), (min-width: 40rem) and (orientation: landscape) {
+    .split {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      align-items: center;
+    }
+    .flip {
+      grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    }
+    .wide {
+      grid-template-columns: minmax(0, 9fr) minmax(0, 15fr);
+    }
+    .wide.flip {
+      grid-template-columns: minmax(0, 15fr) minmax(0, 9fr);
+    }
+    .flip .words {
+      order: 2;
+    }
+  }
+  /* Held sideways below wide-screen width, a wide drawing would shrink to
+     its phone composition in 15 of 24 columns, so it keeps the whole width
+     under the text. */
+  @media (max-width: 63.99rem) {
+    .wide,
+    .wide.flip {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .wide.flip .words {
+      order: 0;
+    }
+  }
+  /* A short screen sees a drawing whole: none is taller than the screen. */
+  @media (orientation: landscape) and (max-height: 40rem) {
+    .drawing :global(svg.ill) {
+      max-height: calc(100svh - 2rem);
+    }
+  }
+</style>

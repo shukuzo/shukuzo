@@ -1,0 +1,149 @@
+---
+// Sealed: a sealed file. A thin solid slab, asleep (two stepped lids on its
+// down-right edge), with a small square seal on its top. It is a bar of the
+// logo laid flat: its left and right corners step in by its own thickness, as
+// the gate's bars are cut. A range of blocks, compacted and at rest: it never
+// moves or blinks. Stacks of them are neat, each file asleep, the seal on the
+// top one.
+//
+// Props:
+//   x, y    screen point of the foot, the centre of the bottom file's footprint; default 0, 0
+//   size    screen width in px, corner to corner; default 72. A file is
+//           1 × 1.36 × 0.2 world units (SEALED in cast.ts), u = sealedUnit(size).
+//   n       how many files in the stack; default 1. Each sits SEALED.h × u px
+//           above the one below.
+//   stamp   the top file's seal lands (var(--ease-stamp)) after
+//           --cast-stamp-delay; default false
+//   seed    the wobble; default taken from x, y and size
+//   class   on the outer group; other attributes pass through to it
+//   style    added after the position, for the illustration's own custom properties
+//
+// Structure as Block: <g class="cast-sealed cast-solid" style="translate: x y">
+// around <g class="cast-body">; the seal is <g class="cast-seal">, the files
+// are <g class="cast-file" style="--i: k"> from the bottom (k = 0) up, so an
+// illustration can bring them in one by one. A file's faces are closed paths,
+// .cast-skin, drawn from the back to the front. Each file's right lid is its own
+// path, .cast-lid-right, and a file whose edge is tall enough for an eye also
+// holds its open right eye, hidden: <g class="cast-wink" data-edge="px">, the
+// edge's height in the drawing's px. Opening it (feel.ts, or a drawing's own
+// joke) shows .cast-wink and hides .cast-lid-right; the eye lies in the edge's
+// plane, under that lid, centred between the edge's outlines.
+import '../../styles/cast.css';
+import { handIso, seedOf } from '../../lib/hand';
+import { planeMatrix, type Point } from '../../lib/iso';
+import { SEALED, castStroke, lidStep, sealedUnit } from './cast';
+
+interface Props {
+  x?: number;
+  y?: number;
+  size?: number;
+  n?: number;
+  stamp?: boolean;
+  seed?: number;
+  class?: string;
+  style?: string;
+}
+const { x = 0, y = 0, size = 72, n = 1, stamp = false, seed: given, class: className, style: extra, ...rest } = Astro.props;
+
+const { w, d, h } = SEALED;
+const seed = given ?? seedOf(x, y, size);
+const u = sealedUnit(size);
+const sw = castStroke(size);
+const r = Math.max(1.4, u * 0.06);
+const num = (v: number) => Math.round(v * 10) / 10;
+
+// The open eye, in the edge's own plane: under the right lid, half
+// way between the edge's two outlines, with a quarter of the field between
+// them clear above it and below it, so the hand-drawn outlines never reach
+// it. An edge under 6 px has none.
+const edge = h * u;
+const field = edge - sw;
+const eyeRy = Math.min(0.9 * r, 0.25 * field);
+const eye = edge >= 6 ? { cx: num(0.62 * d * u), cy: num(edge / 2), rx: num(eyeRy * 0.85), ry: num(eyeRy) } : null;
+
+// The closed eyes likewise sit half way between the outlines, with a fifth
+// of the edge clear above and below them. A lid's ink, stroke and step,
+// stands 2/sqrt(3) as tall in the edge as across its slanting chord. Where
+// what is left is too low for a lid to read, the file sleeps without eyes.
+const slant = 2 / Math.sqrt(3);
+const room = (edge - sw - 0.4 * edge) / slant;
+const lidW = Math.min(Math.max(1.5, sw * 0.6), room / 2);
+const sag = Math.min(r * 0.5, room - lidW);
+const lids = sag >= 0.35 ? { w: num(lidW), y: edge / 2 } : null;
+
+// A file's faces, the farthest first: the wall inside each cut, the two long
+// walls, then the top, whose left and right corners step in by `cut`.
+const cut = h;
+const [x0, x1, y0, y1] = [-w / 2, w / 2, -d / 2, d / 2];
+const faces = (z: number, s: number) => {
+  const t = z + h;
+  const face = (points: Point[]) => handIso(points, u, { closed: true, seed: s });
+  const wall = (ax: number, ay: number, bx: number, by: number) =>
+    face([
+      [ax, ay, t],
+      [bx, by, t],
+      [bx, by, z],
+      [ax, ay, z],
+    ]);
+  return [
+    wall(x1 - cut, y0, x1 - cut, y0 + cut),
+    wall(x0, y1 - cut, x0 + cut, y1 - cut),
+    wall(x0 + cut, y1, x1, y1),
+    wall(x1, y1, x1, y0 + cut),
+    face([
+      [x0, y0, t],
+      [x1 - cut, y0, t],
+      [x1 - cut, y0 + cut, t],
+      [x1, y0 + cut, t],
+      [x1, y1, t],
+      [x0 + cut, y1, t],
+      [x0 + cut, y1 - cut, t],
+      [x0, y1 - cut, t],
+    ]),
+  ];
+};
+
+const files = Array.from({ length: n }, (_, k) => {
+  const z = k * h;
+  const box = faces(z, seed + k);
+  // Asleep: two short stepped lids, close together, on the long edge.
+  const plane = planeMatrix('right', [w / 2, d / 2, z + h], u);
+  const [left, right] = lids ? [0.38, 0.62].map((f) => lidStep(plane, f * d * u, lids.y, r * 1.3, sag)) : [];
+  return { box, left, right, plane };
+});
+
+// The seal: two squares, one inside the other, on the top file's top face.
+const top = n * h;
+const square = (half: number): Point[] => [
+  [-half, -half, top],
+  [half, -half, top],
+  [half, half, top],
+  [-half, half, top],
+];
+const sealSeed = seed + 101;
+const outer = handIso(square(0.2), u, { closed: true, seed: sealSeed, round: 1 });
+const inner = u > 22 ? handIso(square(0.13), u, { closed: true, seed: sealSeed, round: 0.8 }) : '';
+---
+
+<g class:list={['cast-sealed', 'cast-solid', className]} style={`translate:${num(x)}px ${num(y)}px` + (extra ? `;${extra}` : '')} {...rest}>
+  <g class="cast-body" stroke-width={sw}>
+    {
+      files.map((file, k) => (
+        <g class="cast-file" style={`--i:${k}`}>
+          {file.box.map((d) => <path class="cast-skin" d={d} />)}
+          {lids && <path class="cast-lid" stroke-width={lids.w} d={file.left} />}
+          {lids && <path class="cast-lid cast-lid-right" stroke-width={lids.w} d={file.right} />}
+          {eye && (
+            <g class="cast-wink" transform={file.plane} data-edge={num(edge)}>
+              <rect class="cast-eye" x={num(eye.cx - eye.rx)} y={num(eye.cy - eye.ry)} width={num(2 * eye.rx)} height={num(2 * eye.ry)} />
+            </g>
+          )}
+        </g>
+      ))
+    }
+    <g class:list={['cast-seal', stamp && 'cast-stamp']}>
+      <path class="cast-edge" stroke-width="1.75" d={outer}></path>
+      {inner && <path class="cast-edge" stroke-width="1.25" d={inner}></path>}
+    </g>
+  </g>
+</g>

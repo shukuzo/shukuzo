@@ -1,0 +1,823 @@
+---
+// FooterKura: the storehouse in long section, the whole kept chain on its
+// shelves. A wide, low, fine-line drawing for the foot of the page: an
+// architect's section in our hand, outlines thin and even in the soft ink, so
+// at a glance it reads as one grey lace and rewards a close look.
+//
+// Left to right: the end wall, then bay after bay of the timber storehouse on
+// its lattice plinth, posts at every bay, two or three tiers of shelves in each
+// bay. The shelves fill up toward the head: near genesis a shelf stands empty
+// here and there, toward the head the stacks crowd; stacks differ in width and
+// height, a file leans at a stack's end, some bays hold one tall stack. A
+// truss over every bay, the tiled roof with its eave of round tile ends, which
+// runs into the gable end at the right; the signboard with the seal hangs in
+// the gable. Ladders stand at posts; lamps hang at two heights. Under the
+// gable, the open doorway and, just inside it, the press: two stout posts, a
+// heavy beam, a threaded screw with its handle, the solid plate over a bench.
+// The newest files, at the head end, are solid.
+//
+// Motion (4.4 s, data-loop): it opens on an outlined block on the step outside
+// the door; the block hops in and onto the press's bench; the press dips; one
+// solid file comes out, up to the top rail, along it to the newest bay, and
+// lands on its stack with a stamp (where the last loop's file rested until
+// the block reached the press). Meanwhile a read with its short trail
+// leaves the door bay, runs along the shelves to a bay far to the left,
+// touches a file (it fills solid and its stack settles) and comes back. Three
+// big sleeping files open one eye, one after another, and the next block
+// drops onto the step. Nothing else moves. The plain style is the rest: the new file on its stack,
+// the read home, the block gone into the press.
+//
+// The joke: in the middle, one block sits on a shelf among the files, asleep,
+// never pressed.
+//
+// Three compositions, chosen by the drawing's own width: the full section
+// (16 bays), a shorter one (8 bays, larger) and a phone's (4 bays, two tiers).
+// Each is drawn in base units under one scale; lines keep 1.25 px on screen
+// whatever the scale. Files are tiny, so each is a four-cornered path with
+// seeded corners rather than a full inked rectangle: that keeps every bay its
+// own and the markup small.
+import Block from '../cast/Block.astro';
+import Read from '../cast/Read.astro';
+import { hand, handCircle, handLine, handRect, seedOf } from '../../lib/hand';
+import { gateIn } from '../../lib/mark';
+
+const num = (v: number) => Math.round(v * 10) / 10;
+
+// Base measures, px at scale 1.
+const M = 8; // margin
+const BW = 66; // a bay
+const DW = 110; // the door bay, holding the press
+const SH = 34; // between shelf tiers
+const FH = 3.6; // a file's step in a stack
+const PLINTH = 14;
+const SHELF = { from: 5, to: 61 }; // the usable run of a shelf across a bay
+
+interface Spec {
+  name: 'wide' | 'mid' | 'narrow';
+  n: number; // bays
+  tiers: number;
+  k: number; // scale
+  sleeper: number; // the bay of the sleeping block
+  big: number[]; // bays with a big sleeping file on the lowest shelf; the first three wink
+  ladders: number[]; // posts (the post after bay i) a ladder stands at
+  lamps: [number, number][]; // [bay, cord length]
+  far: number; // the bay the read goes to
+}
+
+const specs: Spec[] = [
+  {
+    name: 'wide',
+    n: 16,
+    tiers: 3,
+    k: 1,
+    sleeper: 8,
+    big: [2, 6, 12, 4, 10, 14],
+    ladders: [3, 10],
+    lamps: [
+      [5, 9],
+      [7, 3],
+      [11, 9],
+      [13, 3],
+    ],
+    far: 1,
+  },
+  {
+    name: 'mid',
+    n: 8,
+    tiers: 3,
+    k: 1.3,
+    sleeper: 4,
+    big: [1, 3, 6, 5],
+    ladders: [2],
+    lamps: [
+      [3, 3],
+      [5, 9],
+    ],
+    far: 0,
+  },
+  {
+    name: 'narrow',
+    n: 4,
+    tiers: 2,
+    k: 0.9,
+    sleeper: 2,
+    big: [0, 1, 3],
+    ladders: [],
+    lamps: [[1, 9]],
+    far: 0,
+  },
+];
+
+// Mulberry32 from a seed: the same shelves on every build.
+function random(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// One file: a thin slab with its corners a little off true, as a hand draws
+// a small thing.
+function slab(x: number, y: number, w: number, r: () => number) {
+  const j = () => num((r() - 0.5) * 0.7);
+  return `M${num(x)} ${num(y)}l${num(w)} ${j()}l${j()} ${num(FH - 0.5)}l${num(-w)} ${j()}z`;
+}
+
+interface Stack {
+  x: number; // left edge, bay coordinates
+  w: number;
+  c: number; // files
+}
+
+// The stacks on one shelf, left to right, seeded; fuller as density rises.
+function shelfStacks(r: () => number, density: number, max: number, keep?: [number, number]): Stack[] {
+  if (r() < 0.3 * (1 - density) * (1 - density)) return [];
+  if (r() < 0.12) {
+    const w = 18;
+    const x = SHELF.from + 4 + r() * (SHELF.to - SHELF.from - w - 8);
+    return keep && x < keep[1] && x + w > keep[0] ? [] : [{ x, w, c: max }];
+  }
+  const out: Stack[] = [];
+  let x = SHELF.from + r() * 3;
+  while (true) {
+    const w = [12, 14, 16, 18][Math.floor(r() * 4)];
+    if (x + w > SHELF.to) break;
+    const c = Math.max(2, Math.round((0.72 + 0.28 * density) * (2.5 + r() * (max - 1.5))));
+    if (!(keep && x < keep[1] && x + w > keep[0]) && r() < 0.78 + 0.22 * density) out.push({ x, w, c });
+    x += w + 1.5 + r() * (3.5 - 2 * density);
+  }
+  return out;
+}
+
+function compose(spec: Spec) {
+  const { n, tiers } = spec;
+  // Vertical, top down.
+  const peak = M;
+  const Rt = peak + 30; // roof top
+  const Ru = Rt + 14; // roof underside, the eave
+  const Tb = Ru + 26; // tie beam
+  const R = Tb + 8; // top rail
+  const shelf = Array.from({ length: tiers }, (_, t) => R + 30 + (tiers - 1 - t) * SH); // tier 0 lowest
+  const F = shelf[0] + 6; // floor
+  const G = F + PLINTH; // ground
+  const H = G + M;
+  // Horizontal.
+  const x0 = M + 6; // inside the left end wall
+  const bayX = (i: number) => x0 + i * BW;
+  const xe = bayX(n); // the door bay begins
+  const xr = xe + DW; // the right end wall
+  const W = xr + 6 + 24 + M;
+  const last = n - 1;
+  const maxOf = (t: number) => (t === tiers - 1 ? 4 : 7);
+
+  // The bays' contents, every bay its own.
+  const bigX: [number, number] = [SHELF.from - 1, SHELF.from + 39];
+  const sleepX: [number, number] = [22, 45];
+  let landing = { x: 0, y: 0, w: 16 };
+  let farStack = { x: 0, w: 16, c: 1, top: 0 };
+  const bays = Array.from({ length: n }, (_, i) => {
+    const r = random(seedOf(i, tiers, 401));
+    const density = 0.35 + 0.65 * (n === 1 ? 1 : i / last);
+    const open: string[] = [];
+    const solid: string[] = [];
+    let far = '';
+    const boards = shelf.map((y, t) => handRect(4, num(y), BW - 8, 2.5, { seed: seedOf(i, t, 3), wobble: 0.3, round: 0.6 })).join('');
+    shelf.forEach((y, t) => {
+      const keep = t === 0 && spec.big.includes(i) ? bigX : t === tiers - 1 && i === spec.sleeper ? sleepX : undefined;
+      let row = shelfStacks(r, i === last ? 1 : density, maxOf(t), keep);
+      const top = t === tiers - 1;
+      if (top && (i === last || i === spec.far) && row.length === 0) row = [{ x: 24, w: 16, c: 3 }];
+      const pick = top && i === spec.far ? Math.floor(row.length / 2) : -1;
+      row.forEach((s, si) => {
+        const files = Array.from({ length: s.c }, (_, k) => slab(s.x + (r() - 0.5) * 1.2, y - (k + 1) * FH + 0.4, s.w, r)).join('');
+        if (si === pick) {
+          far = files;
+          farStack = { x: s.x, w: s.w, c: s.c, top: y - s.c * FH + 0.4 };
+        } else if (i === last && top && si >= row.length - 2) solid.push(files);
+        else open.push(files);
+        if (i === last && top && si === row.length - 1) landing = { x: s.x, y: y - (s.c + 1) * FH + 0.4, w: s.w };
+      });
+      // A file leaning on the last stack, where there is room.
+      const end = row.length ? row[row.length - 1] : null;
+      if (end && end.c >= 3 && end.x + end.w + 7 < SHELF.to && r() < 0.5) {
+        const lx = end.x + end.w + 1;
+        const h = Math.min(end.c * FH, 15);
+        open.push(`M${num(lx)} ${num(y)}l${num(h * 0.3)} ${num(-h)}l3 0.6l${num(-h * 0.3 + 0.4)} ${num(h - 0.6)}z`);
+      }
+    });
+    return { x: bayX(i), boards, open: open.join(''), solid: solid.join(''), far };
+  });
+  const landAt = { x: bayX(last) + landing.x, y: num(landing.y), w: landing.w };
+
+  // One bay's frame: truss, roof tiles and tile ends; the plinth's lattice.
+  const truss = [
+    handLine([0, Tb], [BW / 2, Ru + 4], { seed: 51, wobble: 0.3 }),
+    handLine([BW / 2, Ru + 4], [BW, Tb], { seed: 52, wobble: 0.3 }),
+    handLine([BW / 2, Ru + 4], [BW / 2, Tb], { seed: 53, wobble: 0.2 }),
+    handLine([BW / 2, Tb], [BW / 4, (Tb + Ru + 4) / 2], { seed: 54, wobble: 0.2 }),
+    handLine([BW / 2, Tb], [(BW * 3) / 4, (Tb + Ru + 4) / 2], { seed: 55, wobble: 0.2 }),
+  ].join('');
+  const joints = Array.from({ length: 9 }, (_, j) => `M${num(3.7 + j * 7.33)} ${Rt + 2}V${Ru - 2}`).join('');
+  const ends = Array.from({ length: 9 }, (_, j) => handCircle(num(3.7 + j * 7.33), Ru + 2.6, 2.3, { seed: 60 + j, wobble: 0.2 })).join('');
+  const lattice = Array.from({ length: 6 }, (_, j) => {
+    const a = j * 11;
+    return `M${a} ${F + 2}L${a + 11} ${G - 2}M${a + 11} ${F + 2}L${a} ${G - 2}`;
+  }).join('');
+  const doorLattice = Array.from({ length: 10 }, (_, j) => {
+    const a = xe + j * 11;
+    return `M${a} ${F + 2}L${a + 11} ${G - 2}M${a + 11} ${F + 2}L${a} ${G - 2}`;
+  }).join('');
+
+  // The gable end over the door bay: the main roof's ridge and eave run into
+  // its left slope; barge boards along both slopes; the signboard in it.
+  const gx = (xe + xr + 6) / 2;
+  const half = (xr + 6 - xe) / 2 + 16; // the gable's half span, eaves included
+  const slopeX = (y: number) => gx - ((y - peak) / (Ru - peak)) * half; // left slope at height y
+  const gable = hand([[gx - half, Ru], [gx, peak], [gx + half, Ru]], { seed: 90, wobble: 0.35 });
+  const barge = hand([[gx - half + 9, Ru], [gx, peak + 7], [gx + half - 9, Ru]], { seed: 89, wobble: 0.3 });
+  const gableBeam = handRect(gx - half + 2, Ru, 2 * half - 4, 3, { seed: 88, wobble: 0.3 });
+  const roof = hand(
+    [
+      [4, Rt],
+      [num(slopeX(Rt)), Rt],
+      [num(slopeX(Ru)), Ru],
+      [4, Ru],
+    ],
+    { closed: true, seed: 70, wobble: 0.4 },
+  );
+  const ridge = hand(
+    [
+      [6, Rt - 3],
+      [num(slopeX(Rt - 3)), Rt - 3],
+      [num(slopeX(Rt)), Rt],
+      [6, Rt],
+    ],
+    { closed: true, seed: 71, wobble: 0.3 },
+  );
+  const board = { x: gx - 11, y: Ru - 25, s: 22 };
+  const boardPath = handRect(board.x, board.y, board.s, board.s - 4, { seed: 91, wobble: 0.3 }) + `M${gx} ${peak + 7}V${board.y}`;
+  const mark = gateIn(board.x + 4, board.y + 2, 14);
+
+  // Long members.
+  const tie = handRect(x0, Tb - 3, xr - x0, 3, { seed: 72, wobble: 0.3 });
+  const rail = handRect(x0, R - 1.5, xr - x0, 3, { seed: 73, wobble: 0.3 });
+  const plinth = handRect(M - 2, F, xr + 10 - (M - 2), PLINTH, { seed: 74, wobble: 0.3 });
+  const ground = `M2 ${G}H${W - 2}`;
+  const posts = Array.from({ length: n }, (_, i) => handRect(num(bayX(i + 1) - 2), Tb, 4, F - Tb, { seed: 80 + i, wobble: 0.3, round: 0.8 })).join('');
+  const leftWall = handRect(M, Rt + 2, 6, F - Rt - 2, { seed: 75, wobble: 0.3 });
+  const doorTop = F - 58;
+  const rightWall = handRect(xr, Ru + 3, 6, doorTop - Ru - 3, { seed: 76, wobble: 0.3 });
+  const jamb = hand([[xr, F], [xr, doorTop], [xr + 6, doorTop], [xr + 6, F]], { seed: 77, wobble: 0.3 });
+  const leaf = hand([[xr + 6, doorTop + 2], [xr + 17, doorTop + 7], [xr + 17, F - 2], [xr + 6, F]], { closed: true, seed: 78, wobble: 0.3 });
+  const step = handRect(xr + 6, F, 24, PLINTH, { seed: 79, wobble: 0.3 }) + `M${xr + 6} ${F + PLINTH / 2}H${xr + 30}`;
+
+  // The press, just inside the door: as Press draws it, in section.
+  const px = xe + 42; // its middle
+  const bench = F - 6;
+  const low = tiers < 3 ? 5 : 0; // a lower press under a two-tier roof
+  const beamY = F - 64 + low;
+  const plateY = F - 47 + low;
+  const threads = Array.from({ length: 5 }, (_, j) => `M${px - 3.5} ${plateY - 3 - j * 4.5}l7 -2.5`).join('');
+  const press = {
+    posts: [handRect(px - 30, beamY + 10, 9, bench - beamY - 10, { seed: 92, wobble: 0.3 }), handRect(px + 21, beamY + 10, 9, bench - beamY - 10, { seed: 93, wobble: 0.3 })].join(''),
+    hatch: [px - 30, px + 21]
+      .map((x) => Array.from({ length: 9 }, (_, j) => `M${x + 1} ${num(beamY + 16 + j * 5.4)}l7 -4`).join(''))
+      .join(''),
+    beam: handRect(px - 36, beamY, 72, 10, { seed: 94, wobble: 0.3 }),
+    bench: handRect(px - 32, bench, 64, 6, { seed: 95, wobble: 0.3 }),
+    screw: handRect(px - 3.5, plateY - 26, 7, 26, { seed: 96, wobble: 0.2 }),
+    threads,
+    hub: handRect(px - 6, plateY - 30, 12, 4, { seed: 97, wobble: 0.2 }),
+    bar: handLine([px - 16, plateY - 30], [px + 16, plateY - 30], { seed: 98, wobble: 0.15 }),
+    knobs: handCircle(px - 16, plateY - 30, 2.4, { seed: 99, wobble: 0.1 }) + handCircle(px + 16, plateY - 30, 2.4, { seed: 100, wobble: 0.1 }),
+    plate: handRect(px - 19, plateY, 38, 7, { seed: 101, wobble: 0.3 }),
+  };
+
+  // The new file comes from the bench, slides to the door bay's left, up to
+  // the rail, along it, and down onto the newest stack.
+  const newFile = slab(0, 0, landAt.w, random(7));
+  const fileFrom = { x: px - landAt.w / 2 - landAt.x, y: bench - FH - landAt.y };
+  const fileSide = { x: xe + 4 - landAt.x };
+  const fileRail = { y: R + 3 - landAt.y };
+
+  // Big sleeping files on the lowest shelf, two closed eyes on the side.
+  const bigFiles = spec.big.map((i, j) => {
+    const x = bayX(i) + SHELF.from;
+    const y = shelf[0] - 8;
+    const body = handRect(x, y, 38, 7.5, { seed: 120 + i, wobble: 0.3, round: 1.2 });
+    const eye = (ex: number) => `M${num(ex - 2.4)} ${y + 3.2}h1.2v1.3h2.4v-1.3h1.2`;
+    // A winking file's right eye opens in place of its lid, half way down the
+    // file, a quarter of the file clear above it and below it.
+    return { body, left: eye(x + 26), right: eye(x + 32), open: j < 3 ? [num(x + 32), y + 3.75] : null, d: 1500 + j * 700 };
+  });
+  // The sleeping block, on the top tier among the files.
+  const blockSize = 15;
+  const sleeper = { x: bayX(spec.sleeper) + 33.5, y: num(shelf[tiers - 1] - 0.5 * (blockSize / Math.sqrt(3))) };
+
+  // The read: home in the door bay under the rail; to the far stack's top.
+  const home = { x: xr - 14, y: R + 8 }; // right of the press, under the rail
+  const farX = bayX(spec.far);
+  const touched = slab(farX + farStack.x, farStack.top - FH, farStack.w, random(8));
+  const reach = { x: num(farX + farStack.x + farStack.w / 2 + 6 - home.x), y: num(farStack.top - 8 - home.y) };
+
+  // Ladders stand at a post, where no files are.
+  const ladders = spec.ladders.map((i) => {
+    const x = bayX(i + 1);
+    const a: [number, number] = [x - 5, F];
+    const b: [number, number] = [x - 2, Tb + 2];
+    const rails = handLine(a, b, { seed: 130 + i, wobble: 0.3 }) + handLine([a[0] + 8, a[1]], [b[0] + 8, b[1]], { seed: 131 + i, wobble: 0.3 });
+    const count = Math.floor((F - Tb) / 10);
+    const rungs = Array.from({ length: count }, (_, r) => {
+      const f = (r + 0.6) / count;
+      return `M${num(a[0] + (b[0] - a[0]) * f)} ${num(a[1] + (b[1] - a[1]) * f)}h8`;
+    }).join('');
+    return rails + rungs;
+  });
+  const lamps = spec.lamps.map(([i, cord]) => {
+    const x = bayX(i) + BW / 2;
+    const y = Tb + cord;
+    return {
+      cord: `M${x} ${Tb}V${y}`,
+      shade: hand([[x - 2, y], [x + 2, y], [x + 6, y + 6], [x - 6, y + 6]], { closed: true, seed: 140 + i, wobble: 0.2, round: 0.6 }),
+      bulb: handCircle(x, y + 8, 1.8, { seed: 150 + i, wobble: 0.1 }),
+    };
+  });
+
+  const vars = [
+    `--fk-from:${num(fileFrom.x)}px,${num(fileFrom.y)}px`,
+    `--fk-side:${num(fileSide.x)}px,${num(fileFrom.y)}px`,
+    `--fk-up:${num(fileSide.x)}px,${num(fileRail.y)}px`,
+    `--fk-rail:0px,${num(fileRail.y)}px`,
+    `--fk-reach:${reach.x}px,0px`,
+    `--fk-touch:${reach.x}px,${reach.y}px`,
+  ].join(';');
+
+  return {
+    ...spec,
+    W: Math.ceil(W * spec.k),
+    H: Math.ceil(H * spec.k),
+    bays,
+    truss,
+    joints,
+    ends,
+    lattice,
+    doorLattice,
+    roof,
+    ridge,
+    gable,
+    barge,
+    gableBeam,
+    board,
+    boardPath,
+    mark,
+    tie,
+    rail,
+    plinth,
+    ground,
+    posts,
+    leftWall,
+    rightWall,
+    jamb,
+    leaf,
+    step,
+    press,
+    px,
+    bench,
+    landAt,
+    newFile,
+    bigFiles,
+    blockSize,
+    sleeper,
+    home,
+    touched,
+    farStack: { x: farX + farStack.x, w: farStack.w, base: shelf[tiers - 1] },
+    ladders,
+    lamps,
+    vars,
+  };
+}
+
+const scenes = specs.map(compose);
+---
+
+<div class="fk">
+  {
+    scenes.map((c) => (
+      <svg
+        class={`ill fk-svg fk-${c.name}`}
+        viewBox={`0 0 ${c.W} ${c.H}`}
+        width={c.W}
+        height={c.H}
+        role="img"
+        aria-label="The storehouse in long section: bay after bay of shelves holding stacks of history files from genesis to the head. A block hops in at the door, the press dips, and a new file slides along the top rail to the newest bay while a read runs to an old file and back."
+        data-scene
+        data-loop="4400"
+        style={c.vars}
+      >
+        <defs>
+          <g id={`fk-${c.name}-frame`}>
+            <path class="fk-line" d={c.truss} />
+            <path class="fk-fine" d={c.joints} />
+            <path class="fk-line" d={c.ends} />
+            <path class="fk-fine" d={c.lattice} />
+          </g>
+        </defs>
+        <g transform={`scale(${c.k})`}>
+          <path class="fk-hair" d={c.ground} />
+          <path class="fk-line" d={c.plinth} />
+          {c.bays.map((b) => (
+            <use href={`#fk-${c.name}-frame`} x={b.x} />
+          ))}
+          <path class="fk-fine" d={c.doorLattice} />
+          <path class="fk-line" d={c.ridge} />
+          <path class="fk-line" d={c.roof} />
+          <path class="fk-line" d={c.gableBeam} />
+          <path class="fk-line fk-gable" d={c.gable} />
+          <path class="fk-line" d={c.barge} />
+          <path class="fk-line" d={c.boardPath} />
+          <path class="fk-mark" transform={c.mark.transform} d={c.mark.d} />
+          <path class="fk-line" d={c.tie} />
+          <path class="fk-line" d={c.rail} />
+          <path class="fk-line" d={c.leftWall} />
+          <path class="fk-line" d={c.rightWall} />
+          <path class="fk-line" d={c.jamb} />
+          <path class="fk-line" d={c.leaf} />
+          <path class="fk-line" d={c.step} />
+          {c.bays.map((b) => (
+            <g transform={`translate(${b.x} 0)`}>
+              <path class="fk-line" d={b.boards} />
+              <path class="fk-file" d={b.open} />
+              {b.solid && <path class="fk-solid" d={b.solid} />}
+            </g>
+          ))}
+          <path class="fk-line" d={c.posts} />
+          {c.bigFiles.map((f) => (
+            <g>
+              <path class="fk-file fk-big" d={f.body} />
+              <path class="fk-line fk-step" d={f.left} />
+              <path class:list={['fk-line', 'fk-step', f.open && 'fk-lid']} d={f.right} style={f.open ? `--d:${f.d}ms` : undefined} />
+              {f.open && <rect class="fk-eye" x={f.open[0] - 1.25} y={f.open[1] - 1.5} width="2.5" height="3" style={`--d:${f.d}ms`} />}
+            </g>
+          ))}
+          <Block x={c.sleeper.x} y={c.sleeper.y} size={c.blockSize} mood="asleep" seed={11} class="fk-sleeper" />
+          {c.ladders.map((d) => (
+            <path class="fk-line" d={d} />
+          ))}
+          {c.lamps.map((l) => (
+            <g>
+              <path class="fk-fine" d={l.cord} />
+              <path class="fk-line" d={l.shade} />
+              <path class="fk-line" d={l.bulb} />
+            </g>
+          ))}
+
+          <g class="fk-far" style={`transform-origin:${num(c.farStack.x + c.farStack.w / 2)}px ${c.farStack.base}px`}>
+            <path class="fk-file" transform={`translate(${c.bays[c.far].x} 0)`} d={c.bays[c.far].far} />
+            <path class="fk-touch" d={c.touched} />
+          </g>
+
+          {/* The new file is drawn under the press: it leaves the bench behind
+              a post, which the paper fill hides it by. */}
+          <g class="fk-new" style={`translate:${c.landAt.x}px ${c.landAt.y}px`}>
+            <g class="fk-new-move">
+              <path class="fk-solid" d={c.newFile} />
+            </g>
+          </g>
+          <path class="fk-line" d={c.press.bench} />
+          <path class="fk-line fk-paper" d={c.press.posts} />
+          <path class="fk-fine" d={c.press.hatch} />
+          <g class="fk-plate">
+            <path class="fk-line fk-paper" d={c.press.screw} />
+            <path class="fk-line" d={c.press.threads} />
+            <path class="fk-line" d={c.press.bar} />
+            <path class="fk-line fk-paper" d={c.press.knobs} />
+            <path class="fk-line fk-paper" d={c.press.hub} />
+            <path class="fk-solid fk-plate-face" d={c.press.plate} />
+          </g>
+          <path class="fk-line fk-paper" d={c.press.beam} />
+
+          <g class="fk-block">
+            <Block x={c.px} y={c.bench} size={24} seed={12} face="left" look="left" hop style="--cast-hop-delay:120ms;--cast-hop-count:2;--cast-hop-time:420ms" />
+          </g>
+
+
+          <g class="fk-read">
+            <g class="fk-turn" style={`transform-origin:${c.home.x}px ${c.home.y}px`}>
+              <Read x={c.home.x} y={c.home.y} size={9} dir={180} />
+            </g>
+          </g>
+        </g>
+      </svg>
+    ))
+  }
+</div>
+
+<style>
+  .fk {
+    width: 100%;
+    container-type: inline-size;
+  }
+  .fk-mid,
+  .fk-narrow {
+    display: none;
+  }
+  @container (width < 56.25rem) {
+    .fk-wide {
+      display: none;
+    }
+    .fk-mid {
+      display: block;
+    }
+  }
+  @container (width < 35rem) {
+    .fk-mid {
+      display: none;
+    }
+    .fk-narrow {
+      display: block;
+    }
+  }
+
+  /* One thin even line, in the soft ink, whatever the scale. */
+  .fk-svg :is(.fk-line, .fk-fine, .fk-file, .fk-hair, .fk-solid, .fk-touch) {
+    vector-effect: non-scaling-stroke;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+  }
+  .fk-svg .fk-step {
+    stroke-linejoin: miter;
+    stroke-linecap: butt;
+  }
+  .fk-line,
+  .fk-file {
+    fill: none;
+    stroke: var(--ink-soft);
+    stroke-width: 1.25;
+  }
+  .fk-big,
+  .fk-paper {
+    fill: var(--field);
+  }
+  .fk-fine {
+    fill: none;
+    stroke: var(--ink-faint);
+    stroke-width: 1;
+  }
+  .fk-hair {
+    fill: none;
+    stroke: var(--ink-soft);
+    stroke-width: 1;
+  }
+  /* Solid files: ink, each edged in the ground so a stack stays a stack. */
+  .fk-solid,
+  .fk-touch {
+    fill: var(--ink);
+    stroke: var(--field);
+    stroke-width: 0.75;
+  }
+  .fk-plate-face {
+    stroke: var(--ink);
+  }
+  .fk-mark {
+    fill: var(--ink);
+    stroke: none;
+  }
+  .fk-eye {
+    fill: var(--ink);
+    opacity: 0;
+    animation: fk-wink 4400ms linear var(--d) both;
+  }
+  .fk-lid {
+    animation: fk-lid 4400ms linear var(--d) both;
+  }
+
+  /* The read's touch: the file fills solid for about 600 ms and its stack
+     settles a hair. */
+  .fk-touch {
+    opacity: 0;
+    animation: fk-touch 4400ms linear both;
+  }
+  .fk-far {
+    animation: fk-settle 4400ms linear both;
+  }
+
+  /* The block: drops whole onto the step outside, hops in and onto the bench,
+     and goes into the press. Its plain style is gone. */
+  .fk-block {
+    opacity: 0;
+    animation: fk-block 4400ms linear both;
+  }
+  .fk-plate {
+    animation: fk-press 4400ms linear both;
+  }
+  .fk-new-move {
+    transform-box: fill-box;
+    transform-origin: 50% 100%;
+    animation: fk-new 4400ms linear both;
+  }
+  .fk-read {
+    animation: fk-read 4400ms linear both;
+  }
+  .fk-turn {
+    animation: fk-turn 4400ms step-end both;
+  }
+
+  /* Percentages of the 4.4 s loop: 1 % is 44 ms. The loop opens on the
+     block already on the step outside, and ends on the next one dropping
+     onto it. */
+  @keyframes fk-block {
+    0%,
+    3.64% {
+      opacity: 1;
+      transform: translate(85px, 6px);
+      animation-timing-function: var(--ease);
+    }
+    8.64%,
+    13.64% {
+      opacity: 1;
+      transform: translate(48px, 6px);
+      animation-timing-function: var(--ease);
+    }
+    18.64%,
+    27.27% {
+      opacity: 1;
+      transform: none;
+    }
+    27.34%,
+    90.91% {
+      opacity: 0;
+      transform: translate(85px, 0px);
+    }
+    90.98% {
+      opacity: 1;
+      transform: translate(85px, 0px);
+      animation-timing-function: var(--ease);
+    }
+    95.0%,
+    100% {
+      opacity: 1;
+      transform: translate(85px, 6px);
+    }
+  }
+  @keyframes fk-press {
+    0%,
+    23.86% {
+      transform: none;
+      animation-timing-function: var(--ease-stamp);
+    }
+    28.41%,
+    31.82% {
+      transform: translateY(9px);
+      animation-timing-function: var(--ease);
+    }
+    36.36%,
+    100% {
+      transform: none;
+    }
+  }
+  /* The last loop's file rests on the stack at the start, so the restart
+     is seamless; it fades as the block reaches the press, and the new one
+     comes out of the press, travels a little larger, and lands with a
+     stamp. */
+  @keyframes fk-new {
+    0%,
+    18.18% {
+      opacity: 1;
+      transform: none;
+    }
+    23.86%,
+    28.32% {
+      opacity: 0;
+      transform: none;
+    }
+    28.36% {
+      opacity: 0;
+      transform: translate(var(--fk-from));
+    }
+    28.41%,
+    34.09% {
+      opacity: 1;
+      transform: translate(var(--fk-from)) scale(1.35);
+      animation-timing-function: var(--ease);
+    }
+    38.64% {
+      transform: translate(var(--fk-side)) scale(1.35);
+      animation-timing-function: var(--ease);
+    }
+    45.45% {
+      transform: translate(var(--fk-up)) scale(1.35);
+      animation-timing-function: var(--ease);
+    }
+    54.55% {
+      transform: translate(var(--fk-rail)) scale(1.35);
+      animation-timing-function: var(--ease);
+    }
+    57.95% {
+      transform: scale(1.18, 0.6);
+      animation-timing-function: var(--ease-stamp);
+    }
+    61.36%,
+    100% {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes fk-read {
+    0%,
+    45.45% {
+      transform: none;
+      animation-timing-function: var(--ease);
+    }
+    61.36% {
+      transform: translate(var(--fk-reach));
+      animation-timing-function: var(--ease);
+    }
+    63.64%,
+    70.45% {
+      transform: translate(var(--fk-touch));
+      animation-timing-function: var(--ease);
+    }
+    72.73% {
+      transform: translate(var(--fk-reach));
+      animation-timing-function: var(--ease);
+    }
+    88.64%,
+    100% {
+      transform: none;
+    }
+  }
+  @keyframes fk-turn {
+    0% {
+      transform: none;
+    }
+    67.05% {
+      transform: scaleX(-1);
+    }
+    89.09% {
+      transform: none;
+    }
+  }
+  @keyframes fk-touch {
+    0%,
+    63.64% {
+      opacity: 0;
+    }
+    64.2%,
+    70.45% {
+      opacity: 1;
+    }
+    72.73%,
+    100% {
+      opacity: 0;
+    }
+  }
+  @keyframes fk-settle {
+    0%,
+    64.2% {
+      transform: none;
+      animation-timing-function: var(--ease);
+    }
+    65.45% {
+      transform: scale(1.03, 0.94);
+      animation-timing-function: var(--ease-stamp);
+    }
+    67.95%,
+    100% {
+      transform: none;
+    }
+  }
+  /* A wink, 440 ms after each big file's own delay: the lid lifts for
+     about 180 ms. */
+  @keyframes fk-lid {
+    0%,
+    10% {
+      opacity: 1;
+    }
+    10.5%,
+    14% {
+      opacity: 0;
+    }
+    14.5%,
+    100% {
+      opacity: 1;
+    }
+  }
+  @keyframes fk-wink {
+    0%,
+    10% {
+      opacity: 0;
+    }
+    10.5%,
+    14% {
+      opacity: 1;
+    }
+    14.5%,
+    100% {
+      opacity: 0;
+    }
+  }
+</style>

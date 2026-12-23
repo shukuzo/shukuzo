@@ -1,0 +1,13 @@
+---
+// 9 Gate at 24 px and below: the same drawing, on its 16 grid.
+import { gate } from '../../lib/mark';
+
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+---
+
+<svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+  <path fill="currentColor" d={gate} />
+</svg>

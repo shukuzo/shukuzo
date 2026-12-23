@@ -1,0 +1,92 @@
+/* Design tokens. Flat colours, monochrome: a paper cream, a warm near-black
+   for light ink and dark field, and a softer cream for dark ink. A theme
+   names four roles:
+     --field      the page
+     --ink        headings, figures, drawings, code and everything solid
+                  (solids are ink with field-coloured marks on them)
+     --text-ink   running text: paragraphs, labels, table text, nav links
+     --text-soft  secondary running text
+   Light is cream paper inked in near-black; dark is near-black paper inked
+   in cream. */
+
+:root {
+  --paper: #f7f5ee;
+  --text-dark: #1c1b19;
+  --night: #111110;
+  --chalk: #ece8dd;
+
+  --field: var(--paper);
+  --ink: var(--text-dark);
+  /* The other theme's field, for the theme switch. */
+  --field-other: var(--night);
+  /* Secondary lines in drawings: ink mixed toward the field, flat. */
+  --soft-share: 86%;
+  --ink-soft: color-mix(in srgb, var(--ink) var(--soft-share), var(--field));
+  --ink-faint: color-mix(in srgb, var(--ink) 28%, var(--field));
+  /* Secondary marks on a solid (ink) surface: the field mixed toward the
+     ink. 80 % keeps 10.4:1 on the near-black; 70 % keeps 6.0:1 on the
+     chalk. */
+  --solid-share: 80%;
+  --solid-soft: color-mix(in srgb, var(--field) var(--solid-share), var(--ink));
+  /* On paper: text 15.8:1, soft text 6.5:1. On night: chalk 14.5:1, soft
+     chalk 7.6:1. */
+  --text-ink: var(--text-dark);
+  --text-soft: color-mix(in srgb, var(--text-dark) 72%, var(--paper));
+
+  --display: 'Yuma Sans Display';
+  --text: 'Yuma Sans';
+  --mono: 'Yuma Mono';
+
+  /* The type scale: every size of text set in HTML is one of these. */
+  --size-hero: clamp(2.25rem, 4.6vw, 4rem);
+  --size-heading: clamp(1.75rem, 2.6vw, 2.5rem);
+  --size-subheading: 1.5rem;
+  --size-lede: 1.125rem;
+  --size-body: 1rem;
+  --size-small: 0.875rem;
+  --measure: 34rem;
+
+  --page: 80rem;
+  --gutter: clamp(1.25rem, 3.2vw, 3rem);
+  /* The masthead's height on wide screens; a section reached by a link stops
+     this far down. */
+  --bar: 3.75rem;
+
+  /* The logo's cut. A solid's top-left and bottom-right corners step in by
+     one step, as each bar of the gate does: marks take the small step,
+     controls the middle one and panels the large. A solid's outline is one
+     line thick. */
+  --step-mark: 2px;
+  --step: 6px;
+  --step-panel: 12px;
+  --line: 2px;
+
+  --ease: cubic-bezier(0.6, 0, 0.2, 1);
+  --ease-stamp: cubic-bezier(0.3, 1.6, 0.5, 1);
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --field: var(--night);
+    --ink: var(--chalk);
+    --field-other: var(--paper);
+    --soft-share: 70%;
+    --solid-share: 70%;
+    --text-ink: var(--ink);
+    --text-soft: var(--ink-soft);
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme='dark'] {
+  --field: var(--night);
+  --ink: var(--chalk);
+  --field-other: var(--paper);
+  --soft-share: 70%;
+  --solid-share: 70%;
+  --text-ink: var(--ink);
+  --text-soft: var(--ink-soft);
+  color-scheme: dark;
+}

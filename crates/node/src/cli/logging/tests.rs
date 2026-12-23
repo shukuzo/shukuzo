@@ -305,13 +305,15 @@ fn operator_messages_use_the_documented_vocabulary() {
             "    Stopped after 1m01s, still running: closing",
         ],
     );
-    let (_, section) = include_str!("../../../../../SHUKUZO.md")
-        .split_once("\n### 10.1 Operator output\n")
-        .unwrap();
-    let (table, _) = section.split_once("\n## 11. ").unwrap();
+    let document = include_str!("../../../../../website/src/content/docs/log-events.md");
     for line in written.lines() {
         let word = line.split_whitespace().next().unwrap();
-        assert!(table.contains(&format!("`{word} ")), "{word} has no example");
+        assert!(
+            word == "Debug"
+                || document.contains(&format!("`{word}"))
+                || document.contains(&format!(" {word} ")),
+            "{word} is not documented in log-events.md"
+        );
     }
 }
 

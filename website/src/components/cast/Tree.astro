@@ -1,0 +1,159 @@
+---
+// Tree: Substrate's trie drawn as what it is, a tree. The root at the bottom
+// on a short trunk standing on a mound, branching nodes (small soft squares) joined by inked
+// branches that taper as they climb, and the values at the leaves, drawn as
+// leaves. Always outlined. It grows a new path for every change and never
+// drops an old one: `old` draws the earlier copies of the highlighted path.
+//
+// Props:
+//   x, y     screen point of the foot of the trunk; default 0, 0
+//   width    spread of the crown in px; default 240
+//   height   from the foot to the highest values in px; default 260
+//   levels   steps from the root to the deepest values; default 4
+//   seed     which tree; default 1
+//   path     highlight one root-to-value path: a value's index, left to right,
+//            or true for one chosen by the seed. The rest of the tree goes soft.
+//   old      old copies of the highlighted path kept beside it, fanning out
+//            away from the middle of the crown; default 0
+//   grow     the tree grows in, level by level (cast-grow); default false
+//   class    on the outer group; other attributes pass through to it
+//   style    added after the position, for the illustration's own custom properties
+//
+// Classes, for animation: .cast-tree-branch, .cast-tree-node and
+// .cast-tree-value, each with .is-path when on the highlighted path and
+// .is-old when part of an old copy (inside <g class="is-old">). Every node
+// carries --i, its level from the root (0); every branch the level it leaves
+// from, so a read climbing the path or a branch growing can be timed by
+// calc(var(--i) * step). Branches carry pathLength="1" for drawing with
+// stroke-dashoffset. treeLayout (tree.ts) gives the same tree's coordinates.
+import '../../styles/cast.css';
+import { hand, handCurve, seedOf, type Vec } from '../../lib/hand';
+import { treeLayout } from './tree';
+
+interface Props {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  levels?: number;
+  seed?: number;
+  path?: number | boolean;
+  old?: number;
+  grow?: boolean;
+  class?: string;
+  style?: string;
+}
+const {
+  x = 0,
+  y = 0,
+  width = 240,
+  height = 260,
+  levels = 4,
+  seed = 1,
+  path,
+  old = 0,
+  grow = false,
+  class: className,
+  style: extra,
+  ...rest
+} = Astro.props;
+
+const layout = treeLayout({ width, height, levels, seed, path, old });
+const { node: ns, nodes, path: pathNodes } = layout;
+const onPath = new Set(pathNodes);
+const lit = pathNodes.length > 0;
+const num = (v: number) => Math.round(v * 10) / 10;
+
+// A branching node: a small square with soft corners.
+const square = ([cx, cy]: Vec, k: number) =>
+  hand(
+    [
+      [cx - ns / 2, cy - ns / 2],
+      [cx + ns / 2, cy - ns / 2],
+      [cx + ns / 2, cy + ns / 2],
+      [cx - ns / 2, cy + ns / 2],
+    ],
+    { closed: true, round: ns * 0.3, seed: seedOf(seed, k) },
+  );
+// A value: a leaf on the end of its twig, pointing out along the branch.
+const leaf = (base: Vec, from: Vec) => {
+  let [dx, dy] = [base[0] - from[0], base[1] - from[1]];
+  const l = Math.hypot(dx, dy) || 1;
+  [dx, dy] = [dx / l * 0.55, dy / l * 0.55 - 0.45];
+  const m = Math.hypot(dx, dy);
+  const [ux, uy] = [dx / m, dy / m];
+  const [px, py] = [-uy, ux];
+  const [len, w] = [ns * 1.45, ns * 0.5];
+  const at = (a: number, b: number) => `${num(base[0] + ux * a + px * b)} ${num(base[1] + uy * a + py * b)}`;
+  return (
+    `M${at(0, 0)}C${at(len * 0.2, w)} ${at(len * 0.65, w * 0.95)} ${at(len, 0)}` +
+    `C${at(len * 0.65, -w * 0.95)} ${at(len * 0.2, -w)} ${at(0, 0)}Z`
+  );
+};
+const point = (i: number): Vec => [nodes[i].x, nodes[i].y];
+const branchWidth = (level: number) => num(Math.max(2, 3.6 - 0.5 * level));
+
+const branches = nodes.slice(1).map((n, j) => {
+  const i = j + 1;
+  const parent = nodes[n.parent];
+  return {
+    d: handCurve(layout.branch(point(n.parent), point(i), n.value), { seed: seedOf(seed, i, 1) }),
+    level: parent.level,
+    on: onPath.has(i),
+  };
+});
+const trunk = layout.trunk.map((line, k) => handCurve(line, { seed: seedOf(seed, k, 2) })).join('');
+const oldCopies = layout.old.map((points, k) => ({
+  branches: points.slice(1).map((p, j) => ({
+    d: handCurve(layout.branch(points[j], p, j === points.length - 2), { seed: seedOf(seed, k, j, 3) }),
+    level: j,
+  })),
+  nodes: points.slice(0, -1).map((p, j) => ({ d: square(p, 1000 + k * 50 + j), level: j })),
+  value: leaf(points[points.length - 1], points[points.length - 2]),
+  level: points.length - 1,
+}));
+const state = (on: boolean) => (lit ? (on ? 'is-path' : 'is-dim') : null);
+---
+
+<g class:list={['cast-tree', grow && 'cast-grow', className]} style={`translate:${num(x)}px ${num(y)}px` + (extra ? `;${extra}` : '')} {...rest}>
+  <g class="cast-body">
+    {
+      oldCopies.map((copy) => (
+        <g class="is-old">
+          {copy.branches.map((b) => (
+            <path class="cast-tree-branch" d={b.d} stroke-width="1.5" pathLength="1" style={`--i:${b.level}`} />
+          ))}
+          {copy.nodes.map((n) => (
+            <path class="cast-tree-node" d={n.d} style={`--i:${n.level}`} />
+          ))}
+          <path class="cast-tree-value" d={copy.value} style={`--i:${copy.level}`} />
+        </g>
+      ))
+    }
+    <path class:list={['cast-tree-trunk', state(true)]} d={trunk} stroke-width="4"></path>
+    {
+      branches.map((b) => (
+        <path
+          class:list={['cast-tree-branch', state(b.on)]}
+          d={b.d}
+          stroke-width={lit && !b.on ? num(+branchWidth(b.level) * 0.7) : branchWidth(b.level)}
+          pathLength="1"
+          style={`--i:${b.level}`}
+        />
+      ))
+    }
+    {
+      nodes.map((n, i) =>
+        n.value ? (
+          <path
+            class:list={['cast-tree-value', state(onPath.has(i))]}
+            d={leaf(point(i), point(n.parent))}
+            style={`--i:${n.level}`}
+          />
+        ) : (
+          <path class:list={['cast-tree-node', state(onPath.has(i))]} d={square(point(i), i)} style={`--i:${n.level}`} />
+        ),
+      )
+    }
+  </g>
+</g>

@@ -29,7 +29,7 @@ docker run -d --name shukuzo --restart unless-stopped --stop-timeout 300 \
   --network host -v shukuzo:/data ghcr.io/shukuzo/node
 ```
 
-The default sync keeps the last 256 finalized states and all block bodies; pass `--state-pruning archive-canonical` for the full archive from genesis.
+The default sync keeps the last 256 finalized states and all block bodies. Pass `--state-pruning archive-canonical` for the full archive from genesis.
 
 Connect `btcli` or the Bittensor SDK to `ws://127.0.0.1:9944`, or run SQL against `grpc://127.0.0.1:8815` (`shukuzo`, ADBC, JDBC, `pyarrow.flight`):
 
@@ -61,10 +61,12 @@ cargo build --locked --release -p shukuzo
 
 ## Docs
 
-- [Operating a node](docs/OPERATING.md)
-- [Querying with SQL](docs/QUERYING.md)
-- [Building on the crates](docs/CRATES.md)
-- [Specification](SHUKUZO.md)
+Documentation lives in [website/src/content/docs](website/src/content/docs) and is published at [shukuzo.dev/docs](https://shukuzo.dev/docs).
+
+- [Quick start](website/src/content/docs/quick-start.md)
+- [SQL](website/src/content/docs/sql.md)
+- [JSON-RPC](website/src/content/docs/json-rpc.md)
+- [CLI reference](website/src/content/docs/cli.md)
 
 ## License
 

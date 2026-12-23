@@ -1,7 +1,7 @@
 //! A starting state's verified rows, written to disk as each response arrives.
 //!
 //! Rows keep the form each value was received in, inline or hashed, since an authenticated
-//! state can mix both (SUBSTRATE.md section 14). A child trie's rows are kept once under its root,
+//! state can mix both. A child trie's rows are kept once under its root,
 //! which every main row naming that root shares, as SDK `StateSync` maps child roots to their
 //! parent keys (`client/network/sync/src/strategy/state_sync.rs:203`).
 use core::cmp::Ordering;

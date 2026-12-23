@@ -229,17 +229,112 @@ impl Slice {
     }
 }
 
-/// The recorded Finney examples in the order they appear in the guide.
+/// Recorded Finney slice queries covering history, events, calls, extrinsics and neuron joins.
 pub fn examples() -> Vec<(&'static str, &'static str)> {
-    include_str!("../../../docs/QUERYING.md")
-        .split("\n##")
-        .skip(1)
-        .filter_map(|section| section.strip_prefix("# "))
-        .map(|section| {
-            let (heading, body) = section.split_once('\n').expect("a heading has a body");
-            let (_, fence) = body.split_once("```sql\n").expect("the example has a SQL fence");
-            let (sql, _) = fence.split_once("\n```").expect("the SQL fence closes");
-            (heading, sql)
-        })
-        .collect()
+    vec![
+        (
+            "Subnet reserves",
+            "SELECT block, value AS subnet_tao\n\
+             FROM changes.SubtensorModule.SubnetTAO\n\
+             WHERE key_0 = 5 AND block BETWEEN 8870576 AND 8870703\n\
+             ORDER BY block;",
+        ),
+        (
+            "Account events",
+            "SELECT block, event, encoded\n\
+             FROM events(ss58(X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'))\n\
+             WHERE block BETWEEN 8870577 AND 8870703\n\
+               AND pallet = 'TransactionPayment' AND name = 'TransactionFeePaid'\n\
+             ORDER BY block, event;",
+        ),
+        (
+            "Account activity",
+            "WITH activity AS (\n\
+                 SELECT block, phase.ApplyExtrinsic AS extrinsic, count(*) AS events,\n\
+                        bool_or(pallet = 'System' AND name = 'ExtrinsicSuccess') AS success\n\
+                 FROM events\n\
+                 WHERE block BETWEEN 8870576 AND 8870703\n\
+                 GROUP BY 1, 2\n\
+             ), fees AS (\n\
+                 SELECT block, phase.ApplyExtrinsic AS extrinsic, sum(value.actual_fee) AS fee\n\
+                 FROM events.TransactionPayment.TransactionFeePaid\n\
+                 WHERE block BETWEEN 8870576 AND 8870703\n\
+                 GROUP BY 1, 2\n\
+             )\n\
+             SELECT c.block, c.extrinsic, c.pallet, c.name, a.events, a.success, f.fee AS fee_rao\n\
+             FROM calls AS c\n\
+             JOIN activity AS a USING (block, extrinsic)\n\
+             LEFT JOIN fees AS f USING (block, extrinsic)\n\
+             WHERE c.block BETWEEN 8870576 AND 8870703 AND c.call = 0\n\
+               AND c.address.Id = ss58(X'7edc95a9385b79806d591e742797469909ba05a82c5379eba36dde51906fc728')\n\
+             ORDER BY c.block, c.extrinsic;",
+        ),
+        (
+            "Extrinsic outcomes",
+            "WITH outcomes AS (\n\
+                 SELECT block, phase.ApplyExtrinsic AS extrinsic, 'ExtrinsicSuccess' AS outcome, NULL AS error\n\
+                 FROM events.System.ExtrinsicSuccess\n\
+                 WHERE block BETWEEN 8870600 AND 8870609\n\
+                 UNION ALL\n\
+                 SELECT block, phase.ApplyExtrinsic, 'ExtrinsicFailed', value.dispatch_error.Module.name\n\
+                 FROM events.System.ExtrinsicFailed\n\
+                 WHERE block BETWEEN 8870600 AND 8870609\n\
+             ), payments AS (\n\
+                 SELECT block, phase.ApplyExtrinsic AS extrinsic,\n\
+                        sum(value.actual_fee) AS fee, sum(value.tip) AS tip\n\
+                 FROM events.TransactionPayment.TransactionFeePaid\n\
+                 WHERE block BETWEEN 8870600 AND 8870609\n\
+                 GROUP BY 1, 2\n\
+             )\n\
+             SELECT x.block, x.extrinsic, x.address.Id AS signer, o.outcome, o.error, p.fee, p.tip\n\
+             FROM extrinsics AS x\n\
+             JOIN outcomes AS o USING (block, extrinsic)\n\
+             LEFT JOIN payments AS p USING (block, extrinsic)\n\
+             WHERE x.block BETWEEN 8870600 AND 8870609\n\
+             ORDER BY x.block, x.extrinsic;",
+        ),
+        (
+            "Recent events",
+            "SELECT pallet, count(*) AS events\n\
+             FROM events\n\
+             WHERE block BETWEEN 8870688 AND 8870703\n\
+             GROUP BY pallet\n\
+             ORDER BY events DESC, pallet;",
+        ),
+        (
+            "Subnet events",
+            "SELECT name AS kind, count(*) AS events\n\
+             FROM events\n\
+             WHERE block BETWEEN 8870576 AND 8870703 AND pallet = 'SubtensorModule'\n\
+               AND name IN ('StakeAdded', 'StakeRemoved', 'StakeMoved', 'WeightsSet',\n\
+                            'WeightsCommitted', 'WeightsRevealed', 'NeuronRegistered', 'AxonServed')\n\
+             GROUP BY name\n\
+             ORDER BY events DESC, kind;",
+        ),
+        (
+            "Neurons",
+            "SELECT k.key_1 AS uid,\n\
+                    k.value AS hotkey,\n\
+                    SubtensorModule.TotalHotkeyAlpha(k.value, k.key_0) AS alpha,\n\
+                    i.value[k.key_1 + 1] AS incentive,\n\
+                    d.value[k.key_1 + 1] AS dividends,\n\
+                    e.value[k.key_1 + 1] AS emission,\n\
+                    c.value[k.key_1 + 1] AS consensus,\n\
+                    t.value[k.key_1 + 1] AS validator_trust,\n\
+                    p.value[k.key_1 + 1] AS validator_permit,\n\
+                    s.value[k.key_1 + 1] AS active,\n\
+                    u.value[k.key_1 + 1] AS last_update\n\
+             FROM SubtensorModule.Keys AS k\n\
+             LEFT JOIN SubtensorModule.Incentive AS i USING (key_0)\n\
+             LEFT JOIN SubtensorModule.Dividends AS d USING (key_0)\n\
+             LEFT JOIN SubtensorModule.Emission AS e ON e.key_0 = k.key_0\n\
+             LEFT JOIN SubtensorModule.Consensus AS c ON c.key_0 = k.key_0\n\
+             LEFT JOIN SubtensorModule.ValidatorTrust AS t ON t.key_0 = k.key_0\n\
+             LEFT JOIN SubtensorModule.ValidatorPermit AS p ON p.key_0 = k.key_0\n\
+             LEFT JOIN SubtensorModule.Active AS s ON s.key_0 = k.key_0\n\
+             LEFT JOIN SubtensorModule.LastUpdate AS u ON u.key_0 = k.key_0\n\
+             WHERE k.key_0 = 13\n\
+             ORDER BY uid;",
+        ),
+    ]
 }

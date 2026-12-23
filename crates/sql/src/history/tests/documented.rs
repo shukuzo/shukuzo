@@ -80,12 +80,14 @@ async fn versions_bound_history_even_with_a_later_filter(built: &slice::Built) {
 async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &slice::Built) {
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let last = built.store.finalized(None).unwrap().unwrap();
-    let guide = include_str!("../../../../../docs/QUERYING.md");
-    let section = guide.split_once("\n## Metagraph\n").unwrap().1;
-    let mut statements =
-        section.split("```sql\n").skip(1).map(|fence| fence.split_once("\n```").unwrap().0);
-    let latest = statements.next().unwrap();
-    let discovery = statements.next().unwrap();
+    let latest = "SELECT block FROM blocks ORDER BY block DESC LIMIT 1";
+    let discovery = "SELECT table_name\n\
+                     FROM information_schema.tables\n\
+                     WHERE table_schema = 'SubtensorModule' AND table_name IN (\n\
+                           'Keys', 'TotalHotkeyAlpha', 'Incentive', 'Dividends', 'Emission',\n\
+                           'Consensus', 'ValidatorTrust', 'ValidatorPermit', 'Active', 'LastUpdate'\n\
+                       ) AND table_catalog = 'chain'\n\
+                     ORDER BY table_name";
     let (_, sql) = shukuzo_test_support::slice::examples()
         .into_iter()
         .find(|(name, _)| *name == "Neurons")
@@ -319,9 +321,9 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             }
             let last = expected.last().unwrap();
             assert_eq!(last["block"], number);
-            let document = include_str!("../../../../../docs/QUERYING.md");
+            let document = include_str!("../../../../../website/src/content/docs/functions.md");
             let point = document
-                .split("\n## Read state at a block\n")
+                .split("\n## Storage lookup functions\n")
                 .nth(1)
                 .unwrap()
                 .split("```sql\n")

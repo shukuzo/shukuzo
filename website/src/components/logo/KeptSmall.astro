@@ -1,0 +1,15 @@
+---
+// 5 Kept at 24 px and below, on a 16 grid: the frame 2 thick, a pixel's gap,
+// the slab 3 deep on the floor.
+import { rect } from './yuma';
+
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+const d = [rect(1, 1, 14, 14, 3), rect(3, 3, 10, 10, 1), rect(5, 9, 6, 3, 0.75)].join('');
+---
+
+<svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+  <path fill="currentColor" fill-rule="evenodd" d={d} />
+</svg>

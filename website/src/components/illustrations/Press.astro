@@ -1,0 +1,846 @@
+---
+// Press: a closed range of blocks compacted into one sealed file.
+//
+// An L-shaped workbench. Along its long arm the queue of executed blocks hops
+// toward the press in groups of four: two thick posts, a heavy beam, a short
+// fat screw with a handle on top, and the solid plate with the seal hanging
+// from the screw. A group stops under the plate, closes its eyes, the handle
+// turns, the plate comes down, and when it lifts one thin sealed file lies
+// asleep where the four were. The file slides round the corner, is lifted
+// in front of a small stack on the short arm and set down on top; the stack
+// sinks one file into its socket in the bench under it. Behind the stack
+// stands, in ghost outline, the pile of blocks those files replaced.
+//
+// Loop: 5.9 s (data-loop), one group per loop. It opens on a group already
+// on the bed with the plate coming down. While the file goes to the stack,
+// the waiting group hops onto the bed and the next climbs out of a hatch at
+// the bench's far end, one block at a time, and hops after it, so the queue
+// and the stack end the loop as they began. The plain style is the rest
+// state: a group on the bed, the plate up, the newest file asleep askew on
+// top of the stack.
+//
+// Every moving character sits in a plain wrapper <g> that carries the motion:
+// a cast character is placed by the CSS translate property, which Chrome
+// drops while the same element's transform is animated.
+import Block from '../cast/Block.astro';
+import Sealed from '../cast/Sealed.astro';
+import { blockUnit, SEALED } from '../cast/cast';
+import { handBox, handCircle, handEllipse, handIso, handLine, handRect } from '../../lib/hand';
+import { planeMatrix, project, type Point } from '../../lib/iso';
+import { gateIn } from '../../lib/mark';
+
+const size = 72; // the world's scale: a block this wide would be one unit
+const u = blockUnit(size); // one world unit in px
+// The blocks are a little smaller than a unit. A walking group of four
+// stands as two pairs across the bench. Seen from above the corner, a front
+// block and the back one a step further on stand side by side on screen with
+// clear field between them, and the pairs stand far enough apart that
+// neither overlaps the other. On the bed the four stand in one line, a
+// little more than two units apart, so the plate over them is shallow and every one of them shows
+// whole beneath it.
+const blockSize = 66;
+const bw = blockSize / size; // a block's side in world units
+const origin = [785, 424]; // world (0, 0, 0), near the bench's corner
+const num = (v: number) => Math.round(v * 10) / 10;
+const at = (p: Point) => project(p, u);
+
+const lane = 0.45; // the long arm's middle line: the plate and the file
+const across = 1.2; // between the front row and the back row, and a pair's step along
+const pairs = 3.3; // along the bench from one pair to the next
+const rows = [lane + across / 2, lane - across / 2]; // front, back
+type Place = [x: number, y: number];
+const front = (x: number): Place => [x, rows[0]];
+const back = (x: number): Place => [x, rows[1]];
+// The places of a group whose rearmost block stands at x, in order along
+// the bench: front and back of the first pair, then of the second.
+const group = (x: number) => [front(x), back(x + across), front(x + pairs), back(x + pairs + across)];
+// The bed under the plate, and the waiting places four hops behind it.
+const leap = 2.2; // how far a block of the arriving group goes in one hop
+const pitch = 2.2; // between the blocks on the bed
+const bedX = -1.75 - 3 * pitch;
+const bed = [0, 1, 2, 3].map((k): Place => [bedX + k * pitch, lane]);
+const waitX = bedX - 7.2;
+const wait = group(waitX);
+const bedMid = bedX + 1.5 * pitch;
+const looks = ['ahead', 'right', 'ahead', 'up'] as const;
+
+// A moving block's x, y is where it ends, so its plain style is its last
+// place; the custom properties hold each place before that, five in all
+// (hops past the first stay put), as displacements. `first` is when its
+// first hop starts and `n` how many it makes, a beat each.
+const hop = 600;
+function walker(path: Place[], first: number, n: number) {
+  const full = [...Array(5 - path.length).fill(path[0]), ...path];
+  const [ex, ey] = at([...full[4], 0]);
+  const vars = [0, 1, 2, 3].map((k) => {
+    const [sx, sy] = at([...full[k], 0]);
+    return `--x${k}:${num(sx - ex)}px;--y${k}:${num(sy - ey)}px`;
+  });
+  const d = first - (4 - n) * hop;
+  // Low hops, so a block hopping under the raised plate stays clear of it.
+  return { x: ex, y: ey, style: `${vars.join(';')};--d:${d}ms;--cast-hop-delay:${first}ms;--cast-hop-count:${n};--cast-lift:25%` };
+}
+// The group waiting at the press hops onto the bed in four even hops, each
+// block straight to its place in the line, all four together: a block
+// lifting while its neighbour still stands would rise into it on screen.
+const lead = 1300; // the plate is lifting
+const along = ([x, y]: Place, d: number): Place => [x + d, y];
+const toward = ([x0, y0]: Place, [x1, y1]: Place, f: number): Place => [x0 + (x1 - x0) * f, y0 + (y1 - y0) * f];
+const groupA = [0, 1, 2, 3].map((i) =>
+  walker([0, 1, 2, 3, 4].map((k) => toward(wait[i], bed[i], k / 4)), lead, 4),
+);
+const twins = bed.map(([x, y]) => at([x, y, 0]));
+
+// The hatch: a square hole in the front row two hops behind the arriving
+// group's places, its leaf standing open on the far side. The arriving group
+// comes up through it front block first, each rising whole from under the
+// bench. A back-row block first steps across, to stand beside the hatch on
+// screen, then hops along the back row; a front-row block hops along the
+// front row. Each rises only once the block before it has left the hatch's
+// side, so no hop passes over a block.
+const rim = 0.12; // a hole's margin round what goes through it
+const holeHalf = bw / 2 + rim;
+const rise = 2; // deep enough below the bench top for its top face to be hidden whole
+const next = 900; // from one block's first hop to the next one's
+function arriving(x: number, h: number) {
+  const hatch = front(x - leap);
+  const beside = back(x - leap + across);
+  const [p0, p1, p2, p3] = group(x);
+  return comingUp(hatch, h, [
+    [hatch, p0],
+    [hatch, beside, p1],
+    [hatch, along(hatch, (p2[0] - hatch[0]) / 2), p2],
+    [hatch, beside, along(beside, (p3[0] - beside[0]) / 2), p3],
+  ]);
+}
+// Straight onto the bed: the hatch in the bed's line, a little more than a
+// place before it, and each block hopping along the line a place a beat.
+function arrivingOnBed(h: number) {
+  const hatch: Place = [bedX - leap, lane];
+  return comingUp(
+    hatch,
+    h,
+    bed.map((_, i) => [hatch, ...bed.slice(0, i + 1)]),
+  );
+}
+function comingUp(hatch: Place, h: number, routes: Place[][]) {
+  return {
+    hatch,
+    blocks: routes.map((route, i) => {
+      const first = h + (3 - i) * next;
+      const b = walker(route, first, route.length - 1);
+      const [px, py] = route[route.length - 1];
+      return { ...b, style: `${b.style};--rise-d:${first - 450}ms`, clip: aboveFront(px, py) };
+    }),
+  };
+}
+// Everything above the near edges of the hole round (x, y): a block standing
+// there shows whole, and whatever is below the bench top under it is hidden.
+function aboveFront(x: number, y: number) {
+  const [l, b, r] = (
+    [
+      [x - holeHalf, y + holeHalf, 0],
+      [x + holeHalf, y + holeHalf, 0],
+      [x + holeHalf, y - holeHalf, 0],
+    ] as Point[]
+  ).map(at);
+  return [l, b, r, [r[0], r[1] - 400], [l[0], l[1] - 400]].map(([px, py]) => `${num(px)},${num(py)}`).join(' ');
+}
+// With a queue, the next group comes up once the waiting one has hopped onto
+// the bed. On a phone there is no queue: the group on the bed at the start
+// is pressed, and the next comes up after the file has gone and hops onto
+// the bed, where the loop finds it.
+const groupB = arriving(waitX, 2450);
+const groupANarrow = arrivingOnBed(2450);
+
+// The stack on the short arm, and the pile behind it.
+const outLane = 0.3;
+const stackN = 4;
+const stackY = -2.95;
+const pile = { x: outLane - 1, y: stackY - SEALED.d / 2 - 0.35 - 3 };
+const layers = [
+  [2, 3],
+  [2, 3],
+  [2, 2],
+  [1, 1],
+];
+const pileBlocks = layers
+  .flatMap(([nx, ny], k) =>
+    Array.from({ length: nx * ny }, (_, j) => ({
+      cx: pile.x + 0.5 + (j % nx) + (2 - nx) * 0.5,
+      cy: pile.y + 0.5 + Math.floor(j / nx) + (3 - ny) * 0.5,
+      cz: k * 0.85,
+    })),
+  )
+  .sort((a, b) => a.cx + a.cy - (b.cx + b.cy) || a.cz - b.cz)
+  .map((b) => at([b.cx, b.cy, b.cz]));
+
+// The bench: an L of thick plank, top at z = 0.
+// The long arm holds the two rows and deepens under the press, where the
+// posts stand.
+const bench = {
+  t: 0.42,
+  lane: rows[1] - bw / 2 - 0.3,
+  step: bedX - 2.0,
+  back: 0, // set below, behind the posts
+  front: rows[0] + bw / 2 + 0.3,
+  side: -0.95,
+  edge: 1.45,
+  end: pile.y - 0.35,
+};
+// The long arm's far end lies a little behind the hatch.
+const benchFaces = (start: number) => ({
+  top: handIso(
+    [
+      [start, bench.lane, 0],
+      [bench.step, bench.lane, 0],
+      [bench.step, bench.back, 0],
+      [bench.side, bench.back, 0],
+      [bench.side, bench.end, 0],
+      [bench.edge, bench.end, 0],
+      [bench.edge, bench.front, 0],
+      [start, bench.front, 0],
+    ],
+    u,
+    { closed: true, seed: 11 },
+  ),
+  left: handIso(
+    [
+      [start, bench.front, 0],
+      [bench.edge, bench.front, 0],
+      [bench.edge, bench.front, -bench.t],
+      [start, bench.front, -bench.t],
+    ],
+    u,
+    { closed: true, seed: 11 },
+  ),
+  right: handIso(
+    [
+      [bench.edge, bench.front, 0],
+      [bench.edge, bench.end, 0],
+      [bench.edge, bench.end, -bench.t],
+      [bench.edge, bench.front, -bench.t],
+    ],
+    u,
+    { closed: true, seed: 11 },
+  ),
+});
+
+// The hatch: its hole, and its leaf standing open along the far edge.
+const leafH = 0.95;
+const hatchFaces = ([hx, hy]: Place) => ({
+  hole: handIso(
+    [
+      [hx - holeHalf, hy - holeHalf, 0],
+      [hx + holeHalf, hy - holeHalf, 0],
+      [hx + holeHalf, hy + holeHalf, 0],
+      [hx - holeHalf, hy + holeHalf, 0],
+    ],
+    u,
+    { closed: true, seed: 17 },
+  ),
+  leaf: handIso(
+    [
+      [hx - holeHalf, hy - holeHalf, 0],
+      [hx - holeHalf, hy + holeHalf, 0],
+      [hx - holeHalf, hy + holeHalf, leafH],
+      [hx - holeHalf, hy - holeHalf, leafH],
+    ],
+    u,
+    { closed: true, seed: 19 },
+  ),
+});
+
+// The press: two thick posts behind the lane, one heavy beam on them that
+// reaches over the bed, a fat screw through the beam with a turning handle
+// on top, and the solid plate hanging from the screw over the bed, the
+// screw standing on the middle of its top face. Its front and right sides
+// hang a lip below the pressing face, which reaches the bench when the plate
+// is home, so the blocks and the file under it are hidden while one becomes
+// the other. The plate reaches well past the line on every side, so the
+// faces hanging there hide the blocks as they squash, from above the bench.
+// Raised, it hangs high enough over the line that half a block's height of
+// clear field shows between every block's top and its lip, even mid-hop.
+const lip = 0.2;
+const plateHalf = { w: 1.5 * pitch + bw / 2 + 0.21, d: bw / 2 + 0.47 };
+const plate = { x: bedMid - plateHalf.w, y: lane - plateHalf.d, w: 2 * plateHalf.w, d: 2 * plateHalf.d, z: 3.65, h: 0.88 };
+const plateBox = handBox(plate.x, plate.y, plate.z - lip, plate.w, plate.d, plate.h + lip, u, { seed: 51 });
+const touch = plate.z - bw;
+const down = plate.z - SEALED.h;
+const postW = 0.78;
+// The beam's front stands far enough ahead of the screw that the hub sits
+// whole on it, and high enough above the plate that a stub of screw shows
+// between them.
+const screwR = 0.3;
+const hubR = 0.46;
+const beamFront = lane + hubR + 0.15;
+const stub = 0.55;
+// The posts stand far enough behind the bed that on screen they rise above
+// and beside the blocks, never behind one standing or hopping there.
+const post = { y: -2.8, h: plate.z + plate.h + plate.d / 2 + (beamFront - lane) + stub };
+bench.back = post.y - 0.15;
+const posts = [plate.x - 0.12 - postW, plate.x + plate.w + 0.12].map((x, k) =>
+  handBox(x, post.y, 0, postW, postW, post.h, u, { seed: 31 + k }),
+);
+const beam = {
+  x: plate.x - 0.12 - postW - 0.22,
+  y: post.y - 0.16,
+  z: post.h,
+  h: 0.92,
+};
+const beamW = plate.w + 2 * (0.12 + postW + 0.22);
+const beamD = beamFront - beam.y;
+const beamBox = handBox(beam.x, beam.y, beam.z, beamW, beamD, beam.h, u, { seed: 41 });
+const beamTop = beam.z + beam.h;
+
+// The screw below the beam rides with the plate: a collar on the middle of
+// the plate's top, and a fat threaded rod standing on it up into the beam,
+// long enough that the beam still hides its top when the plate is down. The
+// beam (front and top) covers whatever is above.
+const screwHalf = 1.225 * screwR * u; // a vertical cylinder's half width on screen
+const plateTop = plate.z + plate.h;
+const collarTop = plateTop + 0.12;
+const [screwX, screwFoot] = at([bedMid, lane, collarTop - 0.05]);
+const [, screwTop] = at([bedMid, lane, beam.z + 0.12 + down]);
+const screw = handRect(screwX - screwHalf, screwTop, 2 * screwHalf, screwFoot - screwTop, { seed: 61, round: 3 });
+const threads = Array.from({ length: Math.floor((screwFoot - screwTop - 8) / 11) }, (_, i) => {
+  const y = screwFoot - 8 - i * 11;
+  return handLine([screwX - screwHalf + 3, y], [screwX + screwHalf - 3, y - 6], { seed: 63 + i });
+}).join('');
+
+// On top of the beam: a fat hub, a short stem and the handle, a bar with a
+// knob at each end, which turns a quarter while the plate goes down.
+const cyl = (r: number, z0: number, z1: number, seed: number) => {
+  const [cx, top] = at([bedMid, lane, z1]);
+  const [, foot] = at([bedMid, lane, z0]);
+  const [rx, ry] = [1.225 * r * u, 0.707 * r * u];
+  // The body: two upright sides (too short to bend) and the near half of
+  // the foot's ellipse; the top's ellipse is drawn over it.
+  return {
+    side: `M${num(cx - rx)} ${num(top)}V${num(foot)}A${num(rx)} ${num(ry)} 0 0 0 ${num(cx + rx)} ${num(foot)}V${num(top)}Z`,
+    top: handEllipse(cx, top, rx, ry, { seed: seed + 1 }),
+  };
+};
+const hub = cyl(hubR, beamTop, beamTop + 0.24, 71);
+const collar = cyl(screwR * 1.45, plateTop, collarTop, 65);
+const stemTop = beamTop + 0.24 + 0.5;
+const stem = cyl(0.2, beamTop + 0.24, stemTop, 73);
+const barEnds: Point[] = [
+  [bedMid - 1.05, lane, stemTop + 0.08],
+  [bedMid + 1.05, lane, stemTop + 0.08],
+];
+const bar = handIso(barEnds, u, { seed: 81 });
+const knobs = barEnds.map((p, k) => {
+  const [x, y] = at(p);
+  const [cx] = at([bedMid, lane, stemTop + 0.08]);
+  return { d: handCircle(x, y, 0.22 * u, { seed: 82 + x }), across: num(2 * (cx - x)) };
+});
+
+// The seal on the plate's front face.
+const plateFace = planeMatrix('left', [plate.x, plate.y + plate.d, plate.z + plate.h], u);
+const sealSide = plate.h * u * 0.84;
+const sealX = (plate.w * u) / 2 - sealSide / 2;
+const sealY = ((plate.h + lip) * u - sealSide) / 2;
+const mark = gateIn(sealX, sealY, sealSide);
+
+// The new file: made at the bed's middle, slid to the corner, along the short
+// arm, lifted straight up in front of the stack, carried over its top and set
+// down a little askew. The stack stands in a socket in the bench and sinks
+// one file as the new one lands, so the bottom file goes below the bench top
+// and every loop ends as it began; the file it lands on is knocked straight.
+const sealedSize = u * (SEALED.w + SEALED.d) * Math.cos(Math.PI / 6);
+const level = (k: number) => at([outLane, stackY, k * SEALED.h]);
+const [stackX] = level(0);
+const [topX, topY] = level(stackN);
+const rel = (p: Point) => {
+  const [x, y] = at(p);
+  return [num(x - topX), num(y - topY)];
+};
+const clear = stackN * SEALED.h + 0.3;
+// It slides out from under the plate a little toward the front before it
+// sets off, so it passes clear of the right post.
+const slide = lane + 0.2;
+const route = {
+  bed: rel([bedMid, lane, 0]),
+  out: rel([bedMid, slide, 0]),
+  corner: rel([outLane, slide, 0]),
+  near: rel([outLane, stackY + SEALED.d + 0.25, 0]),
+  lift: rel([outLane, stackY + SEALED.d + 0.25, clear]),
+  over: rel([outLane, stackY, clear]),
+};
+const moverVars = Object.entries(route)
+  .map(([k, [x, y]]) => `--${k}-x:${x}px;--${k}-y:${y}px`)
+  .join(';');
+// The socket's rim, a little wider than a file, and everything above its
+// front edges: the part of the stack that shows.
+const socket = [
+  [outLane - SEALED.w / 2 - rim, stackY - SEALED.d / 2 - rim, 0],
+  [outLane + SEALED.w / 2 + rim, stackY - SEALED.d / 2 - rim, 0],
+  [outLane + SEALED.w / 2 + rim, stackY + SEALED.d / 2 + rim, 0],
+  [outLane - SEALED.w / 2 - rim, stackY + SEALED.d / 2 + rim, 0],
+] as Point[];
+const socketRim = handIso(socket, u, { closed: true, seed: 211 });
+const [, sR, sB, sL] = socket.map(at);
+const above = [sL, sB, sR, [sR[0], sR[1] - 400], [sL[0], sL[1] - 400]].map(([x, y]) => `${num(x)},${num(y)}`).join(' ');
+
+const sceneVars = `--touch:${num(touch * u)}px;--down:${num(down * u)}px;--sink:${num(SEALED.h * u)}px;--rise:${num(rise * u)}px`;
+
+// Two compositions of the same scene, each whole inside its box, chosen by
+// the drawing's own width. Wide: one group waiting and one coming up.
+// Narrow, for a column or a phone: the arm cut short just before the press
+// and no queue: each group comes up out of the hatch and hops straight onto
+// the bed. Each box holds every frame of the loop, hops included, with 12
+// units to spare.
+const views = [
+  { name: 'wide', box: [33, -175, 1082, 696], arrive: groupB },
+  { name: 'narrow', box: [293, -175, 822, 696], arrive: groupANarrow },
+].map((v) => ({ ...v, start: v.arrive.hatch[0] - holeHalf - 0.4, hatch: hatchFaces(v.arrive.hatch) }));
+---
+
+<div class="press-box">
+{
+  views.map((view) => (
+<svg
+  class={`ill press press-${view.name}`}
+  viewBox={view.box.join(' ')}
+  width={view.box[2]}
+  height={view.box[3]}
+  role="img"
+  aria-label="Blocks hop along a workbench in groups of four. Under a press a group closes its eyes, the plate comes down, and one thin history file comes out and slides onto a small stack, beside the outline of the pile of blocks it replaced."
+  data-scene
+  data-loop="5900"
+  style={sceneVars}
+>
+  <g transform={`translate(${origin.join(' ')})`}>
+    <path class="t-open press-line" d={benchFaces(view.start).top}></path>
+    <path class="t-hatch press-line" d={benchFaces(view.start).left}></path>
+    <path class="t-open press-line" d={benchFaces(view.start).right}></path>
+    <path class="t-hatch press-line" d={view.hatch.hole}></path>
+    <path class="t-open press-line" d={view.hatch.leaf}></path>
+    <defs>
+      {view.arrive.blocks.map((b, i) => (
+        <clipPath id={`press-hatch-${view.name}-${i}`}>
+          <polygon points={b.clip} />
+        </clipPath>
+      ))}
+    </defs>
+
+    <g class="press-pile">
+      {pileBlocks.map(([x, y], k) => <Block x={x} y={y} size={size} tone="ghost" seed={300 + k} />)}
+    </g>
+
+    {
+      posts.map((p) => (
+        <g class="press-line">
+          <path class="t-hatch" d={p.left} />
+          <path class="t-open" d={p.right} />
+        </g>
+      ))
+    }
+    {
+      view.arrive.blocks.map((b, i) => (
+        <g class="press-walk" style={b.style} clip-path={`url(#press-hatch-${view.name}-${i})`}>
+          <g class="press-rise">
+            <Block x={b.x} y={b.y} size={blockSize} tone="solid" face="left" look={looks[i]} seed={100 + i} hop />
+          </g>
+        </g>
+      ))
+    }
+    {
+      view.name === 'wide' &&
+      groupA.map((b, i) => (
+        <g class="press-walk" style={b.style}>
+          <Block x={b.x} y={b.y} size={blockSize} tone="solid" face="left" look={looks[i]} seed={100 + i} hop />
+        </g>
+      ))
+    }
+    {
+      twins.map(([x, y], i) => (
+        <g class="press-a">
+          <Block x={x} y={y} size={blockSize} tone="solid" face="left" look={looks[i]} seed={100 + i} />
+        </g>
+      ))
+    }
+    {
+      twins.map(([x, y], i) => (
+        <g class="press-twin">
+          <Block x={x} y={y} size={blockSize} tone="solid" face="left" mood="asleep" seed={100 + i} />
+        </g>
+      ))
+    }
+
+    <path class="press-socket" d={socketRim}></path>
+    <g clip-path={`url(#press-socket-${view.name})`}>
+      <clipPath id={`press-socket-${view.name}`}>
+        <polygon points={above}></polygon>
+      </clipPath>
+      <g class="press-sink">
+        {
+          Array.from({ length: stackN - 1 }, (_, k) => (
+            <Sealed x={stackX} y={level(k)[1]} size={sealedSize} seed={201} />
+          ))
+        }
+        <g class="press-prev">
+          <Sealed x={stackX} y={level(stackN - 1)[1]} size={sealedSize} seed={201} />
+        </g>
+      </g>
+    </g>
+    <g class="press-sink">
+      <g class="press-mover" style={moverVars}>
+        <Sealed x={topX} y={topY} size={sealedSize} seed={201} stamp />
+      </g>
+    </g>
+
+    <g class="press-plate press-line">
+      <path class="t-solid" d={plateBox.top}></path>
+      <path class="t-solid" d={plateBox.left}></path>
+      <path class="t-solid" d={plateBox.right}></path>
+      <g transform={plateFace}>
+        <path class="press-mark" transform={mark.transform} d={mark.d}></path>
+      </g>
+    </g>
+    <g class="press-plate">
+      <path class="t-solid press-line" d={collar.side}></path>
+      <path class="t-solid press-line" d={collar.top}></path>
+      <path class="t-solid press-line" d={screw}></path>
+      <path class="press-thread" d={threads}></path>
+    </g>
+
+    <!-- The beam over the plate hides the screw's top. -->
+    <g class="press-line">
+      <path class="t-open" d={beamBox.top}></path>
+      <path class="t-hatch" d={beamBox.left}></path>
+      <path class="t-open" d={beamBox.right}></path>
+    </g>
+    <g class="press-line">
+      <path class="t-solid" d={hub.side}></path>
+      <path class="t-solid" d={hub.top}></path>
+      <path class="t-solid" d={stem.side}></path>
+      <path class="t-solid" d={stem.top}></path>
+    </g>
+    <path class="press-bar press-turn" d={bar}></path>
+    {
+      knobs.map((k) => (
+        <g class="press-knob" style={`--across:${k.across}px`}>
+          <path class="t-solid press-line" d={k.d} />
+        </g>
+      ))
+    }
+  </g>
+</svg>
+  ))
+}
+</div>
+
+<style>
+  /* The drawing's own width picks the composition, wherever the page puts
+     it; each svg's size gives the page its aspect. */
+  .press-box {
+    width: 100%;
+    container-type: inline-size;
+  }
+  .press-narrow {
+    display: none;
+  }
+  @container (width < 50rem) {
+    .press-wide {
+      display: none;
+    }
+    .press-narrow {
+      display: block;
+    }
+  }
+
+  .press-line {
+    stroke-width: 3;
+  }
+  .press-line.t-solid,
+  .press-line .t-solid {
+    stroke-width: 2.5;
+  }
+  .press-thread {
+    fill: none;
+    stroke: var(--field);
+    stroke-width: 1.75;
+  }
+  .press-bar {
+    fill: none;
+    stroke: var(--ink);
+    stroke-width: 7;
+  }
+  .press-mark {
+    fill: var(--field);
+    stroke: none;
+  }
+  /* A heap of absent blocks: each hides the ones behind it. */
+  .press-pile :global(.cast-skin) {
+    fill: var(--field);
+  }
+
+  /* Walking: four hops; the wrapper moves only while the body is in the air
+     (16 % to 74 % of each hop). */
+  .press-walk {
+    --cast-hop-time: 600ms;
+    --cast-hop-count: 4;
+    animation: press-walk 2400ms linear var(--d) both;
+  }
+  @keyframes press-walk {
+    0%,
+    4% {
+      transform: translate(var(--x0), var(--y0));
+      animation-timing-function: var(--ease);
+    }
+    18.5%,
+    29% {
+      transform: translate(var(--x1), var(--y1));
+      animation-timing-function: var(--ease);
+    }
+    43.5%,
+    54% {
+      transform: translate(var(--x2), var(--y2));
+      animation-timing-function: var(--ease);
+    }
+    68.5%,
+    79% {
+      transform: translate(var(--x3), var(--y3));
+      animation-timing-function: var(--ease);
+    }
+    93.5%,
+    100% {
+      transform: none;
+    }
+  }
+
+  /* A block coming up through the hatch, whole, before its first hop. */
+  .press-rise {
+    animation: press-rise 380ms cubic-bezier(0.2, 0.7, 0.3, 1) var(--rise-d) both;
+  }
+  @keyframes press-rise {
+    from {
+      transform: translateY(var(--rise));
+    }
+    to {
+      transform: none;
+    }
+  }
+
+  /* The group on the bed: eyes close as the plate comes down and the
+     sleeping twin takes over. Pressed, it is gone, so its plain style is
+     hidden. */
+  .press-a {
+    opacity: 0;
+    animation: press-a 5900ms step-end both;
+  }
+  @keyframes press-a {
+    0% {
+      opacity: 1;
+    }
+    9.49% {
+      opacity: 0;
+    }
+  }
+  .press-a :global(.cast-eyes) {
+    animation: press-squint 5900ms linear both;
+  }
+  @keyframes press-squint {
+    0%,
+    1.69% {
+      transform: none;
+      animation-timing-function: var(--ease);
+    }
+    6.78%,
+    100% {
+      transform: scaleY(0.1);
+    }
+  }
+
+  .press-twin {
+    opacity: 0;
+    animation: press-twin 5900ms step-end both;
+  }
+  @keyframes press-twin {
+    0% {
+      opacity: 0;
+    }
+    9.49% {
+      opacity: 1;
+    }
+    17.12% {
+      opacity: 0;
+    }
+  }
+  .press-twin :global(.cast-body) {
+    animation: press-squash 5900ms linear both;
+  }
+  @keyframes press-squash {
+    0%,
+    11.86% {
+      transform: none;
+      animation-timing-function: var(--ease-stamp);
+    }
+    16.95%,
+    100% {
+      transform: scale(1.03, 0.24);
+    }
+  }
+
+  /* The plate: down to the blocks, a beat, pressed home, held, lifted. The
+     screw and its handle ride with it. */
+  .press-plate {
+    animation: press-plate 5900ms linear both;
+  }
+  @keyframes press-plate {
+    0%,
+    1.69% {
+      transform: none;
+      animation-timing-function: var(--ease);
+    }
+    10.17%,
+    11.86% {
+      transform: translateY(var(--touch));
+      animation-timing-function: var(--ease-stamp);
+    }
+    16.95%,
+    22.03% {
+      transform: translateY(var(--down));
+      animation-timing-function: var(--ease);
+    }
+    32.2%,
+    100% {
+      transform: none;
+    }
+  }
+
+  /* The handle turns a quarter as the plate goes down and back as it lifts:
+     the bar's scaleX through zero swings it from one iso axis to the other,
+     and each knob travels across with its end, staying round. */
+  .press-turn {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: press-turn 5900ms linear both;
+  }
+  @keyframes press-turn {
+    0%,
+    1.69% {
+      transform: none;
+      animation-timing-function: var(--ease);
+    }
+    16.95%,
+    22.03% {
+      transform: scaleX(-1);
+      animation-timing-function: var(--ease);
+    }
+    32.2%,
+    100% {
+      transform: none;
+    }
+  }
+  .press-knob {
+    animation: press-knob 5900ms linear both;
+  }
+  @keyframes press-knob {
+    0%,
+    1.69% {
+      transform: none;
+      animation-timing-function: var(--ease);
+    }
+    16.95%,
+    22.03% {
+      transform: translateX(var(--across));
+      animation-timing-function: var(--ease);
+    }
+    32.2%,
+    100% {
+      transform: none;
+    }
+  }
+
+  /* The file: made under the plate, slid round the corner, lifted in front
+     of the stack, carried over it and set down askew. Until the plate hides
+     it, it waits unseen on the bed. */
+  .press-mover {
+    --cast-stamp-delay: 1400ms;
+    transform-box: fill-box;
+    transform-origin: center;
+    transform: translate(4px, -2px) rotate(-8deg);
+    animation: press-mover 5900ms linear both;
+  }
+  @keyframes press-mover {
+    0%,
+    17.03% {
+      opacity: 0;
+      transform: translate(var(--bed-x), var(--bed-y));
+    }
+    17.12%,
+    32.2% {
+      opacity: 1;
+      transform: translate(var(--bed-x), var(--bed-y));
+      animation-timing-function: var(--ease);
+    }
+    35.93% {
+      transform: translate(var(--out-x), var(--out-y));
+      animation-timing-function: cubic-bezier(0.5, 0, 0.6, 1);
+    }
+    44.07% {
+      transform: translate(var(--corner-x), var(--corner-y));
+      animation-timing-function: cubic-bezier(0.4, 0, 0.4, 1);
+    }
+    51.19% {
+      transform: translate(var(--near-x), var(--near-y));
+      animation-timing-function: var(--ease);
+    }
+    55.59% {
+      transform: translate(var(--lift-x), var(--lift-y));
+      animation-timing-function: var(--ease);
+    }
+    60% {
+      transform: translate(var(--over-x), var(--over-y)) rotate(-2deg);
+      animation-timing-function: var(--ease-stamp);
+    }
+    63.39%,
+    100% {
+      opacity: 1;
+      transform: translate(4px, -2px) rotate(-8deg);
+    }
+  }
+
+  /* The file it lands on: askew until then, knocked straight. */
+  .press-prev {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: press-prev 5900ms linear both;
+  }
+  @keyframes press-prev {
+    0%,
+    62.71% {
+      transform: translate(4px, -2px) rotate(-8deg);
+      animation-timing-function: var(--ease);
+    }
+    66.44%,
+    100% {
+      transform: none;
+    }
+  }
+
+  /* The stack sinks one file into its socket under the new one. */
+  .press-sink {
+    transform: translateY(var(--sink));
+    animation: press-sink 5900ms linear both;
+  }
+  @keyframes press-sink {
+    0%,
+    62.71% {
+      transform: none;
+      animation-timing-function: var(--ease);
+    }
+    68.81%,
+    100% {
+      transform: translateY(var(--sink));
+    }
+  }
+  .press-socket {
+    fill: var(--field);
+    stroke: var(--ink);
+    stroke-width: 1.75;
+  }
+</style>

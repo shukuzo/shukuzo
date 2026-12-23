@@ -1,0 +1,190 @@
+---
+// Every shared primitive, for review at /preview/kit. Figures are placeholders:
+// no number here is a measurement.
+import Mark from '../../components/Mark.astro';
+import IsoBox from '../../components/IsoBox.astro';
+import Stats from '../../components/Stats.astro';
+import Compare from '../../components/Compare.astro';
+import Terminal from '../../components/Terminal.astro';
+import { start, running, query } from '../../commands';
+import Reference from '../../components/illustrations/Reference.astro';
+import { planeMatrix } from '../../lib/iso';
+
+const u = 56;
+const tones = ['solid', 'hatch', 'open', 'ghost'] as const;
+const patterns = ['hatch', 'hatch-dense', 'lattice', 'dots'];
+---
+
+<div class="kit wrap">
+  <section id="type" class="block">
+    <p class="caps">Type</p>
+    <h1 class="hero">Your whole Subtensor chain, made small and searchable.</h1>
+    <h3>A heading in Yuma Sans Display</h3>
+    <p class="body">
+      Shukuzo runs the chain like any full node, then compacts its history into history files. Point the tools you
+      already use at it over standard RPC, or ask it in SQL: the indexer you were about to write is a query.
+    </p>
+    <p class="mono">SELECT block, encode(hash, 'hex') FROM blocks ORDER BY block DESC LIMIT 5</p>
+    <p class="caps">Capital label for data</p>
+    <div class="row">
+      <a class="button" href="#start">Start a node</a>
+      <a class="button quiet" href="#type">Read the SQL guide</a>
+      <span class="chip quiet">Substrate</span>
+      <span class="chip">Shukuzo</span>
+    </div>
+  </section>
+
+  <section id="marks" class="block">
+    <p class="caps">Mark: the gate</p>
+    <div class="row marks">
+      <Mark size={200} />
+      <Mark size={96} />
+      <Mark size={48} />
+      <Mark size={32} />
+      <Mark size={24} />
+      <Mark size={16} />
+    </div>
+  </section>
+
+  <section id="tones" class="block">
+    <p class="caps">Tones, patterns and isometric boxes</p>
+    <svg class="ill" viewBox="0 0 640 150" width="640" height="150" role="img" aria-label="The four tones">
+      {
+        tones.map((tone, i) => (
+          <g transform={`translate(${i * 160 + 10} 10)`}>
+            <rect class={`t-${tone}`} width="100" height="100" />
+            <text class="lab" y="132">
+              t-{tone}
+            </text>
+          </g>
+        ))
+      }
+    </svg>
+    <svg class="ill" viewBox="0 0 640 150" width="640" height="150" role="img" aria-label="The four patterns">
+      {
+        patterns.map((name, i) => (
+          <g transform={`translate(${i * 160 + 10} 10)`}>
+            <rect width="100" height="100" style={`fill: url(#${name})`} class="line-thin" />
+            <text class="lab lab-soft" y="132">
+              #{name}
+            </text>
+          </g>
+        ))
+      }
+    </svg>
+    <svg
+      class="ill"
+      viewBox="0 0 760 230"
+      width="760"
+      height="230"
+      role="img"
+      aria-label="Three boxes in each tone set, and a box with a word on each face"
+    >
+      <g transform="translate(70 80)">
+        <IsoBox x={0} y={0} z={0} w={1} d={1} h={1} u={u} />
+        <text class="lab" x="0" y="130" text-anchor="middle">solid, hatch, open</text>
+      </g>
+      <g transform="translate(250 80)">
+        <IsoBox x={0} y={0} z={0} w={1} d={1} h={1} u={u} top="open" left="open" right="open" />
+        <text class="lab" x="0" y="130" text-anchor="middle">open</text>
+      </g>
+      <g transform="translate(430 80)">
+        <IsoBox x={0} y={0} z={0} w={1} d={1} h={1} u={u} top="ghost" left="ghost" right="ghost" />
+        <text class="lab" x="0" y="130" text-anchor="middle">ghost</text>
+      </g>
+      <g transform="translate(640 60)">
+        <IsoBox x={0} y={0} z={0} w={1.6} d={1.6} h={1} u={u} top="open" left="open" right="open" />
+        <text class="lab lab-caps" transform={planeMatrix('top', [0, 0, 1], u)} x={u * 0.8} y={u * 0.8 + 4} text-anchor="middle">Top</text>
+        <text class="lab lab-caps" transform={planeMatrix('left', [0, 1.6, 1], u)} x={u * 0.8} y={u / 2 + 4} text-anchor="middle">Left</text>
+        <text class="lab lab-caps" transform={planeMatrix('right', [1.6, 1.6, 1], u)} x={u * 0.8} y={u / 2 + 4} text-anchor="middle">Right</text>
+        <text class="lab" x="0" y="150" text-anchor="middle">planeMatrix</text>
+      </g>
+    </svg>
+    <svg class="ill" viewBox="0 0 900 210" width="900" height="210" role="img" aria-label="Label and chart classes">
+      <g transform="translate(10 30)">
+        <text class="lab" y="0">.lab: a label</text>
+        <text class="lab lab-strong" y="28">.lab-strong</text>
+        <text class="lab lab-soft" y="56">.lab-soft</text>
+        <text class="lab lab-caps" y="84">.lab-caps</text>
+        <text class="lab lab-display" y="124" style="font-size: 28px">Display</text>
+      </g>
+      <g transform="translate(230 30)">
+        <rect class="t-solid" width="150" height="44" />
+        <text class="lab lab-caps on-solid" x="16" y="27">.on-solid</text>
+        <path class="leader" d="M75 44V96H170"></path>
+        <circle class="leader-dot" cx="75" cy="44" r="2.5"></circle>
+        <text class="lab" x="178" y="100">.leader, .leader-dot</text>
+        <path class="line" d="M0 140H150"></path>
+        <path class="line-thin" d="M0 152H150"></path>
+        <path class="line-soft" d="M0 164H150"></path>
+        <text class="lab lab-soft" x="166" y="156">.line .line-thin .line-soft</text>
+      </g>
+      <g transform="translate(680 20)">
+        <path class="axis" d="M0 0V150H190"></path>
+        <rect class="series-solid" x="24" y="40" width="44" height="110"></rect>
+        <rect class="series-open" x="96" y="90" width="44" height="60"></rect>
+        <circle class="mark-point" cx="168" cy="30" r="5"></circle>
+        <text class="lab lab-caps lab-soft" x="0" y="180">.axis .series-* .mark-point</text>
+      </g>
+    </svg>
+  </section>
+
+  <section id="components" class="block">
+    <Reference />
+
+    <Stats
+      items={[
+        { value: '0', unit: 'GiB', label: 'Store size', note: 'Placeholder' },
+        { value: '0', unit: 'ms', label: 'Read at any block', note: 'Placeholder' },
+        { value: '-', label: 'Blocks executed' },
+      ]}
+    />
+
+    <Compare
+      rows={[
+        { label: 'Store size for the whole chain', shukuzo: '-', other: '-' },
+        { label: 'Read a storage entry at an old block', shukuzo: '-', other: '-' },
+      ]}
+    />
+
+    <Terminal commands={start} />
+    <Terminal printed={running} />
+    <Terminal commands={query} />
+  </section>
+</div>
+
+<style>
+  .kit {
+    padding-block: 3rem 2rem;
+  }
+
+  .block {
+    display: grid;
+    gap: 1.75rem;
+    padding-block: 3rem;
+  }
+
+  .body {
+    max-width: 38rem;
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem 1.5rem;
+  }
+
+  .marks {
+    align-items: end;
+    gap: 2rem;
+  }
+
+  .ill {
+    margin-inline: 0;
+  }
+
+  #components {
+    gap: 6rem;
+  }
+</style>

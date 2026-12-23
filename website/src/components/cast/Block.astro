@@ -1,0 +1,143 @@
+---
+// Block: a block of the chain. A stout cube (a little wider than tall) in true
+// isometric, inked by hand, with two pixel eyes on one side face, drawn in that
+// face's perspective. Eyes only. Its markup is small: it appears by the hundred.
+//
+// Props:
+//   x, y      screen point of the block's foot, the centre of its footprint
+//             (project([cx, cy, 0], u) of the world square it stands on); default 0, 0
+//   size      screen width in px, corner to corner; default 56. The block is
+//             1 × 1 × 0.85 world units with u = size / √3, so it stands
+//             0.85·u + u px tall from its lowest corner, and the next block in a
+//             stack has its foot 0.85·u px higher (see blockUnit in cast.ts).
+//   tone      'open' (outlined, as the chain delivers it; default), 'solid'
+//             (cream: executed and kept by Shukuzo), 'ghost' (absent or pruned:
+//             soft dashed, no eyes)
+//   mood      'awake' (upright pixels; default), 'asleep' (stepped lids), 'happy' (raised
+//             lids), 'wide' (larger squares), 'none'
+//   look      'ahead' (default), 'left', 'right', 'up': where the eyes glance
+//   face      'right' (the down-right face, the way +x runs; default) or 'left'
+//   blink     blinks now and then, out of step with its neighbours (awake or
+//             wide only); default false
+//   hop       the body hops once (or --cast-hop-count times); default false.
+//             Timing through --cast-hop-time, --cast-hop-delay on the block.
+//   pose      a CSS transform for the body at rest, about its foot, for a
+//             still drawing: 'scale(1.1, 0.86)' crouches, 'translateY(-55%)
+//             scale(0.95, 1.06)' is the top of a hop (see cast-hop in cast.css)
+//   seed      the wobble and the blink timing; default taken from x, y and size
+//   class     on the outer group; other attributes pass through to it too, so
+//             the illustration's scoped styles reach it
+//   style     added after the position, for the illustration's own custom properties
+//
+// In a row along +x (down-right) the next block covers the face toward it, so
+// put the eyes on the left face; in a row along +y (down-left), on the right.
+//
+// Structure: <g class="cast-block cast-{tone}" style="translate: x y"> moves;
+// inside it <g class="cast-body"> hops and squashes about the foot of its
+// silhouette, and holds <g class="cast-eyes">, which blinks. Animate the outer
+// group's transform to move the block; the translate it is placed by composes
+// with it. To reach the body from a scoped style use :global(.cast-body).
+// Two plain groups belong to the page's responses (feel.css), and drawings
+// leave them alone: <g class="cast-poke"> just inside the body, around all of
+// it, and <g class="cast-look"> around awake or wide dots inside .cast-eyes.
+import '../../styles/cast.css';
+import { handBox, seedOf } from '../../lib/hand';
+import { planeMatrix } from '../../lib/iso';
+import { BLOCK_HEIGHT, blockUnit, castStroke, lidStep } from './cast';
+
+type Tone = 'open' | 'solid' | 'ghost';
+type Mood = 'awake' | 'asleep' | 'happy' | 'wide' | 'none';
+type Look = 'ahead' | 'left' | 'right' | 'up';
+interface Props {
+  x?: number;
+  y?: number;
+  size?: number;
+  tone?: Tone;
+  mood?: Mood;
+  look?: Look;
+  face?: 'left' | 'right';
+  blink?: boolean;
+  hop?: boolean;
+  pose?: string;
+  seed?: number;
+  class?: string;
+  style?: string;
+}
+const {
+  x = 0,
+  y = 0,
+  size = 56,
+  tone = 'open',
+  mood = 'awake',
+  look = 'ahead',
+  face = 'right',
+  blink = false,
+  hop = false,
+  pose,
+  seed: given,
+  class: className,
+  style: extra,
+  ...rest
+} = Astro.props;
+
+const h = BLOCK_HEIGHT;
+const seed = given ?? seedOf(x, y, size);
+const u = blockUnit(size);
+const sw = castStroke(size);
+const box = handBox(-0.5, -0.5, 0, 1, 1, h, u, { seed });
+
+// The eyes are drawn flat, in a frame laid on the face: art x runs along the
+// face (to the screen's right on either face), art y down it. An eye is a
+// pixel there, a sharp rectangle 1 : 1.6 (a square when wide), which the
+// face's slant lays on the face: the one drawn thing no hand wobbles.
+const r = Math.max(1.8, u * 0.085);
+const glance = { ahead: [0, 0], left: [-0.11 * u, 0], right: [0.11 * u, 0], up: [0, -0.13 * h * u] }[look];
+const eyeY = 0.5 * h * u + glance[1];
+const eyes = [0.32, 0.68].map((f) => [f * u + glance[0], eyeY] as const);
+const plane = face === 'right' ? planeMatrix('right', [0.5, 0.5, h], u) : planeMatrix('left', [-0.5, 0.5, h], u);
+const n = (v: number) => Math.round(v * 10) / 10;
+// A closed eye is pixels too: a lid of three runs lying on the face, its
+// middle one stroke lower (asleep) or higher (happy). Happy eyes are set
+// a little wider apart, so two of them never touch, even on a small block
+// whose eyes keep their least size.
+const lidWidth = mood === 'happy' ? n(Math.max(1.7, sw * 0.75)) : n(Math.max(1.6, sw * 0.7));
+const apart = Math.max(0.2 * u, 2.4 * r);
+const smile = [-apart, apart].map((d) => [0.5 * u + d + glance[0], eyeY] as const);
+const lids =
+  mood === 'asleep'
+    ? eyes.map(([ex, ey]) => lidStep(plane, ex, ey, Math.min(r * 1.5, 0.15 * u), lidWidth)).join('')
+    : mood === 'happy'
+      ? smile.map(([ex, ey]) => lidStep(plane, ex, ey, r * 1.5, -lidWidth)).join('')
+      : '';
+
+const showEyes = tone !== 'ghost' && mood !== 'none';
+const blinks = blink && showEyes && (mood === 'awake' || mood === 'wide');
+// Periods divide 12,000 ms, so a scene that loops every 12 s replays cleanly.
+const period = [4000, 6000, 3000][seed % 3];
+const delay = -((seed >>> 4) % period);
+const style = `translate:${n(x)}px ${n(y)}px` + (blinks ? `;--cast-blink-period:${period}ms;--cast-blink-delay:${delay}ms` : '');
+---
+
+<g class:list={['cast-block', `cast-${tone}`, blinks && 'cast-blinks', className]} style={style + (extra ? `;${extra}` : '')} {...rest}>
+  <g class:list={['cast-body', hop && 'cast-hop']} stroke-width={sw} style={pose ? `transform:${pose}` : undefined}>
+  <g class="cast-poke">
+    <path class="cast-skin" d={box.outline}></path>
+    <path class="cast-edge" d={box.inner}></path>
+    {
+      showEyes && (
+        <g transform={plane}>
+          <g class="cast-eyes">
+            {(mood === 'awake' || mood === 'wide') && (
+              <g class="cast-look">
+                {mood === 'awake' && eyes.map(([ex, ey]) => <rect class="cast-eye" x={n(ex - r)} y={n(ey - r * 1.6)} width={n(2 * r)} height={n(3.2 * r)} />)}
+                {mood === 'wide' && eyes.map(([ex, ey]) => <rect class="cast-eye" x={n(ex - r * 1.45)} y={n(ey - r * 1.45)} width={n(2.9 * r)} height={n(2.9 * r)} />)}
+              </g>
+            )}
+          </g>
+        </g>
+      )
+    }
+    {showEyes && lids && <path class="cast-lid" stroke-width={lidWidth} d={lids} />}
+  </g>
+  </g>
+</g>

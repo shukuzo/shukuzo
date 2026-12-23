@@ -152,28 +152,20 @@ fn node_starts_and_stops() {
             binary::rpc(&rpc_address, "chain_getBlockHash", serde_json::json!([0]), wait::ANSWER,),
             genesis.as_str()
         );
-        let document = include_str!("../../../../../docs/OPERATING.md");
-        let section = document.split("\n## Pin a finalized block\n").nth(1).unwrap();
-        let request: serde_json::Value =
-            serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
-                .unwrap();
+        let rpc_doc = include_str!("../../../../../website/src/content/docs/json-rpc.md");
+        assert!(rpc_doc.contains("`chain_getFinalizedHead`"));
+        assert!(rpc_doc.contains("`state_call`"));
         let finalized = binary::rpc(
             &rpc_address,
-            request["method"].as_str().unwrap(),
-            request["params"].clone(),
+            "chain_getFinalizedHead",
+            serde_json::json!([]),
             wait::ANSWER,
         );
         assert_eq!(finalized, genesis.as_str());
-        let section = document.split("\n## Call a runtime API\n").nth(1).unwrap();
-        let mut request: serde_json::Value =
-            serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
-                .unwrap();
-        assert_eq!(request["params"][2], "BLOCK_HASH");
-        request["params"][2] = finalized;
         let result = binary::rpc(
             &rpc_address,
-            request["method"].as_str().unwrap(),
-            request["params"].clone(),
+            "state_call",
+            serde_json::json!(["Core_version", "0x", finalized]),
             // reason: after restart, listeners can announce before this call compiles the runtime.
             wait::START,
         );
@@ -182,55 +174,31 @@ fn node_starts_and_stops() {
         let version: sp_version::RuntimeVersion =
             parity_scale_codec::DecodeAll::decode_all(&mut &bytes[..]).unwrap();
         assert_eq!(version.spec_version, 447);
-        let document = include_str!("../../../../../docs/QUERYING.md");
-        let command = document
-            .split("\n## Call the runtime\n")
-            .nth(1)
-            .unwrap()
-            .split("```sh\n")
-            .nth(1)
-            .unwrap()
-            .split("\n```")
-            .next()
-            .unwrap()
-            .replace("\\\n", " ");
-        let (arguments, sql) = command.split_once('"').unwrap();
-        let sql = sql.strip_suffix('"').unwrap().replace("8870703", "0");
-        let mut arguments: Vec<_> = arguments
-            .split_whitespace()
-            .skip(1)
-            .map(|argument| match argument {
-                "http://127.0.0.1:8815" => flight.as_str(),
-                other => other,
-            })
-            .collect();
-        arguments.push(&sql);
-        let output = binary::run(&arguments);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-            serde_json::json!([{"spec": 447}])
-        );
-        // reason: the guide's first line asks the node at the default Flight SQL address; this
-        // node listens on an ephemeral port.
-        let example = document
-            .split("\n## Connect\n")
-            .nth(1)
-            .unwrap()
+        let functions_doc = include_str!("../../../../../website/src/content/docs/functions.md");
+        let sql = functions_doc
             .lines()
-            .find(|line| line.starts_with("shukuzo query \""))
-            .unwrap();
-        let sql = example
-            .strip_prefix("shukuzo query \"")
-            .unwrap()
-            .strip_suffix('"')
+            .find(|line| line.starts_with("SELECT Core.version("))
             .unwrap()
             .replace("8870703", "0");
         let output =
             binary::run(&["query", "--connect", flight.as_str(), "--format", "json", &sql]);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-            serde_json::json!([{"blocks": 1}])
+            serde_json::json!([{"spec": 447}])
         );
+        let sql_doc = include_str!("../../../../../website/src/content/docs/sql.md");
+        let example = sql_doc
+            .split("\n## Connect to a running node\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("shukuzo query \""))
+            .unwrap();
+        let sql = example.strip_prefix("shukuzo query \"").unwrap().strip_suffix('"').unwrap();
+        let output = binary::run(&["query", "--connect", flight.as_str(), "--format", "json", sql]);
+        let rows = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["block"], 0);
         if start == "first" {
             forms_print_one_text(&flight, &genesis);
         }
@@ -370,11 +338,9 @@ fn status(rpc: &str, prometheus: &str) {
         exposition.len(),
         exposition.lines().filter(|line| line.starts_with("# TYPE ")).count()
     );
-    let (_, table) = include_str!("../../../../../docs/OPERATING.md")
-        .split_once("Shukuzo also exposes these metrics:\n\n")
-        .unwrap();
+    let metrics_doc = include_str!("../../../../../website/src/content/docs/metrics.md");
     let mut documented = BTreeSet::new();
-    for row in table.lines().skip(2).take_while(|row| !row.is_empty()) {
+    for row in metrics_doc.lines().filter(|row| row.starts_with("| `shukuzo_")) {
         let mut cells = row.split('|').skip(1);
         let (names, kind) = (cells.next().unwrap(), cells.next().unwrap().trim());
         for name in names.split('`').skip(1).step_by(2) {

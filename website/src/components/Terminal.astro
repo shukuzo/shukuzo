@@ -1,0 +1,230 @@
+---
+// A panel of commands, or of what the node prints.
+// Props:
+//   commands?: { name?: string; lines: string[] }[]
+//     what you type; a command's later lines continue its first. Commands
+//     with a name are numbered steps (1, 2, 3) under that name, and a command
+//     without one belongs to the step before it. The panel sets a soft "$ "
+//     before each command, which is not copied. Each step has a Copy control
+//     that copies its commands as written, including line continuations.
+//   printed?: string[]  a ten-character label and two spaces, or a plain line
+//   copy?: boolean      the Copy controls; default true. A panel that shows
+//                       what happened, not what to run, sets it false.
+//   class?: string
+// The panel is flat: a cream ground with the field's colour as its ink.
+// Long lines wrap: a command between its arguments (a flag kept with its
+// value, a closing backslash with the word before it) and under its first
+// character; a printed line between words.
+interface Props {
+  commands?: { name?: string; lines: string[] }[];
+  printed?: string[];
+  copy?: boolean;
+  class?: string;
+}
+const { commands = [], printed = [], copy = true, class: className } = Astro.props;
+
+// [leading spaces, run, gap, run, …]: the runs at the odd places.
+const args = (line: string) => {
+  const [lead] = line.match(/^ */)!;
+  const runs: string[] = [];
+  for (const word of line.trim().split(/ +/)) {
+    const last = runs.at(-1);
+    const flag = last !== undefined && /^-\S*$/.test(last) && !word.startsWith('-');
+    if (last !== undefined && (flag || word === '\\')) runs[runs.length - 1] = `${last} ${word}`;
+    else runs.push(word);
+  }
+  return [lead, ...runs.flatMap((run, i) => (i ? [' ', run] : [run]))];
+};
+// The commands in steps: a named command opens one, the rest join it.
+const steps: { name?: string; commands: string[][] }[] = [];
+for (const { name, lines } of commands) {
+  if (name || !steps.length) steps.push({ name, commands: [lines] });
+  else steps.at(-1)!.commands.push(lines);
+}
+---
+
+<div class:list={['terminal', className]}>
+  <div class="lines">
+    {
+      steps.map(({ name, commands }) => (
+        <div class="command" data-copy={commands.flat().join('\n')}>
+          {name ? (
+            <p class="step">
+              {name}
+              {copy && <button class="copy" type="button">Copy</button>}
+            </p>
+          ) : (
+            copy && <button class="copy alone" type="button">Copy</button>
+          )}
+          {commands.flatMap((lines) => lines.map((line, i) => (
+            <p class:list={['typed', { more: i > 0 }]}>
+              {args(line).map((run, j) => (j % 2 ? <span class="word">{run}</span> : run))}
+            </p>
+          )))}
+        </div>
+      ))
+    }
+    {
+      printed.map((line) => (
+        <p class:list={['printed', { labelled: line.startsWith('  ', 10) }]}>
+          {line.split(/(\S+)/).map((run, j) => (j % 2 ? <span class="word">{run}</span> : run))}
+        </p>
+      ))
+    }
+  </div>
+</div>
+
+<script>
+  // A step's Copy control copies its commands and says so for a second.
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.terminal .copy')) {
+    const box = button.closest<HTMLElement>('.command')!;
+    let reset = 0;
+    button.addEventListener('click', () => {
+      navigator.clipboard?.writeText(box.dataset.copy!).then(
+        () => {
+          button.textContent = 'Copied';
+          button.dataset.done = '';
+          clearTimeout(reset);
+          reset = window.setTimeout(() => {
+            button.textContent = 'Copy';
+            delete button.dataset.done;
+          }, 1000);
+        },
+        () => {},
+      );
+    });
+  }
+</script>
+
+<style>
+  .terminal {
+    --soft: var(--solid-soft);
+    min-width: 0;
+    --step: var(--step-panel);
+    padding: clamp(1rem, 2vw, 1.375rem) clamp(1rem, 2vw, 1.5rem);
+    background: var(--ink);
+    clip-path: var(--cut);
+    color: var(--field);
+  }
+
+  .lines {
+    counter-reset: step;
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    letter-spacing: 0.03em;
+    line-height: 1.6;
+    /* One character cell of the mono face, with its tracking. */
+    --cell: calc(1ch + 0.03em);
+  }
+  @media (max-width: 30rem) {
+    .lines {
+      font-size: var(--size-small);
+    }
+  }
+
+  .typed,
+  .printed {
+    display: block;
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* A command wraps under its first character, past the "$ ". */
+  .typed {
+    padding-left: calc(2 * var(--cell));
+    text-indent: calc(-2 * var(--cell));
+    font-weight: 600;
+  }
+  .typed::before {
+    content: '$ ';
+    color: var(--soft);
+    font-weight: 400;
+    user-select: none;
+  }
+  .typed.more::before {
+    content: none;
+  }
+  .labelled {
+    padding-left: calc(10 * var(--cell));
+    text-indent: calc(-10 * var(--cell));
+    text-wrap: wrap;
+  }
+  .word {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: top;
+    text-indent: 0;
+  }
+
+  .step {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin: 0 0 0.375rem;
+    color: var(--soft);
+    font-family: var(--text);
+    font-size: var(--size-body);
+    font-weight: 500;
+    letter-spacing: 0;
+    counter-increment: step;
+  }
+  .step::before {
+    content: counter(step);
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 1.5rem;
+    height: 1.5rem;
+    --step: var(--step-mark);
+    background: var(--field);
+    clip-path: var(--cut);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    font-weight: 600;
+    line-height: 1;
+  }
+  /* A line of space above each later step. */
+  .command + .command {
+    margin-top: 1.6em;
+  }
+
+  /* Copy: quiet text at the end of the step's line, its target 44px tall
+     without making the line taller; a command without a step floats it at
+     the end of its first line. */
+  .copy {
+    min-width: 4.5rem;
+    min-height: 2.75rem;
+    margin: -0.625rem 0 -0.625rem auto;
+    padding: 0 0 0 0.5rem;
+    border: 0;
+    background: none;
+    color: var(--soft);
+    font-family: var(--text);
+    font-size: var(--size-body);
+    font-weight: 600;
+    letter-spacing: 0;
+    text-align: right;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .copy:hover,
+  .copy[data-done] {
+    color: var(--field);
+  }
+  .copy:focus-visible {
+    outline: 2px solid var(--field);
+    outline-offset: -2px;
+  }
+  .copy.alone {
+    float: right;
+    min-height: 0;
+    height: 1.6em;
+    margin: 0 0 0 0.75rem;
+  }
+  :global(html:not(.js)) .copy {
+    display: none;
+  }
+</style>

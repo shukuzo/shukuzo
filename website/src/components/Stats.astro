@@ -1,0 +1,171 @@
+---
+// A row of up to four figures.
+// Props:
+//   items: { name?: string; value: string; unit?: string; label: string; note?: string }[]
+//     name   the attribute the figure shows, over it ('Small')
+//     value  the figure, grouped in thousands ('9,285,380')
+//     unit   set a little smaller after the value ('GiB', 's')
+//     label  what it counts; may hold `code` in backticks
+//     note   the figure it is compared with, small and soft
+//   inline?: boolean  the label and note beside the value, not under it
+//   class?: string
+// Slots: art-1 … art-4, a small drawing beside each figure.
+import Inline from './Inline.astro';
+
+interface Props {
+  items: { name?: string; value: string; unit?: string; label: string; note?: string }[];
+  inline?: boolean;
+  class?: string;
+}
+const { items, inline = false, class: className } = Astro.props;
+const art = await Promise.all(
+  items.map((_, i) => (Astro.slots.has(`art-${i + 1}`) ? Astro.slots.render(`art-${i + 1}`) : null)),
+);
+---
+
+<dl class:list={['stats', { inline }, className]} style={`--count: ${items.length}`}>
+  {
+    items.map((item, i) => (
+      <div class:list={['stat', { 'has-art': art[i] }]}>
+        {art[i] && <div class="art" set:html={art[i]} />}
+        {item.name && <dt class="name attribute">{item.name}</dt>}
+        <dt class="label">
+          <Inline text={item.label} />
+        </dt>
+        <dd class="value">
+          {item.value}
+          {item.unit && <span class="unit">{` ${item.unit}`}</span>}
+        </dd>
+        {item.note && <dd class="note">{item.note}</dd>}
+      </div>
+    ))
+  }
+</dl>
+
+<style>
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(var(--count), minmax(0, 1fr));
+    gap: 1.5rem clamp(1.5rem, 3vw, 3rem);
+    margin: 0;
+  }
+
+  /* Value, then its label under it; a drawing at the value's left. */
+  .stat {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'value' 'label' 'note';
+    align-content: start;
+    row-gap: 0.25rem;
+  }
+  .stat.has-art {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: 'art value' 'label label' 'note note';
+    column-gap: 0.875rem;
+    align-items: center;
+  }
+  /* Inline: the label and note beside the value. */
+  .inline .stat {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: 'value label' 'value note';
+    column-gap: 0.875rem;
+    align-items: center;
+  }
+  .inline .label {
+    align-self: end;
+  }
+  /* A named figure: its attribute across the top. */
+  .stat:has(> .name) {
+    grid-template-areas: 'name' 'value' 'label' 'note';
+  }
+  .inline .stat:has(> .name) {
+    grid-template-areas: 'name name' 'value label' 'value note';
+  }
+  .name {
+    grid-area: name;
+    margin: 0 0 0.5rem;
+  }
+  .inline .note {
+    align-self: start;
+  }
+
+  dd {
+    margin: 0;
+  }
+
+  .art {
+    grid-area: art;
+  }
+  .art > :global(.spot) {
+    width: 56px !important;
+  }
+
+  .value {
+    grid-area: value;
+    font-family: var(--display);
+    font-size: var(--size-heading);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.03em;
+    /* A length, so the unit inherits the number's line box and selects
+       as one band with it. */
+    line-height: 1.15em;
+    white-space: nowrap;
+  }
+  @media (min-resolution: 2dppx) {
+    .value {
+      font-variation-settings: 'GRAD' 0;
+    }
+  }
+
+  .value {
+    color: var(--ink);
+  }
+
+  .unit {
+    font-size: var(--size-lede);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .label {
+    grid-area: label;
+    max-width: 22rem;
+    font-size: var(--size-body);
+    font-weight: 500;
+    line-height: 1.35;
+  }
+  .label code {
+    font-size: var(--size-small);
+  }
+
+  .note {
+    grid-area: note;
+    color: var(--text-soft);
+    font-family: var(--mono);
+    font-size: var(--size-small);
+    letter-spacing: 0.03em;
+    line-height: 1.35;
+  }
+
+  /* Tablets and phones held sideways: three figures in a row leave each
+     too narrow for its label beside it, so the label and note go under. */
+  @media (min-width: 40.0625rem) and (max-width: 63.99rem) {
+    .inline .stat,
+    .inline .stat:has(> .name) {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: 'name' 'value' 'label' 'note';
+      row-gap: 0.25rem;
+    }
+    .inline .label {
+      margin-top: 0.25rem;
+    }
+  }
+  /* Phones: the figures stack, each a compact row. */
+  @media (max-width: 40rem) {
+    .stats {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1rem;
+    }
+  }
+</style>

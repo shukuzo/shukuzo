@@ -1,0 +1,1005 @@
+/* The documentation: its columns, its navigation and its text as the
+   Markdown renders it (src/lib/docs-markdown.mjs marks the code, headings,
+   callouts and tables). Flat and borderless: tints, solids and hairlines in
+   the theme's ink, as on the home page. */
+
+:root {
+  --docs-columns: 15rem minmax(0, 40rem) 13rem;
+  --docs-gap: clamp(2rem, 4.5vw, 5rem);
+  /* The narrow screens' bar under the masthead. */
+  --docs-bar: 3.25rem;
+  /* Flat tints of the ink: code and notes, controls on them, the search
+     results' sheet. */
+  --tint: color-mix(in srgb, var(--ink) 6%, var(--field));
+  --tint-strong: color-mix(in srgb, var(--ink) 13%, var(--field));
+  --tint-panel: color-mix(in srgb, var(--ink) 5%, var(--field));
+  /* Hairlines: under a table's head, and between its rows. */
+  --rule: color-mix(in srgb, var(--ink) 60%, var(--field));
+  --rule-faint: color-mix(in srgb, var(--ink) 18%, var(--field));
+}
+
+/* The navigation sheet holds the page still behind it. */
+html:has(.docs-nav:popover-open) {
+  overflow: hidden;
+}
+
+kbd {
+  display: inline-block;
+  --step: var(--step-mark);
+  padding: 0.1em 0.4em;
+  background: var(--tint-strong);
+  clip-path: var(--cut);
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+}
+
+/* ---- Columns ---------------------------------------------------------------- */
+
+.docs-main {
+  min-width: 0;
+  padding-top: 1.75rem;
+}
+
+/* ---- Navigation ------------------------------------------------------------- */
+
+/* Indented by the links' own padding, so names and links share a left
+   edge and the current page's chip is never cut by the scrolling column. */
+.nav-group-name {
+  margin: 0 0 0.25rem;
+  padding-left: 0.625rem;
+  color: var(--text-soft);
+  font-size: var(--size-body);
+  font-weight: 500;
+  line-height: 1.3;
+}
+.nav-group + .nav-group {
+  margin-top: 1.375rem;
+}
+.nav-groups ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* Each link a chip's width; the current page's chip is solid, as the
+   masthead marks its section. */
+.nav-groups a {
+  display: inline-block;
+  --step: 4px;
+  padding: 0.1875rem 0.625rem;
+  color: var(--text-ink);
+  clip-path: var(--cut);
+  font-size: var(--size-body);
+  font-weight: 450;
+  line-height: 1.35;
+  text-decoration: none;
+}
+.nav-groups a:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+}
+.nav-groups a[aria-current='page'] {
+  --select-ground: var(--field);
+  --select-ink: var(--ink);
+  background: var(--ink);
+  color: var(--field);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+/* ---- Narrow screens: the bar and the sheet ------------------------------------- */
+
+.docs-bar {
+  position: sticky;
+  top: 0;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+  min-height: var(--docs-bar);
+  margin-inline: calc(-1 * var(--gutter));
+  padding-inline: var(--gutter);
+  background: var(--field);
+}
+@media (min-width: 64rem) {
+  .docs-bar {
+    top: var(--bar);
+  }
+}
+/* A cut chip that takes the keyboard's focus is whole while it has it, so its
+   outline shows. */
+:is(.nav-groups a, .docs-bar .menu, .sheet-top .close):focus-visible {
+  clip-path: none;
+}
+
+/* Menu and Close are small solid chips, without a frame. */
+:is(.docs-bar .menu, .sheet-top .close) {
+  flex: none;
+  min-height: 2.75rem;
+  --step: 4px;
+  padding: 0.25em 0.75em;
+  border: 0;
+  background: var(--ink);
+  clip-path: var(--cut);
+  color: var(--field);
+  font-size: var(--size-body);
+}
+:is(.docs-bar .menu, .sheet-top .close):hover {
+  background: var(--text-ink);
+  color: var(--field);
+}
+.where {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4em;
+  min-width: 0;
+  font-size: var(--size-body);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.where :is(.where-group, .slash) {
+  flex: none;
+  color: var(--text-soft);
+}
+.where .page {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+.find {
+  flex: none;
+  margin-left: auto;
+  padding: 0.25rem 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-family: var(--text);
+  font-size: var(--size-body);
+  font-weight: 600;
+  cursor: pointer;
+}
+.find:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.2em;
+}
+html:not(.js) .find {
+  display: none;
+}
+/* From here the masthead holds the search field. */
+@media (min-width: 64rem) {
+  .find {
+    display: none;
+  }
+}
+@media (max-width: 40rem) {
+  .find {
+    min-height: 2.75rem;
+  }
+  .where .where-group,
+  .where .slash {
+    display: none;
+  }
+}
+
+@media (max-width: 68.74rem) {
+  .docs-nav {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0 var(--gutter) 3rem;
+    border: 0;
+    background: var(--field);
+    color: var(--text-ink);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  /* The search field and the Close button share the sheet's top row; the
+     results run the sheet's full width under them. */
+  .sheet-top {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding-block: 0.75rem;
+    background: var(--field);
+  }
+  .sheet-top .search input {
+    width: calc(100% - 6.25rem);
+    height: 2.75rem;
+    font-size: var(--size-body);
+  }
+  .sheet-top .close {
+    position: absolute;
+    top: 1rem;
+    right: 0;
+    width: 5.5rem;
+  }
+  .sheet-top .hint {
+    display: none;
+  }
+  html:not(.js) .sheet-top {
+    min-height: 4.25rem;
+  }
+  .nav-groups {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr));
+    gap: 1.75rem 2.5rem;
+    padding-top: 1rem;
+  }
+  .nav-group + .nav-group {
+    margin-top: 0;
+  }
+  .nav-groups a {
+    padding-block: 0.5rem;
+    font-size: var(--size-body);
+  }
+  /* While the search has results, they take the sheet. */
+  .docs-nav:has(.panel:not([hidden])) .nav-groups {
+    display: none;
+  }
+}
+
+/* ---- Wide screens: three columns ------------------------------------------------- */
+
+@media (min-width: 68.75rem) {
+  .docs {
+    display: grid;
+    grid-template-columns: var(--docs-columns);
+    justify-content: space-between;
+    align-items: start;
+    column-gap: var(--docs-gap);
+  }
+  .docs-nav {
+    grid-column: 1;
+  }
+  .docs-main {
+    grid-column: 2;
+    padding-top: 2.25rem;
+  }
+  .rail {
+    grid-column: 3;
+  }
+  .docs-bar,
+  .toc-here,
+  .sheet-top {
+    display: none;
+  }
+
+  /* The navigation and the rail stay in view under the masthead, and scroll
+     on their own when taller than the screen. The navigation is a popover
+     only on narrow screens; here it is a plain column. */
+  .docs-nav,
+  .rail {
+    position: sticky;
+    top: var(--bar);
+    max-height: calc(100dvh - var(--bar));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-block: 2.25rem 3rem;
+  }
+  /* Where a column hides more above or below, that edge fades to the
+     ground. */
+  :is(.docs-nav, .rail)[data-above] {
+    mask-image: linear-gradient(to bottom, transparent, #000 1.5rem);
+  }
+  :is(.docs-nav, .rail)[data-below] {
+    mask-image: linear-gradient(to top, transparent, #000 1.5rem);
+  }
+  :is(.docs-nav, .rail)[data-above][data-below] {
+    mask-image: linear-gradient(to bottom, transparent, #000 1.5rem calc(100% - 1.5rem), transparent);
+  }
+  .docs-nav {
+    display: block;
+    inset: var(--bar) auto auto;
+    width: auto;
+    height: auto;
+    margin: 0;
+    border: 0;
+    padding-inline: 0;
+    background: none;
+    color: inherit;
+  }
+}
+
+/* The rail is the wide screen's; a narrow one has "On this page" folded
+   under the page's heading. */
+@media (max-width: 68.74rem) {
+  .rail {
+    display: none;
+  }
+}
+
+/* On a phone the page's first sentence starts in the first third of the
+   screen. */
+@media (max-width: 40rem) {
+  .docs .docs-main {
+    padding-top: 0.75rem;
+  }
+  .docs-page .page-head .lede {
+    margin-top: 0.5rem;
+  }
+  .docs-page .toc-here {
+    margin-top: 0.5rem;
+  }
+  .docs-page .toc-here + .prose {
+    margin-top: 0.5rem;
+  }
+}
+
+/* ---- The page's head ------------------------------------------------------------- */
+
+/* A page's drawing stands at the right of its heading; the heading and the
+   lede run around it, and on under it. */
+.page-head {
+  display: flow-root;
+}
+.page-spot {
+  float: right;
+  margin: -0.25rem 0 0.75rem clamp(1rem, 3vw, 2rem);
+}
+.page-head h1 {
+  font-size: var(--size-heading);
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+}
+.page-head .lede {
+  margin-top: 0.875rem;
+  color: var(--text-soft);
+  font-size: var(--size-lede);
+  line-height: 1.5;
+}
+@media (max-width: 40rem) {
+  .page-spot .spot {
+    width: 56px !important;
+  }
+}
+
+/* The page as Markdown: two quiet controls at the page's end, above the
+   pager. */
+.page-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.5rem;
+  margin-top: clamp(3.5rem, 6vw, 5rem);
+  font-size: var(--size-body);
+  line-height: 1.5;
+}
+.page-tools :is(button, a) {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-soft);
+  font: inherit;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+.page-tools :is(button, a):hover,
+.page-tools button[data-done] {
+  color: var(--text-ink);
+}
+.page-tools :is(button, a):focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+/* On a phone each control is a full finger's height. */
+@media (max-width: 40rem) {
+  .page-tools :is(button, a) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+  }
+}
+html:not(.js) .page-tools button {
+  display: none;
+}
+
+/* ---- On this page ----------------------------------------------------------------- */
+
+.toc,
+.toc ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.toc ul {
+  padding-left: 0.875rem;
+}
+.toc a {
+  display: block;
+  padding-block: 0.25rem;
+  color: var(--text-soft);
+  font-size: var(--size-body);
+  line-height: 1.4;
+  text-decoration: none;
+}
+.toc a:hover {
+  color: var(--text-ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+}
+.toc a[aria-current] {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+/* With the script, a section's third-level headings show only while it is
+   the one being read. */
+.js .rail .toc > li:not(.open) > ul {
+  display: none;
+}
+
+/* The navigation, the rail and the sheet scroll without a scrollbar. */
+:is(.docs-nav, .rail) {
+  scrollbar-width: none;
+}
+:is(.docs-nav, .rail)::-webkit-scrollbar {
+  display: none;
+}
+
+.rail-title {
+  margin: 0 0 0.375rem;
+  color: var(--text-soft);
+  font-size: var(--size-body);
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.toc-here {
+  margin-top: 1.25rem;
+}
+.toc-here summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  color: var(--text-ink);
+  font-size: var(--size-body);
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+.toc-here summary::-webkit-details-marker {
+  display: none;
+}
+.toc-here summary::before {
+  content: '+' / '';
+  width: 1ch;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+.toc-here[open] summary::before {
+  content: '\2212' / '';
+}
+.toc-here .toc {
+  padding: 0 0 0.5rem 1.25rem;
+}
+.toc-here .toc a {
+  font-size: var(--size-body);
+  padding-block: 0.375rem;
+}
+
+/* ---- The text --------------------------------------------------------------------- */
+
+.prose {
+  margin-top: 2.25rem;
+  font-size: var(--size-body);
+  line-height: 1.6;
+}
+.toc-here + .prose {
+  margin-top: 1.25rem;
+}
+.prose > * {
+  margin-block: 0;
+}
+.prose > * + * {
+  margin-top: 1.125rem;
+}
+
+/* Headings, and the "#" that links to each. */
+.prose .heading {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+.prose > .heading.h2 {
+  margin-top: 3rem;
+}
+.prose > .heading.h3 {
+  margin-top: 2.25rem;
+}
+.prose > .heading + * {
+  margin-top: 0.75rem;
+}
+.prose > .heading.h2 + .heading.h3 {
+  margin-top: 1.25rem;
+}
+.prose h2 {
+  font-size: var(--size-subheading);
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+}
+.prose h3 {
+  font-size: var(--size-lede);
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+.prose .anchor {
+  flex: none;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+}
+.prose .anchor::before {
+  content: '#';
+}
+.prose .anchor:hover {
+  color: var(--ink);
+}
+.prose .anchor {
+  opacity: 0;
+}
+.prose .heading:hover .anchor,
+.prose .anchor:focus-visible {
+  opacity: 1;
+}
+
+/* A section reached by a link stops clear of the bars above it. */
+.prose [id] {
+  scroll-margin-top: calc(var(--docs-bar) + 1.25rem);
+}
+@media (min-width: 64rem) {
+  .prose [id] {
+    scroll-margin-top: calc(var(--bar) + var(--docs-bar) + 1.25rem);
+  }
+}
+@media (min-width: 68.75rem) {
+  .prose [id] {
+    scroll-margin-top: calc(var(--bar) + 1.5rem);
+  }
+}
+
+/* Links: the site has one ink, so a link is told by its underline. */
+.prose a {
+  color: var(--ink);
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+.prose a:hover {
+  text-decoration-thickness: 1.5px;
+}
+.prose a code {
+  color: inherit;
+}
+/* In a heading, code keeps to the heading's size. */
+.prose .heading :is(h2, h3) code {
+  font-size: 0.875em;
+}
+
+/* Lists */
+.prose :is(ul, ol) {
+  padding-left: 1.375rem;
+}
+.prose li + li,
+.prose li > :is(ul, ol) {
+  margin-top: 0.375rem;
+}
+.prose li > p {
+  margin: 0;
+}
+.prose li > p + * {
+  margin-top: 0.5rem;
+}
+.prose ul {
+  list-style-type: square;
+}
+.prose ul > li::marker {
+  color: var(--ink);
+}
+.prose ol > li::marker {
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: var(--size-small);
+}
+
+.prose strong {
+  font-weight: 600;
+}
+
+/* Inline code: the running text's colour on a faint tint, so a sentence or
+   a table of flags stays one colour; in a link it takes the link's. A flag,
+   a name or a short path never breaks; a longer path breaks after a "/". */
+.prose :not(pre) > code {
+  padding: 0.1em 0.3em;
+  background: var(--tint);
+  color: var(--text-ink);
+  font-size: var(--size-small);
+  letter-spacing: 0.01em;
+  overflow-wrap: anywhere;
+}
+.prose code.nb,
+.prose code .nb {
+  white-space: nowrap;
+}
+@media (max-width: 26rem) {
+  .prose :is(li, p) code .nb {
+    white-space: normal;
+  }
+}
+/* A long word without a slash, such as a hash, breaks anywhere; it is set
+   as plain mono text, since a tint broken across lines reads as two. */
+.prose code.long {
+  padding: 0;
+  background: none;
+}
+
+/* Quotes: a note is a tinted block, a warning a solid one; any other quote
+   is set in quietly. */
+.prose blockquote {
+  padding-left: 1.25rem;
+  color: var(--text-soft);
+}
+.prose .callout {
+  --step: var(--step-panel);
+  padding: 1rem 1.25rem;
+  background: var(--tint);
+  color: var(--text-ink);
+  clip-path: var(--cut);
+}
+.prose .callout > * {
+  margin: 0;
+}
+.prose .callout > * + * {
+  margin-top: 0.75rem;
+}
+.prose .callout strong:first-child {
+  color: var(--ink);
+}
+.prose .callout.warning {
+  --select-ground: var(--field);
+  --select-ink: var(--ink);
+  background: var(--ink);
+  color: var(--field);
+}
+.prose .callout.warning :is(strong, a, code) {
+  color: var(--field);
+}
+.prose .callout.warning a {
+  text-decoration-line: underline;
+}
+.prose .callout.warning code {
+  background: color-mix(in srgb, var(--field) 16%, var(--ink));
+}
+
+/* ---- Code blocks ------------------------------------------------------------------- */
+
+.prose .code {
+  position: relative;
+}
+.prose .code pre {
+  --step: var(--step-panel);
+  padding: 0.9375rem 1.25rem;
+  background: var(--tint);
+  clip-path: var(--cut);
+  color: var(--text-ink);
+  font-size: var(--size-small);
+  letter-spacing: 0.02em;
+  line-height: 1.7;
+}
+.prose .code code {
+  font-size: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  white-space: pre;
+}
+/* Every line wraps between its words: each line is a block whose wrapped
+   lines hang under its first character, and each word holds together unless
+   it is longer than the line. */
+.prose .code .line {
+  display: block;
+  min-height: 1lh;
+  /* A deep indent hangs no further than 40% in, so a narrow column keeps
+     room for the words. */
+  --indent: min(calc(var(--hang, 2) * (1ch + 0.02em)), 40%);
+  padding-left: var(--indent);
+  text-indent: calc(var(--indent) * -1);
+  white-space: pre-wrap;
+}
+.prose .code .w {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-indent: 0;
+  vertical-align: top;
+}
+/* A command line's prompt is drawn, so it is never copied. */
+.prose .code[data-lang='sh'] .cmd::before {
+  content: '$ ';
+  color: var(--text-soft);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.prose .code :is(.comment, .bytes) {
+  color: var(--text-soft);
+}
+.prose .code b {
+  font-weight: 650;
+}
+/* What a program prints is quieter than what you type. */
+.prose .code[data-lang='text'] pre {
+  color: var(--text-soft);
+}
+/* A command and what it prints read as one. */
+.prose > .code[data-lang='sh'] + .code[data-lang='text'] {
+  margin-top: 0.375rem;
+}
+
+/* The copy control stands at the end of the first line, which wraps short
+   of it, so it covers nothing and shows at rest. */
+.prose .copy {
+  float: right;
+  min-width: 4.5rem;
+  height: calc(var(--size-small) * 1.7);
+  margin-left: 0.75rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-soft);
+  font-family: var(--text);
+  font-size: var(--size-body);
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: calc(var(--size-small) * 1.7);
+  text-align: right;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.prose .copy:hover,
+.prose .copy[data-done] {
+  color: var(--ink);
+}
+.prose .copy:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+html:not(.js) .prose .copy {
+  display: none;
+}
+
+/* ---- Drawings ---------------------------------------------------------------------- */
+
+/* A drawing fills the column, its height set by its viewBox, with a
+   section's space around it. Its strokes and text follow the theme through
+   currentColor and the classes below. */
+.prose .drawing {
+  margin: 3rem 0;
+  color: var(--text-ink);
+}
+.prose .drawing svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: hidden;
+}
+.prose .drawing .d-mono {
+  font-family: var(--mono);
+}
+.prose .drawing .d-sans {
+  font-family: var(--text);
+}
+.prose .drawing .d-display {
+  font-family: var(--display);
+}
+.prose .drawing .d-soft {
+  fill: var(--text-soft);
+  color: var(--text-soft);
+}
+.prose .drawing .d-fill-field {
+  fill: var(--field);
+}
+.prose .drawing .d-fill-ink {
+  fill: var(--text-ink);
+}
+
+/* ---- Tables ------------------------------------------------------------------------ */
+
+/* A table fits its column: columns size to what their cells hold, prose
+   wraps between words, and code breaks where it must, first at a slash, a
+   dot, an underscore or "::". */
+.prose .table {
+  container-type: inline-size;
+}
+.prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--size-body);
+  line-height: 1.5;
+}
+.prose :is(th, td) {
+  padding: 0.6875rem 1.5rem 0.6875rem 0;
+  text-align: left;
+  vertical-align: baseline;
+  overflow-wrap: break-word;
+}
+.prose :is(th, td):last-child {
+  padding-right: 0;
+}
+.prose :is(td, li, p) code {
+  overflow-wrap: anywhere;
+}
+.prose thead th {
+  padding-top: 0;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--rule);
+  color: var(--text-soft);
+  font-size: var(--size-body);
+  font-weight: 500;
+  line-height: 1.3;
+}
+.prose tbody tr + tr > * {
+  border-top: 1px solid var(--rule-faint);
+}
+.prose td {
+  color: var(--text-ink);
+}
+/* A flag holds together where its column can widen, and breaks after an
+   inner hyphen in a narrow table. */
+.prose .flag {
+  white-space: nowrap;
+}
+/* Chrome breaks at a <wbr> even where wrapping is off. */
+.prose .flag wbr {
+  display: none;
+}
+@container (max-width: 34rem) {
+  .prose .table .flag {
+    white-space: normal;
+  }
+  .prose .table .flag wbr {
+    display: inline;
+  }
+}
+/* A column of prose keeps a readable measure; code beside it breaks. */
+@container (min-width: 34rem) {
+  .prose .table:not(.wide) td.plain {
+    min-width: 9rem;
+  }
+}
+
+/* A row as a block: where three to five columns no longer fit, its first
+   cell is the title and each other cell is led by its column's name. */
+@container (max-width: 34rem) {
+  .prose .stacks :is(table, tbody, tr, td) {
+    display: block;
+  }
+  .prose .stacks thead {
+    display: none;
+  }
+  .prose .stacks tr {
+    padding-block: 0.875rem;
+  }
+  .prose .stacks tbody tr + tr {
+    border-top: 1px solid var(--rule-faint);
+  }
+  .prose .stacks tbody tr:first-child {
+    border-top: 1px solid var(--rule);
+  }
+  .prose .stacks td {
+    padding: 0;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .prose .stacks tbody tr + tr > * {
+    border-top: 0;
+  }
+  .prose .stacks td:first-child {
+    font-weight: 600;
+  }
+  .prose .stacks td + td {
+    margin-top: 0.375rem;
+  }
+  .prose .stacks td + td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-soft);
+    font-weight: 500;
+  }
+  .prose .stacks td:empty {
+    display: none;
+  }
+}
+
+/* A table of six or more columns, such as a query's result rows, sets each
+   row as a record: every value beside its column's name, as many pairs to
+   a line as the column holds. */
+.prose .wide :is(table, tbody, tr) {
+  display: block;
+}
+.prose .wide thead {
+  display: none;
+}
+.prose .wide tr {
+  display: grid;
+  --name: min(calc(var(--label) * 0.5em), 50%);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(var(--label) * 0.5em + 6rem)), 1fr));
+  gap: 0.25rem 1.5rem;
+  padding-block: 0.75rem;
+}
+.prose .wide tbody tr:first-child {
+  border-top: 1px solid var(--rule);
+}
+.prose .wide tbody tr + tr {
+  border-top: 1px solid var(--rule-faint);
+}
+.prose .wide td {
+  display: grid;
+  grid-template-columns: var(--name) minmax(0, 1fr);
+  gap: 1rem;
+  padding: 0;
+  border: 0;
+  overflow-wrap: anywhere;
+}
+.prose .wide td > * {
+  justify-self: start;
+}
+/* A null value, an empty cell, is left out of its record. */
+.prose .wide td:empty {
+  display: none;
+}
+.prose .wide td::before {
+  content: attr(data-label);
+  color: var(--text-soft);
+  font-weight: 500;
+}
+
+/* ---- Previous and next ------------------------------------------------------------- */
+
+.pager {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1.5rem;
+  margin-top: 1.5rem;
+}
+.pager a {
+  display: grid;
+  align-content: start;
+  gap: 0.25rem;
+  text-decoration: none;
+}
+.pager .next {
+  grid-column: 2;
+  justify-items: end;
+  text-align: right;
+}
+.pager .dir {
+  color: var(--text-soft);
+  font-size: var(--size-body);
+  line-height: 1.3;
+}
+.pager .title {
+  color: var(--ink);
+  font-family: var(--display);
+  font-size: var(--size-lede);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+}
+.pager a:hover .title {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.2em;
+}
+

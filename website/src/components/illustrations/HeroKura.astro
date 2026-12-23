@@ -1,0 +1,820 @@
+---
+// HeroKura: the hero drawing. Three lanes of raw hex step down toward a long
+// line of big awake blocks and turn into new blocks at its far end; the line
+// runs on to the storehouse's open door; three hop in, the
+// house gives one small satisfied squash, and a shutter low on its side wall
+// lifts to let out one small sealed file, which settles on a stack on the
+// tidy shelves beside it. At the right a read leaves a small table card,
+// stops beside a file and brings a value back; one cell of the card fills.
+// Two blocks sit stacked off the line; the newest block in view looks back.
+//
+// Geometry. The storehouse is a Kura facing left (door on the down-left gable
+// end). The hatch, the shelves and the files are placed in the house's own
+// frame [f, s, z] (house.ts): f from the door back, s from the near side wall
+// across, z up, in house units. The queue is a path on the ground, in screen
+// px; on the ground, screen y orders things for painting. Everything stays
+// whole inside the frame at every moment: new blocks drop in at the far end
+// of the line. Narrow screens show the storehouse with their own short line
+// and short bench, so nothing in view is cut by the crop.
+//
+// Motion. One 6 s timeline (data-loop), built below from a short script of
+// hops and slides and written out as keyframes. A block goes in every second;
+// nothing in the loop rests longer than about 400 ms. Every animation repeats
+// with the loop, offset by PHASE so the drawing first shows the line already
+// moving. Each runs from its start state to the plain style, which is the
+// finished state: the queue moved up three places, the new file on its stack,
+// the read home and the card's cell filled. The finished state is the start
+// state, except the new file and the cell, which fade over the first 300 ms.
+import Block from '../cast/Block.astro';
+import Sealed from '../cast/Sealed.astro';
+import Kura from '../cast/Kura.astro';
+import Read from '../cast/Read.astro';
+import { BLOCK_HEIGHT, SEALED, blockStep, blockUnit } from '../cast/cast';
+import { HOUSE, houseUnit } from '../cast/house';
+import { hand } from '../../lib/hand';
+import { project, type Point } from '../../lib/iso';
+
+type Vec = [number, number];
+const num = (v: number) => Math.round(v * 10) / 10;
+
+// ---------------------------------------------------------------- the frame
+// Two compositions of the same story. 'compact', close to 4:3, sits beside
+// the hero's text at every width; 'wide' is a full-width strip. Only the
+// chosen one is drawn.
+interface Props {
+  layout?: 'compact' | 'wide';
+}
+const { layout = 'compact' } = Astro.props;
+const LAYOUTS = {
+  wide: {
+    W: 1280,
+    H: 540,
+    SIZE: 430,
+    C: [692, 384] as Vec,
+    BLOCK: 56,
+    SPACING: 84,
+    RUN: 6, // places along the gable end before the line turns
+    jitter: 1, // how loose the line stands
+    PLACES: 9,
+    bench: 3.3,
+    upper: 2.12,
+    stacks: [[3.08, 5], [2.64, 6], [2.2, 4], [1.76, 6], [1.32, 3]] as [number, number][],
+    upperStacks: [[3.08, 3], [2.64, 5], [2.2, 2]] as [number, number][],
+    card: { x: 1126, y: 236, w: 118, h: 96 },
+    readBelow: true,
+    pair: [150, 470] as Vec | null,
+    ribbon: { gap: 50, length: 170, size: 18 },
+    dropAt: 2000,
+    loner: null as Vec | null,
+  },
+  compact: {
+    W: 760,
+    H: 520,
+    SIZE: 390,
+    C: [463, 372] as Vec,
+    BLOCK: 48,
+    SPACING: 72,
+    RUN: 4,
+    jitter: 0.5,
+    PLACES: 5,
+    bench: 2.45,
+    upper: 1.72,
+    stacks: [[2.18, 3], [1.75, 4], [1.32, 3]] as [number, number][],
+    upperStacks: [[2.18, 4], [1.8, 2]] as [number, number][],
+    card: { x: 640, y: 28, w: 104, h: 84 },
+    readBelow: true,
+    pair: [62, 168] as Vec | null,
+    ribbon: { gap: 40, length: 300, size: 18 },
+    dropAt: 1400,
+    loner: [196, 112] as Vec | null, // one block asleep off the line
+  },
+};
+const L = LAYOUTS[layout];
+const W = L.W;
+const H_VIEW = L.H;
+const SIZE = L.SIZE;
+const U = houseUnit(SIZE);
+const C: Vec = L.C;
+const { S, D, H } = HOUSE;
+
+/** House frame [f, s, z] to world (Kura facing left). */
+const world = ([f, s, z]: Point): Point => [S / 2 - s, D / 2 - f, z];
+/** House frame to the viewBox. */
+const at = (p: Point): Vec => {
+  const [x, y] = project(world(p), U);
+  return [C[0] + x, C[1] + y];
+};
+const ink = (points: Point[], seed: number, closed = true) => hand(points.map(at), { closed, seed });
+const poly = (points: Point[]) => points.map(at).map((v) => v.map(num).join(',')).join(' ');
+/** The screen outline of a solid: the convex hull of its corners. */
+const hull = (corners: Point[]) => {
+  const pts = corners.map(at);
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o: Vec, a: Vec, b: Vec) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const half = (list: Vec[]) =>
+    list.reduce<Vec[]>((h, p) => {
+      while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop();
+      return [...h, p];
+    }, []);
+  const lower = half(pts);
+  const upper = half([...pts].reverse());
+  return 'M' + [...lower.slice(0, -1), ...upper.slice(0, -1)].map((v) => v.map(num).join(',')).join(' ') + 'Z';
+};
+/** The screen outline of a face swept through space. */
+const swept = (face: Point[], move: Point) => hull([...face, ...face.map(([f, s, z]) => [f + move[0], s + move[1], z + move[2]] as Point)]);
+
+// ---------------------------------------------------------------- the door
+// The door's opening on the gable end (Kura, detail 2), and the room in
+// front of it a block passes through on its way in.
+const DOOR = { s0: S / 2 - 0.28, s1: S / 2 + 0.28, h: 0.74 };
+const gable: Point[] = [[0, 0, 0], [0, S, 0], [0, S, H], [0, S / 2, H + HOUSE.R], [0, 0, H]];
+const doorway = (f: number): Point[] => [[f, DOOR.s0, 0], [f, DOOR.s1, 0], [f, DOOR.s1, DOOR.h], [f, DOOR.s0, DOOR.h]];
+// The door's near leaf, open to 135 degrees as Kura draws it: it stands
+// between the viewer and every block of the line, so it covers them where
+// they meet on screen.
+const nearLeaf = (() => {
+  const [l, t, c] = [0.28, 0.07, Math.SQRT1_2];
+  const ground: [number, number][] = [[0, DOOR.s0], [-c * l, DOOR.s0 - c * l], [-c * l - c * t, DOOR.s0 - c * l + c * t], [-c * t, DOOR.s0 + c * t]];
+  return hull(ground.flatMap(([f, s]) => [[f, s, 0], [f, s, DOOR.h]] as Point[]));
+})();
+// A going-in block is seen only in the doorway's own room: the space in front
+// of the opening and, through it, inside; the house hides the rest.
+const doorRoom = swept(doorway(0), [-0.9, 0, 0]);
+const houseOutline = hull([0, D].flatMap((f) => [0, S].flatMap((s) => [[f, s, 0], [f, s, H + HOUSE.R]] as Point[])));
+
+// ---------------------------------------------------------------- the hatch
+// A low hatch near the back of the side wall, over the shelves, with a
+// shutter that slides up. Files leave through it along -s.
+const BAND = 0.34;
+const fileSu = 0.25; // a sealed file's unit, in house units
+const FILE_H = SEALED.h * fileSu;
+const FILE = (SEALED.w + SEALED.d) * Math.cos(Math.PI / 6) * fileSu * U; // a file's screen width
+const SHELF = { f0: 0.98, f1: L.bench, s0: -0.62, s1: -0.06, z: 0.2, t: 0.05 };
+const sMid = (SHELF.s0 + SHELF.s1) / 2;
+// Past the back corner a second shelf stands over the bench.
+const UPPER = { f0: L.upper, f1: SHELF.f1, z: 0.64 };
+// Stacks: [f, files, z], far (larger f) first on each shelf; the hatch is
+// over the nearest on the bench.
+const stacks: [number, number, number][] = L.stacks.map(([f, n]) => [f, n, SHELF.z]);
+const upperStacks: [number, number, number][] = L.upperStacks.map(([f, n]) => [f, n, UPPER.z]);
+const HATCH_STACK = stacks.length - 1;
+const fH = stacks[HATCH_STACK][0];
+const landZ = SHELF.z + stacks[HATCH_STACK][1] * FILE_H; // the new file's underside on its stack
+const HATCH = { f0: fH - 0.24, f1: fH + 0.24, z0: Math.max(BAND + 0.04, landZ + 0.04), z1: 0 };
+HATCH.z1 = HATCH.z0 + 0.17;
+const sideWall: Point[] = [[0, 0, 0], [D, 0, 0], [D, 0, H], [0, 0, H]];
+const rectOn = (s: number, f0: number, f1: number, z0: number, z1: number): Point[] => [[f0, s, z0], [f1, s, z0], [f1, s, z1], [f0, s, z1]];
+const hatchFrame = ink(rectOn(-0.01, HATCH.f0 - 0.06, HATCH.f1 + 0.06, HATCH.z0 - 0.05, HATCH.z1 + 0.06), 81);
+const hatchHole = ink(rectOn(-0.012, HATCH.f0, HATCH.f1, HATCH.z0, HATCH.z1), 82);
+const hatchSill = ink([[HATCH.f0 - 0.06, -0.01, HATCH.z0 - 0.05], [HATCH.f1 + 0.06, -0.01, HATCH.z0 - 0.05], [HATCH.f1 + 0.06, -0.09, HATCH.z0 - 0.05], [HATCH.f0 - 0.06, -0.09, HATCH.z0 - 0.05]], 83);
+const shutter = ink(rectOn(-0.014, HATCH.f0 + 0.01, HATCH.f1 - 0.01, HATCH.z0 + 0.005, HATCH.z1), 84);
+const shutterSlats = [1, 2]
+  .map((k) => ink([[HATCH.f0 + 0.03, -0.014, HATCH.z0 + ((HATCH.z1 - HATCH.z0) * k) / 3], [HATCH.f1 - 0.03, -0.014, HATCH.z0 + ((HATCH.z1 - HATCH.z0) * k) / 3]], 85 + k, false))
+  .join('');
+const SHUTTER_LIFT = (HATCH.z1 - HATCH.z0 - 0.03) * U;
+// The new file is hidden by the side wall except through the hatch and the
+// space in front of it, out to the shelf's edge.
+const hatchClip = {
+  wall: `M0 0H${W}V${H_VIEW}H0Z M${poly(sideWall)}Z`,
+  room: swept(rectOn(0, HATCH.f0, HATCH.f1, HATCH.z0, HATCH.z1), [0, SHELF.s0 - 0.2, 0]),
+};
+
+// ---------------------------------------------------------------- the shelf
+// A long low bench along the side wall and on past the back corner.
+const bench = (f1: number) => ({
+  top: ink([[SHELF.f0, SHELF.s0, SHELF.z], [f1, SHELF.s0, SHELF.z], [f1, SHELF.s1, SHELF.z], [SHELF.f0, SHELF.s1, SHELF.z]], 41),
+  front: ink([[SHELF.f0, SHELF.s0, SHELF.z - SHELF.t], [SHELF.f0, SHELF.s1, SHELF.z - SHELF.t], [SHELF.f0, SHELF.s1, SHELF.z], [SHELF.f0, SHELF.s0, SHELF.z]], 42),
+  side: ink([[SHELF.f0, SHELF.s0, SHELF.z - SHELF.t], [f1, SHELF.s0, SHELF.z - SHELF.t], [f1, SHELF.s0, SHELF.z], [SHELF.f0, SHELF.s0, SHELF.z]], 43),
+  legs: [SHELF.f0 + 0.08, (SHELF.f0 + f1) / 2, f1 - 0.08]
+    .map((f, k) => ink([[f, SHELF.s0 + 0.06, SHELF.z - SHELF.t], [f, SHELF.s0 + 0.06, 0]], 44 + k, false))
+    .join(''),
+});
+const lowBench = bench(SHELF.f1);
+const upper = {
+  top: ink([[UPPER.f0, SHELF.s0, UPPER.z], [UPPER.f1, SHELF.s0, UPPER.z], [UPPER.f1, SHELF.s1, UPPER.z], [UPPER.f0, SHELF.s1, UPPER.z]], 47),
+  front: ink([[UPPER.f0, SHELF.s0, UPPER.z - SHELF.t], [UPPER.f0, SHELF.s1, UPPER.z - SHELF.t], [UPPER.f0, SHELF.s1, UPPER.z], [UPPER.f0, SHELF.s0, UPPER.z]], 48),
+  side: ink([[UPPER.f0, SHELF.s0, UPPER.z - SHELF.t], [UPPER.f1, SHELF.s0, UPPER.z - SHELF.t], [UPPER.f1, SHELF.s0, UPPER.z], [UPPER.f0, SHELF.s0, UPPER.z]], 49),
+  posts: [
+    [UPPER.f1 - 0.05, SHELF.s1 - 0.05],
+    [UPPER.f0 + 0.05, SHELF.s1 - 0.05],
+  ]
+    .map(([f, s], k) => ink([[f, s, SHELF.z], [f, s, UPPER.z - SHELF.t]], 90 + k, false))
+    .join(''),
+  near: [
+    [UPPER.f0 + 0.05, SHELF.s0 + 0.05],
+    [UPPER.f1 - 0.05, SHELF.s0 + 0.05],
+  ]
+    .map(([f, s], k) => ink([[f, s, SHELF.z], [f, s, UPPER.z - SHELF.t]], 93 + k, false))
+    .join(''),
+};
+const stackAt = (f: number, z: number) => at([f, sMid, z]);
+const fileEnd = at([fH, sMid, landZ]);
+const fileOut = at([fH, sMid, HATCH.z0 + 0.01]); // out over the stack
+const fileIn = at([fH, 0.42, HATCH.z0 + 0.01]); // inside, behind the hatch
+
+// ---------------------------------------------------------------- the queue
+// The line on the ground: from the door straight out along the gable end to
+// the left, then back up to the right on the ground's other axis, where it
+// meets the stream of raw characters it is made from. Places are spaced so
+// every block stands clear of the next; a little jitter keeps the long run
+// loose. Every place keeps a whole block, and the hop above it, inside the
+// frame.
+const BLOCK = L.BLOCK;
+// A block's foot is its nearest corner; these put the block square in the
+// middle of the doorway, out in front and well inside.
+const half = blockUnit(BLOCK) / U / 2;
+const doorPlace = at([-0.95, S / 2 - half, 0]);
+const insidePlace = at([0.42, S / 2 - half, 0]);
+// The ground's axes on screen: along the gable end (up and left), and the
+// one across it (up and right).
+const ALONG: Vec = [-Math.cos(Math.PI / 6), -0.5];
+const ACROSS: Vec = [Math.cos(Math.PI / 6), -0.5];
+const SPACING = L.SPACING;
+const step = (p: Vec, axis: Vec, n: number): Vec => [p[0] + axis[0] * SPACING * n, p[1] + axis[1] * SPACING * n];
+const jitter: Vec[] = [[0, 0], [3, 4], [-3, -2], [4, 2], [-2, 4], [2, -3], [0, 0], [0, 0], [0, 0]];
+const { RUN, PLACES } = L;
+const places: Vec[] = Array.from({ length: PLACES }, (_, k) => {
+  // Past the turn the line keeps a wider first gap: a block hopping on from
+  // the corner rises toward the next place on screen.
+  const [x, y] = k <= RUN ? step(doorPlace, ALONG, k) : step(step(doorPlace, ALONG, RUN), ACROSS, k - RUN + 0.6);
+  return [x + jitter[k][0] * L.jitter, y + jitter[k][1] * L.jitter];
+});
+const MOVE = 3; // places the line moves up each loop: the blocks that go in
+const DROP = 44; // how far above its place a new block appears
+
+// Two blocks sit stacked beside the line, watching.
+const pair = L.pair;
+const loner = L.loner;
+const STEP = blockStep(BLOCK);
+
+// ---------------------------------------------------------------- the card
+const card = L.card;
+const rowGap = (card.h - 24) / 4;
+const rows = [0, 1, 2, 3].map((k) => card.y + 21 + rowGap * (k + 0.5));
+const cell = { x: card.x + card.w * 0.54, y: rows[2], w: card.w * 0.32 };
+// A rectangle whose top-left and bottom-right corners step in by `s`, and a
+// value bar's length, to the whole pixel.
+const cutRect = (x: number, y: number, w: number, h: number, s: number) =>
+  `M${x + s} ${y}H${x + w}V${y + h - s}H${x + w - s}V${y + h}H${x}V${y + s}H${x + s}Z`;
+const bar = (length: number) => Math.round(length * (card.w / 118));
+// The read stops just right of the rightmost corner of the top file of the
+// farthest stack on the upper shelf: a read and a file are both ink, so it
+// stops beside it.
+const target = upperStacks[0];
+const readTarget = (() => {
+  const [x, y] = at([target[0] + (SEALED.d * fileSu) / 2, sMid - (SEALED.w * fileSu) / 2, target[2] + (target[1] - 0.5) * FILE_H]);
+  return [x + 12, y] as Vec;
+})();
+// It waits under the card, straight above that stop where the card reaches
+// so far, and so travels down and up along the pixel grid.
+const readHome: Vec = [Math.min(Math.max(readTarget[0], card.x + 18), card.x + card.w - 12), card.y + card.h + 34];
+
+// ---------------------------------------------------------------- the script
+// Times in ms on a 6 s loop. A hop moves its block while the body is in the
+// air (16 % to 74 % of the hop, as cast-hop); a slide moves it evenly. Every
+// move is on a plain wrapper group: a character's own group is placed by the
+// CSS translate property, which an animated transform on it would override.
+const LOOP = 6000;
+// Where the loop stands when the drawing first shows: the first block is
+// already stepping into the doorway and the line behind it is moving.
+const PHASE = 320;
+const HOP = 520;
+const BEAT = 850;
+const FADE = 300; // the new file and the cell fade at the start of the loop
+const P = (t: number) => `${Math.round((t / LOOP) * 100000) / 1000}%`;
+
+interface Move {
+  t: number;
+  to: Vec;
+  slide?: boolean;
+  dur?: number;
+  ease?: string;
+}
+// Translate keyframes from the start through each move to the final point,
+// the character's plain place.
+function track(start: Vec, moves: Move[], first = `0% { transform: TO; }`) {
+  const final = moves.length ? moves[moves.length - 1].to : start;
+  const rel = (p: Vec) => {
+    const [dx, dy] = [num(p[0] - final[0]), num(p[1] - final[1])];
+    return dx || dy ? `translate(${dx}px, ${dy}px)` : 'none';
+  };
+  const frames: string[] = [first.replace('TO', rel(start))];
+  let here = start;
+  for (const m of moves) {
+    const dur = m.dur ?? HOP;
+    const [a, b] = m.slide ? [m.t, m.t + dur] : [m.t + 0.16 * dur, m.t + 0.74 * dur];
+    frames.push(`${P(a)} { transform: ${rel(here)}; animation-timing-function: ${m.ease ?? (m.slide ? 'var(--ease)' : 'cubic-bezier(0.3, 0.1, 0.5, 1)')}; }`);
+    frames.push(`${P(b)} { transform: ${rel(m.to)}; }`);
+    here = m.to;
+  }
+  frames.push(`100% { transform: none; }`);
+  return { final, frames };
+}
+// The body: cast-hop's poses at each hop.
+const POSES: [number, string, string][] = [
+  [0, 'none', 'cubic-bezier(0.3, 0, 0.6, 1)'],
+  [0.16, 'scale(1.1, 0.86)', 'cubic-bezier(0.2, 0.6, 0.4, 1)'],
+  [0.48, 'translateY(-55%) scale(0.95, 1.06)', 'cubic-bezier(0.6, 0, 0.8, 0.4)'],
+  [0.74, 'scale(0.96, 1.05)', 'cubic-bezier(0.2, 0.6, 0.4, 1)'],
+  [0.84, 'scale(1.12, 0.85)', 'cubic-bezier(0.3, 0, 0.5, 1)'],
+  [0.93, 'scale(0.98, 1.02)', 'linear'],
+  [1, 'none', 'linear'],
+];
+function hops(times: number[], landing: number | null = null) {
+  const frames = times.flatMap((t) => POSES.map(([f, pose, fn]) => [t + f * HOP, pose, fn] as const));
+  // A block dropped in lands as a hop does.
+  if (landing !== null) frames.unshift(...POSES.slice(3).map(([f, pose, fn]) => [landing + (f - 0.74) * HOP, pose, fn] as const));
+  return [`0% { transform: none; }`, ...frames.map(([t, pose, fn]) => `${P(t)} { transform: ${pose}; animation-timing-function: ${fn}; }`), `100% { transform: none; }`];
+}
+// Opacity: the start value, then [time, value, ms to get there] changes; a
+// change with no duration is a cut.
+function fades(start: number, changes: [number, number, number?][]) {
+  const frames = [`0% { opacity: ${start}; }`];
+  let v = start;
+  for (const [t, to, dur = 1] of changes) {
+    frames.push(`${P(t)} { opacity: ${v}; }`, `${P(t + dur)} { opacity: ${to}; }`);
+    v = to;
+  }
+  return [...frames, `100% { opacity: ${v}; }`];
+}
+
+const css: string[] = [];
+const keyframes = (name: string, frames: string[]) => css.push(`@keyframes ${name} { ${frames.join(' ')} }`);
+const anim = (sel: string, name: string, fn = 'linear') => css.push(`${sel} { animation: ${name} ${LOOP}ms ${fn} -${PHASE}ms infinite both; }`);
+
+const T0 = 0; // the line starts moving; a block goes in every BEAT + STAGGER
+const STAGGER = 150; // between neighbours, front first
+const SQUASH = 2550; // the house, once the three are in
+const OPEN = 2800; // the shutter lifts
+const SLIDE_AT = 2950;
+const SLIDE_DUR = 700;
+const SETTLE = SLIDE_AT + SLIDE_DUR + 80;
+const SHUT = SETTLE + 300;
+const READ_OUT = 3500;
+const READ_HOLD = 4150;
+const READ_BACK = 4450;
+const READ_HOME = 5100;
+const GLANCE = 5650; // when the newest block in the line looks back
+// Between new blocks: the next one's characters gather only once the one
+// before has hopped on from the far place. Gathers start on a whole byte of
+// the stream, between its steps.
+const DROP_GAP = 1200;
+
+// A line of blocks on its places. Element k < n starts at place k and ends
+// at place k - 3; the first three hop to the door and in. Each hops at
+// T0 + k·STAGGER + i·BEAT. Three new blocks then drop in, one after another,
+// at the farthest place, and hop forward to the last three places. The
+// block in the farthest place looks back over its shoulder: the one there at
+// the start until it moves, and the last one to arrive once it has landed.
+type Look = 'ahead' | 'right' | 'up' | 'left';
+const looks: Look[] = ['right', 'ahead', 'up'];
+interface Member {
+  k: number;
+  name: string;
+  final: Vec;
+  look: Look;
+  goesIn: boolean;
+  dropsIn: boolean;
+  back: 'first' | 'last' | null;
+}
+function line(prefix: string, at: Vec[], dropAt: number) {
+  const n = at.length;
+  const members: Member[] = [];
+  for (let k = 0; k < n + MOVE; k++) {
+    const name = `${prefix}${k}`;
+    const goesIn = k < MOVE;
+    const dropsIn = k >= n;
+    const j = k - n; // the order a new block arrives in
+    const drop = dropAt + j * DROP_GAP;
+    const count = goesIn ? k + 1 : dropsIn ? MOVE - 1 - j : MOVE;
+    const first = dropsIn ? drop + 450 : T0 + k * STAGGER;
+    const times = Array.from({ length: count }, (_, i) => first + i * BEAT);
+    const from = dropsIn ? n - 1 : k;
+    const targets: Vec[] = Array.from({ length: count }, (_, i) => (from - 1 - i >= 0 ? at[from - 1 - i] : insidePlace));
+    const moves: Move[] = times.map((t, i) => ({ t, to: targets[i] }));
+    const start: Vec = dropsIn ? [at[n - 1][0], at[n - 1][1] - DROP] : at[from];
+    if (dropsIn) moves.unshift({ t: drop, to: at[n - 1], slide: true, dur: 240, ease: 'cubic-bezier(0.5, 0, 0.9, 0.5)' });
+    const { final, frames } = track(start, moves);
+    keyframes(`herokura-m${name}`, frames);
+    keyframes(`herokura-h${name}`, hops(times, dropsIn ? drop + 240 : null));
+    anim(`.herokura-m${name}`, `herokura-m${name}`);
+    anim(`.herokura-b${name} > .cast-body`, `herokura-h${name}`);
+    if (dropsIn) {
+      keyframes(`herokura-d${name}`, fades(0, [[drop, 1, 120]]));
+      anim(`.herokura-d${name}`, `herokura-d${name}`);
+    }
+    // A line too short to have a place of its own past the door has no one looking back.
+    const back = n - 1 < MOVE ? null : k === n - 1 ? 'first' : k === n + MOVE - 1 ? 'last' : null;
+    if (back) {
+      const swap: [number, number][] = back === 'first' ? [[times[0], 0]] : [[GLANCE, 1]];
+      const startV = back === 'first' ? 1 : 0;
+      keyframes(`herokura-back${name}`, fades(startV, swap));
+      keyframes(`herokura-fwd${name}`, fades(1 - startV, swap.map(([t, v]) => [t, 1 - v])));
+      anim(`.herokura-back${name}`, `herokura-back${name}`);
+      anim(`.herokura-fwd${name}`, `herokura-fwd${name}`);
+    }
+    if (goesIn) {
+      // On the hop through the door it is seen only through the doorway; once
+      // inside it goes into the dark.
+      const last = times[times.length - 1];
+      keyframes(`herokura-vq${name}`, fades(1, [[last, 0]]));
+      keyframes(`herokura-vi${name}`, fades(0, [[last, 1], [last + 0.74 * HOP, 0, 200]]));
+      anim(`.herokura-vq${name}`, `herokura-vq${name}`);
+      anim(`.herokura-vi${name}`, `herokura-vi${name}`);
+    }
+    members.push({ k, name, final, look: looks[k % 3], goesIn, dropsIn, back });
+  }
+  // Paint order on the ground: far (higher on screen) first.
+  return members.sort((a, b) => a.final[1] - b.final[1]);
+}
+// The first new block's drop: once the last block of the line has hopped on
+// from the far place and the one after it, so it never hops before the block
+// ahead.
+const DROP_AT = L.dropAt;
+const queue = line('q', places, DROP_AT);
+
+// ---------------------------------------------------------------- the stream
+// The raw chain as characters: three lanes of hex bytes laid on the ground
+// like a dump, continuing the line beyond its far end. The lanes step toward
+// the line one cell at a time, at terminal speed; the head is brightest and
+// the stream dissolves away from it. As each new block drops in, the
+// stream's head cells (two characters from each lane) lift off together into
+// the place the block appears at, and are gone before it shows.
+//
+// Each stream has its own frame: x along the lanes, reading to the right on
+// screen, y across them on the ground. The head is at x = 0; the tail runs
+// toward +x (sign 1) or -x (sign -1).
+const HEX = '0123456789abcdef';
+function random(seed: number) {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const STEPS = 30; // cells the stream moves in a loop, a whole byte (three) every 600 ms
+const PERIOD = STEPS; // cells before a lane's bytes repeat, so the loop's end meets its start
+const HEAD = 3; // the head cells that lift off for each new block
+const BYTE_MS = (3 * LOOP) / STEPS;
+const LIFT = 500; // before a drop, its head cells take shape
+function stream(opts: { seed: number; head: Vec; axis: Vec; across: Vec; sign: 1 | -1; length: number; gather: Vec; dropAt: number; size: number }) {
+  const rand = random(opts.seed);
+  const CELL = Math.round(opts.size * 0.667); // a character's cell along a lane
+  const LANE = Math.round(opts.size * 1.22); // between lanes
+  const cells = Math.ceil(opts.length / CELL) + STEPS;
+  const lanes = [-1, 0, 1].map((j) => {
+    const bytes = Array.from({ length: PERIOD / 3 }, () => HEX[Math.floor(rand() * 16)] + HEX[Math.floor(rand() * 16)] + ' ').join('');
+    // Cell i from the head holds character i of the repeating bytes; the
+    // gaps are left out of the markup.
+    const at = (i: number) => (opts.sign > 0 ? (i + 0.5) * CELL : -(i + 0.5) * CELL);
+    const shown = Array.from({ length: cells }, (_, i) => i).filter((i) => bytes[i % PERIOD] !== ' ');
+    return { y: j * LANE, bytes, text: shown.map((i) => bytes[i % PERIOD]).join(''), x: shown.map((i) => num(at(i))).join(' '), at };
+  });
+  // The frame on screen: x along the lanes, y across them, head at opts.head.
+  const [ax, ay] = opts.axis;
+  const [cx, cy] = opts.across;
+  const matrix = `matrix(${num(ax * 1000) / 1000} ${num(ay * 1000) / 1000} ${num(cx * 1000) / 1000} ${num(cy * 1000) / 1000} ${num(opts.head[0])} ${num(opts.head[1])})`;
+  // The stream moves toward the head: after k steps, cell i from the head
+  // holds character i + k.
+  const drops = Array.from({ length: MOVE }, (_, j) => {
+    const time = opts.dropAt + j * DROP_GAP;
+    const k = (3 * Math.floor((time - LIFT) / BYTE_MS)) % STEPS;
+    return {
+      time,
+      lanes: lanes.map((l) => {
+        const shown = Array.from({ length: HEAD }, (_, i) => i).filter((i) => l.bytes[(i + k) % PERIOD] !== ' ');
+        return { y: l.y, text: shown.map((i) => l.bytes[(i + k) % PERIOD]).join(''), x: shown.map((i) => num(l.at(i))).join(' ') };
+      }),
+    };
+  });
+  const len = opts.length;
+  return { lanes, drops, matrix, sign: opts.sign, len, cell: CELL, gather: opts.gather, size: opts.size, dropAt: opts.dropAt };
+}
+const groundCentre = ([x, y]: Vec): Vec => [x, y - blockUnit(BLOCK) / 2];
+const lift = ([x, y]: Vec): Vec => [x, y - (BLOCK_HEIGHT * blockUnit(BLOCK)) / 2 - blockUnit(BLOCK) / 2 - DROP];
+const far = places[PLACES - 1];
+const nearFar = groundCentre(far);
+const ribbon = stream({
+  seed: 11,
+  head: [nearFar[0] + ACROSS[0] * L.ribbon.gap, nearFar[1] + ACROSS[1] * L.ribbon.gap],
+  axis: ACROSS,
+  across: [Math.cos(Math.PI / 6), 0.5],
+  sign: 1,
+  length: L.ribbon.length,
+  gather: lift(far),
+  dropAt: DROP_AT,
+  size: L.ribbon.size,
+});
+// The gather keyframes are drawn for a drop at GATHER and shifted to each.
+const GATHER = LOOP;
+css.push(
+  `@keyframes herokura-flow { from { transform: none; } to { transform: translateX(var(--run)); } }`,
+  `@keyframes herokura-gather { 0%, ${P(GATHER - LIFT - 1)} { transform: none; opacity: 0; } ${P(GATHER - LIFT)}, ${P(GATHER - LIFT + 60)} { transform: none; opacity: 1; animation-timing-function: cubic-bezier(0.35, 0, 0.6, 1); } ${P(GATHER - 220)} { opacity: 1; } ${P(GATHER - 70)}, 100% { transform: scale(0.1); opacity: 0; } }`,
+  `.herokura-flow { animation: herokura-flow ${LOOP}ms steps(${STEPS / 3}) -${PHASE}ms infinite; }`,
+  `.herokura-gather { animation: herokura-gather ${LOOP}ms linear var(--d) infinite; transform-box: view-box; }`,
+);
+// The head is hidden in the stream's mask from the first lift-off until just
+// after the last block has dropped; the lifted cells stand in for it.
+keyframes('herokura-head', fades(0, [[DROP_AT - LIFT, 1], [DROP_AT + (MOVE - 1) * DROP_GAP + 300, 0]]));
+anim('.herokura-head', 'herokura-head');
+
+// The house: one small squash on its foot, and settle.
+keyframes('herokura-squash', [
+  `0%, ${P(SQUASH)} { transform: none; animation-timing-function: cubic-bezier(0.3, 0, 0.5, 1); }`,
+  `${P(SQUASH + 170)} { transform: scale(1.025, 0.955); animation-timing-function: cubic-bezier(0.3, 0, 0.4, 1); }`,
+  `${P(SQUASH + 380)} { transform: scale(0.992, 1.012); animation-timing-function: var(--ease); }`,
+  `${P(SQUASH + 600)}, 100% { transform: none; }`,
+]);
+anim('.herokura-house', 'herokura-squash');
+
+// The shutter: up, and down again once the file has settled.
+keyframes('herokura-shutter', [
+  `0%, ${P(OPEN)} { transform: none; animation-timing-function: var(--ease); }`,
+  `${P(OPEN + 300)}, ${P(SHUT)} { transform: translateY(${num(-SHUTTER_LIFT)}px); animation-timing-function: var(--ease); }`,
+  `${P(SHUT + 260)}, 100% { transform: none; }`,
+]);
+anim('.herokura-shutter', 'herokura-shutter');
+
+// The new file: on its stack from the last loop, fading; then out through
+// the hatch, over its stack, and down onto it.
+const fileTrack = track(
+  fileIn,
+  [
+    { t: SLIDE_AT, to: fileOut, slide: true, dur: SLIDE_DUR, ease: 'cubic-bezier(0.45, 0, 0.3, 1)' },
+    { t: SLIDE_AT + SLIDE_DUR, to: fileEnd, slide: true, dur: 160, ease: 'cubic-bezier(0.5, 0, 0.9, 0.5)' },
+  ],
+  `0%, ${P(FADE)} { transform: none; } ${P(FADE + 1)} { transform: TO; }`,
+);
+keyframes('herokura-file', fileTrack.frames);
+keyframes('herokura-filein', fades(0, [[SLIDE_AT, 1], [SLIDE_AT + SLIDE_DUR, 0]]));
+keyframes('herokura-fileout', fades(1, [[0, 0, FADE], [SLIDE_AT + SLIDE_DUR, 1]]));
+anim('.herokura-file', 'herokura-file');
+anim('.herokura-filein', 'herokura-filein');
+anim('.herokura-fileout', 'herokura-fileout');
+
+// The read: out to the file, a beat there, home; it turns at the file.
+keyframes('herokura-read', [
+  `0%, ${P(READ_OUT)} { transform: none; animation-timing-function: var(--ease); }`,
+  `${P(READ_HOLD)}, ${P(READ_BACK)} { transform: translate(${num(readTarget[0] - readHome[0])}px, ${num(readTarget[1] - readHome[1])}px); animation-timing-function: var(--ease); }`,
+  `${P(READ_HOME)}, 100% { transform: none; }`,
+]);
+keyframes('herokura-turn', [`0% { transform: none; }`, `${P(READ_HOLD + 120)} { transform: scaleX(-1); }`, `${P(READ_HOME + 80)}, 100% { transform: none; }`]);
+keyframes('herokura-value', fades(0, [[READ_HOLD + 120, 1], [READ_HOME + 60, 0]]));
+keyframes('herokura-cell', [
+  `0% { transform: none; opacity: 1; }`,
+  `${P(FADE)} { transform: none; opacity: 0; }`,
+  `${P(FADE + 1)}, ${P(READ_HOME)} { transform: scaleX(0); opacity: 1; animation-timing-function: var(--ease); }`,
+  `${P(READ_HOME + 420)}, 100% { transform: none; opacity: 1; }`,
+]);
+anim('.herokura-read', 'herokura-read');
+anim('.herokura-readc > .cast-body', 'herokura-turn', 'step-end');
+anim('.herokura-readc .cast-read-value', 'herokura-value');
+anim('.herokura-cell', 'herokura-cell');
+
+const readDir = Math.round((Math.atan2(readTarget[1] - readHome[1], readTarget[0] - readHome[0]) * 180) / Math.PI);
+const style = css.join('\n');
+
+// Paint order on the ground: far (higher on screen) first.
+const pairAfter = pair ? queue.findIndex((b) => b.final[1] > pair[1]) : -1;
+---
+
+<div class="herokura">
+  <svg
+    class="ill herokura-svg"
+    viewBox={`0 0 ${W} ${H_VIEW}`}
+    width={W}
+    height={H_VIEW}
+    role="img"
+    aria-label="Lines of raw hex characters turn into blocks, and a line of blocks hops into a storehouse. The storehouse gives a small squash, and one small history file slides out of a hatch in its side onto a stack on the tidy shelves beside it. A read goes from a small table to one of the files and comes back with a value."
+    data-scene
+    data-loop={LOOP}
+  >
+    <defs>
+      <mask id="herokura-leaf" maskUnits="userSpaceOnUse" x="0" y="0" width={W} height={H_VIEW}>
+        <rect width={W} height={H_VIEW} fill="white"></rect>
+        <path d={nearLeaf} fill="black"></path>
+      </mask>
+      <mask id="herokura-door" maskUnits="userSpaceOnUse" x="0" y="0" width={W} height={H_VIEW}>
+        <rect width={W} height={H_VIEW} fill="white"></rect>
+        <path d={houseOutline} fill="black"></path>
+        <path d={doorRoom} fill="white"></path>
+        <path d={nearLeaf} fill="black"></path>
+      </mask>
+      <clipPath id="herokura-hatch">
+        <path clip-rule="evenodd" d={hatchClip.wall}></path>
+        <path d={hatchClip.room}></path>
+      </clipPath>
+    </defs>
+
+    <!-- The stream, behind everything. -->
+    <g class="herokura-stream" font-size={ribbon.size} aria-hidden="true">
+      <defs>
+        <linearGradient id="herokura-fade" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2={ribbon.len} y2="0">
+          <stop offset="0" stop-color="white" />
+          <stop offset="0.3" stop-color="white" stop-opacity="0.75" />
+          <stop offset="1" stop-color="white" stop-opacity="0" />
+        </linearGradient>
+        <mask id="herokura-ribbon" maskUnits="userSpaceOnUse" x={-100} y={-80} width={ribbon.len + 200} height={160}>
+          <rect x={0} y={-60} width={ribbon.len} height={120} fill="url(#herokura-fade)" />
+          <rect class="herokura-head herokura-hidden" x={0} y={-60} width={HEAD * ribbon.cell} height={120} fill="black" />
+        </mask>
+      </defs>
+      <g transform={ribbon.matrix}>
+        <g mask="url(#herokura-ribbon)">
+          <g class="herokura-flow" style={`--run:${-STEPS * ribbon.cell}px`}>
+            {ribbon.lanes.map((l) => (
+              <text x={l.x} y={l.y}>
+                {l.text}
+              </text>
+            ))}
+          </g>
+        </g>
+      </g>
+      {
+        ribbon.drops.map((d) => (
+          <g class="herokura-gather herokura-hidden" style={`--d:${d.time - GATHER - PHASE}ms;transform-origin:${num(ribbon.gather[0])}px ${num(ribbon.gather[1])}px`}>
+            <g transform={ribbon.matrix}>
+              {d.lanes.map((l) => (
+                <text x={l.x} y={l.y}>
+                  {l.text}
+                </text>
+              ))}
+            </g>
+          </g>
+        ))
+      }
+    </g>
+
+    <!-- The storehouse, with its hatch. -->
+    <g class="herokura-house">
+      <Kura x={C[0]} y={C[1]} size={SIZE} facing="left" door="open" detail={2} />
+      <path class="cast-dark herokura-part" d={hatchFrame}></path>
+      <path class="cast-hole herokura-part" d={hatchHole}></path>
+      <path class="cast-cream herokura-part" d={hatchSill}></path>
+      <g class="herokura-shutter">
+        <path class="cast-cream herokura-part" d={shutter}></path>
+        <path class="cast-ink herokura-fine" d={shutterSlats}></path>
+      </g>
+    </g>
+
+    <!-- The shelf and its stacks, far first; the new file on its stack. -->
+    <path class="line-thin" d={lowBench.legs}></path>
+    <path class="t-open herokura-shelf" d={lowBench.top}></path>
+    <path class="t-hatch herokura-shelf" d={lowBench.front}></path>
+    <path class="t-open herokura-shelf" d={lowBench.side}></path>
+    {
+      stacks.map(([f, n, z], i) => {
+        const [x, y] = stackAt(f, z);
+        return (
+          <>
+            <Sealed x={x} y={y} size={FILE} n={n} />
+            {i === HATCH_STACK && (
+              <>
+                <g class="herokura-filein herokura-hidden" clip-path="url(#herokura-hatch)">
+                  <g class="herokura-file">
+                    <Sealed x={fileEnd[0]} y={fileEnd[1]} size={FILE} />
+                  </g>
+                </g>
+                <g class="herokura-fileout">
+                  <g class="herokura-file">
+                    <Sealed x={fileEnd[0]} y={fileEnd[1]} size={FILE} />
+                  </g>
+                </g>
+              </>
+            )}
+          </>
+        );
+      })
+    }
+    <g>
+      <path class="line-thin" d={upper.posts}></path>
+      <path class="t-open herokura-shelf" d={upper.top}></path>
+      <path class="t-hatch herokura-shelf" d={upper.front}></path>
+      <path class="t-open herokura-shelf" d={upper.side}></path>
+      <path class="line-thin" d={upper.near}></path>
+      {
+        upperStacks.map(([f, n, z]) => {
+          const [x, y] = stackAt(f, z);
+          return <Sealed x={x} y={y} size={FILE} n={n} />;
+        })
+      }
+    </g>
+
+    <!-- One block asleep off the line, and the line, far first, with the
+         stacked pair in its place. -->
+    {loner && <Block x={loner[0]} y={loner[1]} size={BLOCK} face="right" mood="asleep" />}
+    {
+      [queue].map((members) => (
+        <g>
+          {members.map((b, i) => {
+            const block = (look: Look, wrap?: string) => (
+              <g class={wrap}>
+                <g class={`herokura-m${b.name}`}>
+                  <Block x={b.final[0]} y={b.final[1]} size={BLOCK} face="left" look={look} mood={look === 'left' ? 'wide' : 'awake'} class={`herokura-b${b.name}`} blink />
+                </g>
+              </g>
+            );
+            const stacked =
+              pair && i === pairAfter ? (
+                <>
+                  <Block x={pair[0]} y={pair[1]} size={BLOCK} face="right" look="left" blink />
+                  <Block x={pair[0] + 3} y={pair[1] - STEP} size={BLOCK} face="right" mood="asleep" />
+                </>
+              ) : null;
+            const own = b.goesIn ? (
+              <>
+                <g class={`herokura-vq${b.name} herokura-hidden`}>{block(b.look)}</g>
+                <g class={`herokura-vi${b.name} herokura-hidden`} mask="url(#herokura-door)">
+                  {block(b.look)}
+                </g>
+              </>
+            ) : b.back ? (
+              <>
+                {block(b.look, `herokura-fwd${b.name}${b.back === 'last' ? ' herokura-hidden' : ''}`)}
+                {block('left', `herokura-back${b.name}${b.back === 'first' ? ' herokura-hidden' : ''}`)}
+              </>
+            ) : (
+              block(b.look)
+            );
+            return (
+              <>
+                {stacked}
+                {b.dropsIn ? <g class={`herokura-d${b.name}`}>{own}</g> : own}
+              </>
+            );
+          })}
+        </g>
+      ))
+    }
+
+    <!-- The table card and the read. They are data, so they are ruled, not
+         drawn by hand: the card is cut as every solid of the page is, and its
+         values are bars. -->
+    <path class="t-open" stroke-width="3" stroke-linejoin="miter" d={cutRect(card.x, card.y, card.w, card.h, 8)}></path>
+    <path class="line-thin" stroke-linecap="butt" d={`M${card.x + 10} ${card.y + 16}H${card.x + card.w - 10}`}></path>
+    {
+      rows.map((y, k) => (
+        <>
+          <path class="line" stroke-width="4" stroke-linecap="butt" d={`M${card.x + 14} ${y}h${bar([34, 26, 38, 30][k])}`} />
+          {k !== 2 && <path class="line" stroke-width="4" stroke-linecap="butt" d={`M${cell.x} ${y}h${bar([36, 22, 0, 30][k])}`} />}
+        </>
+      ))
+    }
+    <rect class="t-solid herokura-cell" x={cell.x - 3} y={cell.y - 5} width={cell.w} height="10"></rect>
+    <g class="herokura-read">
+      <g transform={`rotate(${readDir} ${readHome[0]} ${readHome[1]})`}>
+        <Read x={readHome[0]} y={readHome[1]} size={12} carry class="herokura-readc" />
+      </g>
+    </g>
+  </svg>
+</div>
+
+<style is:inline set:html={style}></style>
+
+<style is:global>
+  /* The ribbon's lanes run on past the frame under their fade; nothing
+     visible crosses the frame's edge, so the drawing clips its own overflow
+     and never widens the page. */
+  .herokura {
+    overflow: hidden;
+    contain: paint;
+  }
+  .herokura-svg {
+    overflow: hidden;
+  }
+  .herokura-stream {
+    font-family: var(--mono);
+    font-weight: 500;
+    text-anchor: middle;
+    dominant-baseline: central;
+    fill: var(--ink-soft);
+    font-variant-ligatures: none;
+  }
+  .herokura-house {
+    transform-box: fill-box;
+    transform-origin: 50% 100%;
+  }
+  .herokura-part {
+    stroke-width: 1.75;
+  }
+  .herokura-fine {
+    stroke-width: 1.5;
+    fill: none;
+  }
+  .herokura-shelf {
+    stroke-width: 2.5;
+  }
+  .herokura-hidden {
+    opacity: 0;
+  }
+  /* The read is home and has handed over its value. */
+  .herokura-svg .herokura-readc .cast-read-value {
+    opacity: 0;
+  }
+  .herokura-cell {
+    transform-box: fill-box;
+    transform-origin: left center;
+  }
+</style>

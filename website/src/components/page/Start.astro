@@ -1,0 +1,102 @@
+---
+// How to start a node: the steps beside the node's first lines.
+// Props:
+//   id: string
+//   title: string
+//   line: string   one sentence under the heading
+import Section from './Section.astro';
+import Terminal from '../Terminal.astro';
+import { docker, start, running } from '../../commands';
+
+interface Props {
+  id: string;
+  title: string;
+  line: string;
+}
+const { id, title, line } = Astro.props;
+---
+
+<Section id={id} title={title} line={line}>
+  <div class="terminals">
+    <fieldset aria-label="Start method">
+      <label class="cut cut-open">
+        <input class="visually-hidden" type="radio" name={id} value="docker" checked />Docker
+      </label>
+      <label class="cut cut-open">
+        <input class="visually-hidden" type="radio" name={id} value="source" />Source
+      </label>
+    </fieldset>
+    <div class="docker">
+      <Terminal commands={docker} />
+      <p><a href="/docs/docker">Docker guide</a></p>
+    </div>
+    <div class="source">
+      <Terminal commands={start} />
+      <p>
+        <a href="/docs/quick-start">Quick start</a>
+        <a href="/docs/build">Prerequisites</a>
+      </p>
+    </div>
+    <Terminal printed={running} />
+  </div>
+</Section>
+
+<style>
+  .terminals {
+    display: grid;
+    align-items: start;
+    gap: clamp(1.25rem, 2.5vw, 2rem);
+  }
+  fieldset {
+    grid-column: 1 / -1;
+    display: flex;
+    gap: 0.5rem;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  label {
+    padding: 0.5rem 1.25rem;
+    color: var(--ink);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  label:hover::after {
+    inset: var(--line);
+  }
+  label:has(:checked) {
+    color: var(--field);
+    cursor: default;
+  }
+  label:has(:checked)::after {
+    visibility: hidden;
+  }
+  label:has(:focus-visible) {
+    outline: 2px solid var(--ink);
+    outline-offset: 3px;
+  }
+  fieldset:has([value="docker"]:checked) ~ .source,
+  fieldset:has([value="source"]:checked) ~ .docker {
+    display: none;
+  }
+
+  p {
+    margin-top: 0.5rem;
+  }
+  a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    font-weight: 600;
+  }
+  a + a {
+    margin-left: 1.5rem;
+  }
+
+  @media (min-width: 64rem) {
+    .terminals {
+      grid-template-columns: minmax(0, 8fr) minmax(0, 7fr);
+      row-gap: 1.25rem;
+    }
+  }
+</style>

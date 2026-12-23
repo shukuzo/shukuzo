@@ -1,0 +1,188 @@
+---
+// The documentation's search field and its results. The masthead holds one
+// on wide screens, the navigation sheet another on narrow ones; the docs
+// script runs both. Without JavaScript the field is hidden.
+// Props:
+//   id: string        a prefix for the field's ids
+//   inline?: boolean  results under the field in the flow (the sheet), not
+//                     in a panel over the page (the masthead)
+//   class?: string
+interface Props {
+  id: string;
+  inline?: boolean;
+  class?: string;
+}
+const { id, inline = false, class: className } = Astro.props;
+---
+
+<div class:list={['search', { inline }, className]} role="search" data-search>
+  <label class="visually-hidden" for={`${id}-field`}>Search the docs</label>
+  <input
+    id={`${id}-field`}
+    type="search"
+    placeholder="Search the docs"
+    autocomplete="off"
+    autocapitalize="off"
+    spellcheck="false"
+    enterkeyhint="go"
+    role="combobox"
+    aria-expanded="false"
+    aria-controls={`${id}-results`}
+    aria-autocomplete="list"
+  />
+  <kbd class="hint" aria-hidden="true">/</kbd>
+  <div class="panel" hidden>
+    <ul class="results" id={`${id}-results`} role="listbox" aria-label="Results"></ul>
+    <p class="none" hidden></p>
+  </div>
+  <p class="visually-hidden" aria-live="polite" data-said></p>
+</div>
+
+<style>
+  .search {
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+  :global(html:not(.js)) .search {
+    display: none;
+  }
+
+  input {
+    width: 100%;
+    min-width: 0;
+    height: 2.375rem;
+    padding: 0 2.25rem 0 0.75rem;
+    border: 0;
+    background: var(--tint);
+    clip-path: var(--cut);
+    color: var(--text-ink);
+    font-family: var(--text);
+    font-size: var(--size-body);
+    font-variation-settings: 'GRAD' -50;
+    appearance: none;
+  }
+  input::placeholder {
+    color: var(--text-soft);
+    opacity: 1;
+  }
+  input::-webkit-search-cancel-button {
+    display: none;
+  }
+  /* The cut would clip an outline, so the field's focus is a line inside. */
+  input:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 var(--line) var(--ink);
+  }
+
+  /* The key that reaches the field, while it waits empty. */
+  .hint {
+    position: absolute;
+    right: 0.5rem;
+    pointer-events: none;
+  }
+  input:is(:focus, :not(:placeholder-shown)) + .hint {
+    visibility: hidden;
+  }
+  @media (hover: none) {
+    .hint {
+      visibility: hidden;
+    }
+    input {
+      padding-right: 0.75rem;
+    }
+  }
+
+  /* The masthead's results: a tinted sheet under the field, over the page. */
+  .panel {
+    position: absolute;
+    top: calc(100% + 0.5rem);
+    left: 0;
+    z-index: 20;
+    width: min(34rem, calc(100vw - 2 * var(--gutter)));
+    max-height: calc(100dvh - var(--bar) - 2rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.375rem;
+    background: var(--tint-panel);
+  }
+  .panel[hidden] {
+    display: none;
+  }
+  /* In the sheet the results run on in the sheet's own scroll. */
+  .inline .panel {
+    position: static;
+    width: auto;
+    max-height: none;
+    overflow: visible;
+    padding: 0;
+    background: none;
+  }
+  .inline {
+    flex-wrap: wrap;
+  }
+  .inline .panel {
+    flex-basis: 100%;
+    margin-top: 0.75rem;
+  }
+
+  .results {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .results :global(a) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.125rem;
+    overflow-wrap: anywhere;
+    padding: 0.625rem 0.75rem;
+    color: var(--text-ink);
+    text-decoration: none;
+  }
+  .inline .results :global(a) {
+    margin-inline: -0.75rem;
+  }
+  .results :global(.where) {
+    color: var(--text-soft);
+    font-size: var(--size-body);
+    line-height: 1.3;
+  }
+  .results :global(.title) {
+    color: var(--ink);
+    font-family: var(--display);
+    font-size: var(--size-body);
+    font-weight: 700;
+    letter-spacing: -0.005em;
+    line-height: 1.3;
+  }
+  .results :global(.text) {
+    color: var(--text-soft);
+    font-size: var(--size-body);
+    line-height: 1.45;
+  }
+  /* The words found: heavier in the text; a title is heavy already. */
+  .results :global(mark) {
+    background: none;
+    color: inherit;
+  }
+  .results :global(.text mark) {
+    color: var(--text-ink);
+    font-weight: 600;
+  }
+  /* The result Enter opens is solid, as the current page in the navigation. */
+  .results :global([aria-selected='true'] a) {
+    --select-ground: var(--field);
+    --select-ink: var(--ink);
+    background: var(--ink);
+  }
+  .results :global([aria-selected='true'] :is(a, .where, .title, .text, mark)) {
+    color: var(--field);
+  }
+  .none {
+    padding: 0.625rem 0.75rem;
+    color: var(--text-soft);
+    font-size: var(--size-body);
+  }
+</style>

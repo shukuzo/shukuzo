@@ -1,0 +1,188 @@
+---
+// The page shell: head, global SVG definitions, masthead, footer and the
+// scene controller.
+// Props:
+//   title: string                            the document title
+//   description: string                      the meta description
+//   bare?: boolean                           no masthead or footer (previews)
+//   footer?: boolean                         the footer (default true); a page
+//                                            of exactly one screen omits it
+//   nav?: { href: string; label: string }[]  the masthead's section links
+//   start?: string                           where the masthead's "Start a
+//                                            node" leads (default '#start')
+//   docs?: boolean                           a documentation page: the
+//                                            masthead holds the search field,
+//                                            and the page places its own
+//                                            <main id="main">
+//   card?: string                            the page's link-preview image
+//                                            (default '/social.png')
+//   indexed?: boolean                        search engines list the page
+//                                            (default true)
+//   signed?: boolean                         the gate in the page's source
+//                                            (the home page's alone, as it
+//                                            costs every page 560 bytes)
+// Slot: the page.
+import '../styles/tokens.css';
+import '../styles/base.css';
+import displayFont from '../assets/fonts/YumaSansDisplay.woff2?url';
+import textFont from '../assets/fonts/YumaSans.woff2?url';
+import monoFont from '../assets/fonts/YumaMono.woff2?url';
+import Masthead from '../components/Masthead.astro';
+import Footer from '../components/Footer.astro';
+import { gate } from '../ascii/gate';
+import { hashed } from '../ascii/blocks';
+
+interface Props {
+  title: string;
+  description: string;
+  bare?: boolean;
+  footer?: boolean;
+  nav?: { href: string; label: string }[];
+  start?: string;
+  docs?: boolean;
+  card?: string;
+  indexed?: boolean;
+  signed?: boolean;
+}
+const {
+  title,
+  description,
+  bare = false,
+  footer = true,
+  nav = [],
+  start = '#start',
+  docs = false,
+  card = '/social.png',
+  indexed = true,
+  signed = false,
+} = Astro.props;
+
+// For whoever reads the page's source: the gate in plain characters, its bars
+// in the digits of real block hashes. A comment holds no "--".
+const source = `<!--\n${hashed(gate.card).map((row) => row.trimEnd()).join('\n')}\n\nEvery digit above is a Finney block hash, from #${gate.card.from.toLocaleString('en')}.\n-->`;
+if (source.slice(4, -3).includes('--')) throw new Error('the page source\'s gate would end its comment early');
+
+---
+
+<!doctype html>
+{signed && <Fragment set:html={source} />}
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f7f5ee" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Shukuzo" />
+    {!indexed && <meta name="robots" content="noindex" />}
+    {
+      // A link preview needs the image's absolute address, so it waits for
+      // the site's own address in the configuration.
+      Astro.site && (
+        <>
+          <meta property="og:image" content={new URL(card, Astro.site).href} />
+          <meta property="og:image:width" content="1280" />
+          <meta property="og:image:height" content="640" />
+          <meta name="twitter:card" content="summary_large_image" />
+        </>
+      )
+    }
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="preload" href={displayFont} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={textFont} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={monoFont} as="font" type="font/woff2" crossorigin />
+    {
+      /* Before first paint: mark that scripts run, and apply the theme chosen
+         here before or forced by ?theme= (which is not stored). Written small,
+         as it travels in every page's first bytes. */
+    }
+    <script is:inline>
+      (function (r, t) {
+        r.classList.add('js');
+        t = new URLSearchParams(location.search).get('theme');
+        try {
+          t = /^(dark|light)$/.test(t) ? t : localStorage.getItem('theme');
+        } catch (e) {}
+        if (/^(dark|light)$/.test(t)) r.dataset.theme = t;
+      })(document.documentElement);
+    </script>
+    <slot name="head" />
+  </head>
+  <body>
+    <svg class="defs" aria-hidden="true" focusable="false">
+      <defs>
+        {
+          /* Print textures. Each paints the ground first, so a pattern fill
+             is opaque, and takes its colours from the theme. */
+        }
+        <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect class="ground" width="7" height="7"></rect>
+          <line class="ink" x1="3.5" y1="0" x2="3.5" y2="7"></line>
+        </pattern>
+        <pattern id="hatch-dense" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect class="ground" width="4" height="4"></rect>
+          <line class="ink" x1="2" y1="0" x2="2" y2="4"></line>
+        </pattern>
+        <pattern id="lattice" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect class="ground" width="10" height="10"></rect>
+          <line class="ink" x1="5" y1="0" x2="5" y2="10"></line>
+          <line class="ink" x1="0" y1="5" x2="10" y2="5"></line>
+        </pattern>
+      </defs>
+    </svg>
+    {!bare && <a class="skip" href="#main">Skip to the content</a>}
+    {!bare && <Masthead nav={nav} start={start} docs={docs} />}
+    {
+      docs ? (
+        <slot />
+      ) : (
+        <main id="main">
+          <slot />
+        </main>
+      )
+    }
+    {!bare && footer && <Footer />}
+    <script>
+      import '../scripts/drawings.ts';
+      import '../scripts/feel.ts';
+      import '../scripts/ascii.ts';
+    </script>
+  </body>
+</html>
+
+<style is:global>
+  .defs {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+  }
+  .defs .ground {
+    fill: var(--field);
+  }
+  .defs .ink {
+    stroke: var(--ink);
+    stroke-width: 1.5;
+  }
+
+  .skip {
+    position: absolute;
+    top: 0.75rem;
+    left: 0.75rem;
+    z-index: 1;
+    padding: 0.5rem 0.75rem;
+    background: var(--ink);
+    color: var(--field);
+    font-weight: 600;
+    text-decoration: none;
+    translate: 0 -200%;
+  }
+  .skip:focus {
+    translate: none;
+  }
+</style>

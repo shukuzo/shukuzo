@@ -101,7 +101,7 @@ impl fmt::Debug for BlockTrie {
 ///
 /// The SDK's `Ext` forces an abort around them, so a root that fails on a failed read or a damaged row
 /// would end the process under the node's panic hook; returning the parent root instead would
-/// match a header whose expected root is unchanged (SUBSTRATE.md section 14). This unwinds to the SDK's
+/// match a header whose expected root is unchanged. This unwinds to the SDK's
 /// host-function boundary, which reports `AbortedDueToTrap` to the Wasm executor and refuses
 /// block execution.
 #[expect(

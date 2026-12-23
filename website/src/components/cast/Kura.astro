@@ -1,0 +1,267 @@
+---
+// Kura: the storehouse, Shukuzo itself. A small traditional Japanese
+// storehouse in isometric: thick cream plaster walls, a dark tiled gable
+// roof with a slight overhang, a lattice band along the foot of the walls, a
+// heavy door in a stepped frame on the gable end, and the seal over the door.
+// Always solid and tidy; no face.
+//
+// Props:
+//   x, y     screen point of the foot, the centre of the footprint; default 0, 0
+//   size     screen width of the roof in px; default 200. The footprint is
+//            HOUSE.D × HOUSE.S world units (house.ts) with u = houseUnit(size).
+//   door     'closed' (default) or 'open'
+//   facing   'right' (the gable end and door on the down-right face; default)
+//            or 'left'
+//   detail   0 (a spot, about 60 to 120 px: walls, band, door, a square seal,
+//            the roof), 1 (about 120 to 300 px: the stepped frame, roof tiles,
+//            a ridge, a window, the full mark), 2 (300 px and up: a second step,
+//            tile ends, door pulls or open leaves, bars, a step stone); default
+//            from size
+//   seed     the wobble; default taken from x, y and size
+//   class    on the outer group; other attributes pass through to it
+//   style    added after the position, for the illustration's own custom properties
+//
+// Structure: <g class="cast-kura" style="translate: x y"> around
+// <g class="cast-body">, whose foot is the bottom of the silhouette. The door
+// is <g class="cast-door">, the seal <g class="cast-seal">. A plain
+// <g class="cast-poke"> just inside the body belongs to the page's responses
+// (feel.css); drawings leave it alone.
+import '../../styles/cast.css';
+import { handEllipse, seedOf } from '../../lib/hand';
+import { project } from '../../lib/iso';
+import { gateIn } from '../../lib/mark';
+import { HOUSE, houseBody, houseFrame, houseUnit, roofAt, type Facing } from './house';
+
+interface Props {
+  x?: number;
+  y?: number;
+  size?: number;
+  door?: 'closed' | 'open';
+  facing?: Facing;
+  detail?: 0 | 1 | 2;
+  seed?: number;
+  class?: string;
+  style?: string;
+}
+const {
+  x = 0,
+  y = 0,
+  size = 200,
+  door = 'closed',
+  facing = 'right',
+  seed: given,
+  class: className,
+  style: extra,
+  ...rest
+} = Astro.props;
+const detail = Astro.props.detail ?? (size < 120 ? 0 : size < 300 ? 1 : 2);
+
+const { S, D, H, og, oe } = HOUSE;
+const seed = given ?? seedOf(x, y, size);
+const u = houseUnit(size);
+const frame = houseFrame(facing, u, seed);
+const { ink, shape, front, side, world, prism } = frame;
+const body = houseBody(frame);
+const sw = Math.round(Math.min(3, Math.max(2, 1.4 + size / 90)) * 10) / 10;
+const fine = detail === 0 ? 1.5 : 1.75;
+const num = (v: number) => Math.round(v * 10) / 10;
+
+// The lattice band at the foot of both walls.
+const band = 0.34;
+const bandPaths = shape([[D, 0, 0], [0, 0, 0], [0, S, 0], [0, S, band], [0, 0, band], [D, 0, band]], { seed: 10 });
+const inset = 2 / u; // the lattice stops just inside the band's drawn edge
+const bandFront = front(inset, S - inset, inset, band - inset);
+const bandSide = side(inset, D - inset, inset, band - inset);
+
+// The door: an opening in a raised surround, stepped once or twice. A spot
+// drawing keeps only the door itself.
+const dw = detail === 0 ? 0.5 : 0.56;
+const dh = detail === 0 ? 0.62 : 0.74;
+const step = 0.075;
+const steps = detail === 0 ? 0 : detail === 1 ? 1 : 2;
+const [sL, sR] = [S / 2 - dw / 2, S / 2 + dw / 2];
+const out = steps * step + (detail === 0 ? 0.06 : 0.04);
+const surround = shape([[0, sL - out, 0], [0, sL - out, dh + out], [0, sR + out, dh + out], [0, sR + out, 0]], { seed: 20 });
+const stepLines = Array.from({ length: steps }, (_, i) => {
+  const e = (i + 1) * step;
+  return ink([[0, sL - e, 0], [0, sL - e, dh + e], [0, sR + e, dh + e], [0, sR + e, 0]], { seed: 21 + i });
+}).join('');
+const opening = shape([[0, sL, 0], [0, sL, dh], [0, sR, dh], [0, sR, 0]], { seed: 24 });
+const split = ink([[0, S / 2, 0], [0, S / 2, dh]], { seed: 25 });
+// Closed: the two leaves meet in the middle, with a rail near the top and pulls.
+const rail = detail === 2 ? ink([[0, sL, dh - 0.12], [0, sR, dh - 0.12]], { seed: 26 }) : '';
+const pulls =
+  detail === 2
+    ? [S / 2 - 0.07, S / 2 + 0.07]
+        .map((s) => {
+          const [px, py] = project(world([0, s, dh * 0.48]), u);
+          return handEllipse(px, py, 0.028 * u, 0.034 * u, { seed: seed + s * 100 });
+        })
+        .join('')
+    : '';
+// Open: the far jamb and the sill show the wall's thickness.
+const wall = 0.16;
+const jamb = shape([[0, sR, 0], [wall, sR, 0], [wall, sR, dh], [0, sR, dh]], { seed: 27 });
+const sill = shape([[0, sL, 0], [wall, sL, 0], [wall, sR, 0], [0, sR, 0]], { seed: 28 });
+// Each leaf swings out to 135 degrees: the near one is seen on edge, the far
+// one almost flat, and the doorway stays clear.
+const leaf = { length: dw / 2, thick: 0.07 };
+const c45 = Math.SQRT1_2;
+const swing = (hinge: number, df: number, ds: number, nf: number, ns: number, k: number) => {
+  const { length: l, thick: t } = leaf;
+  const tip: [number, number] = [df * l, hinge + ds * l];
+  return prism(
+    [[0, hinge], tip, [tip[0] + nf * t, tip[1] + ns * t], [nf * t, hinge + ns * t]],
+    0.02,
+    dh,
+    30 + k * 10,
+  );
+};
+// Far leaf first (larger s is farther), then the near one.
+const leaves =
+  door === 'open' ? [...swing(sR, -c45, c45, -c45, -c45, 1), ...(detail > 0 ? swing(sL, -c45, -c45, -c45, c45, 0) : [])] : [];
+const stone = detail === 2 ? shape([[0, sL - 0.1, 0], [-0.16, sL - 0.1, 0], [-0.16, sR + 0.1, 0], [0, sR + 0.1, 0]], { seed: 38 }) : '';
+
+// The seal over the door, under the molding: the gate itself from detail 1,
+// a small square below that.
+const markSide = detail === 0 ? 0.22 : 0.27;
+const sealZ = detail === 0 ? dh + 0.2 : dh + out + 0.05;
+const seal = front(S / 2 - markSide / 2, S / 2 + markSide / 2, sealZ, sealZ + markSide);
+const mark = gateIn(0, 0, seal.width);
+// A plaster molding across the gable end, where the wall meets the gable.
+const molding =
+  detail > 0
+    ? ink([[0, 0, H], [0, S, H]], { seed: 46 }) + (detail === 2 ? ink([[0, 0, H + 0.07], [0, S, H + 0.07]], { seed: 47 }) : '')
+    : '';
+
+// A small barred window high on the side wall.
+const win = { f0: D / 2 - 0.16, f1: D / 2 + 0.16, z0: 0.58, z1: 0.86 };
+const winFrame =
+  detail > 0
+    ? shape([[win.f0 - 0.05, 0, win.z0 - 0.05], [win.f1 + 0.05, 0, win.z0 - 0.05], [win.f1 + 0.05, 0, win.z1 + 0.05], [win.f0 - 0.05, 0, win.z1 + 0.05]], { seed: 40 })
+    : '';
+const winHole = detail > 0 ? shape([[win.f0, 0, win.z0], [win.f1, 0, win.z0], [win.f1, 0, win.z1], [win.f0, 0, win.z1]], { seed: 41 }) : '';
+const bars =
+  detail === 2
+    ? [1, 2]
+        .map((k) => {
+          const f = win.f0 + ((win.f1 - win.f0) * k) / 3;
+          return ink([[f, 0, win.z0], [f, 0, win.z1]], { seed: 42 + k });
+        })
+        .join('')
+    : '';
+
+// Roof tiles: rows from the ridge down each slope; at detail 2 each row ends
+// in a round tile end on the eave.
+const ridge = roofAt(S / 2);
+const eaveRoof = roofAt(-oe);
+const [f0, f1] = [-og, D + og];
+const rows = detail === 0 ? 4 : 12;
+const rowF = Array.from({ length: rows }, (_, i) => f0 + ((f1 - f0) * (i + 0.5)) / rows);
+const tiles =
+  rowF.map((f, i) => ink([[f, S / 2 - 0.04, ridge.top - 0.03], [f, -oe + 0.02, eaveRoof.top]], { seed: 50 + i })).join('') +
+  (detail > 0
+    ? rowF.map((f, i) => ink([[f, S / 2 + 0.04, ridge.top - 0.03], [f, S + oe - 0.02, eaveRoof.top]], { seed: 70 + i })).join('')
+    : '');
+const tileEnds =
+  detail === 2
+    ? rowF
+        .map((f, i) => {
+          const [ex, ey] = project(world([f, -oe, (eaveRoof.top + eaveRoof.under) / 2]), u);
+          return handEllipse(ex, ey, 0.045 * u, 0.04 * u, { seed: seed + 90 + i });
+        })
+        .join('')
+    : '';
+
+// The ridge: a heavy cap along the top, at detail 1 and up.
+const rw = 0.075;
+const rh = 0.1;
+const [ra, rb] = [f0 - 0.03, f1 + 0.03];
+const capTop = ridge.top + rh;
+const sideFoot = roofAt(S / 2 - rw).top;
+const ridgeCap =
+  detail > 0
+    ? {
+        side: shape([[ra, S / 2 - rw, capTop], [rb, S / 2 - rw, capTop], [rb, S / 2 - rw, sideFoot], [ra, S / 2 - rw, sideFoot]], { seed: 60 }),
+        top: shape([[ra, S / 2 - rw, capTop], [rb, S / 2 - rw, capTop], [rb, S / 2 + rw, capTop], [ra, S / 2 + rw, capTop]], { seed: 61 }),
+        end: shape(
+          [
+            [ra, S / 2 - rw, capTop + (detail === 2 ? 0.12 : 0.04)],
+            [ra, S / 2 + rw, capTop + (detail === 2 ? 0.12 : 0.04)],
+            [ra, S / 2 + rw, sideFoot],
+            [ra, S / 2, ridge.top],
+            [ra, S / 2 - rw, sideFoot],
+          ],
+          { seed: 62 },
+        ),
+      }
+    : null;
+
+---
+
+<g class:list={['cast-kura', className]} style={`translate:${num(x)}px ${num(y)}px` + (extra ? `;${extra}` : '')} {...rest}>
+  <g class="cast-body" stroke-width={sw}>
+  <g class="cast-poke">
+    <path class="cast-cream" d={body.side}></path>
+    <path class="cast-cream" d={body.front}></path>
+    <path class="cast-dark" d={bandPaths}></path>
+    <rect class="cast-lattice" transform={bandSide.transform} width={num(bandSide.width)} height={num(bandSide.height)}></rect>
+    <rect class="cast-lattice" transform={bandFront.transform} width={num(bandFront.width)} height={num(bandFront.height)}></rect>
+    {molding && <path class="cast-cut" stroke-width={fine} d={molding} />}
+    {winFrame && <path class="cast-cream" stroke-width={fine} d={winFrame} />}
+    {winHole && <path class="cast-hole" stroke-width={fine} d={winHole} />}
+    {bars && <path class="cast-ink" stroke-width={fine} d={bars} />}
+
+    <g class="cast-door">
+      {stone && <path class="cast-cream" stroke-width={fine} d={stone} />}
+      {detail > 0 && <path class="cast-cream" stroke-width={fine} d={surround} />}
+      {stepLines && <path class="cast-cut" stroke-width={fine} d={stepLines} />}
+      {
+        door === 'closed' ? (
+          <>
+            <path class="cast-cream" stroke-width={fine} d={opening} />
+            <path class="cast-cut" stroke-width={fine} d={split + rail + pulls} />
+          </>
+        ) : (
+          <>
+            <path class="cast-hole" stroke-width={fine} d={opening} />
+            {detail > 0 && <path class="cast-cream" stroke-width={fine} d={jamb} />}
+            {detail > 0 && <path class="cast-cream" stroke-width={fine} d={sill} />}
+            {leaves.map((d) => <path class="cast-cream" stroke-width={fine} d={d} />)}
+          </>
+        )
+      }
+    </g>
+
+    <g class="cast-seal">
+      {
+        detail === 0 ? (
+          <rect class="cast-hole" transform={seal.transform} width={num(seal.width)} height={num(seal.height)} />
+        ) : (
+          <g transform={seal.transform}>
+            <path class="cast-mark" transform={mark.transform} d={mark.d} />
+          </g>
+        )
+      }
+    </g>
+
+    <path class="cast-dark" d={body.farSlope}></path>
+    <path class="cast-dark" d={body.nearSlope}></path>
+    <path class="cast-ink" stroke-width={fine} d={tiles}></path>
+    <path class="cast-dark" d={body.eave}></path>
+    {tileEnds && <path class="cast-ink" stroke-width={fine} d={tileEnds} />}
+    <path class="cast-dark" d={body.verge}></path>
+    {
+      ridgeCap ? (
+        <>
+          <path class="cast-dark" d={ridgeCap.side} />
+          <path class="cast-dark" d={ridgeCap.top} />
+          <path class="cast-dark" d={ridgeCap.end} />
+        </>
+      ) : (
+        <path class="cast-ink" d={body.ridgeLine} />
+      )
+    }
+  </g>
+  </g>
+</g>

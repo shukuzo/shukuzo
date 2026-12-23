@@ -1,0 +1,332 @@
+---
+// DiskChart: disk for the whole chain as two stacks on one ground, true to
+// scale by height, in the node drawing's isometric slabs. One slab is the disk
+// Shukuzo uses: one solid slab with a sealed file resting on its top. A
+// node-subtensor archive's is a tower of the same slabs on the same
+// footprint, outlined, a little apart so each one counts; as many as its
+// figure is times Shukuzo's, the top one thinner by its share. A block sleeps
+// at the tower's foot.
+//
+// A readout for each, at the end of a short leader as the node drawing labels
+// its parts: the name, the whole chain in the large numeral face with its
+// unit on the same baseline, and a quiet line with a block's figure. Both
+// stand in a column at the left, the tower's level with its top slab and
+// Shukuzo's over its slab. Every value and slab is worked out from the
+// figures below, never typed.
+//
+// Both readouts, Shukuzo's slab and the sleeper stand from the first frame, so
+// the figures never wait on motion. Story, told once (data-rest): the tower
+// stacks up slab by slab to its readout, and the leader joins them as the top
+// slab lands.
+import Block from '../cast/Block.astro';
+import Sealed from '../cast/Sealed.astro';
+import { SEALED, blockUnit, sealedUnit } from '../cast/cast';
+import { handBox, handLine, seedOf } from '../../lib/hand';
+import { project, type Point } from '../../lib/iso';
+
+const num = (v: number) => Math.round(v * 10) / 10 + 0;
+
+// Per-block figures, in KB.
+// Shukuzo: measured live Finney from-genesis archive at block #9,744,274
+// (413.5 GB apparent / 382 GiB allocated on disk = 42.4 KB/block).
+// node-subtensor: estimated at the same height from Bittensor's documented
+// ~3.5 TB at block #7,929,000 (441 KB/block -> ~4.3 TB at #9,744,274, matching
+// operator reports of 4-5 TB).
+const PER_BLOCK = { ours: 42.4, theirs: 441 };
+const CHAIN = { ours: 413.462561e6, theirs: 4.3e9 };
+
+// A size in KB, as a person would say it: whole numbers from ten up, one
+// decimal below, in the largest unit that keeps it at one or more. An
+// estimate keeps two figures.
+const UNITS = ['KB', 'MB', 'GB', 'TB'];
+function bytes(kb: number, estimated = false) {
+  let v = kb;
+  let i = 0;
+  while (v >= 1000 && i < UNITS.length - 1) {
+    v /= 1000;
+    i += 1;
+  }
+  const step = estimated ? 10 ** (Math.floor(Math.log10(v)) - 1) : v >= 10 ? 1 : 0.1;
+  return { figure: String(Math.round((Math.round(v / step) * step) * 1000) / 1000), unit: UNITS[i] };
+}
+const spokenUnit: Record<string, string> = { KB: 'kilobytes', MB: 'megabytes', GB: 'gigabytes', TB: 'terabytes' };
+
+const ratio = CHAIN.theirs / CHAIN.ours;
+const share = Math.round(ratio * 8) / 8; // the archive's whole chain, in Shukuzo's slabs
+const SLABS = Math.ceil(share);
+const chain = { ours: bytes(CHAIN.ours), theirs: bytes(CHAIN.theirs, true) };
+const block = { ours: bytes(PER_BLOCK.ours), theirs: bytes(PER_BLOCK.theirs) };
+const said = (b: { figure: string; unit: string }) => `${b.figure} ${spokenUnit[b.unit]}`;
+const label =
+  `Two stacks on one ground. Shukuzo's archive is one slab. A node-subtensor archive's is a tower of ${SLABS} slabs like it, the top one thinner. ` +
+  `A block: Shukuzo ${said(block.ours)}, a node-subtensor archive about ${said(block.theirs)}. ` +
+  `The whole chain at block 9,744,274: ${said(chain.ours)} on Shukuzo and about ${said(chain.theirs)} on node-subtensor.`;
+
+// The scene, in world units of U px: a slab's square footprint A, its
+// thickness T and the air between the tower's slabs. Shukuzo's slab stands at
+// y = D and the tower at x = D, so both stand at the same depth, side by side.
+const U = 44;
+const A = 1.6;
+const T = 0.42;
+const AIR = 0.13;
+const D = 2.8;
+const LAB = 15; // the name and a block's line, px
+const VALUE = 38; // the whole chain's figure, px
+const at = (p: Point) => project(p, U) as [number, number];
+
+const ours = handBox(0, D, 0, A, A, T, U, { seed: 3 });
+// The sealed file on the slab's top, its long side along the slab's depth.
+const fileSize = num((SEALED.w + SEALED.d) * Math.cos(Math.PI / 6) * ((0.62 * A * U) / SEALED.d));
+const fileFoot = at([A / 2, D + A / 2, T]);
+
+// The tower, bottom up; the last slab is cut to its share. Each slab sits a
+// hair off the one below, by hand.
+const RISE = 60; // the beat between the tower's slabs, ms
+const tower = Array.from({ length: SLABS }, (_, i) => {
+  const h = Math.min(1, share - i) * T;
+  const jitter = ((Math.abs(seedOf(i, 9)) % 7) - 3) * 0.008;
+  return {
+    box: handBox(D + jitter, -jitter, i * (T + AIR), A, A, h, U, { seed: seedOf(i, 5) }),
+    drop: Math.round(U * 0.9),
+    d: i * RISE,
+  };
+});
+const towerTop = (SLABS - 1) * (T + AIR);
+const topH = (share - (SLABS - 1)) * T;
+
+// The ground: one hand line under both, through their near feet.
+const ground = at([A, D + A, 0])[1];
+
+// A block asleep at the tower's foot, on the ground at its right.
+const sleeper = 34;
+const sleeperFoot: [number, number] = [num(at([D + A, 0, 0])[0] + sleeper * 0.55 + 6), num(ground - 0.5 * blockUnit(sleeper))];
+
+// The readouts: a column at Shukuzo's slab's left edge, set in HTML over the
+// drawing so each line is a line box that holds its glyphs and selects
+// cleanly. The tower's stands with its value level with its top slab, its
+// leader running right to that slab's face; Shukuzo's above its slab, its
+// leader rising from the slab's left edge. Sizes in the drawing's px.
+const left = at([0, D + A, 0])[0];
+const textX = num(left - 2);
+const LINE = { name: LAB * 1.35, value: VALUE * 1.15, block: LAB * 1.35, gap: LAB * 0.4 };
+const TALL = LINE.name + LINE.value + LINE.block + 2 * LINE.gap;
+const theirDot = at([D + 0.1 * A, A, towerTop + topH / 2]);
+const theirTop = theirDot[1] - LINE.name - LINE.gap - LINE.value / 2;
+const ourDot = at([0, D + A, T / 2]);
+const fileTop = fileFoot[1] - (sealedUnit(fileSize) * (SEALED.w + SEALED.d)) / 4 - 2 * SEALED.h * sealedUnit(fileSize);
+const ourTop = fileTop - 14 - TALL;
+const readout = (who: 'ours' | 'theirs', top: number, dot: [number, number], leader: string) => ({
+  who,
+  name: who === 'ours' ? 'Shukuzo' : 'node-subtensor',
+  figure: `${who === 'theirs' ? '~' : ''}${chain[who].figure}`,
+  unit: chain[who].unit,
+  block: `${who === 'theirs' ? '~' : ''}${block[who].figure} ${block[who].unit} a block`,
+  top,
+  dot,
+  leader,
+});
+// The top slab has landed, ms.
+const TOPPED = (SLABS - 1) * RISE + 200;
+const readouts = [
+  readout('theirs', theirTop, theirDot, `M${num(theirDot[0])} ${num(theirDot[1])}H${num(textX + LAB * 0.63 * 14 + 12)}`),
+  readout('ours', ourTop, ourDot, `M${num(ourDot[0])} ${num(ourDot[1])}V${num(ourTop + TALL + 10)}`),
+];
+
+// The frame: from the column's left to the sleeper's right, the readout's
+// top to the ground.
+const view = {
+  x: Math.floor(Math.min(textX - 4, left - 12)),
+  y: Math.floor(Math.min(theirTop, at([D, 0, towerTop + topH])[1]) - 6),
+};
+const right = Math.ceil(sleeperFoot[0] + sleeper / 2 + 8);
+const groundLine = handLine([left - 10, ground], [right - 4, ground], { seed: 11, wobble: 0.6 });
+const W = right - view.x;
+const H = Math.ceil(ground + 6 - view.y);
+const pct = (v: number, of: number) => `${Math.round((v / of) * 1e5) / 1e3}%`;
+
+// The story's rest, in ms: the leader has joined the tower to its readout.
+const REST = TOPPED + 300;
+---
+
+<div
+  class="diskchart"
+  style={`--k:calc(100cqw / ${W});--lab:${LAB};--value:${VALUE};--name-line:${LINE.name};--value-line:${LINE.value};--block-line:${LINE.block};--gap:${LINE.gap}`}
+  role="img"
+  aria-label={label}
+  data-scene
+  data-rest={REST}
+>
+  <svg class="ill diskchart-svg" viewBox={`${view.x} ${view.y} ${W} ${H}`} width={W} height={H} aria-hidden="true">
+
+    <g class="diskchart-solid">
+      <path class="diskchart-skin" d={ours.outline} />
+      <path class="diskchart-edge" d={ours.inner} />
+      <Sealed x={fileFoot[0]} y={fileFoot[1]} size={fileSize} n={2} seed={12} />
+    </g>
+
+    {
+      tower.map((s) => (
+        <g class="diskchart-settle diskchart-open" style={`--d:${s.d}ms;--drop:${s.drop}px`}>
+          <path class="diskchart-skin" d={s.box.outline} />
+          <path class="diskchart-edge" d={s.box.inner} />
+        </g>
+      ))
+    }
+
+    <Block x={sleeperFoot[0]} y={sleeperFoot[1]} size={sleeper} mood="asleep" face="left" seed={21} />
+
+    {
+      readouts.map((r) => (
+        <g class:list={[r.who === 'theirs' && 'diskchart-joins']} style={`--d:${TOPPED}ms`}>
+          <path class="leader diskchart-leader" d={r.leader} pathLength="1" />
+          <rect class="leader-dot diskchart-dot" x={r.dot[0] - 3} y={r.dot[1] - 3} width="6" height="6" />
+        </g>
+      ))
+    }
+  </svg>
+
+  {
+    readouts.map((r) => (
+      <div class="diskchart-readout" style={`left:${pct(textX - view.x, W)};top:${pct(r.top - view.y, H)}`}>
+        <span class="diskchart-name">{r.name}</span>
+        <span class="diskchart-value">
+          {r.figure}<span class="diskchart-unit"> {r.unit}</span>
+        </span>
+        <span class="diskchart-block">{r.block}</span>
+      </div>
+    ))
+  }
+</div>
+
+<style>
+  /* The drawing scales with its box; the readouts' sizes follow it, in
+     the drawing's px times --k. */
+  .diskchart {
+    position: relative;
+    container-type: inline-size;
+    width: 100%;
+    max-width: 30rem;
+    margin-inline: auto;
+  }
+  .diskchart-svg {
+    width: 100%;
+  }
+
+  /* A readout: three lines, each its own line box tall enough for its
+     glyphs, spaced by a gap; the unit is plain text on the number's line. */
+  .diskchart-readout {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--gap) * var(--k));
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: calc(var(--lab) * var(--k));
+    font-weight: 500;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+  .diskchart-name {
+    font-weight: 700;
+    line-height: calc(var(--name-line) * var(--k));
+  }
+  .diskchart-block {
+    color: var(--ink-soft);
+    line-height: calc(var(--block-line) * var(--k));
+  }
+  .diskchart-value {
+    font-family: var(--display);
+    font-size: calc(var(--value) * var(--k));
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.03em;
+    line-height: calc(var(--value-line) * var(--k));
+  }
+  @media (min-resolution: 2dppx) {
+    .diskchart-value {
+      font-variation-settings: 'GRAD' 0;
+    }
+  }
+  .diskchart-unit {
+    font-size: 0.5em;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  /* Slabs as the node drawing's: solid for Shukuzo, outlined for the
+     archive. */
+  .diskchart-skin {
+    stroke-width: 2.5;
+  }
+  .diskchart-edge {
+    fill: none;
+    stroke-width: 2;
+  }
+  .diskchart-solid .diskchart-skin {
+    fill: var(--ink);
+    stroke: var(--field);
+  }
+  .diskchart-solid .diskchart-edge {
+    stroke: var(--field);
+  }
+  .diskchart-open .diskchart-skin {
+    fill: var(--field);
+    stroke: var(--ink);
+  }
+  .diskchart-open .diskchart-edge {
+    stroke: var(--ink);
+  }
+
+  .diskchart-ground {
+    fill: none;
+    stroke: var(--ink-soft);
+    stroke-width: 1.5;
+  }
+
+  /* The story. Each of the tower's slabs hangs a little above its place,
+     drops onto it and settles with a small lift, never dipping below it, from
+     the ground up. */
+  .diskchart-settle {
+    animation: diskchart-settle 360ms linear var(--d) both;
+  }
+  @keyframes diskchart-settle {
+    from {
+      opacity: 0;
+      transform: translateY(calc(-1 * var(--drop)));
+      animation-timing-function: cubic-bezier(0.5, 0, 1, 1);
+    }
+    30% {
+      opacity: 1;
+    }
+    55% {
+      transform: none;
+      animation-timing-function: cubic-bezier(0, 0, 0.4, 1);
+    }
+    75% {
+      transform: translateY(calc(-0.12 * var(--drop)));
+      animation-timing-function: cubic-bezier(0.6, 0, 1, 1);
+    }
+    100% {
+      transform: none;
+    }
+  }
+  .diskchart-joins .diskchart-leader {
+    stroke-dasharray: 1;
+    animation: diskchart-draw 240ms var(--ease) var(--d) both;
+  }
+  @keyframes diskchart-draw {
+    from {
+      stroke-dashoffset: 1;
+    }
+  }
+  .diskchart-joins .diskchart-dot {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: diskchart-pop 220ms var(--ease-stamp) calc(var(--d) - 80ms) both;
+  }
+  @keyframes diskchart-pop {
+    from {
+      transform: scale(0);
+    }
+  }
+</style>

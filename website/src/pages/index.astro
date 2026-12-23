@@ -1,0 +1,211 @@
+---
+import Base from '../layouts/Base.astro';
+import Comparison from '../components/Comparison.astro';
+import Hero from '../components/page/Hero.astro';
+import Section from '../components/page/Section.astro';
+import Split from '../components/page/Split.astro';
+import Points from '../components/page/Points.astro';
+import Drawing from '../components/page/Drawing.astro';
+import Start from '../components/page/Start.astro';
+import Terminal from '../components/Terminal.astro';
+---
+
+<Base
+  signed
+  title="Shukuzo | A small, lean, queryable node for Bittensor"
+  description="Shukuzo is a Subtensor node for Bittensor. It keeps the whole Finney archive in 413 GB, serves 12× the JSON-RPC throughput, and answers SQL over every block it keeps."
+>
+  <Hero
+    headline={['*Shukuzo* is a *small,*', '*lean* and *queryable*', 'node for Bittensor']}
+    text="A Subtensor node with 10× less disk, less memory, 12× the JSON-RPC throughput and SQL built in."
+    start={{ href: '#start', label: 'Start a node' }}
+    docs={{ href: '/docs', label: 'Read the docs' }}
+    stats={[
+      { value: '413', unit: 'GB', label: 'the whole chain on disk', note: 'about 4.3 TB on node-subtensor' },
+      { value: '12×', label: 'JSON-RPC throughput', note: '34,088 vs 2,781 req/s on 4 cores' },
+      { value: '1,926', label: 'SQL tables, ready to query', note: 'none on node-subtensor' },
+    ]}
+  />
+
+  <Section id="history">
+    <Split
+      id="history-title"
+      name="Small"
+      title="10× less disk"
+      text="A `node-subtensor` archive grows by more than a terabyte a year and reaches 4 to 5 TB today. Shukuzo holds the whole Finney chain from genesis in 413 GB."
+      flip
+    >
+      <Drawing name="DiskChart" width={480} height={420} />
+    </Split>
+    <Split
+      class="apart"
+      title="Why it is smaller"
+      text="`node-subtensor` runs on Substrate, which keeps history by never deleting from its state tree, so every block adds to the pile. Shukuzo keeps only the entries each block changed, packed into immutable checksummed files."
+    >
+      <Drawing name="Press" width={1200} height={520} />
+    </Split>
+  </Section>
+
+  <Section id="keep">
+    <Split
+      id="keep-title"
+      flip
+      title="History on demand"
+      text="To keep every block, `node-subtensor` executes them all from genesis, one by one. Shukuzo proves finality to a recent block, builds the history you keep up to it from peers' history files, checks every state root on the way, and follows the head."
+    >
+      <Drawing name="SyncStrand" width={1200} height={460} />
+    </Split>
+    <Points
+      items={[
+        { title: 'The default', text: 'No flag. Last 256 finalized states and every block body.' },
+        { title: 'A state window', text: '`--state-pruning N` and `--blocks-pruning N`, adjustable on restart.' },
+        { title: 'Every block', text: '`--state-pruning archive-canonical`. The whole Finney chain in 413 GB.' },
+      ]}
+    />
+  </Section>
+
+  <Section id="state">
+    <Split
+      id="state-title"
+      name="Lean"
+      wide
+      title="A fraction of the memory"
+      text="Substrate keeps state as a tree, so every read walks a path and every write rewrites one. Shukuzo keeps one ordered table and builds the tree only to check it. A live Finney archive runs in about 1 GB of RAM, handles 10,000 WebSocket subscriptions in under 1 GB, and stays up under a 4 GB limit where `node-subtensor` runs out of memory."
+    >
+      <Drawing name="TreeOrTable" width={1200} height={560} />
+    </Split>
+  </Section>
+
+  <Section
+    id="query"
+    name="Queryable"
+    title="SQL instead of an indexer"
+    line="Chain data sits under hashed keys and events are gone a block later, so teams build indexers to read them. Shukuzo decodes storage, calls and events into 1,926 SQL tables and 1,139 routines with no schema to write."
+  >
+    <div class="piece">
+      <Drawing name="SqlDesk" width={1200} height={600} />
+    </div>
+    <Points
+      items={[
+        {
+          title: 'Every storage entry',
+          text: 'Current state (`Pallet.Entry`), change history (`changes.Pallet.Entry`) and time travel (`VERSION AS OF`, `TIMESTAMP AS OF`).',
+        },
+        { title: 'Blocks, calls and events', text: 'Decoded calls, signers, events and account indexes (`keys`, `events`), joined in one query.' },
+        { title: 'From the prompt or your code', text: '`shukuzo query`, ADBC, Arrow JDBC or any Flight SQL client. Export as table, JSON, CSV or Parquet.' },
+      ]}
+    />
+  </Section>
+
+  <Section
+    id="node"
+    title="Still a full node"
+    line="The storage is new. Everything else is the node you know. It follows the chain or authors blocks with authority keys, and serves Substrate JSON-RPC, Subtensor's 41 custom methods and Frontier's 55 Ethereum methods, so `btcli` and the Bittensor SDK work unchanged."
+  >
+    <div class="proof">
+      <Drawing name="FullNode" width={1200} height={480} />
+      {/* The coldkey on a line of its own, so no word of the command breaks. */}
+      <Terminal
+        class="btcli"
+        copy={false}
+        commands={[
+          {
+            lines: [
+              'btcli --network ws://127.0.0.1:9944 query balance \\',
+              '  --coldkey \\',
+              '  5HKgun2NsgGUsJkamtEXHno5HiSrjnEAWq3zEUaJicfEHCy9',
+            ],
+          },
+        ]}
+        printed={['τ0.047400762']}
+      />
+    </div>
+    <Points
+      items={[
+        { title: 'Every state root checked', text: 'Every kept block is checked against its header before the store commits it.' },
+        { title: '196 runtime versions', text: 'From Finney genesis through spec 508, with Aura, BABE and post-quantum consensus.' },
+        { title: 'Proofs anyone can check', text: '`shukuzo verify` checks a proof, finality included, against the chain spec alone.' },
+        { title: 'Run a local chain', text: 'Test your app with Aura or seal blocks on demand.' },
+      ]}
+    />
+  </Section>
+
+  <Section id="numbers" title="Compared with node-subtensor">
+    <Comparison
+      groups={[
+        {
+          label: 'Disk',
+          rows: [
+            { label: 'Whole Finney archive', ours: ['413 GB', 413], theirs: ['~4.3 TB', 4300] },
+            { label: 'Per block', ours: ['42.4 KB', 42.4], theirs: ['~441 KB', 441] },
+            { label: 'Written during warp sync', ours: ['2.24 GB', 2.24], theirs: ['2.36 GB', 2.36] },
+          ],
+        },
+        {
+          label: 'Memory',
+          rows: [
+            { label: 'Warp sync to the head', ours: ['938 MB', 0.938], theirs: ['5.52 GB', 5.52] },
+            { label: '10,000 live WebSocket subscriptions', ours: ['802 MB', 0.802], theirs: ['3.81 GB', 3.81] },
+            { label: 'Peak under RPC load, 4 cores', ours: ['562 MB', 0.562], theirs: ['2.90 GB', 2.9] },
+          ],
+        },
+        {
+          label: 'Speed',
+          rows: [
+            { label: 'Mixed JSON-RPC, 4 cores', ours: ['34,088 req/s', 34088], theirs: ['2,781 req/s', 2781] },
+            { label: 'Tail latency at 64 clients (p99)', ours: ['10.5 ms', 10.5], theirs: ['156 ms', 156] },
+            { label: 'Warp sync to the head', ours: ['75 s', 75], theirs: ['245 s', 245] },
+          ],
+        },
+      ]}
+      link={{ href: '/docs/numbers', label: 'Details in the docs' }}
+    />
+  </Section>
+
+  <Start id="start" title="Start a node" line="Bittensor's public endpoints allow about one request a second. Your own node has no rate limit." />
+</Base>
+
+<style>
+  /* An interactive drawing at the full width. */
+  .piece {
+    display: grid;
+    gap: clamp(1rem, 2vw, 1.5rem);
+  }
+
+  /* The full node with btcli answering it: on wide screens the panel stands
+     in the drawing's open upper right, over the runtime; below that, under
+     the drawing. */
+  .proof {
+    display: grid;
+    gap: clamp(1.5rem, 3vw, 2rem);
+  }
+  @media (min-width: 75rem) {
+    .proof > :global(*) {
+      grid-area: 1 / 1;
+    }
+    .proof > :global(.terminal) {
+      justify-self: end;
+      align-self: start;
+    }
+  }
+  /* A word never breaks: the address, wider than a phone's panel, scrolls
+     inside it. */
+  :global(.terminal.btcli .lines) {
+    overflow-x: auto;
+  }
+  :global(.terminal.btcli .typed) {
+    overflow-wrap: normal;
+  }
+  :global(.terminal.btcli .word) {
+    max-width: none;
+  }
+
+  /* The heading on one line, so the columns fit a laptop screen under it;
+     the key sits at the right of the heading's line. */
+  :global(#numbers-title) {
+    max-width: none;
+  }
+  :global(#numbers) {
+    position: relative;
+  }
+</style>

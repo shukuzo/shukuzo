@@ -1,0 +1,2096 @@
+---
+// FullNode: the node opened into its parts, and the part that executes blocks
+// pulled out of it and opened, in one exploded view.
+//
+// The node is a stack of isometric slabs, a little apart, each with its name
+// painted on its down-left face: outlined for Substrate's own parts, solid for
+// Shukuzo's. The base is the store, with a shallow drawer pulled out to show
+// sealed files and a strip of table rows. Small doors are the node's ports.
+// Above the stack the storehouse's tiled roof hangs like a lifted lid.
+//
+// The executor slab stands a little out of the stack along its own long axis
+// (+x, down-right), and two dashed guides run on from the lower edge of its
+// end to the runtime, the machine that is what the executor does, as if the
+// slab had been pulled all the way out and opened. The machine stands on the
+// state table, whose rows reach out in front of it; it has a hopper on top,
+// its name and a little window on its down-left face and an arched outlet on
+// its down-right face.
+//
+// The labels stand from the first frame, and so does a match: the block
+// executed last, its header's tag, the root the runtime computed and the
+// equals sign between them, so the drawing says all it has to say before
+// anything moves. Story, told once (data-rest) and resting on the next match:
+// the slabs and the lid settle, bottom first, and the drawer slides out; the
+// executor slides out and the guides ink out to the machine. A block comes out
+// of the P2P door, small enough to pass it, grows as it hops or falls into
+// the hopper and is swallowed. Two rows of the state table flip while extrinsics
+// pass the window; the old match clears and the blocks before move up a
+// place; the block slides out of the arch and hops to its place; its
+// header stands up over it as a tag on a stick (`state root 0x8c1f…20ab`), a
+// strip with the root the runtime computed comes out after it and stands
+// beside the tag, an equals sign inks itself between them and the block turns
+// solid. Beside it sleep blocks executed before. The plain style (reduced
+// motion, no JavaScript) is that rest frame.
+//
+// Three compositions from one description, chosen by the drawing's own width:
+// wide, the node left and the machine and the match right of it, the guides
+// running on along the slab's axis to the state table; mid, the same with
+// larger type for tablets and phones held sideways; tall, for phones, the
+// machine and the match under the node, the guides turning down to the
+// hopper's rim. The right face's port labels stand at the end of leaders
+// rising along that face's own edge, clear of the block's way. Every keyframe is
+// generated below from one set of event times and each composition's own
+// geometry. Animated transforms sit on plain wrapper groups, never on a cast
+// character's own group, whose position is its CSS translate. Painting order
+// does the hiding: the arriving block is drawn between the hopper's inside and
+// its front walls, and whatever passes a door or the outlet is clipped to the
+// opening and everything outside the part it leaves.
+import '../../styles/cast.css';
+import Block from '../cast/Block.astro';
+import Sealed from '../cast/Sealed.astro';
+import { BLOCK_HEIGHT, SEALED, blockUnit } from '../cast/cast';
+import { HOUSE } from '../cast/house';
+import { hand, handBox, handEllipse, handIso, handLine, handRect, seedOf } from '../../lib/hand';
+import { planeMatrix, project, type Point } from '../../lib/iso';
+
+type Vec = [number, number];
+type Tone = 'open' | 'solid';
+type Side = 'left' | 'right';
+
+const cos30 = Math.cos(Math.PI / 6);
+const num = (v: number) => Math.round(v * 10) / 10 + 0;
+
+// ---- Screen geometry helpers ---------------------------------------------
+
+// A rectangle whose top-left and bottom-right corners step in by `c`, as
+// every solid of the page is cut.
+const cutRect = (x: number, y: number, w: number, h: number, c: number) =>
+  `M${x + c} ${y}H${x + w}V${y + h - c}H${x + w - c}V${y + h}H${x}V${y + c}H${x + c}Z`;
+
+// The convex hull of screen points (monotone chain).
+function hull(points: Vec[]): Vec[] {
+  const p = [...points].sort((u, v) => u[0] - v[0] || u[1] - v[1]);
+  const cross = (o: Vec, u: Vec, v: Vec) => (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0]);
+  const half = (list: Vec[]) => {
+    const h: Vec[] = [];
+    for (const q of list) {
+      while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], q) <= 0) h.pop();
+      h.push(q);
+    }
+    return h.slice(0, -1);
+  };
+  return [...half(p), ...half([...p].reverse())];
+}
+const poly = (pts: Vec[]) => 'M' + pts.map((p) => `${num(p[0])} ${num(p[1])}`).join('L') + 'Z';
+const area = (p: Vec[]) => p.reduce((sum, q, i) => sum + q[0] * p[(i + 1) % p.length][1] - p[(i + 1) % p.length][0] * q[1], 0);
+const wound = (p: Vec[], cw: boolean) => (area(p) > 0 === cw ? p : [...p].reverse());
+// One nonzero clip: everywhere in the frame but the part's silhouette, and
+// the opening's tunnel, so a point counts when it is outside the part or in
+// the tunnel. A thing passing the opening along the tunnel's axis shows
+// through the opening while it is behind the wall and whole once in front.
+const passage = (frame: Vec[], part: Vec[], tunnel: Vec[]) =>
+  poly(wound(frame, true)) + poly(wound(part, false)) + poly(wound(tunnel, true));
+
+// ---- The node -------------------------------------------------------------
+
+interface SlabSpec {
+  key: string;
+  sign: string[];
+  tone: Tone;
+  x0: number;
+  x1: number;
+}
+interface DoorSpec {
+  slab: string;
+  face: Side;
+  at: number; // along the face from its left end as seen, world units
+  label: string[];
+}
+interface NodeSpec {
+  seed: number;
+  u: number;
+  Wx: number;
+  Dy: number;
+  gap: number;
+  clear: number; // px between the lifted lid and the stack's top
+  layers: { h: number; slabs: SlabSpec[] }[];
+  doors: DoorSpec[];
+  owners: { slab: string; label: string[] }[];
+  sign: number; // sign size, px
+  store: number; // the store's sign size
+  lab: number; // label size
+  door: { w: number; h: number };
+  column: number; // px between the stack and a label column
+  // When set, a right face's label stands at the end of a leader this many
+  // px long running up its face's own edge (along -y), clear of what passes
+  // out of the node on that side.
+  rise?: number;
+  drawer: { x0: number; x1: number; z0: number; h: number; pull: number };
+  tilt: number;
+  slide: number; // how far the executor stands out along +x, world units
+}
+
+// The node with its world origin at screen (0, 0).
+function node(spec: NodeSpec) {
+  const { u, Wx, Dy, gap, layers } = spec;
+  const seed = (...v: number[]) => seedOf(spec.seed, ...v);
+
+  // Layer heights, bottom up.
+  let z = 0;
+  const slabs = layers.flatMap((layer, li) => {
+    const z0 = z;
+    z += layer.h + gap;
+    return layer.slabs.map((s, k) => ({ ...s, z0, h: layer.h, layer: li, k }));
+  });
+  const stackTop = z - gap;
+
+  // The lid: the storehouse's gable roof (house.ts proportions, scaled to the
+  // stack's depth), ridge along x, gable end on the down-right.
+  const scale = Dy / HOUSE.S;
+  const S = Dy;
+  const R = HOUSE.R * scale;
+  const og = HOUSE.og * scale;
+  const oe = HOUSE.oe * scale;
+  const th = HOUSE.th * scale;
+  const [f0, f1] = [-og, Wx + og];
+  const rw = 0.075 * scale;
+  const rh = 0.1 * scale;
+  const [ra, rb] = [f0 - 0.03 * scale, f1 + 0.03 * scale];
+  // Local [f, s, z] as house.ts: f from the gable end back, s from the near side.
+  const W = ([f, s, zz]: [number, number, number]): Point => [Wx - f, Dy - s, zz];
+  // The roof's underside and top at s, for eaves at height eaveZ.
+  const roofAt = (eaveZ: number, s: number) => {
+    const under = eaveZ + R - (R / (S / 2)) * Math.abs(s - S / 2);
+    return { under, top: under + th };
+  };
+  // The roof's outline points for eaves at eaveZ, and the point it tilts
+  // about: the gable end's foot.
+  const roofPoints = (eaveZ: number): Vec[] => {
+    const ss = [-oe, S / 2, S + oe];
+    const fs = Array.from({ length: 25 }, (_, i) => ra + ((rb - ra) * i) / 24);
+    return fs.flatMap((f) =>
+      ss.flatMap((sv) => {
+        const r = roofAt(eaveZ, sv);
+        return [project(W([f, sv, r.under]), u), project(W([f, sv, r.top + rh + 0.12 * scale]), u)] as Vec[];
+      }),
+    );
+  };
+  const pivotOf = (eaveZ: number): Vec => project(W([rb, S / 2, roofAt(eaveZ, -oe).under]), u) as Vec;
+  const turn = (p: Vec, c: Vec): Vec => {
+    const a = (spec.tilt * Math.PI) / 180;
+    const [dx, dy] = [p[0] - c[0], p[1] - c[1]];
+    return [c[0] + dx * Math.cos(a) - dy * Math.sin(a), c[1] + dx * Math.sin(a) + dy * Math.cos(a)];
+  };
+  // The stack's top edge as seen: from its left corner up to the far corner,
+  // then down to the right corner.
+  const [lt, ft, rt] = ([[0, Dy, stackTop], [0, 0, stackTop], [Wx, 0, stackTop]] as Point[]).map((p) => project(p, u));
+  const ridgeLine = (sx: number) =>
+    sx < ft[0] ? lt[1] + ((ft[1] - lt[1]) * (sx - lt[0])) / (ft[0] - lt[0]) : ft[1] + ((rt[1] - ft[1]) * (sx - ft[0])) / (rt[0] - ft[0]);
+  // Lift the lid until its lowest edge, tilted, clears the stack's top by
+  // spec.clear px everywhere above it, so no slab's top or sign is covered.
+  const reach = Math.max(
+    ...roofPoints(stackTop)
+      .map((p) => turn(p, pivotOf(stackTop)))
+      .filter(([sx]) => sx >= lt[0] && sx <= rt[0])
+      .map(([sx, sy]) => sy - ridgeLine(sx)),
+  );
+  const eaveZ = stackTop + (reach + spec.clear) / u;
+  const ridge = roofAt(eaveZ, S / 2);
+  const near = roofAt(eaveZ, -oe);
+  const capTop = ridge.top + rh;
+  const sideFoot = roofAt(eaveZ, S / 2 - rw).top;
+  const lidCentre = pivotOf(eaveZ);
+  const lidTurned = roofPoints(eaveZ).map((p) => turn(p, lidCentre));
+
+  const at = (p: Point): Vec => project(p, u) as Vec;
+  const ink = (points: Point[], sd: number, closed = true) => hand(points.map(at), { closed, seed: sd });
+
+  // The executor stands out along +x by this much on screen.
+  const slideBy = at([spec.slide, 0, 0]);
+
+  // Slabs.
+  const drawn = slabs.map((s, i) => {
+    const w = s.x1 - s.x0;
+    const box = handBox(s.x0, 0, s.z0, w, Dy, s.h, u, { seed: seed(i, 7) });
+    const signSize = s.key === 'store' ? spec.store : spec.sign;
+    // The sign: on the down-left face, art x along +x, art y down the face.
+    const face = { width: w * u, height: s.h * u };
+    const lead = signSize * 1.12;
+    const block = s.sign.length * lead;
+    const signTop = s.key === 'store' ? face.height * 0.42 - block / 2 : face.height / 2 - block / 2;
+    return {
+      ...s,
+      box,
+      // It comes down from a quarter of its thickness above its place.
+      drop: num(0.25 * s.h * u),
+      d: s.layer * 90 + s.k * 30,
+      plane: planeMatrix('left', [s.x0, Dy, s.z0 + s.h], u),
+      signSize,
+      signX: (() => {
+        // Centre the sign in the face's clear part: left of the drawer, right of a door.
+        if (s.key === 'store') return (spec.drawer.x0 - s.x0) * u * 0.5;
+        // Clear of a door on this face, or of an owner's leader dot.
+        const door = spec.doors.find((d) => d.slab === s.key && d.face === 'left');
+        const owned = spec.owners.some((o) => o.slab === s.key);
+        const from = door ? (door.at + spec.door.w + 0.1) * u : owned ? 0.3 * u : 0;
+        return (from + face.width) / 2;
+      })(),
+      signLines: s.sign.map((t, k) => ({ t, y: num(signTop + lead * (k + 0.78)) })),
+    };
+  });
+  const byKey = Object.fromEntries(drawn.map((s) => [s.key, s]));
+  const exec = byKey.executor;
+
+  // Doors: an opening in the face, its sill and the jamb that shows the
+  // slab's thickness, as the storehouse's open door does.
+  const doors = spec.doors.map((d, i) => {
+    const s = byKey[d.slab];
+    const { w: dw } = spec.door;
+    const dh = Math.min(spec.door.h, s.h - 0.16);
+    const z0 = s.z0 + (s.h - dh) / 2 - 0.02;
+    const z1 = z0 + dh;
+    const t = 0.12;
+    const e = 0.07;
+    // Face coordinates: along the face from its left end as seen, up, and
+    // into the slab.
+    const F = (al: number, zz: number, dep = 0): Point =>
+      d.face === 'left' ? [s.x0 + al, Dy - dep, zz] : [s.x1 - dep, Dy - al, zz];
+    const [a0, a1] = [d.at, d.at + dw];
+    const rect = (l: number, r: number, b: number, tp: number) => [F(l, b), F(l, tp), F(r, tp), F(r, b)];
+    const hole = rect(a0, a1, z0, z1);
+    const surround = rect(a0 - e, a1 + e, z0 - e * 0.6, z1 + e);
+    // The inner wall that faces the viewer: the left one on a down-left face,
+    // the right one on a down-right face.
+    const side = d.face === 'left' ? a0 : a1;
+    const jamb = [F(side, z0), F(side, z0, t), F(side, z1, t), F(side, z1)];
+    const sill = [F(a0, z0), F(a1, z0), F(a1, z0, t), F(a0, z0, t)];
+    const centre = F((a0 + a1) / 2, (z0 + z1) / 2);
+    const sd = seed(i, 31);
+    return {
+      tone: s.tone,
+      key: s.key,
+      surround: ink(surround, sd + 3),
+      hole: ink(hole, sd),
+      jamb: ink(jamb, sd + 1),
+      sill: ink(sill, sd + 2),
+      dot: at(centre),
+      // The surround's top edge, middle: where a rising leader leaves, above
+      // anything that comes out of the door.
+      top: at(F((a0 + a1) / 2, z1 + e)),
+      side: d.face,
+      label: d.label,
+      // For what passes the door: the opening and its sill's middle, in world.
+      holeWorld: hole,
+      sillWorld: F((a0 + a1) / 2, z0),
+      width: dw,
+      height: dh,
+    };
+  });
+
+  // The store's drawer: a shallow tray pulled out along +y from a slot in
+  // the store's down-left face.
+  const dr = spec.drawer;
+  const wall = 0.07;
+  const slotPad = 0.05;
+  const slot: Point[] = [
+    [dr.x0 - slotPad, Dy, dr.z0 - slotPad],
+    [dr.x0 - slotPad, Dy, dr.z0 + dr.h + slotPad],
+    [dr.x1 + slotPad, Dy, dr.z0 + dr.h + slotPad],
+    [dr.x1 + slotPad, Dy, dr.z0 - slotPad],
+  ];
+  // The tray reaches back into the store, but never out of its back when pushed in.
+  const trayY0 = Dy - Math.min(0.6, Dy - dr.pull - 0.08);
+  const trayY1 = Dy + dr.pull;
+  const tray = handBox(dr.x0, trayY0, dr.z0, dr.x1 - dr.x0, trayY1 - trayY0, dr.h, u, { seed: seed(77) });
+  const trayTop = dr.z0 + dr.h;
+  const floorZ = dr.z0 + wall;
+  const inside = ink(
+    [
+      [dr.x0 + wall, trayY0, trayTop],
+      [dr.x1 - wall, trayY0, trayTop],
+      [dr.x1 - wall, trayY1 - wall, trayTop],
+      [dr.x0 + wall, trayY1 - wall, trayTop],
+    ],
+    seed(78),
+  );
+  // The pull: a short bar on the tray's front.
+  const pullAt = (dr.x0 + dr.x1) / 2;
+  const pull = ink(
+    [
+      [pullAt - 0.22, trayY1, dr.z0 + dr.h * 0.5],
+      [pullAt + 0.22, trayY1, dr.z0 + dr.h * 0.5],
+    ],
+    seed(79),
+    false,
+  );
+  // Contents: two stacks of sealed files, then a strip of table rows.
+  const k = 0.62; // a sealed file's unit, as a share of ours
+  const sealedSize = (SEALED.w + SEALED.d) * cos30 * k * u;
+  const midY = Dy + (dr.pull - wall) / 2 + 0.02;
+  const files = [
+    { x: dr.x0 + wall + 0.12 + (SEALED.w * k) / 2, n: 3 },
+    { x: dr.x0 + wall + 0.24 + SEALED.w * k * 1.5, n: 2 },
+  ].map((f) => ({ at: at([f.x, midY, floorZ]), n: f.n }));
+  const card = {
+    x0: dr.x0 + wall + 0.36 + SEALED.w * k * 2 + 0.06,
+    x1: dr.x1 - wall - 0.1,
+    y0: Dy + 0.12,
+    y1: trayY1 - wall - 0.1,
+    z: floorZ + 0.02,
+  };
+  const cardPath = ink(
+    [
+      [card.x0, card.y0, card.z],
+      [card.x1, card.y0, card.z],
+      [card.x1, card.y1, card.z],
+      [card.x0, card.y1, card.z],
+    ],
+    seed(80),
+  );
+  // Rows on the card, drawn flat on its top: a key cell and a value bar.
+  const cw = (card.x1 - card.x0) * u;
+  const ch = (card.y1 - card.y0) * u;
+  const rowCount = 4;
+  const rowH = ch / rowCount;
+  const rows = Array.from({ length: rowCount }, (_, r) => {
+    const y = rowH * (r + 0.5);
+    const bars = [0.78, 0.5, 0.66, 0.38];
+    return {
+      key: hand([[cw * 0.1, y], [cw * 0.22, y]], { seed: r + 3 }),
+      value: hand([[cw * 0.32, y], [cw * (0.32 + 0.58 * bars[r]), y]], { seed: r + 9 }),
+    };
+  });
+  const cardPlane = (() => {
+    const [e, f] = at([card.x0, card.y0, card.z]);
+    const c = Math.round(cos30 * 1e4) / 1e4;
+    return `matrix(${c} 0.5 ${-c} 0.5 ${e} ${f})`;
+  })();
+
+  // The mask that hides the tray while it is inside the store: everything
+  // but the store's silhouette, plus the slot swept out along +y.
+  const store = byKey.store;
+  const faceStore = (
+    [
+      [0, 0, store.z0 + store.h],
+      [Wx, 0, store.z0 + store.h],
+      [Wx, 0, store.z0],
+      [Wx, Dy, store.z0],
+      [0, Dy, store.z0],
+      [0, Dy, store.z0 + store.h],
+    ] as Point[]
+  ).map(at);
+  const sweep = [
+    [dr.x0 - slotPad, Dy, dr.z0 + dr.h + slotPad],
+    [dr.x1 + slotPad, Dy, dr.z0 + dr.h + slotPad],
+    [dr.x1 + slotPad, Dy, dr.z0 - slotPad],
+    [dr.x1 + slotPad, Dy + dr.pull + 0.2, dr.z0 - slotPad],
+    [dr.x0 - slotPad, Dy + dr.pull + 0.2, dr.z0 - slotPad],
+    [dr.x0 - slotPad, Dy + dr.pull + 0.2, dr.z0 + dr.h + slotPad],
+  ].map((p) => at(p as Point));
+  const [pdx, pdy] = [-cos30 * dr.pull * u, 0.5 * dr.pull * u];
+
+  // The lid's parts, in painter's order, as the storehouse draws its roof.
+  const L = (pts: [number, number, number][], sd: number, closed = true) => ink(pts.map(W), seed(200 + sd), closed);
+  const rowsN = 14;
+  const rowF = Array.from({ length: rowsN }, (_, i) => f0 + ((f1 - f0) * (i + 0.5)) / rowsN);
+  const lid = {
+    farSlope: L([[f0, S / 2, ridge.top], [f1, S / 2, ridge.top], [f1, S + oe, near.top], [f0, S + oe, near.top]], 3),
+    nearSlope: L([[f0, S / 2, ridge.top], [f0, -oe, near.top], [f1, -oe, near.top], [f1, S / 2, ridge.top]], 4),
+    tiles: rowF.map((f, i) => L([[f, S / 2 - 0.05, ridge.top - 0.03], [f, -oe + 0.03, near.top]], 50 + i, false)).join(''),
+    eave: L([[f0, -oe, near.top], [f1, -oe, near.top], [f1, -oe, near.under], [f0, -oe, near.under]], 5),
+    tileEnds: rowF
+      .map((f, i) => {
+        const [ex, ey] = at(W([f, -oe, (near.top + near.under) / 2]));
+        return handEllipse(ex, ey, 0.05 * u * scale, 0.045 * u * scale, { seed: 90 + i });
+      })
+      .join(''),
+    verge: L(
+      [
+        [f0, -oe, near.top],
+        [f0, S / 2, ridge.top],
+        [f0, S + oe, near.top],
+        [f0, S + oe, near.under],
+        [f0, S / 2, ridge.under],
+        [f0, -oe, near.under],
+      ],
+      6,
+    ),
+    capSide: L([[ra, S / 2 - rw, capTop], [rb, S / 2 - rw, capTop], [rb, S / 2 - rw, sideFoot], [ra, S / 2 - rw, sideFoot]], 60),
+    capTop: L([[ra, S / 2 - rw, capTop], [rb, S / 2 - rw, capTop], [rb, S / 2 + rw, capTop], [ra, S / 2 + rw, capTop]], 61),
+    capEnd: L(
+      [
+        [ra, S / 2 - rw, capTop + 0.12 * scale],
+        [ra, S / 2 + rw, capTop + 0.12 * scale],
+        [ra, S / 2 + rw, sideFoot],
+        [ra, S / 2, ridge.top],
+        [ra, S / 2 - rw, sideFoot],
+      ],
+      62,
+    ),
+    centre: at(W([rb, S / 2, near.under])),
+  };
+
+  // Labels: owners first, then ports. A label column on each side of the stack.
+  const textW = (label: string[]) => Math.max(...label.map((t) => t.length)) * 0.66 * spec.lab;
+  const leftCol = num(lt[0] - spec.column);
+  const rightCol = num(rt[0] + spec.column);
+  const ownerDots = spec.owners.map((o) => {
+    const s = byKey[o.slab];
+    const zz = s.key === 'store' ? s.z0 + s.h * 0.58 : s.z0 + s.h * 0.4;
+    return { dot: at([s.x0 + 0.1, Dy, zz]), label: o.label, side: 'left' as Side, owner: true, solid: s.tone === 'solid' };
+  });
+  const lead = spec.lab * 1.2;
+  const labels = [
+    ...doors.map((d) => ({ dot: spec.rise !== undefined && d.side === 'right' ? d.top : d.dot, label: d.label, side: d.side, owner: false, solid: false })),
+    ...ownerDots,
+  ]
+    .sort((a, b) => a.dot[1] - b.dot[1])
+    .map((l, i) => {
+      const risen = l.side === 'right' && spec.rise !== undefined;
+      const tip: Vec = risen ? [num(l.dot[0] + spec.rise! * cos30), num(l.dot[1] - spec.rise! * 0.5)] : l.dot;
+      const x = risen ? num(tip[0] + 8) : l.side === 'left' ? leftCol : rightCol;
+      const baseline = tip[1] + spec.lab * 0.34 - ((l.label.length - 1) * lead) / 2;
+      const end = l.side === 'left' ? x + 10 : x - 10;
+      const w = textW(l.label);
+      // An owner's label opens with a swatch of its tone, so the two read as
+      // the drawing's key: outlined is Substrate's, solid is Shukuzo's.
+      const sw = num(spec.lab * 0.62);
+      const swatchX = num(x - l.label[0].length * 0.63 * spec.lab - spec.lab * 0.28 - sw);
+      const swatch = l.owner ? cutRect(swatchX, num(baseline - sw * 0.95), sw, sw, num(sw / 4)) : '';
+      return {
+        ...l,
+        i,
+        x,
+        swatch,
+        anchor: l.side === 'left' ? 'end' : 'start',
+        lines: l.label.map((t, k) => ({ t, y: num(baseline + k * lead) })),
+        leader: risen ? `M${l.dot[0]} ${l.dot[1]}L${tip[0]} ${tip[1]}` : `M${l.dot[0]} ${l.dot[1]}H${num(end)}`,
+        // The label's box, for the drawing's bounds.
+        box: {
+          x0: l.side === 'left' ? (l.owner ? Math.min(x - w, swatchX - 1) : x - w) : x,
+          x1: l.side === 'left' ? x : x + w,
+          y0: baseline - spec.lab * 0.8,
+          y1: baseline + (l.label.length - 1) * lead + spec.lab * 0.25,
+        },
+      };
+    });
+
+  // The lattice band along the store's foot, as on the storehouse's walls.
+  const bandH = 0.22;
+  const bandBox = handBox(0, 0, 0, Wx, Dy, bandH, u, { seed: seed(5) });
+  const inset = 2.5 / u;
+  const band = {
+    left: bandBox.left,
+    right: bandBox.right,
+    leftPlane: planeMatrix('left', [inset, Dy, bandH - inset], u),
+    rightPlane: planeMatrix('right', [Wx, Dy - inset, bandH - inset], u),
+    leftW: num((Wx - 2 * inset) * u),
+    rightW: num((Dy - 2 * inset) * u),
+    h: num((bandH - 2 * inset) * u),
+  };
+
+  // The node's bounds on screen.
+  const pts: Vec[] = [
+    ...([
+      [0, 0, 0],
+      [Wx, 0, 0],
+      [Wx, Dy, 0],
+      [0, Dy, 0],
+      [0, Dy, stackTop],
+      [0, 0, stackTop],
+      [Wx, 0, stackTop],
+      [dr.x1, Dy + dr.pull, dr.z0],
+      [exec.x1 + spec.slide, 0, exec.z0],
+      [exec.x1 + spec.slide, Dy, exec.z0],
+    ] as Point[]).map(at),
+    ...lidTurned,
+  ];
+  const bounds = {
+    x0: Math.min(...pts.map((p) => p[0]), ...labels.map((l) => l.box.x0)),
+    x1: Math.max(...pts.map((p) => p[0]), ...labels.map((l) => l.box.x1)),
+    y0: Math.min(...pts.map((p) => p[1]), ...labels.map((l) => l.box.y0)),
+    y1: Math.max(...pts.map((p) => p[1]), ...labels.map((l) => l.box.y1)),
+  };
+
+  // The network slab's silhouette, which the arriving block leaves through
+  // its door.
+  const net = byKey.network;
+  const netSilhouette = hull(
+    ([0, net.h].flatMap((dz) =>
+      [
+        [net.x0, 0],
+        [net.x1, 0],
+        [net.x1, Dy],
+        [net.x0, Dy],
+      ].map(([x, y]) => [x, y, net.z0 + dz]),
+    ) as Point[]).map(at),
+  );
+
+  return {
+    spec,
+    u,
+    at,
+    lidDrop: num(0.25 * th * u),
+    band,
+    drawn,
+    exec,
+    slideBy,
+    doors,
+    slot: ink(slot, seed(76)),
+    tray,
+    inside,
+    pull,
+    files,
+    sealedSize: num(sealedSize),
+    cardPath,
+    cardPlane,
+    rows,
+    mask: { face: faceStore, sweep },
+    pullBy: [num(pdx), num(pdy)],
+    lid,
+    labels,
+    bounds,
+    netSilhouette,
+  };
+}
+
+// ---- The runtime ----------------------------------------------------------
+
+// The machine, in its own world units (um px each), origin at the centre of
+// its footprint on the state table's floor. Half-width a along x, half-depth
+// b along y.
+const a = 1.15;
+const b = 1.0;
+const tableH = 0.2; // the state table the machine stands on
+const zb = 0.38; // underside of the body (short feet below)
+const T = zb + 1.5; // top of the body
+const hb = 0.55; // hopper throat, half-side
+const hr = 0.86; // hopper rim, half-side
+const HT = T + 0.72; // rim height
+const yc = -0.15; // outlet centre along y
+const holeHalf = 0.56;
+const holeTop = zb + 0.95;
+// The state table: under the machine, reaching out in front of it along +y.
+const table = { x: -a - 0.18, y: -b - 0.18, w: 2 * a + 0.36, d: 2 * b + 0.18 + 1.75 };
+
+interface MachineLayout {
+  um: number;
+  mo: Vec; // screen point of the machine's origin
+  M: Vec; // where the match is made: the block's foot
+  // The places of blocks executed before, feet.
+  row: Vec[];
+  block: number;
+  font: number; // the tag's and the strip's text size
+  tagW: number;
+  sign: number; // the painted sign's size
+  stick: number;
+  under: boolean; // the match stands on a line under the machine
+}
+
+function machine(L: MachineLayout, frame: Vec[]) {
+  const { um } = L;
+  const S = (p: Point): Vec => {
+    const [x, y] = project(p, um);
+    return [L.mo[0] + x, L.mo[1] + y];
+  };
+  const ub = blockUnit(L.block);
+  const bh = BLOCK_HEIGHT * ub; // block height in px
+
+  const tableBox = handBox(table.x, table.y, 0, table.w, table.d, tableH, um, { seed: 3 });
+
+  // Feet: three show.
+  const feet = [
+    [a - 0.3, -b + 0.04],
+    [-a + 0.04, b - 0.3],
+    [a - 0.3, b - 0.3],
+  ].map(([x, y], i) => handBox(x, y, tableH, 0.26, 0.26, zb - tableH, um, { seed: 30 + i }));
+
+  const body = handBox(-a, -b, zb, 2 * a, 2 * b, T - zb, um, { seed: 5 });
+
+  // The hopper: a square funnel on top, wider at the rim.
+  const q = (pts: Point[], seed: number) => handIso(pts, um, { closed: true, seed });
+  const hopper = {
+    throat: q([[-hb, -hb, T], [hb, -hb, T], [hb, hb, T], [-hb, hb, T]], 40),
+    backX: q([[-hr, -hr, HT], [-hr, hr, HT], [-hb, hb, T], [-hb, -hb, T]], 41),
+    backY: q([[-hr, -hr, HT], [hr, -hr, HT], [hb, -hb, T], [-hb, -hb, T]], 42),
+    frontY: q([[-hr, hr, HT], [hr, hr, HT], [hb, hb, T], [-hb, hb, T]], 43),
+    frontX: q([[hr, hr, HT], [hr, -hr, HT], [hb, -hb, T], [hb, hb, T]], 44),
+  };
+
+  // The outlet: an arched mouth low on the right face, with a lip.
+  const arch: Point[] = [];
+  const springZ = holeTop - holeHalf * 0.7;
+  arch.push([a, yc + holeHalf, zb + 0.05]);
+  for (let i = 0; i <= 10; i++) {
+    const th = (Math.PI * i) / 10;
+    arch.push([a, yc + holeHalf * Math.cos(th), springZ + holeHalf * 0.7 * Math.sin(th)]);
+  }
+  arch.push([a, yc - holeHalf, zb + 0.05]);
+  const holePts = arch.map(S);
+  const hole = hand(
+    arch.map((p) => project(p, um)),
+    { closed: true, seed: 50, round: 1 },
+  );
+  const lip = handBox(a, yc - holeHalf - 0.06, zb - 0.07, 0.32, 2 * holeHalf + 0.12, 0.07, um, { seed: 51 });
+
+  // The sign and the window on the left face (art x along +x, y down), in
+  // proportion to the face.
+  const leftFace = planeMatrix('left', [-a, b, T], um);
+  const faceW = 2 * a * um;
+  const sign = { x: 0.14 * um, y: 0.19 * um, w: faceW - 0.28 * um, h: Math.max(0.41 * um, L.sign * 1.75) };
+  const win = { x: 0.41 * um, y: sign.y + sign.h + 0.2 * um, w: faceW - 0.82 * um, h: 0.22 * um };
+  const xt = { w: 0.12 * um, step: 0.22 * um, pad: 0.055 * um };
+
+  // The state table on its slab's top, in front of the machine (art x along
+  // +x, art y along +y).
+  const top = planeMatrix('top', [table.x + 0.16, b + 0.16, tableH], um);
+  const tableW = (table.w - 0.32) * um;
+  const rowH = 0.4 * um;
+  const rows = [0, 1, 2, 3].map((i) => {
+    const y = i * rowH;
+    const keyW = 0.2 * tableW;
+    const old = [0.42, 0.55, 0.3, 0.48][i] * tableW;
+    const now = [0.42, 0.3, 0.3, 0.62][i] * tableW;
+    return { y, keyW, old, now, changed: i === 1 || i === 3 };
+  });
+  const rule = (y: number, seed: number) => handLine([0, y], [tableW, y], { seed });
+
+  // The block's tag, drawn about the block's foot.
+  const tagH = L.font * 3.5;
+  const tagBottom = -bh - L.stick;
+  const tag = {
+    x: -L.tagW / 2,
+    y: tagBottom - tagH,
+    w: L.tagW,
+    h: tagH,
+    stick: handLine([0, -bh + 4], [0, tagBottom], { seed: 60 }),
+    line1: tagBottom - tagH + L.font * 1.45,
+    line2: tagBottom - L.font * 0.85,
+    // The tag unfolds from the card's lower edge, so neither the card nor the
+    // stick crosses the block's top while it stands up.
+    origin: num((100 * tagH) / (-bh + 4 - (tagBottom - tagH))),
+  };
+
+  // The equation: the strip, the sign, the tag, on the tag's hash line.
+  const hashY = L.M[1] + tag.line2 - L.font * 0.36;
+  const eqGap = L.font * 1.6;
+  const eqX = L.M[0] - L.tagW / 2 - eqGap; // centre of the equals sign
+  const stripH = L.font * 2.3;
+  // As long as its text needs: the stamp, then eleven mono characters.
+  const stampS = stripH * 0.52;
+  const stripW = num(stripH * 0.3 + stampS + L.font * 0.7 + 11 * L.font * 0.66 + L.font * 0.8);
+  const strip = { cx: eqX - eqGap - stripW / 2, cy: hashY };
+  const eqHalf = L.font * 0.62;
+  // The roots are data, so the strip, the sign and the tag are ruled and cut.
+  const equals = [-1, 1].map((k) => `M${num(eqX - eqHalf)} ${num(hashY + k * L.font * 0.28)}H${num(eqX + eqHalf)}`);
+  const chipCut = Math.round(L.font * 0.45);
+  const stripArt = cutRect(num(-stripW / 2), num(-stripH / 2), stripW, num(stripH), chipCut);
+  const stampX = -stripW / 2 + stripH * 0.3;
+
+  // Spots, as screen feet.
+  const I = S([a - 1.0, yc, zb + 0.05]); // inside, behind the outlet
+  const E = S([a + 1.05, yc, 0]); // on the floor in front of the outlet
+  const O = S([a + 0.38 + ub / um / 2, yc, zb]); // on the lip, just clear of the wall
+  const rimFoot = S([0, 0, HT + 0.12]);
+  const sinkFoot = S([0, 0, T + 0.02]); // on the throat, so nothing of it shows below the hopper
+
+  // The strip's flat start: lying on the lip, its far end in the mouth.
+  const flat = planeMatrix('top', [0, 0, 0], 1).match(/-?[\d.]+/g)!.map(Number);
+  const stripLen = stripW / um; // its length in world units, lying along +x
+  const insideLip = S([a - 0.15 + stripLen / 2 - stripLen, yc, zb]);
+  const lying = S([a + 0.12 + stripLen / 2, yc, zb]);
+  const lyingM = (c: Vec) =>
+    `transform:translate(${num(c[0] - strip.cx)}px,${num(c[1] - strip.cy)}px) matrix(${flat[0]},${flat[1]},${flat[2]},${flat[3]},0,0)`;
+
+  // Where the match lies below the machine, the root comes out of the state
+  // table itself: a slot in the table's front face near its corner, the strip
+  // sliding out along the table's depth, stamp first, until it is wholly
+  // clear, then standing up on the match's row just below.
+  const slotHalf = stripH / um / 2 + 0.06;
+  const slotX = a + 0.18 - slotHalf - 0.02;
+  const faceY = table.y + table.d;
+  const slotPts: Point[] = [
+    [slotX - slotHalf, faceY, 0.05],
+    [slotX + slotHalf, faceY, 0.05],
+    [slotX + slotHalf, faceY, 0.15],
+    [slotX - slotHalf, faceY, 0.15],
+  ];
+  const slot = 'M' + slotPts.map((p) => project(p, um).map(num).join(' ')).join('L') + 'Z';
+  const inSlab = S([slotX, faceY - stripLen / 2 - 0.1, 0.1]);
+  const outSlab = S([slotX, faceY + stripLen / 2 + 0.08, 0.1]);
+  const slabM = (c: Vec) =>
+    `transform:translate(${num(c[0] - strip.cx)}px,${num(c[1] - strip.cy)}px) matrix(${-flat[2]},${-flat[3]},${flat[0]},${flat[1]},0,0)`;
+
+  // The clip for what comes out of the outlet: everywhere but the body's
+  // silhouette, and the arch swept out along its own axis. Down to the lip's
+  // underside, so a hand-drawn outline inside never peeks out below the body.
+  const zc = zb - 0.07;
+  const silhouette = (
+    [
+      [-a, -b, T],
+      [a, -b, T],
+      [a, -b, zc],
+      [a, b, zc],
+      [-a, b, zc],
+      [-a, b, T],
+    ] as Point[]
+  ).map(S);
+  const [sx, sy] = ((p, r) => [r[0] - p[0], r[1] - p[1]])(S([a, yc, zb]), S([a + 4, yc, zb]));
+  // The opening as the clip sees it sits a stroke inside the drawn arch, so
+  // the arch's own outline stays in front of what passes through it; the
+  // sill stays where it is.
+  const sill = S([a, yc, zb + 0.05]);
+  const archIn = holePts.map(([x, y]): Vec => [sill[0] + (x - sill[0]) * 0.94, sill[1] + (y - sill[1]) * 0.94]);
+  const mouth = passage(frame, silhouette, hull([...archIn, ...archIn.map(([x, y]): Vec => [x + sx, y + sy])]));
+  // The same for the table's slot: outside the table, or in the slot swept
+  // out along the table's depth.
+  const tableCorners = [0, tableH].flatMap((z) =>
+    ([[table.x, table.y], [table.x + table.w, table.y], [table.x + table.w, faceY], [table.x, faceY]] as Vec[]).map(([x, y]) => S([x, y, z])),
+  );
+  const [dx, dy] = ((p, r) => [r[0] - p[0], r[1] - p[1]])(S([0, 0, 0]), S([0, 4, 0]));
+  // A stroke inside the drawn slot, so the slot's outline stays in front.
+  const slotMid = S([slotX, faceY, 0.1]);
+  const slotScreen = slotPts.map(S).map(([x, y]): Vec => [slotMid[0] + (x - slotMid[0]) * 0.9, slotMid[1] + (y - slotMid[1]) * 0.75]);
+  const slotClip = passage(frame, hull(tableCorners), hull([...slotScreen, ...slotScreen.map(([x, y]): Vec => [x + dx, y + dy])]));
+
+  // The machine's bounds on screen, the hopper and the table outermost.
+  const outline = hull(
+    (
+      [
+        [-hr, -hr, HT],
+        [hr, -hr, HT],
+        [hr, hr, HT],
+        [-hr, hr, HT],
+        [table.x, table.y, 0],
+        [table.x + table.w, table.y, 0],
+        [table.x + table.w, faceY, 0],
+        [table.x, faceY, 0],
+      ] as Point[]
+    ).map(S),
+  );
+
+  return {
+    L,
+    S,
+    ub,
+    bh,
+    tableBox,
+    feet,
+    body,
+    hopper,
+    hole,
+    lip,
+    leftFace,
+    sign,
+    win,
+    xt,
+    top,
+    tableW,
+    rowH,
+    rows,
+    rule,
+    tag,
+    strip,
+    stripW,
+    stripH,
+    stripArt,
+    stampS,
+    stampX,
+    equals,
+    chipCut,
+    mouth,
+    slot,
+    slotClip,
+    I,
+    E,
+    O,
+    rimFoot,
+    sinkFoot,
+    from: L.under ? slabM(inSlab) : lyingM(insideLip),
+    out: L.under ? slabM(outSlab) : lyingM(lying),
+    outline,
+  };
+}
+
+// ---- The story ------------------------------------------------------------
+
+// One track: frames at ms, each with a CSS declaration block and the timing
+// function that runs from it to the next frame. Every track runs from 0 to the
+// rest frame and holds there.
+type Frame = [ms: number, css: string, ease?: string];
+const EASE = 'var(--ease)';
+const OUT = 'cubic-bezier(0.2, 0.7, 0.4, 1)';
+const IN = 'cubic-bezier(0.6, 0, 0.8, 0.4)';
+const STAMP = 'var(--ease-stamp)';
+const SLIDE = 'cubic-bezier(0.35, 0, 0.65, 1)';
+
+// The event times, in ms. The node settles in its own first half second
+// (the styles below) while the story begins.
+const t = {
+  slide: [250, 490], // the executor stands out
+  guides: [390, 660], // and the guides ink out to the machine
+  emerge: [520, 760], // the block comes out of the P2P door
+  hop: [790, 1100], // and hops to over the hopper's middle
+  sink: 1170, // down in the throat
+  gulp: [1240, 1410], // swallowed
+  // From here the runtime's own story, from the block inside the machine.
+  chugs: [1170, 1410, 1850],
+  flip: [1510, 1780], // the two rows
+  clear: 1800, // the match before gives way
+  shift: [1900, 2150], // and the blocks before move up a place
+  out: [1880, 2090, 2110, 2240], // along the outlet onto the lip, then down to the floor
+  toM: [2290, 2530],
+  strip: [2260, 2460, 2500, 2770], // out start, out end, lift start, lift end
+};
+
+// The body's squash and stretch for a list of hops [takeoff, landing] and
+// pulses (a small surprise squash at a moment).
+function bodyFrames(hops: [number, number][], pulses: number[], end: number): Frame[] {
+  const f: Frame[] = [
+    [0, 'transform:none'],
+    [end, 'transform:none'],
+  ];
+  for (const [t0, t1] of hops) {
+    f.push(
+      [t0 - 200, 'transform:none', 'cubic-bezier(0.3, 0, 0.6, 1)'],
+      [t0, 'transform:scale(1.1,0.86)', OUT],
+      [t0 + 140, 'transform:scale(0.93,1.09)'],
+      [t1 - 70, 'transform:scale(0.96,1.05)', OUT],
+      [t1 + 90, 'transform:scale(1.12,0.85)', EASE],
+      [t1 + 200, 'transform:scale(0.98,1.02)'],
+      [t1 + 280, 'transform:none'],
+    );
+  }
+  for (const p of pulses) {
+    f.push(
+      [p - 10, 'transform:none', OUT],
+      [p + 110, 'transform:scale(1.14,0.84)', STAMP],
+      [p + 360, 'transform:none'],
+    );
+  }
+  return f;
+}
+
+// ---- The scene ------------------------------------------------------------
+
+interface SceneSpec {
+  key: 'wide' | 'mid' | 'tall';
+  W: number; // the box's width; its height closes round the drawing
+  margin: number;
+  node: NodeSpec;
+  reach: number; // how far the guides run on along +x past the executor's end, node units
+  drop: number; // then how far straight down, node units
+  // What they meet: the state table's back edge (x = table.x), or the
+  // hopper's back rim (x = -hr), at `across` of that edge's length.
+  land: 'table' | 'rim';
+  lift: number; // the arriving block's hop over the door or the rim, whichever is higher, in blocks
+  guides: number[]; // where along the end's lower edge the guides leave, world y
+  across: number;
+  um: number;
+  block: number;
+  font: number;
+  tagW: number;
+  sign: number;
+  stick: number;
+  under: boolean;
+  // The match and the blocks before it, from the machine's origin, in um.
+  M: Vec;
+  row: Vec[];
+  stroke: number;
+}
+
+function scene(spec: SceneSpec) {
+  const n = node(spec.node);
+  const { u } = n;
+  const ex = n.exec;
+  const P = `fn-${spec.key}`;
+
+  // The guides: from the lower edge of the executor's end, standing out,
+  // on along +x, then, where the machine stands below, straight down.
+  const endX = ex.x1 + spec.node.slide;
+  const meetX = endX + spec.reach;
+  const meetZ = ex.z0 - spec.drop;
+  const ends: Point[][] = spec.guides.map((y) => [
+    [endX, y, ex.z0],
+    [meetX, y, ex.z0],
+    ...(spec.drop > 0 ? [[meetX, y, meetZ] as Point] : []),
+  ]);
+  // The machine in node world: um px a unit, the edge the guides meet at
+  // meetX and meetZ, the far guide meeting it at `across` of its length.
+  const m = spec.um / u;
+  const edge =
+    spec.land === 'table'
+      ? { x: table.x, y: table.y + spec.across * table.d, z: tableH }
+      : { x: -hr, y: -hr + spec.across * 2 * hr, z: HT };
+  const origin: Point = [meetX - edge.x * m, spec.guides[0] - edge.y * m, meetZ - edge.z * m];
+  const mo = n.at(origin);
+  const L: MachineLayout = {
+    um: spec.um,
+    mo,
+    M: [mo[0] + spec.M[0] * spec.um, mo[1] + spec.M[1] * spec.um],
+    row: spec.row.map(([x, y]): Vec => [mo[0] + x * spec.um, mo[1] + y * spec.um]),
+    block: spec.block,
+    font: spec.font,
+    tagW: spec.tagW,
+    sign: spec.sign,
+    stick: spec.stick,
+    under: spec.under,
+  };
+
+  // The arriving block: out of the P2P door along +x at a scale that
+  // passes it, then a hop to over the hopper's middle, growing to its size.
+  const door = n.doors.find((d) => d.key === 'network')!;
+  const ubw = blockUnit(spec.block) / u; // the block's unit in node world
+  const small = Math.min(1, (0.8 * door.width) / ubw, (0.8 * door.height) / (BLOCK_HEIGHT * ubw));
+  const sill = door.sillWorld;
+  const inDoor = n.at([sill[0] - (small * ubw) / 2 - 0.08, sill[1], sill[2]]);
+  // Clear of the door by a little more than itself, so the hop starts below
+  // the door's leader.
+  const outDoor = n.at([sill[0] + small * ubw * 1.5 + 0.12, sill[1], sill[2]]);
+
+  // A first pass for the frame the clips need: generous, round everything.
+  const pre = machine(L, [
+    [-1e4, -1e4],
+    [1e4, -1e4],
+    [1e4, 1e4],
+    [-1e4, 1e4],
+  ]);
+  const lift = spec.block * spec.lift;
+  const hopTop = Math.min(outDoor[1], pre.rimFoot[1]) - lift;
+
+  // Everything's bounds: the node, the machine, the tag over the match, the
+  // strip, the blocks before, and the arriving block's way.
+  const blockBox = ([x, y]: Vec, s = 1): [number, number, number, number] => [
+    x - (spec.block * s) / 2,
+    y - 1.35 * pre.ub * s,
+    x + (spec.block * s) / 2,
+    y + 0.5 * pre.ub * s,
+  ];
+  const boxes: [number, number, number, number][] = [
+    [n.bounds.x0, n.bounds.y0, n.bounds.x1, n.bounds.y1],
+    [
+      Math.min(...pre.outline.map((p) => p[0])),
+      Math.min(...pre.outline.map((p) => p[1])),
+      Math.max(...pre.outline.map((p) => p[0])),
+      Math.max(...pre.outline.map((p) => p[1])),
+    ],
+    [L.M[0] + pre.tag.x, L.M[1] + pre.tag.y, L.M[0] + pre.tag.x + pre.tag.w, L.M[1]],
+    [pre.strip.cx - pre.stripW / 2, pre.strip.cy - pre.stripH / 2, pre.strip.cx + pre.stripW / 2, pre.strip.cy + pre.stripH / 2],
+    blockBox(L.M),
+    ...L.row.map((p) => blockBox(p)),
+    blockBox([(outDoor[0] + pre.rimFoot[0]) / 2, hopTop], 0.8),
+    blockBox(pre.rimFoot),
+  ];
+  const x0 = Math.min(...boxes.map((q) => q[0]));
+  const y0 = Math.min(...boxes.map((q) => q[1]));
+  const x1 = Math.max(...boxes.map((q) => q[2]));
+  const y1 = Math.max(...boxes.map((q) => q[3]));
+  const H = Math.ceil(y1 - y0 + 2 * spec.margin);
+  const view = { x: num(x0 - (spec.W - (x1 - x0)) / 2), y: num(y0 - spec.margin), w: spec.W, h: H };
+  const frame: Vec[] = [
+    [view.x - 600, view.y - 600],
+    [view.x + view.w + 600, view.y - 600],
+    [view.x + view.w + 600, view.y + view.h + 600],
+    [view.x - 600, view.y + view.h + 600],
+  ];
+  const mc = machine(L, frame);
+
+  // The door's passage: the opening a stroke inside its drawn edge, swept
+  // out along +x.
+  const doorHole = door.holeWorld.map(n.at);
+  const doorMid = n.at(sill);
+  const doorIn = doorHole.map(([x, y]): Vec => [doorMid[0] + (x - doorMid[0]) * 0.92, doorMid[1] + (y - doorMid[1]) * 0.96]);
+  const [px, py] = n.at([3, 0, 0]);
+  const doorClip = passage(frame, n.netSilhouette, hull([...doorIn, ...doorIn.map(([x, y]): Vec => [x + px, y + py])]));
+
+  // --- Tracks ---------------------------------------------------------------
+  const wideOut = !spec.under;
+  const tagUp = wideOut ? t.toM[1] + 50 : t.strip[3] - 150;
+  const eqIn = Math.max(t.strip[3], tagUp + 300) + 20;
+  const solid = eqIn + 330; // once the sign is whole, the block turns solid
+  const REST = solid + 280;
+  const pct = (ms: number) => `${Math.round((ms / REST) * 100000) / 1000}%`;
+  const css: string[] = [];
+  const anim = (sel: string, name: string, frames: Frame[]) => {
+    const body = [...frames]
+      .filter(([ms]) => ms <= REST)
+      .sort((p, q) => p[0] - q[0])
+      .map(([ms, decl, ease]) => `${pct(ms)}{${decl}${ease ? `;animation-timing-function:${ease}` : ''}}`)
+      .join('');
+    css.push(`@keyframes ${P}-${name}{${body}}`);
+    css.push(`.${P} ${sel}{animation:${P}-${name} ${REST}ms linear both}`);
+  };
+
+  // The executor stands out; standing out is its plain style.
+  const [slX, slY] = n.slideBy;
+  css.push(`.${P} .fn-slide{transform:translate(${slX}px,${slY}px)}`);
+  anim('.fn-slide', 'slide', [
+    [0, 'transform:none'],
+    [t.slide[0], 'transform:none', EASE],
+    [t.slide[1], `transform:translate(${slX}px,${slY}px)`],
+    [REST, `transform:translate(${slX}px,${slY}px)`],
+  ]);
+
+  // The guides ink out from the slab to the table: a dash pattern as long as
+  // the guide, then a gap as long, slid in.
+  const guides = ends.map((world) => {
+    const pts = world.map(n.at);
+    const len = pts.slice(1).reduce((sum, p, i) => sum + Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]), 0);
+    const dashes: number[] = [];
+    for (let s = 0; s < len; s += 9) dashes.push(Math.min(5, len - s), Math.min(4, Math.max(0, len - s - 5)));
+    // Dash and gap pairs, then a dash of nothing and a gap as long as the
+    // guide: an even list, so a repeat never swaps dashes for gaps.
+    return { d: 'M' + pts.map(([x, y]) => `${x} ${y}`).join('L'), len: num(len), dash: [...dashes, 0, len].map(num).join(' ') };
+  });
+  guides.forEach((g, i) =>
+    anim(`.fn-guide-${i}`, `guide-${i}`, [
+      [0, `stroke-dashoffset:${g.len}`],
+      [t.guides[0] + i * 60, `stroke-dashoffset:${g.len}`, OUT],
+      [t.guides[1] + i * 60, 'stroke-dashoffset:0'],
+      [REST, 'stroke-dashoffset:0'],
+    ]),
+  );
+
+  // The arriving block, placed at the rim. Through the door it is the
+  // clipped copy; once out, the free one.
+  const rel = (p: Vec): Vec => [num(p[0] - mc.rimFoot[0]), num(p[1] - mc.rimFoot[1])];
+  const [inX, inY] = rel(inDoor);
+  const [outX, outY] = rel(outDoor);
+  const sinkY = num(mc.sinkFoot[1] - mc.rimFoot[1]);
+  const topY = num(hopTop - mc.rimFoot[1]);
+  const hopMid = t.hop[0] + (t.hop[1] - t.hop[0]) * (outY < 0 ? 0.6 : 0.45);
+  // A hop leads with its run, so it clears the door's leader; a fall from
+  // high above the rim runs evenly while it drops faster and faster, so it
+  // stays under the leader.
+  const hops = spec.lift !== 0;
+  anim('.fn-in-x', 'in-x', [
+    [0, `transform:translateX(${inX}px)`],
+    [t.emerge[0], `transform:translateX(${inX}px)`, SLIDE],
+    [t.emerge[1], `transform:translateX(${outX}px)`],
+    [t.hop[0], `transform:translateX(${outX}px)`, hops ? 'cubic-bezier(0.3, 0.2, 0.6, 1)' : 'linear'],
+    [t.hop[1], 'transform:none'],
+    [REST, 'transform:none'],
+  ]);
+  anim('.fn-in-y', 'in-y', [
+    [0, `transform:translateY(${inY}px)`],
+    [t.emerge[0], `transform:translateY(${inY}px)`, SLIDE],
+    [t.emerge[1], `transform:translateY(${outY}px)`],
+    ...(hops
+      ? ([
+          [t.hop[0], `transform:translateY(${outY}px)`, 'cubic-bezier(0.3, 0.5, 0.5, 1)'],
+          [hopMid, `transform:translateY(${topY}px)`, IN],
+        ] as Frame[])
+      : ([[t.hop[0], `transform:translateY(${outY}px)`, 'cubic-bezier(0.45, 0, 0.9, 0.6)']] as Frame[])),
+    [t.sink, `transform:translateY(${sinkY}px)`],
+    [REST, `transform:translateY(${sinkY}px)`],
+  ]);
+  anim('.fn-in-grow', 'in-grow', [
+    [0, `transform:scale(${num(small * 100) / 100})`],
+    [t.hop[0], `transform:scale(${num(small * 100) / 100})`, EASE],
+    [hopMid, 'transform:none'],
+    [REST, 'transform:none'],
+  ]);
+  anim('.fn-in-door', 'in-door', [
+    [0, 'opacity:0'],
+    [t.emerge[0] - 1, 'opacity:0'],
+    [t.emerge[0], 'opacity:1'],
+    [t.emerge[1], 'opacity:1'],
+    [t.emerge[1] + 1, 'opacity:0'],
+    [REST, 'opacity:0'],
+  ]);
+  anim('.fn-in-free', 'in-free', [
+    [0, 'opacity:0'],
+    [t.emerge[1], 'opacity:0'],
+    [t.emerge[1] + 1, 'opacity:1'],
+    [t.gulp[1], 'opacity:1'],
+    [t.gulp[1] + 10, 'opacity:0'],
+    [REST, 'opacity:0'],
+  ]);
+  anim('.fn-in-free .cast-body', 'in-body', [
+    ...bodyFrames([[t.hop[0], t.sink]], [], REST).filter(([ms]) => ms < t.sink + 240),
+    [t.sink + 240, 'transform:none'],
+    [t.gulp[0], 'transform:none', IN],
+    [t.gulp[1], 'transform:scale(0.7,0.02)'],
+    [REST, 'transform:scale(0.7,0.02)'],
+  ]);
+
+  // The machine at work.
+  const chugs: Frame[] = [
+    [0, 'transform:none'],
+    [REST, 'transform:none'],
+  ];
+  for (const c of t.chugs) chugs.push([c, 'transform:none', OUT], [c + 140, 'transform:scale(1.015,0.97)', EASE], [c + 380, 'transform:none']);
+  anim('.fn-machine', 'chug', chugs);
+  const travel = num(mc.win.w + 4 * mc.xt.step);
+  anim('.fn-xts', 'xts', [
+    [0, `transform:translateX(${-travel}px)`],
+    [t.flip[0] - 50, `transform:translateX(${-travel}px)`],
+    [t.out[0] + 150, 'transform:none'],
+    [REST, 'transform:none'],
+  ]);
+  t.flip.forEach((f, i) => {
+    anim(`.fn-old-${i}`, `old-${i}`, [
+      [0, 'opacity:1;transform:none'],
+      [f, 'opacity:1;transform:none', IN],
+      [f + 220, 'opacity:1;transform:scaleY(0)'],
+      [f + 221, 'opacity:0;transform:none'],
+      [REST, 'opacity:0;transform:none'],
+    ]);
+    anim(`.fn-new-${i}`, `new-${i}`, [
+      [0, 'opacity:0;transform:scaleY(0)'],
+      [f + 220, 'opacity:1;transform:scaleY(0)', OUT],
+      [f + 460, 'opacity:1;transform:none'],
+      [REST, 'opacity:1;transform:none'],
+    ]);
+  });
+
+  // The block coming out, placed at M.
+  const M = L.M;
+  const off = (p: Vec): Vec => [p[0] - M[0], p[1] - M[1]];
+  const [iX, iY] = off(mc.I);
+  const [eX, eY] = off(mc.E);
+  const [oX, oY] = off(mc.O);
+  // From the lip to the match: down to the floor and one hop along it, or,
+  // where the match lies under the machine, one hop straight down to it.
+  type Hop = [number, number, number, number, number, number, number]; // takeoff, landing, x0, x1, y0, y1, lift
+  const toM: Hop[] = spec.under
+    ? [[t.out[2] + 100, t.toM[1], oX, 0, oY, 0, spec.block * 0.3]]
+    : [
+        [t.out[2], t.out[3], oX, eX, oY, eY, 0],
+        [t.toM[0], t.toM[1], eX, 0, eY, 0, spec.block * 0.6],
+      ];
+  const hopsOut: Hop[] = [[t.out[0], t.out[1], iX, oX, iY, oY, 0], ...toM];
+  const outXs: Frame[] = [[0, `transform:translateX(${num(iX)}px)`]];
+  const outYs: Frame[] = [[0, `transform:translateY(${num(iY)}px)`]];
+  for (const [s, e, xa, xb, ya, yb, up] of hopsOut) {
+    outXs.push([s, `transform:translateX(${num(xa)}px)`, SLIDE], [e, `transform:translateX(${num(xb)}px)`]);
+    if (up === 0) {
+      // A slide: both coordinates on one timing, so it runs straight.
+      outYs.push([s, `transform:translateY(${num(ya)}px)`, SLIDE], [e, `transform:translateY(${num(yb)}px)`]);
+      continue;
+    }
+    const peak = Math.min(ya, yb) - up;
+    const mid = s + (e - s) * (yb < ya ? 0.56 : 0.44);
+    outYs.push(
+      [s, `transform:translateY(${num(ya)}px)`, OUT],
+      [mid, `transform:translateY(${num(peak)}px)`, IN],
+      [e, `transform:translateY(${num(yb)}px)`],
+    );
+  }
+  outXs.push([REST, 'transform:none']);
+  outYs.push([REST, 'transform:none']);
+  anim('.fn-out-x', 'out-x', outXs);
+  anim('.fn-out-y', 'out-y', outYs);
+  anim('.fn-out', 'out', [
+    [0, 'opacity:0'],
+    [t.out[0] - 300, 'opacity:0'],
+    [t.out[0] - 299, 'opacity:1'],
+    [REST, 'opacity:1'],
+  ]);
+  anim(
+    '.fn-out .cast-body',
+    'out-body',
+    bodyFrames(
+      hopsOut.filter((h) => h[6] > 0).map(([s, e]) => [s, e]),
+      [solid],
+      REST,
+    ),
+  );
+  anim('.fn-open-block', 'open', [
+    [0, 'opacity:1'],
+    [solid, 'opacity:1'],
+    [solid + 80, 'opacity:0'],
+    [REST, 'opacity:0'],
+  ]);
+  anim('.fn-solid-block', 'solid', [
+    [0, 'opacity:0'],
+    [solid, 'opacity:0'],
+    [solid + 80, 'opacity:1'],
+    [REST, 'opacity:1'],
+  ]);
+  anim('.fn-out .fn-tag', 'out-tag', [
+    [0, 'opacity:0;transform:scaleY(0)'],
+    [tagUp - 1, 'opacity:0;transform:scaleY(0)'],
+    [tagUp, 'opacity:1;transform:scaleY(0)', STAMP],
+    [tagUp + 300, 'opacity:1;transform:none'],
+    [REST, 'opacity:1;transform:none'],
+  ]);
+
+  // The strip: out along the lip (or out of the table's slot), then up to
+  // stand beside the tag.
+  const [s0, s1, s2, s3] = t.strip;
+  anim('.fn-strip', 'strip', [
+    [0, `opacity:0;${mc.from}`],
+    [s0, `opacity:0;${mc.from}`],
+    [s0 + 1, `opacity:1;${mc.from}`, OUT],
+    [s1, `opacity:1;${mc.out}`],
+    [s2, `opacity:1;${mc.out}`, EASE],
+    [s3, 'opacity:1;transform:none'],
+    [REST, 'opacity:1;transform:none'],
+  ]);
+  [0, 1].forEach((i) => {
+    const e0 = eqIn + i * 110;
+    anim(`.fn-eq-${i}`, `eq-${i}`, [
+      [0, 'stroke-dashoffset:1.05'],
+      [e0, 'stroke-dashoffset:1.05', EASE],
+      [e0 + 200, 'stroke-dashoffset:0'],
+      [REST, 'stroke-dashoffset:0'],
+    ]);
+  });
+
+  // The match before: it stands from the first frame, over the block
+  // executed last, and gives way in steps as the next root is on its way.
+  anim('.fn-before', 'before', [
+    [0, 'opacity:1'],
+    [t.clear, 'opacity:1', 'steps(3, end)'],
+    [t.clear + 150, 'opacity:0'],
+    [REST, 'opacity:0'],
+  ]);
+  // The blocks before, each starting a place nearer the machine.
+  L.row.forEach((to, i) => {
+    const from = i === 0 ? M : L.row[i - 1];
+    const back = `transform:translate(${num(from[0] - to[0])}px,${num(from[1] - to[1])}px)`;
+    anim(`.fn-row-${i}`, `row-${i}`, [
+      [0, back],
+      [t.shift[0] + i * 40, back, SLIDE],
+      [t.shift[1] + i * 40, 'transform:none'],
+      [REST, 'transform:none'],
+    ]);
+  });
+
+  return { spec, P, n, mc, L, guides, doorClip, view, REST, css: css.join('\n') };
+}
+
+// ---- The compositions -----------------------------------------------------
+
+// Wide: the node left, the machine and the match right of it, on one line.
+// Labels and signs at 14, so 11 px or more in a 960 px box.
+const wide = scene({
+  key: 'wide',
+  W: 1200,
+  margin: 14,
+  node: {
+    seed: 1200,
+    u: 40,
+    Wx: 6.6,
+    Dy: 1.15,
+    gap: 0.2,
+    clear: 14,
+    layers: [
+      { h: 0.8, slabs: [{ key: 'store', sign: ['STORE'], tone: 'solid', x0: 0, x1: 6.6 }] },
+      {
+        h: 0.55,
+        slabs: [
+          { key: 'client', sign: ['CLIENT'], tone: 'open', x0: 0, x1: 2.95 },
+          { key: 'executor', sign: ['EXECUTOR'], tone: 'solid', x0: 3.25, x1: 6.6 },
+        ],
+      },
+      {
+        h: 0.55,
+        slabs: [
+          { key: 'consensus', sign: ['CONSENSUS'], tone: 'open', x0: 0, x1: 3.05 },
+          { key: 'network', sign: ['NETWORKING'], tone: 'open', x0: 3.35, x1: 6.6 },
+        ],
+      },
+      {
+        h: 0.55,
+        slabs: [
+          { key: 'rpc', sign: ['JSON-RPC'], tone: 'solid', x0: 0, x1: 3.45 },
+          { key: 'sql', sign: ['SQL'], tone: 'solid', x0: 3.75, x1: 6.6 },
+        ],
+      },
+    ],
+    doors: [
+      { slab: 'rpc', face: 'left', at: 0.3, label: ['JSON-RPC 9944'] },
+      { slab: 'sql', face: 'right', at: 0.45, label: ['Flight SQL 8815'] },
+      { slab: 'network', face: 'right', at: 0.45, label: ['P2P 30333'] },
+      { slab: 'client', face: 'left', at: 0.3, label: ['Prometheus 9615'] },
+    ],
+    owners: [
+      { slab: 'consensus', label: ['Substrate'] },
+      { slab: 'store', label: ['Shukuzo'] },
+    ],
+    sign: 14,
+    store: 17,
+    lab: 14,
+    door: { w: 0.34, h: 0.34 },
+    column: 30,
+    rise: 70,
+    drawer: { x0: 3.15, x1: 6.0, z0: 0.29, h: 0.24, pull: 0.9 },
+    tilt: -4,
+    slide: 0.65,
+  },
+  reach: 2.6,
+  drop: 0,
+  land: 'table',
+  lift: -0.15,
+  guides: [0, 0.4],
+  across: 0.62,
+  um: 38,
+  block: 40,
+  font: 14,
+  tagW: 136,
+  sign: 14,
+  stick: 20,
+  under: false,
+  M: [9.4, 1.0],
+  row: [
+    [10.6, 1.0],
+    [11.75, 1.0],
+  ],
+  stroke: 2.5,
+});
+
+// Mid: the wide arrangement for a tablet or a phone held sideways, its slabs
+// deeper and its labels at 21, so 10.5 px or more in a 576 px box, and short
+// enough that a phone held sideways sees it whole.
+const mid = scene({
+  key: 'mid',
+  W: 1160,
+  margin: 12,
+  node: {
+    seed: 1040,
+    u: 36,
+    Wx: 6.5,
+    Dy: 1.0,
+    gap: 0.36,
+    clear: 16,
+    layers: [
+      { h: 1.15, slabs: [{ key: 'store', sign: ['STORE'], tone: 'solid', x0: 0, x1: 6.5 }] },
+      {
+        h: 0.72,
+        slabs: [
+          { key: 'client', sign: ['CLIENT'], tone: 'open', x0: 0, x1: 2.8 },
+          { key: 'executor', sign: ['EXECUTOR'], tone: 'solid', x0: 3.1, x1: 6.5 },
+        ],
+      },
+      {
+        h: 0.72,
+        slabs: [
+          { key: 'consensus', sign: ['CONSENSUS'], tone: 'open', x0: 0, x1: 3.0 },
+          { key: 'network', sign: ['NETWORKING'], tone: 'open', x0: 3.3, x1: 6.5 },
+        ],
+      },
+      {
+        h: 0.72,
+        slabs: [
+          { key: 'rpc', sign: ['JSON-RPC'], tone: 'solid', x0: 0, x1: 3.5 },
+          { key: 'sql', sign: ['SQL'], tone: 'solid', x0: 3.8, x1: 6.5 },
+        ],
+      },
+    ],
+    doors: [
+      { slab: 'rpc', face: 'left', at: 0.25, label: ['JSON-RPC', '9944'] },
+      { slab: 'sql', face: 'right', at: 0.45, label: ['Flight SQL 8815'] },
+      { slab: 'network', face: 'right', at: 0.45, label: ['P2P 30333'] },
+      { slab: 'client', face: 'left', at: 0.25, label: ['Prometheus', '9615'] },
+    ],
+    owners: [
+      { slab: 'consensus', label: ['Substrate'] },
+      { slab: 'store', label: ['Shukuzo'] },
+    ],
+    sign: 17,
+    store: 20,
+    lab: 21,
+    door: { w: 0.4, h: 0.46 },
+    column: 20,
+    rise: 64,
+    drawer: { x0: 3.0, x1: 6.0, z0: 0.38, h: 0.28, pull: 0.85 },
+    tilt: -4,
+    slide: 0.55,
+  },
+  reach: 3.0,
+  drop: 0,
+  land: 'table',
+  lift: -0.15,
+  guides: [0, 0.35],
+  across: 0.62,
+  um: 42,
+  block: 40,
+  font: 21,
+  tagW: 172,
+  sign: 16,
+  stick: 22,
+  under: false,
+  // The match stands far enough from the machine that the strip clears it.
+  M: [11.2, 1.0],
+  row: [[12.35, 1.0]],
+  stroke: 2.75,
+});
+
+// Tall: the machine and the match under the node, for phones. Labels and
+// signs at 22 in a box about 630 wide, so 11 px or more in a 320 px box.
+const tall = scene({
+  key: 'tall',
+  W: 640,
+  margin: 10,
+  node: {
+    seed: 576,
+    u: 44,
+    Wx: 6.5,
+    Dy: 1.0,
+    gap: 0.46,
+    clear: 18,
+    layers: [
+      { h: 1.35, slabs: [{ key: 'store', sign: ['STORE'], tone: 'solid', x0: 0, x1: 6.5 }] },
+      {
+        h: 0.78,
+        slabs: [
+          { key: 'client', sign: ['CLIENT'], tone: 'open', x0: 0, x1: 2.8 },
+          { key: 'executor', sign: ['EXECUTOR'], tone: 'solid', x0: 3.1, x1: 6.5 },
+        ],
+      },
+      {
+        h: 0.78,
+        slabs: [
+          { key: 'consensus', sign: ['CONSENSUS'], tone: 'open', x0: 0, x1: 3.0 },
+          { key: 'network', sign: ['NETWORKING'], tone: 'open', x0: 3.3, x1: 6.5 },
+        ],
+      },
+      {
+        h: 0.78,
+        slabs: [
+          { key: 'rpc', sign: ['JSON-RPC'], tone: 'solid', x0: 0, x1: 3.5 },
+          { key: 'sql', sign: ['SQL'], tone: 'solid', x0: 3.8, x1: 6.5 },
+        ],
+      },
+    ],
+    doors: [
+      { slab: 'rpc', face: 'left', at: 0.2, label: ['JSON-RPC', '9944'] },
+      { slab: 'sql', face: 'right', at: 0.2, label: ['Flight SQL', '8815'] },
+      { slab: 'network', face: 'right', at: 0.2, label: ['P2P', '30333'] },
+      { slab: 'client', face: 'left', at: 0.2, label: ['Prometheus', '9615'] },
+    ],
+    owners: [
+      { slab: 'consensus', label: ['Substrate'] },
+      { slab: 'store', label: ['Shukuzo'] },
+    ],
+    sign: 22,
+    store: 25,
+    lab: 22,
+    door: { w: 0.42, h: 0.52 },
+    column: 9,
+    drawer: { x0: 3.0, x1: 6.1, z0: 0.46, h: 0.3, pull: 0.85 },
+    tilt: -5,
+    slide: 0.35,
+    rise: 60,
+  },
+  reach: 0.6,
+  drop: 1.5,
+  land: 'rim',
+  lift: 0,
+  guides: [0, 0.3],
+  across: 0.3,
+  um: 60,
+  block: 46,
+  font: 22,
+  tagW: 196,
+  sign: 22,
+  stick: 26,
+  under: true,
+  M: [0.6, 4.3],
+  row: [
+    [-0.27, 4.3],
+    [-1.14, 4.3],
+  ],
+  stroke: 3,
+});
+
+const scenes = [wide, mid, tall];
+const css = scenes.map((s) => s.css).join('\n');
+
+// The root of the block the story executes, and of the one executed before.
+const ROOT = '0x8c1f…20ab';
+const BEFORE = '0x5d02…e7c4';
+---
+
+<Fragment set:html={`<style>${css}</style>`} />
+<div class="fn">
+  {
+    scenes.map((s) => {
+      const { n, mc, L, P } = s;
+      const tagNode = (root = ROOT) => (
+        <g class="fn-tag" style={`transform-origin:50% ${mc.tag.origin}%`}>
+          <path class="fn-ink" stroke-width="1.75" d={mc.tag.stick} />
+          <path class="fn-card" d={cutRect(num(mc.tag.x), num(mc.tag.y), mc.tag.w, num(mc.tag.h), mc.chipCut)} />
+          <text class="lab lab-soft" style={`font-size:${L.font}px`} x="0" y={num(mc.tag.line1)} text-anchor="middle">
+            state root
+          </text>
+          <text class="lab" style={`font-size:${L.font}px`} x="0" y={num(mc.tag.line2)} text-anchor="middle">
+            {root}
+          </text>
+        </g>
+      );
+      const stripNode = (root = ROOT) => (
+        <>
+          <path class="fn-strip-paper" d={mc.stripArt} />
+          <rect class="fn-stamp" x={num(mc.stampX)} y={num(-mc.stampS / 2)} width={num(mc.stampS)} height={num(mc.stampS)} />
+          <rect
+            class="fn-stamp"
+            stroke-width="1.25"
+            x={num(mc.stampX + mc.stampS * 0.22)}
+            y={num(-mc.stampS * 0.28)}
+            width={num(mc.stampS * 0.56)}
+            height={num(mc.stampS * 0.56)}
+          />
+          <text class="lab on-solid" style={`font-size:${L.font}px`} x={num(mc.stampX + mc.stampS + L.font * 0.7)} y={num(L.font * 0.36)}>
+            {root}
+          </text>
+        </>
+      );
+      const inBlock = () => (
+        <g class="fn-in-x">
+          <g class="fn-in-y">
+            <g transform={`translate(${num(mc.rimFoot[0])} ${num(mc.rimFoot[1])})`}>
+              <g class="fn-in-grow">
+                <Block size={L.block} face="right" blink seed={8} />
+              </g>
+            </g>
+          </g>
+        </g>
+      );
+      return (
+        <svg
+          class:list={['ill', 'fn-svg', P]}
+          viewBox={`${s.view.x} ${s.view.y} ${s.view.w} ${s.view.h}`}
+          width={s.view.w}
+          height={s.view.h}
+          style={`--fn-stroke:${s.spec.stroke}`}
+          role="img"
+          aria-label="The node opened into its parts: a stack of slabs, Substrate's networking, consensus and client outlined, Shukuzo's store, executor, JSON-RPC and SQL solid, four doors for its ports, the storehouse's roof lifted off the top. The executor slab is pulled out, and along its line stands the runtime it holds. A block comes in through the P2P door and drops into the runtime, which executes it: the state root it computes equals the one in the block's header, and the block turns solid beside the blocks executed before it."
+          data-scene
+          data-rest={s.REST}
+        >
+          <defs>
+            <mask id={`${P}-tray`} maskUnits="userSpaceOnUse" x={s.view.x} y={s.view.y} width={s.view.w} height={s.view.h}>
+              <rect x={s.view.x} y={s.view.y} width={s.view.w} height={s.view.h} fill="white" />
+              <polygon points={n.mask.face.map((p) => p.join(',')).join(' ')} fill="black" />
+              <polygon points={n.mask.sweep.map((p) => p.join(',')).join(' ')} fill="white" />
+            </mask>
+            <clipPath id={`${P}-door`} clipPathUnits="userSpaceOnUse">
+              <path d={s.doorClip} />
+            </clipPath>
+            <clipPath id={`${P}-mouth`} clipPathUnits="userSpaceOnUse">
+              <path d={mc.mouth} />
+            </clipPath>
+            <clipPath id={`${P}-slot`} clipPathUnits="userSpaceOnUse">
+              <path d={mc.slotClip} />
+            </clipPath>
+            <clipPath id={`${P}-window`} clipPathUnits="userSpaceOnUse">
+              <rect x={mc.win.x} y={mc.win.y} width={mc.win.w} height={mc.win.h} />
+            </clipPath>
+          </defs>
+
+          <!-- The node: slabs bottom up, each with its doors; the drawer with
+               the store; the lid; the labels. -->
+          {n.drawn.map((sl) => (
+            <g class:list={['fn-slab', `fn-${sl.tone}`]} style={`--d:${sl.d}ms;--drop:${sl.drop}px`}>
+              <g class:list={[sl.key === 'executor' && 'fn-slide']}>
+                <path class="fn-skin" d={sl.box.outline} />
+                {sl.key === 'store' && (
+                  <>
+                    <path class="cast-dark" d={n.band.left} />
+                    <path class="cast-dark" d={n.band.right} />
+                    <rect class="cast-lattice" transform={n.band.leftPlane} width={n.band.leftW} height={n.band.h} />
+                    <rect class="cast-lattice" transform={n.band.rightPlane} width={n.band.rightW} height={n.band.h} />
+                  </>
+                )}
+                <path class="fn-edge" d={sl.box.inner} />
+                <g transform={sl.plane}>
+                  {sl.signLines.map((l) => (
+                    <text class="lab lab-caps fn-sign" x={num(sl.signX)} y={l.y} text-anchor="middle" style={`font-size:${sl.signSize}px`}>
+                      {l.t}
+                    </text>
+                  ))}
+                </g>
+              </g>
+              {n.doors
+                .filter((d) => d.key === sl.key)
+                .map((d) => (
+                  <g class={`fn-door fn-door-${d.tone}`}>
+                    <path class="fn-surround" d={d.surround} />
+                    <path class="fn-hole" d={d.hole} />
+                    <path class="fn-jamb" d={d.jamb} />
+                    <path class="fn-jamb" d={d.sill} />
+                  </g>
+                ))}
+              {sl.key === 'store' && (
+                <>
+                  <path class="fn-slot" d={n.slot} />
+                  <g mask={`url(#${P}-tray)`}>
+                    <g class="fn-tray" style={`--px:${n.pullBy[0]}px;--py:${n.pullBy[1]}px`}>
+                      <path class="fn-tray-skin" d={n.tray.outline} />
+                      <path class="fn-inside" d={n.inside} />
+                      <path class="fn-card-node" d={n.cardPath} />
+                      <g transform={n.cardPlane}>
+                        {n.rows.map((r) => (
+                          <>
+                            <path class="fn-row" d={r.key} />
+                            <path class="fn-row" d={r.value} />
+                          </>
+                        ))}
+                      </g>
+                      {n.files.map((f) => (
+                        <Sealed x={f.at[0]} y={f.at[1]} size={n.sealedSize} n={f.n} />
+                      ))}
+                      <path class="fn-tray-skin" d={n.tray.left} />
+                      <path class="fn-tray-skin" d={n.tray.right} />
+                      <path class="fn-pull" d={n.pull} />
+                    </g>
+                  </g>
+                </>
+              )}
+            </g>
+          ))}
+
+          <g class="fn-lid-drop" style={`--d:${Math.max(...n.drawn.map((sl) => sl.d)) + 90}ms;--drop:${n.lidDrop}px`}>
+            <g class="fn-lid" style={`transform-origin:${n.lid.centre[0]}px ${n.lid.centre[1]}px;rotate:${n.spec.tilt}deg`}>
+              <path class="cast-dark" d={n.lid.farSlope} />
+              <path class="cast-dark" d={n.lid.nearSlope} />
+              <path class="cast-ink fn-fine" d={n.lid.tiles} />
+              <path class="cast-dark" d={n.lid.eave} />
+              <path class="cast-ink fn-fine" d={n.lid.tileEnds} />
+              <path class="cast-dark" d={n.lid.verge} />
+              <path class="cast-dark" d={n.lid.capSide} />
+              <path class="cast-dark" d={n.lid.capTop} />
+              <path class="cast-dark" d={n.lid.capEnd} />
+            </g>
+          </g>
+
+          {n.labels.map((l) => (
+            <g class="fn-label">
+              <path class="leader fn-leader" d={l.leader} />
+              <rect class="leader-dot fn-dot" x={l.dot[0] - 2.75} y={l.dot[1] - 2.75} width="5.5" height="5.5" />
+              {l.swatch && <path class:list={['fn-lab', 'fn-swatch', l.solid && 'fn-swatch-solid']} d={l.swatch} />}
+              {l.lines.map((line) => (
+                <text
+                  class:list={['lab', 'fn-lab', l.owner && 'lab-strong']}
+                  x={l.x}
+                  y={line.y}
+                  text-anchor={l.anchor}
+                  style={`font-size:${n.spec.lab}px`}
+                >
+                  {line.t}
+                </text>
+              ))}
+            </g>
+          ))}
+
+          <!-- The guides, from the executor's end to the state table. -->
+          {s.guides.map((g, i) => (
+            <path class:list={['t-ghost', 'fn-guide', `fn-guide-${i}`]} d={g.d} style={`stroke-dasharray:${g.dash}`} />
+          ))}
+
+          <!-- Blocks executed before, asleep in a row. -->
+          {L.row.map(([x, y], i) => (
+            <g class={`fn-row-${i}`}>
+              <Block x={x} y={y} size={L.block} tone="solid" mood="asleep" face="left" seed={20 + i} />
+            </g>
+          ))}
+
+          <g transform={`translate(${L.mo[0]} ${L.mo[1]})`}>
+            <!-- The state table the machine stands on. -->
+            <path class="fn-shade" d={mc.tableBox.left} />
+            <path class="fn-open" d={mc.tableBox.right} />
+            <path class="fn-open" d={mc.tableBox.top} />
+            {L.under && <path class="fn-mouth" d={mc.slot} />}
+            <g transform={mc.top}>
+              <path class="fn-rule" d={[1, 2, 3].map((r) => mc.rule(r * mc.rowH, 80 + r)).join('')} />
+              <path class="fn-rule" d={handLine([mc.rows[0].keyW + 4, 4], [mc.rows[0].keyW + 4, 4 * mc.rowH - 4], { seed: 85 })} />
+              {mc.rows.map((r, i) => {
+                const y = r.y + mc.rowH * 0.3;
+                const h = mc.rowH * 0.4;
+                const vx = r.keyW + 14;
+                const changed = r.changed ? mc.rows.filter((q) => q.changed).indexOf(r) : -1;
+                return (
+                  <>
+                    <path class="fn-key" d={handRect(8, y, r.keyW - 16, h, { seed: 90 + i, round: 1 })} />
+                    {changed < 0 ? (
+                      <path class="fn-val" d={handRect(vx, y, r.old, h, { seed: 95 + i, round: 1 })} />
+                    ) : (
+                      <>
+                        <path class:list={['fn-val', 'fn-flip', `fn-old-${changed}`]} d={handRect(vx, y, r.old, h, { seed: 95 + i, round: 1 })} />
+                        <path class:list={['fn-val-new', 'fn-flip', `fn-new-${changed}`]} d={handRect(vx, y, r.now, h, { seed: 99 + i, round: 1 })} />
+                      </>
+                    )}
+                  </>
+                );
+              })}
+            </g>
+          </g>
+
+          <!-- The machine; the arriving block goes in behind the hopper's
+               front walls. -->
+          <g transform={`translate(${L.mo[0]} ${L.mo[1]})`}>
+            <g class="fn-machine">
+              {mc.feet.map((f) => <path class="fn-open" d={f.outline} />)}
+              {mc.feet.map((f) => <path class="fn-edge-ink" d={f.inner} />)}
+              <path class="fn-open" d={mc.body.left} />
+              <path class="fn-shade" d={mc.body.right} />
+              <path class="fn-solid-top" d={mc.body.top} />
+              <g transform={mc.leftFace}>
+                <path class="fn-plate" d={handRect(mc.sign.x, mc.sign.y, mc.sign.w, mc.sign.h, { seed: 20, round: 2 })} />
+                <text
+                  class="lab lab-caps on-solid fn-rt-sign"
+                  style={`font-size:${L.sign}px`}
+                  x={num(mc.sign.x + mc.sign.w / 2)}
+                  y={num(mc.sign.y + mc.sign.h / 2 + L.sign * 0.36)}
+                  text-anchor="middle"
+                >
+                  runtime
+                </text>
+                <path class="fn-window" d={handRect(mc.win.x, mc.win.y, mc.win.w, mc.win.h, { seed: 21, round: 2 })} />
+                <g clip-path={`url(#${P}-window)`}>
+                  <g class="fn-xts">
+                    {[0, 1, 2, 3].map((i) => (
+                      <rect
+                        class="fn-xt"
+                        x={num(mc.win.x + mc.win.w + mc.xt.step * 0.4 + i * mc.xt.step)}
+                        y={num(mc.win.y + mc.xt.pad)}
+                        width={num(mc.xt.w)}
+                        height={num(mc.win.h - 2 * mc.xt.pad)}
+                      />
+                    ))}
+                  </g>
+                </g>
+              </g>
+              <path class="fn-mouth" d={mc.hole} />
+              <path class="fn-open" d={mc.lip.outline} />
+              <path class="fn-edge-ink" d={mc.lip.inner} />
+              <path class="fn-mouth" d={mc.hopper.throat} />
+              <path class="fn-shade" d={mc.hopper.backX} />
+              <path class="fn-open" d={mc.hopper.backY} />
+            </g>
+          </g>
+
+          <g class="fn-in-door" clip-path={`url(#${P}-door)`}>{inBlock()}</g>
+          <g class="fn-in-free">{inBlock()}</g>
+
+          <g transform={`translate(${L.mo[0]} ${L.mo[1]})`}>
+            <g class="fn-machine">
+              <path class="fn-open" d={mc.hopper.frontY} />
+              <path class="fn-shade" d={mc.hopper.frontX} />
+            </g>
+          </g>
+
+          <!-- Out of the outlet: clipped to the mouth and everything outside the body. -->
+          <g clip-path={`url(#${P}-mouth)`}>
+            <g class="fn-out">
+              <g class="fn-out-x">
+                <g class="fn-out-y">
+                  <g transform={`translate(${L.M[0]} ${L.M[1]})`}>
+                    <g class="fn-open-block">
+                      <Block size={L.block} look="left" blink seed={7} />
+                    </g>
+                    <Block size={L.block} class="fn-solid-block" tone="solid" mood="happy" seed={7} />
+                    {tagNode()}
+                  </g>
+                </g>
+              </g>
+            </g>
+          </g>
+          <g clip-path={`url(#${P}-${L.under ? 'slot' : 'mouth'})`}>
+            <g transform={`translate(${num(mc.strip.cx)} ${num(mc.strip.cy)})`}>
+              <g class="fn-strip">{stripNode()}</g>
+            </g>
+          </g>
+
+          {mc.equals.map((d, i) => <path class:list={['fn-eq', `fn-eq-${i}`]} d={d} pathLength="1" />)}
+
+          <!-- The match before, over the block executed last. -->
+          <g class="fn-before">
+            <g transform={`translate(${L.M[0]} ${L.M[1]})`}>{tagNode(BEFORE)}</g>
+            <g transform={`translate(${num(mc.strip.cx)} ${num(mc.strip.cy)})`}>{stripNode(BEFORE)}</g>
+            {mc.equals.map((d) => <path class="fn-eq fn-eq-before" d={d} />)}
+          </g>
+        </svg>
+      );
+    })
+  }
+</div>
+
+<style>
+  /* The drawing's own width picks the composition: wide from 59rem, where
+     its 14 px labels show at 11 px or more; mid from 36rem, its 21 px
+     labels at 10.5 px or more; tall below, its 22 px labels at 11 px or more
+     down to a 320 px box. Each svg's width and height give the
+     page its aspect, so the page reserves nothing. */
+  .fn {
+    width: 100%;
+    container-type: inline-size;
+  }
+  .fn-svg {
+    width: 100%;
+    stroke-width: var(--fn-stroke);
+  }
+  .fn-mid,
+  .fn-tall {
+    display: none;
+  }
+  @container (36rem <= width < 59rem) {
+    .fn-wide {
+      display: none;
+    }
+    .fn-mid {
+      display: block;
+    }
+  }
+  @container (width < 36rem) {
+    .fn-wide {
+      display: none;
+    }
+    .fn-tall {
+      display: block;
+      max-width: min(100%, 36rem);
+      margin-inline: auto;
+    }
+  }
+
+  /* The node's tones: outlined (Substrate's) and solid (Shukuzo's). */
+  .fn-open .fn-skin {
+    fill: var(--field);
+    stroke: var(--ink);
+  }
+  .fn-open .fn-edge {
+    stroke: var(--ink);
+  }
+  .fn-solid .fn-skin {
+    fill: var(--ink);
+    stroke: var(--field);
+  }
+  .fn-solid .fn-edge {
+    stroke: var(--field);
+  }
+  .fn-edge {
+    fill: none;
+  }
+  .fn-sign {
+    font-weight: 600;
+    letter-spacing: 0;
+  }
+  .fn-solid .fn-sign {
+    fill: var(--field);
+  }
+
+  /* Doors: an opening with its jamb and sill. */
+  .fn-door path {
+    stroke-width: 1.75;
+  }
+  .fn-door-open .fn-hole {
+    fill: url(#hatch);
+    stroke: var(--ink);
+  }
+  .fn-door-open .fn-jamb,
+  .fn-door-open .fn-surround {
+    fill: var(--field);
+    stroke: var(--ink);
+  }
+  .fn-door-solid .fn-surround {
+    fill: var(--ink);
+    stroke: var(--field);
+  }
+  .fn-door-solid .fn-hole {
+    fill: var(--field);
+    stroke: var(--field);
+  }
+  .fn-door-solid .fn-jamb {
+    fill: var(--ink);
+    stroke: var(--field);
+  }
+
+  /* The drawer. */
+  .fn-slot {
+    fill: var(--field);
+    stroke: var(--field);
+    stroke-width: 1.75;
+  }
+  .fn-tray-skin {
+    fill: var(--ink);
+    stroke: var(--field);
+    stroke-width: 2.5;
+  }
+  .fn-inside {
+    fill: var(--field);
+    stroke: var(--field);
+    stroke-width: 1.5;
+  }
+  .fn-card-node {
+    fill: var(--ink);
+    stroke: var(--field);
+    stroke-width: 1.75;
+  }
+  .fn-row {
+    fill: none;
+    stroke: var(--field);
+    stroke-width: 3.5;
+  }
+  .fn-pull {
+    fill: none;
+    stroke: var(--field);
+    stroke-width: 3;
+  }
+  .fn-fine {
+    stroke-width: 1.75;
+  }
+
+  /* The guides: the dashed ghost line, inked out from the slab. */
+  .fn-guide {
+    stroke-linecap: butt;
+  }
+
+  /* The runtime. */
+  .fn-open {
+    fill: var(--field);
+    stroke: var(--ink);
+  }
+  .fn-shade {
+    fill: url(#hatch);
+    stroke: var(--ink);
+  }
+  .fn-solid-top {
+    fill: var(--ink);
+    stroke: var(--field);
+    stroke-width: 2;
+  }
+  .fn-edge-ink,
+  .fn-ink {
+    fill: none;
+    stroke: var(--ink);
+  }
+  .fn-mouth {
+    fill: var(--field);
+    stroke: var(--ink);
+  }
+  .fn-plate {
+    fill: var(--ink);
+    stroke: none;
+  }
+  .fn-rt-sign {
+    letter-spacing: 0.14em;
+  }
+  .fn-window {
+    fill: var(--field);
+    stroke: var(--ink);
+    stroke-width: 1.75;
+    vector-effect: non-scaling-stroke;
+  }
+  .fn-xt {
+    fill: var(--ink);
+  }
+  .fn-rule {
+    fill: none;
+    stroke: var(--ink-soft);
+    stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
+  }
+  .fn-key {
+    fill: var(--ink-soft);
+    stroke: none;
+  }
+  .fn-val {
+    fill: var(--field);
+    stroke: var(--ink);
+    stroke-width: 1.75;
+    vector-effect: non-scaling-stroke;
+  }
+  .fn-val-new {
+    fill: var(--ink);
+    stroke: var(--ink);
+    stroke-width: 1.75;
+    vector-effect: non-scaling-stroke;
+  }
+  .fn-flip {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  .fn-card {
+    fill: var(--field);
+    stroke: var(--ink);
+    stroke-width: 2.5;
+    stroke-linejoin: miter;
+  }
+  .fn-swatch {
+    fill: var(--field);
+    stroke: var(--ink);
+    stroke-width: 1.5;
+    stroke-linejoin: miter;
+  }
+  .fn-swatch-solid {
+    fill: var(--ink);
+  }
+  .fn-tag {
+    transform-box: fill-box;
+    transform-origin: 50% 100%;
+  }
+  .fn-strip-paper {
+    fill: var(--ink);
+    stroke: none;
+  }
+  .fn-stamp {
+    fill: none;
+    stroke: var(--field);
+    stroke-width: 1.75;
+    stroke-linejoin: miter;
+  }
+  .fn-eq {
+    fill: none;
+    stroke: var(--ink);
+    stroke-width: 3;
+    stroke-linecap: butt;
+    stroke-dasharray: 1 2;
+  }
+  /* Chugs about the machine's own origin on the floor; the arriving block
+     grows about its own foot. */
+  .fn-machine,
+  .fn-in-grow {
+    transform-box: view-box;
+    transform-origin: 0 0;
+  }
+
+  /* The plain style is the rest frame: the arriving block gone, the old row
+     values gone, the block out and solid. */
+  .fn-in-door,
+  .fn-in-free,
+  .fn-old-0,
+  .fn-old-1,
+  .fn-open-block,
+  .fn-before {
+    opacity: 0;
+  }
+  .fn-eq-before {
+    stroke-dasharray: none;
+  }
+
+  /* The node's own motion. Each slab hangs whole a little above its place,
+     drops onto it, bottom first, and settles with a small lift, never
+     dipping below it. The lid comes last the same way. */
+  .fn-slab,
+  .fn-lid-drop {
+    animation: fn-settle 360ms linear var(--d) both;
+  }
+  @keyframes fn-settle {
+    from {
+      transform: translateY(calc(-1 * var(--drop)));
+      animation-timing-function: cubic-bezier(0.5, 0, 1, 1);
+    }
+    55% {
+      transform: none;
+      animation-timing-function: cubic-bezier(0, 0, 0.4, 1);
+    }
+    75% {
+      transform: translateY(calc(-0.2 * var(--drop)));
+      animation-timing-function: cubic-bezier(0.6, 0, 1, 1);
+    }
+    100% {
+      transform: none;
+    }
+  }
+  .fn-tray {
+    animation: fn-pull 400ms var(--ease) 200ms both;
+  }
+  @keyframes fn-pull {
+    from {
+      transform: translate(calc(-1 * var(--px)), calc(-1 * var(--py)));
+    }
+  }
+</style>

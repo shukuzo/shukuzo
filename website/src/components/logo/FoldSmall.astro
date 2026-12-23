@@ -1,0 +1,26 @@
+---
+// 1 Fold at 24 px and below, on a 16 grid: rows and turns 2 px, gaps 2 px,
+// 14 × 10.
+import { stroke } from './yuma';
+
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+const d = stroke(
+  [
+    [15, 4],
+    [2, 4],
+    [2, 8],
+    [14, 8],
+    [14, 12],
+    [1, 12],
+  ],
+  2,
+  { radius: 3, start: 'leaf', end: 'leaf' },
+);
+---
+
+<svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+  <path fill="currentColor" d={d} />
+</svg>

@@ -1,0 +1,124 @@
+/* Feel: how the page answers the visitor (src/scripts/feel.ts). Every rule
+   waits for the script (html.js), so the page without it is unchanged, and
+   every move also waits for the visitor to allow motion. */
+
+/* The cast. A block's eyes sit in .cast-look, which follows the pointer:
+   feel.ts sets --look-x and --look-y (each −1 to 1) on each pair while the
+   pointer is over the drawing, and the pair slides a fraction of its own size
+   in the face's own frame, so it stays on the face at any block size. */
+@media (prefers-reduced-motion: no-preference) {
+  html.js .cast-look {
+    transform-box: fill-box;
+    translate: calc(var(--look-x, 0) * 17%) calc(var(--look-y, 0) * 30%);
+    transition: translate 180ms cubic-bezier(0.2, 0.7, 0.3, 1);
+  }
+}
+
+/* A poke plays on .cast-poke, a plain group between a character and its
+   body, so it never meets the drawing's own motion. Each class names its
+   keyframes and leaves when they end. The doubled class outranks the rule
+   that pauses a scene out of view, so a poke always finishes. */
+html.js .cast-poke {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+html.js .feel-hop.feel-hop {
+  animation: feel-hop 460ms linear;
+  animation-play-state: running !important;
+}
+html.js .feel-squash.feel-squash {
+  animation: feel-squash 340ms linear;
+  animation-play-state: running !important;
+}
+html.js .feel-smile.feel-smile {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: feel-smile 620ms linear;
+  animation-play-state: running !important;
+}
+html.js .feel-wink.feel-wink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: feel-wink 820ms linear;
+  animation-play-state: running !important;
+}
+html.js .feel-lift.feel-lift {
+  animation: feel-lift 420ms linear;
+  animation-play-state: running !important;
+}
+html.js .feel-joy .cast-look {
+  visibility: hidden;
+}
+
+/* Crouch, spring up stretched, land with a squash, settle: the cast's hop,
+   lower and quicker. */
+@keyframes feel-hop {
+  0% {
+    animation-timing-function: cubic-bezier(0.3, 0, 0.6, 1);
+  }
+  15% {
+    scale: 1.09 0.88;
+    translate: 0 0;
+    animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+  }
+  46% {
+    scale: 0.95 1.06;
+    translate: 0 -30%;
+    animation-timing-function: cubic-bezier(0.6, 0, 0.8, 0.4);
+  }
+  74% {
+    scale: 0.97 1.04;
+    translate: 0 0;
+    animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+  }
+  85% {
+    scale: 1.08 0.9;
+    animation-timing-function: cubic-bezier(0.3, 0, 0.5, 1);
+  }
+  94% {
+    scale: 0.99 1.01;
+  }
+}
+/* The storehouse settles on its foundations. */
+@keyframes feel-squash {
+  0% {
+    animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+  }
+  30% {
+    scale: 1.035 0.94;
+    animation-timing-function: cubic-bezier(0.4, 0, 0.4, 1);
+  }
+  65% {
+    scale: 0.99 1.015;
+    animation-timing-function: cubic-bezier(0.4, 0, 0.4, 1);
+  }
+}
+@keyframes feel-smile {
+  0% {
+    scale: 1 0.2;
+  }
+  10%,
+  100% {
+    scale: 1;
+  }
+}
+/* A file too thin for an eye lifts a hair and settles. */
+@keyframes feel-lift {
+  0% {
+    animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+  }
+  35% {
+    translate: 0 -1.5px;
+    animation-timing-function: cubic-bezier(0.4, 0, 0.6, 1);
+  }
+}
+@keyframes feel-wink {
+  0%,
+  100% {
+    scale: 1 0.12;
+  }
+  12%,
+  86% {
+    scale: 1;
+  }
+}

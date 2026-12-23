@@ -1,0 +1,33 @@
+---
+// One documentation page from src/content/docs, at /docs/<slug>; `index` is
+// /docs. The navigation's list and the pages' files must match one for one.
+import { getCollection, render } from 'astro:content';
+import Docs from '../../layouts/Docs.astro';
+import { pages } from '../../lib/docs-nav';
+
+export async function getStaticPaths() {
+  const entries = new Map((await getCollection('docs')).map((entry) => [entry.id, entry]));
+  const listed = new Set(pages.map((page) => page.slug));
+  const missing = pages.filter((page) => !entries.has(page.slug)).map((page) => `${page.slug}.md`);
+  const unlisted = [...entries.keys()].filter((id) => !listed.has(id));
+  if (missing.length)
+    throw new Error(
+      `src/lib/docs-nav.ts lists documentation pages that have no file in src/content/docs: ${missing.join(', ')}`,
+    );
+  if (unlisted.length)
+    throw new Error(
+      `src/content/docs has pages that src/lib/docs-nav.ts does not list: ${unlisted.map((id) => `${id}.md`).join(', ')}`,
+    );
+  return pages.map((page) => ({
+    params: { slug: page.slug === 'index' ? undefined : page.slug },
+    props: { entry: entries.get(page.slug)! },
+  }));
+}
+
+const { entry } = Astro.props;
+const { Content, headings } = await render(entry);
+---
+
+<Docs slug={entry.id} title={entry.data.title} documentTitle={entry.data.documentTitle} lede={entry.data.lede} spot={entry.data.spot} headings={headings}>
+  <Content />
+</Docs>

@@ -1,0 +1,32 @@
+---
+// One of the small spot drawings (the Spot illustration, 120 × 120), shown at
+// `size` px.
+// Props:
+//   name: string   which spot ('state', 'history', 'keep', 'query', 'waste',
+//                  'loop', 'tests', 'crates')
+//   size?: number  rendered width in px (default 96)
+//   class?: string
+import Drawing from './Drawing.astro';
+
+interface Props {
+  name: string;
+  size?: number;
+  class?: string;
+}
+const { name, size = 96, class: className } = Astro.props;
+---
+
+<div class:list={['spot', className]} style={`width: ${size}px`}>
+  <Drawing name="Spot" width={120} height={120} props={{ name }} />
+</div>
+
+<style>
+  .spot {
+    flex: none;
+    aspect-ratio: 1;
+  }
+  .spot > :global(.ill) {
+    width: 100%;
+    margin-inline: 0;
+  }
+</style>

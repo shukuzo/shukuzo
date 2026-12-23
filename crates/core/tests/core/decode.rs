@@ -23,12 +23,10 @@ use shukuzo_core::storage::{self, KeyBatch, StorageError};
 use crate::support::decode;
 use crate::support::schema::{self, Declared};
 
+mod crates_example;
 mod declared;
 mod scan;
 mod vectors;
-
-#[path = "../../../../docs/types/crates.rs"]
-mod crates_example;
 
 #[test]
 fn documented_block_decode_consumes_the_complete_input() {

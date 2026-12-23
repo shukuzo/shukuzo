@@ -1,0 +1,39 @@
+---
+// Each drawing as a page of its own, holding nothing but the drawing and its
+// styles; a page's slot (Drawing.astro) fetches it and takes both in.
+import { getCollection } from 'astro:content';
+import { drawingHref } from '../../lib/drawings';
+import '../../styles/illustration.css';
+import '../../styles/feel.css';
+
+type Drawn = (props: Record<string, unknown>) => unknown;
+const drawings = import.meta.glob<{ default: Drawn }>('../../components/illustrations/*.astro', { eager: true });
+const component = (name: string) => drawings[`../../components/illustrations/${name}.astro`].default;
+
+export async function getStaticPaths() {
+  const spots = [...new Set((await getCollection('docs')).map((page) => page.data.spot).filter(Boolean))];
+  const shown = [
+    ...['HeroKura', 'FooterKura', 'DiskChart', 'Press', 'SyncStrand', 'TreeOrTable', 'SqlDesk', 'FullNode'].map((name) => ({ name })),
+    ...spots.map((spot) => ({ name: 'Spot', variant: spot })),
+  ];
+  return shown.map(({ name, variant }) => ({
+    params: { key: drawingHref(name, variant).slice(3, -1) },
+    props: { name, variant },
+  }));
+}
+
+const { name, variant } = Astro.props;
+const Found = component(name);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="robots" content="noindex" />
+    <title>{name}</title>
+  </head>
+  <body>
+    <Found {...(variant ? { name: variant } : {})} />
+  </body>
+</html>

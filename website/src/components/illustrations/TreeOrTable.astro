@@ -1,0 +1,573 @@
+---
+// TreeOrTable: one read and one write, two ways, at the same scale.
+//
+// Left, Substrate: the trie as a tree. A block at its foot sends a read up one
+// path, node by node, to the value at a leaf and back down. Then a write: a
+// new path grows from a new root to a new leaf beside the old one, level by
+// level, and the old path stays, soft.
+//
+// Right, Shukuzo: the state as one ordered table of keys and values. A block
+// beside it sends a read straight to one row and back. Then the write: that
+// row's value bar wipes to its new length. The block, done long before the
+// tree, glances across at the one still waiting.
+//
+// One timeline of about 6 s. Every animation runs the whole period, starts
+// and ends on the plain style (the finished state: both writes made). Both
+// reads leave at once, while the last write draws back in the first moments
+// (the new path and the new bar retract; a highlight goes at once), so a
+// replay has no jump and no mix and nothing waits. The keyframes are
+// generated here, because their points come from treeLayout.
+//
+// Two compositions share the same halves, chosen by the width of the
+// drawing's own box (a container query), not the screen's: side by side
+// (1200 × 560), its labels growing in steps as the box narrows so they never
+// show under 11 px, and below 600 px one above the other (600 × 1160).
+import Block from '../cast/Block.astro';
+import Read from '../cast/Read.astro';
+import Tree from '../cast/Tree.astro';
+import { treeLayout } from '../cast/tree';
+import { blockUnit } from '../cast/cast';
+import type { Vec } from '../../lib/hand';
+
+const num = (v: number) => Math.round(v * 10) / 10;
+
+// ---- The tree -------------------------------------------------------------
+
+const treeProps = { width: 400, height: 420, levels: 5, seed: 15 };
+const plainTree = treeLayout(treeProps);
+// The deepest value farthest from the middle: the longest climb, and its new
+// path grows outside the crown.
+const deep = plainTree.values
+  .map((v, k) => ({ k, n: plainTree.nodes[v] }))
+  .filter((d) => d.n.level === treeProps.levels);
+const pathIndex = deep.reduce((a, b) => (Math.abs(b.n.x) > Math.abs(a.n.x) ? b : a)).k;
+const tree = treeLayout({ ...treeProps, path: pathIndex, old: 1 });
+const foot: Vec = [330, 516];
+const at = (i: number): Vec => [foot[0] + tree.nodes[i].x, foot[1] + tree.nodes[i].y];
+const pathPoints = tree.path.map(at);
+
+const blockSize = 56;
+const waitBlock: Vec = [foot[0] - 168, foot[1]];
+const blockTop = (blockSize / Math.sqrt(3)) * (0.85 + 1);
+// Clear of the block's hop (it rises about half its height).
+const climbHome: Vec = [waitBlock[0] + 50, waitBlock[1] - blockTop + 2];
+
+// ---- The table ------------------------------------------------------------
+
+const table = { x: 150, y: 138, w: 400, head: 42, row: 42, rows: 8, split: 168 };
+const tableBottom = table.y + table.head + table.row * table.rows;
+// SubnetTAO's keys for netuids 0 to 7, in key order: the pallet and item
+// prefix, then the netuid as two little-endian bytes. Shown by their ends.
+const keys = Array.from({ length: table.rows }, (_, n) => `658f…0${n}00`);
+const bars = [132, 84, 168, 108, 58, 120, 176, 96];
+const hit = 5; // netuid 5
+const newBar = 184;
+const rowY = (k: number) => table.y + table.head + k * table.row;
+const barX = table.x + table.split + 18;
+const doneBlock: Vec = [62, foot[1]];
+const readHome: Vec = [122, foot[1] - blockTop + 10];
+const readRow: Vec = [table.x - 16, rowY(hit) + table.row / 2];
+
+// ---- The timeline ---------------------------------------------------------
+
+type Frame = [ms: number, decl: string, ease?: string];
+const pct = (ms: number) => `${Math.round((ms / LOOP) * 1e5) / 1e3}%`;
+const keyframes = (name: string, frames: Frame[]) =>
+  `@keyframes ${name}{` +
+  frames
+    .sort((a, b) => a[0] - b[0])
+    .map(([ms, decl, ease]) => `${pct(ms)}{${decl}${ease ? `;animation-timing-function:${ease}` : ''}}`)
+    .join('') +
+  '}';
+const EASE = 'var(--ease)';
+const t = (v: Vec) => `transform:translate(${num(v[0])}px,${num(v[1])}px)`;
+const RESET = 360; // the loop's first moments undo the last one
+const READ = 0; // both reads leave
+const SWAP = 60; // a highlight or a carried value goes at once
+const LEVEL = 270; // a node pops, then the branch to the next draws
+const barBack = num(1 - bars[hit] / newBar);
+
+// The climb: block to root, then node by node to the leaf; a hold; back down.
+const rel = (p: Vec): Vec => [p[0] - climbHome[0], p[1] - climbHome[1]];
+// The read stops beside each node, on the side the new path will take, so it
+// never covers the node it is reading.
+const beside = tree.node / 2 + 8;
+const stops: Vec[] = [[0, 0], ...pathPoints.map((p): Vec => rel([p[0] - beside, p[1]]))];
+const up = { move: 240, beat: 40 };
+const down = { move: 200, beat: 30 };
+const hops: { from: Vec; to: Vec; start: number; move: number }[] = [];
+stops.slice(1).forEach((to, k) => hops.push({ from: stops[k], to, start: READ + k * (up.move + up.beat), move: up.move }));
+const atLeaf = hops[hops.length - 1].start + up.move;
+const leave = atLeaf + 200;
+[...stops].reverse().slice(1).forEach((to, k, list) => {
+  const from = k === 0 ? stops[stops.length - 1] : list[k - 1];
+  hops.push({ from, to, start: leave + k * (down.move + down.beat), move: down.move });
+});
+const climbEnd = hops[hops.length - 1].start + down.move;
+// Both blocks hop as the climb gets home, and both writes begin as they land.
+const HOP = climbEnd + 120;
+const WRITE = HOP + 340;
+const grown = WRITE + 120 + treeProps.levels * LEVEL;
+// The old path's highlight fades by grown + 340; the loop ends soon after.
+const LOOP = grown + 400;
+const climbFrames: Frame[] = [[0, t([0, 0])]];
+const bulgeFrames: Frame[] = [[0, 'transform:none']];
+for (const h of hops) {
+  climbFrames.push([h.start, t(h.from), EASE], [h.start + h.move, t(h.to)]);
+  // Each hop is a small arc: a sideways lift that peaks halfway.
+  const [dx, dy] = [h.to[0] - h.from[0], h.to[1] - h.from[1]];
+  const l = Math.hypot(dx, dy) || 1;
+  let n: Vec = [-dy / l, dx / l];
+  if (Math.abs(n[1]) > 0.3 ? n[1] > 0 : n[0] > 0) n = [-n[0], -n[1]];
+  const lift = Math.min(12, l * 0.22);
+  bulgeFrames.push(
+    [h.start, 'transform:none', 'cubic-bezier(0.3,0.5,0.5,1)'],
+    [h.start + h.move / 2, t([n[0] * lift, n[1] * lift]), 'cubic-bezier(0.5,0,0.7,0.5)'],
+    [h.start + h.move, 'transform:none'],
+  );
+}
+climbFrames.push([LOOP, t([0, 0])]);
+bulgeFrames.push([LOOP, 'transform:none']);
+
+const css = [
+  keyframes('treeortable-climb', climbFrames),
+  keyframes('treeortable-bulge', bulgeFrames),
+  keyframes('treeortable-climb-turn', [
+    [0, 'transform:none'],
+    [atLeaf + 100, 'transform:scaleX(-1)'],
+    [climbEnd + 80, 'transform:none'],
+  ]),
+  keyframes('treeortable-climb-value', [
+    [0, 'opacity:1'],
+    [SWAP, 'opacity:0'],
+    [atLeaf + 60, 'opacity:0'],
+    [atLeaf + 160, 'opacity:1'],
+  ]),
+  // The right read: straight out, a beat at the row, straight back.
+  keyframes('treeortable-reach', [
+    [0, t([0, 0])],
+    [READ, t([0, 0]), EASE],
+    [READ + 380, t([readRow[0] - readHome[0], readRow[1] - readHome[1]])],
+    [READ + 680, t([readRow[0] - readHome[0], readRow[1] - readHome[1]]), EASE],
+    [READ + 1060, t([0, 0])],
+  ]),
+  keyframes('treeortable-reach-turn', [
+    [0, 'transform:none'],
+    [READ + 520, 'transform:scaleX(-1)'],
+    [READ + 1100, 'transform:none'],
+  ]),
+  keyframes('treeortable-reach-value', [
+    [0, 'opacity:1'],
+    [SWAP, 'opacity:0'],
+    [READ + 460, 'opacity:0'],
+    [READ + 560, 'opacity:1'],
+  ]),
+  // The row lights while the read is there, and again when it is written.
+  keyframes('treeortable-row', [
+    [0, 'opacity:1'],
+    [SWAP, 'opacity:0'],
+    [READ + 340, 'opacity:0'],
+    [READ + 400, 'opacity:1'],
+    [READ + 720, 'opacity:1'],
+    [READ + 780, 'opacity:0'],
+    [WRITE, 'opacity:0'],
+    [WRITE + 60, 'opacity:1'],
+  ]),
+  // The value bar: the new one wipes back to the old length as the loop
+  // starts and hands over to the old one; the write wipes it out again from
+  // there. Old and new never show together.
+  keyframes('treeortable-bar-old', [
+    [0, 'opacity:0'],
+    [RESET, 'opacity:0'],
+    [RESET + 1, 'opacity:1'],
+    [WRITE - 1, 'opacity:1'],
+    [WRITE, 'opacity:0'],
+  ]),
+  keyframes('treeortable-bar-new', [
+    [0, `opacity:1;stroke-dashoffset:0`, EASE],
+    [RESET, `opacity:1;stroke-dashoffset:${barBack}`],
+    [RESET + 1, `opacity:0;stroke-dashoffset:${barBack}`],
+    [WRITE - 1, `opacity:0;stroke-dashoffset:${barBack}`],
+    [WRITE, `opacity:1;stroke-dashoffset:${barBack}`, 'cubic-bezier(0.2,0.7,0.3,1)'],
+    [WRITE + 380, 'opacity:1;stroke-dashoffset:0'],
+  ]),
+  // The old path is lit until the new one has grown, then goes soft; as the
+  // loop starts it is lit again once the new path has drawn back.
+  keyframes('treeortable-lit', [
+    [0, 'opacity:0'],
+    [RESET, 'opacity:0'],
+    [RESET + 1, 'opacity:1'],
+    [grown + 40, 'opacity:1'],
+    [grown + 340, 'opacity:0'],
+  ]),
+  // The new path grows a level at a time: each node pops, then the branch
+  // leaving it draws out to the next node, which pops as the branch arrives.
+  // As the loop starts it draws back the same way, from the leaf down.
+  ...Array.from({ length: treeProps.levels + 1 }, (_, i) => {
+    const s = WRITE + 120 + i * LEVEL;
+    const back = (k: number) => (treeProps.levels - k) * 50;
+    return [
+      keyframes(`treeortable-grow-${i}`, [
+        [0, 'stroke-dashoffset:0'],
+        [back(i + 1) + 30, 'stroke-dashoffset:0', EASE],
+        [back(i + 1) + 80, 'stroke-dashoffset:1.05'],
+        [s + 120, 'stroke-dashoffset:1.05', EASE],
+        [s + LEVEL, 'stroke-dashoffset:0'],
+      ]),
+      keyframes(`treeortable-pop-${i}`, [
+        [0, 'transform:none'],
+        [back(i), 'transform:none', EASE],
+        [back(i) + 50, 'transform:scale(0)'],
+        [s, 'transform:scale(0)', 'var(--ease-stamp)'],
+        [s + 240, 'transform:none'],
+      ]),
+      `.treeortable-tree .is-old>.cast-tree-branch[style="--i:${i}"]{animation-name:treeortable-grow-${i}}`,
+      `.treeortable-tree .is-old>:is(.cast-tree-node,.cast-tree-value)[style="--i:${i}"]{animation-name:treeortable-pop-${i}}`,
+    ].join('');
+  }),
+  // The block on the right: looks ahead while it works, then across at the
+  // tree, blinking now and then.
+  (() => {
+    const g = num(0.11 * blockUnit(blockSize));
+    const ahead = `transform:translateX(${g}px)`;
+    const across = 'transform:none';
+    const blink = (ms: number, look: string): Frame[] => [
+      [ms - 70, look],
+      [ms, `${look} scaleY(0.1)`.replace('none scaleY', 'scaleY')],
+      [ms + 70, look],
+    ];
+    return keyframes('treeortable-glance', [
+      [0, across],
+      [200, across, EASE],
+      [420, ahead],
+      [READ + 1160, ahead, EASE],
+      [READ + 1400, across],
+      ...blink(Math.round((READ + 1400 + HOP - 420) / 2), across),
+      [HOP - 420, across, EASE],
+      [HOP - 180, ahead],
+      [WRITE + 700, ahead, EASE],
+      [WRITE + 960, across],
+    ]);
+  })(),
+  `.treeortable{--treeortable-loop:${LOOP}ms;--treeortable-hop:${HOP}ms}`,
+].join('');
+
+// ---- Drawing helpers ------------------------------------------------------
+
+const headY = 46;
+// The table is data, so it is ruled, not drawn by hand: its slab is cut at
+// the top-left and bottom-right as every solid of the page is, and its values
+// are straight bars.
+const CUT = 10;
+const tableOutline = `M${table.x + CUT} ${table.y}H${table.x + table.w}V${tableBottom - CUT}H${table.x + table.w - CUT}V${tableBottom}H${table.x}V${table.y + CUT}H${table.x + CUT}Z`;
+const rowRules = Array.from({ length: table.rows - 1 }, (_, k) => `M${table.x + 3} ${rowY(k + 1)}H${table.x + table.w - 3}`).join('');
+const headRule = `M${table.x + 3} ${rowY(0)}H${table.x + table.w - 3}`;
+const splitRule = `M${table.x + table.split} ${table.y + 3}V${tableBottom - 3}`;
+const bar = (k: number, len: number) => `M${barX} ${rowY(k) + table.row / 2}h${len}`;
+const hitBand = `M${table.x + 5} ${rowY(hit) + 5}h${table.w - 10}v${table.row - 10}h${-(table.w - 10)}Z`;
+// One above the other, the table's half sits up under the tree's foot, its
+// name over the table's right end in the room the tree leaves, so on a phone
+// both halves show on one screen: 600 × 960 is 560 px tall at a 350 px box.
+const tallGap = 415;
+
+const layouts = [
+  { kind: 'wide', w: 1200, h: 560, right: 'translate(600 0)', name: { x: 40, y: headY, anchor: 'start' } },
+  {
+    kind: 'tall',
+    w: 600,
+    h: 545 + tallGap,
+    right: `translate(0 ${tallGap})`,
+    name: { x: table.x + table.w, y: table.y - 12, anchor: 'end' },
+  },
+] as const;
+---
+
+<div class="treeortable">
+  <Fragment set:html={`<style>${css}</style>`} />
+  {
+    layouts.map((v) => (
+      <svg
+        class={`ill treeortable-${v.kind}`}
+        viewBox={`0 0 ${v.w} ${v.h}`}
+        width={v.w}
+        height={v.h}
+        role="img"
+        aria-label="One read and one write, two ways. Left, Substrate: a read climbs a tree from the root to a value at a leaf and back, and a write grows a whole new path beside the old one. Right, Shukuzo: a read goes straight to one row of a table, and a write changes that one row."
+        data-scene
+        data-loop={LOOP}
+      >
+        {v.kind === 'wide' && <path class="line-soft" d="M600 24V536" />}
+
+        <g class="treeortable-left">
+          <text class="lab lab-strong treeortable-head" x="40" y={headY}>
+            Substrate
+          </text>
+
+          <Tree x={foot[0]} y={foot[1]} {...treeProps} path={pathIndex} old={1} class="treeortable-tree" />
+          <g class="treeortable-lit" aria-hidden="true">
+            <Tree x={foot[0]} y={foot[1]} {...treeProps} path={pathIndex} />
+          </g>
+
+          <Block
+            x={waitBlock[0]}
+            y={waitBlock[1]}
+            size={blockSize}
+            mood="wide"
+            look="up"
+            hop
+            class="treeortable-wait"
+          />
+          <!-- Chrome drops an SVG element's translate and rotate properties
+               while its transform is animated live, so every moving part is
+               a plain group around the read, and the read is turned upward
+               by an attribute rather than by dir. -->
+          <g class="treeortable-climb">
+            <g class="treeortable-bulge">
+              <g transform={`rotate(-90 ${num(climbHome[0])} ${num(climbHome[1])})`}>
+                <Read x={climbHome[0]} y={climbHome[1]} size={12} carry />
+              </g>
+            </g>
+          </g>
+        </g>
+
+        <g class="treeortable-right" transform={v.right}>
+          <text class="lab lab-strong treeortable-head" x={v.name.x} y={v.name.y} text-anchor={v.name.anchor}>
+            Shukuzo
+          </text>
+
+          <path class="treeortable-table" d={tableOutline} />
+          <path class="treeortable-cut treeortable-cut-head" d={headRule} />
+          <path class="treeortable-cut" d={rowRules} />
+          <path class="treeortable-cut" d={splitRule} />
+          <text class="lab on-solid treeortable-lab" x={table.x + 18} y={table.y + 26}>
+            key
+          </text>
+          <text class="lab on-solid treeortable-lab" x={barX - 2} y={table.y + 26}>
+            value
+          </text>
+          {keys.map((key, k) => (
+            <>
+              <text class="lab on-solid treeortable-key" x={table.x + 18} y={rowY(k) + 26}>
+                {key}
+              </text>
+              {k !== hit && <path class="treeortable-bar" d={bar(k, bars[k])} />}
+            </>
+          ))}
+          <path class="treeortable-bar treeortable-bar-old" d={bar(hit, bars[hit])} />
+          <path class="treeortable-bar treeortable-bar-new" d={bar(hit, newBar)} pathLength="1" />
+
+          <g class="treeortable-row">
+            <path class="treeortable-band" d={hitBand} />
+            <text class="lab treeortable-key" x={table.x + 18} y={rowY(hit) + 26}>
+              {keys[hit]}
+            </text>
+            <path class="treeortable-bar treeortable-bar-old treeortable-on-band" d={bar(hit, bars[hit])} />
+            <path class="treeortable-bar treeortable-bar-new treeortable-on-band" d={bar(hit, newBar)} pathLength="1" />
+          </g>
+
+          <Block
+            x={doneBlock[0]}
+            y={doneBlock[1]}
+            size={blockSize}
+            tone="solid"
+            face="left"
+            look="left"
+            hop
+            class="treeortable-done"
+          />
+          <g class="treeortable-reach">
+            <Read x={readHome[0]} y={readHome[1]} size={12} carry />
+          </g>
+        </g>
+      </svg>
+    ))
+  }
+</div>
+
+<style>
+  .treeortable {
+    width: 100%;
+    container-type: inline-size;
+  }
+  .treeortable-tall {
+    display: none;
+  }
+  @container (max-width: 37.5rem) {
+    .treeortable-wide {
+      display: none;
+    }
+    .treeortable-tall {
+      display: block;
+    }
+  }
+
+  .treeortable :global(.treeortable-head) {
+    font-size: 15px;
+  }
+  .treeortable-key {
+    font-size: 14px;
+  }
+
+  /* The table: one solid slab, its rules cut into it. */
+  .treeortable-table {
+    fill: var(--ink);
+    stroke: var(--ink);
+    stroke-width: 3;
+    stroke-linejoin: miter;
+  }
+  .treeortable-cut {
+    fill: none;
+    stroke: var(--field);
+    stroke-width: 1.5;
+  }
+  .treeortable-cut-head {
+    stroke-width: 3;
+  }
+  .treeortable-bar {
+    fill: none;
+    stroke: var(--field);
+    stroke-width: 12;
+    stroke-linecap: butt;
+  }
+  .treeortable-band {
+    fill: var(--field);
+    stroke: var(--field);
+    stroke-width: 2;
+    stroke-linejoin: miter;
+  }
+  .treeortable-row .treeortable-key {
+    fill: var(--ink);
+  }
+  .treeortable-on-band {
+    stroke: var(--ink);
+  }
+
+  /* The base tree is the current state, in full ink at full weight, all but
+     its highlighted path: that is the old one, superseded, soft and lighter.
+     Its one old copy is the new path, in full ink. */
+  .treeortable-tree :global(.is-dim) {
+    stroke: var(--ink);
+  }
+  .treeortable-tree :global(.is-dim.cast-tree-branch) {
+    stroke-width: max(2px, calc(3.6px - 0.5px * var(--i)));
+  }
+  .treeortable-tree :global(.is-dim.cast-tree-node),
+  .treeortable-tree :global(.is-dim.cast-tree-value) {
+    stroke-width: 2.5;
+  }
+  .treeortable-tree :global(.is-path:not(.cast-tree-trunk)) {
+    stroke: var(--ink-soft);
+  }
+  .treeortable-tree :global(.is-path.cast-tree-branch) {
+    stroke-width: max(1.5px, calc(2.5px - 0.35px * var(--i)));
+  }
+  .treeortable-tree :global(.is-path.cast-tree-node),
+  .treeortable-tree :global(.is-path.cast-tree-value) {
+    stroke-width: 1.75;
+  }
+  .treeortable-tree :global(.is-old > *) {
+    stroke: var(--ink);
+  }
+  .treeortable-tree :global(.is-old > .cast-tree-branch) {
+    stroke-width: max(2px, calc(3.6px - 0.5px * var(--i)));
+    stroke-dasharray: 1 2;
+  }
+  .treeortable-tree :global(.is-old > :is(.cast-tree-node, .cast-tree-value)) {
+    stroke-width: 3;
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  /* The lit copy shows only the old path, over the base, while it is current. */
+  .treeortable-lit :global(:is(.is-dim, .is-old, .cast-tree-trunk)) {
+    display: none;
+  }
+
+  .treeortable-bulge {
+    animation: treeortable-bulge var(--treeortable-loop) linear both;
+  }
+  .treeortable-climb {
+    animation: treeortable-climb var(--treeortable-loop) linear both;
+  }
+  .treeortable-climb :global(.cast-body) {
+    animation: treeortable-climb-turn var(--treeortable-loop) step-end both;
+  }
+  .treeortable-climb :global(.cast-read-value) {
+    animation: treeortable-climb-value var(--treeortable-loop) linear both;
+  }
+  .treeortable-reach {
+    animation: treeortable-reach var(--treeortable-loop) linear both;
+  }
+  .treeortable-reach :global(.cast-body) {
+    animation: treeortable-reach-turn var(--treeortable-loop) step-end both;
+  }
+  .treeortable-reach :global(.cast-read-value) {
+    animation: treeortable-reach-value var(--treeortable-loop) linear both;
+  }
+  .treeortable-row {
+    animation: treeortable-row var(--treeortable-loop) linear both;
+  }
+  .treeortable-bar-old {
+    opacity: 0;
+    animation: treeortable-bar-old var(--treeortable-loop) linear both;
+  }
+  .treeortable-bar-new {
+    stroke-dasharray: 1 2;
+    animation: treeortable-bar-new var(--treeortable-loop) linear both;
+  }
+  /* Lit in the plain style, the still frame: the walked path marked. */
+  .treeortable-lit {
+    animation: treeortable-lit var(--treeortable-loop) linear both;
+  }
+  .treeortable-tree :global(.is-old > *) {
+    animation-duration: var(--treeortable-loop);
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+  }
+
+  .treeortable :global(.cast-block) {
+    --cast-hop-delay: var(--treeortable-hop);
+  }
+  .treeortable-done :global(.cast-eyes) {
+    animation: treeortable-glance var(--treeortable-loop) linear both;
+  }
+  .treeortable-wait :global(.cast-eyes) {
+    animation: treeortable-blink 3500ms linear -1300ms infinite;
+  }
+  @keyframes treeortable-blink {
+    0%,
+    95% {
+      transform: none;
+    }
+    97% {
+      transform: scaleY(0.1);
+    }
+    99% {
+      transform: none;
+    }
+  }
+
+  /* Side by side, the smallest label is 13 units: 11 px at a 1015 px box.
+     Narrower, each step sets the labels so the smallest shows at 12 px or
+     more where the step begins: 18 units from 800 px, 24 units from 600 px.
+     One above the other, the drawing is 600 wide and its labels 20 units:
+     11.7 px at a 350 px box. */
+  @container (max-width: 63.4rem) {
+    .treeortable-wide :global(.lab) {
+      font-size: 18px;
+    }
+    .treeortable-wide :global(.treeortable-head) {
+      font-size: 20px;
+    }
+  }
+  @container (max-width: 50rem) {
+    .treeortable-wide :global(.lab) {
+      font-size: 24px;
+    }
+    .treeortable-wide :global(.treeortable-head) {
+      font-size: 26px;
+    }
+  }
+  .treeortable-tall :global(.lab) {
+    font-size: 20px;
+  }
+</style>

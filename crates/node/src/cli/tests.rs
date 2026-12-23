@@ -142,18 +142,22 @@ async fn status_rejects_a_success_reply_missing_the_jsonrpc_version() {
 #[test]
 fn documented_options_are_read() {
     let read = |given: &[&str]| {
-        usages().into_iter().any(|(command, _)| {
-            let line = format!("shukuzo {command} {}", given.join(" "));
-            let line = line.split_whitespace().map(OsString::from).collect::<Vec<_>>();
-            !cli::options::parse(&line).is_err_and(|error| {
-                matches!(
-                    *error.misuse,
-                    cli::options::Misuse::Unexpected(_)
-                        | cli::options::Misuse::UnexpectedValue(_)
-                        | cli::options::Misuse::InvalidValue(_)
-                )
+        usages()
+            .into_iter()
+            .map(|(command, _)| command)
+            .chain(["key insert", "key generate-node-key"])
+            .any(|command| {
+                let line = format!("shukuzo {command} {}", given.join(" "));
+                let line = line.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+                !cli::options::parse(&line).is_err_and(|error| {
+                    matches!(
+                        *error.misuse,
+                        cli::options::Misuse::Unexpected(_)
+                            | cli::options::Misuse::UnexpectedValue(_)
+                            | cli::options::Misuse::InvalidValue(_)
+                    )
+                })
             })
-        })
     };
     let placeholder = |word: &str| {
         word.contains('|')
@@ -163,10 +167,70 @@ fn documented_options_are_read() {
     let mut refused = Vec::new();
     for (path, source) in [
         ("README.md", include_str!("../../../../README.md")),
-        ("SHUKUZO.md", include_str!("../../../../SHUKUZO.md")),
-        ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md")),
-        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md")),
-        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md")),
+        (
+            "website/src/content/docs/cli.md",
+            include_str!("../../../../website/src/content/docs/cli.md"),
+        ),
+        (
+            "website/src/content/docs/data.md",
+            include_str!("../../../../website/src/content/docs/data.md"),
+        ),
+        (
+            "website/src/content/docs/from-node-subtensor.md",
+            include_str!("../../../../website/src/content/docs/from-node-subtensor.md"),
+        ),
+        (
+            "website/src/content/docs/glossary.md",
+            include_str!("../../../../website/src/content/docs/glossary.md"),
+        ),
+        (
+            "website/src/content/docs/json-rpc.md",
+            include_str!("../../../../website/src/content/docs/json-rpc.md"),
+        ),
+        (
+            "website/src/content/docs/keeping.md",
+            include_str!("../../../../website/src/content/docs/keeping.md"),
+        ),
+        (
+            "website/src/content/docs/log-events.md",
+            include_str!("../../../../website/src/content/docs/log-events.md"),
+        ),
+        (
+            "website/src/content/docs/metrics.md",
+            include_str!("../../../../website/src/content/docs/metrics.md"),
+        ),
+        (
+            "website/src/content/docs/monitoring.md",
+            include_str!("../../../../website/src/content/docs/monitoring.md"),
+        ),
+        (
+            "website/src/content/docs/numbers.md",
+            include_str!("../../../../website/src/content/docs/numbers.md"),
+        ),
+        (
+            "website/src/content/docs/ports.md",
+            include_str!("../../../../website/src/content/docs/ports.md"),
+        ),
+        (
+            "website/src/content/docs/proofs.md",
+            include_str!("../../../../website/src/content/docs/proofs.md"),
+        ),
+        (
+            "website/src/content/docs/quick-start.md",
+            include_str!("../../../../website/src/content/docs/quick-start.md"),
+        ),
+        (
+            "website/src/content/docs/sql.md",
+            include_str!("../../../../website/src/content/docs/sql.md"),
+        ),
+        (
+            "website/src/content/docs/troubleshooting.md",
+            include_str!("../../../../website/src/content/docs/troubleshooting.md"),
+        ),
+        (
+            "website/src/content/docs/upgrading.md",
+            include_str!("../../../../website/src/content/docs/upgrading.md"),
+        ),
     ] {
         let spans =
             source.split("```").step_by(2).flat_map(|part| part.split('`').skip(1).step_by(2));
@@ -234,7 +298,7 @@ fn cli_entry_names_frame_storage_prefix() {
 
 #[test]
 fn operating_status_example_parses() {
-    let document = include_str!("../../../../docs/OPERATING.md");
+    let document = include_str!("../../../../website/src/content/docs/monitoring.md");
     let example = document.lines().find(|text| text.starts_with("shukuzo status")).unwrap();
     let cli::Command::Status(_) = parsed(&example.split_whitespace().collect::<Vec<_>>()).command
     else {
@@ -244,16 +308,9 @@ fn operating_status_example_parses() {
 
 #[test]
 fn operating_running_store_remedy_parses() {
-    let document = include_str!("../../../../docs/OPERATING.md");
-    let row = document
-        .lines()
-        .find(|line| line.starts_with("| `query` with `--base-path` or `--chain`"))
-        .unwrap();
-    let remedy = row.split('|').nth(3).unwrap();
-    assert!(remedy.contains("(QUERYING.md#connect)"));
-    let document = include_str!("../../../../docs/QUERYING.md");
-    let example =
-        document.lines().find(|text| text.starts_with("shukuzo query --connect ")).unwrap();
+    let document = include_str!("../../../../website/src/content/docs/sql.md");
+    assert!(document.contains("(/docs/data#back-up-a-store)"));
+    let example = document.lines().find(|text| text.trim() == "shukuzo query").unwrap();
     let cli::Command::Query(query) =
         parsed(&example.split_whitespace().collect::<Vec<_>>()).command
     else {

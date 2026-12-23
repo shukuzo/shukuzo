@@ -1,0 +1,135 @@
+/* The illustration grammar. Every drawing is an inline <svg class="ill">,
+   drawn about 1:1 for a desktop: a stroke of 2.5 shows as 2.5px. Ink is
+   var(--ink), ground var(--field); no drawing names a colour of its own. */
+
+.ill {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+  overflow: visible;
+  color: var(--ink);
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Tones for faces and shapes. Solid = Shukuzo's (executed, checked, kept);
+   outlined = received, loose, unchecked or the default node. */
+
+.t-solid {
+  fill: var(--ink);
+  stroke: var(--field);
+  stroke-width: 2;
+}
+.t-hatch {
+  fill: url(#hatch);
+  stroke: var(--ink);
+  stroke-width: 2.5;
+}
+.t-lattice {
+  fill: url(#lattice);
+  stroke: var(--ink);
+  stroke-width: 2.5;
+}
+.t-open {
+  fill: var(--field);
+  stroke: var(--ink);
+  stroke-width: 2.5;
+}
+/* Absent, pruned, not there yet, or the other node's bulk. */
+.t-ghost {
+  fill: none;
+  stroke: var(--ink-soft);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+
+/* Lines */
+
+.line {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2.5;
+}
+.line-thin {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+.line-soft {
+  fill: none;
+  stroke: var(--ink-soft);
+  stroke-width: 1.5;
+}
+
+/* Labels: Yuma Mono 500 at 13px, sentence case, set horizontally. */
+
+.lab {
+  fill: var(--ink);
+  stroke: none;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+}
+.lab-strong {
+  font-weight: 700;
+}
+.lab-soft {
+  fill: var(--ink-soft);
+}
+/* A data label or a sign painted on a face: capitals, tracked out. */
+.lab-caps {
+  font-size: 12px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+/* A large word inside a drawing. */
+.lab-display {
+  font-family: var(--display);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+/* Text on a solid (ink) face. */
+.on-solid {
+  fill: var(--field);
+}
+
+/* A label's leader: a thin line from the label to the object, ending in a dot
+   on the object, a small square (<rect class="leader-dot">, 5 px). The dot's ground ring
+   keeps it visible on a solid face. */
+.leader {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+.leader-dot {
+  fill: var(--ink);
+  stroke: var(--field);
+  stroke-width: 1.5;
+}
+
+/* Charts: Shukuzo is solid cream, the default node outlined or hatched. */
+
+.axis {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+.series-solid {
+  fill: var(--ink);
+  stroke: var(--field);
+  stroke-width: 2;
+}
+.series-open {
+  fill: var(--field);
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+/* The measured point. */
+.mark-point {
+  fill: var(--ink);
+  stroke: var(--field);
+  stroke-width: 2;
+}

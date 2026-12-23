@@ -1,0 +1,34 @@
+---
+// A slot for one drawing from src/components/illustrations, found by its file
+// name. The drawing itself is a page of its own under /d/ (src/pages/d), and
+// the slot holds its place at its proportions until src/scripts/drawings.ts
+// fetches it, as the slot nears the screen, and puts it in the slot's place.
+// Props:
+//   name: string                     the file name without .astro ('Press')
+//   width: number, height: number    the drawing's viewBox size: the slot's
+//                                    ratio and largest width
+//   props?: { name?: string }        the drawing's own `name` (Spot's)
+import { drawingHref } from '../../lib/drawings';
+
+interface Props {
+  name: string;
+  width: number;
+  height: number;
+  props?: { name?: string };
+}
+const { name, width, height, props = {} } = Astro.props;
+---
+
+<div
+  class="drawing-slot"
+  style={`aspect-ratio:${width}/${height};max-width:${width}px`}
+  data-drawing={drawingHref(name, props.name)}
+>
+</div>
+
+<style>
+  .drawing-slot {
+    width: 100%;
+    margin-inline: auto;
+  }
+</style>

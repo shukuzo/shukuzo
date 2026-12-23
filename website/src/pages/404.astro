@@ -1,0 +1,163 @@
+---
+// Not found: the page asked for is state this node has discarded, in
+// Substrate's own words for it. Over the words, a stretch of chain in text:
+// each kept block a solid block of its hash, #404 faint hex leaving.
+import Base from '../layouts/Base.astro';
+import Ascii from '../components/ascii/Ascii.astro';
+import { notkept } from '../ascii/notkept';
+---
+
+<Base title="State already discarded | Shukuzo" description="This page is not kept." start="/#start" footer={false} indexed={false}>
+  <section class="lost wrap">
+    <div class="scene">
+      {Object.entries(notkept).map(([name, master]) => <Ascii master={master} class={`chain chain-${name}`} />)}
+    </div>
+    <div class="words">
+      <h1 class="hero">State already discarded.</h1>
+      <p class="lede">Nothing is kept at <span data-asked>this address</span>.</p>
+      <div class="buttons">
+        <a class="button" href="/">Back to the head</a>
+        <a class="button quiet" href="/docs">Read the docs</a>
+      </div>
+    </div>
+  </section>
+</Base>
+
+<script is:inline>
+  // The address asked for, as text, cut in the middle past 32 characters.
+  (function () {
+    var asked = document.querySelector('[data-asked]');
+    var path = location.pathname;
+    if (path.length > 32) path = path.slice(0, 16) + '…' + path.slice(-15);
+    var code = document.createElement('code');
+    code.textContent = path;
+    asked.replaceChildren(code);
+  })();
+</script>
+
+<style is:global>
+  /* Exactly one screen: the masthead, whatever its height, and the page
+     under it, never scrolling. */
+  body:has(.lost) {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100svh;
+    overflow: hidden;
+  }
+  body:has(.lost) > main {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+</style>
+
+<style>
+  /* The stretch of chain and the words under it, centred in the space under
+     the masthead. */
+  .lost {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    flex: 1 1 auto;
+    min-height: 0;
+    gap: clamp(0.75rem, 5svh, 3.25rem);
+    padding-block: clamp(0.75rem, 3svh, 2rem);
+  }
+  /* One master of the chain shows: the largest the screen holds across
+     with the words still under it; none on a screen too short for both. */
+  .scene {
+    display: contents;
+  }
+  .scene :global(.chain) {
+    display: none;
+  }
+  .scene :global(.chain-narrow) {
+    display: block;
+  }
+  @media (min-width: 21.25rem) {
+    .scene :global(.chain-narrow) {
+      display: none;
+    }
+    .scene :global(.chain-phone) {
+      display: block;
+    }
+  }
+  @media (min-width: 29rem) {
+    .scene :global(.chain-phone) {
+      display: none;
+    }
+    .scene :global(.chain-small) {
+      display: block;
+    }
+  }
+  @media (min-width: 44rem) and (min-height: 34rem) {
+    .scene :global(.chain-small) {
+      display: none;
+    }
+    .scene :global(.chain-mid) {
+      display: block;
+    }
+  }
+  @media (min-width: 60rem) and (min-height: 40rem) {
+    .scene :global(.chain-mid) {
+      display: none;
+    }
+    .scene :global(.chain-wide) {
+      display: block;
+    }
+  }
+  @media (max-height: 24rem) {
+    .scene :global(.chain) {
+      display: none;
+    }
+  }
+  .words {
+    display: grid;
+    flex: none;
+    justify-items: center;
+    text-align: center;
+  }
+  .hero {
+    font-size: clamp(1.75rem, min(4.6vw, 7svh), 4rem);
+  }
+  .lede {
+    margin-top: clamp(0.5rem, 1.5svh, 1rem);
+    color: var(--text-soft);
+    font-size: var(--size-lede);
+    line-height: 1.5;
+  }
+  .lede :global(code) {
+    font-family: var(--mono);
+    font-size: 0.9em;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.75rem;
+    margin-top: clamp(0.75rem, 3svh, 1.75rem);
+  }
+  .buttons .button {
+    min-height: 2.75rem;
+    padding-inline: 1.25em;
+  }
+  @media (max-width: 40rem) {
+    .lost {
+      align-items: stretch;
+    }
+    .scene :global(.chain) {
+      align-self: center;
+    }
+    .words {
+      justify-items: start;
+      text-align: left;
+    }
+    .buttons {
+      justify-content: start;
+    }
+  }
+</style>

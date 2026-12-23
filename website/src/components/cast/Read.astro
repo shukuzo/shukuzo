@@ -1,0 +1,66 @@
+---
+// Read: a read. A small solid square trailing three smaller ones, which
+// travels to a value and brings it back. It is data, so it is drawn in
+// pixels, not by hand. No magnifying glass, no robot.
+//
+// Props:
+//   x, y    screen point of the dot's centre at rest; default 0, 0
+//   size    the dot's diameter in px; default 10 (the tail is 1.8 sizes long)
+//   dir     direction of travel in degrees, clockwise from screen right; the
+//           tail points the other way; default 0
+//   carry   holds a value (a small solid square) just ahead of the dot;
+//           default false. Animate its opacity to show the pickup.
+//   class   on the outer group; other attributes pass through to it
+//   style    added after the position, for the illustration's own custom properties
+//
+// Structure: <g class="cast-read" style="translate: x y"> moves;
+// <g class="cast-body"> turns about the dot's centre (dir is its CSS rotate);
+// inside are .cast-read-tail, .cast-read-dot and .cast-read-value.
+//
+// Moving it, within the motion rules (transform and opacity only):
+// 1. Place it at the start with x, y. In one keyframe list on the outer group,
+//    translate it to the value and back: a leg out, a short hold at the value,
+//    a leg home, each leg eased with var(--ease). For a path with corners
+//    (up a tree), give each corner its own keyframe and keep the speed even;
+//    the corners' coordinates come from treeLayout (tree.ts).
+// 2. At the turn, flip the body with transform: scaleX(-1), as a step
+//    (animation-timing-function: step-end), so the tail swings behind it.
+// 3. With carry, hide .cast-read-value until the turn (opacity 0 to 1).
+// Cast.astro has a worked example.
+import '../../styles/cast.css';
+
+interface Props {
+  x?: number;
+  y?: number;
+  size?: number;
+  dir?: number;
+  carry?: boolean;
+  class?: string;
+  style?: string;
+}
+const { x = 0, y = 0, size = 10, dir = 0, carry = false, class: className, style: extra, ...rest } = Astro.props;
+const r = size / 2;
+const num = (v: number) => Math.round(v * 100) / 100;
+const length = r * 3.6;
+// The tail: three squares behind the dot, each smaller than the last.
+const gap = r * 0.34;
+let edge = -r;
+const tail = [0.75, 0.52, 0.31]
+  .map((k) => {
+    const s = r * k;
+    edge -= gap + s;
+    return `M${num(edge)} ${num(-s / 2)}h${num(s)}v${num(s)}h${num(-s)}Z`;
+  })
+  .join('');
+const side = r * 1.4;
+// The body's box starts at the tail's tip, so its turning point is the dot.
+const turn = `transform-origin:${num(length)}px ${num(r)}px` + (dir ? `;rotate:${dir}deg` : '');
+---
+
+<g class:list={['cast-read', className]} style={`translate:${num(x)}px ${num(y)}px` + (extra ? `;${extra}` : '')} {...rest}>
+  <g class="cast-body" style={turn}>
+    <path class="cast-read-tail" d={tail}></path>
+    <rect class="cast-read-dot" x={num(-r)} y={num(-r)} width={num(size)} height={num(size)}></rect>
+    {carry && <rect class="cast-read-value" x={num(r + 2.5)} y={num(-side / 2)} width={num(side)} height={num(side)} />}
+  </g>
+</g>

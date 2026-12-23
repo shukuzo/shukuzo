@@ -1,0 +1,15 @@
+---
+// 3 Wink at 24 px and below, on a 16 grid: the slab 14 by 8, the closed eye
+// a pixel smile (its two ends a row above its middle), the open eye 2 by 4.
+import { rect } from './yuma';
+
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+const d = [rect(1, 4, 14, 8, 2), 'M3 7H4V8H6V7H7V8H6V9H4V8H3Z', rect(10, 6, 2, 4, 0.75)].join('');
+---
+
+<svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+  <path fill="currentColor" fill-rule="evenodd" d={d} />
+</svg>

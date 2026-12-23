@@ -1,6 +1,6 @@
 //! A trie built from rows in their stored form, each value inline or hashed as it was received,
-//! since an authenticated state can mix both and no block-wide `StateVersion` rebuilds it
-//! (SUBSTRATE.md section 14). The SDK's V0 visitor builds it over values tagged with their form, which
+//! since an authenticated state can mix both and no block-wide `StateVersion` rebuilds it.
+//! The SDK's V0 visitor builds it over values tagged with their form, which
 //! it keeps inline, and each node it emits is restored to its rows' forms.
 #[expect(
     clippy::disallowed_types,

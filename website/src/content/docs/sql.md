@@ -1,0 +1,119 @@
+---
+title: SQL
+documentTitle: Query Bittensor history with SQL | Shukuzo
+lede: Run SQL against a node's history from the command line, the interactive prompt or any Flight SQL client.
+spot: query
+---
+
+[Relations](/docs/relations) lists every table and catalog, and [Functions](/docs/functions) covers storage lookups, account indexes and runtime calls.
+
+## Connect to a running node
+
+`shukuzo query` connects to the running node's Flight SQL port (`--connect` defaults to `http://127.0.0.1:8815`).
+
+```sh
+shukuzo query "SELECT block, timestamp, encode(hash, 'hex') AS hash FROM blocks ORDER BY block DESC LIMIT 5"
+shukuzo query --format json "SELECT block, encode(hash, 'hex') AS hash FROM blocks ORDER BY block DESC LIMIT 5"
+shukuzo query
+```
+
+With no SQL argument, `shukuzo query` opens the interactive prompt, or runs piped and redirected statements without one.
+
+> **Warning** Flight SQL has no authentication or encryption, so `--connect` takes `http://`. Read [Ports](/docs/ports#flight-sql) before exposing it with `--rpc-external`.
+
+### What a result looks like
+
+Table output truncates binary values longer than 8 bytes to their ends and prints a row count and elapsed time at the bottom. Every query writes its cost (`blocks read, bytes fetched, bytes held`) to standard error.
+
+Statements are read-only and run at the [finalized](/docs/glossary#finalized) head captured at start unless `VERSION AS OF`, `TIMESTAMP AS OF`, `\at` or the `shukuzo-at` header selects an earlier block.
+
+## Formats
+
+| `--format` | Writes |
+|---|---|
+| `table` | Aligned table (default) |
+| `json` | Array of row objects with nested values and `null` |
+| `csv` | Header plus rows. Nested values are text, `NULL` is unquoted empty, and empty text is `""` |
+| `parquet` | Parquet file (requires `--output`), keeping nested Arrow types and `shukuzo.status` schema metadata |
+
+`--output PATH` writes to `PATH` atomically on completion, leaving no file if the query fails or is interrupted. JSON refuses duplicate column names. Rename them with `AS`.
+
+## The interactive prompt
+
+End each SQL statement with `;`. Prompt commands take one line:
+
+| Command | Effect |
+|---|---|
+| `\tables` | List the relations at the selected block |
+| `\schema NAME` | Describe one relation |
+| `\at BLOCK` | Run following statements at a finalized block number or 0x-prefixed hash |
+| `\head` | Follow the finalized head |
+| `\help` | Print prompt commands |
+| `\quit` | Exit (or Ctrl-D) |
+
+Four catalogs group relations at the selected block: `chain` (default, fixed tables and current storage), `changes`, `events` and `calls`, holding 1,926 tables and 1,139 routines on Finney at spec 508 ([Relations](/docs/relations)).
+
+Names keep their case without quotes: `SubtensorModule.TotalHotkeyAlpha`, `changes.SubtensorModule.SubnetTAO`, `events.System.ExtrinsicFailed`. `DESCRIBE` and `information_schema.{tables,columns,routines,parameters}` show schemas without a scan:
+
+```sql
+DESCRIBE SubtensorModule.TotalHotkeyAlpha;
+```
+
+| column_name | data_type | is_nullable |
+|---|---|---|
+| key_0 | Utf8View | YES |
+| key_1 | UInt16 | YES |
+| block | UInt32 | NO |
+| timestamp | Timestamp(ms, "UTC") | YES |
+| value | UInt64 | YES |
+
+`\at` pins following statements to an earlier block:
+
+```sql
+\at 8868000
+SELECT value AS number FROM System.Number;
+SELECT value AS balances_total_issuance FROM Balances.TotalIssuance;
+\head
+SELECT value AS number FROM System.Number;
+```
+
+`VERSION AS OF` and `TIMESTAMP AS OF` select a block or UTC instant inside any statement:
+
+```sql
+SELECT value AS number FROM System.Number VERSION AS OF 8868000;
+SELECT block, timestamp FROM blocks TIMESTAMP AS OF '2026-08-18T09:06:01Z' ORDER BY block DESC LIMIT 1;
+```
+
+### A statement that begins with a comment
+
+Pass a `--` separator before SQL starting with a `--` comment. See [`shukuzo query`](/docs/cli#shukuzo-query).
+
+## Check the cost and plan
+
+`EXPLAIN` prints the plan (scan direction, row limits, index seeks) without running the query. `EXPLAIN ANALYZE` runs it and appends a cost row:
+
+```sql
+EXPLAIN SELECT hash FROM blocks WHERE block BETWEEN 8870600 AND 8870609
+```
+
+## Other Flight SQL clients
+
+Arrow Flight SQL clients connect over plain gRPC:
+
+- Go ADBC Flight SQL driver and `pyarrow.flight`: `grpc://127.0.0.1:8815`
+- Arrow JDBC driver: `jdbc:arrow-flight-sql://127.0.0.1:8815/?useEncryption=false`
+
+Parameters use `$1`, `$2`, … (`?` is refused, including in JDBC). Prepared statements are stateless, so clients must pass back the handle returned by `DoPut` (JDBC 17+, ADBC 12+, arrow-rs 52+). The `shukuzo-at` request header pins a finalized block by number or 0x-prefixed hash. `shukuzo.status` is in schema metadata and `shukuzo-cost` in gRPC trailers.
+
+Statements run in isolated worker processes starting at 24 MiB and drawing from the shared `--query-memory` budget (auto-sized when omitted). Connections allow 128 concurrent HTTP/2 streams, 4 MiB requests, 8 MiB result messages, 10 s for a request to arrive and 10 s for a stalled result stream (`DeadlineExceeded`).
+
+## Querying a stopped store
+
+`shukuzo query` requires a running node. To query a backup or stopped store, start a node on a copy with `--reserved-only` and free local ports ([Backups](/docs/data#back-up-a-store)).
+
+## When something goes wrong
+
+- [Reading a store the node holds](/docs/troubleshooting#reading-a-store-the-node-holds)
+- [Nothing listening at the Flight SQL address](/docs/troubleshooting#nothing-listening-at-the-flight-sql-address)
+- [A block outside the kept history](/docs/troubleshooting#a-block-outside-the-kept-history)
+- [Duplicate column names in JSON export](/docs/troubleshooting#duplicate-column-names-in-json-export)

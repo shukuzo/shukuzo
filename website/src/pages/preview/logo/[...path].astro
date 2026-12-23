@@ -1,0 +1,261 @@
+---
+// Development preview of the logo candidates (src/components/logo/): each at
+// 256 to 16 px on the field and as a solid tile, in a masthead and in a
+// browser tab, light and dark side by side. Only /preview/logo exists, and
+// only in development, so it is never published.
+import Base from '../../../layouts/Base.astro';
+import { SMALL, candidates } from '../../../components/logo/candidates';
+
+export function getStaticPaths() {
+  return import.meta.env.DEV ? [{ params: { path: undefined } }] : [];
+}
+
+const sizes = [256, 128, 64, 32, 24, 16];
+const themes = ['light', 'dark'] as const;
+// The tile's inset: an even number of px, so the symbol stays on the grid. A
+// small version, whose 16 grid keeps its own margin, fills its tile.
+const inset = (size: number) => 2 * Math.max(1, Math.round(size * 0.04));
+---
+
+<Base title="Logo: preview" description="Logo candidates side by side." bare>
+  <main class="logos">
+    <section class="overview">
+      {
+        themes.map((theme) => (
+          <div class:list={['half', 'grid', `theme-${theme}`]}>
+            {candidates.map((c) => (
+              <figure>
+                <span class="cell" style="width:144px;height:144px">
+                  <c.full size={144} />
+                </span>
+                <figcaption>{c.label}</figcaption>
+              </figure>
+            ))}
+          </div>
+        ))
+      }
+    </section>
+    <section class="overview">
+      {
+        themes.map((theme) => (
+          <div class:list={['half', 'grid', 'grid-tiles', `theme-${theme}`]}>
+            {candidates.map((c) => {
+              const Tile = c.tile;
+              return (
+                <figure>
+                  {Tile ? (
+                    <span class="cell" style="width:64px;height:64px">
+                      <Tile size={64} />
+                    </span>
+                  ) : (
+                    <span class="cell tile" style="width:64px;height:64px">
+                      <c.full size={64 - inset(64)} />
+                    </span>
+                  )}
+                  <figcaption>{c.label}</figcaption>
+                </figure>
+              );
+            })}
+          </div>
+        ))
+      }
+    </section>
+    {
+      candidates.map((c) => {
+        const at = (size: number) => (size <= SMALL && c.small ? c.small : c.full);
+        return (
+          <section class="candidate" id={'c-' + c.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}>
+            <h2>{c.label}</h2>
+            <div class="halves">
+              {themes.map((theme) => (
+                <div class:list={['half', `theme-${theme}`]}>
+                  <div class="row">
+                    {sizes.map((size) => {
+                      const Draw = at(size);
+                      return (
+                        <span class="cell" style={`width:${size}px;height:${size}px`}>
+                          <Draw size={size} />
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <div class="row">
+                    {sizes.map((size) => {
+                      const Tile = c.tile;
+                      const Draw = at(size);
+                      return Tile ? (
+                        <span class="cell" style={`width:${size}px;height:${size}px`}>
+                          <Tile size={size} />
+                        </span>
+                      ) : (
+                        <span class="cell tile" style={`width:${size}px;height:${size}px`}>
+                          <Draw size={size <= SMALL && c.small ? size : size - inset(size)} />
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <div class="brand">
+                    {(() => {
+                      const Draw = at(32);
+                      return <Draw size={32} />;
+                    })()}
+                    <span>Shukuzo</span>
+                  </div>
+                  <div class="tabs">
+                    {['light', 'dark'].map((tab) => {
+                      const Draw = at(16);
+                      return (
+                        <div class:list={['bar', `tab-${tab}`]}>
+                          <div class="tab">
+                            <span class="icon">
+                              <Draw size={16} />
+                            </span>
+                            <span class="title">Shukuzo | The Subtensor node, redesigned</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })
+    }
+  </main>
+</Base>
+
+<style>
+  .logos {
+    display: grid;
+    gap: 3rem;
+    padding: 2rem;
+  }
+  .overview {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+  .grid {
+    grid-template-columns: repeat(3, 144px);
+    column-gap: 3rem;
+    row-gap: 2rem;
+  }
+  .grid-tiles {
+    grid-template-columns: repeat(3, 64px);
+    column-gap: 2.5rem;
+    row-gap: 1.25rem;
+  }
+  figure {
+    display: grid;
+    justify-items: center;
+    gap: 0.5rem;
+    margin: 0;
+  }
+  figcaption {
+    font: 500 var(--size-small) / 1.2 var(--text);
+    white-space: nowrap;
+  }
+  h2 {
+    margin: 0 0 0.75rem;
+    font-family: var(--display);
+    font-size: var(--size-subheading);
+  }
+  .halves {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+  .half {
+    display: grid;
+    gap: 1.5rem;
+    padding: 1.5rem;
+    background: var(--field);
+    color: var(--ink);
+  }
+  /* Each half carries its theme's tokens, so both show at once. */
+  .theme-light {
+    --field: var(--paper);
+    --ink: var(--text-dark);
+    color-scheme: light;
+  }
+  .theme-dark {
+    --field: var(--night);
+    --ink: var(--chalk);
+    color-scheme: dark;
+  }
+  .row {
+    display: flex;
+    align-items: flex-end;
+    gap: 1rem;
+  }
+  .cell {
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .cell > :global(svg) {
+    display: block;
+  }
+  .tile {
+    background: var(--ink);
+    color: var(--field);
+  }
+  /* As the masthead sets its brand. */
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    font-family: var(--display);
+    font-size: var(--size-lede);
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1;
+  }
+  .tabs {
+    display: flex;
+    gap: 1rem;
+  }
+  .bar {
+    padding: 0.5rem 0.5rem 0;
+  }
+  .tab {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: 15rem;
+    height: 2.125rem;
+    padding: 0 0.75rem;
+    border-radius: 0.5rem 0.5rem 0 0;
+    font: 13px/1 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  }
+  .title {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .icon {
+    display: block;
+    flex: none;
+    width: 16px;
+    height: 16px;
+  }
+  .icon > :global(svg) {
+    display: block;
+  }
+  .tab-light {
+    background: #dee1e6;
+  }
+  .tab-light .tab {
+    background: #fff;
+    color: #1f1f1f;
+  }
+  .tab-dark {
+    background: #202124;
+  }
+  .tab-dark .tab {
+    background: #35363a;
+    color: #e8eaed;
+  }
+</style>

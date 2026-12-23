@@ -694,14 +694,12 @@ async fn slice_at_32_blocks_per_file() {
 async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
     let code = store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap();
     let version = store.runtime(&code).unwrap().version().clone();
-    let guide = include_str!("../../../../docs/QUERYING.md");
-    let first = guide.split_once("```sql\n").unwrap().1.split_once("\n```").unwrap().0;
-    let headers = query(store, first.to_owned()).await;
-    let printed = guide.split_once("The answer is ").unwrap().1.split_once('.').unwrap().0;
-    assert_eq!(
-        arrow::util::display::array_value_to_string(headers[0].column(0), 0).unwrap(),
-        printed
-    );
+    let guide = include_str!("../../../../website/src/content/docs/block-examples.md");
+    let section = guide.split_once("\n## When each block was produced\n").unwrap().1;
+    let query_sql = section.split_once("```sql\n").unwrap().1.split_once("\n```").unwrap().0;
+    let rows = query(store, query_sql.to_owned()).await;
+    let count: usize = rows.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(count, 5);
     let versions = query(
         store,
         format!(

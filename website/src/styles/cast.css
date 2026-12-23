@@ -1,0 +1,254 @@
+/* The cast: shared look and motion for src/components/cast/. Imported by the
+   cast components themselves; every name starts with cast-.
+
+   Each character is an outer group placed by the CSS `translate` property
+   (so an illustration can animate its `transform` to move it, and the two
+   compose) around a `.cast-body`, the character itself, which hops, squashes
+   and turns about its foot. A block's eyes are `.cast-eyes`.
+
+   Timing hooks, set on the character's outer group (or any ancestor) through
+   the illustration's own class, since custom properties inherit:
+     --cast-hop-time    one hop, default 640ms
+     --cast-hop-delay   default 0ms
+     --cast-hop-count   default 1 (infinite for a hop on the spot)
+     --cast-lift        hop height, a share of the body's height, default 55%
+     --cast-blink-period, --cast-blink-delay   set per block by Block's `blink`
+     --cast-stamp-delay when a sealed file's seal lands, default 0ms
+     --cast-step        delay per --i step when a tree grows, default 160ms */
+
+.cast-body {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+
+/* Tones. Stroke widths come from the body's stroke-width, except the ghost's. */
+
+.cast-open .cast-skin {
+  fill: var(--field);
+  stroke: var(--ink);
+}
+.cast-open .cast-edge {
+  stroke: var(--ink);
+}
+.cast-open .cast-eye {
+  fill: var(--ink);
+}
+.cast-open .cast-lid {
+  stroke: var(--ink);
+}
+
+.cast-solid .cast-skin {
+  fill: var(--ink);
+  stroke: var(--field);
+}
+.cast-solid .cast-edge {
+  stroke: var(--field);
+}
+.cast-solid .cast-eye {
+  fill: var(--field);
+}
+.cast-solid .cast-lid {
+  stroke: var(--field);
+}
+
+.cast-ghost .cast-skin,
+.cast-ghost .cast-edge {
+  fill: none;
+  stroke: var(--ink-soft);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+
+.cast-edge,
+.cast-lid {
+  fill: none;
+}
+
+/* Buildings mix tones, so their parts name them directly: cream plaster
+   (edges cut in the field), dark tiles and openings (edged in ink), lines in
+   ink on dark parts and lines cut into cream ones. */
+.cast-cream {
+  fill: var(--ink);
+  stroke: var(--field);
+}
+.cast-dark {
+  fill: var(--field);
+  stroke: var(--ink);
+}
+.cast-hole {
+  fill: var(--field);
+  stroke: var(--field);
+}
+.cast-plain {
+  fill: var(--field);
+  stroke: var(--ink);
+}
+.cast-ink {
+  fill: none;
+  stroke: var(--ink);
+}
+.cast-cut {
+  fill: none;
+  stroke: var(--field);
+}
+.cast-shade {
+  fill: url(#hatch);
+  stroke: var(--ink);
+}
+.cast-lattice {
+  fill: url(#lattice);
+  stroke: none;
+}
+.cast-mark {
+  fill: var(--field);
+  stroke: none;
+}
+/* Eyes and lids are drawn flat and laid on a face; their strokes keep the
+   screen width the face would otherwise shear. */
+.cast-lid {
+  vector-effect: non-scaling-stroke;
+  stroke-linejoin: miter;
+  stroke-linecap: butt;
+}
+/* A sealed file's open eye is there only while it is open, and then its
+   closed right lid is not. */
+.cast-wink {
+  visibility: hidden;
+}
+.cast-file.cast-winking .cast-wink {
+  visibility: visible;
+}
+.cast-file.cast-winking .cast-lid-right {
+  visibility: hidden;
+}
+
+/* The tree: ink lines on the field. A highlighted path stays full ink and the
+   rest goes soft; old copies of the path are faint. */
+.cast-tree-trunk,
+.cast-tree-branch {
+  fill: none;
+  stroke: var(--ink);
+}
+.cast-tree-node,
+.cast-tree-value {
+  fill: var(--field);
+  stroke: var(--ink);
+  stroke-width: 2.25;
+}
+.cast-tree .is-path.cast-tree-node,
+.cast-tree .is-path.cast-tree-value {
+  stroke-width: 3;
+}
+.cast-tree .is-dim {
+  stroke: var(--ink-soft);
+}
+.cast-tree .is-dim.cast-tree-node,
+.cast-tree .is-dim.cast-tree-value {
+  stroke-width: 1.75;
+}
+.cast-tree .is-old > * {
+  stroke: var(--ink-faint);
+}
+
+/* A read: a solid dot, its tail, and the value it brings back. */
+.cast-read-dot,
+.cast-read-tail,
+.cast-read-value {
+  fill: var(--ink);
+  stroke: none;
+}
+
+/* Blink: the eyes close for about 120 ms once a period. Block sets a seeded
+   period and delay on each blinking block, so neighbours blink apart. The
+   period divides 12,000 ms, so a looping scene replays without a jump. */
+.cast-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.cast-blinks .cast-eyes {
+  animation: cast-blink var(--cast-blink-period, 4000ms) linear var(--cast-blink-delay, 0ms) infinite;
+}
+@keyframes cast-blink {
+  0%,
+  96% {
+    transform: none;
+  }
+  97.5% {
+    transform: scaleY(0.1);
+  }
+  99% {
+    transform: none;
+  }
+}
+
+/* Hop: crouch, spring up stretched, land with a squash, settle. The body
+   stays over its foot; to travel, move the outer group during the middle
+   third of each hop (see Cast.astro). */
+.cast-hop {
+  animation: cast-hop var(--cast-hop-time, 640ms) linear var(--cast-hop-delay, 0ms) var(--cast-hop-count, 1) both;
+}
+@keyframes cast-hop {
+  0% {
+    transform: none;
+    animation-timing-function: cubic-bezier(0.3, 0, 0.6, 1);
+  }
+  16% {
+    transform: scale(1.1, 0.86);
+    animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+  }
+  48% {
+    transform: translateY(calc(var(--cast-lift, 55%) * -1)) scale(0.95, 1.06);
+    animation-timing-function: cubic-bezier(0.6, 0, 0.8, 0.4);
+  }
+  74% {
+    transform: scale(0.96, 1.05);
+    animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+  }
+  84% {
+    transform: scale(1.12, 0.85);
+    animation-timing-function: cubic-bezier(0.3, 0, 0.5, 1);
+  }
+  93% {
+    transform: scale(0.98, 1.02);
+  }
+  100% {
+    transform: none;
+  }
+}
+
+/* Stamp: a seal lands, from large and clear to its place. */
+.cast-stamp {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: cast-stamp 420ms var(--ease-stamp) var(--cast-stamp-delay, 0ms) both;
+}
+@keyframes cast-stamp {
+  from {
+    opacity: 0;
+    transform: scale(1.8);
+  }
+}
+
+/* A tree grows: each branch draws out, each node pops, one --i step at a time. */
+/* A branch carries pathLength="1": one dash as long as the branch and a gap
+   twice that, started just past its end, so no round cap shows before it draws. */
+.cast-grow .cast-tree-branch {
+  stroke-dasharray: 1 2;
+  animation: cast-draw 420ms var(--ease) calc(var(--i, 0) * var(--cast-step, 160ms)) both;
+}
+.cast-grow .cast-tree-node,
+.cast-grow .cast-tree-value {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: cast-pop 320ms var(--ease-stamp) calc(var(--i, 0) * var(--cast-step, 160ms) + 300ms) both;
+}
+@keyframes cast-draw {
+  from {
+    stroke-dashoffset: 1.05;
+  }
+}
+@keyframes cast-pop {
+  from {
+    transform: scale(0);
+  }
+}

@@ -1,0 +1,14 @@
+---
+// 9 Gate: the trigram for keeping still drawn as a gate. One full bar over
+// two rows of two, the doorway open between them.
+import { gate } from '../../lib/mark';
+
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+---
+
+<svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+  <path fill="currentColor" d={gate} />
+</svg>

@@ -1,0 +1,273 @@
+---
+// Shukuzo beside the other node: a column per group of measures. Each
+// measure is a pair of bars from one left edge, on the measure's own scale.
+// Both bars are equally thick, so length alone carries the value: Shukuzo's
+// in full ink, the other node's in a soft tint under it, each with its figure
+// at the same size after it. An estimate is drawn as an outline, as the disk
+// chart draws it. The link to the method is
+// the last line, under the columns.
+// Props:
+//   groups: { label: string; rows: Row[] }[]   three groups
+//     Row: { label: string; ours: [figure, value]; theirs: [figure, value];
+//            estimate?: boolean }
+//   link: { href: string; label: string }
+//   otherName?: string    the other node's name (default 'node-subtensor')
+import Inline from './Inline.astro';
+
+interface Row {
+  label: string;
+  ours: [string, number];
+  theirs: [string, number];
+  estimate?: boolean;
+}
+interface Props {
+  groups: { label: string; rows: Row[] }[];
+  link: { href: string; label: string };
+  otherName?: string;
+}
+const { groups, link, otherName = 'node-subtensor' } = Astro.props;
+
+const share = (value: number, row: Row) => value / Math.max(row.ours[1], row.theirs[1]);
+// A figure's number and unit lead; a trailing word (instructions) is set
+// small after them.
+const parts = (figure: string) => figure.match(/^(\S+(?: [a-zA-Z]{1,3})?)(?: (.+))?$/)!.slice(1);
+// Room after the bars for the group's widest figure, either node's, in ems
+// of its size (about half an em a character): the track is what is left.
+const room = (rows: Row[]) =>
+  Math.max(
+    ...rows.flatMap((row) =>
+      [row.ours[0], row.theirs[0]].map((figure) => {
+        const [lead, word = ''] = parts(figure);
+        return 0.52 * (lead.length + 0.65 * (word.length + 1));
+      }),
+    ),
+  ).toFixed(2);
+---
+
+<div class="comparison">
+  <p class="legend" aria-hidden="true">
+    <span><i class="swatch ours"></i>Shukuzo</span>
+    <span><i class="swatch theirs"></i>{otherName}</span>
+  </p>
+  <div class="columns">
+    {
+      groups.map((group) => (
+        <div class="column" role="group" style={`--room:${room(group.rows)}`} aria-label={group.label}>
+          <h3 class="group">{group.label}</h3>
+          {group.rows.map((row) => (
+            <div class="measure">
+              <p class="label">
+                <Inline text={row.label} />
+              </p>
+              <p class="pair ours">
+                <span class="visually-hidden">Shukuzo: </span>
+                <span
+                  class:list={['bar', { estimate: row.estimate }]}
+                  style={`--share:${share(row.ours[1], row)}`}
+                  aria-hidden="true"
+                />
+                <span class="figure">
+                  {parts(row.ours[0])[0]}
+                  {parts(row.ours[0])[1] && <span class="word">{parts(row.ours[0])[1]}</span>}
+                </span>
+              </p>
+              <p class="pair theirs">
+                <span class="visually-hidden">{otherName}: </span>
+                <span class="bar" style={`--share:${share(row.theirs[1], row)}`} aria-hidden="true" />
+                <span class="figure">
+                  {parts(row.theirs[0])[0]}
+                  {parts(row.theirs[0])[1] && <span class="word">{parts(row.theirs[0])[1]}</span>}
+                </span>
+              </p>
+            </div>
+          ))}
+        </div>
+      ))
+    }
+  </div>
+  <a class="more" href={link.href}>
+    {link.label}
+  </a>
+</div>
+
+<script>
+  // A column's bars grow once, when it first comes into view, so on a phone
+  // each group grows as it is reached. Without this script, under reduced
+  // motion, or already in view on arrival, they stand at full length.
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    for (const column of document.querySelectorAll<HTMLElement>('.comparison .column')) {
+      if (column.getBoundingClientRect().top < innerHeight) continue;
+      column.classList.add('unseen');
+      const seen = new IntersectionObserver(
+        ([entry]) => {
+          if (!entry.isIntersecting) return;
+          seen.disconnect();
+          column.classList.replace('unseen', 'growing');
+        },
+        { threshold: 0.25 },
+      );
+      seen.observe(column);
+    }
+  }
+</script>
+
+<style>
+  .comparison {
+    --soft-bar: color-mix(in srgb, var(--ink) 30%, var(--field));
+    /* Every bar's thickness, and the key's: only length tells a value. A
+       bar is a bar of the logo: three steps thick, its ends cut by one. */
+    --bar: 0.9375rem;
+    --step: calc(var(--bar) / 3);
+    display: grid;
+    gap: 3rem;
+  }
+
+  /* The key, once: on the heading's line at the right on wide screens. */
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.375rem 1.25rem;
+    color: var(--text-soft);
+    font-size: var(--size-body);
+    font-weight: 500;
+  }
+  .legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .swatch {
+    width: 1.5rem;
+    height: var(--bar);
+    clip-path: var(--cut);
+  }
+  .swatch.ours {
+    background: var(--ink);
+  }
+  .swatch.theirs {
+    background: var(--soft-bar);
+  }
+  @media (min-width: 56.25rem) {
+    .legend {
+      position: absolute;
+      top: 0;
+      right: var(--gutter);
+      height: calc(var(--size-heading) * 1.04);
+      align-items: center;
+    }
+  }
+
+  .columns {
+    display: grid;
+    gap: 2.5rem clamp(2rem, 4vw, 3.5rem);
+  }
+  @media (min-width: 56.25rem) {
+    .columns {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  .column {
+    display: flex;
+    flex-direction: column;
+    gap: 1.125rem;
+  }
+  .group {
+    margin-bottom: 0.125rem;
+    color: var(--ink);
+    font-size: var(--size-subheading);
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+  }
+
+  .measure {
+    display: grid;
+    gap: 0.1875rem;
+  }
+  .label {
+    margin-bottom: 0.1875rem;
+    color: var(--text-ink);
+    font-size: var(--size-body);
+    line-height: 1.3;
+  }
+
+  /* A bar and its figure; the bar takes its share of the column less the
+     room its group's longest figure needs. */
+  .pair {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    white-space: nowrap;
+  }
+  .bar {
+    flex: none;
+    height: var(--bar);
+    width: max(2 * var(--step), calc(var(--share) * (100% - var(--room) * var(--size-lede) - 0.5rem)));
+    clip-path: var(--cut);
+  }
+  .figure {
+    font-family: var(--display);
+    font-size: var(--size-lede);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+  }
+  .word {
+    margin-left: 0.3em;
+    font-size: var(--size-body);
+    font-weight: 500;
+    letter-spacing: 0;
+  }
+  .ours .bar {
+    background: var(--ink);
+  }
+  .ours .bar.estimate {
+    background: none;
+    outline: 2px dashed var(--ink);
+    outline-offset: -2px;
+  }
+  .ours .figure {
+    color: var(--ink);
+    font-weight: 700;
+  }
+  .theirs .bar {
+    background: var(--soft-bar);
+  }
+  .theirs .figure {
+    color: var(--text-soft);
+    font-weight: 500;
+  }
+
+  /* A 44px target. */
+  .more {
+    justify-self: start;
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    color: var(--text-soft);
+    font-size: var(--size-body);
+    font-weight: 500;
+  }
+  .more:hover {
+    color: var(--text-ink);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    /* Every bar runs out at one speed, a step at a time, so a short bar
+       stops while a long one is still going. */
+    .unseen .bar {
+      max-width: 0;
+    }
+    .growing .bar {
+      animation: comparison-grow 480ms steps(24, end) both;
+    }
+  }
+  @keyframes comparison-grow {
+    from {
+      max-width: 0;
+    }
+    to {
+      max-width: 100%;
+    }
+  }
+</style>

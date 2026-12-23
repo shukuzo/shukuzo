@@ -1,0 +1,33 @@
+---
+// A page's sections as links: each `##` with its `###` under it.
+// Props:
+//   sections: { slug: string; text: string; children: { slug: string; text: string }[] }[]
+interface Section {
+  slug: string;
+  text: string;
+  children: { slug: string; text: string }[];
+}
+interface Props {
+  sections: Section[];
+}
+const { sections } = Astro.props;
+---
+
+<ul class="toc" role="list">
+  {
+    sections.map((section) => (
+      <li>
+        <a href={`#${section.slug}`}>{section.text}</a>
+        {section.children.length > 0 && (
+          <ul role="list">
+            {section.children.map((child) => (
+              <li>
+                <a href={`#${child.slug}`}>{child.text}</a>
+              </li>
+            ))}
+          </ul>
+        )}
+      </li>
+    ))
+  }
+</ul>

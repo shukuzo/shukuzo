@@ -1,0 +1,23 @@
+---
+// 2 Kura at 24 px and below, on a 16 grid: the roof two thick at the same
+// pitch, three rows two thick a pixel apart.
+import { bar, shape } from './yuma';
+
+interface Props {
+  size: number;
+}
+const { size } = Astro.props;
+const roof = shape([
+  [8, 1],
+  [15, 5],
+  [10.63, 5],
+  [8, 3.5],
+  [5.37, 5],
+  [1, 5],
+]);
+const d = [roof, bar(3, 7, 10, 2), bar(3, 10, 10, 2), bar(3, 13, 10, 2)].join('');
+---
+
+<svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true">
+  <path fill="currentColor" d={d} />
+</svg>

@@ -1,0 +1,497 @@
+---
+// SyncStrand: one chain synced two ways. The chain is a strand of blocks from
+// genesis (left) to the head (right), drawn twice at the same scale.
+//
+// Top, Substrate's archive node: the shed stands at genesis, and one execution
+// works right a block at a time; each block it has done appears, outlined,
+// where a small soft dot marked its place. Meanwhile the chain grows: the head
+// hops one place on with every new block, so it moves away, and it keeps
+// looking back down the strand, waiting.
+//
+// Bottom, Shukuzo: finality is proven to the warp target at the head, where
+// the storehouse stands. From genesis (or the start of a window), verified
+// packed Changes files from Shukuzo peers land forward range by range; each
+// whole range snaps solid together as its state roots are checked, reaching
+// the target and handing off live at the head.
+//
+// The strand runs along the world's (1, -1, 0), level on screen, so every
+// block is seen corner-on and none covers another. One block step is one
+// screen step of --syncstrand-p px.
+//
+// Three compositions share one timeline: a wide one, a middle one with fewer
+// blocks and larger words for a column of a page, and a taller narrow one for
+// phones. The drawing's own width chooses one (a container query), so its
+// labels stay readable wherever the page puts it.
+import Block from '../cast/Block.astro';
+import Kura from '../cast/Kura.astro';
+import Sealed from '../cast/Sealed.astro';
+import Shed from '../cast/Shed.astro';
+import { handLine } from '../../lib/hand';
+
+const num = (v: number) => Math.round(v * 10) / 10;
+
+// The timeline, in ms, shared by every composition. The scene replays every
+// 6 s and opens mid-story: the first range is already solid with its sealed
+// Changes file, and the next ranges land forward one by one from peers until
+// Shukuzo hands off live at the head.
+const LOOP = 6000;
+const ARRIVALS = [800, 2000, 3200, 4400]; // the head hops one place on
+const FILL = 440; // after an arrival, the slot the head left fills once it has landed
+const TOP_START = 0; // the archive node's first block
+const RANGE_STEP = 750; // ms between verified peer Changes files landing forward
+const HANDOFF = 3 * RANGE_STEP; // when the target hands off live at the head
+// Something there from the start stays; something that comes later goes at the end.
+const later = (d: number) => d > 0;
+
+interface Config {
+  name: 'wide' | 'mid' | 'narrow';
+  W: number;
+  H: number;
+  x0: number; // centre of slot 0
+  p: number; // one slot, in px
+  s: number; // block size
+  range: number; // blocks per range behind the head
+  near: number; // blocks before the head that turn solid with it
+  pace: number; // ms per executed block, the same on both strands
+  done: number; // blocks the archive node executes in one loop
+  topFoot: number;
+  botFoot: number;
+  house: number; // shed and storehouse size
+  lift: number; // how far behind the strand the houses stand, in px up
+  font: number;
+  row: number; // the label row under a strand, below its feet
+  place: number; // half the side of the square that marks a block not yet done
+}
+
+const configs: Config[] = [
+  {
+    name: 'wide',
+    W: 1200,
+    H: 460,
+    x0: 60,
+    p: 35,
+    s: 30,
+    range: 8,
+    near: 2,
+    pace: 600,
+    done: 10,
+    topFoot: 194,
+    botFoot: 402,
+    house: 126,
+    lift: 46,
+    font: 13,
+    row: 36,
+    place: 2.4,
+  },
+  {
+    name: 'mid',
+    W: 688,
+    H: 484,
+    x0: 42,
+    p: 32,
+    s: 27,
+    range: 4,
+    near: 2,
+    pace: 700,
+    done: 8,
+    topFoot: 192,
+    botFoot: 424,
+    house: 115,
+    lift: 42,
+    font: 18,
+    row: 40,
+    place: 2.2,
+  },
+  {
+    name: 'narrow',
+    W: 440,
+    H: 420,
+    x0: 26,
+    p: 24.25,
+    s: 21,
+    range: 3,
+    near: 2,
+    pace: 700,
+    done: 8,
+    topFoot: 162,
+    botFoot: 360,
+    house: 92,
+    lift: 34,
+    font: 17,
+    row: 34,
+    place: 1.9,
+  },
+];
+
+function layout(c: Config) {
+  const head0 = 3 * c.range + c.near; // where the head stands at the start
+  const n = head0 + ARRIVALS.length + 1;
+  const x = (i: number) => num(c.x0 + i * c.p);
+  const slots = Array.from({ length: n }, (_, i) => i);
+  // The slot the head leaves at arrival k fills in behind it.
+  const arrival = (i: number) => (i >= head0 && i < n - 1 ? ARRIVALS[i - head0] : null);
+  const topTurn = (i: number) => (i < c.done ? TOP_START + i * c.pace : null);
+  const botTurn = (i: number) => {
+    if (i < 3 * c.range) {
+      const r = Math.floor(i / c.range);
+      const offset = (i % c.range) * 28; // crisp forward sweep across the range as its Changes file applies
+      return r * RANGE_STEP + (r === 0 ? 0 : offset);
+    }
+    if (i < head0) return HANDOFF + (i - 3 * c.range) * 60;
+    return null;
+  };
+  // The thread joins slot i - 1 to slot i at the blocks' feet, once both are
+  // done: a place not yet done is only its dot.
+  const botJoin = (i: number) => {
+    if (i > head0) return arrival(i - 1)! + FILL;
+    if (i === head0) return botTurn(head0 - 1)!;
+    return Math.max(botTurn(i - 1)!, botTurn(i)!);
+  };
+  const half = (c.s / 2) * 0.98;
+  const thread = (foot: number, i: number) => handLine([x(i - 1) + half, foot], [x(i) - half, foot], { seed: i * 7 + foot });
+  // A range's bracket under the strand: from the left edge of its first block
+  // to the right edge of its last, with small ticks up at both ends.
+  const bracket = (from: number, to: number, y: number) => {
+    const [a, b] = [x(from) - c.s / 2, x(to) + c.s / 2];
+    return `M${num(a)} ${num(y - 5)}V${num(y)}H${num(b)}V${num(y - 5)}`;
+  };
+  const left = x(0) - c.s / 2;
+  return { head0, n, x, left, slots, arrival, topTurn, botTurn, botJoin, thread, bracket };
+}
+
+const drawings = configs.map((c) => ({ c, l: layout(c) }));
+---
+
+<div class="syncstrand-box">
+  {drawings.map(({ c, l }) => (
+    <svg
+      class:list={['ill', 'syncstrand', `syncstrand-${c.name}`]}
+      viewBox={`0 0 ${c.W} ${c.H}`}
+      width={c.W}
+      height={c.H}
+      role="img"
+      aria-label="The same chain synced two ways. Substrate executes one block after another from genesis while the head moves away. Shukuzo proves finality to the warp target and builds verified history forward using peer Changes files or execution before handing off at the head."
+      data-scene
+      data-loop={LOOP}
+      style={`--syncstrand-p:${c.p}px;font-size:${c.font}px`}
+    >
+      {/* Top: Substrate. */}
+      <text class="lab lab-strong" x={l.left} y={c.font * 2.4}>
+        Substrate
+      </text>
+      <Shed x={l.x(1) + 6} y={c.topFoot - c.lift} size={c.house} />
+      {l.slots.slice(1, c.done).map((i) => (
+        <path class:list={['line-soft', later(l.topTurn(i)!) && 'syncstrand-appear syncstrand-end']} style={`--syncstrand-d:${l.topTurn(i)}ms`} d={l.thread(c.topFoot, i)} />
+      ))}
+      {l.slots.slice(0, l.n - 1).map((i) => {
+        const turn = l.topTurn(i);
+        const at = l.arrival(i);
+        return turn !== null ? (
+          <>
+            {later(turn) && <rect class="syncstrand-place syncstrand-gone syncstrand-back" x={l.x(i) - c.place} y={c.topFoot - c.place} width={2 * c.place} height={2 * c.place} style={`--syncstrand-d:${turn}ms`} />}
+            <Block
+              x={l.x(i)}
+              y={c.topFoot}
+              size={c.s}
+              blink
+              hop={later(turn)}
+              class:list={[later(turn) && 'syncstrand-appear syncstrand-end']}
+              style={`--syncstrand-d:${turn}ms;--cast-hop-delay:${turn}ms`}
+            />
+          </>
+        ) : (
+          <rect
+            class:list={['syncstrand-place', at !== null && 'syncstrand-appear syncstrand-end']}
+            x={l.x(i) - c.place}
+            y={c.topFoot - c.place}
+            width={2 * c.place}
+            height={2 * c.place}
+            style={at !== null ? `--syncstrand-d:${at + FILL}ms` : undefined}
+          />
+        );
+      })}
+      <g class="syncstrand-head">
+        <g class="syncstrand-hop">
+          <Block x={l.x(l.n - 1)} y={c.topFoot} size={c.s} face="left" look="left" blink />
+        </g>
+        <text class="lab" x={l.x(l.n - 1) + c.s / 2} y={c.topFoot + c.row} text-anchor="end">
+          the head
+        </text>
+      </g>
+      <g class="syncstrand-ghost" style={`transform:translateX(${-ARRIVALS.length * c.p}px)`} aria-hidden="true">
+        <Block x={l.x(l.n - 1)} y={c.topFoot} size={c.s} face="left" look="left" />
+        <text class="lab" x={l.x(l.n - 1) + c.s / 2} y={c.topFoot + c.row} text-anchor="end">
+          the head
+        </text>
+      </g>
+      <path
+        class="leader syncstrand-draw syncstrand-end"
+        pathLength="1"
+        style={`--syncstrand-d:${TOP_START}ms;--syncstrand-len:${(c.done - 1) * c.pace + 300}ms`}
+        d={l.bracket(0, c.done - 1, c.topFoot + 14)}
+      />
+      <text class="lab" x={l.left} y={c.topFoot + c.row}>
+        genesis
+      </text>
+
+      {/* Bottom: Shukuzo. */}
+      <text class="lab lab-strong" x={l.left} y={c.botFoot - c.lift - c.font * 3.9}>
+        Shukuzo
+      </text>
+      <Kura x={l.x(l.head0) + c.p * 0.6} y={c.botFoot - c.lift} size={c.house} />
+      {l.slots.slice(1).map((i) => (
+        <path class:list={['line-soft', later(l.botJoin(i)) && 'syncstrand-appear syncstrand-end']} style={`--syncstrand-d:${l.botJoin(i)}ms`} d={l.thread(c.botFoot, i)} />
+      ))}
+      {l.slots.slice(0, l.n - 1).map((i) => {
+        const turn = l.botTurn(i);
+        const at = l.arrival(i);
+        return turn !== null ? (
+          <>
+            {later(turn) && <rect class="syncstrand-place syncstrand-gone syncstrand-back" x={l.x(i) - c.place} y={c.botFoot - c.place} width={2 * c.place} height={2 * c.place} style={`--syncstrand-d:${turn}ms`} />}
+            <Block
+              x={l.x(i)}
+              y={c.botFoot}
+              size={c.s}
+              tone="solid"
+              blink
+              hop={later(turn)}
+              class:list={[later(turn) && 'syncstrand-appear syncstrand-end']}
+              style={`--syncstrand-d:${turn}ms;--cast-hop-delay:${turn}ms`}
+            />
+          </>
+        ) : (
+          <Block
+            x={l.x(i)}
+            y={c.botFoot}
+            size={c.s}
+            tone="solid"
+            blink
+            hop
+            class="syncstrand-appear syncstrand-end"
+            style={`--syncstrand-d:${at! + FILL}ms;--cast-hop-delay:${at! + FILL}ms`}
+          />
+        );
+      })}
+      <g class="syncstrand-head">
+        <g class="syncstrand-hop">
+          <Block x={l.x(l.n - 1)} y={c.botFoot} size={c.s} tone="solid" blink />
+        </g>
+        <text class="lab" x={l.x(l.n - 1) + c.s / 2} y={c.botFoot + c.row} text-anchor="end">
+          the head
+        </text>
+      </g>
+      <g class="syncstrand-ghost" style={`transform:translateX(${-ARRIVALS.length * c.p}px)`} aria-hidden="true">
+        <Block x={l.x(l.n - 1)} y={c.botFoot} size={c.s} tone="solid" />
+        <text class="lab" x={l.x(l.n - 1) + c.s / 2} y={c.botFoot + c.row} text-anchor="end">
+          the head
+        </text>
+      </g>
+      {[0, 1, 2].map((r) => {
+        const d = r * RANGE_STEP;
+        const cx = num((l.x(r * c.range) + l.x(r * c.range + c.range - 1)) / 2);
+        return (
+          <>
+            <Sealed
+              x={cx}
+              y={num(c.botFoot - c.s * 1.35)}
+              size={Math.round(c.s * 1.45)}
+              stamp={later(d)}
+              seed={r * 13 + c.range}
+              class:list={[later(d) && 'syncstrand-appear syncstrand-end']}
+              style={later(d) ? `--syncstrand-d:${d}ms;--cast-stamp-delay:${d + 60}ms` : undefined}
+            />
+            <path
+              class:list={['leader', later(d) ? 'syncstrand-draw syncstrand-end' : '']}
+              pathLength="1"
+              style={later(d) ? `--syncstrand-d:${d}ms;--syncstrand-len:${c.range * 28 + 180}ms` : undefined}
+              d={l.bracket(r * c.range, r * c.range + c.range - 1, c.botFoot + 14)}
+            />
+          </>
+        );
+      })}
+      <text class="lab" x={l.left} y={c.botFoot + c.row}>
+        genesis
+      </text>
+    </svg>
+  ))}
+</div>
+
+<style>
+  .syncstrand .lab {
+    font-size: inherit;
+  }
+
+  /* The drawing's own width chooses the composition, so a label is never
+     drawn under 11 px: the wide one from 1024 px, the middle one from 560 px
+     (14.6 px and more), the narrow one below. */
+  .syncstrand-box {
+    width: 100%;
+    container-type: inline-size;
+  }
+  .syncstrand-wide,
+  .syncstrand-mid {
+    display: none;
+  }
+  @container (min-width: 35rem) {
+    .syncstrand-narrow {
+      display: none;
+    }
+    .syncstrand-mid {
+      display: block;
+    }
+  }
+  @container (min-width: 64rem) {
+    .syncstrand-mid {
+      display: none;
+    }
+    .syncstrand-wide {
+      display: block;
+    }
+  }
+
+  /* A block's place before it is done: a small soft dot on the strand. */
+  .syncstrand-place {
+    fill: var(--ink-soft);
+    stroke: none;
+  }
+
+  /* Something that is there from a moment on. */
+  .syncstrand-appear {
+    animation: syncstrand-appear 1ms linear var(--syncstrand-d) both;
+  }
+  @keyframes syncstrand-appear {
+    from {
+      opacity: 0;
+    }
+  }
+  /* Something that is there until a moment: its plain style is gone. The
+     fill holds both ways so the animation stays in effect after it ends, and
+     the scene's replay (which restarts only animations in effect) finds it. */
+  .syncstrand-gone {
+    opacity: 0;
+    animation: syncstrand-gone 1ms linear var(--syncstrand-d) both;
+  }
+  @keyframes syncstrand-gone {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+
+  /* The loop's end, over its last 300 ms: what came later fades out, the
+     dots under it fade back, and the head fades back in at its first place.
+     Each has only its end keyframe, so until it starts it leaves whatever the
+     element's other animation shows. */
+  .syncstrand-end {
+    animation:
+      syncstrand-appear 1ms linear var(--syncstrand-d) both,
+      syncstrand-out 300ms linear 5700ms both;
+  }
+  .syncstrand-draw.syncstrand-end {
+    animation:
+      syncstrand-draw var(--syncstrand-len) linear var(--syncstrand-d) both,
+      syncstrand-out 300ms linear 5700ms both;
+  }
+  .syncstrand-back {
+    animation:
+      syncstrand-gone 1ms linear var(--syncstrand-d) both,
+      syncstrand-in 300ms linear 5700ms both;
+  }
+  @keyframes syncstrand-out {
+    to {
+      opacity: 0;
+    }
+  }
+  @keyframes syncstrand-in {
+    to {
+      opacity: 1;
+    }
+  }
+  .syncstrand-ghost {
+    opacity: 0;
+    animation: syncstrand-in 300ms linear 5700ms both;
+  }
+
+  /* A bracket drawn out at the pace its range fills. */
+  .syncstrand-draw {
+    stroke-dasharray: 1;
+    animation: syncstrand-draw var(--syncstrand-len) linear var(--syncstrand-d) both;
+  }
+  @keyframes syncstrand-draw {
+    from {
+      stroke-dashoffset: 1;
+    }
+  }
+
+  /* The head: four hops, one place on each, at 0.8, 2.0, 3.2 and 4.4 s. It
+     moves while it is in the air (16 % to 74 % of each 640 ms hop), and
+     fades out at the loop's end as its copy fades in where it started. */
+  .syncstrand-head {
+    animation:
+      syncstrand-head 6000ms linear both,
+      syncstrand-out 300ms linear 5700ms both;
+  }
+  @keyframes syncstrand-head {
+    0%,
+    15.03% {
+      transform: translateX(calc(var(--syncstrand-p) * -4));
+      animation-timing-function: var(--ease);
+    }
+    21.23%,
+    35.03% {
+      transform: translateX(calc(var(--syncstrand-p) * -3));
+      animation-timing-function: var(--ease);
+    }
+    41.23%,
+    55.03% {
+      transform: translateX(calc(var(--syncstrand-p) * -2));
+      animation-timing-function: var(--ease);
+    }
+    61.23%,
+    75.03% {
+      transform: translateX(calc(var(--syncstrand-p) * -1));
+      animation-timing-function: var(--ease);
+    }
+    81.23%,
+    100% {
+      transform: none;
+    }
+  }
+  /* The cast's hop, in the first 640 ms of every 1.2 s. */
+  .syncstrand-hop {
+    transform-box: fill-box;
+    transform-origin: 50% 100%;
+    animation: syncstrand-hop 1200ms linear 800ms 4 both;
+  }
+  @keyframes syncstrand-hop {
+    0% {
+      transform: none;
+      animation-timing-function: cubic-bezier(0.3, 0, 0.6, 1);
+    }
+    8.53% {
+      transform: scale(1.1, 0.86);
+      animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+    }
+    25.6% {
+      transform: translateY(-55%) scale(0.95, 1.06);
+      animation-timing-function: cubic-bezier(0.6, 0, 0.8, 0.4);
+    }
+    39.47% {
+      transform: scale(0.96, 1.05);
+      animation-timing-function: cubic-bezier(0.2, 0.6, 0.4, 1);
+    }
+    44.8% {
+      transform: scale(1.12, 0.85);
+      animation-timing-function: cubic-bezier(0.3, 0, 0.5, 1);
+    }
+    49.6% {
+      transform: scale(0.98, 1.02);
+    }
+    53.33%,
+    100% {
+      transform: none;
+    }
+  }
+</style>

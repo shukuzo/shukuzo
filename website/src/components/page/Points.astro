@@ -1,0 +1,82 @@
+---
+// A row of short points under an idea: a small strong title over two or three
+// soft lines each; one per row on phones. Four points stand two by two on
+// tablets and in one row on wide screens. With class "one", a single point
+// under a paragraph.
+// Props:
+//   items: { title: string; text: string }[]   backticked spans are code
+//   class?: string
+import Inline from '../Inline.astro';
+
+interface Props {
+  items: { title: string; text: string }[];
+  class?: string;
+}
+const { items, class: className } = Astro.props;
+---
+
+<ul class:list={['points', { four: items.length === 4 }, className]} role="list">
+  {
+    items.map((item) => (
+      <li>
+        <h3 class="point-title">{item.title}</h3>
+        <p class="point-text">
+          <Inline text={item.text} />
+        </p>
+      </li>
+    ))
+  }
+</ul>
+
+<style>
+  .points {
+    display: grid;
+    gap: clamp(1.5rem, 3vw, 2rem) clamp(2rem, 4vw, 4rem);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  @media (min-width: 48rem) {
+    .points {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  @media (min-width: 48rem) and (max-width: 63.99rem) {
+    .points.four {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 64rem) {
+    .points.four {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      column-gap: clamp(1.5rem, 3vw, 3rem);
+    }
+  }
+
+  /* A single point stands under its paragraph, in the text column. */
+  .points.one {
+    grid-template-columns: minmax(0, 1fr);
+    margin-top: 0.5rem;
+  }
+
+  li {
+    display: grid;
+    align-content: start;
+    gap: 0.375rem;
+    max-width: 24rem;
+  }
+
+  .point-title {
+    font-size: var(--size-lede);
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+  }
+
+  .point-text {
+    color: var(--text-soft);
+    font-size: var(--size-body);
+    line-height: 1.6;
+    text-wrap: pretty;
+  }
+</style>

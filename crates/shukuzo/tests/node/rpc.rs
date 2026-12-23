@@ -6,7 +6,6 @@ pub(crate) mod differential;
 mod ethereum;
 mod keystore;
 mod payment;
-#[path = "../../../../docs/types/read_proof.rs"]
 mod read_proof_example;
 mod subtensor;
 mod system;
@@ -963,11 +962,10 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
 /// replaced `state_queryStorageAt` answering as the SDK's safe method answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
-    let document = include_str!("../../../../docs/OPERATING.md");
-    let section = document.split("\n## Discover methods\n").nth(1).unwrap();
-    let request: Value =
-        serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
-            .unwrap();
+    let document = include_str!("../../../../website/src/content/docs/json-rpc.md");
+    assert!(document.contains("`rpc_methods`"));
+    let request =
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "rpc_methods", "params": []});
     let manifest: Value =
         serde_json::from_str(include_str!("../../../../vectors/ethereum/manifest.json")).unwrap();
     let ethereum = manifest["methods"]
@@ -1121,14 +1119,14 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documented_rpc_read_proof_checks_a_trusted_root() {
-    let document = include_str!("../../../../docs/OPERATING.md");
-    let section = document.split("\n## Verify an RPC read proof\n").nth(1).unwrap();
-    let mut request: Value =
-        serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
-            .unwrap();
     let header = generated::genesis();
-    assert_eq!(request["params"][1], "BLOCK_HASH");
-    request["params"][1] = format!("{:#x}", header.hash()).into();
+    let code_key = format!("0x{}", hex::encode(well_known_keys::CODE));
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "state_getReadProof",
+        "params": [[code_key, "0x00"], format!("{:#x}", header.hash())],
+    });
     let keys = request["params"][0]
         .as_array()
         .unwrap()

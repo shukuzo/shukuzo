@@ -1,0 +1,55 @@
+---
+// Development previews: /preview/<Name> shows one illustration component from
+// src/components/illustrations alone on the field; /preview/kit shows every
+// shared primitive. A production build has no paths here, so no preview is
+// ever published.
+import Base from '../../layouts/Base.astro';
+import Kit from './_Kit.astro';
+
+export function getStaticPaths() {
+  if (!import.meta.env.DEV) return [];
+  const files = Object.keys(import.meta.glob('../../components/illustrations/*.astro'));
+  const names = files.map((file) => file.slice(file.lastIndexOf('/') + 1, -'.astro'.length));
+  return [...names, 'kit'].map((name) => ({ params: { name } }));
+}
+
+const { name } = Astro.params;
+const illustrations = import.meta.glob<{ default: (props: object) => unknown }>(
+  '../../components/illustrations/*.astro',
+  { eager: true },
+);
+const Illustration = name === 'kit' ? null : illustrations[`../../components/illustrations/${name}.astro`].default;
+---
+
+{
+  Illustration ? (
+    <Base title={`${name}: preview`} description={`The ${name} illustration alone.`} bare>
+      <div class="stage wrap">
+        <Illustration />
+      </div>
+    </Base>
+  ) : (
+    <Base
+      title="Kit: preview"
+      description="Every shared primitive."
+      nav={[
+        { href: '#type', label: 'Type' },
+        { href: '#marks', label: 'Marks' },
+        { href: '#tones', label: 'Tones' },
+        { href: '#components', label: 'Components' },
+      ]}
+      start="/#start"
+    >
+      <Kit />
+    </Base>
+  )
+}
+
+<style>
+  .stage {
+    display: grid;
+    align-content: center;
+    min-height: 100vh;
+    padding-block: var(--gutter);
+  }
+</style>

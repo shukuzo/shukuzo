@@ -1,0 +1,82 @@
+---
+// A section of the home page, one idea, set well apart from the next. With a
+// title it opens with the heading and an optional sentence under it; without
+// one, its first Split carries the heading, with the id `${id}-title`.
+// Props:
+//   id: string       the section's anchor
+//   title?: string   the heading
+//   name?: string    the attribute the section shows, over its heading
+//   line?: string    a paragraph under the heading; backticked spans are code
+// Slot: what the section shows.
+import Inline from '../Inline.astro';
+
+interface Props {
+  id: string;
+  title?: string;
+  name?: string;
+  line?: string;
+}
+const { id, title, name, line } = Astro.props;
+// A hyphenated name (node-subtensor) breaks at a space, never at its hyphen.
+const words = title?.split(/(\S+-\S+)/);
+---
+
+<section class="section wrap" id={id} aria-labelledby={`${id}-title`}>
+  {
+    title && (
+      <div class="top">
+        {name && <p class="attribute">{name}</p>}
+        <h2 id={`${id}-title`} class="title">
+          {words!.map((w, i) => (i % 2 ? <span class="whole">{w}</span> : w))}
+        </h2>
+        {line && (
+          <p class="line">
+            <Inline text={line} />
+          </p>
+        )}
+      </div>
+    )
+  }
+  <slot />
+</section>
+
+<style>
+  .whole {
+    white-space: nowrap;
+  }
+  /* Wide apart between ideas, close within one. */
+  .section {
+    display: grid;
+    gap: clamp(2rem, 3.5vw, 3rem);
+    margin-top: clamp(5rem, 10vw, 9rem);
+  }
+  /* A second idea within a section stands apart from the first. */
+  .section > :global(.apart) {
+    margin-top: clamp(2.5rem, 6vw, 5rem);
+  }
+
+  .top {
+    display: grid;
+    gap: clamp(0.75rem, 1.25vw, 1rem);
+  }
+
+  .title {
+    max-width: 16ch;
+    font-size: var(--size-heading);
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+  }
+  @media (min-resolution: 2dppx) {
+    .title {
+      font-variation-settings: 'GRAD' 0;
+    }
+  }
+
+  .line {
+    max-width: var(--measure);
+    color: var(--text-soft);
+    font-size: var(--size-lede);
+    line-height: 1.5;
+    text-wrap: pretty;
+  }
+</style>
