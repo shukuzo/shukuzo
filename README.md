@@ -1,146 +1,119 @@
-# Shukuzo
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/shukuzo-dark.svg" />
+    <img src="media/shukuzo.svg" width="332" alt="Shukuzo" />
+  </picture>
+</h1>
 
-Shukuzo is a full Bittensor node. Without authority keys it follows the chain. With the chain's authority keys it authors blocks. It checks each state against the block header and serves JSON-RPC, SQL and Flight SQL from one store.
+<p align="center">
+  <strong>A small, lean, queryable Subtensor node for Bittensor.</strong>
+</p>
 
-The specification is [SHUKUZO.md](SHUKUZO.md). [Operating a node](docs/OPERATING.md) covers service setup, paths, backups and metrics. See [JSON-RPC](docs/OPERATING.md#json-rpc) for the served interface and [options](docs/OPERATING.md#options) for every option the node takes. [Run a local chain](docs/OPERATING.md#run-a-local-chain).
+<p align="center">
+  <a href="#quick-start">Quick start</a>&nbsp;&nbsp;&nbsp;
+  <a href="#compared-with-node-subtensor">Benchmarks</a>&nbsp;&nbsp;&nbsp;
+  <a href="#how-it-works">How it works</a>&nbsp;&nbsp;&nbsp;
+  <a href="#architecture">Architecture</a>&nbsp;&nbsp;&nbsp;
+  <a href="#build">Build</a>&nbsp;&nbsp;&nbsp;
+  <a href="#documentation">Docs</a>
+</p>
 
-This project follows PlainStyle. See the [Apache-2.0 licence](LICENSE).
+---
 
-## Build
+Shukuzo is a full Bittensor node written in Rust. It keeps the entire Finney archive from genesis in **413 GB** (about 10× less disk than `node-subtensor`), runs in about **1 GB of RAM**, serves **12× the JSON-RPC throughput** (`34,088` vs `2,781 req/s` on 4 cores), and exposes **1,926 decoded SQL tables** over Arrow Flight SQL with no indexer to build.
 
-Run the build commands from the supplied checkout root with rustup's Cargo on PATH. `rust-toolchain.toml` pins Rust 1.100.0, clippy, rust-analyzer, rust-src, rustfmt and the `thumbv7em-none-eabi` target. The first build needs network access for those downloads, the locked crates.io dependencies and the pinned SDK.
+Every kept state is checked against its authenticated block header before commit. Without authority keys it follows the chain; with authority keys it authors blocks. It serves Substrate JSON-RPC, Subtensor's 41 custom methods and Frontier's 55 Ethereum methods, so `btcli` and the Bittensor SDK work unchanged.
 
-Cargo's duplicate `sc-informant` warning is expected because the pinned Subtensor repository ships both `vendor/polkadot-sdk/substrate/client/informant` and `vendor/sc-informant`, and the standard build uses the latter.
+## Quick start
 
-On x86-64 Debian, install the native build tools and the curl client used below.
-
-```sh
-sudo apt-get install -y build-essential clang libclang-dev protobuf-compiler git curl
-```
-
-On macOS, the Xcode command line tools provide clang and the C++ compiler. Install `protoc` from Homebrew's `protobuf` package.
-
-Build the release binary.
-
-```sh
-cargo build --locked --release -p shukuzo
-```
-
-The binary is `target/release/shukuzo`. The `release` profile links with LTO. To build a debug binary at `target/debug/shukuzo`, use the default profile.
-
-```sh
-cargo build --locked -p shukuzo
-```
-
-From the checkout root, add the release directory to this shell's PATH and check the version.
-
-```sh
-export PATH="$PWD/target/release:$PATH"
-command shukuzo --version
-git rev-parse HEAD
-sha256sum target/release/shukuzo
-```
-
-Expect version `0.1.0`. Keep the commit and executable SHA-256 to identify the build. On macOS use `shasum -a 256` for the executable. If you set a custom Cargo target directory, use its release subdirectory in both paths.
-
-## Docker
+Run a Finney node with Docker (JSON-RPC on `:9944`, Arrow Flight SQL on `:8815`, P2P on `:30333`, Prometheus on `:9615`):
 
 ```sh
 docker run -d --name shukuzo --restart unless-stopped --stop-timeout 300 \
   --network host -v shukuzo:/data ghcr.io/shukuzo/node
 ```
 
-The image is the release binary on distroless `cc`, run as user 65532 with its store in the `/data` volume. To build it from a checkout, build the release binary and run `docker build -t shukuzo .`.
-
-## Develop
-
-[Build on the crates](docs/CRATES.md) covers public APIs, examples and contributor checks.
-
-## Chain spec
-
-`--chain` takes `finney` (default), `dev`, `local` or a chain spec file. The file can supply raw storage or a `runtimeGenesis` config or patch. Finney's raw spec is built into the binary: it is `vectors/chain/finney/source.json.zst` decompressed, Subtensor's `chainspecs/raw_spec_finney.json` at commit `14cde6410fe8ec81a940e290c56f94a632a0988d` of `https://github.com/RaoFoundation/subtensor`, 12,144,055 bytes with SHA-256 `f280b687a838ad73bf4e825a03f2807ee4363c3d13a5cb55a1f7f5c876b7f105`, as `provenance.json` beside it records.
-
-The store refuses changes to its genesis, code substitutes and hard forks already used through its finalized head. Future hard forks can change. A changed trusted checkpoint at or below that head must agree with the stored canonical chain.
-
-## Where data goes
-
-The [data directory](docs/OPERATING.md#data-directory) section describes base paths and files.
-
-## Starting a node
+Or run the binary directly with full archive retention and query finalized chain history with SQL:
 
 ```sh
-shukuzo
+shukuzo --state-pruning archive-canonical
+shukuzo query "SELECT count(*) AS blocks FROM blocks"
 ```
 
-The node's executor has 8 call slots, and the serving process's has one per CPU, at least 8, within its share of `--query-memory`. Each caches up to 16 runtimes, filled on demand (a node at the head holds one or two; each further runtime adds about 30 MiB resident, over the 0.95 to 1.05 GiB an archive holds idle). Bound the cores with the process's CPU affinity, such as systemd's `CPUAffinity`.
+Point `btcli`, the Bittensor SDK or any Web3 client at the local RPC endpoint:
 
-See [options](docs/OPERATING.md#options) for the flags Shukuzo uses, ignores or refuses.
+```sh
+btcli --network ws://127.0.0.1:9944 query balance --coldkey 5HKgun2NsgGUsJkamtEXHno5HiSrjnEAWq3zEUaJicfEHCy9
+```
 
-To retain and serve every Finney state and body, follow [Serve Finney history from genesis](docs/OPERATING.md#serve-finney-history-from-genesis).
+## Compared with node-subtensor
 
-### Where sync starts and what the node keeps
+Measured on Finney against `node-subtensor` on the same hardware. Full methodology and per-workload results are in the [benchmarks](https://shukuzo.dev/docs/numbers).
 
-| Choice | What happens |
+| Metric | Shukuzo | `node-subtensor` |
+|---|---|---|
+| Whole Finney archive on disk | **413 GB** | ~4.3 TB |
+| Disk growth per block | **42.4 KB** | ~441 KB |
+| Warp sync to head | **75 s** (938 MB RAM) | 245 s (5.52 GB RAM) |
+| 10,000 live WebSocket subscriptions | **802 MB** | 3.81 GB |
+| Mixed JSON-RPC throughput (4 cores) | **34,088 req/s** | 2,781 req/s |
+| RPC tail latency at 64 clients (p99) | **10.5 ms** | 156 ms |
+| Peak RAM under RPC load (4 cores) | **562 MB** | 2.90 GB |
+| Built-in SQL tables | **1,926** | None |
+
+## How it works
+
+- **Packed history instead of an append-only trie.** Substrate retains history by never deleting trie nodes. Shukuzo keeps one ordered state table plus immutable checksummed change files, rebuilding the trie only to verify each block's state root against its header.
+- **History on demand.** Default sync keeps the last 256 finalized states and every block body; `--state-pruning N` and `--blocks-pruning N` keep rolling windows; `--state-pruning archive-canonical` retains every block from genesis in 413 GB.
+- **SQL from the store.** Storage entries, change logs, blocks, calls and events decode directly from runtime metadata into Arrow tables with `VERSION AS OF` time travel, served over Arrow Flight SQL for `shukuzo`, ADBC, JDBC and `pyarrow.flight`.
+- **Isolated serving.** JSON-RPC, subscriptions and Flight SQL run in a bounded serving process under `--query-memory`, so heavy or hostile clients cannot starve block import or exhaust node memory.
+
+## Architecture
+
+| Crate | Scope |
 |---|---|
-| a new store | In warp mode the node proves finality from the chain spec's trusted checkpoint to a target block W, starts at the state selected below and works forward to W, applying exact changes received from peers or executing a block when no accepted changes cover it, checking each resulting state root against its authenticated header, then hands off to the SDK at W. |
-| a store holding finalized state | While `history/` exists beside `store/`, the node resumes history from its committed head. After hand-off it follows on in full from its finalized head. Keep both directories together across restarts. |
-| no pruning flags | A new store keeps the states of the last 256 finalized blocks and the body of every block, as the SDK's node does by default. An existing store keeps what it recorded. |
-| `--state-pruning N` | Keeps the states of the last N finalized blocks and prunes older ones as the head moves. A window longer than one file range starts at `max(0, W + 1 − N)`; a shorter window or one exactly a file range long starts at W and grows as new blocks arrive. |
-| `--state-pruning archive-canonical` | Starts from the chain spec's genesis state and keeps every finalized state. A store whose history starts later needs a new base path for this sync. |
-| `--blocks-pruning N` | The store serves the bodies of the last N finalized blocks and the empty genesis body. |
-| `--blocks-pruning archive-canonical` (the default of a new store) | Keeps every block's body. The node also fetches bodies below its starting state and checks them against their authenticated headers. |
-| `archive` for either flag | Keeps what `archive-canonical` keeps, and the start says so: the store keeps finalized history, never displaced forks. |
+| [`shukuzo-core`](crates/core) | SCALE decoding, Arrow schema alignment, Merkle state roots and memory budgets |
+| [`shukuzo-store`](crates/store) | Checksummed history files, ordered state backend, finality verification and proofs |
+| [`shukuzo-executor`](crates/executor) | Wasmtime runtime execution with bounded memory and compiled module caching |
+| [`shukuzo-sql`](crates/sql) | DataFusion SQL engine over storage, history, blocks, calls, events and time travel |
+| [`shukuzo-flight`](crates/flight) | Arrow Flight SQL server over gRPC |
+| [`shukuzo-node`](crates/node) | Bittensor service assembly, Subtensor and Frontier JSON-RPC, sync and CLI |
+| [`shukuzo-workers`](crates/workers) | Linux zygote and isolated worker pool for serving and SQL execution |
+| [`shukuzo-allocator`](crates/allocator) | Hard-bounded process memory allocator shared across serving and workers |
+| [`shukuzo-kernel`](crates/kernel) | Shared wire limits, fixed types and invariants |
+| [`shukuzo-wasm-form`](crates/wasm-form) | Wasm module rewriting for deterministic execution |
+| [`shukuzo-wasm-memory`](crates/wasm-memory) | Bounded Wasm linear memory |
+| [`shukuzo`](crates/shukuzo) | Binary entrypoint and interactive SQL shell |
 
-A window starting below the chain's trusted warp checkpoint is refused; choose a smaller count or start an archive in an empty base path. A chain whose first hard fork follows genesis has no genesis state and starts at W. On a chain with a genesis state, `--sync full` starts a new store at genesis and executes blocks in order.
+## Build
 
-A pruning flag left out of the command line leaves its stored value. Another positive `--state-pruning` number changes a window: narrowing refuses older reads immediately and lets pruning remove their files; widening grows from the first kept block as the head advances. The number and first kept block are recorded together before recovery. A store keeping all states and one keeping a finite window never become each other; a request to convert between them is refused. `--blocks-pruning` takes another value at any start. Narrowing removes older bodies. Widening asks peers for missing bodies within the new count and verifies each against its authenticated header.
+Requires Rust `1.100.0` (`rust-toolchain.toml`), `clang`, `libclang-dev` and `protoc` (on macOS, Xcode command line tools and Homebrew's `protobuf`).
 
-### What a first run prints
+On Debian or Ubuntu:
 
-Logs go to standard error and command results to standard output. These lines illustrate a first run with `--base-path /srv/shukuzo` and the default ports.
-
-```text
-2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.0 on Bittensor as a full node
-2026-12-18 16:01:27.684Z   Compiling runtime 0x47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f, 60,000 heap pages
-2026-12-18 16:01:28.038Z     Genesis 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03
-2026-12-18 16:01:28.101Z   Compiling runtime 0x739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77, 60,000 heap pages
-2026-12-18 16:01:28.543Z     Created store at /srv/shukuzo/chains/bittensor/store
-2026-12-18 16:01:28.543Z     Syncing in warp mode
-2026-12-18 16:01:28.548Z     Running Prometheus server: addr=127.0.0.1:9615
-2026-12-18 16:01:28.550Z   Listening on /ip4/127.0.0.1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
-2026-12-18 16:01:28.550Z   Listening on /ip6/::1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
-2026-12-18 16:01:28.550Z     Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944
-2026-12-18 16:01:28.550Z     Running Flight SQL server: addr=127.0.0.1:8815,[::1]:8815
-2026-12-18 16:01:33.550Z     Waiting for 3 peers to warp, 0 connected
-2026-12-18 16:01:35.549Z   Connected to 2 peers in 7.0 s
-2026-12-18 16:01:44.704Z    Verified finality to #9750435 in 16.2 s
-2026-12-18 16:01:51.549Z Downloading state of #9750435, 87.2 MiB from 4 peers
-2026-12-18 16:02:36.556Z   Importing state of #9750435
-2026-12-18 16:02:59.549Z    Imported state of #9750435, 738 MiB in 1m13s
-2026-12-18 16:03:00.037Z    Imported 7 blocks through #9750442 in 0.5 s
-2026-12-18 16:03:00.037Z    Imported #9750443
-2026-12-18 16:03:00.432Z    Imported #9750444
-2026-12-18 16:03:00.564Z      Synced to #9750444, finalized #9750441
+```sh
+sudo apt-get install -y build-essential clang libclang-dev protobuf-compiler
 ```
 
-Each `Listening` line gives one address with the peer ID. The node announces Flight SQL before it starts serving. Check readiness with the RPC and SQL requests in [Status](docs/OPERATING.md#status).
+Build the release binary (`target/release/shukuzo`):
 
-`Synced` marks the switch to following the head. The node reports each new best block as `Imported #N` and writes a `Live` line every minute. During warp, catch-up and waits it checks for changed progress every five seconds. `Backfilling` tracks earlier headers, bodies and justifications.
+```sh
+cargo build --locked --release -p shukuzo
+```
 
-On restart, `Opened` gives the size of the store and its best and finalized blocks. See [disk use](docs/OPERATING.md#disk-use) for allocated space. A store with finalized state resumes in full mode. An interrupted warp resumes in warp mode until it imports finalized state.
+This project follows PlainStyle.
 
-The log shows UTC to the millisecond. Use `--log TARGET=LEVEL` or `RUST_LOG` to change the default of Shukuzo information and SDK warnings and errors. For example, `--log shukuzo::sync=debug` shows peer refusals. See [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output) for the full vocabulary.
+## Documentation
 
-Stop the node with SIGINT (Ctrl-C) or SIGTERM. It prints `Stopping`, waits at most 60 seconds for its tasks, closes the store and prints `Stopped` with the store's committed block. Store closure has no time bound. A second signal skips the remaining ordinary task and runtime-join waits. The node still waits for the voter acknowledgement until the shutdown deadline and for the store to close, then exits with status 130.
+| Guide | Covers |
+|---|---|
+| [Operating a node](docs/OPERATING.md) | Service setup, pruning, JSON-RPC, proofs, metrics and upgrades |
+| [Querying with SQL](docs/QUERYING.md) | Tables, time travel, Flight SQL clients and exports |
+| [Building on the crates](docs/CRATES.md) | Rust crate APIs, examples and contributor checks |
+| [Specification](SHUKUZO.md) | Architecture, invariants and wire contracts |
+| [Substrate notes](SUBSTRATE.md) | Pinned SDK behavior and boundaries |
+| [Security](SECURITY.md) | Vulnerability reporting |
 
-## Status
+## License
 
-[Check status](docs/OPERATING.md#status) through the running node.
-
-## Querying
-
-Use [SQL](docs/QUERYING.md) to query finalized history and export results. See [JSON-RPC](docs/OPERATING.md#json-rpc) for the methods the node serves.
-
-## Upgrading
-
-Follow [upgrading](docs/OPERATING.md#upgrading) to preserve the store and its chain inputs.
+Apache-2.0. See [LICENSE](LICENSE).

@@ -23,7 +23,7 @@ fn published_guides_have_parsed_commands_and_sql() {
         assert!(!statements.unwrap().is_empty(), "empty SQL example");
     };
     let guides = [
-        ("README.md", include_str!("../../../../README.md"), (9, 0)),
+        ("README.md", include_str!("../../../../README.md"), (6, 1)),
         ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md"), (10, 0)),
         ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (12, 28)),
         ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (34, 2)),
