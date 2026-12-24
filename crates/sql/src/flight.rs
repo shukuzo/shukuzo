@@ -178,11 +178,6 @@ impl Memory {
         self.0.lock().absorb(charge);
     }
 
-    /// Charges `bytes` more without blocking on an external preempting grant.
-    pub fn try_grow(&self, bytes: usize) -> Result<(), Status> {
-        self.0.lock().try_grow(bytes).map_err(|error| used(&error))
-    }
-
     /// Changes what is charged to `bytes` (blocking external grant allowed).
     pub fn resize(&self, bytes: usize) -> Result<(), Status> {
         self.0.lock().resize(bytes).map_err(|error| used(&error))
@@ -238,9 +233,6 @@ pub struct Answers<'call> {
 }
 
 impl<'call> Answers<'call> {
-    /// Maximum SCALE-encoded task frame sent from the serving child to the worker.
-    const MAX_TASK_BYTES: usize = MAX_MESSAGE_BYTES + (1 << 10);
-
     /// Sends `task` to the worker on `socket`.
     pub fn send(
         socket: &'call UnixStream,
@@ -251,12 +243,12 @@ impl<'call> Answers<'call> {
         let mut answers = Self { wire, reply, largest: 0 };
         let encoded = task.encode();
         answers.charge(encoded.len())?;
-        if frame::check_request_len(encoded.len(), Self::MAX_TASK_BYTES).is_err() {
+        if frame::check_request_len(encoded.len(), boundary::MAX_TASK_FRAME_BYTES).is_err() {
             // reason: the peer socket may already be closed; returning Oversized ends the call.
             answers.wire.socket().shutdown(std::net::Shutdown::Both).unwrap_or(());
             return Err(Failure::Oversized);
         }
-        answers.wire.send_raw(&encoded, Self::MAX_TASK_BYTES)?;
+        answers.wire.send_raw(&encoded, boundary::MAX_TASK_FRAME_BYTES)?;
         Ok(answers)
     }
 
@@ -408,11 +400,6 @@ fn memory_status(reason: &str, requester: &str, refusal: Option<&Refusal>) -> St
     }
 }
 
-/// Formats a worker memory exhaustion refusal with its four-figure ledger.
-pub fn allocation_status(refusal: Option<&Refusal>) -> Status {
-    memory_status("query memory exhausted", "needs", refusal)
-}
-
 /// Formats a worker memory preemption refusal with its four-figure ledger.
 pub fn preempted_status(refusal: Option<&Refusal>) -> Status {
     memory_status("query preempted for serving memory", "serving needs", refusal)
@@ -426,7 +413,7 @@ pub fn exited_status(
     metrics: Option<&Metrics>,
 ) -> Status {
     if code == shukuzo_allocator::EXIT_ALLOCATION {
-        return allocation_status(refusal);
+        return memory_status("query memory exhausted", "needs", refusal);
     }
     if code == shukuzo_workers::zygote::EXIT_STACK {
         if let Some(metrics) = metrics {
@@ -872,6 +859,8 @@ fn invalid(error: &dyn core::fmt::Display) -> Status {
 }
 
 const COST: &str = "shukuzo-cost";
+/// Names the request metadata that pins a statement to a block.
+pub const AT: &str = "shukuzo-at";
 
 /// Reads the SQL trailer's JSON array of blocks read, bytes fetched and peak bytes held.
 pub fn cost_line(trailers: Option<&tonic::metadata::MetadataMap>) -> Result<String, FlightError> {
@@ -893,17 +882,17 @@ fn at(metadata: &tonic::metadata::MetadataMap) -> Result<Option<BlockId<Block>>,
             KeyRef::Ascii(key) => key.as_str(),
             KeyRef::Binary(key) => key.as_str(),
         })
-        .filter(|name| name.starts_with("shukuzo-") && *name != "shukuzo-at")
+        .filter(|name| name.starts_with("shukuzo-") && *name != AT)
         .min();
     if let Some(name) = unsupported {
         return Err(Status::from(error::Refusal::header(name)));
     }
-    let Some(value) = metadata.get("shukuzo-at") else { return Ok(None) };
+    let Some(value) = metadata.get(AT) else { return Ok(None) };
     let value = value.to_str().map_err(|error| Status::invalid_argument(format!("{error}")))?;
     let Some(at) = shukuzo_core::identifier::block_id(value) else {
-        return Err(Status::invalid_argument(
-            "shukuzo-at requires a UInt32 number or 0x-prefixed 32-byte hash",
-        ));
+        return Err(Status::invalid_argument(format!(
+            "{AT} requires a UInt32 number or 0x-prefixed 32-byte hash"
+        )));
     };
     Ok(Some(at))
 }

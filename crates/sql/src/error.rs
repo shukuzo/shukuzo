@@ -7,6 +7,8 @@ use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
 
+use crate::flight;
+
 #[cfg(test)]
 mod tests;
 
@@ -168,7 +170,8 @@ impl Refusal {
         Self::new(
             Code::InvalidArgument,
             format!(
-                "header {name}: the node reads one header, shukuzo-at (a block number or hash)."
+                "header {name}: the node reads one header, {} (a block number or hash).",
+                flight::AT
             ),
         )
     }

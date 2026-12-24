@@ -63,7 +63,7 @@ const READER_BYTES: usize = 30 << 20;
 /// One call's node and kernel allowance: transport + one charged result message + store readers.
 pub const CALL_BYTES: usize = TRANSPORT_BYTES + crate::flight::MAX_RESULT_BYTES + READER_BYTES;
 /// Maximum SCALE-encoded task frame sent from the serving child to the node.
-const MAX_TASK_FRAME_BYTES: usize = crate::flight::MAX_MESSAGE_BYTES + (1 << 10);
+pub(crate) const MAX_TASK_FRAME_BYTES: usize = crate::flight::MAX_MESSAGE_BYTES + (1 << 10);
 /// Maximum SCALE-encoded worker-to-node call frame carrying up to one `MAX_RESULT_BYTES` batch.
 const MAX_CALL_FRAME_BYTES: usize = crate::flight::MAX_RESULT_BYTES + (1 << 10);
 

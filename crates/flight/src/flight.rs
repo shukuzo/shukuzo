@@ -1882,11 +1882,11 @@ mod tests {
         let sent = [&first[..], &prefix(3 << 20)].concat();
         for size in [1, 4, 5, 6, sent.len()] {
             let chunks: Vec<_> = sent.chunks(size).map(Bytes::copy_from_slice).collect();
-            let received = Memory::try_new(&budget, 0).unwrap();
+            let mut received = Vec::new();
             let mut messages = crate::flight::Messages::default();
-            let read = |messages: &mut crate::flight::Messages, data: &[u8]| {
+            let mut read = |messages: &mut crate::flight::Messages, data: &[u8]| {
                 let (next, needed) = messages.measure(data)?;
-                received.try_grow(needed)?;
+                received.push(Memory::try_new(&budget, needed)?);
                 *messages = next;
                 Ok::<(), tonic::Status>(())
             };
