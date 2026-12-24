@@ -1206,7 +1206,6 @@ fn plan_scan(
     projection: storage::Projection,
 ) -> Result<PlannedScan> {
     let name = &scan.table_name;
-    let last = statement.client.open().head.number;
     let combined = fold_scan_filters(state, scan, parent_filters)?;
     let times = block::time::filter(&combined);
     let projected_time = if scan_uses_column(scan, "timestamp") {
@@ -1219,14 +1218,6 @@ fn plan_scan(
         && !(matches!(catalog_scan.kind, ScanKind::Extrinsics { upper: _ })
             && envelope(&projection).is_some())
     {
-        if let ScanKind::Changes { upper } = &catalog_scan.kind {
-            let at = upper.unwrap_or(last);
-            let mut charge = Charge::default();
-            let (chain, _) =
-                statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
-            let fields = storage::shape(name, 0..=at, &chain)?.fields();
-            return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
-        }
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
     }
     match &catalog_scan.kind {

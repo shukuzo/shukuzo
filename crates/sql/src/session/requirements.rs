@@ -11,10 +11,8 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::enforce_distribution::{
     DistributionContext, PlanWithKeyRequirements,
 };
+use datafusion::physical_optimizer::enforce_sorting::PlanWithCorrespondingSort;
 use datafusion::physical_optimizer::enforce_sorting::replace_with_order_preserving_variants::OrderPreservationContext;
-use datafusion::physical_optimizer::enforce_sorting::{
-    PlanWithCorrespondingCoalescePartitions, PlanWithCorrespondingSort,
-};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -33,15 +31,12 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let plan = if config.optimizer.top_down_join_key_reordering {
-            PlanWithKeyRequirements::new_default(plan)
-                .transform_down(datafusion::physical_optimizer::enforce_distribution::adjust_input_keys_ordering)
-                .data()?
-                .plan
-        } else {
-            plan.transform_up(|plan| Ok(Transformed::yes(datafusion::physical_optimizer::enforce_distribution::reorder_join_keys_to_inputs(plan)?)))
-                .data()?
-        };
+        let plan = PlanWithKeyRequirements::new_default(plan)
+            .transform_down(
+                datafusion::physical_optimizer::enforce_distribution::adjust_input_keys_ordering,
+            )
+            .data()?
+            .plan;
         let statistics = datafusion::physical_plan::statistics::StatisticsContext::new();
         let distributed = DistributionContext::new_default(plan)
             .transform_up(|context| datafusion::physical_optimizer::enforce_distribution::ensure_distribution_with_stats(context, config, &statistics))
@@ -51,15 +46,7 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         let sorted = PlanWithCorrespondingSort::new_default(directed)
             .transform_up(datafusion::physical_optimizer::enforce_sorting::ensure_sorting)?
             .data;
-        let ordered = if config.optimizer.repartition_sorts {
-            PlanWithCorrespondingCoalescePartitions::new_default(sorted.plan)
-                .transform_up(datafusion::physical_optimizer::enforce_sorting::parallelize_sorts)
-                .data()?
-                .plan
-        } else {
-            sorted.plan
-        };
-        let preserved = OrderPreservationContext::new_default(ordered)
+        let preserved = OrderPreservationContext::new_default(sorted.plan)
             .transform_up(|context| {
                 datafusion::physical_optimizer::enforce_sorting::replace_with_order_preserving_variants::replace_with_order_preserving_variants(context, false, true, config)
             })

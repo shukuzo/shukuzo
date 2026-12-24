@@ -105,7 +105,6 @@ pub(crate) struct Session {
     state: SessionState,
     control: Arc<StatementControl>,
     executor: Arc<parking_lot::Mutex<Worker>>,
-    information_schema: bool,
     declared: Arc<Declared>,
     client: Arc<Client>,
 }
@@ -251,7 +250,7 @@ impl Session {
         declared: Arc<Declared>,
         client: Arc<Client>,
     ) -> Self {
-        Self { state, control, executor, information_schema: false, declared, client }
+        Self { state, control, executor, declared, client }
     }
 
     pub(crate) const fn control(&self) -> &Arc<StatementControl> {
@@ -347,6 +346,7 @@ impl Session {
             query = &mut explain.statement;
         }
         let Statement::Statement(ast) = query else { return Ok(None) };
+        let information_schema = self.state.config_options().catalog.information_schema;
         let mut bindings = crate::call::Bindings::new(
             &self.declared.functions,
             &mut self.state,
@@ -356,7 +356,7 @@ impl Session {
             &self.declared.wasm_used,
             parameters,
         );
-        let listing = if self.information_schema
+        let listing = if information_schema
             && !prepared.declarations_only
             && matches!(
                 ast.as_ref(),
@@ -397,18 +397,18 @@ impl Session {
         };
         let references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
-        self.information_schema = discovery::requested(&references, &catalog.default_catalog);
+        let information_schema = discovery::requested(&references, &catalog.default_catalog);
         let prepared = Arc::new(tables::Statement::new(Arc::clone(&self.client), parameters, mode));
         let bound = if fields.is_some() { None } else { Some(&prepared.parameters) };
+        if information_schema {
+            self.state.config_mut().options_mut().catalog.information_schema = true;
+        }
         let listing = self.bind_calls(&mut statement, &prepared, bound)?;
         // One fork serves one statement, including lazy schema reads during execution.
         self.declared.versions.bind(Arc::clone(&prepared));
-        if self.information_schema {
-            self.state.config_mut().options_mut().catalog.information_schema = true;
-        }
         let planned = planner::plan(&self.state, statement, count).await;
         let discover =
-            if self.information_schema { Some((&self.state, listing.as_ref())) } else { None };
+            if information_schema { Some((&self.state, listing.as_ref())) } else { None };
         let (plan, read) = match planned {
             Err(error) if crate::call::Unbound::caused(&error) => return Ok(None),
             result => result?,

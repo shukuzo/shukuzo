@@ -131,7 +131,6 @@ impl Session {
             state: self.state.clone(),
             control: Arc::clone(&self.control),
             executor: Arc::clone(&self.executor),
-            information_schema: false,
             declared: Arc::clone(&self.declared),
             client: Arc::clone(&self.client),
         }

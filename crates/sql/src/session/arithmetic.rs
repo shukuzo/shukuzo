@@ -168,33 +168,27 @@ impl FunctionRewrite for Checked {
 const UNSIGNED_DIGITS: u8 = 20;
 
 pub(crate) fn checked(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let Expr::BinaryExpr(BinaryExpr { left: left_operand, op, right: right_operand }) = &expr
-    else {
-        return Ok(Transformed::no(expr));
-    };
-    if !matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply) {
-        return Ok(Transformed::no(expr));
+    let Expr::BinaryExpr(binary) = expr else { return Ok(Transformed::no(expr)) };
+    if !matches!(binary.op, Operator::Plus | Operator::Minus | Operator::Multiply) {
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
     }
-    let left_type = operand_type(left_operand, schema)?;
-    let right_type = operand_type(right_operand, schema)?;
-    let coercion = BinaryTypeCoercer::new(&left_type, op, &right_type);
+    let left_type = operand_type(&binary.left, schema)?;
+    let right_type = operand_type(&binary.right, schema)?;
+    let coercion = BinaryTypeCoercer::new(&left_type, &binary.op, &right_type);
     let result = coercion.get_result_type()?;
     if !result.is_integer() {
-        return Ok(Transformed::no(expr));
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
     }
+    let BinaryExpr { left, op, right } = binary;
     let (left_input, right_input) = coercion.get_input_types()?;
     if left_type == left_input
         && right_type == right_input
-        && let (Expr::Literal(left, _), Expr::Literal(right, _)) =
-            (left_operand.as_ref(), right_operand.as_ref())
-        && let Ok(value) = constant(*op, left, right)
+        && let (Expr::Literal(left, _), Expr::Literal(right, _)) = (left.as_ref(), right.as_ref())
+        && let Ok(value) = constant(op, left, right)
     {
         return Ok(Transformed::yes(Expr::Literal(value, None)));
     }
-    let function = Kernel::function(*op, [left_input.clone(), right_input.clone()], result);
-    let Expr::BinaryExpr(BinaryExpr { left, op: _, right }) = expr else {
-        unreachable!("a checked operator has two operands");
-    };
+    let function = Kernel::function(op, [left_input.clone(), right_input.clone()], result);
     let left = if left_type == left_input {
         *left
     } else {
