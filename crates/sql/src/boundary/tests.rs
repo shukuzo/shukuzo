@@ -187,7 +187,7 @@ fn a_state_page_can_span_frames() {
     assert!(opened.form.is_some());
     let (rows, complete) =
         client.state_page(opened.handle, None, Vec::from(b"large"), Vec::new(), 1).unwrap();
-    assert_eq!(rows.0, [(Vec::from(b"large"), large())]);
+    assert_eq!(rows, [(Vec::from(b"large"), large())]);
     assert!(complete);
     drop(client);
     server.join().unwrap().unwrap();
@@ -338,7 +338,7 @@ fn a_scan_takes_one_round_trip_per_batch() {
             break;
         }
         batches += 1;
-        rows += versions.0.len();
+        rows += versions.len();
     }
     assert_eq!(rows, 128);
     assert!(batches > 1);
@@ -434,7 +434,7 @@ fn stateless_scan_and_state_drop_views_between_requests() {
             break;
         }
         pages += 1;
-        rows.extend(batch.0.into_iter().map(|version| (version.block, version.key)));
+        rows.extend(batch.into_iter().map(|version| (version.block, version.key)));
         let code = client
             .state_get(opened.handle, None, sp_storage::well_known_keys::CODE.to_vec())
             .unwrap();
@@ -510,9 +510,7 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
                 // Hold all four leases open together, then dispatch store reads simultaneously
                 // against the single-thread blocking pool.
                 let _ = barrier.wait();
-                let headers = client.finalized(vec![FIRST]).unwrap();
-                assert_eq!(headers.len(), 1);
-                assert!(headers[0].is_some());
+                assert!(client.selection(FIRST).unwrap().0.contains(&FIRST));
                 let _ = barrier.wait();
                 client.send_terminal(Terminal::Done).unwrap();
                 assert!(matches!(

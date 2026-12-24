@@ -396,7 +396,7 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
             Some(tests::large())
         );
         let (rows, complete) = boundary::read_answer::<(boundary::Page, bool)>(&mut wire).unwrap();
-        assert_eq!(rows.0, [(b"large".to_vec(), tests::large())]);
+        assert_eq!(rows, [(b"large".to_vec(), tests::large())]);
         assert!(complete);
     });
     let key = b"large".to_vec();

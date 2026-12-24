@@ -50,7 +50,7 @@ impl StateFetch for SqlFetch<'_> {
             Vec::from(start),
             bytes,
         )?;
-        Ok(ladder::Page { rows: rows.0, complete })
+        Ok(ladder::Page { rows, complete })
     }
 }
 

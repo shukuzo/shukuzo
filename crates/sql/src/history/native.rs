@@ -132,7 +132,7 @@ impl FileRows {
             let Ok(read) = usize::try_from(progress.read) else {
                 return Err(exhausted("row count"));
             };
-            let batch = self.delivery.deliver(&rows.0, read, &mut self.last_block, &mut receive)?;
+            let batch = self.delivery.deliver(&rows, read, &mut self.last_block, &mut receive)?;
             if batch.is_some() {
                 return Ok(batch);
             }
@@ -638,7 +638,7 @@ impl KeyWrites {
                 }
             }
             let mut batch = Vec::new();
-            for row in rows.0 {
+            for row in rows {
                 if row.key != key {
                     continue;
                 }

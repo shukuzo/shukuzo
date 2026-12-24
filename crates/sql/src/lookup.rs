@@ -255,12 +255,12 @@ impl PostingCursor {
         if let Some(control) = &self.control {
             control.add_bytes_fetched(read);
         }
-        let mut bytes = batch.0.capacity() * size_of::<(file::Row, bool)>();
-        for (row, _) in &batch.0 {
+        let mut bytes = batch.capacity() * size_of::<(file::Row, bool)>();
+        for (row, _) in &batch {
             bytes += row.capacity();
         }
         charge.resize(bytes).map_err(memory)?;
-        Ok(batch.0)
+        Ok(batch)
     }
 
     pub(crate) fn source_name(

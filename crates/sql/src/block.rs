@@ -746,7 +746,7 @@ impl BlocksTable {
             .headers(capture.id, ranges, self.direction())
             .map_err(|failure| failure.into_error().context("block"))?;
         input.record(&[requested, payloads, decodes]);
-        input.held = rows.0;
+        input.held = rows;
         Ok(())
     }
 

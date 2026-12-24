@@ -46,7 +46,7 @@ pub use state::{Forms, Opened, ReadGate};
 #[cfg(test)]
 pub(crate) mod tests;
 
-use scan::{Batch, Postings, Progress, Scan, Version};
+use scan::{Postings, Progress, Scan, Version};
 
 /// One frame, including the length and continuation flags.
 pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
@@ -73,7 +73,7 @@ type Names = BTreeMap<String, BTreeSet<String>>;
 type Declarations = Vec<(u32, declared::Held)>;
 type Records = Vec<(RecordedVersion, Option<Vec<u8>>)>;
 type Times = Vec<Option<i64>>;
-type Page = Batch<(Vec<u8>, Vec<u8>)>;
+type Page = Vec<(Vec<u8>, Vec<u8>)>;
 
 #[expect(
     clippy::as_conversions,
@@ -93,7 +93,9 @@ impl From<FrameError> for Failure {
     fn from(error: FrameError) -> Self {
         match error {
             FrameError::Closed => Self::Closed,
-            FrameError::Io(io_error) => Self::from(io_error),
+            FrameError::Io(error) => {
+                Self::Status { code: i32::from(Code::Internal), message: format!("{error}") }
+            }
             FrameError::Limit => Self::Limit,
             FrameError::Malformed => Self::Malformed,
             FrameError::Oversized => Self::Oversized,
@@ -139,23 +141,9 @@ impl From<DataFusionError> for Failure {
     }
 }
 
-impl From<rustix::io::Errno> for Failure {
-    fn from(error: rustix::io::Errno) -> Self {
-        Self::from(io::Error::from_raw_os_error(error.raw_os_error()))
-    }
-}
-
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::UnexpectedEof
-        ) {
-            return Self::Closed;
-        }
-        Self::Status { code: i32::from(Code::Internal), message: format!("{error}") }
+        Self::from(FrameError::from_io(error))
     }
 }
 
@@ -1211,7 +1199,6 @@ macro_rules! requests {
 
 requests! {
     Numbers numbers(hashes: Vec<H256>) -> Vec<Option<u32>>;
-    Headers finalized(blocks: Vec<u32>) -> Vec<Option<Header>>;
     RequireState require_state_range(blocks: Blocks) -> ();
     RequireTime require_time(blocks: Blocks) -> ();
     Shorter shorter_durations(blocks: Blocks) -> Option<bool>;
@@ -1229,7 +1216,7 @@ requests! {
     Outers [Clone, Copy] outers_at(state: u32, needed: declared::References; charge) -> (Blocks, [Option<Stored>; 2]);
     Errors [Clone, Copy] errors_at(state: u32) -> declared::ErrorsAt;
     StartDefinitions [Clone, Copy] definitions(kind: Kind, through: u32) -> Handle;
-    NextDefinitions [Clone, Copy] next_definitions(id: Handle, limit: NonZeroU32) -> Batch<NameRun>;
+    NextDefinitions [Clone, Copy] next_definitions(id: Handle, limit: NonZeroU32) -> Vec<NameRun>;
     Layouts layouts(id: Handle, values: Vec<LayoutRequest>; charge) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
     Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
@@ -1238,12 +1225,12 @@ requests! {
     AsOf as_of_rows(entry: Entry, block: u32, prefix: Vec<u8>, rows: NonZeroU32, provenance: Provenance) -> Handle;
     NextPoint [Clone, Copy] next_point(id: Handle) -> Option<(Vec<Row>, Reads)>;
     StartHistory history(inputs: Vec<Requested>) -> Handle;
-    Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Batch<Blocks>;
+    Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
     StartScan scan(id: Handle, storage: file::Storage, blocks: Blocks, direction: Direction, prefix: Option<Vec<u8>>) -> Handle;
-    Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Batch<Version>, Progress);
+    Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Vec<Version>, Progress);
     Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
-    BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Batch<Vec<u8>>, (u64, u64, u64));
+    BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Vec<Vec<u8>>, (u64, u64, u64));
     Extrinsics extrinsics(id: Handle, posted: Vec<(u32, u32)>; charge) -> (Vec<Option<u32>>, Vec<u8>, u64);
     Indexed indexed_from(entry: Entry, occurrence: Occurrence, first: u32) -> Option<u32>;
     IndexSpan index_span(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
@@ -1253,7 +1240,7 @@ requests! {
     Encoding [Clone, Copy] encoding(id: Handle, block: u32) -> import::LookupDeclarations;
     Sources [Clone, Copy] source_names(id: Handle, block: u32) -> (Blocks, Arc<declared::Definition>);
     Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
-    NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Batch<(Row, bool)>, u64);
+    NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Vec<(Row, bool)>, u64);
     NextOrdinals [Clone, Copy] ordinals(id: Handle, rows: NonZeroU32) -> (Vec<import::Posting>, u64);
     StateOpen state_open(block: u32, have: Option<[u8; HASH_BYTES]>) -> Opened;
     StateGet state_get(handle: Handle, child: Option<Vec<u8>>, key: Vec<u8>) -> Option<Vec<u8>>;
@@ -1305,22 +1292,6 @@ impl Node {
         for (position, hash) in request.hashes.into_iter().enumerate() {
             import::check_batch(charge, position)?;
             results.push(view.finalized_number(&hash)?);
-        }
-        Ok(results)
-    }
-
-    fn finalized(&self, request: Headers, charge: &mut Charge) -> Answer<Headers> {
-        let view = self.view();
-        let mut results = Vec::new();
-        charge.reserve(&mut results, request.blocks.len())?;
-        for (position, block) in request.blocks.into_iter().enumerate() {
-            import::check_batch(charge, position)?;
-            let at = view.finalized(Some(&BlockId::Number(block)))?;
-            let header = at.map(|finalized| finalized.header().clone());
-            if let Some(header) = &header {
-                charge.grow(header.encoded_size())?;
-            }
-            results.push(header);
         }
         Ok(results)
     }
@@ -1535,14 +1506,15 @@ impl Node {
         let child = child.map(ChildInfo::new_default_from_vec);
         let view = self.view();
         let trie = view.call_state(&self.head, block, charge)?;
-        let mut left = FRAME_BYTES - size_of::<u32>() - 2;
+        // The frame's prefix, the length of the rows and the last flag.
+        let mut left = FRAME_BYTES - 2 * size_of::<u32>() - 1;
         let mut wanted = usize::try_from(limit).expect("a page size fits usize").min(FRAME_BYTES);
         let mut first = true;
         let mut rows = Vec::new();
         let mut output = charge.split(0);
         let mut allocation: Result<(), Failure> = Ok(());
         let complete = trie.visit_rows(child.as_ref(), &prefix, &start, charge, |key, value| {
-            let bytes = Some((key, value)).encoded_size();
+            let bytes = (key, value).encoded_size();
             let payload = key.len() + value.len();
             if !first && (bytes >= left || payload > wanted) {
                 return ControlFlow::Break(());
@@ -1567,7 +1539,7 @@ impl Node {
         })?;
         charge.absorb(output);
         allocation?;
-        Ok((Batch(rows), complete))
+        Ok((rows, complete))
     }
 
     fn state_node(&self, request: StateNode, charge: &mut Charge) -> Answer<StateNode> {
@@ -1610,11 +1582,11 @@ impl Node {
         Ok(Opened { handle, root, hash, version, form })
     }
 
-    fn extrinsics(&mut self, request: Extrinsics, charge: &mut Charge) -> Answer<Extrinsics> {
+    fn extrinsics(&self, request: Extrinsics, charge: &mut Charge) -> Answer<Extrinsics> {
         let Extrinsics { id, posted } = request;
         let inputs = self.history_inputs(id)?;
         let view = self.view();
-        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let capture = view.history(&self.head, inputs, Some(&self.budget))?;
         let source = capture.blocks();
         scan::extrinsics(&source, &posted, charge)
     }
@@ -1633,14 +1605,11 @@ impl Node {
         Ok(id)
     }
 
-    fn get(&mut self, id: Handle) -> Result<&mut Capture, Failure> {
-        let (capture, _) = self.captures.get_mut(&id).ok_or(Failure::InvalidHandle)?;
-        Ok(capture)
-    }
-
-    fn history_inputs(&mut self, id: Handle) -> Result<Vec<Requested>, Failure> {
-        let Capture::History(inputs) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        Ok(inputs.clone())
+    fn history_inputs(&self, id: Handle) -> Result<&Vec<Requested>, Failure> {
+        let Some((Capture::History(inputs), _)) = self.captures.get(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        Ok(inputs)
     }
 
     fn definitions(
@@ -1666,11 +1635,11 @@ impl Node {
     ) -> Answer<NextDefinitions> {
         let NextDefinitions { id, limit } = request;
         let view = self.view();
-        let Capture::Definitions(cursor) = self.get(id)? else {
+        let Some((Capture::Definitions(cursor), _)) = self.captures.get_mut(&id) else {
             return Err(Failure::InvalidHandle);
         };
         if cursor.done {
-            return Ok(Batch(Vec::new()));
+            return Ok(Vec::new());
         }
         let after = cursor.after.as_ref().map(|(pallet, member, end)| declared::Resume {
             pallet: pallet.as_str(),
@@ -1707,13 +1676,13 @@ impl Node {
             cursor.retained.resize(last.pallet.len() + last.member.len())?;
             cursor.after = Some((last.pallet.clone(), last.member.clone(), *last.states.end()));
         }
-        Ok(Batch(rows))
+        Ok(rows)
     }
 
     fn layouts(&mut self, request: Layouts, charge: &mut Charge) -> Answer<Layouts> {
         let Layouts { id, values } = request;
         let view = self.view();
-        let Capture::Definitions(cursor) = self.get(id)? else {
+        let Some((Capture::Definitions(cursor), _)) = self.captures.get_mut(&id) else {
             return Err(Failure::InvalidHandle);
         };
         let reader = declared::Definitions::try_new(&view, cursor.kind, cursor.through, None)?;
@@ -1764,13 +1733,14 @@ impl Node {
     fn next_point(&mut self, request: NextPoint, charge: &mut Charge) -> Answer<NextPoint> {
         let NextPoint { id } = request;
         let view = self.view();
-        let head = self.head.clone();
-        let Capture::Rows(point) = self.get(id)? else { return Err(Failure::InvalidHandle) };
+        let Some((Capture::Rows(point), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
         if point.done {
             return Ok(None);
         }
         let mut cursor = view.as_of_rows(
-            &head,
+            &self.head,
             point.entry.clone(),
             point.block,
             point.prefix.clone(),
@@ -1811,11 +1781,11 @@ impl Node {
         Ok(id)
     }
 
-    fn kept(&mut self, request: Kept, charge: &mut Charge) -> Answer<Kept> {
+    fn kept(&self, request: Kept, charge: &mut Charge) -> Answer<Kept> {
         let Kept { id, entry, blocks } = request;
         let inputs = self.history_inputs(id)?;
         let view = self.view();
-        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let capture = view.history(&self.head, inputs, Some(&self.budget))?;
         let mut ranges = Vec::new();
         let mut allocation: Result<(), Failure> = Ok(());
         capture.visit_kept(&entry, blocks, |range| {
@@ -1827,14 +1797,14 @@ impl Node {
             }
         })?;
         allocation?;
-        Ok(Batch(ranges))
+        Ok(ranges)
     }
 
-    fn require(&mut self, request: Require, _charge: &Charge) -> Answer<Require> {
+    fn require(&self, request: Require, _charge: &Charge) -> Answer<Require> {
         let Require { id, entries, blocks } = request;
         let inputs = self.history_inputs(id)?;
         let view = self.view();
-        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let capture = view.history(&self.head, inputs, Some(&self.budget))?;
         Ok(capture.require(&entries, blocks, None)?)
     }
 
@@ -1843,7 +1813,7 @@ impl Node {
         let inputs = self.history_inputs(id)?;
         let mut owner = self.budget.charge(0)?;
         owner.grow(storage.encoded_size() + prefix.encoded_size() + inputs.encoded_size())?;
-        let scan = Scan::new(inputs, storage, blocks, direction, prefix, owner);
+        let scan = Scan::new(inputs.clone(), storage, blocks, direction, prefix, owner);
         drop(scan.open(&self.view(), &self.head, &self.budget)?);
         self.keep(scan, Capture::Scan)
     }
@@ -1851,26 +1821,26 @@ impl Node {
     fn visit(&mut self, request: Visit, charge: &mut Charge) -> Answer<Visit> {
         let Visit { id, rows } = request;
         let view = self.view();
-        let head = self.head.clone();
-        let budget = Arc::clone(&self.budget);
-        let Capture::Scan(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.visit(&view, &head, &budget, rows, charge)
+        let Some((Capture::Scan(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.visit(&view, &self.head, &self.budget, rows, charge)
     }
 
     fn count_storage(&mut self, request: Count, charge: &mut Charge) -> Answer<Count> {
         let Count { id, rows } = request;
         let view = self.view();
-        let head = self.head.clone();
-        let budget = Arc::clone(&self.budget);
-        let Capture::Scan(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.count(&view, &head, &budget, rows, charge)
+        let Some((Capture::Scan(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.count(&view, &self.head, &self.budget, rows, charge)
     }
 
-    fn headers(&mut self, request: BlockHeaders, charge: &mut Charge) -> Answer<BlockHeaders> {
+    fn headers(&self, request: BlockHeaders, charge: &mut Charge) -> Answer<BlockHeaders> {
         let BlockHeaders { id, ranges, direction } = request;
         let inputs = self.history_inputs(id)?;
         let view = self.view();
-        let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
+        let capture = view.history(&self.head, inputs, Some(&self.budget))?;
         let blocks = capture.blocks();
         scan::headers(&blocks, ranges, direction, charge)
     }
@@ -1904,44 +1874,45 @@ impl Node {
     fn encoding(&mut self, request: Encoding, charge: &mut Charge) -> Answer<Encoding> {
         let Encoding { id, block } = request;
         let view = self.view();
-        let head = self.head.clone();
-        let budget = Arc::clone(&self.budget);
-        let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.declarations(&view, &head, &budget, block, charge)
+        let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.declarations(&view, &self.head, &self.budget, block, charge)
     }
 
     fn source_names(&mut self, request: Sources, charge: &mut Charge) -> Answer<Sources> {
         let Sources { id, block } = request;
         let view = self.view();
-        let head = self.head.clone();
-        let budget = Arc::clone(&self.budget);
-        let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.source_names(&view, &head, &budget, block, charge)
+        let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.source_names(&view, &self.head, &self.budget, block, charge)
     }
 
     fn seek(&mut self, request: Seek, _charge: &Charge) -> Answer<Seek> {
         let Seek { id, prefix, direction } = request;
-        let budget = Arc::clone(&self.budget);
-        let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.seek(prefix, direction, &budget)
+        let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.seek(prefix, direction, &self.budget)
     }
 
     fn postings(&mut self, request: NextPostings, charge: &mut Charge) -> Answer<NextPostings> {
         let NextPostings { id, rows } = request;
         let view = self.view();
-        let head = self.head.clone();
-        let budget = Arc::clone(&self.budget);
-        let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.next(&view, &head, &budget, rows, charge)
+        let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.next(&view, &self.head, &self.budget, rows, charge)
     }
 
     fn ordinals(&mut self, request: NextOrdinals, charge: &mut Charge) -> Answer<NextOrdinals> {
         let NextOrdinals { id, rows } = request;
         let view = self.view();
-        let head = self.head.clone();
-        let budget = Arc::clone(&self.budget);
-        let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
-        capture.ordinals(&view, &head, &budget, rows, charge)
+        let Some((Capture::Postings(capture), _)) = self.captures.get_mut(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.ordinals(&view, &self.head, &self.budget, rows, charge)
     }
 
     fn release(&mut self, request: Release, _charge: &Charge) -> Answer<Release> {

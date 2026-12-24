@@ -234,8 +234,7 @@ impl Capture {
         let kept = client
             .kept(captured.id, entry.clone(), blocks.clone())
             .map_err(|error| error.into_error().context(relation))?;
-        let covered =
-            kept.0.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block);
+        let covered = kept.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block);
         Ok((captured, covered))
     }
 

@@ -246,13 +246,13 @@ impl Scan {
         loop {
             let page =
                 self.client.next_definitions(id, limit).map_err(error::remote("metadata"))?;
-            if page.0.is_empty() {
+            if page.is_empty() {
                 break;
             }
             let mut charge = workspace.split(0);
             let mut pending = Vec::new();
             let windows =
-                page.0.iter().flat_map(|run| available.iter().map(move |window| (run, window)));
+                page.iter().flat_map(|run| available.iter().map(move |window| (run, window)));
             for (run, window) in windows {
                 let Some(states) = preparation::overlap(run.states.clone(), window) else {
                     continue;

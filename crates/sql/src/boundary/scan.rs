@@ -3,7 +3,7 @@
 use core::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
-use parity_scale_codec::{Decode, Encode, Input, Output};
+use parity_scale_codec::{Decode, Encode};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
@@ -32,33 +32,6 @@ pub struct Version {
 }
 
 const _: () = assert!(size_of::<Version>() <= 64, "one version fits a cache line");
-
-/// A sequence whose length is known only when the store finishes its pass.
-#[derive(Debug)]
-pub struct Batch<T>(
-    /// All rows in delivery order.
-    pub Vec<T>,
-);
-
-impl<T: Decode> Decode for Batch<T> {
-    fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
-        let mut rows = Vec::new();
-        // Bound: each row consumes at least its presence byte.
-        while let Some(row) = Option::decode(input)? {
-            rows.push(row);
-        }
-        Ok(Self(rows))
-    }
-}
-
-impl<T: Encode> Encode for Batch<T> {
-    fn encode_to<O: Output + ?Sized>(&self, dest: &mut O) {
-        for row in &self.0 {
-            Some(row).encode_to(dest);
-        }
-        None::<T>.encode_to(dest);
-    }
-}
 
 /// The scan position after a delivery.
 #[derive(Debug, Decode, Encode)]
@@ -132,10 +105,7 @@ impl Scan {
         charge: &mut Charge,
     ) -> Answer<Visit> {
         if self.position.as_ref().is_some_and(import::cursor::Position::is_done) {
-            return Ok((
-                Batch(Vec::new()),
-                Progress { read: 0, reads: Vec::new(), continued: false },
-            ));
+            return Ok((Vec::new(), Progress { read: 0, reads: Vec::new(), continued: false }));
         }
         let mut cursor = self.open(view, head, budget)?;
         let pass_charge = Mutex::new(budget.charge(0)?);
@@ -177,7 +147,7 @@ impl Scan {
         drop(pass_charge);
         charge.absorb(output_charge);
         let reads = self.finish(cursor, charge)?;
-        Ok((Batch(versions), Progress { read, reads, continued }))
+        Ok((versions, Progress { read, reads, continued }))
     }
 
     pub(crate) fn count(
@@ -305,7 +275,7 @@ impl Postings {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<NextPostings> {
-        let (rows, read) = self.page(view, head, budget, charge, |cursor, index, charge| {
+        self.page(view, head, budget, charge, |cursor, index, charge| {
             let mut rows = Vec::new();
             let mut bytes: usize = 0;
             for _ in 0..limit.get() {
@@ -321,8 +291,7 @@ impl Postings {
                 rows.push((row, continues));
             }
             Ok(rows)
-        })?;
-        Ok((Batch(rows), read))
+        })
     }
 
     pub(crate) fn ordinals(
@@ -399,7 +368,7 @@ pub(crate) fn headers(
             encoded.push(row.encoded);
         }
     }
-    Ok((Batch(encoded), (reads.requested_bytes, reads.unit_decodes, reads.logical_decodes)))
+    Ok((encoded, (reads.requested_bytes, reads.unit_decodes, reads.logical_decodes)))
 }
 
 /// The lengths and bytes of the extrinsics at `posted`, each a block and a position in it, up to
