@@ -913,8 +913,11 @@ impl Cache {
                 return Ok(names);
             }
         };
-        let _ =
-            write.open_table(DURATIONS)?.insert(code.hash, code.duration().encode().as_slice())?;
+        let duration = match code.duration() {
+            Err(error @ StoreError::Unpreparable(_)) => return Err(error),
+            duration => duration.unwrap_or(Duration::None),
+        };
+        let _ = write.open_table(DURATIONS)?.insert(code.hash, duration.encode().as_slice())?;
         let held = code.record()?;
         if let Some(selection) = held.selected.get() {
             if let Ok((outcome, version)) = selection
@@ -1180,34 +1183,29 @@ impl Code {
         Ok(scale::decode_all(&bytes)?)
     }
 
-    fn duration(&self) -> Duration {
+    fn duration(&self) -> Result<Duration, StoreError> {
         let aura = match self.version.api_version(&sp_crypto_hashing::blake2_64(b"AuraApi")) {
             None => None,
-            Some(1) => Some(self.aura_slot_duration().map(|duration| duration.as_millis())),
-            Some(_) => return Duration::None,
+            Some(1) => Some(self.aura_slot_duration()?.as_millis()),
+            Some(_) => return Ok(Duration::None),
         };
         let babe = match self.version.api_version(&sp_crypto_hashing::blake2_64(b"BabeApi")) {
             None => None,
-            Some(1) => Some(
-                self.configuration::<sp_consensus_babe::BabeConfigurationV1>()
-                    .map(|config| config.slot_duration),
-            ),
-            Some(2) => Some(
-                self.configuration::<sp_consensus_babe::BabeConfiguration>()
-                    .map(|config| config.slot_duration),
-            ),
-            Some(_) => return Duration::None,
+            Some(1) => {
+                Some(self.configuration::<sp_consensus_babe::BabeConfigurationV1>()?.slot_duration)
+            }
+            Some(2) => {
+                Some(self.configuration::<sp_consensus_babe::BabeConfiguration>()?.slot_duration)
+            }
+            Some(_) => return Ok(Duration::None),
         };
-        let (Ok(aura), Ok(babe)) = (aura.transpose(), babe.transpose()) else {
-            return Duration::None;
-        };
-        match (aura.filter(|value| *value != 0), babe.filter(|value| *value != 0)) {
+        Ok(match (aura.filter(|value| *value != 0), babe.filter(|value| *value != 0)) {
             (Some(left), Some(right)) if left != right => {
                 Duration::Differ { aura: left, babe: right }
             }
             (Some(value), _) | (None, Some(value)) => Duration::Declared(value),
             (None, None) => Duration::None,
-        }
+        })
     }
 
     fn unserialized_call(&self, call: Call) -> Result<Arc<RawValue>, StoreError> {
@@ -1373,6 +1371,7 @@ impl Code {
                     self.select(&facts, &instance, &mut preparation, &mut versions, names);
                 let (choice, failure) = match selected {
                     Ok(value) => (Ok(value), None),
+                    Err(error @ StoreError::Unpreparable(_)) => return Err(error),
                     Err(error) => {
                         (Err(Unread::Invalid(shukuzo_core::error::report(&error))), Some(error))
                     }

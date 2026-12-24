@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use redb::{ReadableDatabase as _, TableHandle as _};
+use redb::{ReadableDatabase as _, ReadableTable as _, TableHandle as _};
 
 use crate::code::declared::{Resolution, Unread};
 use crate::runtime::{self, Cache, Call, Prepared, RuntimeRow};
@@ -781,6 +781,44 @@ fn code_this_binary_cannot_prepare_is_refused_typed_at_every_call() {
         matches!(&called, Err(StoreError::Unpreparable(held)) if Arc::ptr_eq(held, &code)),
         "{called:?}"
     );
+}
+
+#[test]
+fn unpreparable_code_with_embedded_version_is_not_persisted() {
+    let blob = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let version = shukuzo_test_support::runtime::version(
+        "future",
+        1,
+        1,
+        &[("Core", 4), ("Metadata", 1), ("AuraApi", 1)],
+    );
+    let blob = shukuzo_test_support::runtime::embedded(blob, &version);
+    let directory = tempfile::tempdir().unwrap();
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let code = store.runtime(&blob).unwrap();
+    for attempt in 0..2 {
+        let error = code.metadata().unwrap_err();
+        assert!(matches!(error, StoreError::Unpreparable(_)), "attempt {attempt}: {error:?}");
+    }
+    let read = store.core().db.begin_read().unwrap();
+    assert!(read.open_table(runtime::PREPARED).unwrap().get(code.hash()).unwrap().is_none());
+    drop(read);
+    let write = store.core().db.begin_write().unwrap();
+    let admitted = store
+        .runtimes()
+        .admitted(&write, &code.hash(), || Ok(Some(blob.as_slice())))
+        .unwrap()
+        .unwrap();
+    let Err(error) = store.runtimes().declared(&write, admitted) else {
+        panic!("unpreparable code must fail declared");
+    };
+    assert!(matches!(error, StoreError::Unpreparable(_)), "{error:?}");
+    assert!(write.open_table(runtime::DURATIONS).unwrap().get(code.hash()).unwrap().is_none());
+    assert!(write.open_table(runtime::PREPARED).unwrap().get(code.hash()).unwrap().is_none());
 }
 
 #[test]
