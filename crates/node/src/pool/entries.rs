@@ -62,21 +62,13 @@ impl Entry {
         })
     }
 
-    pub(crate) fn source(&self) -> TransactionSource {
-        self.source
-    }
-
-    pub(crate) fn transaction(&self) -> &Arc<Transaction> {
-        &self.transaction
-    }
-    pub(crate) fn uncertain(&self, contexts: usize) -> bool {
-        self.validations.len() < contexts
-            || self.validations.iter().any(|validation| {
-                matches!(
-                    validation.result(),
-                    Err(sp_runtime::transaction_validity::TransactionValidityError::Unknown(_))
-                )
-            })
+    pub(crate) fn uncertain(&self) -> bool {
+        self.validations.iter().any(|validation| {
+            matches!(
+                validation.result(),
+                Err(sp_runtime::transaction_validity::TransactionValidityError::Unknown(_))
+            )
+        })
     }
     pub(crate) fn remember(&mut self, validation: Validated) -> Result<(), Error> {
         let found = self.validations.iter_mut().find(|previous| {
@@ -116,12 +108,6 @@ impl Entry {
     }
 }
 
-pub(crate) struct Removed {
-    pub entries: Vec<Entry>,
-    #[expect(dead_code, reason = "keeps the removed entries buffer charged for its lifetime")]
-    pub charge: Charge,
-}
-
 pub(crate) struct Entries {
     entries: Vec<Option<Entry>>,
     by_hash: HashMap<H256, usize, SeedableRandomState>,
@@ -157,13 +143,6 @@ impl Entries {
             budget,
             charge,
         })
-    }
-
-    pub(crate) fn removed(count: usize, budget: &Arc<Budget>) -> Result<Removed, Error> {
-        let Ok(charge) = budget.charge(count * size_of::<Entry>()) else {
-            return Err(Error::ImmediatelyDropped);
-        };
-        Ok(Removed { entries: Vec::with_capacity(count), charge })
     }
 
     pub(crate) fn contains(&self, hash: &H256) -> bool {
@@ -205,15 +184,14 @@ impl Entries {
         }
     }
     pub(crate) fn rechecked(&mut self, number: u32, ordered: &[(H256, bool)]) {
-        for entry in self.entries.iter_mut().flatten() {
-            let hash = &entry.transaction.hash;
-            if ordered.binary_search_by_key(hash, |(hash, _)| *hash).is_ok() {
+        for (hash, _) in ordered {
+            if let Some(entry) = self.entry_mut(hash) {
                 entry.validated_at = u64::from(number);
             }
         }
     }
 
-    pub(crate) fn insert(&mut self, entry: Entry) -> Result<Removed, Error> {
+    pub(crate) fn insert(&mut self, entry: Entry, evicted: &mut Vec<H256>) -> Result<(), Error> {
         if self.contains(&entry.transaction.hash) {
             return Err(Error::AlreadyImported(Box::new(entry.transaction.hash)));
         }
@@ -221,10 +199,9 @@ impl Entries {
             return Err(Error::ImmediatelyDropped);
         }
         if !self.full(entry.bytes()) {
-            let removed = Self::removed(0, &self.budget)?;
             self.reserve()?;
             self.push(entry);
-            return Ok(removed);
+            return Ok(());
         }
         let Some(priority) = entry.priority else { return Err(Error::ImmediatelyDropped) };
         let Ok(_workspace_guard) = self.budget.charge(self.len() * size_of::<usize>()) else {
@@ -257,26 +234,33 @@ impl Entries {
         if free + removed_bytes < entry.bytes() {
             return Err(Error::ImmediatelyDropped);
         }
-        let mut removed = Self::removed(count, &self.budget)?;
         for slot in order.get(..count).expect("the count never passes the order length") {
             let hash = self.occupied(*slot).transaction.hash;
-            removed.entries.push(self.take(&hash));
+            drop(self.take(&hash));
+            evicted.push(hash);
         }
         self.push(entry);
-        Ok(removed)
+        Ok(())
     }
 
-    pub(crate) fn remove_into(&mut self, hashes: &[H256], removed: &mut Removed) {
+    pub(crate) fn remove(&mut self, hashes: &[H256]) {
         for hash in hashes {
-            if self.contains(hash) {
-                removed.entries.push(self.take(hash));
-            }
+            let _ = self.remove_one(hash);
         }
     }
 
-    pub(crate) fn retire(&mut self, retained: &[H256]) {
+    pub(crate) fn remove_one(&mut self, hash: &H256) -> bool {
+        if self.contains(hash) {
+            drop(self.take(hash));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn retire<F: FnMut(&H256) -> bool>(&mut self, mut keep: F) {
         for entry in self.entries.iter_mut().flatten() {
-            entry.validations.retain(|validation| retained.contains(&validation.at()));
+            entry.validations.retain(|validation| keep(&validation.at()));
         }
     }
 

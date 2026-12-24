@@ -271,11 +271,11 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn ready(&self) -> Option<&Ready> {
+    fn ready(&self) -> Option<&Ready> {
         self.ready.as_deref()
     }
 
-    pub(crate) fn status(&self) -> Option<&PoolStatus> {
+    fn status(&self) -> Option<&PoolStatus> {
         self.ready.as_ref().map(|ready| ready.status())
     }
 }
@@ -679,7 +679,7 @@ impl TransactionPool {
     }
 
     /// The ready transactions at block `at`, once the pool has a fork there.
-    pub(crate) async fn awaited(&self, at: &H256) -> Result<Arc<Ready>, ReadyWaitError> {
+    async fn awaited(&self, at: &H256) -> Result<Arc<Ready>, ReadyWaitError> {
         if let Some(ready) = self.shared.ready_at(at) {
             return Ok(ready);
         }

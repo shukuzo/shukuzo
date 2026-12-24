@@ -13,13 +13,10 @@ use crate::pool::entries::{Entries, Entry};
 use crate::pool::tests::{sdk, transaction};
 use crate::pool::validation::tests::Node;
 
-impl Entries {
-    fn remove(&mut self, hashes: &[sp_core::H256]) -> Result<crate::pool::entries::Removed, Error> {
-        let count = self.iter().filter(|entry| hashes.contains(&entry.transaction.hash)).count();
-        let mut removed = Self::removed(count, &self.budget)?;
-        self.remove_into(hashes, &mut removed);
-        Ok(removed)
-    }
+fn insert_evicted(entries: &mut Entries, entry: Entry) -> Result<Vec<sp_core::H256>, Error> {
+    let mut evicted = Vec::new();
+    entries.insert(entry, &mut evicted)?;
+    Ok(evicted)
 }
 
 fn now() -> Instant {
@@ -58,27 +55,26 @@ fn count_capacity_replaces_lower_priority_and_keeps_older_equal_priority() {
     let (mut entries, budget) = new(2, 1024);
     let time = now();
     for id in 1..=2 {
-        assert!(
-            entries
-                .insert(entry(
+        assert_eq!(
+            insert_evicted(
+                &mut entries,
+                entry(
                     id,
                     Some(u64::from(id)),
                     time + Duration::from_millis(u64::from(id)),
                     &budget
-                ))
-                .unwrap()
-                .entries
-                .is_empty()
+                )
+            )
+            .unwrap(),
+            []
         );
     }
     let removed =
-        entries.insert(entry(3, Some(3), time + Duration::from_millis(3), &budget)).unwrap();
-    assert_eq!(
-        removed.entries.iter().map(|entry| entry.transaction.hash).collect::<Vec<_>>(),
-        [sdk::hash(&development::extrinsic(1))]
-    );
+        insert_evicted(&mut entries, entry(3, Some(3), time + Duration::from_millis(3), &budget))
+            .unwrap();
+    assert_eq!(removed, [sdk::hash(&development::extrinsic(1))]);
     assert!(matches!(
-        entries.insert(entry(4, Some(2), time + Duration::from_millis(4), &budget)),
+        insert_evicted(&mut entries, entry(4, Some(2), time + Duration::from_millis(4), &budget)),
         Err(Error::ImmediatelyDropped)
     ));
     let inventory = |entries: &Entries| {
@@ -89,7 +85,7 @@ fn count_capacity_replaces_lower_priority_and_keeps_older_equal_priority() {
     };
     inventory(&entries);
     assert!(matches!(
-        entries.insert(entry(3, Some(4), time, &budget)),
+        insert_evicted(&mut entries, entry(3, Some(4), time, &budget)),
         Err(Error::AlreadyImported(hash)) if hash.downcast_ref::<sp_core::H256>() == Some(&sdk::hash(&development::extrinsic(3)))
     ));
     inventory(&entries);
@@ -102,16 +98,19 @@ fn failed_replacement_leaves_every_existing_owner_and_byte_count_intact() {
         let (mut entries, budget) = new(count, bytes);
         let next = entry(1, Some(1), time, &budget);
         let held = Arc::downgrade(&next.transaction);
-        assert!(matches!(entries.insert(next), Err(Error::ImmediatelyDropped)));
+        assert!(matches!(insert_evicted(&mut entries, next), Err(Error::ImmediatelyDropped)));
         assert!(held.upgrade().is_none());
         assert_eq!(entries.len(), 0);
         assert_eq!(entries.bytes(), 0);
     }
 
     let (mut entries, budget) = new(1, 1024);
-    drop(entries.insert(entry(1, None, time, &budget)).unwrap());
+    let _ = insert_evicted(&mut entries, entry(1, None, time, &budget)).unwrap();
     assert!(matches!(
-        entries.insert(entry(2, Some(u64::MAX), time + Duration::from_secs(1), &budget)),
+        insert_evicted(
+            &mut entries,
+            entry(2, Some(u64::MAX), time + Duration::from_secs(1), &budget)
+        ),
         Err(Error::ImmediatelyDropped)
     ));
     assert!(entries.contains(&sdk::hash(&development::extrinsic(1))));
@@ -120,7 +119,7 @@ fn failed_replacement_leaves_every_existing_owner_and_byte_count_intact() {
     let size = development::extrinsic(1).encoded_size();
     let (mut entries, budget) = new(10, 3 * size);
     for (id, priority) in [(1, 1), (2, 100), (3, 200)] {
-        drop(entries.insert(entry(id, Some(priority), time, &budget)).unwrap());
+        let _ = insert_evicted(&mut entries, entry(id, Some(priority), time, &budget)).unwrap();
     }
     let before: Vec<_> = entries.iter().map(|entry| entry.transaction.hash).collect();
     let data = sp_runtime::OpaqueExtrinsic::from_bytes(&vec![1_u8; 2 * size - 1].encode()).unwrap();
@@ -134,16 +133,16 @@ fn failed_replacement_leaves_every_existing_owner_and_byte_count_intact() {
     )
     .unwrap();
     next.priority = Some(50);
-    assert!(matches!(entries.insert(next), Err(Error::ImmediatelyDropped)));
+    assert!(matches!(insert_evicted(&mut entries, next), Err(Error::ImmediatelyDropped)));
     assert_eq!(entries.iter().map(|entry| entry.transaction.hash).collect::<Vec<_>>(), before);
     assert_eq!(entries.bytes(), 3 * size);
     assert!(matches!(
-        entries.insert(entry(5, None, time, &budget)),
+        insert_evicted(&mut entries, entry(5, None, time, &budget)),
         Err(Error::ImmediatelyDropped)
     ));
     let charge = budget.charge(budget.remaining()).unwrap();
     assert!(matches!(
-        entries.insert(entry(6, Some(1000), time, &budget)),
+        insert_evicted(&mut entries, entry(6, Some(1000), time, &budget)),
         Err(Error::ImmediatelyDropped)
     ));
     drop(charge);
@@ -151,19 +150,20 @@ fn failed_replacement_leaves_every_existing_owner_and_byte_count_intact() {
     drop(entries);
     let (mut entries, budget) = new(10, 3 * size);
     for id in 1..=3 {
-        drop(entries.insert(entry(id, Some(u64::from(id)), time, &budget)).unwrap());
+        let _ =
+            insert_evicted(&mut entries, entry(id, Some(u64::from(id)), time, &budget)).unwrap();
     }
     let mut next =
         Entry::try_new(transaction(data), TransactionSource::Local, time, 0, &budget).unwrap();
     next.priority = Some(4);
-    let removed = entries.insert(next).unwrap();
+    let removed = insert_evicted(&mut entries, next).unwrap();
     assert_eq!(
-        removed.entries.iter().map(|entry| entry.priority).collect::<Vec<_>>(),
-        [Some(1), Some(2)]
+        removed,
+        [sdk::hash(&development::extrinsic(1)), sdk::hash(&development::extrinsic(2))]
     );
     assert_eq!(entries.len(), 2);
     assert_eq!(entries.bytes(), 3 * size);
-    assert!(entries.iter().any(|entry| entry.source() == TransactionSource::Local));
+    assert!(entries.iter().any(|entry| entry.source == TransactionSource::Local));
 }
 
 #[test]
@@ -178,7 +178,8 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
             let old = entries.entries.capacity();
             let remaining = budget.remaining();
             let before = shukuzo_test_utils::allocations::thread().unwrap();
-            drop(entries.insert(next).unwrap());
+            let mut evicted = Vec::new();
+            entries.insert(next, &mut evicted).unwrap();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
             if old != entries.entries.capacity() {
                 assert!(
@@ -193,17 +194,15 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
             );
         }
         let hashes: Vec<_> = entries.iter().map(|entry| entry.transaction.hash).collect();
-        let removed = entries.remove(&hashes).unwrap();
-        assert_eq!(removed.entries.len(), count);
-        assert!(owners.iter().all(|owner| owner.upgrade().is_some()));
-        drop(removed);
+        entries.remove(&hashes);
         assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
         let empty = budget.remaining();
         for id in 0..count {
             let next = entry(id as u32, Some(1), time, &budget);
             let hash = next.transaction.hash;
-            drop(entries.insert(next).unwrap());
-            drop(entries.remove(&[hash]).unwrap());
+            let mut evicted = Vec::new();
+            entries.insert(next, &mut evicted).unwrap();
+            entries.remove(&[hash]);
             assert_eq!(budget.remaining(), empty);
         }
         drop(entries);
@@ -252,10 +251,10 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     }
     assert_eq!(next.validations.len(), 2);
     next.priority = Some(1);
-    drop(entries.insert(next).unwrap());
-    assert!(Arc::ptr_eq(entries.entry_mut(&hash).unwrap().transaction(), &transaction));
+    let _ = insert_evicted(&mut entries, next).unwrap();
+    assert!(Arc::ptr_eq(&entries.entry_mut(&hash).unwrap().transaction, &transaction));
     drop((transaction, first, second));
-    entries.retire(&[hash_b]);
+    entries.retire(|at| *at == hash_b);
     shukuzo_test_utils::wait::eventually(
         "retired validation pin released",
         shukuzo_test_utils::wait::ANSWER,
@@ -268,7 +267,7 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     assert!(canonical.upgrade().is_some());
     assert_eq!(entries.entry_mut(&hash).unwrap().validations.len(), 1);
     assert_eq!(queue.calls(), 2);
-    entries.retire(&[]);
+    entries.retire(|_| false);
     shukuzo_test_utils::wait::eventually(
         "last validation pin released",
         shukuzo_test_utils::wait::ANSWER,
@@ -278,9 +277,7 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     )
     .await;
     assert!(canonical.upgrade().is_some());
-    let removed = entries.remove(&[hash]).unwrap();
-    assert!(canonical.upgrade().is_some());
-    drop(removed);
+    entries.remove(&[hash]);
     shukuzo_test_utils::wait::eventually(
         "canonical extrinsic released",
         shukuzo_test_utils::wait::ANSWER,

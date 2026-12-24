@@ -91,13 +91,8 @@ impl Bans {
         }
         // reason: preserve the SDK's two-to-one cache pruning and unordered choice of survivors.
         if self.since.len() > 2 * self.expected {
-            // Bound: remove one ban per pass until the expected count remains.
-            while self.since.len() > self.expected {
-                // reason: a count above expected contains at least one key.
-                let hash =
-                    self.since.keys().next().copied().expect("a count above expected holds a key");
-                let _ = self.since.remove(&hash);
-            }
+            let mut excess = self.since.len() - self.expected;
+            self.since.retain(|_, _| keep_after(&mut excess));
         }
         Ok(())
     }
@@ -107,6 +102,12 @@ impl Bans {
         // when the configured duration is larger than the clock's representable future.
         self.since.retain(|_, since| now.saturating_duration_since(*since) <= self.duration);
     }
+}
+
+fn keep_after(excess: &mut usize) -> bool {
+    let keep = *excess == 0;
+    *excess = excess.saturating_sub(1);
+    keep
 }
 
 #[cfg(test)]

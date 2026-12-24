@@ -115,7 +115,7 @@ async fn an_eligible_side_fork_admits_when_best_proves_invalidity() {
             assert!(!forks.others[0].bans.contains(&expected));
             assert_eq!(submitted.changes.len(), 1);
         } else {
-            assert!(entry.uncertain(2));
+            assert!(entry.uncertain());
             assert!(matches!(
                 entry.validations[0].result(),
                 Err(TransactionValidityError::Unknown(UnknownTransaction::Custom(7)))
@@ -366,7 +366,7 @@ async fn global_replacement_matches_sdk_and_reuses_its_best_validation() {
             pool.ready().map(|entry| *entry.hash()).collect::<Vec<_>>()
         );
         let mut canonical: Vec<_> =
-            forks.entries.iter().map(|entry| entry.transaction().hash).collect();
+            forks.entries.iter().map(|entry| entry.transaction.hash).collect();
         let mut expected: Vec<_> = pool.ready().map(|entry| *entry.hash()).collect();
         canonical.sort_unstable();
         expected.sort_unstable();
@@ -444,7 +444,7 @@ async fn duplicates_keep_the_canonical_owner_without_revalidating_any_fork() {
         assert_eq!(forks.entries.len(), 1);
         assert!(Arc::ptr_eq(&before, &forks.ready()));
         assert!(core::ptr::eq(
-            forks.entries.entry_mut(&hash).unwrap().transaction().as_ref(),
+            forks.entries.entry_mut(&hash).unwrap().transaction.as_ref(),
             owner.as_ptr()
         ));
     }
@@ -965,7 +965,6 @@ async fn failed_fork_calls_release_workspace_before_following_submissions() {
     let first = submit(&mut forks, 37).await.result.unwrap();
     assert_eq!(first, sdk::hash(&development::extrinsic(37)));
     assert_eq!(forks.entries.entry_mut(&first).unwrap().validations.len(), 1);
-    assert!(forks.entries.entry_mut(&first).unwrap().uncertain(3));
     assert!(forks.others.iter().all(|fork| !fork.bans.contains(&first)));
     shukuzo_test_utils::wait::eventually(
         "failed calls released their workspace",
