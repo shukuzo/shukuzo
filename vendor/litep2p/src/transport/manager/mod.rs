@@ -252,6 +252,9 @@ pub struct TransportManager {
 
     /// Opening connections errors.
     opening_errors: HashMap<ConnectionId, Vec<(Multiaddr, DialError)>>,
+
+    /// Negotiating dials that originated from multi-address `dial(peer)`.
+    multi_address_dials: HashSet<ConnectionId>,
 }
 
 impl TransportManager {
@@ -300,6 +303,7 @@ impl TransportManager {
                 next_connection_id: Arc::new(AtomicUsize::new(0usize)),
                 connection_limits: limits::ConnectionLimits::new(connection_limits_config),
                 opening_errors: HashMap::new(),
+                multi_address_dials: HashSet::new(),
             },
             handle,
         )
@@ -771,6 +775,7 @@ impl TransportManager {
     ) -> crate::Result<ConnectionEstablishedResult> {
         self.update_address_on_connection_established(peer, endpoint);
 
+        self.multi_address_dials.remove(&endpoint.connection_id());
         if let Some(dialed_peer) = self.pending_connections.remove(&endpoint.connection_id()) {
             if dialed_peer != peer {
                 tracing::warn!(
@@ -937,6 +942,7 @@ impl TransportManager {
                 );
 
                 self.pending_connections.insert(connection_id, peer);
+                self.multi_address_dials.insert(connection_id);
 
                 Ok(())
             }
@@ -1083,9 +1089,10 @@ impl TransportManager {
                             // while taking into account the error type.
                             self.update_address_on_dial_failure(address.clone(), &error);
 
+                            let retry_remaining = self.multi_address_dials.remove(&connection_id);
                             if let Ok(()) = self.on_dial_failure(connection_id) {
                                 // The first address to open cancelled the others.
-                                if self.dial_remaining(&address).await {
+                                if retry_remaining && self.dial_remaining(&address).await {
                                     continue;
                                 }
 
@@ -1196,11 +1203,22 @@ impl TransportManager {
                                         "accept connection",
                                     );
 
-                                    let _ = self
+                                    if let Err(error) = self
                                         .transports
                                         .get_mut(&transport)
                                         .expect("transport to exist")
-                                        .accept(endpoint.connection_id());
+                                        .accept(endpoint.connection_id())
+                                    {
+                                        tracing::debug!(
+                                            target: LOG_TARGET,
+                                            ?peer,
+                                            ?endpoint,
+                                            ?error,
+                                            "failed to accept established connection",
+                                        );
+                                        self.on_connection_closed(peer, endpoint.connection_id());
+                                        continue;
+                                    }
 
                                     return Some(TransportEvent::ConnectionEstablished {
                                         peer,
@@ -3907,5 +3925,114 @@ mod tests {
         }
         assert!(manager.pending_connections.is_empty());
         assert!(manager.opening_errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_address_failure_does_not_dial_other_stored_addresses() {
+        let (mut manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let peer = PeerId::random();
+        let addr1 = Multiaddr::empty()
+            .with(Protocol::Ip4(Ipv4Addr::new(127, 0, 0, 1)))
+            .with(Protocol::Tcp(8888))
+            .with(Protocol::P2p(Multihash::from(peer)));
+        let addr2 = Multiaddr::empty()
+            .with(Protocol::Ip4(Ipv4Addr::new(127, 0, 0, 1)))
+            .with(Protocol::Tcp(8889))
+            .with(Protocol::P2p(Multihash::from(peer)));
+
+        let mut transport = DummyTransport::new();
+        transport.inject_event(TransportEvent::DialFailure {
+            connection_id: ConnectionId::from(0),
+            address: addr1.clone(),
+            error: DialError::Timeout,
+        });
+        manager.register_transport(SupportedTransport::Tcp, Box::new(transport));
+        manager.add_known_address(peer, [addr1.clone(), addr2].into_iter());
+
+        manager.dial_address(addr1.clone()).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_millis(200), manager.next())
+            .await
+            .expect("dial_address must report DialFailure")
+            .unwrap();
+        assert!(matches!(
+            event,
+            TransportEvent::DialFailure { address, .. } if address == addr1
+        ));
+        assert!(manager.pending_connections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_transport_accept_releases_slot_and_resets_peer_state() {
+        struct RejectAcceptTransport(DummyTransport);
+
+        impl Stream for RejectAcceptTransport {
+            type Item = TransportEvent;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                std::pin::Pin::new(&mut self.0).poll_next(cx)
+            }
+        }
+
+        impl Transport for RejectAcceptTransport {
+            fn dial(&mut self, id: ConnectionId, addr: Multiaddr) -> crate::Result<()> {
+                self.0.dial(id, addr)
+            }
+            fn accept(&mut self, id: ConnectionId) -> crate::Result<()> {
+                Err(Error::ConnectionDoesntExist(id))
+            }
+            fn accept_pending(&mut self, id: ConnectionId) -> crate::Result<()> {
+                self.0.accept_pending(id)
+            }
+            fn reject_pending(&mut self, id: ConnectionId) -> crate::Result<()> {
+                self.0.reject_pending(id)
+            }
+            fn reject(&mut self, id: ConnectionId) -> crate::Result<()> {
+                self.0.reject(id)
+            }
+            fn open(&mut self, id: ConnectionId, addrs: Vec<Multiaddr>) -> crate::Result<()> {
+                self.0.open(id, addrs)
+            }
+            fn negotiate(&mut self, id: ConnectionId) -> crate::Result<()> {
+                self.0.negotiate(id)
+            }
+            fn cancel(&mut self, id: ConnectionId) {
+                self.0.cancel(id)
+            }
+        }
+
+        let (mut manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default().max_incoming_connections(Some(1)),
+        );
+        let peer = PeerId::random();
+        let conn_id = ConnectionId::from(1usize);
+        let mut inner = DummyTransport::new();
+        inner.inject_event(TransportEvent::PendingInboundConnection {
+            connection_id: conn_id,
+        });
+        inner.inject_event(TransportEvent::ConnectionEstablished {
+            peer,
+            endpoint: Endpoint::listener(Multiaddr::empty(), conn_id),
+        });
+        manager.register_transport(SupportedTransport::Tcp, Box::new(RejectAcceptTransport(inner)));
+
+        assert!(tokio::time::timeout(Duration::from_millis(200), manager.next()).await.is_err());
+        assert!(manager.connection_limits.on_incoming(ConnectionId::from(2usize)).is_ok());
+        assert!(matches!(
+            manager.peers.read().get(&peer).map(|c| &c.state),
+            Some(PeerState::Disconnected { dial_record: None })
+        ));
     }
 }
