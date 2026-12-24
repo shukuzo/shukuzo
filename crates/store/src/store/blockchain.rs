@@ -22,13 +22,17 @@ pub(crate) const AUX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("
 /// The width of a block hash and of a code identity, in bytes.
 pub(crate) const HASH_BYTES: usize = size_of::<H256>();
 
-/// Applies `writes` in order within `write`; `None` deletes.
+/// Applies `writes` in order within `write`; `None` deletes. The votes of concluded GRANDPA rounds
+/// are not kept: nothing reads them, and they grow without bound.
 pub(crate) fn aux<'writes, I: IntoIterator<Item = &'writes (Vec<u8>, Option<Vec<u8>>)>>(
     write: &WriteTransaction,
     writes: I,
 ) -> Result<(), StoreError> {
     let mut table = write.open_table(AUX)?;
     for (key, value) in writes {
+        if value.is_some() && key.starts_with(finality::record::GRANDPA_CONCLUDED_ROUNDS) {
+            continue;
+        }
         let _ = match value {
             Some(value) => table.insert(key.as_slice(), value.as_slice())?,
             None => table.remove(key.as_slice())?,
