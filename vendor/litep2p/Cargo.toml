@@ -23,9 +23,6 @@ description = "Peer-to-peer networking library"
 readme = "README.md"
 license = "MIT"
 
-[package.metadata.cargo-machete]
-ignored = ["serde_millis"]
-
 [features]
 websocket = ["dep:tokio-tungstenite"]
 
@@ -64,9 +61,6 @@ features = ["std"]
 
 [dependencies.libc]
 version = "0.2.158"
-
-[dependencies.mockall]
-version = "0.13.1"
 
 [dependencies.multiaddr]
 version = "0.17.0"
@@ -170,17 +164,14 @@ version = "2.5.4"
 [dependencies.x25519-dalek]
 version = "2.0.1"
 
-[dependencies.x509-parser]
-version = "0.17.0"
-
 [dependencies.yamux]
 version = "0.13.5"
 
-[dependencies.yasna]
-version = "0.5.0"
-
 [dependencies.zeroize]
 version = "1.8.1"
+
+[dev-dependencies.mockall]
+version = "0.13.1"
 
 [dev-dependencies.serde_json]
 version = "1.0.140"
@@ -191,6 +182,9 @@ features = ["env-filter"]
 
 [build-dependencies.prost-build]
 version = "0.13"
+
+[lints.rust]
+dead_code = "allow"
 
 [profile.release]
 debug = 2

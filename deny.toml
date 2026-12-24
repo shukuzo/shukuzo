@@ -133,7 +133,9 @@ license-files = [{ path = "../../../../../LICENSE", hash = 0x1ff0b2a9 }]
 multiple-versions = "deny"
 # Allowed by the workspace: { crate = "...", reason = "..." } for a version
 # that a dependency pins, and skip-tree for a dependency that pins many.
-skip = []
+skip = [
+    { reason = "Arrow is on 0.5, the curves the SDK verifies with on 0.4", crate = "num-bigint@0.4.6" },
+]
 skip-tree = [
     { reason = "the SDK revision Subtensor locks fixes every version below its service crate, the older releases it holds beside Arrow's and DataFusion's included", crate = "sc-service" },
 ]
