@@ -980,8 +980,7 @@ fn new_full(
         crate::history::protocol(&store.chain().genesis_hash(), config.chain_spec.fork_id());
     let (history_config, history_requests) = crate::history::config(history.clone(), peer_places);
     net_config.add_request_response_protocol(history_config);
-    // reason: an answer reads its file bytes from disk.
-    spawn.spawn_blocking(
+    spawn.spawn(
         "history-request-handler",
         Some("networking"),
         crate::history::serve(Arc::clone(&store), history_requests).boxed(),

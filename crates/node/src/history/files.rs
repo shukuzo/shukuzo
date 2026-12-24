@@ -3,12 +3,12 @@
 //!
 //! The providers are the reserved nodes and the peers the DHT names under history's key, looked up
 //! at start and again while a range waits for one. A range has one provider at a time and a
-//! provider sends one part at a time. A provider whose request failed waits as long as a request
-//! may take and is asked after those that did not fail, the one that failed first before the
-//! others; asked for the same range again, it goes on from the last part it sent. A provider
-//! without the whole file of a range is not asked for that range again. An answer of the wrong size
-//! and a file the cursor refuses refuse their provider for the run. Nothing about a provider
-//! outlives the run or reaches the network's reputation.
+//! provider sends one part at a time. The reserved nodes are asked first. A provider whose request
+//! failed waits as long as a request may take and is asked after those that did not fail, the one
+//! that failed first before the others; asked for the same range again, it goes on from the last
+//! part it sent. A provider without the whole file of a range is not asked for that range again. An
+//! answer of the wrong size and a file the cursor refuses refuse their provider for the run.
+//! Nothing about a provider outlives the run or reaches the network's reputation.
 
 use core::error;
 use core::time::Duration;
@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 use std::{fs, io};
 
 use futures::StreamExt as _;
@@ -27,9 +26,10 @@ use sc_network::service::traits::NetworkService;
 use sc_network::{
     DhtEvent, Event, IfDisconnected, KademliaKey, PeerId, ProtocolName, RequestFailure,
 };
+use tokio::time::Instant;
 
 use crate::cli::logging::event::Receiving;
-use crate::history::TIMEOUT;
+use crate::history;
 use crate::warp::WarpError;
 
 /// The ranges with received files: the cursor's and the two above it.
@@ -50,7 +50,9 @@ pub(crate) struct Files {
     protocol: ProtocolName,
     key: KademliaKey,
     directory: PathBuf,
+    /// The reserved nodes and the providers found.
     providers: BTreeMap<PeerId, Standing>,
+    reserved: BTreeSet<PeerId>,
     /// When the last lookup started.
     looked_up: Instant,
     ranges: BTreeMap<u32, Range>,
@@ -58,15 +60,25 @@ pub(crate) struct Files {
     events: BoxStream<'static, Event>,
 }
 
-/// What a provider can be asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a provider can be asked for, the least the first to ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Standing {
     Idle,
-    /// It was asked for a part of this range's file.
-    Sending(u32),
     /// Its last request failed then.
     Failed(Instant),
+    /// It was asked for a part of this range's file.
+    Sending(u32),
     Refused,
+}
+
+impl Standing {
+    fn ready(self) -> bool {
+        match self {
+            Self::Idle => true,
+            Self::Failed(at) => at.elapsed() >= history::TIMEOUT,
+            Self::Sending(_) | Self::Refused => false,
+        }
+    }
 }
 
 struct Range {
@@ -97,7 +109,8 @@ impl Range {
     fn clear(&mut self) -> io::Result<()> {
         match core::mem::replace(&mut self.held, Held::Nothing) {
             Held::Nothing => Ok(()),
-            Held::Parts(Fetching { path, .. }) | Held::Complete((path, _)) => fs::remove_file(path),
+            Held::Parts(fetching) => fs::remove_file(fetching.path),
+            Held::Complete((path, _)) => fs::remove_file(path),
         }
     }
 }
@@ -133,7 +146,7 @@ impl Fetching {
             }));
         };
         let length = u32::from_le_bytes(*length);
-        let count = crate::history::count(length, self.offset);
+        let count = history::count(length, self.offset);
         let part = crate::cast::widen_u32_to_usize(count);
         if bytes.len() != part {
             let expected = size_of::<u32>() + part;
@@ -182,9 +195,10 @@ impl Files {
         let mut files = Self {
             service,
             protocol: protocol.clone(),
-            key: crate::history::key(protocol),
+            key: history::key(protocol),
             directory,
-            providers: reserved.into_iter().map(|node| (node, Standing::Idle)).collect(),
+            providers: reserved.iter().map(|node| (*node, Standing::Idle)).collect(),
+            reserved: reserved.into_iter().collect(),
             looked_up: Instant::now(),
             ranges: BTreeMap::new(),
             requests: FuturesUnordered::new(),
@@ -225,15 +239,13 @@ impl Files {
                 continue;
             }
             let next = (self.providers.iter())
-                .filter(|(provider, _)| !range.lacking.contains(provider))
-                .filter_map(|(provider, standing)| match standing {
-                    Standing::Idle => Some((None, *provider)),
-                    Standing::Failed(at) if at.elapsed() >= TIMEOUT => Some((Some(*at), *provider)),
-                    Standing::Failed(_) | Standing::Sending(_) | Standing::Refused => None,
+                .filter(|(provider, standing)| {
+                    standing.ready() && !range.lacking.contains(provider)
                 })
-                .min();
+                .min_by_key(|(provider, standing)| (**standing, !self.reserved.contains(provider)))
+                .map(|(provider, _)| *provider);
             match next {
-                Some((_, provider)) => self.start(number, provider)?,
+                Some(provider) => self.start(number, &provider)?,
                 None if self.looked_up.elapsed() >= LOOKUP => self.look_up(),
                 None => {}
             }
@@ -259,13 +271,13 @@ impl Files {
     pub(crate) fn refuse(
         &mut self,
         range: u32,
-        provider: PeerId,
+        provider: &PeerId,
         reason: &(dyn error::Error + 'static),
     ) -> io::Result<()> {
         Receiving::Refused { peer: &format!("{provider}"), range, reason }.emit();
-        let _ = self.providers.insert(provider, Standing::Refused);
+        let _ = self.providers.insert(*provider, Standing::Refused);
         for followed in self.ranges.values_mut() {
-            if followed.provider() == Some(provider) {
+            if followed.provider().as_ref() == Some(provider) {
                 followed.clear()?;
             }
         }
@@ -311,7 +323,7 @@ impl Files {
         let Some(range) = self.ranges.get_mut(&number) else { return Ok(()) };
         let Held::Parts(fetching) = &mut range.held else { return Ok(()) };
         match fetching.write(&answer)? {
-            Written::Part(offset) => self.send(number, peer, offset),
+            Written::Part(offset) => self.send(number, &peer, offset),
             Written::Whole => {
                 let path = core::mem::take(&mut fetching.path);
                 range.held = Held::Complete((path, peer));
@@ -320,23 +332,28 @@ impl Files {
                 let _ = range.lacking.insert(peer);
                 range.clear()?;
             }
-            Written::Wrong(wrong) => self.refuse(number, peer, &wrong)?,
+            Written::Wrong(wrong) => self.refuse(number, &peer, &wrong)?,
         }
         Ok(())
     }
 
     /// Asks `provider` for the file of range `number`, from where its last part ended if the range
     /// has parts of it.
-    fn start(&mut self, number: u32, provider: PeerId) -> io::Result<()> {
+    fn start(&mut self, number: u32, provider: &PeerId) -> io::Result<()> {
         let range = self.ranges.get_mut(&number).expect("a fetched range is followed");
         let offset = match &range.held {
-            Held::Parts(fetching) if fetching.provider == provider => fetching.offset,
+            Held::Parts(fetching) if fetching.provider == *provider => fetching.offset,
             Held::Nothing | Held::Parts(_) | Held::Complete(_) => {
                 range.clear()?;
                 let path = self.directory.join(format!("{number}-{provider}"));
                 let file = fs::File::create_new(&path)?;
-                range.held =
-                    Held::Parts(Fetching { provider, path, file, length: None, offset: 0 });
+                range.held = Held::Parts(Fetching {
+                    provider: *provider,
+                    path,
+                    file,
+                    length: None,
+                    offset: 0,
+                });
                 0
             }
         };
@@ -344,8 +361,9 @@ impl Files {
         Ok(())
     }
 
-    /// Asks `peer` for the part of `range`'s file from `offset`, dialling a peer not connected.
-    fn send(&mut self, range: u32, peer: PeerId, offset: u32) {
+    /// Asks `provider` for the part of `range`'s file from `offset`, dialling it if not connected.
+    fn send(&mut self, range: u32, provider: &PeerId, offset: u32) {
+        let peer = *provider;
         let service = Arc::clone(&self.service);
         let protocol = self.protocol.clone();
         let payload = (range, offset).encode();

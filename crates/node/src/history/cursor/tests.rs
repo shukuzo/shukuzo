@@ -157,7 +157,7 @@ async fn complete(files: &mut Files, range: u32) {
 
 /// Starts `provider`'s fetch of file range 1 and refuses it there, as an answer of the wrong size
 /// does.
-fn refuse(files: &mut Files, provider: PeerId) {
+fn refuse(files: &mut Files, provider: &PeerId) {
     files.follow(0, 1).unwrap();
     let reason = io::Error::other("an answer of 7 bytes where 104 were due");
     files.refuse(1, provider, &reason).unwrap();
@@ -268,7 +268,7 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
     while store.import_lock().try_read().is_some() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    refuse(&mut files, provider);
+    refuse(&mut files, &provider);
     assert_eq!(files.complete(0), None);
     assert!(!path.exists());
     drop(held);
@@ -306,7 +306,7 @@ async fn a_replacement_is_read_from_the_window_it_is_handed_to() {
     };
     assert_eq!(reading(&committing), Some((0, refused)));
 
-    refuse(&mut files, refused);
+    refuse(&mut files, &refused);
     files.find(&[refused, replacement]);
     files.follow(0, 1).unwrap();
     complete(&mut files, 0).await;
@@ -339,7 +339,7 @@ async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     complete(&mut files, 0).await;
     let (committing, _) = commit(&files, committing, window(&headers, 1..=8)).await;
 
-    refuse(&mut files, refused);
+    refuse(&mut files, &refused);
     let (committing, done) = commit(&files, committing, window(&headers, 9..=16)).await;
     let Done { end: End::Committed, refused: None } = done else {
         panic!("the window commits by execution")

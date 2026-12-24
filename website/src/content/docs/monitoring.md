@@ -78,7 +78,6 @@ Logs write to standard error in UTC with an action or severity column. [Logs](/d
 | `Warning Stalled` | No head progress within the [block production deadline](/docs/log-events#stalled) |
 | `Warning Public listeners` | A listener was exposed on every interface without authentication or encryption |
 | `Warning Service disabled` | A default listener address was busy |
-| `Warning Cannot serve history` | A peer asked for a history file of 4 GiB or more |
 | `Warning Cannot raise the open file limit` | Check `LimitNOFILE` in the [service](/docs/service) unit |
 | `Warning Still waiting for the store to close` | Store still open past the 60-second task deadline |
 

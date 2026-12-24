@@ -232,8 +232,7 @@ impl Fixture {
         }
         let (blocks, file) = &ranges[2];
         let input = fs::File::open(self.source().join(file.name())).unwrap();
-        let mut received =
-            Received::open(input, file, blocks.clone(), replay.source.chain()).unwrap();
+        let mut received = Received::open(input, blocks.clone(), replay.source.chain()).unwrap();
         for number in blocks.clone().take(count) {
             let (finalized, body) = block(&replay.source, number).unwrap();
             let (main, children) = received.rows(number).unwrap();

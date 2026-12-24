@@ -405,9 +405,9 @@ pub(crate) fn config(
     (config, requests)
 }
 
-/// Answers requests until the network ends, each read off the runtime. A peer has at most one
-/// answer in flight: its next request is refused until the network reports that answer written or
-/// dropped.
+/// Answers requests until the network ends, each read off the runtime, as many at once as the queue
+/// has places. A peer has at most one answer in flight: its next request is refused until the
+/// network reports that answer written or dropped.
 pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<IncomingRequest>) {
     let mut busy = HashSet::with_hasher(BuildHasherDefault::<DefaultHasher>::new());
     let mut answering = FuturesUnordered::new();
@@ -418,7 +418,9 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
             Some(peer) = answering.next() => {
                 let _ = busy.remove(&peer);
             }
-            request = requests.recv() => {
+            request = requests.recv(),
+                if requests.capacity().is_none_or(|places| answering.len() < places) =>
+            {
                 let Ok(IncomingRequest { peer, payload, pending_response }) = request else {
                     return;
                 };
@@ -453,7 +455,7 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
                     // the wait for it.
                     pending_response.send(response).unwrap_or(());
                     if let Some(written) = written {
-                        let _ = written.await;
+                        written.await.unwrap_or(());
                     }
                     peer
                 });
@@ -467,9 +469,8 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
 /// passes the answer's `u32`, has the length 0.
 fn answer(store: &Store, range: u32, offset: u32) -> Result<Vec<u8>, StoreError> {
     let held = store.history_file(range);
-    let Some((length, file)) =
-        held.and_then(|file| Some((u32::try_from(file.file().bytes()).ok()?, file)))
-    else {
+    let length = held.as_ref().and_then(|file| u32::try_from(file.file().bytes()).ok());
+    let (Some(file), Some(length)) = (held, length) else {
         return Ok(Vec::from(0_u32.to_le_bytes()));
     };
     let part = crate::cast::widen_u32_to_usize(count(length, offset));

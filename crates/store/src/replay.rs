@@ -76,10 +76,11 @@ struct Region {
 const _: () = assert!(size_of::<Region>() == 720, "a region holds its block reader inline");
 
 impl Received {
-    /// Opens `file` as `chain`'s Changes file over `range`. Its regions' readers together hold at most [`REPLAY_BYTES`], the file's Keys dictionary counted
-    /// once: each region's reader takes what it holds at least and a share of the rest in
-    /// proportion to what a pass of all its rows holds, all bound by the descriptors before any
-    /// page is read. A region whose rows fit its share is read once.
+    /// Opens `file` as `chain`'s Changes file over `range`. Its regions' readers together hold at
+    /// most [`REPLAY_BYTES`], the file's Keys dictionary counted once: each region's reader takes
+    /// what it holds at least and a share of the rest in proportion to what a pass of all its rows
+    /// holds, all bound by the descriptors before any page is read. A region whose rows fit its
+    /// share is read once.
     pub fn open(
         file: fs::File,
         range: RangeInclusive<u32>,

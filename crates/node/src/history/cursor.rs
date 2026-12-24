@@ -286,7 +286,7 @@ fn ended(
 ) -> Result<Option<Top>, WarpError> {
     let Done { end, refused } = done;
     if let Some((range, provider, reason)) = refused {
-        files.refuse(range, provider, &reason)?;
+        files.refuse(range, &provider, &reason)?;
     }
     match end {
         End::Committed => Ok(None),

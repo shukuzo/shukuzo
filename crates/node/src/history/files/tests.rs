@@ -4,14 +4,14 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 use sc_network::{DhtEvent, Event, PeerId, ProtocolName, RequestFailure};
 use shukuzo_test_support::network::Peer;
 use sp_core::H256;
+use tokio::time::Instant;
 
-use crate::history::TIMEOUT;
-use crate::history::files::{Files, Held, LOOKUP, Part, Standing};
+use crate::history;
+use crate::history::files::{self, Files, Held, Part, Standing};
 
 /// The genesis the history protocol of the tests' peers names.
 const GENESIS: H256 = H256::zero();
@@ -47,7 +47,7 @@ impl Files {
 }
 
 fn protocol() -> ProtocolName {
-    crate::history::protocol(&GENESIS, None)
+    history::protocol(&GENESIS, None)
 }
 
 /// An answer naming a file of `length` bytes and carrying `bytes` bytes of it.
@@ -82,7 +82,7 @@ async fn a_provider_that_failed_goes_on_from_its_last_part() {
     files.follow(0, 0).unwrap();
     assert_eq!(files.sending(), 0);
 
-    let _ = files.providers.insert(provider, Standing::Failed(Instant::now() - TIMEOUT));
+    let _ = files.providers.insert(provider, Standing::Failed(Instant::now() - history::TIMEOUT));
     files.follow(0, 0).unwrap();
     assert_eq!(files.sender(0), Some(provider));
     files.answer(0, provider, part(LONG, LONG - PART));
@@ -92,31 +92,36 @@ async fn a_provider_that_failed_goes_on_from_its_last_part() {
 }
 
 /// The reserved nodes and the peers a lookup finds are asked, each for one range at a time: those
-/// that did not fail first, then the one that failed first. A range the cursor has left goes with
-/// its file.
+/// that did not fail, a reserved node first, then the one that failed first. A range the cursor has
+/// left goes with its file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_provider_that_failed_first_is_asked_after_the_others() {
+async fn a_reserved_node_is_asked_first_and_a_failed_provider_last() {
     let directory = shukuzo_test_utils::directory::scratch();
     let received = directory.path().join("received");
     let peer = shukuzo_test_support::network::polled_peer(&GENESIS);
-    let reserved = PeerId::random();
+    let mut idle = [PeerId::random(), PeerId::random()];
+    idle.sort_unstable();
+    let [found, reserved] = idle;
     let address = format!("/ip4/127.0.0.1/tcp/1/p2p/{reserved}").parse().unwrap();
     peer.network().add_reserved_peer(address).unwrap();
+    while peer.network().reserved_peers().await.unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
     let mut files =
         Files::open(Arc::clone(peer.network()), &protocol(), received.clone()).await.unwrap();
     let (first, second) = (PeerId::random(), PeerId::random());
-    files.find(&[first, second, reserved]);
-    let ago = |times| Standing::Failed(Instant::now() - TIMEOUT * times);
+    files.find(&[first, second, found]);
+    let ago = |times| Standing::Failed(Instant::now() - history::TIMEOUT * times);
     files.providers.extend([(first, ago(3)), (second, ago(2))]);
 
     files.follow(0, 9).unwrap();
-    assert_eq!([0, 1, 2].map(|range| files.sender(range)), [reserved, first, second].map(Some));
+    assert_eq!([0, 1, 2].map(|range| files.sender(range)), [reserved, found, first].map(Some));
     files.answer(0, reserved, part(100, 100));
     assert!(files.complete(0).is_some());
 
     files.follow(1, 9).unwrap();
     assert!(files.complete(0).is_none());
-    assert_eq!([1, 2, 3].map(|range| files.sender(range)), [first, second, reserved].map(Some));
+    assert_eq!([1, 2, 3].map(|range| files.sender(range)), [found, first, reserved].map(Some));
     assert_eq!(fs::read_dir(&received).unwrap().count(), 3);
 }
 
@@ -162,7 +167,7 @@ async fn a_range_without_a_provider_is_looked_up() {
     let opened = files.looked_up;
     files.follow(0, 2).unwrap();
     assert_eq!(files.looked_up, opened);
-    files.looked_up = opened - LOOKUP;
+    files.looked_up = opened - files::LOOKUP;
     files.follow(0, 2).unwrap();
     assert!(files.looked_up > opened);
 }

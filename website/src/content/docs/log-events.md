@@ -51,7 +51,6 @@ Under `--sealing`, `Starting` prints `as an authority, sealing <value>`. `Compil
 |---|---|
 | `Service disabled` | The named default [port](/docs/ports) is busy. The line gives the flag to move it |
 | `Public listeners` | Lists all exposed listeners. Put them behind an authenticating TLS proxy ([Ports](/docs/ports)) |
-| `Cannot serve history` | A requested file of 4 GiB or more exceeds the protocol's length limit. The node reports this once per run |
 | `Cannot raise the open file limit` | Check `LimitNOFILE` in the [service](/docs/service) unit |
 
 ## Reaching the head
