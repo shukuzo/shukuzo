@@ -269,15 +269,20 @@ impl GetProvidersContext {
 
     /// Check if the query cannot make any progress.
     ///
-    /// Returns true when there are no candidates to query and no pending response of a peer closer
-    /// than the furthest of the closest that answered.
+    /// Returns true when there are no candidates to query and no awaited response.
     fn is_done(&self) -> bool {
-        self.candidates.is_empty()
-            && self.furthest().map_or(self.pending.is_empty(), |furthest| {
-                self.pending
-                    .values()
-                    .all(|peer| self.config.target.distance(&peer.key) > furthest)
+        self.candidates.is_empty() && self.awaited() == 0
+    }
+
+    /// The pending responses of peers closer than the furthest of the closest that answered.
+    fn awaited(&self) -> usize {
+        let furthest = self.furthest();
+        self.pending
+            .values()
+            .filter(|peer| {
+                furthest.map_or(true, |furthest| self.config.target.distance(&peer.key) < furthest)
             })
+            .count()
     }
 
     /// Get next action for a `GET_PROVIDERS` query.
@@ -294,7 +299,7 @@ impl GetProvidersContext {
                     query: self.config.query,
                 })
             }
-        } else if self.pending.len() == self.config.parallelism_factor {
+        } else if self.awaited() == self.config.parallelism_factor {
             // At this point, we either have pending responses or candidates to query; and we need
             // more records. Ensure we do not exceed the parallelism factor.
             None
