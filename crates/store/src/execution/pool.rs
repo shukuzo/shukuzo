@@ -29,62 +29,15 @@ use crate::{Store, StoreError};
 // trie's root, then its key in that trie.
 const MAIN: TableDefinition<'static, &'static [u8], crate::state::MerkleBytes> =
     TableDefinition::new("main");
-const CHILDREN: TableDefinition<'static, ChildKey<'static>, crate::state::MerkleBytes> =
-    TableDefinition::new("children");
-
-/// A child row's key: its trie's root, then its key in that trie. Stored in the layout of the
-/// tuple of its fields in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChildKey<'key> {
-    root: [u8; H256::len_bytes()],
-    key: &'key [u8],
-}
-
-impl redb::Value for ChildKey<'_> {
-    type SelfType<'key>
-        = ChildKey<'key>
-    where
-        Self: 'key;
-    type AsBytes<'child>
-        = Vec<u8>
-    where
-        Self: 'child;
-
-    fn fixed_width() -> Option<usize> {
-        <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::fixed_width()
-    }
-
-    fn from_bytes<'key>(data: &'key [u8]) -> ChildKey<'key>
-    where
-        Self: 'key,
-    {
-        let (root, key) =
-            <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::from_bytes(data);
-        ChildKey { root, key }
-    }
-
-    fn as_bytes<'value, 'key: 'value>(value: &'value ChildKey<'key>) -> Vec<u8>
-    where
-        Self: 'key,
-    {
-        <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::as_bytes(&(
-            value.root, value.key,
-        ))
-    }
-
-    fn type_name() -> redb::TypeName {
-        <([u8; H256::len_bytes()], &'static [u8]) as redb::Value>::type_name()
-    }
-}
-
-impl redb::Key for ChildKey<'_> {
-    fn compare(data1: &[u8], data2: &[u8]) -> Ordering {
-        <([u8; H256::len_bytes()], &'static [u8]) as redb::Key>::compare(data1, data2)
-    }
-}
+const CHILDREN: TableDefinition<
+    'static,
+    ([u8; H256::len_bytes()], &'static [u8]),
+    crate::state::MerkleBytes,
+> = TableDefinition::new("children");
 
 type MainTable = redb::ReadOnlyTable<&'static [u8], crate::state::MerkleBytes>;
-type ChildTable = redb::ReadOnlyTable<ChildKey<'static>, crate::state::MerkleBytes>;
+type ChildTable =
+    redb::ReadOnlyTable<([u8; H256::len_bytes()], &'static [u8]), crate::state::MerkleBytes>;
 type Stream = Box<dyn Iterator<Item = Result<StoredRow, StoreError>>>;
 
 /// One verified response's rows: main rows, then each child trie's rows under its root.
@@ -135,9 +88,7 @@ impl Response {
         storage: &S,
         root: &H256,
     ) -> Result<Self, StoreError> {
-        let main: Result<Vec<StoredRow>, StoreError> =
-            testing::rows_in(storage, None, root)?.collect();
-        let main = main?;
+        let main = testing::rows_in(storage, None, root)?;
         let mut children = Vec::new();
         for row in &main {
             if let Some(storage_key) =
@@ -145,9 +96,7 @@ impl Response {
             {
                 let child_trie_root = crate::execution::trie::child_root(&row.value.bytes)?;
                 let child = ChildInfo::new_default(storage_key);
-                let rows: Result<Vec<StoredRow>, StoreError> =
-                    testing::rows_in(storage, Some(child), &child_trie_root)?.collect();
-                let rows = rows?;
+                let rows = testing::rows_in(storage, Some(&child), &child_trie_root)?;
                 children.push((child_trie_root, rows));
             }
         }
@@ -261,7 +210,7 @@ impl Pool {
             let mut children = write.open_table(CHILDREN)?;
             for (root, rows) in &response.children {
                 for row in rows {
-                    let key = ChildKey { root: root.0, key: row.key.as_slice() };
+                    let key = (root.0, row.key.as_slice());
                     let _ = children.insert(key, row.value.as_slice())?;
                 }
             }
@@ -323,19 +272,19 @@ fn child_rows(
 ) -> Result<Stream, StoreError> {
     let root = *child;
     let lower = match *start {
-        Bound::Included(key) => Bound::Included(ChildKey { root, key }),
-        Bound::Excluded(key) => Bound::Excluded(ChildKey { root, key }),
-        Bound::Unbounded => Bound::Included(ChildKey { root, key: &[] }),
+        Bound::Included(key) => Bound::Included((root, key)),
+        Bound::Excluded(key) => Bound::Excluded((root, key)),
+        Bound::Unbounded => Bound::Included((root, &[][..])),
     };
-    let range = table.range::<ChildKey<'_>>((lower, Bound::Unbounded))?;
+    let range = table.range::<([u8; H256::len_bytes()], &[u8])>((lower, Bound::Unbounded))?;
     Ok(Box::new(
-        range
-            .take_while(move |entry| !matches!(entry, Ok((key, _)) if key.value().root != root))
-            .map(|entry| {
+        range.take_while(move |entry| !matches!(entry, Ok((key, _)) if key.value().0 != root)).map(
+            |entry| {
                 entry
-                    .map(|(key, value)| row(key.value().key, &value.value()))
+                    .map(|(key, value)| row(key.value().1, &value.value()))
                     .map_err(StoreError::from)
-            }),
+            },
+        ),
     ))
 }
 
@@ -379,7 +328,7 @@ impl Completed {
             None => self.main.get(key)?.map(|value| Vec::from(value.value().bytes)),
             Some(child) => self
                 .children
-                .get(ChildKey { root: self.root_of(child)?, key })?
+                .get((self.root_of(child)?, key))?
                 .map(|value| Vec::from(value.value().bytes)),
         })
     }
@@ -404,10 +353,7 @@ impl Completed {
     ) -> Result<H256, StoreError> {
         let mut delta: Vec<_> = delta.collect();
         crate::unfinalized::normalize(&mut delta, core::mem::swap);
-        let threshold = version
-            .state_value_threshold()
-            .map(|threshold| usize::try_from(threshold).expect("a state threshold fits in usize"));
-        let changes = delta.into_iter().map(|(key, value)| changed(threshold, key, value));
+        let changes = delta.into_iter().map(|(key, value)| changed(version, key, value));
         let mut rows = self.trie(child, &Bound::Unbounded)?.peekable();
         let mut changes = changes.peekable();
         let merged = core::iter::from_fn(move || {
@@ -444,10 +390,10 @@ struct Changed {
     value: Option<StorageBytes<Vec<u8>>>,
 }
 
-/// The change of `key` to `value`; values at least `threshold` long are hashed.
-fn changed(threshold: Option<usize>, key: &[u8], value: Option<&[u8]>) -> Changed {
+/// The change of `key` to `value`, hashed according to `version`.
+fn changed(version: StateVersion, key: &[u8], value: Option<&[u8]>) -> Changed {
     let value = value.map(|value| StorageBytes {
-        hashed: threshold.is_some_and(|threshold| value.len() >= threshold),
+        hashed: crate::state::hashed(version, value.len()),
         bytes: Vec::from(value),
     });
     Changed { key: Vec::from(key), value }

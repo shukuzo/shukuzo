@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+use redb::{ReadableDatabase as _, ReadableTable as _};
 
 use crate::StoreError;
 use crate::execution::requests::{self, RequestKey, Requests};
@@ -18,24 +18,29 @@ type RawKey = (&'static [u8], &'static [u8], &'static [u8]);
 const COUNTS: redb::TableDefinition<'_, RawKey, (u32, u8)> =
     redb::TableDefinition::new("state_requests");
 
-/// A cancelled send stays spent after the database closes, while a different cursor proceeds.
+/// A cancelled send stays spent after the database closes, while another cursor or peer proceeds.
 #[test]
 fn restart_never_reserves_a_third_identical_state_request() {
     let (_directory, store) = crate::store::tests::history::starting();
     let peer = b"peer";
     let block = store.chain().genesis_hash().0;
+    let cursors = [vec![], vec![b"next".to_vec()], vec![b"third".to_vec()]];
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    assert!(requests.reserve(peer, 0, &block, &[]).unwrap());
+    assert!(requests.reserve(peer, 0, &block, &cursors[0]).unwrap());
+    assert!(requests.reserve(peer, 0, &block, &cursors[2]).unwrap());
     drop(requests);
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    assert_eq!(requests.count(peer, &block, &[]).unwrap(), 1);
-    assert!(requests.reserve(peer, 0, &block, &[]).unwrap());
-    assert!(!requests.reserve(peer, 0, &block, &[]).unwrap());
-    assert!(requests.reserve(peer, 0, &block, &[b"next".to_vec()]).unwrap());
+    assert_eq!(requests.count(peer, &block, &cursors[0]).unwrap(), 1);
+    assert!(requests.reserve(peer, 0, &block, &cursors[0]).unwrap());
+    assert!(!requests.reserve(peer, 0, &block, &cursors[0]).unwrap());
+    assert!(requests.reserve(peer, 0, &block, &cursors[1]).unwrap());
+    assert!(requests.reserve(peer, 0, &block, &cursors[2]).unwrap());
     drop(requests);
     let requests = Requests::open(store, 1 << 20).unwrap();
-    assert_eq!(requests.count(peer, &block, &[]).unwrap(), 2);
-    assert!(!requests.reserve(peer, 0, &block, &[]).unwrap());
+    assert_eq!(requests.count(peer, &block, &cursors[0]).unwrap(), 2);
+    assert_eq!(requests.count(peer, &block, &cursors[2]).unwrap(), 2);
+    assert!(!requests.reserve(peer, 0, &block, &cursors[0]).unwrap());
+    assert!(requests.reserve(b"another", 0, &block, &cursors[0]).unwrap());
 }
 
 #[test]
@@ -97,7 +102,7 @@ fn stalled_progress_bounds_new_request_identities() {
     let reserve = |requests: &Requests, identity: u64, at| {
         let encoded = identity.to_be_bytes();
         let key = RequestKey { protocol: requests::BLOCK, peer: b"peer", request: &encoded };
-        requests.reserve_with_capacity(&key, at, CAPACITY).unwrap()
+        requests.reserve_key(&key, at, CAPACITY).unwrap()
     };
     for number in 0..CAPACITY {
         assert!(reserve(&requests, number, 0));
@@ -134,9 +139,11 @@ fn block_reservations_survive_lost_responses_and_restart() {
 fn block_retirement_is_one_commit_and_preserves_failed_checks() {
     let (_directory, store) = crate::store::tests::history::starting();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    let begin = sp_core::H256::repeat_byte(7);
-    for peer in [b"first".as_slice(), b"second".as_slice()] {
-        assert!(requests.reserve(peer, 0, begin.as_bytes(), &[]).unwrap());
+    let zero = [0_u8; 32];
+    let mut next_prefix = [0_u8; 32];
+    next_prefix[1] = 1;
+    for (peer, block) in [(b"first".as_slice(), zero), (b"second".as_slice(), next_prefix)] {
+        assert!(requests.reserve(peer, 0, &block, &[]).unwrap());
     }
     let io = store.core().writes.database("state_requests");
     for batch in 0_u32..3 {
@@ -184,27 +191,45 @@ fn block_retirement_is_one_commit_and_preserves_failed_checks() {
 }
 
 #[test]
-fn all_cursors_survive_restart() {
+fn empty_and_incompatible_request_ledgers_are_refused() {
     let (_directory, store) = crate::store::tests::history::starting();
-    let block = store.chain().genesis_hash();
-    let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    let cursors = (0_u32..128).map(|key| vec![key.to_be_bytes().to_vec()]).collect::<Vec<_>>();
-    for cursor in &cursors {
-        assert!(requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
-        assert!(requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
-    }
-    assert_eq!(
-        requests.db.begin_read().unwrap().open_table(requests::REQUESTS).unwrap().len().unwrap(),
-        cursors.len() as u64
-    );
-    drop(requests);
+    let dir = store.core().shared.directory.join("executions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("requests.redb");
+    std::fs::write(&path, []).unwrap();
+    let error = crate::execution::admit_directory(
+        &store.core().shared.directory,
+        crate::store::admission::Roots::Opening,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::ExecutionEntry { cause, .. } if matches!(*cause, StoreError::DatabaseEmpty)
+    ));
+    assert!(matches!(Requests::open(Arc::clone(&store), 1 << 20), Err(StoreError::DatabaseEmpty)));
+    std::fs::remove_file(&path).unwrap();
 
-    let requests = Requests::open(store, 1 << 20).unwrap();
-    for cursor in &cursors {
-        assert_eq!(requests.count(b"peer", block.as_bytes(), cursor).unwrap(), 2);
-        assert!(!requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
+    for found in [None, Some(0_u32)] {
+        let db = redb::Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        if let Some(version) = found {
+            let table = redb::TableDefinition::<(), u32>::new("version");
+            let _ = write.open_table(table).unwrap().insert((), version).unwrap();
+        }
+        let _ = write.open_table(requests::REQUESTS).unwrap();
+        write.commit().unwrap();
+        drop(db);
+        let error = Requests::open(Arc::clone(&store), 1 << 20).unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::UnsupportedArtifactVersion {
+                artifact: crate::VersionedArtifact::RequestLedger,
+                found: actual,
+                expected: 1,
+            } if actual == found
+        ));
+        std::fs::remove_file(&path).unwrap();
     }
-    assert!(requests.reserve(b"another", 0, block.as_bytes(), &cursors[0]).unwrap());
 }
 
 #[test]

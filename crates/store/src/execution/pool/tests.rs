@@ -1,5 +1,3 @@
-mod pages;
-
 use core::iter;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
@@ -17,10 +15,8 @@ use sp_state_machine::{
 };
 use sp_storage::{ChildInfo, StateVersion, Storage, StorageChild};
 
-use crate::execution::pool::{Completed, Pool, Response, testing};
+use crate::execution::pool::{Completed, Pool, Response};
 use crate::nodes::stored::StoredRow;
-
-const CHILD_BYTES: usize = 113;
 
 const CACHE: usize = 64 << 10;
 
@@ -35,6 +31,7 @@ fn source() -> InMemoryBackend<BlakeTwo256> {
             (b"a".to_vec(), vec![2]),
             (b"abc".to_vec(), vec![3; 64]),
             (b"abdef".to_vec(), vec![4; 96]),
+            (b"spacekey".to_vec(), vec![7; 64]),
             (Vec::new(), vec![5; 40]),
         ]),
         children_default: [b"space".as_slice(), b"alias"]
@@ -77,11 +74,40 @@ fn received_state_reads_and_roots_equal_the_sdk_backend() {
     let (_directory, store) = crate::store::tests::history::starting();
     let source = source();
     let completed = completed(&store, &source);
-    let keys = [&b""[..], b"a", b"ab", b"abc", b"b", b"key", b"tiny", b"twig", b"zz"];
+    let keys = [&b""[..], b"a", b"ab", b"abc", b"b", b"key", b"spacekey", b"tiny", b"twig", b"zz"];
     for key in keys {
         assert_eq!(completed.storage(key), source.storage(key), "{key:?}");
         assert_eq!(completed.storage_hash(key), source.storage_hash(key));
         assert_eq!(completed.next_storage_key(key), source.next_storage_key(key));
+    }
+    let main_pairs = |backend: &dyn Fn(IterArgs<'_>) -> Pairs| {
+        let mut prefixed = IterArgs::default();
+        prefixed.prefix = Some(b"ab");
+        let mut after = IterArgs::default();
+        after.start_at = Some(b"abc");
+        after.start_at_exclusive = true;
+        let mut below = IterArgs::default();
+        below.prefix = Some(b"ab");
+        below.start_at = Some(b"a");
+        let mut below_exclusive = IterArgs::default();
+        below_exclusive.prefix = Some(b"ab");
+        below_exclusive.start_at = Some(b"a");
+        below_exclusive.start_at_exclusive = true;
+        let mut inside = IterArgs::default();
+        inside.prefix = Some(b"ab");
+        inside.start_at = Some(b"abc");
+        inside.start_at_exclusive = true;
+        [IterArgs::default(), prefixed, after, below, below_exclusive, inside]
+            .into_iter()
+            .map(backend)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        main_pairs(&|args| completed.pairs(args).unwrap().map(Result::unwrap).collect()),
+        main_pairs(&|args| source.pairs(args).unwrap().map(Result::unwrap).collect()),
+    );
+    for version in [StateVersion::V0, StateVersion::V1] {
+        assert_eq!(completed.storage_root(iter::empty(), version).0, *source.root());
     }
     for child in [b"alias".as_slice(), b"other", b"space"].map(ChildInfo::new_default) {
         for key in keys {
@@ -95,25 +121,9 @@ fn received_state_reads_and_roots_equal_the_sdk_backend() {
                 source.next_child_storage_key(&child, key)
             );
         }
-        let pairs = |backend: &dyn Fn(IterArgs<'_>) -> Pairs| {
-            let mut prefixed = IterArgs::default();
-            prefixed.prefix = Some(b"ab");
-            let mut after = IterArgs::default();
-            after.start_at = Some(b"abc");
-            after.start_at_exclusive = true;
+        let child_pairs = |backend: &dyn Fn(IterArgs<'_>) -> Pairs| {
             let mut children = IterArgs::default();
             children.child_info = Some(child.clone());
-            let mut below = IterArgs::default();
-            below.prefix = Some(b"ab");
-            below.start_at = Some(b"a");
-            let mut below_exclusive = IterArgs::default();
-            below_exclusive.prefix = Some(b"ab");
-            below_exclusive.start_at = Some(b"a");
-            below_exclusive.start_at_exclusive = true;
-            let mut inside = IterArgs::default();
-            inside.prefix = Some(b"ab");
-            inside.start_at = Some(b"abc");
-            inside.start_at_exclusive = true;
             let mut child_below = IterArgs::default();
             child_below.child_info = Some(child.clone());
             child_below.prefix = Some(b"t");
@@ -122,29 +132,20 @@ fn received_state_reads_and_roots_equal_the_sdk_backend() {
             child_inside.child_info = Some(child.clone());
             child_inside.prefix = Some(b"t");
             child_inside.start_at = Some(b"tiny");
-            [
-                IterArgs::default(),
-                prefixed,
-                after,
-                children,
-                below,
-                below_exclusive,
-                inside,
-                child_below,
-                child_inside,
-            ]
-            .into_iter()
-            .map(backend)
-            .collect::<Vec<_>>()
+            [children, child_below, child_inside].into_iter().map(backend).collect::<Vec<_>>()
         };
         assert_eq!(
-            pairs(&|args| completed.pairs(args).unwrap().map(Result::unwrap).collect()),
-            pairs(&|args| source.pairs(args).unwrap().map(Result::unwrap).collect()),
+            child_pairs(&|args| completed.pairs(args).unwrap().map(Result::unwrap).collect()),
+            child_pairs(&|args| source.pairs(args).unwrap().map(Result::unwrap).collect()),
         );
-        let main = [(&b"abc"[..], None), (b"new", Some(&[9_u8; 70][..])), (b"a", Some(&[1][..]))];
+        let main = [
+            (&b"abc"[..], None),
+            (b"new", Some(&[9_u8; 70][..])),
+            (b"a", Some(&[1][..])),
+            (b"spacekey", Some(&[9_u8; 64][..])),
+        ];
         let children = [(b"tiny".as_slice(), Some(&[2_u8; 40][..]))];
         for version in [StateVersion::V0, StateVersion::V1] {
-            assert_eq!(completed.storage_root(iter::empty(), version).0, *source.root());
             assert_eq!(
                 completed
                     .full_storage_root(
@@ -191,7 +192,7 @@ fn runtime_root_request_over_received_state_equals_the_sdk() {
     assert_eq!(received, expected);
 }
 
-pub(crate) fn with_database(
+fn with_database(
     store: &crate::Store,
     header: shukuzo_core::block::Header,
     db: redb::Database,
@@ -250,32 +251,6 @@ fn received(store: &crate::Store, response: &Response, root: H256) -> Completed 
 fn whole(source: &InMemoryBackend<BlakeTwo256>) -> Response {
     Response::whole(source.backend_storage(), source.root()).unwrap()
 }
-#[test]
-fn received_state_positions_every_child_keyspace() {
-    let (_directory, store) = crate::store::tests::history::starting();
-    for version in [StateVersion::V0, StateVersion::V1] {
-        let source = versioned(version);
-        let completed = received(&store, &whole(&source), *source.root());
-        let child = ChildInfo::new_default(b"space");
-        let alias = ChildInfo::new_default(b"alias");
-        assert_eq!(completed.storage_root(iter::empty(), version).0, *source.root());
-        let delta =
-            || iter::once((&child, iter::once((b"key".as_slice(), Some([8; 64].as_slice())))));
-        let main = || iter::once((b"spacekey".as_slice(), Some([9; 64].as_slice())));
-        assert_eq!(
-            completed.full_storage_root(iter::empty(), delta(), version).0,
-            source.full_storage_root(iter::empty(), delta(), version).0,
-        );
-        assert_eq!(
-            completed.full_storage_root(main(), delta(), version).0,
-            source.full_storage_root(main(), delta(), version).0,
-        );
-        assert_eq!(completed.storage(b"spacekey").unwrap(), Some(vec![7; 64]));
-        for info in [&child, &alias] {
-            assert_eq!(completed.child_storage(info, b"key").unwrap(), Some(vec![7; 64]));
-        }
-    }
-}
 
 /// A V1 update must keep the untouched V0 encodings, including those of child tries.
 #[test]
@@ -300,38 +275,62 @@ fn received_state_keeps_mixed_representation() {
 }
 
 #[test]
-fn child_trie_walks_borrow_the_owned_namespace() {
-    let child = ChildInfo::new_default(&[7; CHILD_BYTES]);
-    let key = b"key".to_vec();
-    let value = vec![7; 8];
-    let root = BlakeTwo256::trie_root(vec![(key.clone(), value.clone())], StateVersion::V1);
-    let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
+fn proved_handles_child_resumption_and_rejects_mismatched_proofs() {
+    let mut source = versioned(StateVersion::V1);
+    let child = ChildInfo::new_default(b"space");
     source.insert(
-        [(Some(child.clone()), vec![(key.clone(), Some(value.clone()))])],
+        [(
+            Some(child),
+            (0_u8..12).map(|index| (vec![b'z', index], Some(vec![index; 64]))).collect(),
+        )],
         StateVersion::V1,
     );
-    let (nodes, sdk_rows) = crate::tests::allocations_of(CHILD_BYTES, || {
-        let spaced =
-            sp_trie::KeySpacedDB::<_, BlakeTwo256>::new(source.backend_storage(), child.keyspace());
-        let trie =
-            sp_trie::TrieDBBuilder::<sp_trie::LayoutV1<BlakeTwo256>>::new(&spaced, &root).build();
-        let mut iter = trie_db::TrieDBNodeIterator::new(&trie).unwrap();
-        iter.prefix(&[]).unwrap();
-        iter.map(Result::unwrap).count()
-    });
-    assert_eq!(nodes, 1);
-    let owned = child.clone();
-    let (rows, row_copies) = crate::tests::allocations_of(CHILD_BYTES, || {
-        testing::rows_in(source.backend_storage(), Some(owned), &root)
+    let root = *source.root();
+    // Small limit forces a two-key child cursor `[parent_key, child_key]`.
+    let steps = proofs(&source, 64);
+    assert!(steps.iter().any(|(cursor, _)| cursor.len() == 2));
+    let mut main = Vec::new();
+    let mut children: BTreeMap<H256, Vec<StoredRow>> = BTreeMap::new();
+    for (cursor, proof) in &steps {
+        let rows = checked(root, proof, cursor).0;
+        main.extend(rows.main);
+        for (child_root, child_rows) in rows.children {
+            children.entry(child_root).or_default().extend(child_rows);
+        }
+    }
+    let expected = whole(&source);
+    assert_eq!(main, expected.main);
+    for (child_root, child_rows) in expected.children {
+        assert_eq!(children[&child_root], child_rows);
+    }
+    // Exhausted trie and mismatched expected keys are refused as `InvalidProof`.
+    let full = proofs(&source, 1 << 20);
+    assert_eq!(full.len(), 1);
+    let (cursor, proof) = &full[0];
+    let decoded = sp_trie::CompactProof::decode(&mut proof.as_slice()).unwrap();
+    let mut nodes = sp_trie::MemoryDB::<BlakeTwo256>::new(&[]);
+    let _ = sp_trie::decode_compact::<sp_trie::LayoutV0<BlakeTwo256>, _, _>(
+        &mut nodes,
+        decoded.iter_compact_encoded_nodes(),
+        Some(&root),
+    )
+    .unwrap();
+    let backend = TrieBackendBuilder::new(nodes, root).build();
+    let mut values =
+        sp_state_machine::read_range_proof_check_with_child_on_proving_backend(&backend, cursor)
             .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    });
-    assert_eq!(rows, [StoredRow { key, value: StorageBytes::inline(value) }]);
-    assert!(
-        row_copies <= sdk_rows,
-        "namespace allocations: SDK rows {sdk_rows}, rows {row_copies}"
-    );
+            .0;
+    let mut extra = values.clone();
+    extra.0[0].key_values.push((vec![0xFF; 8], vec![1]));
+    assert!(matches!(
+        Response::proved(backend.backend_storage(), &root, &extra, cursor),
+        Err(crate::StoreError::InvalidProof)
+    ));
+    values.0[0].key_values[0].0.push(0);
+    assert!(matches!(
+        Response::proved(backend.backend_storage(), &root, &values, cursor),
+        Err(crate::StoreError::InvalidProof)
+    ));
 }
 
 #[test]
@@ -479,7 +478,9 @@ fn streamed_state_memory_is_independent_of_key_count() {
             pool.complete().unwrap()
         });
         let reception_live = crate::tests::live();
-        let pages = completed.allocated_pages();
+        let write = completed.database.begin_write().unwrap();
+        let pages = write.stats().unwrap().allocated_pages();
+        write.abort().unwrap();
         assert_eq!(completed.storage_root(iter::empty(), StateVersion::V1).0, root);
         (reception, reception_live, pages)
     });

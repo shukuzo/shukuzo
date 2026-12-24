@@ -101,6 +101,8 @@ macro_rules! tuple_values {
     };
 }
 
+pub(crate) use tuple_values;
+
 tuple_values!(
     Key as Key: (u32, [u8; HASH_BYTES]) => 'data, Key(number, hash);
     Row<'static> as Row<'data>: (&'static [u8], Option<bool>, Option<&'static [u8]>, u32) =>

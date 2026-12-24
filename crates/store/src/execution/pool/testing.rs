@@ -13,65 +13,33 @@ use crate::execution::trie;
 use crate::nodes::stored::StoredRow;
 
 /// Rows of the trie at `trie_root` in key order, read from `storage` without positioning.
-pub(crate) fn rows_in<'input, S: TrieBackendStorage<BlakeTwo256>>(
-    storage: &'input S,
-    child: Option<ChildInfo>,
+pub(crate) fn rows_in<S: TrieBackendStorage<BlakeTwo256>>(
+    storage: &S,
+    child: Option<&ChildInfo>,
     trie_root: &H256,
-) -> Result<impl Iterator<Item = Result<StoredRow, StoreError>> + use<'input, S>, StoreError> {
-    let root = *trie_root;
+) -> Result<Vec<StoredRow>, StoreError> {
     let mut db = crate::nodes::delta::Delta::prefixed(move |hash: &H256, position: Prefix<'_>| {
         let Ok(found) = storage.get(hash, position) else {
             return Err(StoreError::ReadState);
         };
         Ok(found)
     });
-    let raw = {
-        let space = match &child {
-            Some(child) => child.keyspace(),
-            None => &[],
-        };
+    let space = child.map_or(&[][..], ChildInfo::keyspace);
+    let result = (|| {
         let source: &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> = &db;
         let spaced = KeySpacedDB::<_, BlakeTwo256>::new(&source, space);
-        let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&spaced, &root).build();
+        let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&spaced, trie_root).build();
         let iter = TrieDBNodeIterator::new(&trie).map_err(merkle::MerkleError::from)?;
-        iter.into_raw()
-    };
-    let mut raw = Some(raw);
-    Ok(core::iter::from_fn(move || {
-        // Bound: each step consumes one trie node or ends the walk.
-        loop {
-            let result = {
-                let space = match &child {
-                    Some(child) => child.keyspace(),
-                    None => &[],
-                };
-                let source: &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> = &db;
-                let spaced = KeySpacedDB::<_, BlakeTwo256>::new(&source, space);
-                let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&spaced, &root).build();
-                let mut iter = TrieDBNodeIterator::from_raw(&trie, raw.take()?);
-                let item = iter.next();
-                raw = Some(iter.into_raw());
-                item.map(|item| match item.map_err(merkle::MerkleError::from) {
-                    Ok((path, _, node)) => row(node.node(), path, &spaced),
-                    Err(error) => Err(StoreError::from(error)),
-                })
-            };
-            match result {
-                Some(result) => match db.finish(result) {
-                    Ok(Some(row)) => return Some(Ok(row)),
-                    Ok(None) => {}
-                    Err(error) => {
-                        raw = None;
-                        return Some(Err(error));
-                    }
-                },
-                None => {
-                    raw = None;
-                    return None;
-                }
+        let mut rows = Vec::new();
+        for item in iter {
+            let (path, _, node) = item.map_err(merkle::MerkleError::from)?;
+            if let Some(row) = row(node.node(), path, &spaced)? {
+                rows.push(row);
             }
         }
-    }))
+        Ok(rows)
+    })();
+    db.finish(result)
 }
 
 /// The row a trie node holds, if it holds a value.

@@ -29,43 +29,12 @@ struct RequestKey<'key> {
     request: &'key [u8],
 }
 
-impl redb::Value for RequestKey<'_> {
-    type SelfType<'key>
-        = RequestKey<'key>
-    where
-        Self: 'key;
-    type AsBytes<'request>
-        = Vec<u8>
-    where
-        Self: 'request;
+crate::block::tuple_values!(
+    RequestKey<'static> as RequestKey<'key>: (&'static [u8], &'static [u8], &'static [u8]) =>
+        'key, RequestKey(protocol, peer, request);
+);
 
-    fn fixed_width() -> Option<usize> {
-        <(&'static [u8], &'static [u8], &'static [u8]) as redb::Value>::fixed_width()
-    }
-
-    fn from_bytes<'key>(data: &'key [u8]) -> RequestKey<'key>
-    where
-        Self: 'key,
-    {
-        let (protocol, peer, request) =
-            <(&'static [u8], &'static [u8], &'static [u8]) as redb::Value>::from_bytes(data);
-        RequestKey { protocol, peer, request }
-    }
-
-    fn as_bytes<'value, 'key: 'value>(value: &'value RequestKey<'key>) -> Vec<u8>
-    where
-        Self: 'key,
-    {
-        let stored = (value.protocol, value.peer, value.request);
-        <(&'static [u8], &'static [u8], &'static [u8]) as redb::Value>::as_bytes(&stored)
-    }
-
-    fn type_name() -> redb::TypeName {
-        <(&'static [u8], &'static [u8], &'static [u8]) as redb::Value>::type_name()
-    }
-}
-
-impl redb::Key for RequestKey<'_> {
+impl redb::Key for RequestKey<'static> {
     fn compare(data1: &[u8], data2: &[u8]) -> core::cmp::Ordering {
         <(&'static [u8], &'static [u8], &'static [u8]) as redb::Key>::compare(data1, data2)
     }
@@ -193,7 +162,8 @@ impl Requests {
         start: &[Vec<u8>],
     ) -> Result<bool, StoreError> {
         let cursor = start.encode();
-        self.reserve_key(&RequestKey { protocol: block, peer, request: &cursor }, number)
+        let key = RequestKey { protocol: block, peer, request: &cursor };
+        self.reserve_key(&key, number, MAX_LIVE_REQUEST_IDENTITIES)
     }
 
     /// Reserves a block request before transmission, including body and justification downloads.
@@ -205,7 +175,8 @@ impl Requests {
         number: u32,
         request: &[u8],
     ) -> Result<bool, StoreError> {
-        self.reserve_key(&RequestKey { protocol: BLOCK, peer, request }, number)
+        let key = RequestKey { protocol: BLOCK, peer, request };
+        self.reserve_key(&key, number, MAX_LIVE_REQUEST_IDENTITIES)
     }
 
     /// Retires block identities their owner proves unreachable after durable progress, handing
@@ -250,11 +221,7 @@ impl Requests {
         crate::sync::commit(write, &self.writes)
     }
 
-    fn reserve_key(&self, key: &RequestKey<'_>, number: u32) -> Result<bool, StoreError> {
-        self.reserve_with_capacity(key, number, MAX_LIVE_REQUEST_IDENTITIES)
-    }
-
-    fn reserve_with_capacity(
+    fn reserve_key(
         &self,
         key: &RequestKey<'_>,
         number: u32,
