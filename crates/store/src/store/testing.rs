@@ -112,7 +112,6 @@ pub fn record_ancestry(
 /// Whether a block file holds the authenticated headers of `blocks`. Once the range lies
 /// behind local closing, its raw bodies close without state files and its settled rows retire.
 pub fn close_gap_blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bool, StoreError> {
-    let _backfill_guard = store.timer(|metrics| &metrics.backfill);
     let closing = store.closing.lock();
     if !close::gap::blocks(store, blocks.clone())? {
         return Ok(false);

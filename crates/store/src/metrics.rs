@@ -240,7 +240,7 @@ impl Metrics {
             )?,
             backfill: unregistered(
                 "shukuzo_backfill_range_seconds",
-                "Time of each backfilled file range's closing",
+                "Time of writing each backfilled file range",
             )?,
             gap: unregistered(
                 "shukuzo_gap_batch_seconds",

@@ -866,6 +866,7 @@ impl Store {
         for group in ordered.chunk_by(|left, right| {
             left.header.number / blocks_per_file == right.header.number / blocks_per_file
         }) {
+            let _range_guard = self.timer(|metrics| &metrics.backfill);
             // reason: chunk_by emits only nonempty slices.
             let first =
                 group.first().expect("chunk_by yields nonempty ancestor groups").header.number;
