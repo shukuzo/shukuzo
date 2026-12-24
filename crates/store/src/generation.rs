@@ -189,7 +189,7 @@ pub(crate) fn lineage_storage<'held>(
         let first = rows.partition_point(|key| key < prefix);
         first.max((at + 1).saturating_sub(limit))..at + 1
     } else {
-        let end = rows.partition_point(|key| key < prefix || key.starts_with(prefix));
+        let end = rows.partition_point(|key| within_prefix(key, prefix));
         at..end.min(at.saturating_add(limit))
     };
     let indices = crate::import::cursor::ordered(extent, direction);
@@ -251,7 +251,7 @@ impl Rows {
             None => Bound::Included(prefix),
         };
         let item = rows_from(&rows, &from)?;
-        let end = rows.item(rows.partition_point(|key| key < prefix || key.starts_with(prefix)));
+        let end = rows.item(rows.partition_point(|key| within_prefix(key, prefix)));
         if item >= end {
             return None;
         }
@@ -352,10 +352,11 @@ fn namespace<'changes>(
             // Bound: each comparison finds the child or shrinks the range until empty.
             while low < high {
                 let middle = low + (high - low) / 2;
-                match changes.child(middle).0.cmp(child) {
+                let (name, rows) = changes.child(middle);
+                match name.cmp(child) {
                     Ordering::Less => low = middle + 1,
                     Ordering::Greater => high = middle,
-                    Ordering::Equal => return Some(changes.child(middle).1),
+                    Ordering::Equal => return Some(rows),
                 }
             }
             None
@@ -401,6 +402,10 @@ pub(crate) fn value(changes: &Changes, index: u32) -> Option<StorageBytes<&[u8]>
     })
 }
 
+fn within_prefix(key: &[u8], prefix: &[u8]) -> bool {
+    key < prefix || key.starts_with(prefix)
+}
+
 fn storage_index(
     changes: &Changes,
     entry: &merkle::Entry,
@@ -408,73 +413,43 @@ fn storage_index(
     after: Option<&[u8]>,
     direction: Direction,
 ) -> Option<u32> {
-    match entry {
-        merkle::Entry::Main(entry) => {
+    let (rows, prefix, exact_only) = match entry {
+        merkle::Entry::Main(key) => {
             // reason: an absent query prefix selects the complete main entry.
             let prefix = match selected {
                 Some(prefix) => prefix,
-                None => entry.bytes(),
+                None => key.bytes(),
             };
-            let rows = changes.main();
-            let short = matches!(entry, merkle::Key::Short(_));
-            let index = if direction == Direction::Reverse {
-                // A reverse cursor that resumes below `after` takes the keys at or before the
-                // prefix selection: a short entry selects the key itself, any other every key
-                // under `prefix`.
-                rows.partition_point(|key| before_reverse(key, prefix, entry, after)).checked_sub(1)
-            } else {
-                Some(
-                    rows.partition_point(|key| {
-                        key < prefix || after.is_some_and(|after| key <= after)
-                    }),
-                )
-            }?;
-            let key = rows.key_at(index)?;
-            if key.starts_with(prefix) && (!short || key == entry.bytes()) {
-                Some(rows.item(index))
-            } else {
-                None
-            }
+            let exact_only =
+                if matches!(key, merkle::Key::Short(_)) { Some(key.bytes()) } else { None };
+            (changes.main(), prefix, exact_only)
         }
         merkle::Entry::Child(child) => {
-            let rows = namespace(changes, Some(child))?;
             #[expect(
                 clippy::disallowed_methods,
                 reason = "an absent query prefix selects every key of the child entry"
             )]
             let prefix = selected.unwrap_or_default();
-            let index =
-                if direction == Direction::Reverse {
-                    rows.partition_point(|key| {
-                        (key < prefix || key.starts_with(prefix))
-                            && after.is_none_or(|after| key < after)
-                    })
-                    .checked_sub(1)
-                } else {
-                    Some(rows.partition_point(|key| {
-                        key < prefix || after.is_some_and(|after| key <= after)
-                    }))
-                }?;
-            rows.key_at(index).filter(|key| key.starts_with(prefix)).map(|_| rows.item(index))
+            (namespace(changes, Some(child))?, prefix, None)
         }
-        merkle::Entry::Extrinsics | merkle::Entry::Index(_) => None,
-    }
-}
-
-/// Whether a main key lies in the part a reverse cursor that resumes below `after` skips to: the
-/// keys at or before the prefix selection, where a short entry selects the key itself.
-fn before_reverse(
-    key: &[u8],
-    prefix: &[u8],
-    entry: &merkle::Key<Box<[u8]>>,
-    after: Option<&[u8]>,
-) -> bool {
-    let on_prefix = if matches!(entry, merkle::Key::Short(_)) {
-        key == prefix
-    } else {
-        key.starts_with(prefix)
+        merkle::Entry::Extrinsics | merkle::Entry::Index(_) => return None,
     };
-    (key < prefix || on_prefix) && after.is_none_or(|after| key < after)
+    let index = if direction == Direction::Reverse {
+        rows.partition_point(|key| {
+            (key < prefix
+                || if exact_only.is_some() { key == prefix } else { key.starts_with(prefix) })
+                && after.is_none_or(|after| key < after)
+        })
+        .checked_sub(1)
+    } else {
+        Some(rows.partition_point(|key| key < prefix || after.is_some_and(|after| key <= after)))
+    }?;
+    let key = rows.key_at(index)?;
+    if key.starts_with(prefix) && exact_only.is_none_or(|exact| key == exact) {
+        Some(rows.item(index))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
