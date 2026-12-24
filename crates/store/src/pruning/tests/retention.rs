@@ -6,18 +6,15 @@ use std::collections::BTreeSet;
 
 use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
-use sc_client_api::backend::{
-    Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
-};
+use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::OpaqueExtrinsic;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageCollection};
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::ChildInfo;
 
 use crate::Store;
 use crate::file::{self, Kind, Storage};
@@ -156,17 +153,17 @@ fn the_count_of_bodies_changes_between_opens() {
     }
 }
 
-#[test]
-fn first_kept_block_replays_from_its_private_parent_after_reopen() {
+fn pruned_private_parent(
+    directory: &std::path::Path,
+) -> (Signed, ChildInfo, Pruning, std::sync::Arc<Store>, Vec<Header>, H256) {
     let child_info = ChildInfo::new_default(b"replay");
     let mut chain = Signed::bootstrapped(vec![(
         Some(child_info.clone()),
         vec![(b"key".to_vec(), Some(vec![9; 40]))],
     )]);
     chain.headers[0].number = chain.blocks_per_file - 11;
-    let directory = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning { states: NonZeroU32::new(4), blocks: NonZeroU32::new(1) };
-    let store = chain.open_pruned(directory.path(), pruning.clone());
+    let store = chain.open_pruned(directory, pruning.clone());
     let headers = follow(&chain, &store, chain.headers[0].clone(), 0..44, false);
     let child = &headers[40];
     let ordinary = store.state_at(child.parent_hash, TrieCacheContext::Untrusted).unwrap();
@@ -177,6 +174,15 @@ fn first_kept_block_replays_from_its_private_parent_after_reopen() {
     assert_eq!(store.prune().unwrap(), Some(child.number));
     assert_eq!(store.core().facts().first_kept, child.number);
     assert!(child.number <= store.core().facts().drained());
+    (chain, child_info, pruning, store, headers, code)
+}
+
+#[test]
+fn first_kept_block_replays_from_its_private_parent_after_reopen() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (chain, child_info, pruning, store, headers, code) =
+        pruned_private_parent(directory.path());
+    let child = &headers[40];
     drop(store);
     let store = chain.reopen_pruned(directory.path(), pruning.clone());
     assert_eq!(store.core().facts().first_kept, child.number);
@@ -280,21 +286,10 @@ fn replay_at_a_checkpoint_does_not_construct_its_missing_parent() {
 
 #[test]
 fn a_wider_window_leaves_the_private_parent_readable() {
-    let child_info = ChildInfo::new_default(b"replay");
-    let mut chain = Signed::bootstrapped(vec![(
-        Some(child_info.clone()),
-        vec![(b"key".to_vec(), Some(vec![9; 40]))],
-    )]);
-    chain.headers[0].number = chain.blocks_per_file - 11;
     let directory = shukuzo_test_utils::directory::scratch();
-    let pruning = Pruning { states: NonZeroU32::new(4), blocks: NonZeroU32::new(1) };
-    let store = chain.open_pruned(directory.path(), pruning.clone());
-    let headers = follow(&chain, &store, chain.headers[0].clone(), 0..44, false);
+    let (chain, child_info, pruning, store, headers, code) =
+        pruned_private_parent(directory.path());
     let child = &headers[40];
-    let ordinary = store.state_at(child.parent_hash, TrieCacheContext::Untrusted).unwrap();
-    let code = ordinary.flat().code_hash().unwrap().unwrap();
-    drop(ordinary);
-    assert_eq!(store.prune().unwrap(), Some(child.number));
     drop(store);
 
     let store =
@@ -316,31 +311,13 @@ pub(crate) fn append(
     main: StorageCollection,
     children: ChildStorageCollection,
 ) -> Header {
-    let namespaces: Vec<_> = children.iter().map(|(key, _)| ChildInfo::new_default(key)).collect();
-    let state = store.state_at(parent.hash(), TrieCacheContext::Untrusted).unwrap();
-    let (state_root, _) = state.full_storage_root(
-        main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-        namespaces.iter().zip(&children).map(|(child, (_, rows))| {
-            (child, rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
-        }),
-        StateVersion::V1,
+    let header = crate::store::backend::tests::import_child(
+        store,
+        parent,
+        main,
+        children,
+        NewBlockState::Best,
     );
-    drop(state);
-    let header = Header {
-        number: parent.number + 1,
-        parent_hash: parent.hash(),
-        state_root,
-        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
-    };
-    let mut operation = store.begin_operation().unwrap();
-    store.begin_state_operation(&mut operation, parent.hash()).unwrap();
-    crate::store::backend::tests::update_storage(&mut operation, main, children, StateVersion::V1)
-        .unwrap();
-    operation
-        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
     crate::store::backend::tests::finalize(store, &[&header], chain.justify(&header), Vec::new())
         .unwrap();
     crate::store::backend::tests::settle(store).unwrap();

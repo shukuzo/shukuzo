@@ -214,7 +214,7 @@ fn captured_bodies_survive_replacement_of_open_rows() {
 #[test]
 fn body_batches_stop_before_the_following_open_body() {
     let directory = directory::scratch();
-    let store = crate::close::tests::open(directory.path(), &[spec::small_genesis()]);
+    let store = crate::close::tests::open(directory.path());
     crate::close::tests::seed(&store);
     let head = store.finalized(None).unwrap().unwrap();
     let captured = store.blocks(&head, 29..=31, None).unwrap();
@@ -243,7 +243,7 @@ fn body_batches_stop_before_the_following_open_body() {
 #[test]
 fn body_batch_reads_bodies_in_either_order() {
     let directory = directory::scratch();
-    let store = crate::close::tests::open(directory.path(), &[spec::small_genesis()]);
+    let store = crate::close::tests::open(directory.path());
     crate::close::tests::seed(&store);
     let head = store.finalized(None).unwrap().unwrap();
     let captured = store.blocks(&head, 29..=31, None).unwrap();

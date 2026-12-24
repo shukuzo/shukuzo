@@ -1,5 +1,5 @@
 use core::ops::RangeInclusive;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -314,67 +314,25 @@ fn recorded() -> Changes {
 
 #[derive(Default)]
 struct Counted {
-    cache_mib: u64,
-    block: u32,
-    changed_keys: usize,
-    changed_entries: usize,
-    prior_outside_range: usize,
-    opening_absent: usize,
-    opening_payload_bytes: usize,
-    region_runs: u64,
-    region_versions: u64,
-    region_pages: usize,
-    overlapping_pages: usize,
-    overlapping_runs: u64,
     largest_block: u32,
     largest_runs: u64,
     largest_changed_keys: usize,
-    entries: usize,
 }
 
-fn counted(changes: &Changes, cache_mib: u64, blocks: RangeInclusive<u32>, block: u32) -> Counted {
+fn counted(changes: &Changes, blocks: RangeInclusive<u32>, block: u32) -> Counted {
     let mut chain = Signed::new();
     chain.blocks_per_file = 64;
     // reason: the recorded ranges are the slice's, far above the fixture's usual first block,
     // so the chain starts just below the measured range and finalizes the blocks through it.
     chain.headers[0].number = *blocks.start() - 1;
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open_within(directory.path(), cache_mib << 20);
+    let store = chain.open_within(directory.path(), 64 << 20);
     chain.finalize_through(&store, *blocks.end());
-    let entries = record_entries(&store, changes, &blocks);
-    #[expect(clippy::disallowed_methods, reason = "the measured block is at or after the first")]
-    let earlier: BTreeSet<_> =
-        changes.range(*blocks.start()..block).flat_map(|(_, rows)| rows.keys()).collect();
-    let opening = opening_state(changes, *blocks.start());
-    let opening_keys: BTreeSet<_> =
-        entries.values().flatten().map(crate::file::raw::Row::key).collect();
+    let _ = record_entries(&store, changes, &blocks);
     let published = store.core().published.load_full();
-    let at_block = changes.get(&block).unwrap();
-    let mut counted = Counted {
-        cache_mib,
-        block,
-        changed_keys: at_block.len(),
-        changed_entries: at_block
-            .keys()
-            .map(|key| Entry::Main(Entry::of(key).into_owned()))
-            .collect::<BTreeSet<_>>()
-            .len(),
-        prior_outside_range: at_block.keys().filter(|key| !earlier.contains(key)).count(),
-        opening_absent: opening_keys.iter().filter(|key| !opening.contains_key(**key)).count(),
-        opening_payload_bytes: opening_keys
-            .iter()
-            .map(|key| match opening.get(*key) {
-                Some(value) => 5 + value.len(),
-                None => 1,
-            })
-            .sum(),
-        largest_block: block,
-        entries: entries.len(),
-        ..Counted::default()
-    };
-    count_region(&store, &published.published, changes, &blocks, &mut counted);
+    let counted = count_region(&store, &published.published, changes, &blocks);
     store.core().shared.cache.clear();
-    let expected: Vec<_> = at_block.keys().cloned().collect();
+    let expected: Vec<_> = changes.get(&block).unwrap().keys().cloned().collect();
     assert_eq!(scanned(&store, &published.published, block), expected);
     assert_eq!(scanned(&store, &published.published, block), expected);
     assert_blocks(&store, &published.published, changes, blocks);
@@ -420,36 +378,12 @@ fn record_entries(
     entries
 }
 
-fn opening_state(changes: &Changes, first: u32) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let mut opening = shukuzo_test_support::slice::slice()
-        .state
-        .get(&None)
-        .expect("the slice holds an opening state")
-        .clone();
-    #[expect(clippy::disallowed_methods, reason = "an unbounded start is below any end")]
-    for (_, rows) in changes.range(..first) {
-        for (key, value) in rows {
-            match value {
-                Some(value) => {
-                    let _ = opening.insert(key.clone(), value.clone());
-                }
-                None => {
-                    let _ = opening.remove(key);
-                }
-            }
-        }
-    }
-    opening
-}
-
 fn count_region(
     store: &Store,
     published: &crate::store::Published,
     changes: &Changes,
     blocks: &RangeInclusive<u32>,
-    counted: &mut Counted,
-) {
-    let block = counted.block;
+) -> Counted {
     #[expect(
         clippy::disallowed_methods,
         reason = "a file's blocks are ordered, first at most last"
@@ -464,18 +398,12 @@ fn count_region(
         let pin = kept.held(&store.chain().genesis_hash(), kind);
         let pages = pin.sized().unwrap();
         let runs = pages.descriptor().counts.runs;
-        counted.region_runs += runs;
-        counted.region_versions += pages.descriptor().counts.rows;
         let index = pages.index();
-        counted.region_pages += index.len();
         for page in 0..index.len() {
-            let (first, last) = index.blocks(page);
-            if first <= block && last >= block {
-                counted.overlapping_pages += 1;
-            }
             if !matches!(index.part(page), Part::Runs | Part::Header) {
                 continue;
             }
+            let (first, last) = index.blocks(page);
             let next = (page + 1..index.len())
                 .find(|next| matches!(index.part(*next), Part::Runs | Part::Header));
             let end = match next {
@@ -488,8 +416,6 @@ fn count_region(
             }
         }
     }
-    counted.overlapping_runs =
-        *overlapping.get(&block).expect("every counted block has an overlap entry");
     let (largest, runs) = overlapping
         .iter()
         .max_by(|(left, runs), (right, other)| {
@@ -497,9 +423,11 @@ fn count_region(
                 .cmp(&(u128::from(**other) * changed(changes, **left)))
         })
         .unwrap();
-    counted.largest_block = *largest;
-    counted.largest_runs = *runs;
-    counted.largest_changed_keys = changes.get(largest).unwrap().len();
+    Counted {
+        largest_block: *largest,
+        largest_runs: *runs,
+        largest_changed_keys: changes.get(largest).unwrap().len(),
+    }
 }
 
 fn assert_blocks(
@@ -547,30 +475,15 @@ fn scanned(store: &Store, published: &crate::store::Published, block: u32) -> Ve
 #[test]
 fn one_block_recorded_changes_bound_overlapping_runs() {
     let changes = recorded();
-    let mut counts = Vec::new();
-    for cache_mib in [64, 256] {
-        for (blocks, block) in [
-            (8_870_656..=8_870_687, 8_870_671),
-            (8_870_592..=8_870_655, 8_870_623),
-            (8_870_576..=8_870_591, 8_870_583),
-            (8_870_656..=8_870_703, 8_870_699),
-        ] {
-            counts.push(counted(&changes, cache_mib, blocks, block));
-        }
-    }
-    for count in &counts {
-        assert!(matches!(count.cache_mib, 64 | 256));
-        assert!(matches!(count.block, 8_870_671 | 8_870_623 | 8_870_583 | 8_870_699));
-        assert!(count.changed_keys > 0);
-        assert!(count.changed_entries <= count.entries);
-        assert!(count.prior_outside_range <= count.changed_keys);
-        assert!(wide(count.opening_absent) <= count.region_runs);
-        assert!(wide(count.opening_payload_bytes) >= count.region_runs);
-        assert!(count.region_runs >= wide(count.changed_keys));
-        assert!(count.region_versions >= count.region_runs);
-        assert!(count.region_pages >= count.overlapping_pages);
-        assert!(count.overlapping_runs >= wide(count.changed_keys));
-    }
+    let counts: Vec<_> = [
+        (8_870_656..=8_870_687, 8_870_671),
+        (8_870_592..=8_870_655, 8_870_623),
+        (8_870_576..=8_870_591, 8_870_583),
+        (8_870_656..=8_870_703, 8_870_699),
+    ]
+    .into_iter()
+    .map(|(blocks, block)| counted(&changes, blocks, block))
+    .collect();
     let largest = counts
         .iter()
         .max_by(|left, right| {

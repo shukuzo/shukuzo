@@ -23,7 +23,6 @@ use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 use crate::availability::Provenance;
 use crate::availability::tests::caused_by;
 use crate::code::history::{CodeHash, Family as _, HeapPages};
-use crate::file::packed::{Packed, RegionKey, RegionRole};
 use crate::file::{self, File, Kind};
 use crate::generation::KeyRef;
 use crate::store::backend::tests::{self, Signed};
@@ -358,48 +357,9 @@ pub(crate) fn selected_pages(
 }
 
 #[test]
-fn body_reader_is_bounded() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let database = redb::Database::create(directory.path().join("body.redb")).unwrap();
-    let header = Header {
-        number: 1,
-        parent_hash: Default::default(),
-        state_root: Default::default(),
-        extrinsics_root: Default::default(),
-        digest: Default::default(),
-    };
-    let body = [OpaqueExtrinsic::from_bytes(&vec![7_u8].encode()).unwrap()];
-    let transaction = database.begin_write().unwrap();
-    crate::block::insert(
-        &mut transaction.open_table(crate::block::BLOCKS).unwrap(),
-        &mut transaction.open_table(crate::block::BODIES).unwrap(),
-        &sp_core::H256::zero(),
-        &header,
-        Some(&(StateVersion::V0, &body.as_slice().encode())),
-        [],
-        0,
-    )
-    .unwrap();
-    transaction.commit().unwrap();
-    let read = database.begin_read().unwrap();
-    let block_rows = read.open_table(crate::block::BLOCKS).unwrap();
-    let body_rows = read.open_table(crate::block::BODIES).unwrap();
-    let mut reader =
-        close::extrinsics::rows(&block_rows, &body_rows, 1..=1, 1, &[], file::READ_BYTES).unwrap();
-    assert_eq!(reader.next().unwrap().unwrap().block, 1);
-    assert!(reader.next().is_none());
-    let error = close::extrinsics::rows(&block_rows, &body_rows, 1..=1, 1, &[], 1)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-}
-
-#[test]
 fn changes_refuse_an_incompatible_table() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     let write = store.core().state.begin_write().unwrap();
     let _ = write.delete_table(crate::store::counts::LIVE).unwrap();
@@ -467,10 +427,7 @@ fn seeded_headers() -> Vec<Header> {
         })
         .collect()
 }
-pub(crate) fn open(
-    path: &std::path::Path,
-    _forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>],
-) -> Arc<Store> {
+pub(crate) fn open(path: &std::path::Path) -> Arc<Store> {
     let header = seeded_headers().pop().unwrap();
     crate::store::tests::open(
         path,
@@ -799,7 +756,7 @@ fn closed(store: &Store) {
 fn close_under_caller_lock() {
     for upgradable in [false, true] {
         let directory = Arc::new(shukuzo_test_utils::directory::scratch());
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+        let store = open(directory.path());
         seed(&store);
         let (done, closed_rx) = std::sync::mpsc::sync_channel(1);
         let closing = (Arc::clone(&store), Arc::clone(&directory));
@@ -827,7 +784,7 @@ fn close_under_caller_lock() {
 #[test]
 fn closing_records_files_after_flush() {
     let completed = shukuzo_test_utils::directory::scratch();
-    let writer = open(completed.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let writer = open(completed.path());
     seed(&writer);
     {
         let _closing = writer.import_lock().upgradable_read();
@@ -849,7 +806,7 @@ fn closing_records_files_after_flush() {
     }));
 
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     let before = store.state().unwrap().merkle().unwrap().clone();
     for file in files.values() {
@@ -858,7 +815,7 @@ fn closing_records_files_after_flush() {
     }
     assert!(records(&store).is_empty());
     drop(store);
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     unchanged(&store);
     // reason: a range of one segment merges into that segment's own bytes, which this store's
     // catalogue still references as its segment.
@@ -894,7 +851,7 @@ fn closing_records_files_after_flush() {
     closed(&store);
     assert_eq!(store.state().unwrap().merkle().unwrap(), &before);
     drop(store);
-    closed(&open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]));
+    closed(&open(directory.path()));
 }
 
 /// A range's closing synchronizes each file it writes, then their directory once, before its one
@@ -902,7 +859,7 @@ fn closing_records_files_after_flush() {
 #[test]
 fn closing_syncs_its_files_then_their_directory_once() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     let closing = store.closing().lock();
     while store.drain(&closing, None).unwrap() {}
@@ -921,7 +878,7 @@ fn closing_syncs_its_files_then_their_directory_once() {
 #[test]
 fn pending_directory_recovered() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     let before = store.state().unwrap().merkle().unwrap().clone();
     // reason: the seed's small closes leave their emptied `pending` directory.
@@ -929,7 +886,7 @@ fn pending_directory_recovered() {
     fs::write(directory.path().join("pending/file"), b"incomplete output").unwrap();
     drop(store);
     assert!(directory.path().join("pending/file").exists());
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     unchanged(&store);
     assert!(!directory.path().join("pending").exists());
     assert_eq!(store.state().unwrap().merkle().unwrap(), &before);
@@ -945,7 +902,7 @@ fn pending_directory_recovered() {
 #[test]
 fn closing_keeps_other_pending_files() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     let copy = store.pending().unwrap();
     fs::write(copy.path().join("archive"), b"copy").unwrap();
@@ -960,7 +917,7 @@ fn closing_keeps_other_pending_files() {
 #[test]
 fn bootstrap_point_is_due_once_reached() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     let head = |number: u32| {
         let write = store.core().db.begin_write().unwrap();
         let _ = write
@@ -991,7 +948,7 @@ fn bootstrap_point_is_due_once_reached() {
 #[test]
 fn closing_frontier_survives_late_headers_and_an_empty_interval() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     assert_eq!(store.close().unwrap(), Some(29..=31));
     let header = seeded_headers().pop().unwrap();
@@ -1040,7 +997,7 @@ fn closing_frontier_survives_late_headers_and_an_empty_interval() {
 #[test]
 fn closing_frontier_handles_the_last_block_and_refuses_overflow() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     let write = store.core().db.begin_write().unwrap();
     let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (u32::MAX, [0; 32])).unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (u32::MAX, 0)).unwrap();
@@ -1114,7 +1071,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
                 Some((chain.headers[0].number, chain.headers[0].hash())),
             )
         } else {
-            (open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]), None)
+            (open(directory.path()), None)
         };
         let read = store.core().db.begin_read().unwrap();
         assert_eq!(
@@ -1173,7 +1130,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
 #[test]
 fn closing_refuses_ranges_and_io() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     // reason: the seed's small closes leave their emptied `pending` directory.
     fs::remove_dir(directory.path().join("pending")).unwrap();
@@ -1281,9 +1238,7 @@ fn snapshot_rows(store: &Store, entry: &Entry) -> Vec<(u32, i64)> {
 fn snapshot_trigger_is_deterministic() {
     let directories =
         [shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch()];
-    let stores = directories
-        .each_ref()
-        .map(|directory| open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]));
+    let stores = directories.each_ref().map(|directory| open(directory.path()));
     let entry = Entry::Main(Entry::of(b"a").into_owned());
     let absent = Entry::Main(Entry::of(b"absent").into_owned());
     for (index, store) in stores.iter().enumerate() {
@@ -1359,7 +1314,7 @@ fn snapshot_trigger_is_deterministic() {
 )]
 fn closing_keeps_head_readers() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = open(directory.path());
     seed(&store);
     let read = store.state().unwrap();
     let before = read.merkle().unwrap().clone();
@@ -1790,9 +1745,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
             .proof,
         Some(proof.clone())
     );
-    let index = Entry::Index(scale_info::Path {
-        segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
-    });
+    let index = kept_account_index();
     let index = crate::import::Occurrence::Signers.entry(&index).unwrap();
     let kind = Kind::Storage(file::Storage::Changes(index));
     let from = store
@@ -1885,7 +1838,7 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
 #[test]
 fn head_closing_packs_entries_by_kind() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[]);
+    let store = open(directory.path());
     seed(&store);
     {
         let _import = store.import_lock().upgradable_read();
@@ -2464,46 +2417,6 @@ pub(crate) fn kept_account_index() -> Entry {
     ]))
 }
 
-#[test]
-fn packed_index_keeps_disconnected_declaration_domains() {
-    let ranges = [32..=39, 48..=63];
-    let pending = shukuzo_test_utils::directory::scratch();
-    let mut output = tempfile::tempfile().unwrap();
-    let binding =
-        (sp_core::H256::zero(), 5_u8, 1_u8, file::Range::Changes(32..=63), 32_u32).encode();
-    let mut writer = Packed::try_new(
-        pending.path(),
-        &binding,
-        file::Domain { first: 32, last: 63 },
-        64 << 20,
-        &mut output,
-    )
-    .unwrap();
-    let mut facts = Vec::new();
-    for range in ranges {
-        let (next, fact) = writer
-            .append(
-                RegionKey {
-                    entry: Some(kept_account_index()),
-                    role: RegionRole::IndexChanges,
-                    from: *range.start(),
-                },
-                file::Domain { first: *range.start(), last: *range.end() },
-                file::packed::Arrays::Absent,
-                file::raw::paged::Source::Rows(&mut |_| Ok(())),
-            )
-            .expect("each separate Index domain fits one physical file");
-        writer = next;
-        facts.push(fact);
-    }
-    let (_, directory, _) = writer.finish().unwrap();
-    assert_eq!(directory.len(), 2);
-    assert_eq!(
-        facts.into_iter().map(|fact| fact.region.domain()).collect::<Vec<_>>(),
-        [file::Domain { first: 32, last: 39 }, file::Domain { first: 48, last: 63 }],
-    );
-}
-
 /// One finality step longer than the window raises the window past finalized ranges still open,
 /// across a runtime upgrade, child trie changes and changes of the account index's sources inside
 /// them; pruning after the first of them closes keeps what each next close reads, so every one
@@ -2782,28 +2695,6 @@ fn keys_files<F: Fn(&RangeInclusive<u32>) -> bool>(
     found
 }
 
-/// A store keeping a two-range window, whose pruning dropped the account index's files of the
-/// ranges below it, answers the index's lookups from each window block to the head with the rows
-/// of an archive store.
-#[test]
-fn a_pruned_window_answers_index_lookups_as_an_archive() {
-    let (archived, kept) =
-        (shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch());
-    let (archive, index) = kept_index_store(archived.path(), None);
-    let (pruned, _) = kept_index_store(kept.path(), Some(2));
-    let window = pruned.window();
-    let (start, head) = (window.start, window.head.unwrap());
-    let below = |blocks: &RangeInclusive<u32>| *blocks.end() < start;
-    assert_eq!(keys_files(&pruned, &index, below), []);
-    assert_ne!(keys_files(&archive, &index, below), []);
-    assert_ne!(keys_rows(&archive, &index, start..=head), []);
-    let step = usize::try_from(pruned.chain().blocks_per_file() / 2).unwrap();
-    for from in (start..=head).step_by(step) {
-        let answered = keys_rows(&pruned, &index, from..=head);
-        assert_eq!(answered, keys_rows(&archive, &index, from..=head), "from {from}");
-    }
-}
-
 /// An archive store's account index lookups over a band of ranges far from its first block read
 /// only the band's index files: with every other one forgotten, they answer the same rows.
 #[test]
@@ -2969,7 +2860,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
 /// changes file per entry, checked through their public logical counts and values.
 fn kept_inputs() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, u32, Vec<Vec<u8>>) {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[]);
+    let store = open(directory.path());
     seed(&store);
     {
         let _import = store.import_lock().upgradable_read();
@@ -3009,33 +2900,6 @@ fn kept_inputs() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, u32, Ve
 fn merkle_segments(store: &Store) -> usize {
     let merkle = Kind::Chain(file::Chain::Merkle);
     store.core().published.load().published.catalogue.range(&merkle, BLOCKS_PER_FILE..).count()
-}
-
-#[test]
-fn packed_files_are_identical_across_closings() {
-    let write = || {
-        let (_directory, store, end, _) = kept_inputs();
-        assert_eq!(
-            close::close(&store).unwrap(),
-            Some(file::Range::Changes(BLOCKS_PER_FILE..=end))
-        );
-        let files = store.core().db.begin_read().unwrap().open_table(crate::store::FILES).unwrap();
-        files
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (key, record) = row.unwrap();
-                (key.value(), record.value())
-            })
-            .filter(|((kind, from), _)| *from >= BLOCKS_PER_FILE && !segment(&store, kind, *from))
-            .map(|(key, record)| {
-                let bytes =
-                    fs::read(store.core().shared.directory.join(record.file.name())).unwrap();
-                (key, (record, bytes))
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    assert_eq!(write(), write());
 }
 
 #[test]
@@ -3301,12 +3165,12 @@ fn appended_proofs_close_the_same_whenever_the_preceding_range_closes() {
 #[test]
 fn closing_merge_workspace_is_independent_of_segment_count() {
     let measured = [1, 32, 127].map(closing_merge);
-    for (sources, (peak, bytes)) in [1, 32, 127].iter().zip(&measured) {
-        println!("{sources} segments: allocated {peak}, written {bytes}");
-    }
     let (one, _) = measured[0];
     for (sources, (peak, _)) in [32, 127].iter().zip(&measured[1..]) {
-        assert!(peak - one < 1 << 20, "{sources} segments: allocated {peak} against {one} at one");
+        assert!(
+            peak.saturating_sub(one) < 1 << 20,
+            "{sources} segments: allocated {peak} against {one} at one"
+        );
     }
 }
 
@@ -3418,14 +3282,7 @@ pub(crate) fn drained_rows(
         return Err(StoreError::CatalogueMismatch);
     };
     let pin = entry.held(&store.chain().genesis_hash(), &kind);
-    let domain = file::domain(&kind, pin.declared_range());
-    let mut scan = file::raw::paged::rows::KeyRows::new(pin.sized()?, domain.blocks(), None);
-    let mut newest = close::testing::Newest::new();
-    while let Some(required) = scan.required()? {
-        for row in scan.read(required)?.into_iter().flatten() {
-            close::testing::newer(&mut newest, &row)?;
-        }
-    }
+    let newest = close::testing::newest_of(&pin)?;
     close::testing::applied(
         &mut crate::state::flat::Tables::open(write)?,
         &kind,

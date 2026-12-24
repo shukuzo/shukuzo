@@ -64,9 +64,6 @@ fn interval_proof_workspace_is_independent_of_block_count() {
         let workspace = peak - retained;
         assert_eq!(merkle.first, 32);
         derives(&merkle, &expected[1..=count as usize]);
-        eprintln!(
-            "interval blocks={count} peak_bytes={peak} retained_bytes={retained} workspace_bytes={workspace}"
-        );
         measurements.push(workspace);
         let proof = crate::proof::produce::interval(&history.store, blocks.clone(), &entries, None)
             .unwrap();
@@ -130,7 +127,6 @@ fn an_interval_commits_to_exactly_its_blocks() {
                 panic!("interval proof")
             };
             assert!(proven.blocks().iter().map(|at| at.header().number).eq(blocks.clone()));
-            eprintln!("interval {blocks:?} files={length} bytes={}", proof.encode().len());
             carried.push((merkle.first, merkle.values.clone(), merkle.changes.clone()));
         }
         // reason: merkle values depend on the state alone, which the stores share; the headers

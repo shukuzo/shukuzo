@@ -31,17 +31,6 @@ impl Lineage {
 /// What a writer or reader of the index calls at each point.
 pub(crate) type Pause = Arc<dyn Fn(OverlayEvent) + Send + Sync>;
 
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "the payload only the tests read lives with the tests"
-)]
-impl BlockOverlay {
-    /// The block's payload until the drain releases it.
-    pub(crate) fn payload(&self) -> Option<Arc<Changes>> {
-        self.0.changes.load_full()
-    }
-}
-
 /// Runs the overlay pause stimulus set on `slot` outside its lock.
 pub(crate) fn pause(slot: &parking_lot::Mutex<Option<Pause>>, point: OverlayEvent) {
     let hook = slot.lock().clone();
@@ -68,6 +57,11 @@ impl NonCanonicalOverlay {
 }
 
 impl BlockOverlay {
+    /// The block's payload until the drain releases it.
+    pub(crate) fn payload(&self) -> Option<Arc<Changes>> {
+        self.0.changes.load_full()
+    }
+
     /// Where the block keeps its payload and tries, which a test watches drop.
     #[expect(
         clippy::disallowed_types,
@@ -323,7 +317,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
             ),
         )
         // reason: the keeper supplies the SDK-computed root for these exact changes.
-        .expect("native584 materialized transition");
+        .expect("materialized transition");
         state = above(state, &[&held]).unwrap();
         let import_header =
             shukuzo_test_support::history::child(&finalizing_previous, *finalizing.root());
@@ -353,7 +347,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         finalizing_previous = import_header;
         headers.push(finalizing_previous.clone());
     }
-    assert_eq!(state.merkle().unwrap().root(), *sdk.root(), "native584 SDK root oracle");
+    assert_eq!(state.merkle().unwrap().root(), *sdk.root(), "SDK root oracle");
     let lower = key(100);
     let upper = key(200);
     let absent = ChildInfo::new_default(b"absent");
@@ -369,7 +363,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         assert_eq!(
             reference,
             expected.iter().map(|(key, (_, value))| (key.clone(), value.clone())).collect(),
-            "native584 SDK value oracle"
+            "SDK value oracle"
         );
         for bounds in [
             (Bound::Included(prefix.as_slice()), Bound::Unbounded),

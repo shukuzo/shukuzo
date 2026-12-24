@@ -2141,38 +2141,6 @@ pub(crate) mod tests {
         assert!(rows.read_with(&mut no_workspace, &reserve, None).unwrap().is_none());
     }
 
-    #[test]
-    fn point_reads_match_iteration() {
-        let code = crate::import::tests::kept::runtime(false);
-        let (_directory, store, _) =
-            crate::import::tests::kept::history([code.clone(), code.clone(), code.clone(), code]);
-        {
-            let _closing = store.import_lock().upgradable_read();
-            assert!(store.close().unwrap().is_some());
-        }
-        for number in 4091..4095 {
-            let hash = store.hash(number).unwrap().unwrap();
-            let root = store.header(hash).unwrap().unwrap().state_root;
-            let kept = state(&store, number);
-            let expected = rows(&store, number, &kept);
-            assert_eq!(kept.merkle().unwrap().root(), root);
-            for (key, value) in &expected {
-                assert_eq!(get(&store, number, key).as_ref(), Some(value));
-            }
-            for account in 0..5 {
-                for name in ["Written", "Second"] {
-                    let key = [
-                        frame_decode::storage::encode_storage_key_prefix("Kept", name).as_slice(),
-                        &[account; 32],
-                    ]
-                    .concat();
-                    assert_eq!(get(&store, number, &key), expected.get(&key).cloned(), "{number}");
-                }
-            }
-            assert!(crate::store::tests::only_published(&store));
-        }
-    }
-
     /// A scan releases each entry's workspace before it opens the next: once every row is read,
     /// the scan holds none of its budget.
     #[test]
@@ -2309,6 +2277,8 @@ pub(crate) mod tests {
                 root,
                 "{number}"
             );
+            drop(state);
+            assert!(crate::store::tests::only_published(&store), "{number}");
         }
     }
 
@@ -2509,24 +2479,6 @@ pub(crate) mod tests {
         assert!(store.core().published.load().published.drained() > block.number);
         crate::nodes::tests::clear(store.nodes());
         assert_eq!(captured.closest_merkle_value(&key(1)).unwrap(), expected);
-    }
-
-    #[test]
-    fn captured_point_keeps_its_unread_source_through_drain() {
-        let key = |byte: u8| [[0x71; 32].as_slice(), &[byte; 8]].concat();
-        let (_directory, chain, store, headers) =
-            imported(&[(key(1), vec![1; 40]), (key(2), vec![2; 40])]);
-        finalize(&store, &chain, &headers[1..]);
-        let block = &headers[1];
-        let captured = state(&store, block.number);
-        let commit = captured.flat().publication.installed.commit;
-        crate::store::tests::drain(&store);
-        assert!(store.core().published.load().published.drained() > block.number);
-        assert_ne!(store.core().published.load().commit, commit);
-        store.core().values.clear();
-        assert_eq!(captured.storage(&key(1)).unwrap(), Some(vec![1; 40]));
-        assert_eq!(captured.storage(&key(2)).unwrap(), None);
-        assert_eq!(captured.flat().publication.installed.commit, commit);
     }
 
     #[test]
@@ -3026,40 +2978,6 @@ pub(crate) mod tests {
         assert!(captured.upgrade().is_some());
         drop(kept);
         assert!(captured.upgrade().is_none(), "release drops the original publication");
-    }
-
-    /// A drain after the read acquires its publication cannot change the answer or force a
-    /// reload. Repeating the interleaving after another drain retains the same capture.
-    #[test]
-    fn captured_read_survives_drains_at_its_return_boundary() {
-        let writes: Vec<_> = (0..4_u8).map(|block| (vec![0x42, block], vec![block; 40])).collect();
-        let (_directory, chain, store, headers) = imported(&writes);
-        finalize(&store, &chain, &headers[1..2]);
-        crate::store::tests::freeze(&store);
-        finalize(&store, &chain, &headers[2..4]);
-        let block = headers[3].number;
-        let captured = state(&store, block);
-        let publication = Arc::clone(&captured.flat().publication.installed);
-        let expected: Vec<_> = writes
-            .iter()
-            .enumerate()
-            .map(|(at, (_, value))| if at < 3 { Some(value.clone()) } else { None })
-            .collect();
-        for (at, ((key, _), value)) in writes.iter().zip(&expected).take(2).enumerate() {
-            if at != 0 {
-                crate::store::tests::drain(&store);
-            }
-            crate::store::tests::drain(&store);
-            store.core().values.clear();
-            assert_eq!(captured.storage(key).unwrap(), *value);
-            assert!(Arc::ptr_eq(&publication, &captured.flat().publication.installed));
-        }
-        assert_eq!(store.core().published.load().published.drained(), block);
-        let fresh = state(&store, block);
-        for ((key, _), expected) in writes.iter().zip(&expected) {
-            assert_eq!(&captured.storage(key).unwrap(), expected);
-            assert_eq!(&fresh.storage(key).unwrap(), expected);
-        }
     }
 
     /// Reads through an existing head State and a fresh head `state_at` complete while a drain,

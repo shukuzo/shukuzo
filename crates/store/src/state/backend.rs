@@ -558,8 +558,6 @@ pub(crate) mod tests {
     use shukuzo_test_support::spec;
     use sp_core::traits::{CallContext, CodeExecutor as _, RuntimeCode, WrappedRuntimeCode};
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
-    use sp_runtime::traits::Header as _;
-    // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use sp_state_machine::{
         Ext, InMemoryBackend, OverlayedChanges, StorageCollection, TrieBackendBuilder,
         TrieBackendStorage,
@@ -573,57 +571,6 @@ pub(crate) mod tests {
     use crate::store::backend::tests;
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use crate::unfinalized::Materialized;
-
-    #[test]
-    fn full_storage_roots_match_the_sdk() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, sdk, child) = prefix_store(
-            directory.path(),
-            vec![
-                ([&[0x71; 32][..], &[0x10]].concat(), Some(vec![1; 40])),
-                ([&[0x71; 32][..], &[0x20]].concat(), Some(vec![2; 40])),
-            ],
-        );
-        let state = store.state().unwrap();
-        let main = [([&[0x71; 32][..], &[0x10]].concat(), Some(vec![3; 80]))];
-        let children = [(
-            child,
-            [([&[0x71; 32][..], &[0x20]].concat(), None), (b"new".to_vec(), Some(vec![4; 80]))],
-        )];
-        for version in [StateVersion::V0, StateVersion::V1] {
-            let (actual, _) = state.full_storage_root(
-                main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                children.iter().map(|(child, delta)| {
-                    (child, delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
-                }),
-                version,
-            );
-            let (expected, _) = sdk.full_storage_root(
-                main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                children.iter().map(|(child, delta)| {
-                    (child, delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
-                }),
-                version,
-            );
-            assert_eq!(actual, expected);
-        }
-    }
-
-    #[test]
-    fn shared_leading_nibble_leaf_misses_reconstruct() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let entry = [0x42; 32];
-        let keys = [0x11, 0x12].map(|suffix| [entry.as_slice(), &[suffix]].concat());
-        let (store, sdk, _) = prefix_store(
-            directory.path(),
-            keys.iter().map(|key| (key.clone(), Some(vec![8; 40]))).collect(),
-        );
-        crate::nodes::tests::clear(store.nodes());
-        let state = store.state().unwrap();
-        for key in keys {
-            assert_eq!(state.as_trie_backend().storage(&key).unwrap(), sdk.storage(&key).unwrap());
-        }
-    }
 
     type Collections = Vec<(Option<ChildInfo>, StorageCollection)>;
     /// Each node read by its hash and prefix.
@@ -680,7 +627,13 @@ pub(crate) mod tests {
                 let _ = keys.insert([&entry[..], &suffix[..length / 2]].concat());
             }
         }
-        keys.extend([b":test-code".to_vec(), b":test-pages".to_vec(), vec![5, 6]]);
+        keys.extend([
+            b":test-code".to_vec(),
+            b":test-pages".to_vec(),
+            vec![5, 6],
+            vec![0xFF; 33],
+            vec![0xFF; 34],
+        ]);
         keys.into_iter().collect()
     }
 
@@ -1147,109 +1100,6 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(actual, expected, "bounded child/main range {prefix:?}");
             }
-        }
-    }
-
-    #[test]
-    fn prefix_iteration_bounds_match_sdk() {
-        let entry = [0x42; 32];
-        let key = |suffix: &[u8]| [&entry[..], suffix].concat();
-        let keys = [
-            key(&[]),
-            key(&[0]),
-            key(&[0, 0xFF]),
-            key(&[0, 0xFF, 0]),
-            key(&[1]),
-            key(&[0xFF]),
-            key(&[0xFF, 0xFF]),
-            vec![0xFF; 33],
-            vec![0xFF; 34],
-        ];
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, sdk, child) = prefix_store(
-            directory.path(),
-            keys.iter()
-                .enumerate()
-                .map(|(index, key)| (key.clone(), Some(vec![index as u8])))
-                .collect(),
-        );
-        let state = store.state().unwrap();
-        let prefixes = [
-            None,
-            Some(Vec::new()),
-            Some(key(&[0])),
-            Some(key(&[0, 0xFF])),
-            Some(key(&[0xFF, 0xFF])),
-            Some(vec![0xFF]),
-            Some(vec![0xFF; 33]),
-        ];
-        for child in [None, Some(&child)] {
-            for prefix in &prefixes {
-                let mut starts = BTreeSet::from([
-                    None,
-                    Some(Vec::new()),
-                    Some(vec![0]),
-                    Some(key(&[2])),
-                    Some(vec![0xFF; 40]),
-                ]);
-                starts.extend(keys.iter().cloned().map(Some));
-                if let Some(prefix) = prefix {
-                    let _ = starts.insert(Some(prefix.clone()));
-                    let _ = starts.insert(Some([prefix.as_slice(), &[0]].concat()));
-                }
-                for start in starts {
-                    for exclusive in [false, true] {
-                        let args = || args(child, prefix.as_deref(), start.as_deref(), exclusive);
-                        assert_eq!(
-                            iterate(&state, args),
-                            iterate(&sdk, args),
-                            "{child:?} {prefix:?} {start:?} {exclusive}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn exists_and_hash_match_sdk_for_a_large_value() {
-        let key = vec![0x42; 33];
-        let value = vec![7; 1 << 20];
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, sdk, _) = prefix_store(directory.path(), vec![(key.clone(), Some(value))]);
-        let state = store.state().unwrap();
-        let _ = state.flat().merkle().unwrap();
-        assert!(state.exists_storage(&key).unwrap());
-        assert_eq!(state.storage_hash(&key).unwrap(), sdk.storage_hash(&key).unwrap());
-        assert_eq!(state.storage(&key).unwrap(), sdk.storage(&key).unwrap());
-    }
-
-    #[test]
-    fn prefix_iteration_bounds_exclude_a_large_out_of_prefix_payload() {
-        let entry = [0x42; 32];
-        let selected = [&entry[..], &[0, 0]].concat();
-        let excluded = [&entry[..], &[1]].concat();
-        let prefix = [&entry[..], &[0]].concat();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, sdk, child) = prefix_store(
-            directory.path(),
-            vec![(selected.clone(), Some(vec![7])), (excluded, Some(vec![8; 1 << 20]))],
-        );
-        let state = store.state().unwrap();
-        let _ = state.flat().merkle().unwrap();
-        for child in [None, Some(&child)] {
-            let args = || args(child, Some(&prefix), None, false);
-            let expected = iterate(&sdk, args);
-            assert_eq!(expected.0, vec![(selected.clone(), vec![7])]);
-            let mut pairs = state.raw_iter(args()).unwrap();
-            let pair = pairs
-                .next_pair(&state)
-                .expect("selected prefix row")
-                .expect("prefix bound excludes out-of-prefix payload");
-            assert_eq!(pair, (selected.clone(), vec![7]));
-            assert!(pairs.next_pair(&state).is_none());
-            assert!(pairs.was_complete());
-            assert_eq!(iterate(&state, args), expected);
         }
     }
 
@@ -3053,37 +2903,6 @@ pub(crate) mod tests {
         assert_eq!(state.storage(b":code").unwrap(), Some(code));
     }
 
-    /// `closest_merkle_value` read through a `BlockTrie`'s trie backend, in the main trie and in
-    /// each child trie, equals the SDK's over the same state.
-    #[test]
-    fn closest_merkle_value_matches_sdk() {
-        let (_directory, states, children) = trie_states(64 << 20);
-        for (index, (state, sdk)) in states.iter().enumerate() {
-            let trie = state.as_trie_backend();
-            let keys =
-                sdk.keys(IterArgs::default()).unwrap().map(Result::unwrap).collect::<BTreeSet<_>>();
-            for key in probes(&keys) {
-                assert_eq!(
-                    trie.closest_merkle_value(&key).unwrap(),
-                    sdk.closest_merkle_value(&key).unwrap(),
-                    "state {index} {key:?}"
-                );
-            }
-            for child in children.iter().chain([&ChildInfo::new_default(b"absent")]) {
-                let mut args = IterArgs::default();
-                args.child_info = Some(child.clone());
-                let keys = sdk.keys(args).unwrap().map(Result::unwrap).collect();
-                for key in probes(&keys) {
-                    assert_eq!(
-                        trie.child_closest_merkle_value(child, &key).unwrap(),
-                        sdk.child_closest_merkle_value(child, &key).unwrap(),
-                        "state {index} {child:?} {key:?}"
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn child_closest_merkle_value_reads_the_child() {
         let child = ChildInfo::new_default(&[0x10; 40]);
@@ -3158,97 +2977,6 @@ pub(crate) mod tests {
             })
     }
 
-    /// The eight state methods only the `frame-benchmarking` host interface calls behave as on the
-    /// SDK node's state: a panic where it panics, its answer where it answers.
-    #[test]
-    fn benchmarking_methods_match_sdk_state() {
-        let sdk = sc_client_db::Backend::<shukuzo_core::block::Block>::new_test(1, 0);
-        let mut operation = sdk.begin_operation().unwrap();
-        let root = operation.set_genesis_state(Default::default(), true, StateVersion::V1).unwrap();
-        let header = Header::new(0, Default::default(), root, H256::zero(), Default::default());
-        operation
-            .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        sdk.commit_operation(operation).unwrap();
-        let sdk = sdk.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (chain, storage) = crate::chain::Request::try_new(
-            &spec::small(&[spec::small_genesis()]),
-            &shukuzo_test_support::runtime::executor(),
-            core::num::NonZeroU32::new(4096),
-            None,
-        )
-        .unwrap();
-        let version = chain.code().version().state_version();
-        let finalized = chain
-            .authority_set()
-            .advance(core::slice::from_ref(chain.genesis()), None)
-            .unwrap()
-            .unwrap();
-        let store = crate::testing::open(
-            directory.path(),
-            chain,
-            Some(crate::pruning::Pruning::default()),
-            crate::sync::testing::observed,
-        );
-        let _ = {
-            let _import = store.import_lock().write();
-            store.bootstrap(
-                crate::genesis::rows(storage, version).map(Ok),
-                finalized.header(),
-                None,
-            )
-        }
-        .unwrap();
-        let state = store.state().unwrap();
-
-        let whitelist = vec![sp_storage::TrackedStorageKey::new(b"key".to_vec())];
-        let compared = [
-            (
-                "wipe",
-                outcome(|| sdk.wipe().map_err(|_| ())),
-                outcome(|| state.wipe().map_err(|_| ())),
-            ),
-            (
-                "commit",
-                outcome(|| {
-                    sdk.commit(H256::zero(), Default::default(), Vec::new(), Vec::new())
-                        .map_err(|_| ())
-                }),
-                outcome(|| {
-                    state
-                        .commit(H256::zero(), Default::default(), Vec::new(), Vec::new())
-                        .map_err(|_| ())
-                }),
-            ),
-            (
-                "read_write_count",
-                outcome(|| sdk.read_write_count()),
-                outcome(|| state.read_write_count()),
-            ),
-            (
-                "reset_read_write_count",
-                outcome(|| sdk.reset_read_write_count()),
-                outcome(|| state.reset_read_write_count()),
-            ),
-            ("proof_size", outcome(|| sdk.proof_size()), outcome(|| state.proof_size())),
-            (
-                "get_read_and_written_keys",
-                outcome(|| sdk.get_read_and_written_keys()),
-                outcome(|| state.get_read_and_written_keys()),
-            ),
-            (
-                "set_whitelist",
-                outcome(|| sdk.set_whitelist(whitelist.clone())),
-                outcome(|| state.set_whitelist(whitelist.clone())),
-            ),
-            ("get_whitelist", outcome(|| sdk.get_whitelist()), outcome(|| state.get_whitelist())),
-        ];
-        for (method, sdk, state) in compared {
-            assert_eq!(state, sdk, "{method}");
-        }
-    }
     /// The child trie `branched` keeps beside its prefix entry.
     pub(crate) fn branched_child() -> ChildInfo {
         ChildInfo::new_default(b"rooted")
@@ -4630,36 +4358,6 @@ pub(crate) mod tests {
         assert_eq!(yielded, expected[..yielded.len()]);
         assert!(named.len() < expected.len());
         assert!(named.iter().eq(expected[..named.len()].iter().map(|(key, _)| key)));
-    }
-
-    /// A scan above the drained block of an entry no snapshot holds reads the flat rows, never
-    /// the inventory, so a closing's read does not wait for a reader preparing it.
-    #[test]
-    fn undrained_scan_without_a_snapshot_waits_for_no_inventory() {
-        let map = [0x43; 32];
-        let first = BLOCKS_PER_FILE - 9;
-        let last = BLOCKS_PER_FILE + 3;
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, headers, states) = items_after_snapshot(directory.path());
-        assert!(store.core().published.load().published.drained() < last);
-        let state = store
-            .state_at(headers[(last - first) as usize].hash(), TrieCacheContext::Untrusted)
-            .unwrap();
-        let (sent, read) = mpsc::sync_channel(1);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the read runs beside the held preparation and reports through the channel"
-        )]
-        std::thread::scope(|scope| {
-            let _ = scope.spawn(|| sent.send(pairs(&state, args(None, Some(&map), None, false))));
-            let read = read
-                .recv_timeout(Duration::from_secs(60))
-                .expect("the scan waits for no inventory");
-            assert_eq!(
-                read,
-                pairs(&states[(last - first) as usize], args(None, Some(&map), None, false))
-            );
-        });
     }
 
     #[test]

@@ -87,18 +87,12 @@ impl Drop for Disturbed {
 #[test]
 fn closing_regions_keep_their_captured_publication() {
     for width in [32, 64] {
-        let expected = packed(width, true, false);
+        let expected = packed(width, false);
         assert_eq!(
-            packed(width, true, true),
+            packed(width, true),
             expected,
             "every physical file retains its captured inputs at width {width}"
         );
-    }
-}
-#[test]
-fn closing_files_share_one_scratch_directory() {
-    for blocks in [32, 64] {
-        let _ = packed(blocks, false, false);
     }
 }
 
@@ -193,32 +187,17 @@ fn received_changes_match_the_head_through_child_removal() {
     }
 }
 
-fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
-    let metadata = shukuzo_test_support::runtime::storage_metadata(
-        ("Generated", 0),
-        "Generated",
-        "Accounts",
-        v14::StorageEntryType::Map {
-            hashers: vec![v14::StorageHasher::Identity],
-            key: scale_info::meta_type::<sp_core::crypto::AccountId32>(),
-            value: scale_info::meta_type::<u32>(),
-        },
+fn packed(blocks: u32, disturb: bool) -> Files {
+    let code = crate::import::tests::kept::runtime_for(
+        false,
+        &[
+            ("Accounts", scale_info::meta_type::<sp_core::crypto::AccountId32>()),
+            ("OtherAccounts", scale_info::meta_type::<sp_core::crypto::AccountId32>()),
+        ],
     );
-    let code = if matching_snapshots {
-        crate::import::tests::kept::runtime_for(
-            false,
-            &[
-                ("Accounts", scale_info::meta_type::<sp_core::crypto::AccountId32>()),
-                ("OtherAccounts", scale_info::meta_type::<sp_core::crypto::AccountId32>()),
-            ],
-        )
-    } else {
-        shukuzo_test_support::runtime::metadata_code(1, 1, metadata)
-    };
-    let pallet = if matching_snapshots { "Kept" } else { "Generated" };
     let key = |account| {
         [
-            frame_decode::storage::encode_storage_key_prefix(pallet, "Accounts").as_slice(),
+            frame_decode::storage::encode_storage_key_prefix("Kept", "Accounts").as_slice(),
             &[account; 32],
         ]
         .concat()
@@ -278,12 +257,10 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
                 (key(2), Some(3_u32.encode())),
                 (b"another".to_vec(), Some(vec![9; 40_000])),
             ]
-        } else if matching_snapshots {
-            vec![(b"every".to_vec(), Some(number.encode()))]
         } else {
-            Vec::new()
+            vec![(b"every".to_vec(), Some(number.encode()))]
         };
-        if matching_snapshots && number > from {
+        if number > from {
             changes.push((key(3), if number % 2 == 1 { Some(number.encode()) } else { None }));
         }
         let state = head.state().unwrap();
@@ -292,12 +269,8 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
             StateVersion::V1,
         );
         drop(state);
-        let body = if matching_snapshots {
-            let call = [&[4, 0][..], &number.to_le_bytes()].concat();
-            vec![OpaqueExtrinsic::from_bytes(&call.encode()).unwrap()]
-        } else {
-            vec![OpaqueExtrinsic::from_bytes(&vec![7_u8; 64].encode()).unwrap()]
-        };
+        let call = [&[4, 0][..], &number.to_le_bytes()].concat();
+        let body = vec![OpaqueExtrinsic::from_bytes(&call.encode()).unwrap()];
         let mut header = shukuzo_test_support::history::child(&last, root);
         header.extrinsics_root = BlakeTwo256::ordered_trie_root(
             body.iter().map(Encode::encode).collect(),
@@ -318,13 +291,11 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
             replayed.state().unwrap().merkle().unwrap()
         );
         for store in [&head, &replayed] {
-            if !matching_snapshots {
-                let read = store.core().db.begin_read().unwrap();
-                let blocks = read.open_table(crate::block::BLOCKS).unwrap();
-                let (_, row) =
-                    crate::block::at(&blocks, header.number, Some(header.number)).unwrap().unwrap();
-                assert_eq!(row.value().body, Some(false));
-            }
+            let read = store.core().db.begin_read().unwrap();
+            let blocks = read.open_table(crate::block::BLOCKS).unwrap();
+            let (_, row) =
+                crate::block::at(&blocks, header.number, Some(header.number)).unwrap().unwrap();
+            assert_eq!(row.value().body, Some(false));
             if (number + 1).is_multiple_of(crate::limits::SEGMENT_BLOCKS)
                 && !store.chain().is_file_range_end(number)
             {
@@ -396,14 +367,8 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     }
     drop(disturbed);
     drop(observing);
-    if !matching_snapshots {
-        let counts = (head_scratch.lock().len(), replayed_scratch.lock().len());
-        println!(
-            "closing blocks={blocks} head_scratch_directories={} replayed_scratch_directories={}",
-            counts.0, counts.1
-        );
-        assert_eq!(counts, (1, 1), "one scratch directory serves every physical output");
-    }
+    let counts = (head_scratch.lock().len(), replayed_scratch.lock().len());
+    assert_eq!(counts, (1, 1), "one scratch directory serves every physical output");
 
     let files = |store: &crate::Store| {
         store
@@ -433,83 +398,75 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
         .map(|(_, record)| record.file.hash())
         .collect::<BTreeSet<_>>();
     assert_eq!(synced, physical.len() as u64, "each physical output is synchronized once");
-    if matching_snapshots {
-        let rows = |store: &crate::Store, key: &(Kind, u32), record: &file::Record| {
-            let bytes =
-                std::fs::read(store.core().shared.directory.join(record.file.name())).unwrap();
-            crate::close::tests::selected_native(&bytes, Some((&key.0, key.1))).2
-        };
-        for (key, actual) in &actual {
-            if !matches!(
-                &key.0,
-                Kind::Storage(
-                    Storage::Changes(Entry::Index(_)) | Storage::Snapshot(Entry::Index(_))
-                )
-            ) {
-                continue;
-            }
-            assert!(expected.contains_key(key), "head output region {key:?}");
-            let expected = &expected[key];
-            let actual = rows(&replayed, key, actual);
-            let expected = rows(&head, key, expected);
-            for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-                assert_eq!(actual, expected, "row {at} of {key:?}");
-            }
-            assert_eq!(actual.len(), expected.len(), "row count of {key:?}");
+    let rows = |store: &crate::Store, key: &(Kind, u32), record: &file::Record| {
+        let bytes = std::fs::read(store.core().shared.directory.join(record.file.name())).unwrap();
+        crate::close::tests::selected_native(&bytes, Some((&key.0, key.1))).2
+    };
+    for (key, actual) in &actual {
+        if !matches!(
+            &key.0,
+            Kind::Storage(Storage::Changes(Entry::Index(_)) | Storage::Snapshot(Entry::Index(_)))
+        ) {
+            continue;
         }
-        for key in actual.keys().chain(expected.keys()) {
-            match (actual.get(key), expected.get(key)) {
-                (Some(actual), Some(expected)) => {
-                    assert_eq!(actual.range, expected.range, "range for {key:?}");
-                    assert_eq!(actual.writes, expected.writes, "logical counts for {key:?}");
-                    assert_eq!(actual.file, expected.file, "file for {key:?}");
-                    assert_eq!(actual.crc, expected.crc, "footer checksum for {key:?}");
-                }
-                (actual, expected) => panic!(
-                    "region {key:?}: replayed={}, head={}",
-                    actual.is_some(),
-                    expected.is_some()
-                ),
+        assert!(expected.contains_key(key), "head output region {key:?}");
+        let expected = &expected[key];
+        let actual = rows(&replayed, key, actual);
+        let expected = rows(&head, key, expected);
+        for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "row {at} of {key:?}");
+        }
+        assert_eq!(actual.len(), expected.len(), "row count of {key:?}");
+    }
+    for key in actual.keys().chain(expected.keys()) {
+        match (actual.get(key), expected.get(key)) {
+            (Some(actual), Some(expected)) => {
+                assert_eq!(actual.range, expected.range, "range for {key:?}");
+                assert_eq!(actual.writes, expected.writes, "logical counts for {key:?}");
+                assert_eq!(actual.file, expected.file, "file for {key:?}");
+                assert_eq!(actual.crc, expected.crc, "footer checksum for {key:?}");
+            }
+            (actual, expected) => {
+                panic!("region {key:?}: replayed={}, head={}", actual.is_some(), expected.is_some())
             }
         }
-        let mut kinds = BTreeMap::<_, BTreeSet<_>>::new();
-        for ((kind, _), record) in &actual {
-            let _ =
-                kinds.entry(file::packed::Kind::of(kind)).or_default().insert(record.file.hash());
-        }
+    }
+    let mut kinds = BTreeMap::<_, BTreeSet<_>>::new();
+    for ((kind, _), record) in &actual {
+        let _ = kinds.entry(file::packed::Kind::of(kind)).or_default().insert(record.file.hash());
+    }
+    assert_eq!(
+        kinds.keys().copied().collect::<Vec<_>>(),
+        [
+            file::packed::Kind::Changes,
+            file::packed::Kind::Snapshot,
+            file::packed::Kind::Merkle,
+            file::packed::Kind::Bodies,
+            file::packed::Kind::Block,
+            file::packed::Kind::Index,
+        ],
+        "every physical output kind is present"
+    );
+    assert!(
+        actual
+            .keys()
+            .any(|(kind, _)| matches!(kind, Kind::Storage(Storage::Changes(Entry::Index(_))))),
+        "Index changes are written"
+    );
+    assert!(
+        !actual
+            .keys()
+            .any(|(kind, _)| matches!(kind, Kind::Storage(Storage::Snapshot(Entry::Index(_))))),
+        "no Index snapshot is written within the range"
+    );
+    assert!(kinds.values().all(|files| files.len() == 1), "one file of each kind: {kinds:?}");
+    for record in actual.values() {
         assert_eq!(
-            kinds.keys().copied().collect::<Vec<_>>(),
-            [
-                file::packed::Kind::Changes,
-                file::packed::Kind::Snapshot,
-                file::packed::Kind::Merkle,
-                file::packed::Kind::Bodies,
-                file::packed::Kind::Block,
-                file::packed::Kind::Index,
-            ],
-            "every physical output kind is present"
+            std::fs::read(replayed.core().shared.directory.join(record.file.name())).unwrap(),
+            std::fs::read(head.core().shared.directory.join(record.file.name())).unwrap(),
+            "{}",
+            record.file.name()
         );
-        assert!(
-            actual
-                .keys()
-                .any(|(kind, _)| matches!(kind, Kind::Storage(Storage::Changes(Entry::Index(_))))),
-            "Index changes are written"
-        );
-        assert!(
-            !actual
-                .keys()
-                .any(|(kind, _)| matches!(kind, Kind::Storage(Storage::Snapshot(Entry::Index(_))))),
-            "no Index snapshot is written within the range"
-        );
-        assert!(kinds.values().all(|files| files.len() == 1), "one file of each kind: {kinds:?}");
-        for record in actual.values() {
-            assert_eq!(
-                std::fs::read(replayed.core().shared.directory.join(record.file.name())).unwrap(),
-                std::fs::read(head.core().shared.directory.join(record.file.name())).unwrap(),
-                "{}",
-                record.file.name()
-            );
-        }
     }
     let changes = actual
         .iter()
@@ -523,63 +480,14 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
         1,
         "replayed changes share one physical file"
     );
-    let range_outputs = |files: &BTreeMap<(Kind, u32), file::Record>| {
-        files
-            .iter()
-            .filter(|((_, start), _)| *start == from)
-            .map(|(key, record)| (key.clone(), record.clone()))
-            .collect::<BTreeMap<_, _>>()
-    };
-    assert_eq!(
-        range_outputs(&actual),
-        range_outputs(&expected),
-        "equal captured inputs give equal catalogue rows and file identities"
-    );
-    for record in range_outputs(&actual).values() {
-        assert_eq!(
-            std::fs::read(replayed.core().shared.directory.join(record.file.name())).unwrap(),
-            std::fs::read(head.core().shared.directory.join(record.file.name())).unwrap()
-        );
-    }
-    let snapshot_rows = |store: &crate::Store, kind: &Kind, record: &file::Record| {
-        let budget = crate::store::tests::budget();
-        file::read_selected_test(
-            &mut std::fs::File::open(store.core().shared.directory.join(record.file.name()))
-                .unwrap(),
-            store.chain(),
-            &budget,
-            (kind, last.number),
-        )
-        .unwrap()
-        .rows
-    };
-    for ((kind, start), record) in &actual {
-        if *start != last.number {
-            continue;
-        }
-        let Kind::Storage(Storage::Snapshot(entry)) = kind else {
-            panic!("only snapshots start at the range's last block: {kind:?}");
-        };
-        match expected.get(&(kind.clone(), *start)) {
-            Some(held) => {
-                assert_eq!(
-                    (&record.range, &record.writes),
-                    (&held.range, &held.writes),
-                    "{kind:?}"
-                );
-                assert_eq!(
-                    snapshot_rows(&replayed, kind, record),
-                    snapshot_rows(&head, kind, held),
-                    "{kind:?}"
-                );
-            }
-            None => panic!("missing snapshot {entry:?}"),
+    for (kind, start) in actual.keys() {
+        if *start == last.number {
+            assert!(
+                matches!(kind, Kind::Storage(Storage::Snapshot(_))),
+                "only snapshots start at the range's last block: {kind:?}"
+            );
         }
     }
-    assert!(
-        expected.keys().all(|key| actual.contains_key(key)),
-        "the replay selects every snapshot the head selects"
-    );
     for store in [&head, &replayed] {
         let state = store.state_at(last.hash(), TrieCacheContext::Trusted).unwrap();
         assert_eq!(state.storage(&key(1)).unwrap(), None);

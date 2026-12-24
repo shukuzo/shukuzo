@@ -12,8 +12,7 @@ use crate::import::{Direction, History};
 
 fn setup(complete: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store =
-        crate::close::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store = crate::close::tests::open(directory.path());
     crate::close::tests::seed(&store);
     let write = store.core().db.begin_write().unwrap();
     {

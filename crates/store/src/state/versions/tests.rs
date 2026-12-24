@@ -292,8 +292,9 @@ fn late_versions_take_only_their_span() {
     .unwrap();
     assert!(found.unwrap().value().is_some());
     let genesis = store.chain().genesis_hash();
-    let _cursor = crate::state::versions::VersionCursor::try_new(
+    let mut cursor = crate::state::versions::VersionCursor::try_new(
         &published, &genesis, first, &entry, &key, late,
     )
     .unwrap();
+    assert_eq!(cursor.next().unwrap(), None);
 }

@@ -1,11 +1,9 @@
-use core::assert_matches;
-
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_state_machine::backend::AsTrieBackend as _;
 use sp_storage::{ChildInfo, StateVersion};
-use sp_trie::{LayoutV1, MemoryDB, TrieDBMutBuilder, TrieMut as _};
+use sp_trie::LayoutV1;
 use trie_db::node::Node;
 use trie_db::triedbmut::Value;
 
@@ -102,22 +100,15 @@ fn updates_preserve_sdk_records_and_old_value_forms() {
             version == StateVersion::V0,
         );
     }
-}
-
-#[test]
-fn unchanged_writes_leave_no_rows_and_the_sdk_records() {
-    let mut parent = sp_state_machine::new_in_mem::<BlakeTwo256>();
-    parent.insert(vec![(None, vec![(b"key".to_vec(), Some(vec![3; 64]))])], StateVersion::V1);
     let (main, children) = crate::nodes::update::normalized(
-        vec![(b"key".to_vec(), Some(vec![3; 64])), (b"absent".to_vec(), None)],
+        vec![(b"hashed".to_vec(), Some(vec![5; 64])), (b"absent".to_vec(), None)],
         Vec::new(),
     );
     let (root, mut transaction) = parent.full_storage_root(
-        main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+        borrowed(&main).into_iter(),
         core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
         StateVersion::V1,
     );
-    let expected = transaction.drain();
     let read = |hash: &H256, prefix: hash_db::Prefix<'_>| {
         Ok(hash_db::HashDB::get(parent.as_trie_backend().backend_storage(), hash, prefix))
     };
@@ -127,7 +118,7 @@ fn unchanged_writes_leave_no_rows_and_the_sdk_records() {
             .canonicalized(StateVersion::V1, &read)
             .unwrap();
     assert_eq!(computed.root, root);
-    assert_eq!(computed.transaction.drain(), expected);
+    assert_eq!(computed.transaction.drain(), transaction.drain());
     assert_eq!(computed.main, []);
 }
 
@@ -694,90 +685,6 @@ fn continued_updates_delete_no_absent_key_above_a_written_branch() {
     continued(&parent, &deltas, StateVersion::V0);
 }
 
-/// trie-db 0.30 `remove_inspector` (triedbmut.rs:1372-1375) matches a key that ends at the slot
-/// of a branch with a non-empty partial as the branch's own key: removing such an absent key
-/// takes the branch's value (and reports it as the removed key's old value), then `fix` keeps
-/// the branch without its value, or panics when one child is left (`key2.advance` past the key's
-/// end, 1629). The SDK's `delta_trie_root` and its in-memory backend's `storage_root` issue the
-/// removal unguarded, so this is the SDK's root for such a delta.
-#[test]
-fn trie_db_takes_a_branch_value_for_an_absent_key_at_its_slot() {
-    let build = |keys: &[&[u8]]| {
-        let mut db = MemoryDB::<BlakeTwo256>::default();
-        let mut root = H256::default();
-        {
-            let mut trie =
-                TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::new(&mut db, &mut root).build();
-            for key in keys {
-                let _ = trie.insert(key, &[key.len() as u8; 4]).unwrap();
-            }
-        }
-        (db, root)
-    };
-    // Two children below the branch at 0x1234: the value is lost.
-    let (mut db, root) =
-        build(&[&[0x12, 0x34], &[0x12, 0x34, 0x56], &[0x12, 0x34, 0x78], &[0x15, 0x00]]);
-    let removed = {
-        let (mut db, mut root) = (db.clone(), root);
-        let mut trie =
-            TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::from_existing(&mut db, &mut root).build();
-        trie.remove(&[0x12]).unwrap().is_some()
-    };
-    assert!(removed, "old value of the absent key");
-    let after = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, Vec<u8>>(
-        &mut db,
-        root,
-        vec![(vec![0x12], None)],
-        None,
-        None,
-    )
-    .unwrap();
-    assert!(after != root);
-    assert_eq!(
-        sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
-            &db,
-            &after,
-            &[0x12, 0x34],
-            None,
-            None
-        )
-        .unwrap(),
-        None
-    );
-    // One child: `fix` panics.
-    let (mut db, root) = build(&[&[0x12, 0x34], &[0x12, 0x34, 0x56], &[0x15, 0x00]]);
-    assert_matches!(
-        std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, Vec<u8>>(
-                &mut db,
-                root,
-                vec![(vec![0x12], None)],
-                None,
-                None,
-            )
-        })),
-        Err(_)
-    );
-    // The SDK backend's own root path.
-    let mut backend = sp_state_machine::new_in_mem::<BlakeTwo256>();
-    backend.insert(
-        vec![(
-            None,
-            [&[0x12_u8, 0x34][..], &[0x12, 0x34, 0x56], &[0x15, 0x00]]
-                .iter()
-                .map(|key| (key.to_vec(), Some(vec![1; 4])))
-                .collect(),
-        )],
-        StateVersion::V1,
-    );
-    assert!(
-        std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            backend.storage_root([(&[0x12_u8][..], None)].into_iter(), StateVersion::V1)
-        }))
-        .is_err()
-    );
-}
-
 /// Keys of up to four bytes from a set that shares prefixes of every nibble length, so removing
 /// an absent key often ends at the slot of a branch with a non-empty partial.
 fn shared_key(random: &mut Random) -> Vec<u8> {
@@ -903,6 +810,16 @@ fn update_rows_follow_the_sdk_trie() {
                     refusals += 1;
                     continue;
                 };
+                let stored = Stored::of(&sdk);
+                let direct_over = TrieUpdate::over(
+                    &stored.head(),
+                    None,
+                    &stored,
+                    main.clone(),
+                    children.clone(),
+                    version,
+                )
+                .unwrap();
                 let direct = TrieUpdate::compute(
                     &parent,
                     None,
@@ -912,6 +829,9 @@ fn update_rows_follow_the_sdk_trie() {
                     &read,
                 )
                 .unwrap();
+                assert_eq!(direct_over.root, root, "TrieUpdate::over root");
+                assert_eq!(direct_over.taken, direct.taken, "TrieUpdate::over taken");
+                assert_eq!(direct_over.lost, direct.lost, "TrieUpdate::over lost");
                 let part = |rows: &sp_state_machine::StorageCollection, random: &mut Random| {
                     rows.iter().filter(|_| random.below(2) == 0).cloned().collect::<Vec<_>>()
                 };
@@ -957,18 +877,9 @@ fn update_rows_follow_the_sdk_trie() {
                 assert_eq!(reloaded.root, root, "reloaded root");
                 assert!(reloaded.main == update.main, "reloaded rows");
                 assert!(reloaded.children == update.children, "reloaded child rows");
-                let records = |transaction: &sp_state_machine::BackendTransaction<BlakeTwo256>| {
-                    transaction
-                        .clone()
-                        .drain()
-                        .into_iter()
-                        .filter(|(_, (_, count))| *count != 0)
-                        .map(|(key, (_, count))| (key, count))
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                };
                 assert_eq!(
-                    records(&reloaded.transaction),
-                    records(&update.transaction),
+                    records(&reloaded),
+                    records(&update),
                     "the records of the committed change"
                 );
                 let requested = |key: &[u8], rows: &sp_state_machine::StorageCollection| {

@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase as _, ReadableTable as _};
@@ -94,7 +93,7 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
         }
     };
     let mut first = 31;
-    let mut checked = answers(&history, &child, first);
+    let _ = answers(&history, &child, first);
     for number in 32..=67 {
         let value = if number % 3 != 0 { Some(vec![number as u8; 40]) } else { None };
         let child_value = if number % 5 != 1 { Some(vec![(number as u8) ^ 128; 40]) } else { None };
@@ -108,9 +107,7 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
                 ],
             )],
         );
-        let counts = answers(&history, &child, first);
-        checked.0 += counts.0;
-        checked.1 += counts.1;
+        let _ = answers(&history, &child, first);
         if number == 39 {
             check_child(&history, true);
         }
@@ -118,9 +115,7 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
             history.store.close_all().unwrap();
             check_child(&history, false);
             first = number + 1 - 8;
-            let counts = answers(&history, &child, first);
-            checked.0 += counts.0;
-            checked.1 += counts.1;
+            let _ = answers(&history, &child, first);
         }
     }
     history.store.close_all().unwrap();
@@ -131,7 +126,6 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
     assert!(pruned.0 > 0 && pruned.1 > 0);
     history = history.reopened();
     assert_eq!(answers(&history, &child, first), pruned, "reopen preserves membership and answers");
-    writeln!(std::io::stderr(), "source answers: during import admitted={} refused={}; after close/prune/reopen admitted={} refused={}", checked.0, checked.1, pruned.0, pruned.1).unwrap();
 }
 
 fn identities(selection: &Selection) -> BTreeSet<sp_core::H256> {
@@ -212,7 +206,6 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
         assert_eq!(crate::file::storage(row.payload()).unwrap().unwrap().bytes, value);
     }
     let owners = identity.strong_count();
-    let retained = before - budget.remaining();
     drop(selected);
     assert_eq!(
         identity.strong_count(),
@@ -223,5 +216,4 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
     assert!(identity.upgrade().is_none(), "release drops the last physical file owner");
     let _ = history.store.prune().unwrap();
     assert!(!path.exists(), "removal unlinks the file after the holder drops");
-    writeln!(std::io::stderr(), "selected snapshot: block={block} identities=1 published_aliases=0 durable_aliases=0 survives_held=true removed_after_release=true retained_bytes={retained} released_bytes={retained}").unwrap();
 }

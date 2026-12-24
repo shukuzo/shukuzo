@@ -590,6 +590,8 @@ fn startup_unlinks_unreferenced_file() {
     let subdirectory = directory.path().join("b".repeat(64));
     fs::create_dir(&subdirectory).unwrap();
     std::os::unix::fs::symlink(&unknown, directory.path().join("c".repeat(64))).unwrap();
+    let fifo = directory.path().join("d".repeat(64));
+    shukuzo_test_utils::directory::fifo(&fifo);
     drop(store);
     let store = open(directory.path(), None);
     assert!(!directory.path().join(orphan.name()).exists());
@@ -600,6 +602,7 @@ fn startup_unlinks_unreferenced_file() {
     assert!(upper.exists());
     assert!(subdirectory.is_dir());
     assert!(directory.path().join("c".repeat(64)).is_symlink());
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     let _ = store.prune().unwrap();
     assert!(directory.path().join(kept.name()).exists());
     let bytes = fs::read(directory.path().join(kept.name())).unwrap();
@@ -1982,24 +1985,17 @@ fn bodies_leave_by_their_own_count() {
     }
 }
 
-/// A cursor keeps the native body file it selected even after its record is removed.
-#[test]
-fn captured_body_releases_only_its_selected_identity() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = keeping(directory.path(), Pruning::default());
-    let head = store.finalized(None).unwrap().unwrap();
-    let captured = store.blocks(&head, 4000..=4000, None).unwrap();
+fn retire_pair(store: &Store, directory: &Path, kind: &Kind) -> [std::path::PathBuf; 2] {
     let files = store.core().files.write();
     let write = store.core().db.begin_write().unwrap();
     let mut catalogue = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
     let mut published = store.core().facts();
-    let kind = bodies();
     let retiring = [4000, 8000].map(|first| {
         let key = (kind.clone(), first);
         let file = catalogue.remove(&key).unwrap().unwrap().value().file;
         let identity = crate::pin::identity(store.core(), &key, &file).unwrap();
         published.remove(&key);
-        (file, identity)
+        (directory.join(file.name()), identity)
     });
     drop(catalogue);
     store.commit_flushed(write, published).unwrap();
@@ -2007,17 +2003,28 @@ fn captured_body_releases_only_its_selected_identity() {
     owner.retire();
     unrelated.retire();
     drop((owner, unrelated));
-    crate::prune::retired(&store, &files).unwrap();
+    crate::prune::retired(store, &files).unwrap();
     drop(files);
-    assert!(!directory.path().join(other.name()).exists());
-    assert!(directory.path().join(selected.name()).exists());
+    [selected, other]
+}
+
+/// A cursor keeps the native body file it selected even after its record is removed.
+#[test]
+fn captured_body_releases_only_its_selected_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = keeping(directory.path(), Pruning::default());
+    let head = store.finalized(None).unwrap().unwrap();
+    let captured = store.blocks(&head, 4000..=4000, None).unwrap();
+    let [selected, other] = retire_pair(&store, directory.path(), &bodies());
+    assert!(!other.exists());
+    assert!(selected.exists());
     assert_eq!(
         captured.bodies(4000..=4000, &mut shukuzo_core::memory::Charge::default()).unwrap(),
         BTreeMap::from([(4000, Vec::new())]),
     );
     drop(captured);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(!directory.path().join(selected.name()).exists());
+    assert!(!selected.exists());
 }
 
 /// Two history captures survive retirement of their selected state file. The unrelated file
@@ -2046,25 +2053,7 @@ fn a_history_keeps_only_its_selected_native_files() {
     };
     let expected = read(&first);
     assert_eq!(expected.len(), 1);
-    let files = store.core().files.write();
-    let write = store.core().db.begin_write().unwrap();
-    let mut catalogue = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
-    let mut published = store.core().facts();
-    let retired = [4000, 8000].map(|from| {
-        let key = (kind.clone(), from);
-        let file = catalogue.remove(&key).unwrap().unwrap().value().file;
-        let identity = crate::pin::identity(store.core(), &key, &file).unwrap();
-        published.remove(&key);
-        (directory.path().join(file.name()), identity)
-    });
-    drop(catalogue);
-    store.commit_flushed(write, published).unwrap();
-    let [(selected, selected_identity), (other, other_identity)] = retired;
-    selected_identity.retire();
-    other_identity.retire();
-    drop((selected_identity, other_identity));
-    crate::prune::retired(&store, &files).unwrap();
-    drop(files);
+    let [selected, other] = retire_pair(&store, directory.path(), &kind);
     assert!(!other.exists());
     assert!(selected.exists());
     assert_eq!(read(&first), expected);
@@ -2134,16 +2123,4 @@ fn state_observer_receives_raised_floor_before_pruned_state_becomes_unavailable(
     assert_eq!(store.first_kept_state(), Some(8096));
     assert!(after.holding(4000).state().is_none());
     assert!(after.holding(8096).state().is_some());
-}
-
-/// Startup collects only regular files under content names: a FIFO with such a name stays.
-#[test]
-fn startup_leaves_a_content_named_fifo() {
-    let directory = tempfile::tempdir().unwrap();
-    drop(open(directory.path(), None));
-    let fifo = directory.path().join("d".repeat(64));
-    shukuzo_test_utils::directory::fifo(&fifo);
-    let store = open(directory.path(), None);
-    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
-    drop(store);
 }

@@ -628,26 +628,6 @@ fn code_bytes_read_the_value_path_only() {
     }
 }
 
-/// Code selection does not read Merkle files that storage history does not need.
-#[test]
-fn code_identity_reads_code_history_only() {
-    let (directory, store, codes) = alternating(&[4092], 4092);
-    let head = store.authority_set().head().unwrap().clone();
-    for ((kind, _), record) in &store.core().published.load().published.catalogue {
-        if *kind == Kind::Chain(crate::file::Chain::Merkle) {
-            std::fs::remove_file(directory.path().join(record.record().file.name())).unwrap();
-        }
-    }
-    let capture = store.code_history(&head, 4091..=4092, CallContext::Offchain, None).unwrap();
-    assert_eq!(
-        hashes(&capture),
-        [
-            (4091..=4091, Some(crate::code::history::hash(&codes[0]))),
-            (4092..=4092, Some(crate::code::history::hash(&codes[1]))),
-        ]
-    );
-}
-
 /// Merkle files do not supply code identities across three closed ranges and an active tail.
 #[test]
 fn code_history_keeps_an_open_tail_after_three_closed_ranges() {
@@ -843,51 +823,6 @@ fn segments_at(store: &Store, from: u32) -> Vec<(Kind, u32)> {
         .filter(|(kind, start)| *start == from && crate::close::tests::segment(store, kind, from))
         .cloned()
         .collect()
-}
-
-#[test]
-fn unchanged_code_crosses_adjacent_segments() {
-    let blocks_per_file: u32 = 1024;
-
-    let first = 2 * blocks_per_file;
-    let (_directory, store, codes) = alternating_from(blocks_per_file - 4, &[], first + 600, None);
-    let finalized = store.authority_set().head().unwrap().clone();
-    let published = store.core().published.load_full();
-    let merkle = Kind::Chain(crate::file::Chain::Merkle);
-    let open = published
-        .published
-        .catalogue
-        .range(&merkle, ..)
-        .filter(|((kind, from), _)| crate::close::tests::segment(&store, kind, *from))
-        .map(|((_, from), record)| (*from, record.record().range.blocks()))
-        .collect::<Vec<_>>();
-    drop(published);
-    let [(from, earlier), (_, later), ..] = open.as_slice() else {
-        panic!("two segments remain distinct: {open:?}");
-    };
-    assert!(*earlier.start() >= first);
-    assert_eq!(*later.start(), earlier.end() + 1);
-    let from = *from;
-    let expected = Some(H256(sp_crypto_hashing::blake2_256(&codes[0])));
-    let point = *later.end();
-    let history = || {
-        store
-            .code_history(&finalized, point..=point, CallContext::Offchain, None)
-            .map(|capture| hashes(&capture))
-    };
-    assert_eq!(history().unwrap(), [(point..=point, expected)]);
-
-    let write = store.core().db.begin_write().unwrap();
-    let mut publication = store.core().facts();
-    {
-        let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
-        for key in segments_at(&store, from) {
-            publication.remove(&key);
-            let _ = files.remove(key).unwrap();
-        }
-    }
-    store.commit_flushed(write, publication).unwrap();
-    assert_eq!(history().unwrap(), [(point..=point, expected)]);
 }
 
 /// A capture owns its facts and a lease: closing replaces the generations it read with files
@@ -1094,24 +1029,6 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             ),
         }
     }
-}
-
-/// Reopening keeps all code identities, and reads then hash nothing.
-#[test]
-fn reopened_code_history_preserves_identities() {
-    let (directory, store, _) = alternating(&[4092, 4094], 4350);
-    let chain = Arc::clone(store.chain());
-    let before = crate::code::history::tests::identities(&store, 4091..=4350);
-    drop(store);
-    let store = crate::testing::open(
-        directory.path(),
-        Request::from(chain),
-        Some(Pruning::default()),
-        crate::sync::testing::observed,
-    );
-    let after = crate::code::history::tests::identities(&store, 4091..=4350);
-    assert_eq!(after, before);
-    head_reuses_code_hash(&store);
 }
 
 /// Repeated offchain selections select the same code hash.

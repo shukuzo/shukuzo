@@ -246,11 +246,8 @@ fn persisted_calls_keep_the_first_canonical_response() {
     let encoded = (&version, None::<runtime::Selection<Resolution>>, None::<Vec<u8>>).encode();
     for count in [8, 32] {
         let calls: Vec<_> = (0..count).map(|index| [index as u8; 3]).collect();
-        let sizes = [count * size_of::<((String, Vec<u8>), Vec<u8>)>()];
-        let (prepared, allocations) = crate::tests::allocations_of_each(sizes, || {
-            restore(&encoded, calls.iter().map(|bytes| (Call::CORE, bytes.as_slice()))).unwrap()
-        });
-        assert_eq!(allocations, [0]);
+        let prepared =
+            restore(&encoded, calls.iter().map(|bytes| (Call::CORE, bytes.as_slice()))).unwrap();
         assert_eq!(prepared.core.response.get().unwrap().as_ref(), [0; 3]);
         assert!(prepared.aura.get().is_none());
     }

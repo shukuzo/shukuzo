@@ -534,7 +534,6 @@ mod tests {
             ]
         };
         let mut totals = [0_u64; 6];
-        let mut syncs = Vec::new();
         let mut number = N;
         for range in 1..=RANGES {
             let first = range * N;
@@ -576,15 +575,10 @@ mod tests {
                 [1, 0],
                 "range {range}: one flushed commit of the state database"
             );
-            syncs.push(closed[3] - drained[3]);
             for (total, (closed, started)) in totals.iter_mut().zip(closed.iter().zip(&started)) {
                 *total += closed - started;
             }
         }
-        let length =
-            std::fs::metadata(store.core().shared.directory.join(crate::store::view::FILE))
-                .unwrap()
-                .len();
         let write = store.core().state.begin_write().unwrap();
         let stats = write.stats().unwrap();
         write.abort().unwrap();
@@ -593,12 +587,6 @@ mod tests {
         let allocated = stats.allocated_pages() * page;
         let blocks = u64::from(number - N);
         let per_block = |bytes: u64| bytes / blocks;
-        println!(
-            "per block over {blocks} blocks: state database syncs per close {syncs:?}, state database {} B, chain database {} B, history files {} B; state database file {length} B, allocated pages {allocated} B, tables' pages {pages} B",
-            per_block(totals[0]),
-            per_block(totals[4]),
-            per_block(totals[5]),
-        );
         assert!(
             allocated <= 2 * pages,
             "state database pages {allocated} B beyond twice its tables' {pages} B"

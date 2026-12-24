@@ -251,7 +251,6 @@ mod tests {
     fn install(store: &crate::Store, entry: &Entry, range: Range, rows: &[u32]) {
         let from = *range.blocks().start();
         let (kind, record) = written(store, entry, range, rows);
-        store.core().shared.checked.lock().insert(&record.file.hash());
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
         {
@@ -536,7 +535,6 @@ mod tests {
                 .unwrap()
             });
             assert!(selected.is_empty(), "unchanged storage keeps its snapshot");
-            println!("snapshot selection logical_count_bytes={bytes} payload_copies={copies}");
             assert_eq!(copies, 0, "selection borrows its captured logical counts");
         }
     }

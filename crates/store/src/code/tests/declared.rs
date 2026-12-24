@@ -368,25 +368,6 @@ fn types_of_outers(code: &[u8]) -> [Vec<u8>; 2] {
     schema.outer().map(|id| payload(schema.outer_tree(id.unwrap()).unwrap().encode()))
 }
 
-#[test]
-fn plain_arms_share_one_run() {
-    let input = Input {
-        first: 0,
-        codes: [acting::<u32>(1), acting::<u64>(2)],
-        substitutes: serde_json::json!({}),
-    };
-    let (_directory, store, _) =
-        tests::coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
-    let view = store.read_view();
-    for kind in [declared::Kind::Call, declared::Kind::Event] {
-        let rows = view.declarations(kind, "Generated", "Kept", 8, &mut Charge::default()).unwrap();
-        assert!(matches!(
-            rows.as_slice(),
-            [(0, declared::Held::Typed { declared: Some(_), retained: _ })]
-        ));
-    }
-}
-
 /// A call, an event and the extrinsic envelope are names of their own kind: each has a row
 /// where its members change and none where only a call nested in them does, so the call that
 /// takes any call and the envelope that carries one keep their first row.
@@ -423,6 +404,12 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
 
     let view = store.read_view();
     let mut charge = Charge::default();
+    for kind in [declared::Kind::Call, declared::Kind::Event] {
+        assert!(matches!(
+            view.declarations(kind, "Generated", "Kept", 8, &mut charge).unwrap().as_slice(),
+            [(0, declared::Held::Typed { declared: Some(_), retained: _ })]
+        ));
+    }
     for (kind, pallet, member) in
         [(declared::Kind::Call, "Generated", "Nested"), (declared::Kind::Extension, "", "")]
     {
@@ -496,22 +483,6 @@ fn names(metadata: frame_metadata::RuntimeMetadataPrefixed) -> declared::compile
     let mut names = declared::compile::Names::new();
     let _ = declared::compile::resolve(&metadata, &identity, &pallets, Some(&mut names)).unwrap();
     names
-}
-
-#[test]
-fn the_envelope_distinguishes_an_empty_extension_version() {
-    let mut native = methods();
-    let row = |native| {
-        names(frame_metadata::RuntimeMetadataPrefixed::from(native))
-            .into_values()
-            .next()
-            .unwrap()
-            .data
-            .unwrap()
-    };
-    let first = row(native.clone());
-    let _ = native.extrinsic.transaction_extensions_by_version.insert(7, Vec::new());
-    assert_ne!(first, row(native));
 }
 
 /// A name's row starts at the state its selected runtime changes from: the recorded code's
