@@ -167,47 +167,12 @@ pub(crate) fn capture(
         return Err(StoreError::InvalidRange);
     };
     let mut charge = crate::import::charge(budget, 0)?;
-    let capture = Capture { view, head, budget };
-    let pinned = pin(&capture, inputs, first, &mut charge)?;
-    finish(&capture, pinned, charge)
-}
-
-/// The store a capture reads, the head it reads at and the budget it charges.
-#[derive(Clone, Copy)]
-struct Capture<'store> {
-    /// The publication every source of the statement uses.
-    view: &'store crate::ReadView,
-    /// The finalized head the capture reads at.
-    head: &'store Finalized,
-    /// The budget the capture charges, if any.
-    budget: Option<&'store Arc<shukuzo_core::memory::Budget>>,
-}
-
-/// What a capture holds once its first block is leased and its sources are bound.
-struct Pinned {
-    entries: Vec<Entry>,
-    blocks: RangeInclusive<u32>,
-    asked: u32,
-    sources: Arc<crate::store::Committed>,
-    inventory: availability::selection::Files,
-    hold: crate::store::Hold,
-    origin: Option<close::HistoryStart>,
-    has_index: bool,
-}
-
-/// Binds the capture's sources from its first block, including earlier runtime inputs.
-fn pin(
-    capture: &Capture<'_>,
-    inputs: &[Requested],
-    first: &RangeInclusive<u32>,
-    charge: &mut shukuzo_core::memory::Charge,
-) -> Result<Pinned, StoreError> {
-    let Capture { view, head, budget } = *capture;
     let store = view.store();
     let published = view.committed();
-    let mut selection = select(head, inputs, first, charge)?;
+    let mut selection = select(head, inputs, first, &mut charge)?;
     let end = *selection.blocks.end();
-    let has_index = index_inputs(published, &selection.blocks, &mut selection.entries, charge)?;
+    let has_index =
+        index_inputs(published, &selection.blocks, &mut selection.entries, &mut charge)?;
     let mut scoped = Vec::new();
     let mut scoped_charge = crate::import::charge(budget, 0)?;
     if has_index {
@@ -234,16 +199,41 @@ fn pin(
         store.chain().blocks_per_file(),
         budget,
     )?);
+    drop((scoped, scoped_charge));
     let origin = published.history_start(store.chain().blocks_per_file())?;
-    Ok(Pinned {
-        entries,
+    let states = published.published.states(head.header().number);
+    // reason: the body source lives as long as the capture and owns its hold.
+    let mut body_source = crate::import::blocks::capture_view(
+        view,
+        head,
+        blocks.clone(),
+        crate::store::Hold::Captured(from),
+        budget,
+    )?;
+    if entries.binary_search(&Entry::Extrinsics).is_ok() {
+        body_source.prepare_bodies()?;
+    }
+    // The physical catalogue can still answer the execution state below the public window.
+    let below_window = if published.published.first_kept != 0 && has_index {
+        Some(Arc::new(published.lookup_history(*blocks.end(), budget)?))
+    } else {
+        None
+    };
+    Ok(History {
+        core: Arc::clone(store.core()),
+        sources,
+        budget: budget.cloned(),
+        head: head.clone(),
         blocks,
         asked: *requested.start(),
-        sources,
-        inventory,
-        hold: crate::store::Hold::Captured(from),
+        entries,
         origin,
-        has_index,
+        states,
+        rows: parking_lot::Mutex::new(None),
+        body_source: Arc::new(body_source),
+        inventory,
+        below_window,
+        charge,
     })
 }
 
@@ -322,46 +312,6 @@ fn keep_input(
     }
     entries.push(entry.clone());
     Ok(())
-}
-
-fn finish(
-    capture: &Capture<'_>,
-    pinned: Pinned,
-    charge: shukuzo_core::memory::Charge,
-) -> Result<History, StoreError> {
-    let Capture { view, head, budget } = *capture;
-    let store = view.store();
-    let published = view.committed();
-    let Pinned { entries, blocks, asked, sources, inventory, hold, origin, has_index } = pinned;
-    let states = published.published.states(head.header().number);
-    // reason: the body source lives as long as the capture and owns its hold.
-    let mut body_source =
-        crate::import::blocks::capture_view(view, head, blocks.clone(), hold, budget)?;
-    if entries.binary_search(&Entry::Extrinsics).is_ok() {
-        body_source.prepare_bodies()?;
-    }
-    // The physical catalogue can still answer the execution state below the public window.
-    let below_window = if published.published.first_kept != 0 && has_index {
-        Some(Arc::new(published.lookup_history(*blocks.end(), budget)?))
-    } else {
-        None
-    };
-    Ok(History {
-        core: Arc::clone(store.core()),
-        sources,
-        budget: budget.cloned(),
-        head: head.clone(),
-        blocks,
-        asked,
-        entries,
-        origin,
-        states,
-        rows: parking_lot::Mutex::new(None),
-        body_source: Arc::new(body_source),
-        inventory,
-        below_window,
-        charge,
-    })
 }
 
 impl History {
