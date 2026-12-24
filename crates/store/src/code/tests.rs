@@ -405,6 +405,36 @@ fn declared_sources_load_no_recorded_code() {
     );
 }
 
+/// Written code is compiled ahead for the workers as the code that runs, so not at all where the
+/// chain input replaces it.
+#[test]
+fn replaced_code_is_not_compiled_ahead() {
+    let runtime = |spec_version, system_version| {
+        let metadata = shukuzo_test_support::runtime::empty_metadata();
+        shukuzo_test_support::runtime::metadata_code(spec_version, system_version, metadata)
+    };
+    let [kept, replaced, substitute] = [runtime(2, 1), runtime(3, 1), runtime(3, 0)];
+    let input = Input {
+        first: 0,
+        codes: [runtime(1, 1), kept.clone(), replaced.clone()],
+        substitutes: serde_json::json!({"1": format!("0x{}", hex::encode(&substitute))}),
+    };
+    let _store = coded(input, |number| number as usize, &[], |_| None, 2, None, 32);
+    for (code, ahead) in [(kept, true), (replaced, false), (substitute, true)] {
+        let asked = Arc::new(AtomicBool::new(false));
+        let load = Arc::clone(&asked);
+        let _ = shukuzo_test_support::runtime::executor()
+            .worker_form(&sp_crypto_hashing::blake2_256(&code), move || {
+                load.store(true, Ordering::SeqCst);
+                Ok(Arc::from(code))
+            })
+            .unwrap()
+            .wait(None)
+            .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), !ahead);
+    }
+}
+
 /// The metadata recorded for the head's executed code is the runtime's on cold and warm reads.
 #[test]
 fn cold_and_warm_metadata_answers_match_the_runtime() {
