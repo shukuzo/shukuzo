@@ -314,7 +314,7 @@ impl History {
             point::Request {
                 entry,
                 block,
-                prefix,
+                prefixes: Arc::from([prefix]),
                 limit: point::Limit { rows: max_rows, bytes: max_bytes },
                 provenance,
                 admit,

@@ -464,7 +464,7 @@ impl<R: StorageRow> HistoryRows<R> {
                 .is_some_and(|(_, branch, _)| first.key(branch) >= lower));
         }
         if let Some(rows) = &mut self.rows {
-            if !lower.starts_with(rows.prefix()) {
+            if !rows.reads(lower) {
                 return Ok(false);
             }
             let Some((batch, _)) = rows.handed(Some(lower)) else { return Ok(false) };
@@ -789,7 +789,7 @@ impl<R: StorageRow> HistoryRows<R> {
             crate::import::history::point::Request {
                 entry,
                 block,
-                prefix,
+                prefixes: Arc::from([prefix]),
                 limit: crate::import::history::point::Limit {
                     rows: AHEAD,
                     bytes: file::PAGE_BYTES,

@@ -1423,7 +1423,7 @@ fn a_client_point_read_below_the_window_refuses() {
             crate::import::history::point::Request {
                 entry: Entry::Main(Entry::of(b"a").into_owned()),
                 block: 4095,
-                prefix: b"a".to_vec(),
+                prefixes: Arc::from([b"a".to_vec()]),
                 limit: crate::import::history::point::Limit { rows: 8, bytes: 1 << 20 },
                 provenance: crate::import::history::point::Provenance::Applied,
                 admit: shukuzo_core::memory::Charge::default(),

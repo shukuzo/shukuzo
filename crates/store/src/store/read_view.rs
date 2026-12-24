@@ -610,19 +610,19 @@ impl ReadView {
         )
     }
 
-    /// Streams all live rows of `entry` under `prefix` at `block` in key order, optionally
-    /// resuming strictly after `after`, bounded by `max_rows` and `max_bytes`. Historical blocks
-    /// resolve through flat state and open at most one range file at a time.
+    /// Streams all live rows of `entry` under `prefixes` at `block` in key order, optionally
+    /// resuming strictly after `after`, each batch bounded by `max_rows` and `max_bytes`. The
+    /// prefixes are in order and none of them starts another.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the stream accepts the head, entry, block, prefix, resume key, batch bounds, provenance and memory charge"
+        reason = "the stream accepts the head, entry, block, prefixes, resume key, batch bounds, provenance and memory charge"
     )]
     pub fn as_of_rows(
         &self,
         head: &Finalized,
         entry: Entry,
         block: u32,
-        prefix: Vec<u8>,
+        prefixes: Arc<[Vec<u8>]>,
         after: Option<&[u8]>,
         max_rows: usize,
         max_bytes: usize,
@@ -635,7 +635,7 @@ impl ReadView {
             Arc::clone(&self.published),
             entry,
             block,
-            prefix,
+            prefixes,
             after,
             max_rows,
             max_bytes,

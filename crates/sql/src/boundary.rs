@@ -613,17 +613,6 @@ fn append<T>(all: &mut Vec<T>, batch: Vec<T>, owner: &mut Charge) -> Result<(), 
     Ok(())
 }
 
-struct PointCursor {
-    entry: Entry,
-    block: u32,
-    prefix: Vec<u8>,
-    rows: NonZeroU32,
-    provenance: Provenance,
-    after: Option<Vec<u8>>,
-    done: bool,
-    retained: Charge,
-}
-
 struct DefinitionsCursor {
     kind: Kind,
     through: u32,
@@ -634,7 +623,6 @@ struct DefinitionsCursor {
 
 enum Capture {
     History(Vec<Requested>),
-    Rows(Box<PointCursor>),
     Definitions(Box<DefinitionsCursor>),
     Scan(Box<Scan>),
     Postings(Box<Postings>),
@@ -1221,8 +1209,7 @@ requests! {
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, provenance: Provenance) -> (Vec<Option<Row>>, Reads);
     Writes key_write_ranges(entry: Entry, key: Vec<u8>, blocks: Blocks) -> Vec<Blocks>;
-    AsOf as_of_rows(entry: Entry, block: u32, prefix: Vec<u8>, rows: NonZeroU32, provenance: Provenance) -> Handle;
-    NextPoint [Clone, Copy] next_point(id: Handle) -> Option<(Vec<Row>, Reads)>;
+    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, rows: NonZeroU32, provenance: Provenance) -> (Vec<Row>, Reads, bool);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
@@ -1696,76 +1683,25 @@ impl Node {
         Ok(rows)
     }
 
-    fn as_of_rows(&mut self, request: AsOf, charge: &mut Charge) -> Answer<AsOf> {
-        let AsOf { entry, block, prefix, rows, provenance } = request;
-        let mut retained = self.budget.charge(0)?;
-        retained.grow(2 * (entry.encoded_size() + prefix.len()))?;
-        let view = self.view();
-        let validated = view.as_of_rows(
+    fn as_of_rows(&self, request: AsOf, charge: &mut Charge) -> Answer<AsOf> {
+        let AsOf { entry, block, prefixes, after, rows, provenance } = request;
+        let mut cursor = self.view().as_of_rows(
             &self.head,
-            entry.clone(),
+            entry,
             block,
-            prefix.clone(),
-            None,
+            Arc::from(prefixes),
+            after.as_deref(),
             scan::size(rows).get(),
             crate::table::BATCH_BYTES,
             provenance,
             charge.split(0),
         )?;
-        drop(validated);
-        self.keep(
-            PointCursor {
-                entry,
-                block,
-                prefix,
-                rows,
-                provenance,
-                after: None,
-                done: false,
-                retained,
-            },
-            Capture::Rows,
-        )
-    }
-
-    fn next_point(&mut self, request: NextPoint, charge: &mut Charge) -> Answer<NextPoint> {
-        let NextPoint { id } = request;
-        let view = self.view();
-        let Some((Capture::Rows(point), _)) = self.captures.get_mut(&id) else {
-            return Err(Failure::InvalidHandle);
+        let Some((batch, reads)) = cursor.next_admitted() else {
+            return Ok((Vec::new(), Vec::new(), true));
         };
-        if point.done {
-            return Ok(None);
-        }
-        let mut cursor = view.as_of_rows(
-            &self.head,
-            point.entry.clone(),
-            point.block,
-            point.prefix.clone(),
-            point.after.as_deref(),
-            scan::size(point.rows).get(),
-            crate::table::BATCH_BYTES,
-            point.provenance,
-            charge.split(0),
-        )?;
-        let next = cursor.next_admitted();
-        drop(cursor);
-        let Some((batch, reads)) = next else {
-            point.done = true;
-            return Ok(None);
-        };
-        let (rows, batch_charge) = batch?.into_parts();
-        charge.absorb(batch_charge);
-        if let Some(last) = rows.last() {
-            let key = Vec::from(last.key());
-            point
-                .retained
-                .resize(2 * (point.entry.encoded_size() + point.prefix.len()) + key.capacity())?;
-            point.after = Some(key);
-        } else {
-            point.done = true;
-        }
-        Ok(Some((rows, reads)))
+        let (found, held) = batch?.into_parts();
+        charge.absorb(held);
+        Ok((found, reads, cursor.finished()))
     }
 
     fn history(&mut self, request: StartHistory, _charge: &Charge) -> Answer<StartHistory> {

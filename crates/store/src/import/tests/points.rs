@@ -579,7 +579,7 @@ fn key_pages_resume_after_a_range_merge_replaces_segments() {
         crate::import::history::point::Request {
             entry,
             block: 31,
-            prefix: prefix.to_vec(),
+            prefixes: Arc::from([prefix.to_vec()]),
             limit: crate::import::history::point::Limit { rows: 8, bytes: 32 << 10 },
             provenance: crate::import::history::point::Provenance::Reported,
             admit,

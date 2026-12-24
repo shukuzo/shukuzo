@@ -1,4 +1,5 @@
 use core::iter::Peekable;
+use core::mem;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeSet, VecDeque};
@@ -317,8 +318,10 @@ pub(crate) struct PointRows {
     block: u32,
     provenance: Provenance,
     targets: Peekable<vec::IntoIter<Target>>,
-    /// The prefix whose rows are being read.
-    prefix: Option<Capture>,
+    /// The whole keys or the prefixes being read, and the last key read under the prefixes.
+    keys: Vec<Vec<u8>>,
+    exact: bool,
+    after: Option<Vec<u8>>,
     batch_size: NonZeroUsize,
     blocks: Option<RangeInclusive<u32>>,
     first_write: Option<u32>,
@@ -352,52 +355,60 @@ impl PointRows {
         }
     }
 
-    /// Whole keys go out a batch at a time, and a prefix is read to its end.
+    /// The next page of the rows under the targets. Whole keys go out together, and so do prefixes.
     fn read(&mut self) -> Result<Option<(Vec<Row>, Reads)>> {
-        // Bound: each pass ends a prefix or takes a target.
-        loop {
-            if let Some(cursor) = &self.prefix {
-                let next = cursor
-                    .client
-                    .next_point(cursor.id)
-                    .map_err(|error| error.into_error().context("point"))?;
-                if next.is_some() {
-                    return Ok(next);
-                }
-                self.prefix = None;
-            }
-            let Some(target) = self.targets.next() else { return Ok(None) };
-            if !target.exact {
-                let id = self
-                    .client
-                    .as_of_rows(
-                        self.entry.clone(),
-                        self.block,
-                        target.key,
-                        history::row_limit(self.batch_size),
-                        self.provenance,
-                    )
-                    .map_err(|error| error.into_error().context("storage"))?;
-                self.prefix = Some(Capture { client: Arc::clone(&self.client), id });
-                continue;
-            }
-            let mut keys = vec![target.key];
-            // Bound: one batch of keys.
-            while keys.len() < self.batch_size.get()
-                && let Some(Target { key, exact: _ }) = self.targets.next_if(|next| next.exact)
+        if self.keys.is_empty() {
+            let Some(first) = self.targets.next() else { return Ok(None) };
+            let mut bytes = first.key.len();
+            self.exact = first.exact;
+            self.keys.push(first.key);
+            // Bound: each pass takes a target until the request is full.
+            while self.keys.len() < self.batch_size.get()
+                && let Some(target) = self.targets.next_if(|next| {
+                    next.exact == self.exact
+                        && bytes + next.key.len() <= boundary::MAX_REQUEST_BYTES / 2
+                })
             {
-                keys.push(key);
+                bytes += target.key.len();
+                self.keys.push(target.key);
             }
-            let pairs: Vec<_> = keys.iter().map(|key| (Some(key.as_slice()), self.block)).collect();
-            let (rows, reads) = self.client.point_pairs(
-                &self.entry,
-                history::point_keys(&pairs),
-                self.provenance,
-                "storage",
-                &mut Charge::default(),
-            )?;
-            return Ok(Some((rows.into_iter().flatten().collect(), reads)));
         }
+        let page = if self.exact {
+            self.read_keys()?
+        } else {
+            self.read_prefixes().map_err(|error| error.into_error().context("storage"))?
+        };
+        Ok(Some(page))
+    }
+
+    fn read_keys(&mut self) -> Result<(Vec<Row>, Reads)> {
+        let keys = mem::take(&mut self.keys);
+        let pairs: Vec<_> = keys.iter().map(|key| (Some(key.as_slice()), self.block)).collect();
+        let (rows, reads) = self.client.point_pairs(
+            &self.entry,
+            history::point_keys(&pairs),
+            self.provenance,
+            "storage",
+            &mut Charge::default(),
+        )?;
+        Ok((rows.into_iter().flatten().collect(), reads))
+    }
+
+    fn read_prefixes(&mut self) -> Result<(Vec<Row>, Reads), Failure> {
+        let (rows, reads, finished) = self.client.as_of_rows(
+            self.entry.clone(),
+            self.block,
+            self.keys.clone(),
+            self.after.take(),
+            history::row_limit(self.batch_size),
+            self.provenance,
+        )?;
+        if finished {
+            self.keys.clear();
+        } else {
+            self.after = rows.last().map(|row| Vec::from(row.key()));
+        }
+        Ok((rows, reads))
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
@@ -478,7 +489,9 @@ pub(crate) fn rows(
                 block: *block,
                 provenance: *provenance,
                 targets: targets.into_iter().peekable(),
-                prefix: None,
+                keys: Vec::new(),
+                exact: false,
+                after: None,
                 batch_size: reading.batch_size.min(decoded),
                 blocks: if reported { Some(blocks.clone()) } else { None },
                 first_write,

@@ -4183,7 +4183,7 @@ pub(crate) mod tests {
                     crate::import::history::point::Request {
                         entry: Entry::Main(Entry::of(&large).into_owned()),
                         block: begun,
-                        prefix: large.to_vec(),
+                        prefixes: Arc::from([large.to_vec()]),
                         limit: crate::import::history::point::Limit {
                             rows: crate::file::PAGE_ROWS as usize,
                             bytes: usize::MAX,

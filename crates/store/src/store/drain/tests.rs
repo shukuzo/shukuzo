@@ -1005,7 +1005,7 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
         crate::import::history::point::Request {
             entry,
             block: 2 * first + 31,
-            prefix: vec![0x44; 32],
+            prefixes: std::sync::Arc::from([vec![0x44; 32]]),
             limit: crate::import::history::point::Limit { rows: 16, bytes: 1 << 20 },
             provenance: crate::import::history::point::Provenance::Reported,
             admit: shukuzo_core::memory::Charge::default(),

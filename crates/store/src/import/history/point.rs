@@ -96,8 +96,8 @@ pub(crate) struct Request {
     pub entry: Entry,
     /// The block read at.
     pub block: u32,
-    /// The prefix every key read starts with.
-    pub prefix: Vec<u8>,
+    /// The prefixes of the keys read, in order, none of them starting another.
+    pub prefixes: Arc<[Vec<u8>]>,
     /// The most one batch holds.
     pub limit: Limit,
     /// Whether the rows carry the block that wrote them.
@@ -174,11 +174,14 @@ impl<'entry> StorageEntry<'entry> {
     }
 }
 
-/// Normalises an unbounded lower bound to `Included(prefix)`.
-fn lower_bound<'bound>(from: &Bound<&'bound [u8]>, prefix: &'bound [u8]) -> Bound<&'bound [u8]> {
-    match *from {
-        Bound::Unbounded => Bound::Included(prefix),
-        bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound,
+/// Normalises an unbounded lower bound to the first of `prefixes`.
+fn lower_bound<'bound>(
+    from: &Bound<&'bound [u8]>,
+    prefixes: &'bound [Vec<u8>],
+) -> Bound<&'bound [u8]> {
+    match (from, prefixes.first()) {
+        (Bound::Unbounded, Some(prefix)) => Bound::Included(prefix),
+        (bound, _) => *bound,
     }
 }
 
@@ -187,7 +190,7 @@ pub struct Rows<R: StorageRow> {
     core: Arc<Core>,
     entry: Entry,
     block: u32,
-    prefix: Vec<u8>,
+    prefixes: Arc<[Vec<u8>]>,
     from: Bound<Vec<u8>>,
     to: Bound<Vec<u8>>,
     limit: Limit,
@@ -216,7 +219,7 @@ impl<R: StorageRow> fmt::Debug for Rows<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut shown = f.debug_struct("Rows");
         let _ = shown.field("chain", &self.core.chain.genesis_hash()).field("block", &self.block);
-        shown.field("prefix", &self.prefix).field("ended", &self.ended).finish_non_exhaustive()
+        shown.field("prefixes", &self.prefixes).field("ended", &self.ended).finish_non_exhaustive()
     }
 }
 
@@ -391,7 +394,7 @@ struct Keys<'file> {
     snapshot: bool,
     pages: file::raw::paged::Pages<'file>,
     next: Option<file::raw::paged::At>,
-    /// The current page's upper-bound result; prefix, upper key and window stay fixed for this
+    /// The current page's upper-bound result; prefixes, upper key and window stay fixed for this
     /// source's walk, including when a retained merge resumes in another batch.
     bounds: Option<(u32, bool)>,
     /// The cursor's lower bound, until the walk passes it within its first page.
@@ -439,14 +442,14 @@ impl<R: StorageRow> Rows<R> {
         hold: crate::store::Hold,
         publication: Arc<crate::state::kept::Publication>,
     ) -> Self {
-        let Request { entry, block, prefix, limit, provenance, admit } = request;
+        let Request { entry, block, prefixes, limit, provenance, admit } = request;
         let seed = Seed::state(&publication.committed().published, &entry, block, provenance);
         let branch = Arc::clone(publication.layers(block).branch);
         Self {
             core,
             entry,
             block,
-            prefix,
+            prefixes,
             from: Bound::Unbounded,
             to: Bound::Unbounded,
             limit,
@@ -470,9 +473,9 @@ impl<R: StorageRow> Rows<R> {
         self.rows
     }
 
-    /// The entry prefix every key of this cursor begins with (empty for child tries).
-    pub(crate) fn prefix(&self) -> &[u8] {
-        &self.prefix
+    /// Whether `key` starts with a prefix this cursor reads.
+    pub(crate) fn reads(&self, key: &[u8]) -> bool {
+        self.prefixes.iter().any(|prefix| key.starts_with(prefix))
     }
 
     pub(crate) fn seek(
@@ -494,7 +497,7 @@ impl<R: StorageRow> Rows<R> {
             })
             .sum();
         self.admit.grow(bytes)?;
-        let lower = lower_bound(&from, self.prefix.as_slice());
+        let lower = lower_bound(&from, &self.prefixes);
         self.ended = crate::store::inverted(&lower, &to)
             || matches!((lower, to),
                 (Bound::Included(first), Bound::Excluded(second))
@@ -631,17 +634,17 @@ impl<R: StorageRow> Rows<R> {
                 (Vec::new(), boundary, Some(opened))
             }
         };
-        #[expect(clippy::disallowed_methods, reason = "an unbounded cursor has no kept lower key")]
+        let from = self.from.as_ref().map(Vec::as_slice);
         let frame = Frame {
             provenance: self.provenance,
             published,
             branch: &self.layers.1,
             entry: &self.entry,
             block: self.block,
-            prefix: self.prefix.as_slice(),
-            from: &self.from,
+            prefixes: &self.prefixes,
+            from: lower_bound(&from, &self.prefixes),
             to: self.to.as_ref().map(Vec::as_slice),
-            from_bytes: bound_key(&self.from).map_or(0, <[u8]>::len),
+            longest: longest(&from, &self.prefixes),
             blocks_per_file: self.core.chain.blocks_per_file(),
             boundary,
             core: &self.core,
@@ -692,14 +695,14 @@ struct Frame<'frame> {
     entry: &'frame Entry,
     /// The block read at.
     block: u32,
-    /// The prefix every key read starts with.
-    prefix: &'frame [u8],
+    /// The prefixes of the keys read, in order, none of them starting another.
+    prefixes: &'frame [Vec<u8>],
     /// The cursor's lower bound.
-    from: &'frame Bound<Vec<u8>>,
+    from: Bound<&'frame [u8]>,
     /// The cursor's upper bound.
     to: Bound<&'frame [u8]>,
-    /// The bytes of the lower bound's key, which each source opened from it admits.
-    from_bytes: usize,
+    /// The longest key a source is opened or sought at, whose bytes each source admits.
+    longest: &'frame [u8],
     /// The blocks of one file range.
     blocks_per_file: u32,
     boundary: u32,
@@ -708,11 +711,56 @@ struct Frame<'frame> {
     continue_at: Option<&'frame [u8]>,
 }
 
-impl Frame<'_> {
+/// Where a key is among the keys a cursor reads.
+enum Standing<'frame> {
+    /// Under one of the prefixes.
+    Within,
+    /// Under none, before this next one.
+    Before(&'frame [u8]),
+    /// After every key read.
+    Past,
+}
+
+impl<'frame> Frame<'frame> {
     /// Whether `key` belongs to the entry read.
     fn wanted(&self, key: &[u8]) -> bool {
         entry_holds(self.entry, key)
     }
+
+    /// Where `key` is among the keys read.
+    fn standing(&self, key: &[u8]) -> Standing<'frame> {
+        let past = match self.to {
+            Bound::Included(to) => key > to,
+            Bound::Excluded(to) => key >= to,
+            Bound::Unbounded => false,
+        };
+        // reason: no prefix starts another, so only the last one up to the key can start it.
+        let next = self.prefixes.partition_point(|prefix| prefix.as_slice() <= key);
+        let last = next.checked_sub(1).and_then(|last| self.prefixes.get(last));
+        match (last, self.prefixes.get(next)) {
+            _ if past => Standing::Past,
+            (Some(prefix), _) if key.starts_with(prefix) => Standing::Within,
+            (_, Some(prefix)) => Standing::Before(prefix),
+            (_, None) => Standing::Past,
+        }
+    }
+
+    /// The trie of the entry read.
+    fn trie(&self) -> Result<Trie<'frame>, StoreError> {
+        Ok(Trie::of(StorageEntry::try_from_entry(self.entry)?.child()))
+    }
+}
+
+/// The longest of `prefixes` and the key of `from`.
+fn longest<'bound>(from: &Bound<&'bound [u8]>, prefixes: &'bound [Vec<u8>]) -> &'bound [u8] {
+    let from = match *from {
+        Bound::Included(key) | Bound::Excluded(key) => key,
+        Bound::Unbounded => &[],
+    };
+    prefixes
+        .iter()
+        .map(Vec::as_slice)
+        .fold(from, |longest, prefix| if prefix.len() > longest.len() { prefix } else { longest })
 }
 
 /// The sources a batch's first read opens besides the entry's changes files: its snapshot file
@@ -916,24 +964,13 @@ fn open_sources<'frame, F: FnMut(usize) -> Result<(), StoreError>>(
     reserve: &mut F,
 ) -> Result<(), StoreError> {
     let Some(Opened { snapshot, flat, held }) = opened else { return Ok(()) };
-    let from_bytes = frame.from_bytes;
     if flat {
-        inputs.push(Input {
-            source: Source::Flat(flat_rows(
-                &frame.published.published.view,
-                frame.entry,
-                frame.prefix,
-                &frame.from.as_ref().map(Vec::as_slice),
-                &frame.to,
-                reserve,
-            )?),
-            ended: false,
-        });
+        inputs.push(Input { source: Source::Flat(flat_rows(frame, reserve)?), ended: false });
     } else {
-        open_files(frame, inputs, snapshot, from_bytes, lent, reserve)?;
+        open_files(frame, inputs, snapshot, lent, reserve)?;
     }
     open_held(frame, inputs, held, reserve)?;
-    open_indexed(frame, inputs, from_bytes, reserve)
+    open_indexed(frame, inputs, reserve)
 }
 
 /// Opens the entry's changes files and snapshot as sources, each from the bounds and one
@@ -942,7 +979,6 @@ fn open_files<'frame, F: FnMut(usize) -> Result<(), StoreError>>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
     snapshot: Option<Catalogued<'frame>>,
-    from_bytes: usize,
     lent: &mut Lent,
     reserve: &mut F,
 ) -> Result<(), StoreError> {
@@ -978,7 +1014,7 @@ fn open_files<'frame, F: FnMut(usize) -> Result<(), StoreError>>(
             };
             let window = file::raw::paged::Window { lower, block };
             let opened = (held, region, opening);
-            let source = file_source(opened, frame, window, from_bytes, lent, reserve)?;
+            let source = file_source(opened, frame, window, lent, reserve)?;
             if let Some(source) = source {
                 inputs.push(Input { source, ended: false });
             }
@@ -994,42 +1030,38 @@ fn file_source<F: FnMut(usize) -> Result<(), StoreError>>(
     opened: (crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads),
     frame: &Frame<'_>,
     window: file::raw::paged::Window,
-    from_bytes: usize,
     lent: &mut Lent,
     reserve: &mut F,
 ) -> Result<Option<Source<'static>>, StoreError> {
-    let (from, prefix, to) = (frame.from, frame.prefix, frame.to);
-    let from_key = match from {
-        Bound::Unbounded => prefix,
-        Bound::Included(key) | Bound::Excluded(key) => key.as_slice(),
-    };
     // reason: the kept fences tell, with no reader, whether the region holds a key in the
     // cursor's bounds and whether its first key is after the cursor's bound.
     let fenced = match opened.1.bounds().get().map(Option::as_ref) {
         None => false,
         Some(None) => return Ok(None),
         Some(Some(bounds)) => {
-            let (first_key, last) = (&*bounds.first, &*bounds.last);
-            let past = match from {
-                Bound::Excluded(_) => from_key >= last,
-                Bound::Included(_) | Bound::Unbounded => from_key > last,
+            let (first, last) = (&*bounds.first, &*bounds.last);
+            let (past, from) = match frame.from {
+                Bound::Included(from) => (from > last, from),
+                Bound::Excluded(from) => (from >= last, from),
+                // reason: only a cursor of no prefix has no lower bound, and it reads no key.
+                Bound::Unbounded => return Ok(None),
             };
-            let beyond = match to {
-                Bound::Included(to) => first_key > to,
-                Bound::Excluded(to) => first_key >= to,
-                Bound::Unbounded => false,
-            } || (first_key > prefix && !first_key.starts_with(prefix));
+            let beyond = match frame.standing(from.max(first)) {
+                Standing::Within => false,
+                Standing::Before(prefix) => prefix > last,
+                Standing::Past => true,
+            };
             if past || beyond {
                 return Ok(None);
             }
-            from_key < first_key
+            from < first
         }
     };
     if fenced {
         return Ok(Some(Source::Fenced(Fenced { opening: Some(opened), window })));
     }
-    reserve(from_bytes.max(prefix.len()))?;
-    let start = lower_bound(&from.as_ref().map(Vec::as_slice), prefix).map(Vec::from);
+    reserve(frame.longest.len())?;
+    let start = frame.from.map(Vec::from);
     let (held, region, opening) = opened;
     Ok(Some(Source::Keys(Keys::open(held, &region, opening, start, window, lent, reserve)?)))
 }
@@ -1041,7 +1073,7 @@ fn open_held<F: FnMut(usize) -> Result<(), StoreError>>(
     cursor: Option<Cursor>,
     reserve: &mut F,
 ) -> Result<(), StoreError> {
-    let trie = Trie::of(StorageEntry::try_from_entry(frame.entry)?.child());
+    let trie = frame.trie()?;
     if !frame.branch.wrote(trie) {
         return Ok(());
     }
@@ -1050,8 +1082,7 @@ fn open_held<F: FnMut(usize) -> Result<(), StoreError>>(
         Some(cursor) => cursor,
         None => {
             reserve(Cursor::bytes())?;
-            let from = lower_bound(&frame.from.as_ref().map(Vec::as_slice), frame.prefix);
-            frame.branch.cursor(trie, &from)
+            frame.branch.cursor(trie, &frame.from)
         }
     };
     inputs.push(Input {
@@ -1070,24 +1101,20 @@ fn open_held<F: FnMut(usize) -> Result<(), StoreError>>(
 fn open_indexed<F: FnMut(usize) -> Result<(), StoreError>>(
     frame: &Frame<'_>,
     inputs: &mut Vec<Input<'static>>,
-    from_bytes: usize,
     reserve: &mut F,
 ) -> Result<(), StoreError> {
     let (entry, block) = (frame.entry, frame.block);
-    let (prefix, from) = (frame.prefix, frame.from);
     let (published, boundary) = (frame.published, frame.boundary);
     for (&first, index) in published.published.indexes.iter().rev() {
         if first > block || index.last().is_none_or(|last| last <= boundary) {
             continue;
         }
         let Some(keys) = index.keys(entry) else { continue };
-        reserve(3 * size_of::<Input<'static>>() + from_bytes)?;
-        reserve(prefix.len())?;
-        let start = lower_bound(&from.as_ref().map(Vec::as_slice), prefix).map(Vec::from);
+        reserve(3 * size_of::<Input<'static>>() + frame.longest.len())?;
         inputs.push(Input {
             source: Source::Indexed(Indexed {
                 keys: keys.clone(),
-                from: start,
+                from: frame.from.map(Vec::from),
                 head: None,
                 reader: None,
                 workspace: 0,
@@ -1116,45 +1143,43 @@ fn batch_reserve(
     Ok(())
 }
 
+/// Opens the entry's flat rows as a source, admitting the longest range its walk seeks.
 fn flat_rows<F: FnMut(usize) -> Result<(), StoreError>>(
-    tables: &Arc<crate::store::view::View>,
-    entry: &Entry,
-    prefix: &[u8],
-    from: &Bound<&[u8]>,
-    to: &Bound<&[u8]>,
+    frame: &Frame<'_>,
     reserve: &mut F,
 ) -> Result<Flat, StoreError> {
-    let (from, to) = (*from, *to);
-    let child_bytes = match entry {
+    let child = match frame.entry {
         Entry::Child(child) => {
-            sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.len() + child.len()
+            let prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+            reserve(prefix.len() + child.len())?;
+            Some([prefix, child.as_ref()].concat())
         }
-        Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => 0,
-    };
-    reserve(3 * size_of::<Input<'static>>() + child_bytes)?;
-    let child = match entry {
-        Entry::Child(child) => Some(
-            [sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()]
-                .concat(),
-        ),
         Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
     };
-    let lower = match from {
-        Bound::Unbounded => Bound::Included(prefix),
-        bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound,
-    };
-    reserve(flat_range_bytes(child.as_ref(), &lower, &to)?)?;
-    let native = match child {
-        None => Either::Left((tables.head()?.range::<&[u8]>((lower, to))?, None)),
+    let longest = flat_range_bytes(child.as_ref(), &Bound::Included(frame.longest), &frame.to)?;
+    reserve(3 * size_of::<Input<'static>>() + longest)?;
+    let view = &frame.published.published.view;
+    let native = flat_walk(view, child, &frame.from, &frame.to)?;
+    Ok(Flat { capacity: 0, native, view: Arc::clone(view), head: None })
+}
+
+/// The head rows of the main trie, or of `child`'s, from `from` to `to`.
+fn flat_walk(
+    view: &crate::store::view::View,
+    child: Option<Vec<u8>>,
+    from: &Bound<&[u8]>,
+    to: &Bound<&[u8]>,
+) -> Result<FlatRows, StoreError> {
+    Ok(match child {
+        None => Either::Left((view.head()?.range::<&[u8]>((*from, *to))?, None)),
         Some(child) => {
-            let rows = tables.child_head()?.range((
-                lower.map(|key| (child.as_slice(), key)),
+            let rows = view.child_head()?.range((
+                from.map(|key| (child.as_slice(), key)),
                 to.map(|key| (child.as_slice(), key)),
             ))?;
             Either::Right((child, rows, None))
         }
-    };
-    Ok(Flat { capacity: 0, native, view: Arc::clone(tables), head: None })
+    })
 }
 
 /// The bytes a flat range from `lower` to `upper` holds: each bound's, serialized and copied.
@@ -1263,19 +1288,18 @@ impl Keys<'_> {
         frame: &Frame<'_>,
         decoding: &mut file::raw::paged::Decoding,
     ) -> Result<(), StoreError> {
-        let (prefix, to) = (frame.prefix, frame.to);
         let window = self.window;
-        // Bound: pass runs until a wanted version, the upper bound, EOF or an error.
+        // Bound: pass runs and seek later prefixes until a wanted version, the upper bound, EOF
+        // or an error.
         let head = loop {
             let Some(at) = self.next else { break None };
             // reason: a run with no version this source serves is passed without loading it,
-            // unless its key ends the walk; the walk reaches only keys at or after the prefix, so
-            // every key after one past the bounds is past them too.
+            // unless its key ends the walk.
             let Some(walked) = self.pages.pass(
                 decoding,
                 at,
                 window,
-                |key: &[u8]| past_bounds(key, prefix, &to),
+                |key: &[u8]| matches!(frame.standing(key), Standing::Past),
                 &mut self.bounds,
             )?
             else {
@@ -1294,12 +1318,19 @@ impl Keys<'_> {
             if !matches!(self.from, Bound::Unbounded) {
                 self.from = Bound::Unbounded;
             }
-            if past_bounds(key, prefix, &to) {
-                self.next = None;
-                break None;
-            }
-            if !frame.wanted(key) {
-                continue;
+            match frame.standing(key) {
+                Standing::Within if frame.wanted(key) => {}
+                Standing::Within => continue,
+                Standing::Before(prefix) => {
+                    let from = Bound::Included(prefix);
+                    self.next = self.pages.walk_from(decoding, &from)?;
+                    self.from = from.map(Vec::from);
+                    continue;
+                }
+                Standing::Past => {
+                    self.next = None;
+                    break None;
+                }
             }
             if let Some((version, payload)) = walked.chosen()
                 && version >= window.lower
@@ -1360,41 +1391,48 @@ impl Fenced {
 }
 
 impl Flat {
-    /// Steps to the next row in the prefix. A row is decoded once here and once more only if its
-    /// key wins. `applied` is the block an applied row is written at.
-    fn advance<R: StorageRow>(
-        &mut self,
-        entry: &Entry,
-        prefix: &[u8],
-        provenance: Provenance,
-        applied: u32,
-    ) -> Result<(), StoreError> {
-        let row = match &mut self.native {
-            Either::Left((rows, _)) => rows.next().transpose()?.map(Either::Left),
-            Either::Right((child, rows, _)) => match rows.next().transpose()? {
-                Some((key, row)) if key.value().0 == child.as_slice() => {
-                    Some(Either::Right((key, row)))
-                }
-                Some(_) | None => None,
-            },
-        };
+    /// Steps to the next row under a prefix. A row is decoded once here and once more only if its
+    /// key wins.
+    fn advance<R: StorageRow>(&mut self, frame: &Frame<'_>) -> Result<(), StoreError> {
         self.head = None;
-        if let Some(row) = row {
-            let value = flat_value(&row);
+        // Bound: each pass takes the next row or seeks a later prefix.
+        loop {
+            let row = match &mut self.native {
+                Either::Left((rows, _)) => rows.next().transpose()?.map(Either::Left),
+                Either::Right((child, rows, _)) => match rows.next().transpose()? {
+                    Some((key, row)) if key.value().0 == child.as_slice() => {
+                        Some(Either::Right((key, row)))
+                    }
+                    Some(_) | None => None,
+                },
+            };
+            let Some(row) = row else { return Ok(()) };
             let key = flat_key(&row);
-            if key.starts_with(prefix) && entry_holds(entry, key) {
-                // reason: a value-only row orders at the applied block, below every later indexed
-                // or held write or deletion; only a block projection reads its write.
-                let written = match provenance {
-                    Provenance::Reported => value.history.block,
-                    Provenance::Applied => applied,
-                };
-                let held = StorageBytes { hashed: value.hashed, bytes: value.payload() };
-                let length = key.len() + R::payload_bytes(Some(held));
-                self.head = Some((row, written, length));
+            match frame.standing(key) {
+                Standing::Within if frame.wanted(key) => {}
+                Standing::Within | Standing::Past => return Ok(()),
+                Standing::Before(prefix) => {
+                    let child = match &mut self.native {
+                        Either::Left(_) => None,
+                        Either::Right((child, _, _)) => Some(mem::take(child)),
+                    };
+                    self.native =
+                        flat_walk(&self.view, child, &Bound::Included(prefix), &frame.to)?;
+                    continue;
+                }
             }
+            let value = flat_value(&row);
+            // reason: a value-only row orders at the applied block, below every later indexed
+            // or held write or deletion; only a block projection reads its write.
+            let written = match frame.provenance {
+                Provenance::Reported => value.history.block,
+                Provenance::Applied => frame.published.published.view.applied,
+            };
+            let held = StorageBytes { hashed: value.hashed, bytes: value.payload() };
+            let length = key.len() + R::payload_bytes(Some(held));
+            self.head = Some((row, written, length));
+            return Ok(());
         }
-        Ok(())
     }
 
     fn head(&self) -> Option<(&[u8], u32)> {
@@ -1497,19 +1535,26 @@ fn projection_bytes(key: usize, row: usize) -> Result<usize, StoreError> {
 
 impl Held {
     /// Steps to the first key whose newest write follows the snapshot or interval base.
-    fn advance(&mut self, frame: &Frame<'_>) {
+    fn advance(&mut self, frame: &Frame<'_>) -> Result<(), StoreError> {
         self.stands = false;
-        // Bound: each pass consumes one held key or stops at the first match or upper bound.
+        // Bound: each pass consumes one held key, seeks a later prefix or stops at the first
+        // match or upper bound.
         while let Some((key, place)) = self.cursor.write() {
-            if past_bounds(key, frame.prefix, &frame.to) {
-                break;
+            match frame.standing(key) {
+                Standing::Within => {
+                    if frame.wanted(key) && place.number() > frame.boundary {
+                        self.stands = true;
+                        break;
+                    }
+                    self.cursor.advance();
+                }
+                Standing::Before(prefix) => {
+                    self.cursor = self.branch.cursor(frame.trie()?, &Bound::Included(prefix));
+                }
+                Standing::Past => break,
             }
-            if frame.wanted(key) && place.number() > frame.boundary {
-                self.stands = true;
-                break;
-            }
-            self.cursor.advance();
         }
+        Ok(())
     }
 
     /// The key this source stands at and its newest write.
@@ -1625,7 +1670,6 @@ impl Indexed {
         reserve: &mut F,
     ) -> Result<(), StoreError> {
         let block = frame.block;
-        let (prefix, to) = (frame.prefix, frame.to);
         let boundary = frame.boundary;
         // Bound: exclude each key until a version wins, the range ends or an error occurs.
         let head = loop {
@@ -1636,14 +1680,13 @@ impl Indexed {
             else {
                 break None;
             };
-            if !key.starts_with(prefix)
-                || match to {
-                    Bound::Included(to) => **key > *to,
-                    Bound::Excluded(to) => **key >= *to,
-                    Bound::Unbounded => false,
+            match frame.standing(key) {
+                Standing::Within => {}
+                Standing::Before(prefix) => {
+                    self.from = Bound::Included(Vec::from(prefix));
+                    continue;
                 }
-            {
-                break None;
+                Standing::Past => break None,
             }
             grow(&mut self.capacity, key.len(), reserve)?;
             // reason: the walk's last key replaces the bound in its own buffer.
@@ -1749,13 +1792,8 @@ impl Input<'_> {
         reserve: &mut F,
     ) -> Result<(), StoreError> {
         match &mut self.source {
-            Source::Flat(flat) => flat.advance::<R>(
-                frame.entry,
-                frame.prefix,
-                frame.provenance,
-                frame.published.published.view.applied,
-            )?,
-            Source::Held(held) => held.advance(frame),
+            Source::Flat(flat) => flat.advance::<R>(frame)?,
+            Source::Held(held) => held.advance(frame)?,
             Source::Keys(keys) => keys.advance(frame, &mut lent.decoding)?,
             Source::Fenced(fenced) => {
                 let mut keys = fenced.open(lent, reserve)?;
@@ -1820,16 +1858,6 @@ fn grow<F: FnMut(usize) -> Result<(), StoreError>>(
     Ok(())
 }
 
-/// Whether `key` is outside the keys under `prefix` and up to `to`.
-fn past_bounds(key: &[u8], prefix: &[u8], to: &Bound<&[u8]>) -> bool {
-    !key.starts_with(prefix)
-        || match *to {
-            Bound::Included(to) => key > to,
-            Bound::Excluded(to) => key >= to,
-            Bound::Unbounded => false,
-        }
-}
-
 /// Adds a released reader's counters to `reads`, its file's row admitted once.
 fn add<F: FnMut(usize) -> Result<(), StoreError>>(
     reads: &mut Reads,
@@ -1853,14 +1881,12 @@ fn add<F: FnMut(usize) -> Result<(), StoreError>>(
     Ok(())
 }
 
-fn bound_key(bound: &Bound<Vec<u8>>) -> Option<&[u8]> {
-    match bound {
-        Bound::Included(key) | Bound::Excluded(key) => Some(key),
-        Bound::Unbounded => None,
-    }
-}
-
 impl Rows<file::Row> {
+    /// Whether the batches so far hold every row, which one ended by its limit does not tell.
+    pub fn finished(&self) -> bool {
+        self.merge.as_ref().is_none_or(|merge| merge.inputs.iter().all(|input| input.ended))
+    }
+
     /// Returns the next batch together with the charge that keeps its rows admitted until dropped.
     pub fn next_admitted(&mut self) -> AdmittedBatch<file::Row> {
         self.next_admitted_row()
@@ -3403,7 +3429,7 @@ pub(crate) fn as_of_rows(
     published: Arc<Committed>,
     entry: Entry,
     block: u32,
-    prefix: Vec<u8>,
+    prefixes: Arc<[Vec<u8>]>,
     after: Option<&[u8]>,
     max_rows: usize,
     max_bytes: usize,
@@ -3414,9 +3440,12 @@ pub(crate) fn as_of_rows(
         return Err(StoreError::InvalidRange);
     }
     let _ = StorageEntry::try_from_entry(&entry)?;
-    if let Entry::Main(wanted) = &entry
-        && !prefix.starts_with(wanted.bytes())
-    {
+    let foreign = matches!(&entry, Entry::Main(wanted)
+        if !prefixes.iter().all(|prefix| prefix.starts_with(wanted.bytes())));
+    let ordered = prefixes
+        .array_windows()
+        .all(|[before, prefix]| before < prefix && !prefix.starts_with(before));
+    if foreign || !ordered {
         return Err(StoreError::InvalidPrefix);
     }
     let hold = crate::store::Hold::Read(core.lease(block));
@@ -3426,7 +3455,7 @@ pub(crate) fn as_of_rows(
     let mut rows = Rows::new(
         core,
         &chain,
-        Request { entry, block, prefix, limit, provenance, admit },
+        Request { entry, block, prefixes, limit, provenance, admit },
         hold,
         publication,
     );
@@ -3570,7 +3599,7 @@ pub(crate) mod tests {
                 Request {
                     entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
                     block: 1,
-                    prefix: vec![7; 32],
+                    prefixes: Arc::from([vec![7; 32]]),
                     limit: Limit { rows: 2048, bytes: 1 << 20 },
                     provenance: Provenance::Applied,
                     admit,
@@ -3611,7 +3640,7 @@ pub(crate) mod tests {
                 Request {
                     entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
                     block: 1,
-                    prefix: vec![7; 32],
+                    prefixes: Arc::from([vec![7; 32]]),
                     limit: Limit { rows: 2048, bytes: 1 << 20 },
                     provenance: Provenance::Applied,
                     admit: shukuzo_core::memory::Charge::default(),
@@ -3628,7 +3657,7 @@ pub(crate) mod tests {
             Request {
                 entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
                 block: 1,
-                prefix: vec![7; 32],
+                prefixes: Arc::from([vec![7; 32]]),
                 limit: Limit { rows: 2048, bytes: 1 << 20 },
                 provenance: Provenance::Applied,
                 admit: shukuzo_core::memory::Charge::default(),
@@ -3676,7 +3705,7 @@ pub(crate) mod tests {
             Request {
                 entry,
                 block: 1,
-                prefix: prefix.to_vec(),
+                prefixes: Arc::from([prefix.to_vec()]),
                 limit: Limit { rows: 2048, bytes: 1 << 20 },
                 provenance: Provenance::Applied,
                 admit: shukuzo_core::memory::Charge::default(),
@@ -4298,7 +4327,7 @@ pub(crate) mod tests {
                 Request {
                     entry: entry.clone(),
                     block: last,
-                    prefix: prefix.clone(),
+                    prefixes: Arc::from([prefix.clone()]),
                     limit: Limit { rows: row_limit, bytes: batch_bytes },
                     provenance: Provenance::Reported,
                     admit: budget.charge(0).unwrap(),
@@ -4401,7 +4430,7 @@ pub(crate) mod tests {
                 Request {
                     entry: entry.clone(),
                     block: at,
-                    prefix: prefix.clone(),
+                    prefixes: Arc::from([prefix.clone()]),
                     limit,
                     provenance: Provenance::Reported,
                     admit,
@@ -4444,7 +4473,7 @@ pub(crate) mod tests {
             Request {
                 entry: entry.clone(),
                 block: last,
-                prefix: prefix.clone(),
+                prefixes: Arc::from([prefix.clone()]),
                 limit: Limit { rows: 1, bytes: 32 << 10 },
                 provenance: Provenance::Reported,
                 admit,
@@ -4526,7 +4555,7 @@ pub(crate) mod tests {
             Request {
                 entry,
                 block: 1,
-                prefix: prefix.clone(),
+                prefixes: Arc::from([prefix.clone()]),
                 limit: Limit { rows: 16, bytes: 32 << 10 },
                 provenance: Provenance::Applied,
                 admit,
@@ -4604,7 +4633,7 @@ pub(crate) mod tests {
             Request {
                 entry,
                 block: 1,
-                prefix,
+                prefixes: Arc::from([prefix]),
                 limit: Limit { rows: 16, bytes: 64 << 20 },
                 provenance: Provenance::Applied,
                 admit,
@@ -4692,7 +4721,7 @@ pub(crate) mod tests {
             Request {
                 entry: entry.clone(),
                 block: 4,
-                prefix,
+                prefixes: Arc::from([prefix]),
                 limit: Limit { rows: 73, bytes: 32 << 10 },
                 provenance: Provenance::Reported,
                 admit,
@@ -4916,7 +4945,7 @@ pub(crate) mod tests {
                                 &head,
                                 entry.clone(),
                                 block,
-                                scan_prefix.to_vec(),
+                                Arc::from([scan_prefix.to_vec()]),
                                 None,
                                 2,
                                 TEST_BATCH_BYTES,
@@ -4951,30 +4980,46 @@ pub(crate) mod tests {
                             assert_eq!(as_of_meta, exact_meta, "as_of seed {entry:?} at {block}");
                         }
 
-                        if let Some((first_key, _)) = expected_live.first() {
-                            let mut resumed_live = Vec::new();
-                            let resumed = view
+                        let read = |prefixes: &[Vec<u8>], after: Option<&[u8]>| {
+                            let rows = view
                                 .as_of_rows(
                                     &head,
                                     entry.clone(),
                                     block,
-                                    scan_prefix.to_vec(),
-                                    Some(first_key),
+                                    Arc::from(prefixes),
+                                    after,
                                     2,
                                     TEST_BATCH_BYTES,
                                     provenance,
                                     shukuzo_core::memory::Charge::default(),
                                 )
                                 .unwrap();
-                            for (batch, _) in resumed {
-                                for row in batch.unwrap() {
-                                    if let Some(stored) = file::storage(row.payload()).unwrap() {
-                                        resumed_live
-                                            .push((row.key().to_vec(), stored.bytes.to_vec()));
-                                    }
-                                }
+                            rows.flat_map(|(batch, _)| batch.unwrap())
+                                .filter_map(|row| {
+                                    let stored = file::storage(row.payload()).unwrap()?;
+                                    Some((row.key().to_vec(), stored.bytes.to_vec()))
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        // Every second key, all of them, and a prefix no key starts with.
+                        let odd: Vec<_> = keys.iter().skip(1).step_by(2).cloned().collect();
+                        let past = [scan_prefix, &[0xFF; 9]].concat();
+                        for prefixes in
+                            [&odd[..], keys, &[scan_prefix.to_vec()], &[keys[0].clone(), past]]
+                        {
+                            let named: Vec<_> = expected_live
+                                .iter()
+                                .filter(|(key, _)| prefixes.iter().any(|at| key.starts_with(at)))
+                                .cloned()
+                                .collect();
+                            assert_eq!(read(prefixes, None), named, "{prefixes:?} at {block}");
+                            for (index, (after, _)) in named.iter().enumerate() {
+                                assert_eq!(
+                                    read(prefixes, Some(after)),
+                                    named[index + 1..],
+                                    "{prefixes:?} at {block} after {after:?}"
+                                );
                             }
-                            assert_eq!(resumed_live, expected_live[1..]);
                         }
                     }
                 }
@@ -5073,6 +5118,25 @@ pub(crate) mod tests {
             &mut refuse,
         );
         assert!(matches!(row, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
+
+        // A list that is out of order, or names a key twice, is refused.
+        let head = reopened.store.authority_set().head().unwrap().clone();
+        for prefixes in
+            [[main_keys[1].clone(), main_keys[0].clone()], [prefix.to_vec(), main_keys[0].clone()]]
+        {
+            let rows = reopened.store.read_view().as_of_rows(
+                &head,
+                main_entry.clone(),
+                tip,
+                Arc::from(prefixes),
+                None,
+                2,
+                TEST_BATCH_BYTES,
+                Provenance::Applied,
+                shukuzo_core::memory::Charge::default(),
+            );
+            assert!(matches!(rows, Err(StoreError::InvalidPrefix)));
+        }
     }
 
     #[test]
@@ -5137,7 +5201,7 @@ pub(crate) mod tests {
                     &head,
                     entry.clone(),
                     block,
-                    prefix.clone(),
+                    Arc::from([prefix.clone()]),
                     None,
                     2,
                     TEST_BATCH_BYTES,
@@ -5174,7 +5238,7 @@ pub(crate) mod tests {
                 &head,
                 entry.clone(),
                 BEFORE_SECOND_BLOCK,
-                prefix.clone(),
+                Arc::from([prefix.clone()]),
                 None,
                 2,
                 TEST_BATCH_BYTES,
@@ -5194,7 +5258,7 @@ pub(crate) mod tests {
                 &head,
                 entry,
                 BEFORE_SECOND_BLOCK,
-                prefix,
+                Arc::from([prefix]),
                 None,
                 16,
                 1,
