@@ -585,6 +585,16 @@ impl Rows {
             ) else {
                 break;
             };
+            let mut presented = presented.peekable();
+            // reason: a group's first row is presented whatever its size; past the first of the
+            // delivery it waits for a delivery of its own.
+            if !versions.is_empty()
+                && presented.peek().is_some_and(|version| {
+                    bytes + row_bytes(version) > crate::file::raw::paged::rows::BATCH_BYTES
+                })
+            {
+                break;
+            }
             let (slots, held_slots) = grown(&versions, presented.len())?;
             let required = held
                 .checked_add(held_slots)
@@ -595,11 +605,7 @@ impl Rows {
                 return Err(StoreError::OutOfMemory);
             };
             for version in presented {
-                let value = match &version.value {
-                    Some(value) => value.bytes.len(),
-                    None => 0,
-                };
-                bytes += version.key.len() + value;
+                bytes += row_bytes(&version);
                 versions.push(version);
             }
             last = Some(crate::generation::Resume { block, key });
@@ -856,6 +862,14 @@ impl Rows {
     }
 }
 
+fn row_bytes(version: &crate::file::Version<'_>) -> usize {
+    let value = match &version.value {
+        Some(value) => value.bytes.len(),
+        None => 0,
+    };
+    version.key.len() + value
+}
+
 /// Charges a file reader's workspace beside the call's.
 fn file_workspace(call: &mut Call<'_>, bytes: usize) -> Result<Charge, StoreError> {
     let mut charge = call.admit.split(0);
@@ -910,6 +924,11 @@ fn bodies_next<F: FnOnce(&mut Versions<'_>, usize, usize) -> Result<(), StoreErr
             return Err(StoreError::MissingBody { block: key.number });
         };
         let Some(body) = bodies.get(key)? else { return Err(StoreError::MissingRecord) };
+        if !held.is_empty()
+            && bytes.saturating_add(body.value().len()) > crate::file::raw::paged::rows::BATCH_BYTES
+        {
+            break;
+        }
         // reason: the cursor hands the open row on as a body file's row, whose readers refuse a
         // malformed body as a malformed source; the open row's damage is the store's.
         for extrinsic in crate::block::extrinsics(body.value(), crate::block::damaged)? {
@@ -1752,6 +1771,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oversized_open_body_is_delivered_alone() {
+        let first = 4 * crate::limits::SEGMENT_BLOCKS;
+        let mut history = crate::store::drain::tests::History::new(first, Vec::new());
+        let _ = history.commit(Vec::new(), Vec::new());
+        let large_header = history.commit(Vec::new(), Vec::new());
+        let large = parity_scale_codec::Encode::encode(&vec![vec![
+            0_u8;
+            crate::file::raw::paged::rows::BATCH_BYTES
+        ]]);
+        {
+            let write = history.store.core().db.begin_write().unwrap();
+            let key = crate::block::Key { number: first + 1, hash: large_header.hash().0 };
+            let _ = write
+                .open_table(crate::block::BODIES)
+                .unwrap()
+                .insert(key, large.as_slice())
+                .unwrap();
+            write.commit().unwrap();
+        }
+        let store = &history.store;
+        let published = Arc::new(store.core().opened(store.core().facts()).unwrap());
+        let mut rows = Rows::try_new(
+            published,
+            &store.chain().genesis_hash(),
+            Storage::Changes(Entry::Extrinsics),
+            first..=first + 1,
+            crate::store::Hold::Captured(1),
+        )
+        .unwrap();
+        let limit = core::num::NonZeroUsize::new(8).unwrap();
+        let mut workspace = shukuzo_core::memory::Charge::default();
+        let first_page = rows.copied(&mut workspace, &|_| Ok(()), None, limit).unwrap().unwrap();
+        let second_page = rows.copied(&mut workspace, &|_| Ok(()), None, limit).unwrap().unwrap();
+        assert_eq!(first_page.iter().map(|row| row.block).collect::<Vec<_>>(), [first]);
+        assert_eq!(second_page.iter().map(|row| row.block).collect::<Vec<_>>(), [first + 1]);
+        assert!(rows.copied(&mut workspace, &|_| Ok(()), None, limit).unwrap().is_none());
+    }
+
     fn checked_count(
         counter: &mut Rows,
         expected: usize,
@@ -1866,6 +1924,34 @@ mod tests {
                 want.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
             }
             assert_eq!(found, want);
+        }
+    }
+
+    #[test]
+    fn oversized_open_value_is_delivered_alone() {
+        let mut history = crate::store::drain::tests::History::new(64, Vec::new());
+        let key = [83_u8; 32];
+        for len in [1, crate::file::raw::paged::rows::BATCH_BYTES, 1] {
+            let _ = history.commit(vec![(key.to_vec(), Some(vec![7; len]))], Vec::new());
+        }
+        let store = &history.store;
+        for direction in [Direction::Forward, Direction::Reverse] {
+            let mut rows = Rows::try_new(
+                store.core().published.load_full(),
+                &store.chain().genesis_hash(),
+                Storage::Changes(Entry::Main(Entry::of(&key).into_owned())),
+                64..=66,
+                crate::store::Hold::Captured(64),
+            )
+            .unwrap();
+            rows.select_reverse(direction).unwrap();
+            let mut workspace = shukuzo_core::memory::Charge::default();
+            let limit = core::num::NonZeroUsize::new(8).unwrap();
+            for _ in 0..3 {
+                let page = rows.copied(&mut workspace, &|_| Ok(()), None, limit).unwrap().unwrap();
+                assert_eq!(page.len(), 1);
+            }
+            assert!(rows.copied(&mut workspace, &|_| Ok(()), None, limit).unwrap().is_none());
         }
     }
 }
