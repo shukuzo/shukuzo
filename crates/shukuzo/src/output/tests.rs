@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use arrow::array::{
-    FixedSizeBinaryArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray,
-    UInt32Array, UInt64Array,
+    Array as _, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array, RecordBatch,
+    RecordBatchIterator, RecordBatchReader, RunArray, StringArray, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
@@ -138,6 +138,26 @@ async fn leading_empty_batch_does_not_lock_table_widths() {
         table(&schema, vec![data]).await
     );
     assert_eq!(table(&schema, vec![empty]).await, (String::from("block    pallet\n"), 0));
+}
+
+#[tokio::test]
+async fn encoded_numeric_columns_right_align() {
+    let dictionary = Arc::new(DictionaryArray::new(
+        Int32Array::from(vec![0, 1]),
+        Arc::new(UInt64Array::from(vec![1, 42])),
+    ));
+    let run_ends = Arc::new(
+        RunArray::try_new(&Int32Array::from(vec![1, 2]), &Int64Array::from(vec![7, 99])).unwrap(),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("count", dictionary.data_type().clone(), false),
+        Field::new("amount", run_ends.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![dictionary, run_ends]).unwrap();
+    assert_eq!(
+        table(&schema, vec![batch]).await,
+        (String::from("count    amount\n    1         7\n   42        99\n"), 2)
+    );
 }
 
 struct Destination {

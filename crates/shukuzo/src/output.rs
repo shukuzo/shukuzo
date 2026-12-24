@@ -113,11 +113,11 @@ fn write_batch<W: Write + Send>(
             }
             let values = values(text, batch)?;
             let table = match widths {
-                Some(widths) => lines(schema, &values, widths, rows),
+                Some(widths) => lines(&values, widths, rows),
                 None => {
                     let fitted = fit(schema, &values);
                     let mut table = header(schema, &fitted);
-                    table.push_str(&lines(schema, &values, &fitted, rows));
+                    table.push_str(&lines(&values, &fitted, rows));
                     *widths = Some(fitted);
                     table
                 }
@@ -146,30 +146,30 @@ fn finish<W: Write + Send>(writer: Sink<W>, schema: &Schema) -> Result<(), Arrow
 /// Columns of a table are separated by this.
 const GAP: &str = "    ";
 
-/// `batch`'s values as shown, by column; a text equal to NULL is quoted apart from a NULL.
-fn values(text: &Text, batch: &RecordBatch) -> Result<Vec<Vec<String>>, ArrowError> {
+/// `batch`'s values as shown, by column, with whether each plain column is numeric;
+/// a text equal to NULL is quoted apart from a NULL.
+fn values(text: &Text, batch: &RecordBatch) -> Result<Vec<(Vec<String>, bool)>, ArrowError> {
     let columns = text.columns(batch)?;
     let mut values = Vec::with_capacity(columns.len());
     for array in &columns {
         let formatter = Text::formatter(array.as_ref())?;
         let mut column = Vec::with_capacity(array.len());
+        let is_string = array.data_type().is_string();
         for row in 0..array.len() {
             let cell = formatter.value(row).try_to_string()?;
-            column.push(
-                if array.data_type().is_string() && cell == export::NULL && array.is_valid(row) {
-                    format!("\"{}\"", export::NULL)
-                } else {
-                    cell
-                },
-            );
+            column.push(if is_string && cell == export::NULL && array.is_valid(row) {
+                format!("\"{}\"", export::NULL)
+            } else {
+                cell
+            });
         }
-        values.push(column);
+        values.push((column, array.data_type().is_numeric()));
     }
     Ok(values)
 }
 
 /// Each column's width: its name's, or its widest value's in `values`.
-fn fit(schema: &Schema, values: &[Vec<String>]) -> Vec<usize> {
+fn fit(schema: &Schema, values: &[(Vec<String>, bool)]) -> Vec<usize> {
     schema
         .fields()
         .iter()
@@ -178,7 +178,7 @@ fn fit(schema: &Schema, values: &[Vec<String>]) -> Vec<usize> {
             values
                 .get(index)
                 .into_iter()
-                .flatten()
+                .flat_map(|(column, _)| column)
                 .map(|value| value.chars().count())
                 .fold(field.name().chars().count(), usize::max)
         })
@@ -200,15 +200,11 @@ fn header(schema: &Schema, widths: &[usize]) -> String {
     line(schema.fields().iter().map(|field| (field.name().as_str(), false)), widths)
 }
 
-fn lines(schema: &Schema, values: &[Vec<String>], widths: &[usize], rows: usize) -> String {
+fn lines(values: &[(Vec<String>, bool)], widths: &[usize], rows: usize) -> String {
     let mut text = String::new();
     for row in 0..rows {
-        // reason: a batch has one column of values for each field of its schema.
-        let cells = values.iter().zip(schema.fields()).map(|(column, field)| {
-            (
-                column.get(row).expect("every column holds a value for each row").as_str(),
-                field.data_type().is_numeric(),
-            )
+        let cells = values.iter().map(|(column, numeric)| {
+            (column.get(row).expect("every column holds a value for each row").as_str(), *numeric)
         });
         text.push_str(&line(cells, widths));
     }
