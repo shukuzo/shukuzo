@@ -53,7 +53,7 @@ Measured on Finney against `node-subtensor` on the same hardware ([methodology](
 
 ## Build
 
-Requires `clang`, `libclang-dev` and `protoc` (Xcode command line tools and Homebrew `protobuf` on macOS). Rust is pinned in `rust-toolchain.toml`.
+Requires a C compiler and `protoc` (Xcode command line tools and Homebrew `protobuf` on macOS). Rust is pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo build --locked --release -p shukuzo

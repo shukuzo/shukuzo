@@ -4,7 +4,7 @@ documentTitle: Run a Bittensor node | Shukuzo
 lede: Build Shukuzo, start a node on Finney and run a first query.
 ---
 
-[Docker](/docs/docker) runs a node with one command. Building from source requires rustup, `protoc`, clang with libclang, a C++ compiler and git ([Build](/docs/build)).
+[Docker](/docs/docker) runs a node with one command. Building from source requires rustup, `protoc`, a C compiler and git ([Build](/docs/build)).
 
 ## 1. Build the binary
 

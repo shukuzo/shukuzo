@@ -10,27 +10,26 @@ Running a node requires Linux. `query`, `status`, `prove`, `verify` and `check-s
 
 - `rustup` for the pinned toolchain
 - `protoc` for Substrate's networking crates
-- clang with libclang, and a C++ compiler, for bundled native libraries
+- a C compiler for bundled native libraries
 - git and network access to fetch the pinned Subtensor SDK
 
 ### Debian or Ubuntu
 
 ```sh
 sudo apt update
-sudo apt install -y build-essential clang libclang-dev \
-  protobuf-compiler git curl
+sudo apt install -y build-essential protobuf-compiler git curl
 ```
 
 ### Fedora
 
 ```sh
-sudo dnf install -y clang clang-devel gcc-c++ protobuf-compiler git curl
+sudo dnf install -y gcc make protobuf-compiler git curl
 ```
 
 ### Arch Linux
 
 ```sh
-sudo pacman -S --needed base-devel clang protobuf git curl
+sudo pacman -S --needed base-devel protobuf git curl
 ```
 
 ### macOS
