@@ -1945,7 +1945,8 @@ pub(crate) fn overlay(store: &Store, merkle: MerkleValues) {
         store.chain().blocks_per_file(),
     );
     let mut published = store.core.facts();
-    published.merkle = merkle;
+    published.merkle = merkle.clone();
+    published.drained_merkle = merkle;
     published.generations = Arc::default();
     store.core.install(store.core.opened(published).unwrap());
 }

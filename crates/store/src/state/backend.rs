@@ -499,9 +499,7 @@ impl Backend<BlakeTwo256> for BlockTrie {
         };
         let bounds = (from, to.as_deref().map(Bound::Excluded).unwrap_or(Bound::Unbounded));
         let flat = self.flat();
-        let entries =
-            crate::state::entries(args.child_info.as_ref(), &bounds, || Ok(flat.held()?.clone()))?;
-        Ok(RawIter(Walk::Start(flat.scan(entries, &bounds, flat.branch())?)))
+        Ok(RawIter(Walk::Start(flat.scan(args.child_info.as_ref(), &bounds, flat.branch())?)))
     }
 
     fn register_overlay_stats(&self, _: &StateMachineStats) {}

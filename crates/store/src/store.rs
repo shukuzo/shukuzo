@@ -5405,6 +5405,7 @@ impl Store {
         base.committed = Some(CommittedHead::new(number, &hash));
         base.generations = Arc::default();
         base.held = held.clone();
+        base.drained_merkle = merkle.clone();
         // reason: the base reads the drained state the recovered publication's facts
         // describe, so it derives none of them again.
         let base = self.core.executing(base)?;

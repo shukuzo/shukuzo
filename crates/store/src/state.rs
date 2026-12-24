@@ -353,14 +353,11 @@ impl ReadCursor {
         }
     }
 
-    fn advance<F: FnOnce() -> Result<MerkleValues, StoreError>>(
-        &mut self,
-        listed: F,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    fn advance(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(kept::PositionedRow::Ready { key: _, value }) = self.position.take() {
             self.rows.recycle(value.bytes);
         }
-        self.position = self.rows.next_position_with(listed).transpose()?;
+        self.position = self.rows.next_position().transpose()?;
         Ok(self.position.as_ref().map(|row| Vec::from(self.rows.position_key(row))))
     }
 }
@@ -381,20 +378,17 @@ struct LineageHead {
     code: Option<H256>,
 }
 
-/// The entries a read of a base lists within `bounds`: `child`'s trie, the one main entry the
-/// bounds lie in, or every main entry of the base's merkle values.
-pub(crate) fn entries<F: FnOnce() -> Result<MerkleValues, StoreError>>(
+/// The entries a walk within `bounds` reads: `child`'s trie, the one main entry the bounds lie
+/// in, or every main entry.
+pub(crate) fn entries(
     child: Option<&ChildInfo>,
     bounds: &(Bound<&[u8]>, Bound<&[u8]>),
-    listed: F,
-) -> Result<kept::Entries, StoreError> {
-    Ok(match child {
-        Some(child) => kept::Entries::Child(child.clone()),
-        None => match kept::within_entry(bounds) {
-            Some(prefix) => kept::Entries::Single(Key::Prefix(prefix)),
-            None => kept::Entries::Listed(listed()?),
-        },
-    })
+) -> kept::Entries {
+    match (child, kept::within_entry(bounds)) {
+        (Some(child), _) => kept::Entries::Child(child.clone()),
+        (None, Some(prefix)) => kept::Entries::Single(Key::Prefix(prefix)),
+        (None, None) => kept::Entries::Main,
+    }
 }
 
 // reason: the SDK client's backend state is Send + Sync (`sc_client_api::Backend::State`).
@@ -1482,25 +1476,18 @@ impl FlatStorage {
         self.open_next_key(child, &(Bound::Included(lower.as_slice()), Bound::Unbounded))
     }
 
-    /// Opens a cursor on `bounds`, selecting `Entries::First` when a main lower bound starts in a
-    /// prefix whose upper bound extends past it, and keeps the cursor when it yields a key.
+    /// Opens a cursor on `bounds` and keeps it when it yields a key.
     fn open_next_key(
         &self,
         child: Option<&ChildInfo>,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let entries = match (child, kept::entry_from_bounds(bounds)) {
-            (None, Some(Key::Prefix(prefix))) if kept::within_entry(bounds).is_none() => {
-                kept::Entries::First(prefix)
-            }
-            _ => entries(child, bounds, || Ok(self.held()?.clone()))?,
-        };
-        let rows = self.scan(entries, bounds, self.branch())?.rows();
+        let rows = self.pair_rows(child, bounds, self.branch())?;
         self.advance_cursor(Box::new(ReadCursor { child: child.cloned(), rows, position: None }))
     }
 
     fn advance_cursor(&self, mut cursor: Box<ReadCursor>) -> Result<Option<Vec<u8>>, StoreError> {
-        let next = cursor.advance(|| Ok(self.held()?.clone()))?;
+        let next = cursor.advance()?;
         if next.is_some() {
             self.cursor.get_or_default().set(Some(cursor));
         }
@@ -1513,13 +1500,12 @@ impl FlatStorage {
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
         branch: &Arc<Branch>,
     ) -> Result<kept::HistoryRows<crate::file::raw::Row>, StoreError> {
-        let entries = entries(child, bounds, || Ok(self.held()?.clone()))?;
-        Ok(self.scan(entries, bounds, branch)?.rows())
+        Ok(self.scan(child, bounds, branch)?.rows())
     }
 
     fn scan(
         &self,
-        entries: kept::Entries,
+        child: Option<&ChildInfo>,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
         branch: &Arc<Branch>,
     ) -> Result<kept::Scan, StoreError> {
@@ -1527,7 +1513,7 @@ impl FlatStorage {
             &self.publication,
             &self.chain.genesis_hash(),
             self.layers(branch),
-            entries,
+            entries(child, bounds),
             self.publication.budget(),
             bounds,
         )

@@ -1098,14 +1098,13 @@ fn served(store: &Arc<Store>) -> Vec<String> {
             sc_client_api::TrieCacheContext::Untrusted,
         )
         .unwrap();
-        let merkle = state.merkle().unwrap();
-        assert_eq!(merkle.root(), header.state_root);
+        assert_eq!(state.merkle().unwrap().root(), header.state_root);
         let genesis = store.chain().genesis_hash();
         let rows = crate::state::kept::HistoryRows::<crate::file::Row>::try_new(
             &Arc::new(crate::state::kept::Publication::current(store.core())),
             &genesis,
             Some(number),
-            crate::state::kept::Entries::Listed(merkle.clone()),
+            crate::state::kept::Entries::Main,
             None,
             &(core::ops::Bound::Unbounded, core::ops::Bound::Unbounded),
         )
