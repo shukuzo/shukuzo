@@ -12,7 +12,6 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::Store;
-use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::{generated, history, runtime, spec};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -20,56 +19,6 @@ use sp_storage::{StateVersion, Storage, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::boundary::{QueryPayload, Terminal};
-
-#[tokio::test]
-async fn unavailable_state_reaches_flight() {
-    let top = BTreeMap::from([(
-        well_known_keys::CODE.to_vec(),
-        runtime::metadata_code(1, 1, runtime::empty_metadata()),
-    )]);
-    let genesis =
-        history::header(0, sp_core::H256::zero(), LayoutV1::<BlakeTwo256>::trie_root(&top));
-    let next = history::child(&genesis, genesis.state_root);
-    let forks = [spec::fork(0, (genesis.hash(), 0)), spec::fork(1, (next.hash(), 1))];
-    let document = serde_json::to_vec(&spec::document("generated", top.clone(), &forks)).unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let pruning = Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) };
-    let chain = shukuzo_store::chain::Request::try_new(
-        &document,
-        &runtime::executor(),
-        NonZeroU32::new(32),
-        None,
-    )
-    .unwrap()
-    .0;
-    let store = shukuzo_store::testing::open(
-        directory.path(),
-        chain,
-        Some(pruning),
-        shukuzo_store::sync::testing::observed,
-    );
-    let mut authority = store.authority_set();
-    let first = authority.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
-    let rows = top.iter().map(|(key, value)| shukuzo_store::Row {
-        child: None,
-        key: key.clone(),
-        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-    });
-    shukuzo_store::testing::bootstrap(&store, rows, &first);
-    let second = authority.advance(core::slice::from_ref(&next), None).unwrap().unwrap();
-    shukuzo_store::testing::commit_empty(&store, &second).unwrap();
-    store.record_first_kept_test(second.header().number).unwrap();
-    let client = crate::boundary::tests::connect(store.read_view(), &second).unwrap();
-    for block in [0, 2] {
-        let refusal = client.require_state_range(block..=block).unwrap_err().into_error();
-        let status = tonic::Status::from(crate::error::wording(&refusal));
-        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
-        assert!(
-            status.message().contains(&format!("no history is kept at block {block}")),
-            "{status}"
-        );
-    }
-}
 
 #[test]
 fn call_coverage_stays_at_the_captured_publication_during_import() {
@@ -585,6 +534,17 @@ async fn unavailable_state_precedes_skipped_and_invalid_arguments() {
     for input in ["NULL", "X'00'"] {
         let error = call_error(&store, &sql(input)).await;
         assert!(error.contains("no history is kept at block 0"), "{input}: {error}");
+    }
+    let head = store.authority_set().head().unwrap().clone();
+    let client = crate::boundary::tests::connect(store.read_view(), &head).unwrap();
+    for block in [0, 2] {
+        let refusal = client.require_state_range(block..=block).unwrap_err().into_error();
+        let status = tonic::Status::from(crate::error::wording(&refusal));
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert!(
+            status.message().contains(&format!("no history is kept at block {block}")),
+            "{status}"
+        );
     }
 }
 

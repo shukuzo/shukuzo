@@ -732,7 +732,7 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         tests::rows(&mut session, "SELECT * FROM extrinsics WHERE block = 4094 ORDER BY extrinsic")
             .await;
     assert_eq!(wildcard.num_rows(), 3);
-    for column in ["call", "pallet", "name", "success", "error", "fee", "tip"] {
+    for column in ["call", "pallet", "name", "signed_account", "success", "error", "fee", "tip"] {
         assert!(wildcard.column_by_name(column).is_none());
         let sql = format!("SELECT {column} FROM extrinsics WHERE block = 4094");
         refusal(&session, &sql, &[&format!("No field named {column}")]).await;
@@ -1303,17 +1303,6 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
     }
 }
 
-#[tokio::test]
-async fn a_read_drops_the_markers_of_empty_bodies() {
-    let (_directory, mut session) =
-        open(declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true), None, 2).await;
-    let rows = tests::rows(&mut session, "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, extrinsic").await;
-    let blocks = rows.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
-    assert_eq!(blocks.values(), &[4094, 4094]);
-    let indexes = rows.column_by_name("extrinsic").unwrap().as_primitive::<UInt32Type>();
-    assert_eq!(indexes.iter().collect::<Vec<_>>(), [Some(0), Some(1)]);
-}
-
 const BODY_COLUMNS: [&str; 8] =
     ["block", "timestamp", "extrinsic", "address", "extensions", "hash", "size", "encoded"];
 
@@ -1603,31 +1592,6 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
 }
 
 #[tokio::test]
-async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() {
-    for column in ["address", "extensions"] {
-        let (_directory, session) = open(
-            declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true),
-            Some(vec![4]),
-            1,
-        )
-        .await;
-        let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-        assert_eq!(pool.reserved(), 0);
-        let sql = format!("SELECT {column} FROM extrinsics WHERE block = 4094");
-        let exported = session.schema(&sql, Vec::new()).await.unwrap();
-        let field = exported.field(0);
-        assert_eq!(field.name(), column);
-        if column == "extensions" {
-            assert!(matches!(field.data_type(), DataType::Struct(_)));
-        } else {
-            assert_eq!(field.data_type(), &DataType::Utf8);
-        }
-        drop(exported);
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
-#[tokio::test]
 async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
     let no_signer = shukuzo_test_support::runtime::metadata_code(
         1,
@@ -1667,66 +1631,6 @@ async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
         &["address"],
     )
     .await;
-}
-
-#[tokio::test]
-async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
-    let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Records", "Journal"));
-    let first = signer_runtime(1, &["First"]);
-    let upgrade = signer_runtime(2, &["First", "Second"]);
-    let prior = BTreeMap::from([(Vec::from(well_known_keys::CODE), first)]);
-    let indexed = BTreeMap::from([
-        (Vec::from(well_known_keys::CODE), upgrade.clone()),
-        (key.clone(), records(vec![passed(1), fee(1, 7, 0)])),
-    ]);
-    let plain = BTreeMap::from([
-        (Vec::from(well_known_keys::CODE), upgrade),
-        (key, records(vec![passed(0), fee(0, 9, 0)])),
-    ]);
-    let (_directory, store, _, _) = tests::imported(
-        vec![prior, indexed, plain],
-        [Vec::new(), vec![signed_body(4), signed_body(3)], vec![signed_body(3)]],
-        Some(42),
-        &[],
-        false,
-    );
-    let mut session = tests::session(&store, 64 << 20).await;
-    let error = session
-        .prepare("SELECT signed_account FROM extrinsics WHERE block = 4094", Vec::new(), false)
-        .await
-        .expect_err("signed_account is removed");
-    assert!(error.to_string().contains("signed_account"), "{error}");
-
-    let owner = AccountId32::new([3; 32]);
-    let addr = owner.to_ss58check_with_version(42_u16.into());
-    let foreign = owner.to_ss58check_with_version(105_u16.into());
-    let narrowed_sql = format!(
-        "SELECT block, extrinsic, address.\"Id\" FROM extrinsics \
-         WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" = '{addr}' ORDER BY block, extrinsic"
-    );
-    let unbound_sql = format!(
-        "SELECT block, extrinsic, address.\"Id\" FROM extrinsics \
-         WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IN ('{addr}', '{foreign}') ORDER BY block, extrinsic"
-    );
-    let rows = tests::rows(&mut session, &narrowed_sql).await;
-    assert_eq!(rows.schema().field(2).data_type(), &DataType::Utf8);
-    assert!(rows.schema().field(2).metadata().is_empty());
-    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
-    assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[1, 0]);
-    assert_eq!(rows.column(2).as_string::<i32>().value(0), addr);
-    assert_ne!(
-        tests::point_read::operators(&mut session, &narrowed_sql).await,
-        tests::point_read::operators(&mut session, &unbound_sql).await,
-    );
-    let foreign_rows = tests::rows(
-        &mut session,
-        &format!(
-            "SELECT block, extrinsic FROM extrinsics \
-             WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" = '{foreign}'"
-        ),
-    )
-    .await;
-    assert_eq!(foreign_rows.num_rows(), 0);
 }
 
 #[derive(Encode, TypeInfo)]

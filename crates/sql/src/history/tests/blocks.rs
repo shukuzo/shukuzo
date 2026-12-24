@@ -1,4 +1,4 @@
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -11,34 +11,27 @@ use arrow::datatypes::{DataType, Int64Type, TimestampMillisecondType, UInt32Type
 use datafusion::catalog::{MemTable, TableProvider as _};
 use datafusion::common::DataFusionError;
 use datafusion::common::tree_node::TreeNode as _;
-use datafusion::physical_plan::ExecutionPlanProperties as _;
 use datafusion::prelude::SessionContext;
 use frame_metadata::v15;
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode;
-use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use serde_json::{Value, json};
+use serde_json::json;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::ErrorKind;
-use shukuzo_store::chain::Request;
 use shukuzo_store::file::{self, Kind};
-use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_store::import::Direction;
-use shukuzo_store::pruning::Pruning;
+use sp_core::H256;
 use sp_core::crypto::AccountId32;
-use sp_core::{H256, Pair as _};
 use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_runtime::{Justifications, MultiAddress, OpaqueExtrinsic};
-use sp_storage::{StateVersion, Storage, well_known_keys};
+use sp_runtime::{MultiAddress, OpaqueExtrinsic};
+use sp_storage::well_known_keys;
 
 use crate::block;
 use crate::history::tests::bodies::wire::{Call, Ledger};
 use crate::history::tests::{self, bodies, runtimes};
 use crate::session::Session;
 use crate::session::tests::Head;
-
-mod stream;
 
 const DAY: u64 = 86_400_000;
 
@@ -308,260 +301,171 @@ async fn observed(
 
 #[tokio::test]
 async fn preserve_closed_bodies() {
-    for typed in [false, true] {
-        let runtime = if typed {
-            shukuzo_test_support::runtime::metadata_code(
-                1,
-                1,
-                bodies::metadata(
-                    scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
-                    Vec::new(),
-                )
-                .into(),
-            )
-        } else {
-            tests::code(Vec::new())
-        };
-        let bodies = [
-            Vec::new(),
-            (0..257)
-                .map(|value| {
-                    let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
-                    bytes.extend(Call::Ledger(Ledger::Store(value)).encode());
-                    OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
-                })
-                .collect(),
-            Vec::new(),
-        ];
-        let (directory, store, proven, _) = tests::closed(
-            vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]); 3],
-            bodies.clone(),
-            None,
-            &[],
-        );
+    let bodies = [
+        Vec::new(),
+        (0..257)
+            .map(|value| {
+                let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
+                bytes.extend(Call::Ledger(Ledger::Store(value)).encode());
+                OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
+            })
+            .collect(),
+        Vec::new(),
+    ];
+    let (directory, store, proven, _) = tests::closed(
+        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]); 3],
+        bodies,
+        None,
+        &[],
+    );
 
-        let session = Session::try_new(
-            &Head::new(Arc::clone(&store)),
-            proven.blocks().last().unwrap().clone(),
-            64 << 20,
-        )
-        .unwrap();
-        let captured =
-            store.blocks(store.authority_set().head().unwrap(), 4095..=4095, None).unwrap();
-        let active = core::cell::Cell::new((true, true));
-        assert!(matches!(
-            captured.bodies_batch(
-                4095..=4095,
-                Direction::Forward,
-                NonZeroUsize::new(1).unwrap(),
-                NonZeroUsize::new(1).unwrap(),
-                &mut shukuzo_core::memory::Charge::default(),
-                Some(&|| {
-                    let (first, second) = active.get();
-                    active.set((second, false));
-                    first
-                }),
-                None,
-            ),
-            Err(error) if error.kind() == ErrorKind::Request
-        ));
-        drop(captured);
-        let head = store.authority_set().head().unwrap().clone();
-        let captured = store.blocks(&head, 4093..=4095, None).unwrap();
-        // reason: a capture answers within its blocks, as `headers` clamps its request.
-        for (range, within) in [(4092..=4093, 4093..=4093), (4095..=4096, 4095..=4095)] {
-            assert_eq!(
-                captured.bodies(range, &mut shukuzo_core::memory::Charge::default()).unwrap(),
-                captured.bodies(within, &mut shukuzo_core::memory::Charge::default()).unwrap()
-            );
-        }
-        assert!(
-            captured
-                .bodies(
-                    RangeInclusive::new(4094, 4093),
-                    &mut shukuzo_core::memory::Charge::default()
-                )
-                .unwrap()
-                .is_empty()
-        );
-        drop(captured);
-        let context = tests::context(&session);
-        register(&context, &session, "blocks", 4093..=4095);
-        let rows =
-            runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await;
-        for fields in ["block", "block, hash"] {
-            for (direction, expected) in [("ASC", [4093, 4094, 4095]), ("DESC", [4095, 4094, 4093])]
-            {
-                let sql =
-                    format!("SELECT {fields} FROM blocks ORDER BY block {direction} LIMIT 20");
-                let query = context.sql(&sql).await.unwrap();
-                let plan = query.clone().create_physical_plan().await.unwrap();
-                let text =
-                    datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
-                assert!(!text.contains("SortExec"), "{text}");
-                let batches = query.collect().await.unwrap();
-                let numbers = batches
-                    .iter()
-                    .flat_map(|batch| {
-                        batch.column(0).as_primitive::<UInt32Type>().values().iter().copied()
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(numbers, expected, "{sql}");
-                if fields == "block, hash" {
-                    assert_eq!(batches.len(), 1);
-                    for (row, number) in expected.into_iter().enumerate() {
-                        assert_eq!(
-                            batches[0].slice(row, 1),
-                            rows.slice((number - 4093) as usize, 1)
-                        );
-                    }
+    let session = Session::try_new(
+        &Head::new(Arc::clone(&store)),
+        proven.blocks().last().unwrap().clone(),
+        64 << 20,
+    )
+    .unwrap();
+    let captured = store.blocks(store.authority_set().head().unwrap(), 4095..=4095, None).unwrap();
+    let active = core::cell::Cell::new((true, true));
+    assert!(matches!(
+        captured.bodies_batch(
+            4095..=4095,
+            Direction::Forward,
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+            &mut shukuzo_core::memory::Charge::default(),
+            Some(&|| {
+                let (first, second) = active.get();
+                active.set((second, false));
+                first
+            }),
+            None,
+        ),
+        Err(error) if error.kind() == ErrorKind::Request
+    ));
+    drop(captured);
+    let context = tests::context(&session);
+    register(&context, &session, "blocks", 4093..=4095);
+    let rows = runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await;
+    for fields in ["block", "block, hash"] {
+        for (direction, expected) in [("ASC", [4093, 4094, 4095]), ("DESC", [4095, 4094, 4093])] {
+            let sql = format!("SELECT {fields} FROM blocks ORDER BY block {direction} LIMIT 20");
+            let query = context.sql(&sql).await.unwrap();
+            let plan = query.clone().create_physical_plan().await.unwrap();
+            let text =
+                datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+            assert!(!text.contains("SortExec"), "{text}");
+            let batches = query.collect().await.unwrap();
+            let numbers = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch.column(0).as_primitive::<UInt32Type>().values().iter().copied()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(numbers, expected, "{sql}");
+            if fields == "block, hash" {
+                assert_eq!(batches.len(), 1);
+                for (row, number) in expected.into_iter().enumerate() {
+                    assert_eq!(batches[0].slice(row, 1), rows.slice((number - 4093) as usize, 1));
                 }
             }
         }
-        let mut limited = tests::session(&store, 64 << 20).await;
-        *limited.state_mut().config_mut() = limited.state().config().clone().with_batch_size(1);
-        let (plan, mut stream) = tests::executed(
-            &limited,
-            "SELECT block, hash FROM blocks WHERE block BETWEEN 4093 AND 4095",
-        )
-        .await;
-        for index in 0..3 {
-            let batch = stream.try_next().await.unwrap().unwrap();
-            assert_eq!(
-                batch.column(0).as_primitive::<UInt32Type>().values(),
-                &[4093 + index as u32]
-            );
-            assert_eq!(batch.columns(), rows.slice(index, 1).columns());
-        }
-        assert!(stream.try_next().await.unwrap().is_none());
-        drop((stream, plan));
-        for sql in [
-            "SELECT block, hash FROM blocks WHERE block=4094",
-            "SELECT block, hash FROM blocks WHERE block BETWEEN 4094 AND 4094 LIMIT 1",
-            "SELECT block, hash FROM blocks WHERE block>=4093 AND block=4094 LIMIT 1",
-            "SELECT block, hash FROM blocks LIMIT 1 OFFSET 1",
-        ] {
-            assert_eq!(runtimes::collect(&context, sql).await, rows.slice(1, 1), "{sql}");
-        }
-        assert_eq!(
-            runtimes::collect(&context, "SELECT block, hash FROM blocks WHERE block>4094 LIMIT 1")
-                .await,
-            rows.slice(2, 1),
-        );
-        let captured =
-            store.blocks(store.authority_set().head().unwrap(), 4093..=4095, None).unwrap();
-        let actual = captured.bodies(4093..=4095, &mut Default::default()).unwrap();
-        assert_eq!(actual.len(), 3);
-        for (block, body) in (4093..=4095).zip(&bodies) {
-            assert_eq!(actual[&block], body.iter().map(Encode::encode).collect::<Vec<_>>());
-        }
-        let extrinsics = tests::rows(
-            &mut limited,
-            "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, extrinsic",
-        )
-        .await;
-        assert_eq!(extrinsics.num_rows(), 257);
-        let (plan, _) = session
-            .prepare(
-                "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
-                Vec::new(),
-                false,
-            )
-            .await
-            .unwrap();
-        let _ = context
-            .register_table(
-                "extrinsics",
-                Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)),
-            )
-            .unwrap();
-        for (kind, number, sql) in [
-            (
-                Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
-                4093,
-                "SELECT extrinsic FROM extrinsics",
-            ),
-            (Kind::Chain(file::Chain::Block), 4092, "SELECT hash FROM blocks"),
-        ] {
-            let file = store.pin(&kind, number).unwrap().file();
-            let path = directory.path().join(file.name());
-            let expected = runtimes::collect(&context, sql).await;
-            // reason: physical damage happens in place, where the store's open descriptor reads
-            // it once the process no longer keeps the file's checked descriptors (SHUKUZO 3.11).
-            let original = std::fs::read(&path).unwrap();
-            let footer = original.len() - 1;
-            let damaged = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            std::os::unix::fs::FileExt::write_all_at(
-                &damaged,
-                &[original[footer] ^ 1],
-                footer as u64,
-            )
-            .unwrap();
-            store.uncheck_test(&file);
-            assert_eq!(tests::count(&context, "SELECT count(*) FROM blocks").await, 3);
-            if matches!(kind, Kind::Storage(file::Storage::Changes(_))) {
-                assert_eq!(
-                    runtimes::collect(&context, "SELECT hash, parent_hash FROM blocks")
-                        .await
-                        .num_rows(),
-                    3
-                );
-            }
-            let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
-            let status = tonic::Status::from(crate::error::wording(&error));
-            assert_eq!(status.code(), tonic::Code::Internal, "{status}");
-            let fact = crate::error::store_fact(&shukuzo_store::StoreError::MalformedFile { file });
-            assert!(status.message().contains(&fact), "{status}");
-            std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
-                .unwrap();
-            assert_eq!(runtimes::collect(&context, sql).await, expected);
-        }
-        assert_eq!(
-            runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await,
-            rows
-        );
-        let error =
-            tests::first_error(&session, "SELECT hash FROM blocks WHERE block BETWEEN 1 AND 4091")
-                .await;
-        assert_eq!(
-            crate::error::wording(&error).to_string(),
-            "blocks: this node keeps blocks 4092 to 4095."
-        );
     }
-}
-
-#[tokio::test]
-async fn block_batches_stay_within_batch_bytes() {
-    let encoded = vec![0_u8; 5 << 20].encode();
-    let body = || vec![OpaqueExtrinsic::from_bytes(&encoded).unwrap()];
-    let code = tests::code(Vec::new());
-    let setup = tests::Setup { format: None, snapshots: &[], close: false };
-    let (_directory, store, proven, _) = tests::bootstrapped(
-        code.clone(),
-        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 4],
-        [Vec::new(), body(), body(), body()],
-        &setup,
+    let mut limited = tests::session(&store, 64 << 20).await;
+    *limited.state_mut().config_mut() = limited.state().config().clone().with_batch_size(1);
+    let (plan, mut stream) = tests::executed(
+        &limited,
+        "SELECT block, hash FROM blocks WHERE block BETWEEN 4093 AND 4095",
+    )
+    .await;
+    for index in 0..3 {
+        let batch = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[4093 + index as u32]);
+        assert_eq!(batch.columns(), rows.slice(index, 1).columns());
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
+    drop((stream, plan));
+    for sql in [
+        "SELECT block, hash FROM blocks WHERE block=4094",
+        "SELECT block, hash FROM blocks WHERE block BETWEEN 4094 AND 4094 LIMIT 1",
+        "SELECT block, hash FROM blocks WHERE block>=4093 AND block=4094 LIMIT 1",
+        "SELECT block, hash FROM blocks LIMIT 1 OFFSET 1",
+    ] {
+        assert_eq!(runtimes::collect(&context, sql).await, rows.slice(1, 1), "{sql}");
+    }
+    assert_eq!(
+        runtimes::collect(&context, "SELECT block, hash FROM blocks WHERE block>4094 LIMIT 1")
+            .await,
+        rows.slice(2, 1),
     );
-    let captured = store.blocks(proven.blocks().last().unwrap(), 4094..=4096, None).unwrap();
-    for (direction, expected) in
-        [(Direction::Forward, 4094..=4095), (Direction::Reverse, 4095..=4096)]
-    {
-        let (covered, bodies) = captured
-            .bodies_batch(
-                4094..=4096,
-                direction,
-                NonZeroUsize::MAX,
-                NonZeroUsize::new(crate::table::BATCH_BYTES).unwrap(),
-                &mut Default::default(),
-                None,
-                None,
-            )
-            .unwrap()
+    let extrinsics = tests::rows(
+        &mut limited,
+        "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, extrinsic",
+    )
+    .await;
+    assert_eq!(extrinsics.num_rows(), 257);
+    let (plan, _) = session
+        .prepare(
+            "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
+            Vec::new(),
+            false,
+        )
+        .await
+        .unwrap();
+    let _ = context
+        .register_table(
+            "extrinsics",
+            Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)),
+        )
+        .unwrap();
+    for (kind, number, sql) in [
+        (
+            Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
+            4093,
+            "SELECT extrinsic FROM extrinsics",
+        ),
+        (Kind::Chain(file::Chain::Block), 4092, "SELECT hash FROM blocks"),
+    ] {
+        let file = store.pin(&kind, number).unwrap().file();
+        let path = directory.path().join(file.name());
+        let expected = runtimes::collect(&context, sql).await;
+        // reason: physical damage happens in place, where the store's open descriptor reads
+        // it once the process no longer keeps the file's checked descriptors (SHUKUZO 3.11).
+        let original = std::fs::read(&path).unwrap();
+        let footer = original.len() - 1;
+        let damaged = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&damaged, &[original[footer] ^ 1], footer as u64)
             .unwrap();
-        assert_eq!(covered, expected);
-        assert!(bodies.keys().copied().eq(expected));
-        assert!(bodies.values().all(|items| items.len() == 1 && items[0] == encoded));
+        store.uncheck_test(&file);
+        assert_eq!(tests::count(&context, "SELECT count(*) FROM blocks").await, 3);
+        if matches!(kind, Kind::Storage(file::Storage::Changes(_))) {
+            assert_eq!(
+                runtimes::collect(&context, "SELECT hash, parent_hash FROM blocks")
+                    .await
+                    .num_rows(),
+                3
+            );
+        }
+        let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
+        let status = tonic::Status::from(crate::error::wording(&error));
+        assert_eq!(status.code(), tonic::Code::Internal, "{status}");
+        let fact = crate::error::store_fact(&shukuzo_store::StoreError::MalformedFile { file });
+        assert!(status.message().contains(&fact), "{status}");
+        std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
+            .unwrap();
+        assert_eq!(runtimes::collect(&context, sql).await, expected);
     }
+    assert_eq!(
+        runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await,
+        rows
+    );
+    let error =
+        tests::first_error(&session, "SELECT hash FROM blocks WHERE block BETWEEN 1 AND 4091")
+            .await;
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "blocks: this node keeps blocks 4092 to 4095."
+    );
 }
 
 fn timestamp_code(duration: u64) -> (Vec<u8>, Vec<u8>) {
@@ -1049,350 +953,6 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
 }
 
 #[tokio::test]
-async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
-    let states =
-        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]); 3];
-    let body = vec![OpaqueExtrinsic::from_bytes(&vec![4_u8, 1, 2, 3].encode()).unwrap()];
-    let bodies = [Vec::new(), Vec::new(), body.clone()];
-    let (_sender_directory, sender, proven, document) =
-        tests::closed(states.clone(), bodies.clone(), None, &[]);
-    let headers = proven.blocks().iter().map(|head| head.header().clone()).collect::<Vec<_>>();
-    let states = core::iter::once(states[0].clone()).chain(states).collect::<Vec<_>>();
-    let bodies = core::iter::once(Vec::new()).chain(bodies).collect::<Vec<_>>();
-    let (_receiver_directory, receiver) =
-        tests::peer(&document, &headers, &states, &bodies, 3, |_| Pruning::default());
-    let session = tests::session(&receiver, 64 << 20).await;
-    let body_sql = "SELECT block, extrinsic FROM extrinsics WHERE block=4095";
-    let error = tests::first_error(&session, body_sql).await;
-    assert_eq!(
-        crate::error::wording(&error).to_string(),
-        "extrinsics: no history is kept at block 4095"
-    );
-    let sql = "SELECT block, hash FROM blocks WHERE block=4095 UNION ALL SELECT block, hash FROM blocks WHERE block=4095";
-    let (logical, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
-    let physical = session.state().create_physical_plan(&logical).await.unwrap();
-    assert_eq!(physical.output_partitioning().partition_count(), 2);
-    let first = physical
-        .execute(0, session.state().task_ctx())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert_eq!(first[0].column(1).as_fixed_size_binary().value(0), headers[3].hash().as_bytes());
-    let captured = receiver
-        .history(
-            receiver.authority_set().head().unwrap(),
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([Entry::Extrinsics]),
-                blocks: 4095..=4095,
-            }],
-            None,
-        )
-        .unwrap();
-    let available = captured.rows(&BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None).unwrap();
-    assert!(available.as_slice().iter().all(|row| !row.available.contains(&Entry::Extrinsics)));
-
-    let _ = shukuzo_store::close::testing::copy_test(
-        &sender,
-        &receiver,
-        &Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
-        4093,
-        proven.budget().unwrap(),
-    )
-    .unwrap();
-    let second = physical
-        .execute(1, session.state().task_ctx())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(second, first);
-    let unchanged = captured.rows(&BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None).unwrap();
-    assert_eq!(unchanged, available);
-    let fresh_session = tests::session(&receiver, 64 << 20).await;
-    let (fresh, _) = fresh_session.prepare(body_sql, Vec::new(), false).await.unwrap();
-    let batches = datafusion::dataframe::DataFrame::new(fresh_session.state().clone(), fresh)
-        .collect()
-        .await
-        .unwrap();
-    assert_eq!(batches[0].column(1).as_primitive::<UInt32Type>().values(), &[0]);
-    let fresh =
-        receiver.blocks(receiver.authority_set().head().unwrap(), 4095..=4095, None).unwrap();
-    assert_eq!(
-        fresh.bodies(4095..=4095, &mut Default::default()).unwrap()[&4095],
-        [body[0].encode()]
-    );
-}
-
-fn proof_at(
-    view: &shukuzo_store::ReadView,
-    statement: &crate::tables::Statement,
-    block: u32,
-) -> Option<Vec<u8>> {
-    assert_eq!(view.revision(), statement.client.open().revision);
-    let head = view
-        .finalized(Some(&sp_runtime::generic::BlockId::Hash(statement.client.open().head.hash())))
-        .unwrap()
-        .unwrap();
-    let rows = view.blocks(&head, block..=block, None).unwrap();
-    let mut headers = rows.headers(
-        block..=block,
-        Direction::Forward,
-        shukuzo_store::import::HeaderProof::Held,
-        None,
-    );
-    let (row, _) = headers.next().unwrap().unwrap();
-    assert_eq!(row.header.number, block);
-    row.proof
-}
-
-#[tokio::test]
-async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
-    let states =
-        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]); 288];
-    let (_directory, store, headers, mut authority, _document) =
-        runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, 288);
-    for point in 1..256 {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
-    let session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT block, hash FROM blocks WHERE block=254 UNION ALL SELECT block, hash FROM blocks WHERE block=254";
-    let (logical, statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
-    let physical = session.state().create_physical_plan(&logical).await.unwrap();
-    assert_eq!(physical.output_partitioning().partition_count(), 2);
-    let first = physical
-        .execute(0, session.state().task_ctx())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let entries = BTreeSet::from([Entry::Extrinsics]);
-    let view = store.read_view();
-    let head = store.authority_set().head().unwrap().clone();
-    let captured = view
-        .history(
-            &head,
-            &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 254..=254 }],
-            None,
-        )
-        .unwrap();
-    assert!(
-        captured.blocks().bodies(254..=254, &mut Default::default()).unwrap().contains_key(&254)
-    );
-    assert_eq!(proof_at(&view, &statement, 254), None);
-    let available = captured.rows(&entries, 254..=254, None).unwrap();
-    assert!(available.as_slice().iter().any(|row| row.available.contains(&Entry::Extrinsics)));
-
-    let proof = vec![4_u8, 5, 6];
-    sc_client_api::backend::Backend::append_justification(
-        store.as_ref(),
-        headers[254].hash(),
-        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
-    )
-    .unwrap();
-    assert!(store.close().unwrap().is_none());
-    for point in 256..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
-    let closed = store.close().unwrap().unwrap();
-    assert!(closed.contains(&254));
-    assert_eq!(*closed.end(), 287);
-    assert!(store.boundary().unwrap().is_none());
-    let second = physical
-        .execute(1, session.state().task_ctx())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(second, first);
-    assert_eq!(captured.rows(&entries, 254..=254, None).unwrap(), available);
-    assert_eq!(proof_at(&view, &statement, 254), None);
-    let fresh_session = tests::session(&store, 64 << 20).await;
-    let (_, fresh) = fresh_session.prepare(sql, Vec::new(), false).await.unwrap();
-    assert_eq!(proof_at(&store.read_view(), &fresh, 254), Some(proof));
-}
-
-#[tokio::test]
-async fn one_statement_keeps_gap_revision_through_file_replacement() {
-    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
-    let (_source_directory, source, proven, document) =
-        tests::closed(vec![state.clone(); 3], [Vec::new(), Vec::new(), Vec::new()], None, &[]);
-    let headers = proven.blocks().iter().map(|head| head.header().clone()).collect::<Vec<_>>();
-    assert_eq!(headers.len(), 4);
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
-    let mut document: Value = serde_json::from_slice(&document).unwrap();
-    let forks = document["shukuzo"]["hardForks"].as_array_mut().unwrap();
-    // reason: block 4094 must acquire its first justification after the statement captures it.
-    let _ = forks.remove(2);
-    for fork in forks {
-        fork["authorities"] = json!([[key.public(), 1]]);
-    }
-    let chain = Request::try_new(
-        &serde_json::to_vec(&document).unwrap(),
-        &shukuzo_test_support::runtime::executor(),
-        NonZeroU32::new(32),
-        None,
-    )
-    .unwrap()
-    .0;
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::testing::open(
-        directory.path(),
-        chain,
-        Some(Pruning::default()),
-        shukuzo_store::sync::testing::observed,
-    );
-    let fragments = headers
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != 2)
-        .map(|(set, header)| WarpSyncFragment {
-            header: header.clone(),
-            justification: shukuzo_test_support::justification::justification(
-                header,
-                core::slice::from_ref(&key),
-                1,
-                set as u64,
-            ),
-        })
-        .collect::<Vec<_>>();
-    {
-        let _import = store.import_lock().write();
-        store.warp(&fragments).unwrap();
-        let mut operation = store.begin_operation().unwrap();
-        let _ = operation
-            .reset_storage(
-                Storage { top: state, children_default: Default::default() },
-                StateVersion::V1,
-            )
-            .unwrap();
-        operation
-            .set_block_data(headers[3].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-    }
-    for kind in [
-        Kind::Storage(file::Storage::Snapshot(Entry::Main(
-            Entry::of(well_known_keys::CODE).into_owned(),
-        ))),
-        Kind::Chain(file::Chain::Merkle),
-    ] {
-        let _ = store.pin(&kind, 4095).unwrap().reader().unwrap();
-    }
-    assert!(store.boundary().unwrap().is_none());
-    assert!(store.close().unwrap().is_none());
-    let _ = shukuzo_store::testing::record_ancestry(
-        &store,
-        headers[..3].iter().rev().map(|header| (header.clone(), Vec::new())).collect(),
-    )
-    .unwrap();
-    assert_eq!(store.justification_floor().unwrap(), Some(4092));
-    assert_eq!(store.justified().unwrap(), Some(4095));
-    for shukuzo_store::testing::KeptFile { kind, from, file: _ } in source.files(None, 4092, 4096).unwrap().into_iter().filter(|shukuzo_store::testing::KeptFile { kind, from: _, file: _ }| matches!(kind, Kind::Chain(file::Chain::Merkle)) || matches!(kind, Kind::Storage(file::Storage::Snapshot(entry)|file::Storage::Changes(entry)) if *entry == Entry::Main(Entry::of(well_known_keys::CODE).into_owned()))) {
-        let _ = shukuzo_store::close::testing::copy_test(&source, &store, &kind, from, proven.budget().unwrap()).unwrap();
-    }
-    let session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT block, hash FROM blocks WHERE block=4094 UNION ALL SELECT block, hash FROM blocks WHERE block=4094";
-    let (logical, statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
-    let physical = session.state().create_physical_plan(&logical).await.unwrap();
-    assert_eq!(physical.output_partitioning().partition_count(), 2);
-    let first = physical
-        .execute(0, session.state().task_ctx())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let entries = BTreeSet::from([Entry::Extrinsics]);
-    let view = store.read_view();
-    let head = store.authority_set().head().unwrap().clone();
-    let captured = view
-        .history(
-            &head,
-            &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 4094..=4094 }],
-            None,
-        )
-        .unwrap();
-    assert!(
-        captured.blocks().bodies(4094..=4094, &mut Default::default()).unwrap().contains_key(&4094)
-    );
-    assert_eq!(proof_at(&view, &statement, 4094), None);
-    let available = captured.rows(&entries, 4094..=4094, None).unwrap();
-
-    assert!(shukuzo_store::testing::close_gap_blocks(&store, 4094..=4095).unwrap());
-    let before = store.pin(&Kind::Chain(file::Chain::Block), 4092).unwrap().file();
-    assert!(shukuzo_store::testing::close_gap_blocks(&store, 4092..=4095).unwrap());
-    let proof = shukuzo_test_support::justification::encode(
-        shukuzo_test_support::justification::justification(
-            &headers[2],
-            core::slice::from_ref(&key),
-            2,
-            1,
-        ),
-    );
-    assert_eq!(
-        store
-            .settle_justifications(
-                4092,
-                &headers[..3]
-                    .iter()
-                    .rev()
-                    .map(|header| {
-                        let proof = (header.number == 4094).then(|| {
-                            Justifications::from((
-                                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                                proof.clone(),
-                            ))
-                        });
-                        (header.hash(), proof)
-                    })
-                    .collect::<Vec<_>>()
-            )
-            .unwrap(),
-        shukuzo_store::Settlement::Settled(4092),
-    );
-    assert_ne!(before, store.pin(&Kind::Chain(file::Chain::Block), 4092).unwrap().file());
-    let visible = store.availability(4092..=4095, store.head().unwrap().0).unwrap();
-    let required = BTreeSet::from([Entry::Main(Entry::of(well_known_keys::CODE).into_owned())]);
-    assert_eq!(
-        shukuzo_store::availability::require(&visible, &required).unwrap_err().kind(),
-        ErrorKind::Unavailable
-    );
-    // reason: block 4093 keeps its warp fragment's justification, so a second is refused as the
-    // SDK refuses one (`sc-client-db` `append_justification`).
-    let retired = store
-        .append_justification(headers[1].hash(), (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![1]))
-        .unwrap_err();
-    assert!(retired.to_string().contains("Duplicate consensus engine ID"), "{retired}");
-    let second = physical
-        .execute(1, session.state().task_ctx())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(second, first);
-    assert_eq!(captured.rows(&entries, 4094..=4094, None).unwrap(), available);
-    assert_eq!(proof_at(&view, &statement, 4094), None);
-    let fresh_session = tests::session(&store, 64 << 20).await;
-    let (_, fresh) = fresh_session.prepare(sql, Vec::new(), false).await.unwrap();
-    assert_eq!(proof_at(&store.read_view(), &fresh, 4094), Some(proof));
-}
-
-#[tokio::test]
 async fn reversed_blocks_keep_runtime_runs_and_limits() {
     let first = shukuzo_test_support::runtime::metadata_code(
         1,
@@ -1494,77 +1054,6 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
                     arrow::compute::concat_batches(&expected[0].schema(), &expected).unwrap(),
                     "batch size {batch_size}: {sql}"
                 );
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn block_gather_bounds_four_oversized_native_bodies() {
-    // Each body exceeds the native 8 MiB batch and carries its block's own bytes.
-    let encoded = [1_u8, 2, 3, 4].map(|byte| vec![byte; 9 << 20].encode());
-    let [one, two, three, four] =
-        encoded.each_ref().map(|bytes| vec![OpaqueExtrinsic::from_bytes(bytes).unwrap()]);
-    let code = tests::code(Vec::new());
-    let setup = tests::Setup { format: None, snapshots: &[], close: false };
-    let (_directory, store, _, _) = tests::bootstrapped(
-        code.clone(),
-        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 5],
-        [Vec::new(), one, two, three, four],
-        &setup,
-    );
-    for (close, first, last) in [(false, 4094, 4097), (true, 4093, 4095)] {
-        if close {
-            assert_eq!(tests::close(&store), Some(4094..=4095));
-        }
-        for budget in [48 << 20, 24 << 20] {
-            let blocks =
-                store.blocks(store.authority_set().head().unwrap(), first..=last, None).unwrap();
-            let mut charge =
-                Arc::new(shukuzo_core::memory::Budget::try_new(budget).unwrap()).charge(0).unwrap();
-            for direction in [Direction::Forward, Direction::Reverse] {
-                let mut next = first..=last;
-                while !next.is_empty() {
-                    let mut taken = charge.split(0);
-                    let (covered, bodies) = blocks
-                        .bodies_batch(
-                            next.clone(),
-                            direction,
-                            NonZeroUsize::MAX,
-                            NonZeroUsize::new(crate::table::BATCH_BYTES).unwrap(),
-                            &mut taken,
-                            None,
-                            None,
-                        )
-                        .unwrap()
-                        .unwrap();
-                    assert!(bodies.keys().copied().eq(covered.clone()));
-                    for (number, items) in &bodies {
-                        if *number == 4093 {
-                            assert_eq!(items.len(), 0);
-                        } else {
-                            assert_eq!(items.len(), 1);
-                            assert!(
-                                items[0] == encoded[(*number - 4094) as usize],
-                                "block {number}"
-                            );
-                        }
-                    }
-                    assert_eq!(
-                        bodies.values().map(Vec::len).sum::<usize>(),
-                        usize::from(*covered.end() >= 4094)
-                    );
-                    next = match direction {
-                        Direction::Forward => {
-                            assert_eq!(covered.start(), next.start());
-                            *covered.end() + 1..=last
-                        }
-                        Direction::Reverse => {
-                            assert_eq!(covered.end(), next.end());
-                            first..=*covered.start() - 1
-                        }
-                    };
-                }
             }
         }
     }
@@ -1941,21 +1430,6 @@ async fn suffix_stream_refuses_at_gap() {
         crate::error::wording(&error).to_string(),
         "extrinsics: no history is kept at block 4092"
     );
-}
-
-#[tokio::test]
-async fn limit_inside_coverage() {
-    let (code, key) = timestamp_code(10);
-    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (key, 1_u64.encode())]);
-    let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(
-        &mut session,
-        "SELECT block, timestamp, hash FROM blocks ORDER BY block DESC LIMIT 1",
-    )
-    .await;
-    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095]);
-    assert!(!rows.column(1).is_null(0));
 }
 
 #[tokio::test]

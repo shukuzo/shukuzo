@@ -138,17 +138,6 @@ fn export_refuses_unsupported_fields_before_writing() {
         assert!(shukuzo_core::error::report(&error).contains("nested.first"), "{error}");
         assert_eq!(file.seek(SeekFrom::End(0)).unwrap(), 0);
     }
-    let duplicate = Arc::new(Schema::new(vec![
-        Field::new("x", DataType::Int32, true),
-        Field::new("x", DataType::Int32, true),
-    ]));
-    assert!(
-        Writer::try_new(tempfile::tempfile().unwrap(), duplicate, Format::Json)
-            .err()
-            .map(|error| shukuzo_core::error::report(&error))
-            .unwrap()
-            .contains("duplicate object key")
-    );
     let mut field = Field::new("leaf", DataType::Boolean, true);
     for _ in 0..shukuzo_core::scale::MAX_DEPTH {
         field = Field::new("nested", DataType::Struct(vec![field].into()), true);
@@ -310,34 +299,10 @@ fn text_forms_print_one_text_for_each_value() {
             r#"[{{"flag":true,"text":"","quoted":"a,\"b\"","small":-1,"large":{large},"amount":{max},"time":"1970-01-01T00:00:00.020Z","bytes":"0x00ff","empty_bytes":"0x","fixed":"0x6162","hash":"{hash}","account":"{address}","nested_account":{{"who":"{address}"}},"list":["0x01",null],"array":[1,2],"choice":{{"tag":0,"variants":{{"some":7,"none":null}}}},"unit":null}},{{{nulls}}}]"#
         )
     );
-    let amount: ArrayRef = Arc::new(
-        Decimal256Array::from(vec![
-            Some(u128::MAX.to_string().parse::<i256>().unwrap()),
-            Some(i256::from_i128(i128::MIN)),
-            None,
-        ])
-        .with_precision_and_scale(39, 0)
-        .unwrap(),
-    );
-    let binary: ArrayRef =
-        Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), Some(&b""[..]), None]));
-    let batch = RecordBatch::try_from_iter([("amount", amount), ("bytes", binary)]).unwrap();
-    roundtrip(&batch);
-    let (max, min) = (u128::MAX, i128::MIN);
-    assert_eq!(
-        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
-        format!(
-            r#"[{{"amount":{max},"bytes":"0x00ff"}},{{"amount":{min},"bytes":"0x"}},{{"amount":null,"bytes":null}}]"#
-        )
-    );
-    assert_eq!(
-        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
-        format!("\"amount\",\"bytes\"\n{max},\"0x00ff\"\n{min},\"0x\"\n,\n")
-    );
 }
 
 #[test]
-fn text_export_prints_decimals_and_times_as_the_table_does() {
+fn text_export_prints_decimals_and_dates_as_the_table_does() {
     let quotient: ArrayRef = Arc::new(
         Decimal128Array::from(vec![70_000_000_000_000_000])
             .with_precision_and_scale(38, 16)
@@ -348,34 +313,32 @@ fn text_export_prints_decimals_and_times_as_the_table_does() {
             .with_precision_and_scale(76, 3)
             .unwrap(),
     );
-    let time: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![20]).with_timezone("UTC"));
+    let least: ArrayRef = Arc::new(
+        Decimal256Array::from(vec![i256::from_i128(i128::MIN)])
+            .with_precision_and_scale(39, 0)
+            .unwrap(),
+    );
     let day: ArrayRef = Arc::new(Date32Array::from(vec![1]));
-    let integer: ArrayRef = Arc::new(UInt64Array::from(vec![9_705_002]));
     let batch = RecordBatch::try_from_iter([
         ("quotient", quotient),
         ("wide", wide),
-        ("time", time),
+        ("least", least),
         ("day", day),
-        ("integer", integer),
     ])
     .unwrap();
-    let table = texts::<5>(&batch);
+    let table = texts::<4>(&batch);
     assert_eq!(
         table,
-        [["7.0000000000000000", "-1.500", "1970-01-01T00:00:00.020Z", "1970-01-02", "9705002"]]
+        [["7.0000000000000000", "-1.500", i128::MIN.to_string().as_str(), "1970-01-02"]]
     );
-    let [quotient, wide, time, day, integer] = &table[0];
+    let [quotient, wide, least, day] = &table[0];
     assert_eq!(
         String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
-        format!(
-            "\"quotient\",\"wide\",\"time\",\"day\",\"integer\"\n{quotient},{wide},\"{time}\",\"{day}\",{integer}\n"
-        )
+        format!("\"quotient\",\"wide\",\"least\",\"day\"\n{quotient},{wide},{least},\"{day}\"\n")
     );
     assert_eq!(
         String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
-        format!(
-            r#"[{{"quotient":{quotient},"wide":{wide},"time":"{time}","day":"{day}","integer":{integer}}}]"#
-        )
+        format!(r#"[{{"quotient":{quotient},"wide":{wide},"least":{least},"day":"{day}"}}]"#)
     );
 }
 

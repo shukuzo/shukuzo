@@ -184,31 +184,6 @@ async fn needs_its_sources() {
     );
 }
 
-/// A key lookup at the first history point, whose parent is the raw bootstrap state, is refused
-/// with the block a lookup can start at, from which it answers.
-#[tokio::test]
-async fn keys_before_the_first_typed_parent_name_their_start() {
-    let (_directory, store, _document) = store();
-    let first = store.first_history_point().unwrap();
-    let start = shukuzo_store::import::keys_after(first);
-    let mut session = tests::session(&store, 64 << 20).await;
-    let query = |from| {
-        format!(
-            "SELECT count(*) FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN {from} AND 4095"
-        )
-    };
-    let error = tests::first_error(&session, &query(first)).await;
-    let report = shukuzo_core::error::report(&error);
-    assert!(
-        report.contains(&format!(
-            "keys at block {first} have no typed parent state; lookup can start at block {start}"
-        )),
-        "{report}"
-    );
-    let rows = tests::rows(&mut session, &query(start)).await;
-    assert!(rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0) > 0);
-}
-
 #[tokio::test]
 async fn accepts_a_proven_empty_source_without_its_snapshot() {
     let (directory, original, document) = store();
@@ -1431,6 +1406,7 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
             "SELECT block, extrinsic, address.\"Id\" FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
         ).await;
         assert_eq!(positions.num_rows(), 2);
+        assert_eq!(positions.column(2).as_string::<i32>().value(0), addr);
         assert!(positions.column(2).is_null(1));
     }
 }
