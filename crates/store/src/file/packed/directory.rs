@@ -468,7 +468,9 @@ impl Search<'_> {
         charge: &mut Workspace,
     ) -> Result<Option<Target<'page>>, StoreError> {
         let mut input = page;
-        let _ = crate::file::raw::field(&mut input, 1)?;
+        if u8::decode(&mut input)? != height - 1 {
+            return Err(StoreError::MalformedPage);
+        }
         let count = crate::file::raw::u32le(&mut input)?;
         let mut chosen = None;
         for _ in 0..count {
@@ -684,6 +686,11 @@ impl Directory {
         root: DirectoryRoot,
         charge: &mut Workspace,
     ) -> Result<Vec<u8>, StoreError> {
+        if cast::widen_u32_to_usize(root.len) < DIRECTORY_PAGE_HEADER
+            || crate::file::raw::add(root.at, u64::from(root.len))? > self.footer.directory
+        {
+            return Err(StoreError::InvalidExtent);
+        }
         charge.hold(cast::widen_u32_to_usize(root.len))?;
         self.reads.span_requests += 1;
         self.reads.requested_bytes += u64::from(root.len);
@@ -718,10 +725,7 @@ impl Directory {
     ) -> Result<(), StoreError> {
         let below = depth.descend().ok_or(StoreError::MalformedPage)?;
         let height = usize::from(depth.0);
-        if u64::from(root.len) > self.page_limit(height)?
-            || cast::widen_u32_to_usize(root.len) < DIRECTORY_PAGE_HEADER
-            || crate::file::raw::add(root.at, u64::from(root.len))? > self.footer.directory
-        {
+        if u64::from(root.len) > self.page_limit(height)? {
             return Err(StoreError::InvalidExtent);
         }
         let end = crate::file::raw::add(root.at, u64::from(root.len))?;

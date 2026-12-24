@@ -893,6 +893,70 @@ fn packed_staging_empty_regions() {
     assert_eq!(seen, 4096);
 }
 
+#[test]
+fn directory_get_refuses_bad_tier_and_out_of_directory_child() {
+    let pending = shukuzo_test_utils::directory::scratch();
+    let (mut output, _, directory) = pushed(
+        pending.path(),
+        Domain { first: 1, last: 2 },
+        (0..64).map(|ordinal| (child(ordinal), Vec::new())),
+    );
+    assert_eq!(directory.footer.height, 2);
+    let base = bytes_of(&mut output);
+    let root_at = usize::try_from(
+        directory.footer.binding.0 + directory.footer.payload + directory.footer.root.at,
+    )
+    .unwrap();
+    let root_len = usize::try_from(directory.footer.root.len).unwrap();
+
+    let open_edited = |edit: &dyn Fn(&mut [u8])| {
+        let mut bytes = base.clone();
+        let mut footer = directory.footer.clone();
+        let page = &mut bytes[root_at..root_at + root_len];
+        edit(page);
+        footer.root.crc = raw::checksum(page);
+        let footer_at = bytes.len() - directory::PACKED_FOOTER;
+        let (encoded, crc) = footer.encode();
+        bytes[footer_at..].copy_from_slice(&encoded);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let (dir, _) =
+            Directory::read_declaration(&file, u64::try_from(bytes.len()).unwrap(), crc, BUDGET)
+                .unwrap();
+        (file, dir)
+    };
+
+    let (file, mut dir) = open_edited(&|page| page[0] = 0);
+    assert!(matches!(
+        dir.get(&file, &child(0), &Bound::Included(&[])),
+        Err(StoreError::MalformedPage)
+    ));
+
+    let bad_child = directory::DirectoryRoot { at: directory.footer.directory, len: 16, crc: 0 };
+    let (file, mut dir) = open_edited(&|page| {
+        let encoded = bad_child.encode();
+        page[directory::DIRECTORY_PAGE_HEADER
+            ..directory::DIRECTORY_PAGE_HEADER + directory::DIRECTORY_CHILD_BYTES]
+            .copy_from_slice(&encoded);
+    });
+    assert!(matches!(
+        dir.get(&file, &child(0), &Bound::Included(&[])),
+        Err(StoreError::InvalidExtent)
+    ));
+
+    let short_child = directory::DirectoryRoot { at: 0, len: 3, crc: 0 };
+    let (file, mut dir) = open_edited(&|page| {
+        let encoded = short_child.encode();
+        page[directory::DIRECTORY_PAGE_HEADER
+            ..directory::DIRECTORY_PAGE_HEADER + directory::DIRECTORY_CHILD_BYTES]
+            .copy_from_slice(&encoded);
+    });
+    assert!(matches!(
+        dir.get(&file, &child(0), &Bound::Included(&[])),
+        Err(StoreError::InvalidExtent)
+    ));
+}
+
 /// A packed file cut to any shorter length makes no claim: neither its own identity, under its
 /// file's footer CRC32C or its last four bytes, nor the whole file's identity opens it.
 #[test]
