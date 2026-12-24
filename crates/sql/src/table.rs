@@ -71,23 +71,15 @@ cfg_select! {
     }
 }
 
-/// An iterator or stream and the resources kept while it yields items.
+/// A stream and the resources kept while it yields items.
 pub(crate) struct Held<T, G> {
     values: T,
-    #[expect(dead_code, reason = "holds the resources until the iterator or stream drops")]
+    #[expect(dead_code, reason = "holds the resources until the stream drops")]
     guard: G,
 }
 
 pub(crate) fn holding<T, G>(values: T, guard: G) -> Held<T, G> {
     Held { values, guard }
-}
-
-impl<I: Iterator, G> Iterator for Held<I, G> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.values.next()
-    }
 }
 
 impl<S: futures::Stream + Unpin, G: Unpin> futures::Stream for Held<S, G> {

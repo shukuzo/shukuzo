@@ -24,8 +24,8 @@ use crate::session::execution;
 use crate::{index, order, runtime};
 
 #[derive(Debug, Clone)]
-enum Source {
-    Fixed { relation: Fixed, input: Arc<dyn PartitionStream> },
+pub(crate) enum Source {
+    Metadata(Arc<dyn PartitionStream>),
     Keys { input: index::Relation, direction: Direction },
     Runtimes(runtime::Scan),
 }
@@ -40,49 +40,23 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn new(
-        fixed: Fixed,
-        blocks: RangeInclusive<u32>,
-        input: Arc<dyn PartitionStream>,
-        fetch: Option<usize>,
-    ) -> Self {
-        let properties = order::properties(input.schema(), &[])
-            .with_scheduling_type(SchedulingType::Cooperative);
+    pub(crate) fn new(source: Source, blocks: RangeInclusive<u32>, fetch: Option<usize>) -> Self {
+        let properties = match &source {
+            Source::Metadata(input) => order::properties(input.schema(), &[]),
+            Source::Keys { input, direction: _ } => order::properties(input.schema(), &["block"]),
+            Source::Runtimes(input) => order::properties(input.schema(), &["first_block"]),
+        };
         Self {
-            source: Source::Fixed { relation: fixed, input },
+            source,
             blocks,
-            properties: Arc::new(properties),
+            properties: Arc::new(properties.with_scheduling_type(SchedulingType::Cooperative)),
             fetch,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
     pub(crate) fn keys(input: index::Relation, blocks: RangeInclusive<u32>) -> Self {
-        let properties = order::properties(input.schema(), &["block"])
-            .with_scheduling_type(SchedulingType::Cooperative);
-        Self {
-            source: Source::Keys { input, direction: Direction::Forward },
-            blocks,
-            properties: Arc::new(properties),
-            fetch: None,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
-    }
-
-    pub(crate) fn runtimes(
-        input: runtime::Scan,
-        blocks: RangeInclusive<u32>,
-        fetch: Option<usize>,
-    ) -> Self {
-        let properties = order::properties(input.schema(), &["first_block"])
-            .with_scheduling_type(SchedulingType::Cooperative);
-        Self {
-            source: Source::Runtimes(input),
-            blocks,
-            properties: Arc::new(properties),
-            fetch,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
+        Self::new(Source::Keys { input, direction: Direction::Forward }, blocks, None)
     }
 
     pub(crate) fn describe(&self) -> Result<String> {
@@ -149,7 +123,7 @@ impl DisplayAs for Reader {
 impl ExecutionPlan for Reader {
     fn name(&self) -> &'static str {
         match &self.source {
-            Source::Fixed { relation, input: _ } => relation.name(),
+            Source::Metadata(_) => Fixed::Metadata.name(),
             Source::Keys { input: _, direction: _ } => index::NAME,
             Source::Runtimes(_) => Fixed::Runtimes.name(),
         }
@@ -224,7 +198,7 @@ impl ExecutionPlan for Reader {
             return Err(crate::error::defect(&format!("{} has one partition", self.name())));
         }
         let stream = match &self.source {
-            Source::Fixed { relation: _, input } => coop::make_cooperative(input.execute(context)),
+            Source::Metadata(input) => coop::make_cooperative(input.execute(context)),
             Source::Runtimes(input) => {
                 return Ok(coop::make_cooperative(input.execute(context, self.fetch)));
             }

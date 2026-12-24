@@ -27,8 +27,8 @@ use shukuzo_store::code::declared::{Definition, Kind, Method, References, ValueU
 
 use crate::boundary::{Client, Handle, LayoutRequest};
 use crate::errors::Errors;
-use crate::relation::{self, Exact, Fixed, UpperBound};
-use crate::session::execution::reader::Reader;
+use crate::relation::{self, Exact, UpperBound};
+use crate::session::execution::reader::{Reader, Source};
 use crate::{error, export, preparation, storage, table};
 
 const KINDS: [(Kind, &str); 7] = [
@@ -124,7 +124,7 @@ impl TableProvider for Table {
             Self::Runtimes(client) => {
                 let state =
                     client.open().starting_state.clone().map_err(error::remote("runtimes"))?;
-                (Arc::clone(client), if state == 0 { 0 } else { state.saturating_add(1) })
+                (Arc::clone(client), storage::Rows::first_block(state))
             }
             Self::Metadata { client, name: _ } => (Arc::clone(client), 0),
         };
@@ -137,7 +137,7 @@ impl TableProvider for Table {
         }
         let Self::Metadata { client: _, name } = self else {
             let scan = crate::runtime::Scan { client, blocks: blocks.clone(), first, last, schema };
-            return Ok(Arc::new(Reader::runtimes(scan, blocks, limit)));
+            return Ok(Arc::new(Reader::new(Source::Runtimes(scan), blocks, limit)));
         };
         let mut kinds = Vec::from(KINDS);
         for filter in filters {
@@ -147,7 +147,7 @@ impl TableProvider for Table {
             }
         }
         let scan = Scan { name: name.clone(), client, schema, kinds, first, last };
-        Ok(Arc::new(Reader::new(Fixed::Metadata, blocks, Arc::new(scan), limit)))
+        Ok(Arc::new(Reader::new(Source::Metadata(Arc::new(scan)), blocks, limit)))
     }
 }
 
@@ -667,9 +667,7 @@ struct Word<'declaration> {
 
 impl fmt::Display for Word<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let tree =
-            if let Tree::Named { inner, path: _ } = self.tree { inner.as_ref() } else { self.tree };
-        match tree {
+        match self.tree {
             Tree::Primitive(primitive) => f.write_str(match primitive {
                 TypeDefPrimitive::Bool => "boolean",
                 TypeDefPrimitive::Char | TypeDefPrimitive::Str => "text",
@@ -695,8 +693,9 @@ impl fmt::Display for Word<'_> {
             Tree::List { element, length: Some(length) } => {
                 write!(f, "list({length}) of {}", Self { tree: element })
             }
-            Tree::Named { path: _, inner: _ } => unreachable!("a name wraps a record or enum"),
-            Tree::Wrapper { inner, path: _ } | Tree::Compact(inner) => Self { tree: inner }.fmt(f),
+            Tree::Named { inner, path: _ }
+            | Tree::Wrapper { inner, path: _ }
+            | Tree::Compact(inner) => Self { tree: inner }.fmt(f),
             Tree::Record(fields) if fields.is_empty() => f.write_str("boolean"),
             Tree::Record(fields) => {
                 write!(f, "struct({})", Arguments::Members { fields })

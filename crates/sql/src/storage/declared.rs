@@ -50,7 +50,7 @@ enum Row {
         /// The name's earlier prefixes that no runtime declares.
         retained: Vec<Entry>,
     },
-    Unread(Option<Unread>),
+    Unread(Unread),
     /// The runtimes have no metadata this node reads.
     Untyped,
 }
@@ -181,7 +181,7 @@ impl Row {
                 Some(Arc::new(Declaration { name: name.clone(), first, entry, wire }))
             }
             Ok(None) => None,
-            Err(reason) => return Self::Unread(Some((**reason).clone())),
+            Err(reason) => return Self::Unread((**reason).clone()),
         };
         Self::Typed { declared, retained }
     }
@@ -256,7 +256,7 @@ impl Declared {
         let _ = selection(&self.client, name, block)?;
         match self.rows.typed(&(block..=block)).next() {
             Some((_, _, Row::Typed { declared, retained: _ })) => Ok(declared.clone()),
-            Some((_, _, Row::Unread(reason))) => Err(self.unread(name, block, reason.as_ref())?),
+            Some((_, _, Row::Unread(reason))) => Err(self.unread(name, block, Some(reason))?),
             Some((_, _, Row::Untyped)) | None => Err(unknown(name, block)),
         }
     }
@@ -272,7 +272,7 @@ impl Declared {
         let mut runs = Vec::new();
         for (index, span, row) in self.rows.typed(blocks) {
             if let Row::Unread(reason) = row {
-                return Err(self.unread(name, *span.start(), reason.as_ref())?);
+                return Err(self.unread(name, *span.start(), Some(reason))?);
             }
             let Row::Typed { declared, retained } = row else {
                 return Err(unknown(name, *span.start()));
@@ -322,7 +322,7 @@ impl Declared {
         for (position, (first, row)) in self.rows.0.iter().enumerate().take(index).rev() {
             let declared = match row {
                 Row::Unread(reason) => {
-                    return Err(self.unread(name, *first, reason.as_ref())?.context(context));
+                    return Err(self.unread(name, *first, Some(reason))?.context(context));
                 }
                 Row::Untyped => return Err(missing_owner(name, *first)),
                 Row::Typed { declared: Some(declared), retained: _ }

@@ -174,8 +174,7 @@ pub(crate) fn columns(
         .map_err(error::external("storage alignment"))?;
     output.push(Arc::new(domain.field().as_ref().clone().with_nullable(true)));
     let _ = domains.insert(String::from("value"), domain);
-    let aligned = Aligned::new(Arc::new(Schema::new(output)), domains, boundary);
-    Ok(aligned)
+    Ok(Aligned::new(Arc::new(Schema::new(output)), domains, boundary))
 }
 
 /// Only an input on the older side of the boundary needs the runtime versions for this refusal.
