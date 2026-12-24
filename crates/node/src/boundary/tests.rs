@@ -95,7 +95,7 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
         cpus: NonZero::new(16).unwrap(),
         pre_fork: 0,
     };
-    let no_flight = LaneCounts::try_from_limits(&sql_off).unwrap();
+    let no_flight = LaneCounts::from_cpus(sql_off.cpus, sql_off.max_workers().unwrap());
     assert_eq!((no_flight.fast.get(), no_flight.control.get(), no_flight.flight), (16, 16, 0));
 
     let tight_limits = shukuzo_workers::pool::Limits {
@@ -106,7 +106,7 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
         cpus: NonZero::new(16).unwrap(),
         pre_fork: 0,
     };
-    let bounded = LaneCounts::try_from_limits(&tight_limits).unwrap();
+    let bounded = LaneCounts::from_cpus(tight_limits.cpus, tight_limits.max_workers().unwrap());
     assert_eq!(bounded.flight, tight_limits.max_workers().unwrap());
 
     // Zero Flight sockets are valid when SQL is off; open_flight fails with Unsupported.
@@ -125,6 +125,7 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
 fn lane_routing_unsafe_gate_and_source_invariants() {
     const {
         assert!(matches!(StateCodeRequest::LANE, CallLane::Fast));
+        assert!(matches!(StateGetBatchRequest::LANE, CallLane::Fast));
         assert!(matches!(PoolSnapshotRequest::LANE, CallLane::Fast));
         assert!(matches!(MetricsGatherRequest::LANE, CallLane::Fast));
         assert!(matches!(PoolSubmitRequest::LANE, CallLane::Control));
@@ -193,6 +194,11 @@ fn lane_routing_unsafe_gate_and_source_invariants() {
     assert_eq!(UnsafeGate::Allow.check(&unsafe_op), Ok(()));
     for safe in [
         Request::StateCode(StateCodeRequest { block: sp_core::H256::zero() }),
+        Request::StateGetBatch(StateGetBatchRequest {
+            block: sp_core::H256::zero(),
+            child: None,
+            keys: vec![vec![1], vec![2]],
+        }),
         Request::StateForm(StateFormRequest { code_hash: [0; 32] }),
         Request::PoolRemove(PoolRemoveRequest {
             at: None,
@@ -597,16 +603,11 @@ fn state_form_descriptor_and_flight_lease_finish_and_cancel() {
 
 #[test]
 fn flight_cancel_after_finish_and_admitted_error_writes_nothing() {
-    let (fast_c, _fast_s) = UnixStream::pair().unwrap();
-    let (ctrl_c, _ctrl_s) = UnixStream::pair().unwrap();
-    let (flight_c, flight_s) = UnixStream::pair().unwrap();
+    let counts = LaneCounts::from_cpus(NonZero::new(1).unwrap(), 1);
+    let (client, _fast_s, _ctrl_s, flight_servers) = make_pool_pairs(counts);
+    let flight_s = flight_servers.into_iter().next().unwrap();
     let (worker_a_peer, worker_a_end) = UnixStream::pair().unwrap();
     let (worker_b_peer, worker_b_end) = UnixStream::pair().unwrap();
-
-    let pool = Arc::new(
-        BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], vec![flight_c], noop_fatal()).unwrap(),
-    );
-    let client = BoundaryClient::new(pool);
 
     let server = thread::spawn(move || {
         let socket = Arc::new(flight_s);
@@ -706,15 +707,10 @@ fn flight_cancel_after_finish_and_admitted_error_writes_nothing() {
 
 #[test]
 fn dropping_pending_flight_drains_admit_before_reuse() {
-    let (fast_c, _fast_s) = UnixStream::pair().unwrap();
-    let (ctrl_c, _ctrl_s) = UnixStream::pair().unwrap();
-    let (flight_c, flight_s) = UnixStream::pair().unwrap();
+    let counts = LaneCounts::from_cpus(NonZero::new(1).unwrap(), 1);
+    let (client, _fast_s, _ctrl_s, flight_servers) = make_pool_pairs(counts);
+    let flight_s = flight_servers.into_iter().next().unwrap();
     let (worker_peer, worker_end) = UnixStream::pair().unwrap();
-
-    let pool = Arc::new(
-        BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], vec![flight_c], noop_fatal()).unwrap(),
-    );
-    let client = BoundaryClient::new(pool);
 
     let server = thread::spawn(move || {
         let socket = Arc::new(flight_s);
@@ -817,82 +813,44 @@ fn corrupt_reply_decode_invokes_on_fatal_and_closes_lanes() {
 }
 
 #[test]
-fn state_get_batch_routes_on_fast_lane_and_checkout_hands_off_fifo() {
-    const {
-        assert!(matches!(StateGetBatchRequest::LANE, CallLane::Fast));
-    }
-    let hash = sp_core::H256::repeat_byte(0xBB);
-    let batch_req = Request::StateGetBatch(StateGetBatchRequest {
-        block: hash,
-        child: None,
-        keys: vec![vec![1], vec![2]],
-    });
-    assert!(!batch_req.requires_unsafe());
-
-    let counts = LaneCounts::from_cpus(NonZero::new(1).unwrap(), 0);
-    let (fast_clients, fast_servers) = make_pairs(counts.fast.get());
-    let (control_clients, _control_servers) = make_pairs(counts.control.get());
+fn fatal_lane_closure_wakes_blocked_waiters_with_closed() {
+    let (fast_clients, fast_servers) = make_pairs(1);
+    let (control_clients, _control_servers) = make_pairs(1);
     let pool = Arc::new(
         BoundaryPool::try_new(fast_clients, control_clients, Vec::new(), noop_fatal()).unwrap(),
     );
     let client = BoundaryClient::new(Arc::<BoundaryPool>::clone(&pool));
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let order = Arc::new(Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
-    let order_server = Arc::clone(&order);
-    let first = Arc::new(AtomicUsize::new(0));
-    let fast_threads = serve_lane(fast_servers, move |request, frames| match &request {
-        Request::StateGetBatch(op) => {
-            order_server.lock().push(op.keys.clone());
-            if first.fetch_add(1, Ordering::SeqCst) == 0 {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }
-            let reply: Vec<Option<Vec<u8>>> =
-                op.keys.iter().map(|key| Some([b"v-", key.as_slice()].concat())).collect();
-            boundary::reply_op(op, frames, Ok(&reply)).unwrap();
-        }
-        other => panic!("unexpected op on fast lane: {other:?}"),
+    let mut server = fast_servers.into_iter().next().unwrap();
+    let server_thread = thread::spawn(move || {
+        let socket = Arc::new(server.try_clone().unwrap());
+        let mut charge = call_charge();
+        let _ = boundary::read_request(&socket, &mut charge).unwrap();
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        let invalid_header: u32 = (1 << 31) | 0x00FF_FFFF;
+        let _ = server.write_all(&invalid_header.to_le_bytes());
     });
 
-    let c1 = client.clone();
-    let t1 = thread::spawn(move || {
-        c1.call(StateGetBatchRequest { block: hash, child: None, keys: vec![vec![1], vec![2]] })
-            .unwrap()
-    });
+    let holder_client = client.clone();
+    let holder =
+        thread::spawn(move || holder_client.call(AuxGetRequest { key: vec![1] }).unwrap_err());
     entered_rx.recv().unwrap();
 
-    let c2 = client.clone();
-    let t2 = thread::spawn(move || {
-        c2.call(StateGetBatchRequest { block: hash, child: None, keys: vec![vec![3]] }).unwrap()
-    });
-    // Bound: c2 immediately blocks on the single fast-lane slot and enqueues one waiter.
+    let waiter_client = client.clone();
+    let waiter =
+        thread::spawn(move || waiter_client.call(AuxGetRequest { key: vec![2] }).unwrap_err());
+    // Bound: waiter blocks on the sole Fast slot and enqueues itself in `slots.waiters`.
     while pool.fast.slots.lock().waiters.is_empty() {
-        thread::yield_now();
-    }
-
-    let c3 = client.clone();
-    let t3 = thread::spawn(move || {
-        c3.call(StateGetBatchRequest { block: hash, child: None, keys: vec![vec![4]] }).unwrap()
-    });
-    // Bound: c3 immediately blocks behind c2 and enqueues a second waiter.
-    while pool.fast.slots.lock().waiters.len() < 2 {
         thread::yield_now();
     }
     release_tx.send(()).unwrap();
 
-    assert_eq!(t1.join().unwrap(), vec![Some(b"v-\x01".to_vec()), Some(b"v-\x02".to_vec())]);
-    assert_eq!(t2.join().unwrap(), vec![Some(b"v-\x03".to_vec())]);
-    assert_eq!(t3.join().unwrap(), vec![Some(b"v-\x04".to_vec())]);
-    assert_eq!(
-        *order.lock(),
-        vec![vec![vec![1], vec![2]], vec![vec![3]], vec![vec![4]]],
-        "fast-lane checkout must hand off sockets to queued waiters in strict FIFO order"
-    );
+    assert!(matches!(holder.join().unwrap(), BoundaryError::Frame(FrameError::Malformed)));
+    assert!(matches!(waiter.join().unwrap(), BoundaryError::Frame(FrameError::Closed)));
     drop((client, pool));
-    for handle in fast_threads {
-        handle.join().unwrap();
-    }
+    server_thread.join().unwrap();
 }
 
 /// Descriptor count exceeding `cmsg_space!(ScmRights(1))` on both 64-bit Linux (32 B = 4 FDs

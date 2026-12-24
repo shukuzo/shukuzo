@@ -44,7 +44,6 @@ use sp_core::traits::CallContext;
 use sp_keystore::KeystorePtr;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::BlockId;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::TransactionSource;
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
 use sp_storage::ChildInfo;
@@ -77,7 +76,7 @@ const MAX_PAGE_PAYLOAD_BYTES: usize = boundary::FRAME_BYTES - 1024;
 const MAX_CHAIN_EVENTS: usize = 4 * boundary::PAGE;
 
 /// Shared node-side boundary memory budget across all Fast and Control lane threads.
-pub(crate) const BOUNDARY_TOTAL_BYTES: usize = shukuzo_workers::budget::BOUNDARY_BYTES;
+const BOUNDARY_TOTAL_BYTES: usize = shukuzo_workers::budget::BOUNDARY_BYTES;
 
 /// Initial shared-budget slice reserved for a store-gated boundary call before escalating.
 const GATED_SLICE_INITIAL_BYTES: usize = 256 << 10;
@@ -660,7 +659,7 @@ fn read_request_waiting(
     shared: &Arc<Budget>,
 ) -> Result<Option<ReadOutcome>, FrameError> {
     let Some(size) = frame::read_prefix(&mut socket)? else { return Ok(None) };
-    let len = usize::try_from(size).expect("u32 request length fits usize");
+    let len = crate::cast::widen_u32_to_usize(size);
     frame::check_request_len(len, boundary::MAX_REQUEST_BYTES)?;
     if len > boundary::CALL_BYTES {
         return Err(FrameError::Limit);
@@ -693,7 +692,7 @@ fn read_request_waiting(
 /// Charges only each active call's actual request and reply bytes from `shared` (capped at
 /// `CALL_BYTES`), wiring `frames.budget(...)` on store-gated reads so long reads yield turns on
 /// `ReadGate` and cancel early on peer EOF.
-pub(crate) fn serve_connection(
+fn serve_connection(
     socket: &Arc<UnixStream>,
     services: &Services,
     shared: &Arc<Budget>,
@@ -788,7 +787,7 @@ impl FlightReader {
                 break prefix;
             }
         };
-        let len = usize::try_from(size).expect("u32 request length fits usize");
+        let len = crate::cast::widen_u32_to_usize(size);
         frame::check_request_len(len, MAX_FLIGHT_REQUEST_BYTES)?;
         let mut bytes = vec![0_u8; len];
         let _ = stream.read_exact(&mut bytes).await.map_err(FrameError::from_io)?;
@@ -1320,7 +1319,7 @@ fn handle_state_hash(op: &StateHashRequest, store: &Store) -> Result<Option<H256
     let hash = match &op.child {
         None => trie.storage_hash(&op.key).map_err(map_store_error)?,
         Some(child_key) => {
-            let child = ChildInfo::new_default_from_vec(child_key.clone());
+            let child = ChildInfo::new_default(child_key);
             trie.child_storage_hash(&child, &op.key).map_err(map_store_error)?
         }
     };
@@ -1336,7 +1335,7 @@ fn handle_state_page(
     let limit =
         usize::try_from(op.max_bytes).unwrap_or(MAX_PAGE_PAYLOAD_BYTES).min(MAX_PAGE_PAYLOAD_BYTES);
     let trie = open_state(store, &op.block)?;
-    let child = op.child.as_ref().map(|bytes| ChildInfo::new_default_from_vec(bytes.clone()));
+    let child = op.child.as_deref().map(ChildInfo::new_default);
     let mut args = IterArgs::default();
     args.prefix = if op.prefix.is_empty() { None } else { Some(op.prefix.as_slice()) };
     args.start_at = op.start.as_deref();
@@ -1497,7 +1496,7 @@ fn handle_storage_changes(
     if start > to_num {
         return Ok(Some(empty_storage_changes()));
     }
-    let child = op.child.as_ref().map(|raw| ChildInfo::new_default_from_vec(raw.clone()));
+    let child = op.child.as_deref().map(ChildInfo::new_default);
     let state = open_state(store, &op.to)?;
     let Some(versions) =
         state.storage_changes(child.as_ref(), &op.key, start..=to_num).map_err(map_store_error)?
@@ -1536,14 +1535,21 @@ fn handle_transition_keys(
     else {
         return Ok(None);
     };
-    let child = op.child.as_ref().map(|raw| ChildInfo::new_default_from_vec(raw.clone()));
-    let mut keys = Vec::new();
+    let child = op.child.as_deref().map(ChildInfo::new_default);
+    let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut used: usize = 0;
     let mut has_more = false;
-    let mut after = op.cursor.clone();
     // Bound: stops when no candidate key remains or adding the next key would exceed the page cap.
-    while let Some(next) =
-        candidates.next(child.as_ref(), &op.prefix, after.as_deref()).map_err(map_store_error)?
+    while let Some(next) = candidates
+        .next(
+            child.as_ref(),
+            &op.prefix,
+            match keys.last() {
+                Some(last) => Some(last.as_slice()),
+                None => op.cursor.as_deref(),
+            },
+        )
+        .map_err(map_store_error)?
     {
         let encoded_len = next.encoded_size();
         if !keys.is_empty() && used.saturating_add(encoded_len) > MAX_PAGE_PAYLOAD_BYTES {
@@ -1551,7 +1557,6 @@ fn handle_transition_keys(
             break;
         }
         charge.grow(size_of::<Vec<u8>>() + next.len()).map_err(map_memory_error)?;
-        after = Some(next.clone());
         keys.push(next);
         used = used.saturating_add(encoded_len);
     }
@@ -1589,7 +1594,6 @@ fn handle_pool_submit(
     reserve_for_call(charge, total)?;
     let extrinsic = OpaqueExtrinsic::from_bytes(&op.extrinsic)
         .map_err(|error| WireError::InvalidRequest(format!("malformed extrinsic: {error}")))?;
-    let fallback_hash = BlakeTwo256::hash(&op.extrinsic);
     let at = op.at;
     let source = TransactionSource::from(op.source);
     let watch = if op.watch { WatchMode::Watched { generation } } else { WatchMode::Unwatched };
@@ -1598,21 +1602,18 @@ fn handle_pool_submit(
     services
         .runtime
         .block_on(services.pool.submit_boundary(&at, source, extrinsic, watch))
-        .map_err(|error| map_sdk_pool_error(*error, &fallback_hash))
+        .map_err(|error| map_sdk_pool_error(*error))
 }
 
-fn map_sdk_pool_error(error: SdkError, fallback_hash: &H256) -> WireError {
+fn map_sdk_pool_error(error: SdkError) -> WireError {
     match error.into_pool_error() {
-        Ok(pool_error) => WireError::Pool(map_pool_error(pool_error, fallback_hash)),
+        Ok(pool_error) => map_pool_error(pool_error),
         Err(other) => WireError::Internal(format!("{other}")),
     }
 }
 
-fn map_pool_error(
-    error: sc_transaction_pool_api::error::Error,
-    fallback_hash: &H256,
-) -> WirePoolError {
-    match error {
+fn map_pool_error(error: sc_transaction_pool_api::error::Error) -> WireError {
+    let wire = match error {
         sc_transaction_pool_api::error::Error::UnknownTransaction(unknown) => {
             WirePoolError::UnknownTransaction(unknown)
         }
@@ -1635,13 +1636,16 @@ fn map_pool_error(
             WirePoolError::TemporarilyBanned
         }
         sc_transaction_pool_api::error::Error::AlreadyImported(boxed) => {
-            let hash = boxed.downcast::<H256>().map(|hash| *hash).unwrap_or(*fallback_hash);
-            WirePoolError::AlreadyImported(hash)
+            let Ok(hash) = boxed.downcast::<H256>() else {
+                return WireError::Internal(String::from("already imported hash unavailable"));
+            };
+            WirePoolError::AlreadyImported(*hash)
         }
         sc_transaction_pool_api::error::Error::RejectedFutureTransaction => {
             WirePoolError::RejectedFutureTransaction
         }
-    }
+    };
+    WireError::Pool(wire)
 }
 
 fn handle_pool_statuses(
@@ -1895,6 +1899,41 @@ mod tests {
             Arc::clone(&self.partial.parts.transaction_pool)
         }
 
+        fn import_block(
+            &self,
+            parent: H256,
+            top: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+            children: wire::ChildChanges,
+            finalize: bool,
+        ) -> (H256, H256) {
+            let store = &self.partial.parts.backend;
+            let parent_header =
+                sc_client_api::HeaderBackend::header(&**store, parent).unwrap().unwrap();
+            let mut op = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut op, parent).unwrap();
+            let state = store.state_at(parent, TrieCacheContext::Untrusted).unwrap();
+            let child_infos: Vec<ChildInfo> =
+                children.iter().map(|(key, _)| ChildInfo::new_default(key)).collect();
+            let (root, db_tx) = state.full_storage_root(
+                top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                child_infos.iter().zip(children.iter()).map(|(info, (_, entries))| {
+                    (info, entries.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
+                }),
+                StateVersion::V1,
+            );
+            drop(state);
+            let header = history::child(&parent_header, root);
+            let hash = header.hash();
+            op.update_db_storage(db_tx).unwrap();
+            op.update_storage(top, children).unwrap();
+            op.set_block_data(header, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
+            store.commit_operation(op).unwrap();
+            if finalize {
+                store.finalize_block(hash, None).unwrap();
+            }
+            (hash, root)
+        }
+
         fn install_valid_runtime(&self) -> H256 {
             let valid: TransactionValidity = validity(10, &[], &[1]);
             let code = runtime::module(&[
@@ -1911,25 +1950,14 @@ mod tests {
                 ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
                 ("TaggedTransactionQueue_validate_transaction", valid.encode()),
             ]);
-            let store = &self.partial.parts.backend;
-            let genesis = store.chain().genesis().hash();
-            let parent = sc_client_api::HeaderBackend::header(&**store, genesis).unwrap().unwrap();
-            let top = vec![(Vec::from(sp_storage::well_known_keys::CODE), Some(code))];
-            let mut op = store.begin_operation().unwrap();
-            store.begin_state_operation(&mut op, genesis).unwrap();
-            let state = store.state_at(genesis, TrieCacheContext::Untrusted).unwrap();
-            let (root, db_tx) = state.storage_root(
-                top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                StateVersion::V1,
-            );
-            drop(state);
-            let header = history::child(&parent, root);
-            let hash = header.hash();
-            op.update_db_storage(db_tx).unwrap();
-            op.update_storage(top, Vec::new()).unwrap();
-            op.set_block_data(header, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
-            store.commit_operation(op).unwrap();
-            hash
+            let genesis = self.partial.parts.backend.chain().genesis().hash();
+            self.import_block(
+                genesis,
+                vec![(Vec::from(sp_storage::well_known_keys::CODE), Some(code))],
+                Vec::new(),
+                false,
+            )
+            .0
         }
 
         async fn shutdown(self) {
@@ -2131,8 +2159,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn safe_gate_denies_unsafe_ops_and_permits_safe_pool_remove_and_manual_seal() {
         let node = TestNode::new();
-        let store = node.store();
-        let pool = node.pool();
         let (system_tx, _system_rx) =
             sc_utils::mpsc::tracing_unbounded::<system::Request<Block>>("test-safe-gate", 16);
         let (status_tx, status) = watch::channel(None);
@@ -2143,8 +2169,8 @@ mod tests {
         let methods = Arc::new(
             build_service_methods(ServiceMethods {
                 client: Arc::clone(&node.partial.parts.client),
-                store: Arc::clone(&store),
-                pool: Arc::clone(&pool),
+                store: node.store(),
+                pool: node.pool(),
                 keystore,
                 pq_keys: Some(pq_keys),
                 system_rpc_tx: Some(system_tx),
@@ -2155,18 +2181,9 @@ mod tests {
             })
             .unwrap(),
         );
-        let services = Arc::new(Services {
-            store,
-            pool,
-            chain_events: Arc::new(ChainEventLog::default()),
-            forms: Arc::new(FormTracker::new(None)),
-            unsafe_gate: UnsafeGate::Deny,
-            reads: ReadGate::new(NonZeroUsize::new(2).unwrap()),
-            runtime: tokio::runtime::Handle::current(),
-            methods,
-            registry: None,
-            flight: None,
-        });
+        let mut services = base_services(&node, UnsafeGate::Deny);
+        services.methods = methods;
+        let services = Arc::new(services);
         let genesis = services.store.chain().genesis().hash();
         let (client, server) = connect(&services, test_counts(0));
         drop(services);
@@ -2266,7 +2283,6 @@ mod tests {
         }
 
         // Import a child of `base` with main + child storage mutations and an aux record.
-        let parent_header = sc_client_api::HeaderBackend::header(&*store, base).unwrap().unwrap();
         let top_changes = vec![
             (Vec::from(b"k_alpha"), Some(Vec::from(b"v_alpha"))),
             (Vec::from(b"k_beta"), Some(Vec::from(b"v_beta"))),
@@ -2280,31 +2296,8 @@ mod tests {
                 (Vec::from(b"ck2"), Some(Vec::from(b"cv2"))),
             ],
         )];
-        let block_hash = {
-            let mut op = store.begin_operation().unwrap();
-            store.begin_state_operation(&mut op, base).unwrap();
-            let state = store.state_at(base, TrieCacheContext::Untrusted).unwrap();
-            let child_info = ChildInfo::new_default(&child_key);
-            let (root, db_tx) = state.full_storage_root(
-                top_changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                core::iter::once((
-                    &child_info,
-                    child_changes[0]
-                        .1
-                        .iter()
-                        .map(|(key, value)| (key.as_slice(), value.as_deref())),
-                )),
-                StateVersion::V1,
-            );
-            drop(state);
-            let header = history::child(&parent_header, root);
-            let hash = header.hash();
-            op.update_db_storage(db_tx).unwrap();
-            op.update_storage(top_changes.clone(), child_changes.clone()).unwrap();
-            op.set_block_data(header, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
-            store.commit_operation(op).unwrap();
-            hash
-        };
+        let (block_hash, _) =
+            node.import_block(base, top_changes.clone(), child_changes.clone(), false);
 
         // Verify paged `Store::block_changes` with small page cap + tight memory charge.
         let tiny_budget = Arc::new(Budget::try_new(8).unwrap());
@@ -2460,18 +2453,12 @@ mod tests {
             })
             .unwrap(),
         );
-        let services = Arc::new(Services {
-            store: Arc::clone(&store),
-            pool: Arc::clone(&pool),
-            chain_events,
-            forms,
-            unsafe_gate: UnsafeGate::Allow,
-            reads: ReadGate::new(NonZeroUsize::new(2).unwrap()),
-            runtime: tokio::runtime::Handle::current(),
-            methods,
-            registry: Some(registry),
-            flight: None,
-        });
+        let mut services = base_services(&node, UnsafeGate::Allow);
+        services.chain_events = chain_events;
+        services.forms = forms;
+        services.methods = methods;
+        services.registry = Some(registry);
+        let services = Arc::new(services);
         let (client, server) = connect(&services, test_counts(0));
         drop(services);
 
@@ -3381,7 +3368,6 @@ mod tests {
         let genesis = store.chain().genesis().hash();
         let child_key = b"batch-child".to_vec();
         let big_value = vec![0xAB_u8; 5 << 20];
-        let parent = sc_client_api::HeaderBackend::header(&*store, genesis).unwrap().unwrap();
         let top = vec![
             (b"k1".to_vec(), Some(b"v1".to_vec())),
             (b"k2".to_vec(), Some(b"v2".to_vec())),
@@ -3391,30 +3377,13 @@ mod tests {
             child_key.clone(),
             vec![(b"ck1".to_vec(), Some(b"cv1".to_vec())), (b"ck2".to_vec(), None)],
         )];
-        let child_info = ChildInfo::new_default(&child_key);
-        let state = store.state_at(genesis, TrieCacheContext::Untrusted).unwrap();
-        let (root, tx) = state.full_storage_root(
-            top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            core::iter::once((
-                &child_info,
-                children[0].1.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            )),
-            StateVersion::V1,
-        );
-        let header = history::child(&parent, root);
-        let mut op = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut op, genesis).unwrap();
-        op.update_db_storage(tx).unwrap();
-        op.update_storage(top, children).unwrap();
-        op.set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
-            .unwrap();
-        store.commit_operation(op).unwrap();
+        let (block_hash, _) = node.import_block(genesis, top, children, false);
 
         let services = Arc::new(base_services(&node, UnsafeGate::Deny));
         let (client, server) = connect(&services, test_counts(0));
         let got_top = client
             .call(StateGetBatchRequest {
-                block: header.hash(),
+                block: block_hash,
                 child: None,
                 keys: vec![b"k1".to_vec(), b"absent".to_vec(), b"k2".to_vec()],
             })
@@ -3423,7 +3392,7 @@ mod tests {
 
         let got_child = client
             .call(StateGetBatchRequest {
-                block: header.hash(),
+                block: block_hash,
                 child: Some(child_key),
                 keys: vec![b"ck1".to_vec(), b"ck2".to_vec()],
             })
@@ -3446,19 +3415,19 @@ mod tests {
 
         let repeated_big = vec![b"big".to_vec(); (boundary::CALL_BYTES / (5 << 20)) + 2];
         let limit = client
-            .call(StateGetBatchRequest { block: header.hash(), child: None, keys: repeated_big })
+            .call(StateGetBatchRequest { block: block_hash, child: None, keys: repeated_big })
             .unwrap_err();
         assert!(matches!(limit, BoundaryError::Remote(WireError::Limit)));
 
         let too_many_keys = vec![b"k1".to_vec(); boundary::PAGE + 1];
         let capped = client
-            .call(StateGetBatchRequest { block: header.hash(), child: None, keys: too_many_keys })
+            .call(StateGetBatchRequest { block: block_hash, child: None, keys: too_many_keys })
             .unwrap_err();
         assert!(matches!(capped, BoundaryError::Remote(WireError::InvalidRequest(_))));
 
         drop(client);
         server.join().await;
-        drop((services, state, store));
+        drop((services, store));
         node.shutdown().await;
     }
 
@@ -3645,60 +3614,22 @@ mod tests {
 
         // Block 1 writes a child trie key and is finalized, then Block 2 advances head so Block 1
         // is served through the historical node path while Block 2 is served from `head`.
-        let parent_zero = sc_client_api::HeaderBackend::header(&*store, genesis).unwrap().unwrap();
-        let b1_top = vec![(b"main1".to_vec(), Some(b"mv1".to_vec()))];
-        let b1_child = vec![(b"ck1".to_vec(), Some(b"cv1".to_vec()))];
-        let state0 = store.state_at(genesis, TrieCacheContext::Untrusted).unwrap();
-        let (root1, tx1) = state0.full_storage_root(
-            b1_top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            core::iter::once((
-                &child_info,
-                b1_child.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            )),
-            StateVersion::V1,
+        let (hash1, root1) = node.import_block(
+            genesis,
+            vec![(b"main1".to_vec(), Some(b"mv1".to_vec()))],
+            vec![(child_key.clone(), vec![(b"ck1".to_vec(), Some(b"cv1".to_vec()))])],
+            true,
         );
-        let header1 = history::child(&parent_zero, root1);
-        let hash1 = header1.hash();
-        let mut op1 = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut op1, genesis).unwrap();
-        op1.update_db_storage(tx1).unwrap();
-        op1.update_storage(b1_top, vec![(child_key.clone(), b1_child)]).unwrap();
-        op1.set_block_data(header1, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
-        store.commit_operation(op1).unwrap();
-        store.finalize_block(hash1, None).unwrap();
-
-        let parent_one = sc_client_api::HeaderBackend::header(&*store, hash1).unwrap().unwrap();
-        let b2_top = vec![(b"main2".to_vec(), Some(b"mv2".to_vec()))];
-        let b2_child = vec![(b"ck2".to_vec(), Some(b"cv2".to_vec()))];
-        let state1 = store.state_at(hash1, TrieCacheContext::Untrusted).unwrap();
-        let (root2, tx2) = state1.full_storage_root(
-            b2_top.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            core::iter::once((
-                &child_info,
-                b2_child.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            )),
-            StateVersion::V1,
+        let (hash2, root2) = node.import_block(
+            hash1,
+            vec![(b"main2".to_vec(), Some(b"mv2".to_vec()))],
+            vec![(child_key.clone(), vec![(b"ck2".to_vec(), Some(b"cv2".to_vec()))])],
+            true,
         );
-        let header2 = history::child(&parent_one, root2);
-        let hash2 = header2.hash();
-        let mut op2 = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut op2, hash1).unwrap();
-        op2.update_db_storage(tx2).unwrap();
-        op2.update_storage(b2_top, vec![(child_key.clone(), b2_child)]).unwrap();
-        op2.set_block_data(header2, Some(Vec::new()), None, None, NewBlockState::Best).unwrap();
-        store.commit_operation(op2).unwrap();
-        store.finalize_block(hash2, None).unwrap();
 
         let services = Arc::new(base_services(&node, UnsafeGate::Deny));
-        let (fast_c, fast_s) = UnixStream::pair().unwrap();
-        let (ctrl_c, ctrl_s) = UnixStream::pair().unwrap();
-        let server =
-            Server::try_spawn_lanes(vec![fast_s], vec![ctrl_s], Vec::new(), &services).unwrap();
-        let pool = Arc::new(
-            BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], Vec::new(), Arc::new(|_error| {}))
-                .unwrap(),
-        );
-        let client = BoundaryClient::new(pool);
+        let (client, server) =
+            connect(&services, LaneCounts::from_cpus(NonZeroUsize::new(1).unwrap(), 0));
 
         // Verify child-trie proof on historical Block 1 through the real BoundaryServer.
         let hist_trie =
@@ -3734,7 +3665,7 @@ mod tests {
 
         drop(client);
         server.join().await;
-        drop((services, state0, state1, store));
+        drop((services, store));
         node.shutdown().await;
     }
 

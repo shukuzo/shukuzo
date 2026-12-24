@@ -46,7 +46,7 @@ fn compact_proof_memory_is_bounded_before_node_verification() {
     assert!(
         matches!(
             state::verify(&H256::zero(), &response, &Cursor::new(), 0),
-            Ok(Reply::Fault(ResponseFault::Proof(_)))
+            Ok(Reply::Fault(ResponseFault::Proof))
         ),
         "proof allocation reached trie-node verification"
     );
@@ -627,6 +627,38 @@ fn interval_split_partitions_overlap_empty_key_and_skew() {
     assert!(!interval(&[&[0xFF]], None).finished());
 }
 
+async fn two_peers(
+    genesis: H256,
+) -> (
+    ProtocolName,
+    Peer,
+    async_channel::Receiver<IncomingRequest>,
+    Peer,
+    async_channel::Receiver<IncomingRequest>,
+    Peer,
+    Mutex<BTreeMap<PeerId, Option<Duration>>>,
+) {
+    let first_config = config(genesis);
+    let protocol = first_config.0.protocol_name().clone();
+    let first_requests = first_config.1;
+    let first = shukuzo_test_support::network::request_peer(&genesis, &[], first_config.0);
+    let second_config = config(genesis);
+    let second_requests = second_config.1;
+    let second = shukuzo_test_support::network::request_peer(&genesis, &[], second_config.0);
+    let receiver = shukuzo_test_support::network::request_peer(
+        &genesis,
+        &[&first, &second],
+        config(genesis).0,
+    );
+    connect(&receiver, &first, &protocol, &first_requests).await;
+    connect(&receiver, &second, &protocol, &second_requests).await;
+    let connected = Mutex::new(BTreeMap::from([
+        (first.network().local_peer_id(), None),
+        (second.network().local_peer_id(), Some(Duration::from_secs(3600))),
+    ]));
+    (protocol, first, first_requests, second, second_requests, receiver, connected)
+}
+
 /// One bad peer serves a prefix, refuses transiently, then fails its proof; the honest peer resumes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
@@ -634,18 +666,8 @@ async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
         let (_directory, store, source) = starting();
         let header = store.chain().genesis().clone();
         let genesis = header.hash();
-        let first = config(genesis);
-        let protocol = first.0.protocol_name().clone();
-        let bad_requests = first.1;
-        let bad = shukuzo_test_support::network::request_peer(&genesis, &[], first.0);
-        let honest_config = config(genesis);
-        let honest_requests = honest_config.1;
-        let honest = shukuzo_test_support::network::request_peer(&genesis, &[], honest_config.0);
-        let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&bad, &honest], config(genesis).0);
-        connect(&receiver, &bad, &protocol, &bad_requests).await;
-        connect(&receiver, &honest, &protocol, &honest_requests).await;
-        let connected = Mutex::new(BTreeMap::from([(bad.network().local_peer_id(), None),
-            (honest.network().local_peer_id(), Some(Duration::from_secs(3600)))]));
+        let (protocol, bad, bad_requests, honest, honest_requests, receiver, connected) =
+            two_peers(genesis).await;
         let mut served = BTreeSet::new();
         let before = sp_blockchain::HeaderBackend::info(&*store);
         let head = store.head();
@@ -695,74 +717,6 @@ async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
     }).await.unwrap();
 }
 
-/// A response proving only its cursor's own path leaves the cursor where it was.
-fn stalling(source: &InMemoryBackend<BlakeTwo256>, start: &[Vec<u8>]) -> StateResponse {
-    let proof =
-        sp_state_machine::prove_read_on_trie_backend(source, [start[0].as_slice()]).unwrap();
-    StateResponse {
-        proof: proof.into_compact_proof::<BlakeTwo256>(*source.root()).unwrap().encode(),
-        entries: Vec::new(),
-    }
-}
-
-/// A verified proof that does not advance its cursor costs its peer the SDK's bad-state change;
-/// another peer resumes the same cursor and the reception completes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn streamed_state_refuses_non_advancing_proof() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let (_directory, store, source) = starting();
-        let header = store.chain().genesis().clone();
-        let genesis = header.hash();
-        let first = config(genesis);
-        let protocol = first.0.protocol_name().clone();
-        let stalling_requests = first.1;
-        let stalled = shukuzo_test_support::network::request_peer(&genesis, &[], first.0);
-        let honest_config = config(genesis);
-        let honest_requests = honest_config.1;
-        let honest = shukuzo_test_support::network::request_peer(&genesis, &[], honest_config.0);
-        let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&stalled, &honest], config(genesis).0);
-        connect(&receiver, &stalled, &protocol, &stalling_requests).await;
-        connect(&receiver, &honest, &protocol, &honest_requests).await;
-        let connected = Mutex::new(BTreeMap::from([(stalled.network().local_peer_id(), None),
-            (honest.network().local_peer_id(), Some(Duration::from_secs(3600)))]));
-        let mut served = BTreeSet::new();
-        let receiving = receive(Arc::clone(&store), &receiver, [&stalled, &honest], protocol, &connected, &mut served);
-        tokio::pin!(receiving);
-        let mut cursors = Vec::new();
-        let mut resumed = Vec::new();
-        let received = loop {
-            tokio::select! {
-                result = &mut receiving => break result,
-                request = stalling_requests.recv() => {
-                    let request = request.unwrap();
-                    let decoded = StateRequest::decode(request.payload.as_slice()).unwrap();
-                    cursors.push(decoded.start.clone());
-                    let result = if cursors.len() == 1 {
-                        response(&source, &decoded.start, 1)
-                    } else {
-                        stalling(&source, &decoded.start)
-                    };
-                    answer(request, Ok(result.encode_to_vec()));
-                }
-                request = honest_requests.recv() => {
-                    let request = request.unwrap();
-                    let decoded = StateRequest::decode(request.payload.as_slice()).unwrap();
-                    resumed.push(decoded.start.clone());
-                    answer(request, Ok(response(&source, &decoded.start, usize::MAX).encode_to_vec()));
-                }
-            }
-        };
-        assert_eq!(cursors.len(), 2, "the stalled peer was asked again: {cursors:?}");
-        assert_ne!(cursors[1], Vec::<Vec<u8>>::new());
-        assert_eq!(resumed, [cursors[1].clone()]);
-        assert!(receiver.network().peer_reputation(&stalled.network().local_peer_id()) < -(1 << 28));
-        assert_eq!(receiver.network().peer_reputation(&honest.network().local_peer_id()), 0);
-        assert_eq!(received.header(), &header);
-        assert_eq!(received.storage_root(core::iter::empty(), StateVersion::V1).0, header.state_root);
-        assert_eq!(received.storage(&63_u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
-    }).await.unwrap();
-}
-
 /// A free peer takes the upper half of the running interval at a synthetic key, so both peers
 /// serve one reception and its root is the header's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -771,23 +725,8 @@ async fn streamed_state_splits_key_space_across_peers() {
         let (_directory, store, source) = starting();
         let header = store.chain().genesis().clone();
         let genesis = header.hash();
-        let lower_config = config(genesis);
-        let protocol = lower_config.0.protocol_name().clone();
-        let lower_requests = lower_config.1;
-        let lower = shukuzo_test_support::network::request_peer(&genesis, &[], lower_config.0);
-        let upper_config = config(genesis);
-        let upper_requests = upper_config.1;
-        let upper = shukuzo_test_support::network::request_peer(&genesis, &[], upper_config.0);
-        let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&lower, &upper], config(genesis).0);
-        connect(&receiver, &lower, &protocol, &lower_requests).await;
-        connect(&receiver, &upper, &protocol, &upper_requests).await;
-        let connected = Mutex::new(BTreeMap::from([
-            (lower.network().local_peer_id(), None),
-            (
-                upper.network().local_peer_id(),
-                Some(Duration::from_secs(3600)),
-            ),
-        ]));
+        let (protocol, _lower, lower_requests, _upper, upper_requests, receiver, connected) =
+            two_peers(genesis).await;
         let mut served = BTreeSet::new();
         let counts = Arc::new(
             shukuzo_store::execution::Requests::open(
@@ -967,8 +906,8 @@ fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
             matches!(
                 (case, &refused),
                 ("empty", Ok(Reply::Fault(ResponseFault::Empty)))
-                    | ("encoding", Ok(Reply::Fault(ResponseFault::Proof(_))))
-                    | ("root", Ok(Reply::Fault(ResponseFault::Nodes(_))))
+                    | ("encoding", Ok(Reply::Fault(ResponseFault::Proof)))
+                    | ("root", Ok(Reply::Fault(ResponseFault::Nodes)))
             ),
             "{case}"
         );
@@ -986,6 +925,17 @@ fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
     let cursor = Cursor::from_vec(sync.next_request().start);
     assert_eq!(cursor.len(), 2);
     assert_eq!(cursor[0], child.prefixed_storage_key().to_vec());
+    let stalled_key = child.prefixed_storage_key().to_vec();
+    let stalled_proof =
+        sp_state_machine::prove_read_on_trie_backend(&source, [stalled_key.as_slice()])
+            .unwrap()
+            .into_compact_proof::<BlakeTwo256>(root)
+            .unwrap();
+    let stalled = StateResponse { proof: stalled_proof.encode(), entries: Vec::new() };
+    assert!(matches!(
+        state::verify(&root, &stalled, &Cursor::from_vec(vec![stalled_key]), 0),
+        Ok(Reply::Fault(ResponseFault::Stalled))
+    ));
     let proof = sp_state_machine::prove_read_on_trie_backend(&source, [b"z".as_slice()])
         .unwrap()
         .into_compact_proof::<BlakeTwo256>(root)
@@ -1032,10 +982,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
     let prefix = response(&source, &[], 1);
     let size = prefix.encoded_len() as u64;
     for (reply, penalty) in [
-        (
-            Reply::Fault(ResponseFault::Message(prost_sdk::DecodeError::new("bad response"))),
-            crate::request::rep::BAD_RESPONSE,
-        ),
+        (Reply::BadMessage, crate::request::rep::BAD_RESPONSE),
         (Reply::Fault(ResponseFault::Empty), state::BAD_STATE),
         (Reply::Fault(ResponseFault::Stalled), state::BAD_STATE),
     ] {

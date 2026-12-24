@@ -290,7 +290,7 @@ fn refuse<F: Fn(PeerId, ReputationChange)>(
 fn received(response: &Reply, counts: &watch::Sender<Counts>) {
     if let Ok(Ok((bytes, _))) = response {
         counts.send_modify(|counts| {
-            counts.bytes += u64::try_from(bytes.len()).expect("a length fits in u64");
+            counts.bytes += crate::cast::widen_usize_to_u64(bytes.len());
         });
     }
 }
@@ -425,24 +425,18 @@ impl Backfill {
     }
 
     fn publish_waiting(&self, waiting: &watch::Sender<Option<u32>>) {
-        let desired = if self.fetch.requests.is_empty()
-            && let Some(next) = self.unserved()
-        {
-            Some(next)
-        } else {
-            let current = *waiting.borrow();
-            match current {
-                Some(block)
-                    if self.required.as_ref().is_some_and(|required| required.number == block)
-                        || (self.fetching.is_some()
-                            && self.next_block().is_some_and(|next| block <= next)) =>
-                {
-                    Some(block)
-                }
-                Some(_) | None => None,
-            }
-        };
         let _ = waiting.send_if_modified(|block| {
+            let desired = if self.fetch.requests.is_empty()
+                && let Some(next) = self.unserved()
+            {
+                Some(next)
+            } else {
+                block.filter(|&current| {
+                    self.required.as_ref().is_some_and(|required| required.number == current)
+                        || (self.fetching.is_some()
+                            && self.next_block().is_some_and(|next| current <= next))
+                })
+            };
             let changed = *block != desired;
             *block = desired;
             changed
@@ -840,7 +834,7 @@ impl Backfill {
         }
         let sent = self.fetch.request(&self.downloader, &mut busy, fields).await?;
         counts.send_modify(|counts| {
-            counts.requested += u64::try_from(sent).expect("a count fits in u64");
+            counts.requested += crate::cast::widen_usize_to_u64(sent);
         });
         Ok(())
     }

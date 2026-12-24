@@ -25,17 +25,6 @@ pub const CODE_HASH_BYTES: usize = 32;
 /// Child-trie storage mutations grouped by child storage key.
 pub type ChildChanges = Vec<(Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
 
-#[derive(Debug)]
-struct BoxedMessage(String);
-
-impl fmt::Display for BoxedMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for BoxedMessage {}
-
 /// Pairs one non-descriptor boundary operation with its exact SCALE reply type and lane.
 pub trait Operation: Sized {
     /// Reply payload encoded by the node on success.
@@ -748,16 +737,14 @@ impl From<TxStatus> for TransactionStatus<H256, H256> {
             TxStatus::Future => Self::Future,
             TxStatus::Ready => Self::Ready,
             TxStatus::Broadcast(peers) => Self::Broadcast(peers),
-            TxStatus::InBlock((hash, index)) => Self::InBlock((
-                hash,
-                usize::try_from(index).expect("block index u32 fits inside usize"),
-            )),
+            TxStatus::InBlock((hash, index)) => {
+                Self::InBlock((hash, crate::cast::widen_u32_to_usize(index)))
+            }
             TxStatus::Retracted(hash) => Self::Retracted(hash),
             TxStatus::FinalityTimeout(hash) => Self::FinalityTimeout(hash),
-            TxStatus::Finalized((hash, index)) => Self::Finalized((
-                hash,
-                usize::try_from(index).expect("finalized block index u32 fits inside usize"),
-            )),
+            TxStatus::Finalized((hash, index)) => {
+                Self::Finalized((hash, crate::cast::widen_u32_to_usize(index)))
+            }
             TxStatus::Usurped(hash) => Self::Usurped(hash),
             TxStatus::Dropped => Self::Dropped,
             TxStatus::Invalid => Self::Invalid,
@@ -1003,9 +990,7 @@ impl WireBlockchainError {
     /// Restores the corresponding `sp_blockchain::Error` variant without wrapping its message.
     pub fn into_sdk_error(self) -> sp_blockchain::Error {
         match self {
-            Self::Application(message) => {
-                sp_blockchain::Error::Application(Box::new(BoxedMessage(message)))
-            }
+            Self::Application(message) => sp_blockchain::Error::Application(message.into()),
             Self::Backend(message) => sp_blockchain::Error::Backend(message),
             Self::InvalidState => sp_blockchain::Error::InvalidState,
             Self::MissingCode => sp_blockchain::Error::RuntimeCode("`:code` hash not found"),
@@ -1218,10 +1203,10 @@ pub struct WireRefusal {
 impl From<shukuzo_workers::pool::Refusal> for WireRefusal {
     fn from(refusal: shukuzo_workers::pool::Refusal) -> Self {
         Self {
-            held: u64::try_from(refusal.held).expect("refusal held bytes fit in u64"),
-            needed: u64::try_from(refusal.needed).expect("refusal needed bytes fit in u64"),
-            free: u64::try_from(refusal.free).expect("refusal free bytes fit in u64"),
-            budget: u64::try_from(refusal.budget).expect("refusal budget fits in u64"),
+            held: crate::cast::widen_usize_to_u64(refusal.held),
+            needed: crate::cast::widen_usize_to_u64(refusal.needed),
+            free: crate::cast::widen_usize_to_u64(refusal.free),
+            budget: crate::cast::widen_usize_to_u64(refusal.budget),
         }
     }
 }

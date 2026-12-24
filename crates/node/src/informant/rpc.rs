@@ -240,26 +240,10 @@ pub(crate) fn initial_status(
         },
         warp: None,
         waiting: None,
-        counts: crate::backfill::Counts::default(),
         executing: None,
         announced: None,
-        disconnects: (0, None),
         rate: None,
     })
-}
-
-enum StatusError {
-    Params(Box<ErrorObjectOwned>),
-    Unavailable,
-}
-
-impl From<StatusError> for ErrorObjectOwned {
-    fn from(error: StatusError) -> Self {
-        match error {
-            StatusError::Params(inner) => *inner,
-            StatusError::Unavailable => Self::owned(-32000, "status publisher ended", None::<()>),
-        }
-    }
 }
 
 pub(crate) fn module(
@@ -267,11 +251,21 @@ pub(crate) fn module(
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(status);
     let _ = module.register_method("shukuzo_status", |params, source, _| {
-        let _: Option<[(); 0]> =
-            params.parse().map_err(|error| StatusError::Params(Box::new(error)))?;
+        if let Err(error) = params.parse::<Option<[(); 0]>>() {
+            return jsonrpsee::core::server::ResponsePayload::error(error);
+        }
         let published = source.borrow();
-        let Some(current) = published.as_ref() else { return Err(StatusError::Unavailable) };
-        Ok::<_, StatusError>(Response::capture(current, Moment::now().instant))
+        let Some(current) = published.as_ref() else {
+            return jsonrpsee::core::server::ResponsePayload::error(ErrorObjectOwned::owned(
+                -32000,
+                "status publisher ended",
+                None::<()>,
+            ));
+        };
+        jsonrpsee::core::server::ResponsePayload::success(Response::capture(
+            current,
+            Moment::now().instant,
+        ))
     })?;
     Ok(module.remove_context())
 }
@@ -279,40 +273,25 @@ pub(crate) fn module(
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
+    use std::sync::Arc;
 
-    use sc_network_sync::{SyncState, SyncStatus, WarpSyncPhase};
+    use sc_network_sync::{SyncState, WarpSyncPhase};
+    use shukuzo_store::Store;
     use shukuzo_store::chain::Request;
-    use shukuzo_store::{Store, metrics};
     use shukuzo_test_support::{history, spec};
     use sp_core::H256;
 
-    use crate::informant::rpc::{Response, module};
+    use crate::informant::rpc::{Response, initial_status, module};
     use crate::informant::{Moment, Status};
     use crate::warp::Warping;
 
     fn sample_status(store: &Store, at: &Moment, warp: Option<Warping>) -> Status {
-        Status {
-            at: *at,
-            started: *at,
-            store: metrics::Status::capture(store),
-            ready_transactions: 0,
-            sync: SyncStatus {
-                state: SyncState::Idle,
-                best_seen_block: None,
-                num_peers: 1,
-                queued_blocks: 0,
-                state_sync: None,
-                warp_sync: None,
-            },
-            warp,
-            waiting: None,
-            counts: crate::backfill::Counts::default(),
-            executing: None,
-            announced: None,
-            disconnects: (0, None),
-            rate: None,
-            trigger: crate::informant::Trigger::Peers,
-        }
+        let mut status =
+            Arc::into_inner(initial_status(crate::informant::Trigger::Peers, at, store))
+                .expect("fresh initial status has one owner");
+        status.sync.num_peers = 1;
+        status.warp = warp;
+        status
     }
 
     #[test]
@@ -513,36 +492,12 @@ mod tests {
     }
 
     #[test]
-    fn held_store_without_sync_reports_waiting_phase() {
-        let (_directory, store, _) = crate::tests::closing_store();
-        let at = Moment::now();
-        let mut status = sample_status(&store, &at, None);
-        status.store.held =
-            Some(shukuzo_store::ImportHold::Branch(shukuzo_store::BelowCommitted {
-                block: 9,
-                branch: 8,
-                committed: 10,
-            }));
-        let response = Response::capture(&status, at.instant);
-        let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value["phase"], "waiting");
-        assert!(
-            value["reason"].as_str().unwrap().contains("#9 branches at #8 below committed #10")
-        );
-        let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
-        assert!(
-            response
-                .render(&uri)
-                .lines()
-                .any(|line| line.starts_with("Sync      waiting  #9 branches at #8"))
-        );
-    }
-
-    #[test]
     fn sync_rate_excludes_the_warp_target_jump() {
         let (_directory, store, _) = crate::tests::closing_store();
         let mut at = Moment::now();
         let mut informant = crate::informant::Informant::new(at.instant);
+        let counts = crate::backfill::Counts::default();
+        let disconnects = (0, None);
         for (best, warp, rate) in
             [(0, Some(Warping::Unproven), None), (100, None, None), (105, None, Some(1.0))]
         {
@@ -552,7 +507,7 @@ mod tests {
             status.sync.state = SyncState::Downloading { target: 200 };
             status.announced = Some(200);
             let written = crate::cli::logging::tests::capture(|| {
-                informant.observed(&mut status, || (Vec::new(), Vec::new()));
+                informant.observed(&mut status, &counts, &disconnects, || (Vec::new(), Vec::new()));
             });
             assert_eq!(Response::capture(&status, at.instant).rate, rate);
             assert_eq!(written.contains(" blocks/s"), rate.is_some(), "{written}");
@@ -563,6 +518,9 @@ mod tests {
     fn log_and_rpc_share_one_phase_and_derived_sync_rate() {
         let started = Moment::now().instant;
         let (_directory, store, _) = crate::tests::closing_store();
+        let counts = crate::backfill::Counts::default();
+        let disconnects = (0, None);
+        let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
         let hold = shukuzo_store::ImportHold::Branch(shukuzo_store::BelowCommitted {
             block: 9,
             branch: 8,
@@ -598,7 +556,7 @@ mod tests {
             let mut informant = crate::informant::Informant::new(started);
             let mut first = tick(started, 100, target, peers, warp.clone(), waiting, held.clone());
             let _ = crate::cli::logging::tests::capture(|| {
-                informant.observed(&mut first, || (Vec::new(), Vec::new()));
+                informant.observed(&mut first, &counts, &disconnects, || (Vec::new(), Vec::new()));
             });
             let at = started + Duration::from_secs(if expected == "live" { 60 } else { 10 });
             let mut second = tick(at, 105, target, peers, warp, waiting, held);
@@ -606,7 +564,7 @@ mod tests {
                 second.announced = Some(106);
             }
             let written = crate::cli::logging::tests::capture(|| {
-                informant.observed(&mut second, || (Vec::new(), Vec::new()));
+                informant.observed(&mut second, &counts, &disconnects, || (Vec::new(), Vec::new()));
             });
             let line = written.trim();
             let response = Response::capture(&second, at);
@@ -620,6 +578,14 @@ mod tests {
             assert!(line.starts_with(prefix), "{case}: {written}");
             assert_eq!(rpc["phase"], expected, "{case}: {rpc}");
             assert_eq!(rpc.get("eta_ms"), None, "{case}: {rpc}");
+            if case == "held" {
+                assert!(
+                    response
+                        .render(&uri)
+                        .lines()
+                        .any(|line| line.starts_with("Sync      waiting  #9 branches at #8"))
+                );
+            }
             if expected == "live" {
                 assert_eq!(rpc["target"], 106);
                 assert!(response.progress().contains("1 block remaining"));

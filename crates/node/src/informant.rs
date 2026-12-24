@@ -37,7 +37,7 @@ const TICK: Duration = Duration::from_secs(crate::cast::widen_usize_to_u64(
 
 /// How often the status line is written outside live operation, as sc-informant writes its own
 /// (`informant/src/lib.rs:55`).
-pub(crate) const STATUS: Duration = Duration::from_secs(5);
+const STATUS: Duration = Duration::from_secs(5);
 
 /// The peer progress deadline during sync and while waiting for announcements.
 const STALL: Duration = Duration::from_secs(60);
@@ -141,12 +141,10 @@ pub(crate) struct Status {
     sync: SyncStatus<Block>,
     warp: Option<Warping>,
     waiting: Option<u32>,
-    counts: crate::backfill::Counts,
     /// The head block currently executing and when execution started, absent when idle.
     executing: Option<(u32, Instant)>,
     /// The highest block a peer announced, whether or not the store holds it.
     announced: Option<u32>,
-    disconnects: (u64, Option<BadPeer>),
     /// Sync rate in blocks per second over the sampled window, absent outside sync.
     rate: Option<f64>,
 }
@@ -291,14 +289,16 @@ pub(crate) async fn run(params: Params) -> Result<(), std::io::Error> {
                     sync: sync_status,
                     warp: warped.borrow().clone(),
                     waiting: *waiting.borrow(),
-                    counts: *counts.borrow(),
                     executing: *head_executing.borrow(),
                     announced: announced.borrow().map(|(_, height)| height),
-                    disconnects: disconnects.borrow().clone(),
                     rate: None,
                 };
+                let counts = *counts.borrow();
+                let disconnects = disconnects.borrow().clone();
                 informant.observed(
                     &mut status,
+                    &counts,
+                    &disconnects,
                     || (network.external_addresses(), network.listen_addresses()),
                 );
                 let _ = published.send_replace(Some(Arc::new(status)));
@@ -393,24 +393,25 @@ impl Informant {
     fn observed<F: FnOnce() -> (Vec<Multiaddr>, Vec<Multiaddr>)>(
         &mut self,
         status: &mut Status,
+        counts: &crate::backfill::Counts,
+        disconnects: &(u64, Option<BadPeer>),
         addresses: F,
     ) {
-        self.disconnected(status);
+        self.disconnected(disconnects);
         let Moment { instant: at, wall } = status.at;
         let stage = status.stage();
-        let phase = stage.phase();
         let best = status.store.info.best_number;
         let finalized = status.store.info.finalized_number;
         let peers = crate::cast::widen_u32_to_usize(status.sync.num_peers);
         self.connection(at, wall, peers);
         self.waited_for_warp(status.warp.as_ref());
         self.downloading(at, status.warp.as_ref(), &stage);
-        if phase == rpc::Phase::Sync {
+        if matches!(stage, Stage::Sync) {
             status.rate = self.sampled(at, best);
         } else {
             self.caught_up(at, best);
         }
-        let live = phase == rpc::Phase::Live;
+        let live = matches!(stage, Stage::Live);
         if live && !self.was_live {
             event::Network::Live { best, finalized }.emit();
             self.stated = at;
@@ -427,7 +428,7 @@ impl Informant {
             stalled(peers, last_peer_left, best, last_block_at, &external, &listen, limit);
         }
         self.waited(at, status.waiting, peers);
-        self.counts(at, &status.counts);
+        self.counts(at, counts);
         self.backfill(at, &status.store);
         let interval = if live { PROGRESS } else { STATUS };
         if at.saturating_duration_since(self.stated) >= interval {
@@ -443,17 +444,17 @@ impl Informant {
     }
 
     /// The line for the disconnects reported since the last status.
-    fn disconnected(&mut self, status: &Status) {
-        if status.disconnects.0 > self.disconnects {
-            if let Some(BadPeer(peer, reputation)) = &status.disconnects.1 {
+    fn disconnected(&mut self, disconnects: &(u64, Option<BadPeer>)) {
+        if disconnects.0 > self.disconnects {
+            if let Some(BadPeer(peer, reputation)) = &disconnects.1 {
                 event::Network::Disconnecting {
-                    reports: status.disconnects.0 - self.disconnects,
+                    reports: disconnects.0 - self.disconnects,
                     peer: &format!("{peer}"),
                     reason: reputation.reason,
                 }
                 .emit();
             }
-            self.disconnects = status.disconnects.0;
+            self.disconnects = disconnects.0;
         }
     }
 

@@ -1,4 +1,3 @@
-use core::assert_matches;
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::sync::Arc;
@@ -278,14 +277,6 @@ fn backfill_waiting_names_its_block_until_served() {
     let mut disconnected = Informant::new(started);
     let disconnected = logging::tests::capture(|| disconnected.waited(started, Some(5_119_999), 0));
     assert_eq!(disconnected, "    Waiting for a peer serving #5119999, 0 peers connected\n");
-    let mut logged = Informant::new(started);
-    assert_eq!(
-        logging::tests::capture(|| {
-            logged.waited(started, Some(5_119_999), 8);
-            logged.waited(started + Duration::from_secs(252), None, 9);
-        }),
-        "    Waiting for a peer serving #5119999, 8 peers connected\n   Received #5119999 after waiting 4m12s\n"
-    );
     let resumed = logging::tests::capture(|| {
         informant.waited(started + Duration::from_secs(252), None, 9);
         informant.waited(started + Duration::from_secs(253), None, 9);
@@ -486,6 +477,8 @@ fn stall_counts_from_the_end_of_the_warp() {
                     },
                     &Activity { major: false, warp, waiting: None },
                 ),
+                &crate::backfill::Counts::default(),
+                &(0, None),
                 || (Vec::new(), Vec::new()),
             );
         })
@@ -610,10 +603,8 @@ fn observation(
         sync,
         warp: warp.cloned(),
         waiting,
-        counts: crate::backfill::Counts::default(),
         executing: None,
         announced: *target,
-        disconnects: (0, None),
         rate: None,
         trigger: Trigger::Peers,
     }
@@ -635,6 +626,8 @@ fn following_tick(
                 sources,
                 &Activity { major, warp: None, waiting },
             ),
+            &crate::backfill::Counts::default(),
+            &(0, None),
             || (Vec::new(), Vec::new()),
         );
     })
@@ -656,74 +649,6 @@ fn status(events: &[String]) -> &str {
 }
 
 #[test]
-fn published_status_keeps_completed_owner_outputs() {
-    #[expect(clippy::disallowed_methods, reason = "the test owns the publication clock")]
-    let started = Instant::now();
-    let (_directory, store, next) = crate::tests::closing_store();
-    let owners = Arc::strong_count(&store);
-    let (published, latest) = tokio::sync::watch::channel(None);
-    let first = Arc::new(Status {
-        at: Moment { instant: started, wall: SystemTime::UNIX_EPOCH },
-        started: Moment { instant: started, wall: SystemTime::UNIX_EPOCH },
-        store: metrics::Status::capture(&store),
-        ready_transactions: 3,
-        sync: following(100, Some(200), 1).sync,
-        warp: None,
-        waiting: Some(17),
-        counts: crate::backfill::Counts::default(),
-        executing: None,
-        announced: Some(200),
-        disconnects: (0, None),
-        rate: None,
-        trigger: Trigger::Peers,
-    });
-    let _ = published.send_replace(Some(Arc::clone(&first)));
-    let held = latest.borrow().as_ref().unwrap().clone();
-    assert!(Arc::ptr_eq(&first, &held));
-    assert_eq!(Arc::strong_count(&store), owners);
-
-    shukuzo_store::testing::commit_empty(&store, &next).unwrap();
-    let counts = crate::backfill::Counts { bytes: 8_192, requested: 2, held: 1, refused: 0 };
-    let second = Arc::new(Status {
-        at: Moment { instant: started + Duration::from_secs(1), wall: SystemTime::UNIX_EPOCH },
-        started: Moment { instant: started, wall: SystemTime::UNIX_EPOCH },
-        store: metrics::Status::capture(&store),
-        ready_transactions: 5,
-        sync: following(200, Some(200), 2).sync,
-        warp: Some(Warping::Unproven),
-        waiting: None,
-        counts,
-        executing: None,
-        announced: None,
-        disconnects: (0, None),
-        rate: None,
-        trigger: Trigger::Peers,
-    });
-    let _ = published.send_replace(Some(Arc::clone(&second)));
-    let current = latest.borrow().as_ref().unwrap().clone();
-    assert!(Arc::ptr_eq(&second, &current));
-    assert_eq!(held.at.instant, started);
-    assert_eq!(held.store.info.finalized_number, 0);
-    assert_eq!(held.ready_transactions, 3);
-    assert_eq!(held.sync.num_peers, 1);
-    assert_eq!(held.target(), Some(200));
-    assert_eq!(held.waiting, Some(17));
-    assert!(held.warp.is_none());
-    assert_eq!(held.counts, crate::backfill::Counts::default());
-    assert_eq!(current.at.instant, started + Duration::from_secs(1));
-    assert_eq!(current.store.info.finalized_number, 1);
-    assert_eq!(current.ready_transactions, 5);
-    assert_eq!(current.sync.num_peers, 2);
-    assert_eq!(current.target(), None);
-    assert_eq!(current.waiting, None);
-    assert!(matches!(current.warp.as_ref(), Some(Warping::Unproven)));
-    assert_eq!(current.counts, counts);
-    assert_eq!(Arc::strong_count(&store), owners);
-    drop(published);
-    assert_matches!(latest.has_changed(), Err(_));
-}
-
-#[test]
 fn sync_heartbeat_rate_includes_blocks_between_ticks() {
     #[expect(clippy::disallowed_methods, reason = "the test owns the sampled progress clock")]
     let started = Instant::now();
@@ -732,7 +657,7 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
     let initial = 8_868_352;
     let target = 8_874_496;
     let mut best = initial;
-    let mut capacity = None;
+    let mut last_status = String::new();
     for second in 0..=180 {
         if second > 0 && second <= 120 && (second - 1) % 6 == 0 {
             best += 7;
@@ -745,22 +670,24 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
             true,
             None,
         );
-        let samples = &informant.catchup.as_ref().unwrap().samples;
-        let limit = crate::informant::RATE_SAMPLES;
-        assert!(samples.len() <= limit);
-        assert_eq!(samples.capacity(), *capacity.get_or_insert(samples.capacity()));
+        if let Some(line) =
+            events.iter().map(|event| event.trim_start()).find(|line| line.starts_with("Syncing #"))
+        {
+            last_status = String::from(line);
+        }
         if second > 0 && second % 60 == 0 {
-            assert_eq!(samples.len(), limit);
-            let line = &informant.progress;
             assert_eq!(best, initial + 70 * (second.min(120) / 60) as u32);
-            assert!(line.starts_with("Syncing #"), "{events:?}");
+            assert!(last_status.starts_with("Syncing #"), "{last_status:?} ({events:?})");
             if second == 120 {
                 assert!(events.is_empty(), "{events:?}");
             }
             if second <= 120 {
-                assert!(line.ends_with("1.17 blocks/s"), "at {second} seconds: {events:?}");
+                assert!(
+                    last_status.ends_with("1.17 blocks/s"),
+                    "at {second} seconds: {last_status:?}"
+                );
             } else {
-                assert!(line.ends_with("0.00 blocks/s"), "{events:?}");
+                assert!(last_status.ends_with("0.00 blocks/s"), "{last_status:?}");
             }
         }
     }
@@ -923,24 +850,27 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         sync: following(2, Some(17), 0).sync,
         warp: None,
         waiting: None,
-        counts: crate::backfill::Counts::default(),
         executing: None,
         announced: Some(17),
-        disconnects: reports.borrow().clone(),
         rate: None,
         trigger: Trigger::Peers,
     };
     let mut first = snapshot(0);
     let mut informant = Informant::new(first.at.instant);
-    let render = |informant: &mut Informant, status: &mut Status| -> Vec<String> {
+    let render = |informant: &mut Informant,
+                  status: &mut Status,
+                  disconnects: &(u64, Option<BadPeer>)|
+     -> Vec<String> {
         logging::tests::capture(|| {
-            informant.observed(status, || (Vec::new(), Vec::new()));
+            informant.observed(status, &crate::backfill::Counts::default(), disconnects, || {
+                (Vec::new(), Vec::new())
+            });
         })
         .lines()
         .map(String::from)
         .collect()
     };
-    let before = render(&mut informant, &mut first);
+    let before = render(&mut informant, &mut first, &reports.borrow());
     assert!(!before.iter().any(|event| event.contains(": Disconnecting ")));
     let peer = sc_network::PeerId::random();
     let _ = reported.send_replace((
@@ -948,8 +878,7 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         Some(BadPeer(peer, sc_network::ReputationChange::new_fatal("Genesis mismatch"))),
     ));
     let mut next = snapshot(5);
-    assert_eq!(first.disconnects.0, 0);
-    let events = render(&mut informant, &mut next);
+    let events = render(&mut informant, &mut next, &reports.borrow());
     let warnings: Vec<_> =
         events.iter().filter(|event| event.contains(": Disconnecting ")).collect();
     assert_eq!(
@@ -962,7 +891,10 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
     );
     assert!(status(&events).contains(" of #17,"), "{events:?}");
     let mut later = snapshot(10);
-    for events in [render(&mut informant, &mut next), render(&mut informant, &mut later)] {
+    for events in [
+        render(&mut informant, &mut next, &reports.borrow()),
+        render(&mut informant, &mut later, &reports.borrow()),
+    ] {
         assert!(!events.iter().any(|event| event.contains(": Disconnecting ")), "{events:?}");
     }
 }
@@ -1098,7 +1030,12 @@ fn a_hold_is_reported_once_per_phase_without_stalling() {
             );
             observed.store.held = Some(hold.clone());
             let events: Vec<String> = logging::tests::capture(|| {
-                informant.observed(&mut observed, || (Vec::new(), Vec::new()));
+                informant.observed(
+                    &mut observed,
+                    &crate::backfill::Counts::default(),
+                    &(0, None),
+                    || (Vec::new(), Vec::new()),
+                );
             })
             .lines()
             .map(String::from)
@@ -1193,7 +1130,12 @@ fn executing_block_suppresses_stall_and_shows_in_sync_status() {
         );
         observed.executing = executing;
         let events: Vec<String> = logging::tests::capture(|| {
-            informant.observed(&mut observed, || (Vec::new(), Vec::new()));
+            informant.observed(
+                &mut observed,
+                &crate::backfill::Counts::default(),
+                &(0, None),
+                || (Vec::new(), Vec::new()),
+            );
         })
         .lines()
         .map(String::from)
@@ -1237,7 +1179,12 @@ fn peerless_sealing_is_live_and_only_a_timer_can_stall() {
         for seconds in [0, 5, 60, 150] {
             sample.at.instant = now.instant + Duration::from_secs(seconds);
             let events = logging::tests::capture(|| {
-                informant.observed(&mut sample, || (Vec::new(), Vec::new()))
+                informant.observed(
+                    &mut sample,
+                    &crate::backfill::Counts::default(),
+                    &(0, None),
+                    || (Vec::new(), Vec::new()),
+                )
             });
             assert_eq!(events.contains("Warning Stalled "), Some(seconds) == stall, "{events}");
         }

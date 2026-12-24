@@ -3,7 +3,7 @@
 use core::fmt;
 use core::num::NonZero;
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::Write;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -28,12 +28,6 @@ pub(crate) mod server;
 #[cfg(test)]
 mod tests;
 
-const fn u32_to_usize(value: u32) -> usize {
-    const { assert!(size_of::<usize>() == size_of::<u64>(), "64-bit target required") };
-    let [b0, b1, b2, b3] = value.to_le_bytes();
-    usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-}
-
 /// Maximum wire frame size including its 4-byte length/flag prefix.
 pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
 
@@ -41,13 +35,14 @@ pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
 pub const CALL_BYTES: usize = frame::CALL_BYTES;
 
 /// Maximum wire request payload size in bytes, derived from `cli::RPC_MAX_REQUEST_MEGABYTES`.
-pub const MAX_REQUEST_BYTES: usize = u32_to_usize(crate::cli::RPC_MAX_REQUEST_MEGABYTES) << 20;
+pub const MAX_REQUEST_BYTES: usize =
+    crate::cast::widen_u32_to_usize(crate::cli::RPC_MAX_REQUEST_MEGABYTES) << 20;
 
 /// Stock `STORAGE_KEYS_PAGED_MAX_COUNT` (`crates/node/src/rpc/keys.rs`).
 ///
 /// Shared as the bound for `StatePage` key pages, `ChainEvents` pages, and the `RemoteBlockchain`
 /// header-metadata LRU.
-pub const PAGE: usize = u32_to_usize(crate::rpc::keys::PAGE);
+pub const PAGE: usize = crate::cast::widen_u32_to_usize(crate::rpc::keys::PAGE);
 
 /// Zero-length prefix written on a leased Flight socket to cancel a queued or running statement.
 ///
@@ -101,11 +96,6 @@ impl LaneCounts {
     /// Derives Fast and Control lane widths from `cpus`, paired with an explicit `flight` worker width.
     pub fn from_cpus(cpus: NonZero<usize>, flight: usize) -> Self {
         Self { fast: cpus, control: crate::rpc::serving_width(cpus), flight }
-    }
-
-    /// Derives all three lane widths directly from `workers::pool::Limits` with one worker-bound formula.
-    pub fn try_from_limits(limits: &shukuzo_workers::pool::Limits) -> io::Result<Self> {
-        Ok(Self::from_cpus(limits.cpus, limits.max_workers()?))
     }
 }
 

@@ -101,12 +101,10 @@ impl PartialOrd for Reached {
 enum ResponseFault {
     /// The response carries no proof.
     Empty,
-    /// The response does not decode.
-    Message(prost_sdk::DecodeError),
     /// The proof's nodes do not decode to the state root.
-    Nodes(Box<sp_trie::CompactProofError<H256, sp_trie::Error<H256>>>),
+    Nodes,
     /// The proof does not decode.
-    Proof(parity_scale_codec::Error),
+    Proof,
     /// The range check refused the proof; the SDK's error is attached.
     Range(Box<dyn sp_state_machine::Error>),
     /// An incomplete proof leaves its cursor where it was.
@@ -117,22 +115,10 @@ impl fmt::Display for ResponseFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("the response carries no proof"),
-            Self::Message(_) => f.write_str("the response does not decode"),
-            Self::Nodes(_) => f.write_str("the proof's nodes do not decode to the state root"),
-            Self::Proof(_) => f.write_str("the proof does not decode"),
+            Self::Nodes => f.write_str("the proof's nodes do not decode to the state root"),
+            Self::Proof => f.write_str("the proof does not decode"),
             Self::Range(source) => write!(f, "the range check failed: {source}"),
             Self::Stalled => f.write_str("an incomplete proof leaves its cursor where it was"),
-        }
-    }
-}
-
-impl core::error::Error for ResponseFault {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Message(source) => Some(source),
-            Self::Nodes(source) => Some(&**source),
-            Self::Proof(source) => Some(source),
-            Self::Empty | Self::Range(_) | Self::Stalled => None,
         }
     }
 }
@@ -153,17 +139,18 @@ fn verify(
     let mut encoded = response.proof.as_slice();
     let mut input =
         parity_scale_codec::MemTrackingInput::new(&mut encoded, crate::request::RESPONSE_MEMORY);
-    let proof = match CompactProof::decode(&mut input) {
-        Ok(proof) => proof,
-        Err(error) => return Ok(Reply::Fault(ResponseFault::Proof(error))),
+    let Ok(proof) = CompactProof::decode(&mut input) else {
+        return Ok(Reply::Fault(ResponseFault::Proof));
     };
     let mut nodes = MemoryDB::<BlakeTwo256>::new(&[]);
-    if let Err(error) = sp_trie::decode_compact::<LayoutV0<BlakeTwo256>, _, _>(
+    if sp_trie::decode_compact::<LayoutV0<BlakeTwo256>, _, _>(
         &mut nodes,
         proof.iter_compact_encoded_nodes(),
         Some(root),
-    ) {
-        return Ok(Reply::Fault(ResponseFault::Nodes(Box::new(error))));
+    )
+    .is_err()
+    {
+        return Ok(Reply::Fault(ResponseFault::Nodes));
     }
     let backend = TrieBackendBuilder::new(nodes, *root).build();
     let (values, completed) =
@@ -304,13 +291,13 @@ struct Answer {
 enum Reply {
     Verified(Box<(Reached, Response, u64)>),
     Silent(RequestFailure),
+    BadMessage,
     Fault(ResponseFault),
 }
 
 async fn verify_bytes(root: &H256, cursor: Cursor, bytes: Vec<u8>) -> Result<Reply, WarpError> {
-    let response = match crate::request::state_response(&bytes) {
-        Ok(response) => response,
-        Err(error) => return Ok(Reply::Fault(ResponseFault::Message(error))),
+    let Ok(response) = crate::request::state_response(&bytes) else {
+        return Ok(Reply::BadMessage);
     };
     let size = crate::cast::widen_usize_to_u64(bytes.len());
     drop(bytes);
@@ -561,7 +548,7 @@ impl Reception {
             Reply::Silent(_) => {
                 let _ = self.excluded.insert(peer);
             }
-            Reply::Fault(ResponseFault::Message(_)) => {
+            Reply::BadMessage => {
                 peers.network.report_peer(peer, crate::request::rep::BAD_RESPONSE);
                 let _ = self.excluded.insert(peer);
             }

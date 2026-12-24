@@ -228,7 +228,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::SystemTime;
 
-    use sc_network_sync::{SyncState, SyncStatus};
+    use sc_network_sync::SyncState;
     use sc_service::config::Role;
     use shukuzo_store::Store;
     use substrate_prometheus_endpoint::prometheus::core::Collector as _;
@@ -245,28 +245,17 @@ mod tests {
         announced: Option<u32>,
         started: &Moment,
     ) -> Arc<Status> {
-        Arc::new(Status {
-            at: Moment::now(),
-            started: *started,
-            store: shukuzo_store::metrics::Status::capture(store),
-            ready_transactions: ready,
-            sync: SyncStatus {
-                state: SyncState::Idle,
-                best_seen_block: None,
-                num_peers: 1,
-                queued_blocks: 0,
-                state_sync: None,
-                warp_sync: None,
-            },
-            warp: None,
-            waiting: None,
-            counts: crate::backfill::Counts::default(),
-            executing: None,
-            announced,
-            disconnects: (0, None),
-            rate: None,
-            trigger: crate::informant::Trigger::Peers,
-        })
+        let mut status = Arc::into_inner(crate::informant::rpc::initial_status(
+            crate::informant::Trigger::Peers,
+            started,
+            store,
+        ))
+        .expect("fresh initial status has one owner");
+        status.at = Moment::now();
+        status.ready_transactions = ready;
+        status.sync.num_peers = 1;
+        status.announced = announced;
+        Arc::new(status)
     }
 
     fn values(families: &[MetricFamily], name: &str, status: Option<&str>) -> Vec<f64> {
