@@ -117,12 +117,12 @@ pub fn raw(key: &str, value: &str) -> SchemaRef {
 fn width(data_type: &DataType, depth: Depth) -> usize {
     let below = depth.descend().expect("a schema's column nests within the walk budget");
     match data_type {
-        DataType::Struct(fields) => {
-            1 + fields.iter().map(|field| width(field.data_type(), below)).sum::<usize>()
-        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .fold(1_usize, |sum, field| sum.saturating_add(width(field.data_type(), below))),
         DataType::FixedSizeList(field, length) => {
             let length = usize::try_from(*length).expect("a list length is not negative");
-            1 + length * width(field.data_type(), below)
+            1_usize.saturating_add(length.saturating_mul(width(field.data_type(), below)))
         }
         DataType::FixedSizeBinary(length) => {
             usize::try_from(*length).expect("a binary length is not negative") + 1
@@ -141,8 +141,10 @@ const BATCH_ROWS: usize = 1024;
 /// Each wide enum row holds every variant's slots. Workspace and variable payloads remain
 /// admitted independently of this `BATCH_BYTES` scheduling allowance.
 pub fn batch_rows(fields: &SchemaRef) -> usize {
-    let width: usize =
-        fields.fields().iter().map(|field| width(field.data_type(), decode::ARROW)).sum();
+    let width = fields
+        .fields()
+        .iter()
+        .fold(0_usize, |sum, field| sum.saturating_add(width(field.data_type(), decode::ARROW)));
     // reason: reserve decoder capacity and the bounded output within BATCH_BYTES.
     (crate::import::BATCH_BYTES / 8 / width.max(1)).clamp(1, BATCH_ROWS)
 }
@@ -163,4 +165,21 @@ pub fn extrinsics(value: &Field) -> SchemaRef {
         Field::new("hashed", DataType::Boolean, true),
         value.clone().with_nullable(true),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_rows_saturates_on_overflowing_fixed_size_list() {
+        let inner = Field::new("item", DataType::UInt64, false);
+        let level1 = Field::new("item", DataType::FixedSizeList(Arc::new(inner), 2_000_000), false);
+        let level2 =
+            Field::new("item", DataType::FixedSizeList(Arc::new(level1), 2_000_000), false);
+        let level3 =
+            Field::new("value", DataType::FixedSizeList(Arc::new(level2), 2_000_000), false);
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![level3]));
+        assert_eq!(batch_rows(&schema), 1);
+    }
 }
