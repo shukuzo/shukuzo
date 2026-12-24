@@ -14,9 +14,9 @@ fn refused_grants_never_start_the_mapping() {
     let (socket, mut peer) = UnixStream::pair().unwrap();
     shukuzo_allocator::install(socket, 1 << 30).unwrap();
     peer.write_all(&0_u64.to_le_bytes()).unwrap();
-    let result: rustix::io::Result<()> =
-        shukuzo_allocator::granted(1 << 30, || panic!("mapping without a grant"));
-    assert_eq!(result, Err(rustix::io::Errno::NOMEM));
+    let result: Option<rustix::io::Result<()>> =
+        shukuzo_allocator::try_granted(1 << 30, || panic!("mapping without a grant"));
+    assert_eq!(result, None);
     let mut request = [0; shukuzo_allocator::MESSAGE_BYTES];
     peer.read_exact(&mut request).unwrap();
     let shukuzo_allocator::GrantMessage { op, first: minimum, second: target } =

@@ -107,21 +107,6 @@ pub const MESSAGE_BYTES: usize = 1 + 2 * REPLY_BYTES;
 /// Fixed wire size of a grant reply: one little-endian `u64` limit (`0` when refused).
 pub const REPLY_BYTES: usize = size_of::<u64>();
 
-/// Packs the operation and both limits into a grant request.
-pub fn encode_message(op: u8, first: usize, second: usize) -> Option<[u8; MESSAGE_BYTES]> {
-    let mut message = [0; MESSAGE_BYTES];
-    let [operation, limits @ ..] = &mut message;
-    *operation = op;
-    let [minimum, target] = limits
-        .as_chunks_mut::<REPLY_BYTES>()
-        .0
-        .first_chunk_mut::<2>()
-        .expect("each request contains two limits");
-    *minimum = u64::try_from(first).ok()?.to_le_bytes();
-    *target = u64::try_from(second).ok()?.to_le_bytes();
-    Some(message)
-}
-
 /// A grant request read from the worker socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrantMessage {
@@ -152,12 +137,6 @@ fn limit(bytes: [u8; REPLY_BYTES]) -> usize {
 /// No writable data limit applies.
 pub const fn settle() -> bool {
     true
-}
-
-#[cfg(not(target_os = "linux"))]
-/// Run a mapping attempt without a kernel data account.
-pub fn granted<T, E, F: FnOnce() -> Result<T, E>>(_bytes: usize, attempt: F) -> Result<T, E> {
-    attempt()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -437,7 +416,7 @@ impl Ledger {
         Ok(current)
     }
 
-    fn plan(&self, want: usize) -> Plan {
+    fn plan<F: FnOnce(&Self, usize) -> usize>(&self, want: F) -> Plan {
         // reason: reads the grant socket while serialized under `GRANT`.
         let grants_fd = GRANTS.load(Ordering::Acquire);
         if grants_fd < 0_i32 {
@@ -445,6 +424,7 @@ impl Ledger {
         }
         let Some(count) = data_bytes() else { exit_grant() };
         record_peak(count);
+        let want = want(self, count);
         let current = self.soft_bytes;
         let accounted = self.accounted(self.charged_bytes);
         // Any jemalloc `base` mapping runs under `RLIMIT_DATA`, so `count > current` can only come
@@ -534,15 +514,15 @@ enum Settlement {
 }
 
 #[cfg(target_os = "linux")]
-fn settle_with(
+fn settle_with<F: Fn(&Ledger, usize) -> usize>(
     socket: &mut Option<std::sync::MutexGuard<'static, ()>>,
-    want: usize,
+    want: F,
     up_op: Option<u8>,
 ) -> Settlement {
     // Bound: each exchange moves `soft_bytes` toward `needed`/`target` until `Plan::Done`.
     loop {
         let mut lock = ledger();
-        match lock.plan(want) {
+        match lock.plan(&want) {
             Plan::Inactive => return Settlement::Inactive(lock),
             Plan::Refused => return Settlement::Refused,
             Plan::Done(count) => {
@@ -595,34 +575,20 @@ fn settle_with(
 fn settle_down_nonblocking() {
     let Ok(guard) = SOCKET.try_lock() else { return };
     let mut socket = Some(guard);
-    drop(settle_with(&mut socket, 0, None));
+    drop(settle_with(&mut socket, |_, _| 0, None));
 }
 
 #[cfg(target_os = "linux")]
 fn reserve_with_socket(guard: std::sync::MutexGuard<'static, ()>, bytes: usize, up_op: u8) -> bool {
+    if ledger().cover_charged(bytes) {
+        return true;
+    }
     let mut socket = Some(guard);
-    // Bound: each OP_UP raises `soft_bytes` until `missing` on a fresh count is settled.
-    loop {
-        let missing = {
-            let mut lock = ledger();
-            if lock.cover_charged(bytes) {
-                return true;
-            }
-            let Some(count) = data_bytes() else { exit_grant() };
-            lock.missing(count, bytes)
-        };
-        match settle_with(&mut socket, missing, Some(up_op)) {
-            Settlement::Refused => return false,
-            Settlement::Inactive(mut lock) => {
-                lock.charged_bytes = lock.charged_bytes.max(bytes);
-                return true;
-            }
-            Settlement::Ready { mut lock, count } => {
-                if lock.missing(count, bytes) <= missing {
-                    lock.charged_bytes = lock.charged_bytes.max(bytes);
-                    return true;
-                }
-            }
+    match settle_with(&mut socket, |lock, count| lock.missing(count, bytes), Some(up_op)) {
+        Settlement::Refused => false,
+        Settlement::Inactive(mut lock) | Settlement::Ready { mut lock, count: _ } => {
+            lock.charged_bytes = lock.charged_bytes.max(bytes);
+            true
         }
     }
 }
@@ -890,7 +856,16 @@ fn exit_grant() -> ! {
 #[cfg(target_os = "linux")]
 /// Sends one complete grant request without allocating.
 pub fn send_message(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<()> {
-    let message = encode_message(op, first, second)?;
+    let mut message = [0; MESSAGE_BYTES];
+    let [operation, limits @ ..] = &mut message;
+    *operation = op;
+    let [minimum, target] = limits
+        .as_chunks_mut::<REPLY_BYTES>()
+        .0
+        .first_chunk_mut::<2>()
+        .expect("each request contains two limits");
+    *minimum = u64::try_from(first).ok()?.to_le_bytes();
+    *target = u64::try_from(second).ok()?.to_le_bytes();
     let mut sent = 0;
     // Bound: each successful send advances the offset until all 17 bytes are sent.
     while sent < MESSAGE_BYTES {
@@ -940,15 +915,6 @@ impl Drop for InFlight {
 }
 
 #[cfg(target_os = "linux")]
-/// Hold a mapping's grant through linking, reporting a refusal as an allocation failure.
-pub fn granted<T, E: From<rustix::io::Errno>, F: FnOnce() -> Result<T, E>>(
-    bytes: usize,
-    attempt: F,
-) -> Result<T, E> {
-    try_granted(bytes, attempt).ok_or(rustix::io::Errno::NOMEM)?
-}
-
-#[cfg(target_os = "linux")]
 /// Reserve `bytes` up front, returning `None` if refused, and hold the grant across `attempt`.
 ///
 /// Unhooked mappings created during `attempt` (such as fixed thread stacks) stay inside
@@ -959,7 +925,7 @@ pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
 ) -> Option<Result<T, E>> {
     let _in_flight_guard = {
         let mut socket = None;
-        match settle_with(&mut socket, bytes, Some(OP_UP)) {
+        match settle_with(&mut socket, |_, _| bytes, Some(OP_UP)) {
             Settlement::Refused => return None,
             Settlement::Inactive(mut lock) => lock.in_flight += 1,
             Settlement::Ready { mut lock, count } => {
@@ -985,7 +951,7 @@ fn observe_base_rise(count: usize, expected: usize) {
 /// Reconcile the kernel data limit with current mappings and release unused headroom.
 pub fn settle() -> bool {
     let mut socket = None;
-    !matches!(settle_with(&mut socket, 0, Some(OP_UP)), Settlement::Refused)
+    !matches!(settle_with(&mut socket, |_, _| 0, Some(OP_UP)), Settlement::Refused)
 }
 
 #[cfg(target_os = "linux")]
@@ -1060,7 +1026,7 @@ unsafe extern "C" fn extent_alloc(
     let extra = if new_addr.is_null() { alignment.saturating_sub(param::page_size()) } else { 0 };
     let Some(want) = size.checked_add(extra) else { return ptr::null_mut() };
     let mut socket = None;
-    let (mut lock, count) = match settle_with(&mut socket, want, Some(OP_UP)) {
+    let (mut lock, count) = match settle_with(&mut socket, |_, _| want, Some(OP_UP)) {
         Settlement::Refused => return ptr::null_mut(),
         Settlement::Inactive(lock) => (lock, None),
         Settlement::Ready { lock, count } => (lock, Some(count)),
@@ -1075,7 +1041,7 @@ unsafe extern "C" fn extent_alloc(
     }
     drop(lock);
     if mapped.is_null() && socket.is_some() {
-        drop(settle_with(&mut socket, 0, None));
+        drop(settle_with(&mut socket, |_, _| 0, None));
     }
     mapped
 }
@@ -1106,7 +1072,7 @@ unsafe extern "C" fn extent_dalloc(
             return true;
         }
         lock.tracked_bytes = lock.tracked_bytes.saturating_sub(size);
-        match lock.plan(0) {
+        match lock.plan(|_, _| 0) {
             Plan::Done(count) => {
                 lock.update_tracked(count, 0);
                 false

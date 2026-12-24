@@ -154,7 +154,7 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
         initial,
         "dropping reallocated buffer must restore soft RLIMIT_DATA"
     );
-    // Exercise the public granted() and try_granted() primitives directly over raw anonymous mappings.
+    // Exercise the public try_granted() primitive directly over raw anonymous mappings.
     let direct = 80 << 20;
     assert!(
         shukuzo_allocator::try_granted(crate::BUDGET.query_memory, || Ok::<(), ()>(())).is_none()
@@ -172,14 +172,15 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     .expect("direct try_granted() probe must succeed")
     .unwrap();
     assert_eq!(process::getrlimit(Resource::Data).current, Some(u64::try_from(initial).unwrap()));
-    let mapped = shukuzo_allocator::granted(direct, || {
+    let mapped = shukuzo_allocator::try_granted(direct, || {
         assert!(shukuzo_allocator::settle());
         assert_eq!(process::getrlimit(Resource::Data).current, reserved);
         let prot = ProtFlags::READ | ProtFlags::WRITE;
         // SAFETY: anonymous private mapping with kernel-chosen address.
         unsafe { mm::mmap_anonymous(ptr::null_mut(), direct, prot, MapFlags::PRIVATE) }
     })
-    .expect("direct granted() mapping must succeed");
+    .expect("direct try_granted() mapping must be admitted")
+    .expect("direct try_granted() mapping must succeed");
     assert_settle_bounds(initial, 0);
     assert!(
         usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap() > initial
