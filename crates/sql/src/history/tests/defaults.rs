@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef, AsArray as _};
+use arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::ColumnarValue;
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
+use sp_runtime::generic::BlockId;
 use sp_storage::well_known_keys;
 
 use crate::history::tests::{self, Tree, runtimes, tables};
@@ -385,27 +387,93 @@ async fn refused(session: &crate::session::Session, sql: &str) -> String {
     crate::error::wording(&error).to_string()
 }
 
-#[tokio::test]
-async fn earlier_entry_calls_refuse_the_same_change_as_the_table() {
-    let state = |ty| {
-        BTreeMap::from([(
-            well_known_keys::CODE.to_vec(),
-            tests::code(vec![tables::pallet("Visible", ty)]),
-        )])
+/// `Visible.Value` as 42 in the first block's runtime, "hi" in the last two, and `middle` between.
+fn changed<const N: usize>(
+    middle: [Vec<v14::PalletMetadata>; N],
+) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let state = |pallets, value: Vec<u8>| {
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), tests::code(pallets)),
+            (key.clone(), value),
+        ])
     };
-    let text = state(scale_info::meta_type::<String>());
-    let states = [state(scale_info::meta_type::<u32>()), text.clone(), text];
-    let (_directory, store, headers, mut authority, _) =
+    let text =
+        || state(vec![tables::pallet("Visible", scale_info::meta_type::<String>())], "hi".encode());
+    let number = vec![tables::pallet("Visible", scale_info::meta_type::<u32>())];
+    let mut states = vec![state(number, 42_u32.encode())];
+    states.extend(middle.map(|pallets| state(pallets, 42_u32.encode())));
+    states.extend([text(), text()]);
+    let (directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    (directory, store)
+}
+
+#[tokio::test]
+async fn earlier_entry_calls_refuse_the_same_change_as_the_table() {
+    let (_directory, store) = changed([]);
     let session = tests::session(&store).await;
-    let report = refused(&session, "SELECT Visible.Value(block => 0)").await;
     let table =
         refused(&session, "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 0 AND 2")
             .await;
-    assert!(report.contains("at block 2"), "{report}");
-    let change = report.strip_prefix("cannot read Visible.Value.").unwrap();
-    assert_eq!(table, format!("cannot read changes.Visible.Value.{change}"));
+    for sql in [
+        "SELECT Visible.Value(block => block) FROM blocks WHERE block = 0",
+        "WITH t AS (SELECT 0 AS b) SELECT Visible.Value(block => b) FROM t",
+    ] {
+        let report = refused(&session, sql).await;
+        assert!(report.contains("at block 2"), "{report}");
+        let change = report.strip_prefix("cannot read Visible.Value.").unwrap();
+        assert_eq!(table, format!("cannot read changes.Visible.Value.{change}"));
+    }
+}
+
+#[tokio::test]
+async fn a_constant_block_types_an_entry_call_by_its_own_declaration() {
+    // The entry is absent at block 2 and text from block 3.
+    let (_directory, store) = changed([Vec::new()]);
+    let mut session = tests::session(&store).await;
+    let (number, text) = (DataType::UInt32, DataType::Utf8);
+    for (sql, ty, value) in [
+        ("SELECT Visible.Value(block => 0)", &number, "42"),
+        (r#"SELECT "Visible.Value"(2 - 1)"#, &number, "42"),
+        ("SELECT Visible.Value(block => CAST('0' AS BIGINT))", &number, "42"),
+        (
+            "SELECT Visible.Value(block => 0) FROM blocks GROUP BY Visible.Value(block => 0)",
+            &number,
+            "42",
+        ),
+        ("SELECT Visible.Value(block => 3)", &text, "hi"),
+        ("SELECT Visible.Value(block => 2)", &text, ""),
+        ("SELECT Visible.Value(block => NULL)", &text, ""),
+        ("SELECT CASE WHEN false THEN Visible.Value(block => 1 / 0) END", &text, ""),
+    ] {
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(rows.schema().field(0).data_type(), ty, "{sql}");
+        assert_eq!(rows.num_rows(), 1, "{sql}");
+        let shown = arrow::util::display::array_value_to_string(rows.column(0), 0).unwrap();
+        assert_eq!(shown, value, "{sql}");
+    }
+    let past = refused(&session, "SELECT Visible.Value(block => 4)").await;
+    assert_eq!(past, "Visible.Value VERSION AS OF 4: this session reads up to block 3.");
+}
+
+#[tokio::test]
+async fn a_parameter_block_types_an_entry_call_once_it_is_bound() {
+    let (_directory, store) = changed([]);
+    let head = crate::session::tests::Head::new(store);
+    let session = |at| head.session(at).unwrap().unwrap();
+    let sql = "SELECT Visible.Value(block => $1)";
+    for (block, ty) in [(0, DataType::UInt32), (2, DataType::Utf8)] {
+        let bound = vec![ScalarValue::Int64(Some(block)).into()];
+        let schema = session(None).schema(sql, bound).await.unwrap();
+        assert_eq!(schema.field(0).data_type(), &ty);
+    }
+    assert!(session(None).schemas(sql, None).await.unwrap().is_none());
+    let unchanged = session(Some(&BlockId::Number(1))).schemas(sql, None).await.unwrap();
+    assert_eq!(unchanged.unwrap().0.field(0).data_type(), &DataType::UInt32);
+    let missing = refused(&session(None), sql).await;
+    assert!(missing.contains("No value found for placeholder"), "{missing}");
 }
 
 #[tokio::test]
@@ -515,7 +583,7 @@ async fn entry_arguments_must_fit_the_declared_key() {
     assert_eq!(table.num_rows(), 0);
     for number in [-1, 70000] {
         let key = ColumnarValue::Scalar(ScalarValue::Int64(Some(number)));
-        let expected = key.cast_to(&arrow::datatypes::DataType::UInt16, None).unwrap_err();
+        let expected = key.cast_to(&DataType::UInt16, None).unwrap_err();
         let sql = format!("SELECT Visible.DefaultMap({number}, block => 0)");
         assert_eq!(refused(&session, &sql).await, crate::error::wording(&expected).to_string());
     }

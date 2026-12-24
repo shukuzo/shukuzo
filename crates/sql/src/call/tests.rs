@@ -441,31 +441,31 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
 
 #[tokio::test]
 async fn call_series_names_a_changed_result_declaration() {
-    let first = series_code(
-        1,
-        Vec::new(),
-        Vec::new(),
-        scale_info::meta_type::<u32>(),
-        (Vec::new(), 7_u32.encode()),
-    );
-    let second = series_code(
-        2,
-        Vec::new(),
-        Vec::new(),
-        scale_info::meta_type::<bool>(),
-        (Vec::new(), true.encode()),
-    );
-    let (_directory, store, _) = series_store([first, second]);
+    let code = |spec, ty, value| series_code(spec, Vec::new(), Vec::new(), ty, (Vec::new(), value));
+    let (_directory, store, _) = series_store([
+        code(1, scale_info::meta_type::<u32>(), 7_u32.encode()),
+        code(2, scale_info::meta_type::<u32>(), 7_u32.encode()),
+        code(3, scale_info::meta_type::<bool>(), true.encode()),
+    ]);
     let error =
         call_error(&store, "SELECT Example.read(block => block) FROM blocks WHERE block = 0").await;
     assert!(
         error.contains(
-            "cannot read runtime API Example.read.value over blocks 0 to 1: at block 1 the \
-             declaration changes from UInt32 (spec 1) to Boolean (spec 2). This change is absent \
-             from blocks up to 0 and from blocks 1 on."
+            "cannot read runtime API Example.read.value over blocks 0 to 2: at block 2 the \
+             declaration changes from UInt32 (spec 1) to Boolean (spec 3). This change is absent \
+             from blocks up to 1 and from blocks 2 on."
         ),
         "{error}"
     );
+    let own = query(
+        &store,
+        None,
+        "SELECT Example.read(block => 0), Example.read(timestamp => '1970-01-01T00:00:01Z'), \
+         Example.read(block => 2)",
+    )
+    .await
+    .unwrap();
+    assert_eq!([0, 1, 2].map(|column| text(&own, column)), ["7", "7", "true"]);
 }
 
 #[tokio::test]

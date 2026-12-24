@@ -1,17 +1,23 @@
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::{Array as _, ArrayRef, AsArray as _, UInt32Array};
 use arrow::datatypes::{DataType, FieldRef, TimeUnit, UInt32Type};
-use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
+use datafusion::common::tree_node::TreeNode as _;
+use datafusion::common::{
+    DFSchema, DataFusionError, ParamValues, Result, ScalarValue, TableReference,
+};
 use datafusion::execution::{FunctionRegistry as _, SessionState};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::ptr_eq::PtrEq;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::memory::Charge;
@@ -22,7 +28,7 @@ use shukuzo_wasm_form::FormFile;
 
 use crate::boundary::{Calls, Client, Failure};
 use crate::session::control::StatementControl;
-use crate::{block, error, storage};
+use crate::{block, error, relation, storage};
 
 mod declared;
 #[expect(
@@ -96,6 +102,7 @@ pub(crate) struct Bindings<'plan> {
     control: &'plan Arc<StatementControl>,
     executor: &'plan Arc<parking_lot::Mutex<Worker>>,
     wasm_used: &'plan parking_lot::Mutex<bool>,
+    parameters: Option<&'plan ParamValues>,
     scope: Option<Arc<Scope>>,
 }
 
@@ -107,8 +114,9 @@ impl<'plan> Bindings<'plan> {
         control: &'plan Arc<StatementControl>,
         executor: &'plan Arc<parking_lot::Mutex<Worker>>,
         wasm_used: &'plan parking_lot::Mutex<bool>,
+        parameters: Option<&'plan ParamValues>,
     ) -> Self {
-        Self { functions, state, statement, control, executor, wasm_used, scope: None }
+        Self { functions, state, statement, control, executor, wasm_used, parameters, scope: None }
     }
 
     pub(crate) fn listing(&mut self) -> Arc<Listing> {
@@ -132,6 +140,15 @@ impl<'plan> Bindings<'plan> {
                 )),
                 client: Arc::clone(&self.statement.client),
                 control: Arc::clone(self.control),
+                parameters: self.parameters.cloned(),
+                simplify: ExprSimplifier::new(
+                    SimplifyContext::builder()
+                        .with_config_options(Arc::clone(self.state.config_options()))
+                        .with_query_execution_start_time(
+                            self.state.execution_props().query_execution_start_time,
+                        )
+                        .build(),
+                ),
             })
         }))
     }
@@ -143,14 +160,8 @@ impl<'plan> Bindings<'plan> {
             *self.wasm_used.lock() = true;
         }
         let scope = self.scope();
-        #[expect(
-            clippy::disallowed_types,
-            reason = "each binding resolves its declaration once for that statement"
-        )]
-        let binding =
-            Binding { descriptor: Arc::clone(descriptor), scope, declaration: OnceLock::new() };
-        let function = Callable(PtrEq::from(Arc::new(binding)));
-        let udf = Arc::new(ScalarUDF::from(function));
+        let head = scope.client.open().head.number;
+        let udf = Arc::new(ScalarUDF::from(Callable::new(descriptor, &scope, head)));
         let _ = self.state.register_udf(Arc::clone(&udf))?;
         Ok(udf)
     }
@@ -175,7 +186,8 @@ impl Listing {
 
     pub(crate) fn describe(&self, name: &str) -> Result<Arc<ScalarUDF>> {
         let descriptor = self.functions.0.get(name).expect("listed name came from this listing");
-        let target = resolve_target(&self.scope, descriptor)
+        let head = self.scope.client.open().head.number;
+        let target = resolve_target(&self.scope, descriptor, head)
             .map_err(|failure| error::named(descriptor.name.as_ref(), failure))?;
         let (signature, documentation, return_field) = describe_target(&descriptor.name, &target);
         drop(target);
@@ -265,20 +277,77 @@ impl Functions {
     }
 }
 
+/// The type of a call waits for a parameter the statement has no value for yet.
+#[derive(Debug)]
+pub(crate) struct Unbound;
+
+impl Unbound {
+    pub(crate) fn caused(error: &DataFusionError) -> bool {
+        matches!(error.find_root(), DataFusionError::External(source) if source.is::<Self>())
+    }
+}
+
+impl fmt::Display for Unbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a call's block has no value yet")
+    }
+}
+
+impl core::error::Error for Unbound {}
+
+/// Types each call whose constant block the session block's type does not read.
+#[derive(Debug)]
+pub(crate) struct Planner;
+
+impl ExprPlanner for Planner {
+    fn plan_scalar(
+        &self,
+        mut expr: RawScalarExpr,
+        _: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        if let Some(call) = expr.func.inner().downcast_ref::<Callable>()
+            && let Some(own) = call.at_constant(&expr.args)?
+        {
+            expr.func = Arc::new(ScalarUDF::from(own));
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+}
+
 struct Scope {
     runtime: parking_lot::Mutex<Runtime>,
     client: Arc<Client>,
     control: Arc<StatementControl>,
+    /// The statement's values, absent while only its schema is prepared.
+    parameters: Option<ParamValues>,
+    simplify: ExprSimplifier,
 }
 
 struct Binding {
     descriptor: Arc<Descriptor>,
     scope: Arc<Scope>,
+    /// The block whose declaration types the call.
+    at: u32,
     #[expect(
         clippy::disallowed_types,
         reason = "the engine requests the same signature and result field throughout planning"
     )]
     declaration: OnceLock<Box<Declaration>>,
+}
+
+impl PartialEq for Binding {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.descriptor, &other.descriptor) && self.at == other.at
+    }
+}
+
+impl Eq for Binding {}
+
+impl Hash for Binding {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.descriptor.name.hash(state);
+        self.at.hash(state);
+    }
 }
 
 struct Declaration {
@@ -297,7 +366,7 @@ enum Target {
 }
 
 #[derive(PartialEq, Eq, Hash)]
-struct Callable(PtrEq<Arc<Binding>>);
+struct Callable(Arc<Binding>);
 
 impl fmt::Debug for Callable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -341,12 +410,11 @@ fn describe_target(name: &str, target: &Target) -> (Signature, Documentation, Fi
     (signature, documentation.build(), target.field())
 }
 
-fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
+fn resolve_target(scope: &Scope, descriptor: &Descriptor, at: u32) -> Result<Target> {
     crate::probe::count(crate::probe::Site::Resolve { control: &scope.control }, 1);
-    let head = scope.client.open().head.number;
     if let Some(other) = descriptor.conflict {
         return Err(DataFusionError::Plan(format!(
-            "{} names both a {} and a {} at block {head}",
+            "{} names both a {} and a {} at block {at}",
             descriptor.name,
             descriptor.function.kind(),
             other.kind()
@@ -355,13 +423,13 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
     match descriptor.function {
         Function::Entry => {
             let name = &descriptor.entry;
-            let history = storage::Declared::load(Arc::clone(&scope.client), name, head)?;
-            let (chain, current) = history.point(name, head, &mut Charge::default())?;
-            let columns = storage::shape(name, 0..=head, &chain)?;
+            let history = storage::Declared::load(Arc::clone(&scope.client), name, at)?;
+            let (chain, current) = history.point(name, at, &mut Charge::default())?;
+            let columns = storage::shape(name, 0..=at, &chain)?;
             Ok(Target::Entry { history, columns, current })
         }
         Function::Method(kind) => {
-            declared::Methods::read(Arc::clone(&scope.client), descriptor, kind)
+            declared::Methods::read(Arc::clone(&scope.client), descriptor, kind, at)
                 .map(Box::new)
                 .map(Target::Method)
         }
@@ -369,9 +437,63 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor) -> Result<Target> {
 }
 
 impl Callable {
+    fn new(descriptor: &Arc<Descriptor>, scope: &Arc<Scope>, at: u32) -> Self {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "each binding resolves its declaration once for that statement"
+        )]
+        let declaration = OnceLock::new();
+        let (descriptor, scope) = (Arc::clone(descriptor), Arc::clone(scope));
+        Self(Arc::new(Binding { descriptor, scope, at, declaration }))
+    }
+
+    /// This call typed at its constant block, where that block has a declaration the session
+    /// block's type does not read. Every other call keeps its type, and its refusal.
+    fn at_constant(&self, args: &[Expr]) -> Result<Option<Self>> {
+        let scope = &self.0.scope;
+        let Ok(target) = self.target() else { return Ok(None) };
+        let arity = target.arity();
+        let (Some(first), Some(point @ ([written] | [_, written]))) =
+            (target.first(), args.get(arity..))
+        else {
+            return Ok(None);
+        };
+        if written.any_column_refs()
+            || written.contains_outer()
+            || written.contains_scalar_subquery()
+        {
+            return Ok(None);
+        }
+        let written = match &scope.parameters {
+            Some(parameters) => relation::resolve_placeholders(written.clone(), parameters)?,
+            None if written.exists(|expr| Ok(matches!(expr, Expr::Placeholder(_))))? => {
+                return Err(DataFusionError::External(Box::new(Unbound)));
+            }
+            None => written.clone(),
+        };
+        let Ok(Expr::Literal(value, _)) = relation::fold_constant(&scope.simplify, written) else {
+            return Ok(None);
+        };
+        let block = if let [_] = point {
+            relation::block_number(&value).map(Some)
+        } else {
+            value
+                .cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))
+                .and_then(|time| scope.at(&time))
+        };
+        let Ok(Some(block)) = block else { return Ok(None) };
+        if block >= first {
+            return Ok(None);
+        }
+        let own = Self::new(&self.0.descriptor, scope, block);
+        let fits = own.target().is_ok_and(|earlier| earlier.arity() == arity);
+        Ok(if fits { Some(own) } else { None })
+    }
+
     fn declaration(&self) -> &Declaration {
         self.0.declaration.get_or_init(|| {
-            let target = resolve_target(&self.0.scope, &self.0.descriptor).map_err(Arc::new);
+            let target =
+                resolve_target(&self.0.scope, &self.0.descriptor, self.0.at).map_err(Arc::new);
             let (signature, documentation) = match &target {
                 Ok(target) => {
                     let (signature, documentation, _) = describe_target(self.name(), target);
@@ -547,6 +669,14 @@ impl ScalarUDFImpl for Callable {
 }
 
 impl Target {
+    /// The first block the function's type reads, above an earlier declaration it does not.
+    fn first(&self) -> Option<u32> {
+        match self {
+            Self::Entry { columns, history: _, current: _ } => columns.first(),
+            Self::Method(methods) => methods.first(),
+        }
+    }
+
     fn arity(&self) -> usize {
         match self {
             Self::Entry { current, history: _, columns: _ } => current.hasher_count(),

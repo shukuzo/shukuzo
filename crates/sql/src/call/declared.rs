@@ -89,20 +89,20 @@ impl Methods {
         client: Arc<Client>,
         request: &Descriptor,
         method: MethodKind,
+        at: u32,
     ) -> Result<Self> {
         let kind = method.declaration();
         let mut workspace = Charge::default();
-        let head = client.open().head.number;
         let raw = storage::Rows::declarations(
             &client,
             kind,
             request.entry.schema().expect("a method has an owner"),
             request.entry.table(),
-            head,
+            at,
         )?;
         let mut signatures = Vec::new();
         let mut unread = None;
-        for (_, blocks, held) in raw.typed(&(0..=head)).rev() {
+        for (_, blocks, held) in raw.typed(&(0..=at)).rev() {
             let Held::Typed { declared: Some((definition, _)), retained: _ } = held else {
                 if matches!(held, Held::Typed { declared: None, retained: _ }) {
                     continue;
@@ -118,7 +118,10 @@ impl Methods {
         }
         drop(raw);
         let mut signatures: Vec<_> = signatures.into_iter().rev().map(Signature::new).collect();
-        let last = signatures.last().expect("the method is declared at the session block");
+        let Some(last) = signatures.last().filter(|run| run.blocks.contains(&at)) else {
+            let spans = signatures.iter().map(|run| run.blocks.clone());
+            return Err(error::declared::absent(&request.entry, at, None, spans));
+        };
         let mut folds = Vec::with_capacity(last.method.inputs.len());
         for (name, _) in &last.method.inputs {
             folds.push(Fold::new(name.clone(), Vec::new()));
@@ -190,6 +193,15 @@ impl Methods {
             programs.push((span, *index, program));
         }
         Ok(programs)
+    }
+
+    /// The first block these types read, above an earlier declaration they do not.
+    pub(crate) fn first(&self) -> Option<u32> {
+        let (through, _) = match &self.incompatible {
+            Some(change) => change,
+            None => self.unread.as_ref()?,
+        };
+        Some(through + 1)
     }
 
     pub(crate) fn uses_errors(&self) -> bool {

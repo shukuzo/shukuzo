@@ -151,9 +151,10 @@ pub(crate) fn template(
     let comparisons = Arc::new(ss58::Comparisons);
     let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
     let mut existing_planners = SessionStateDefaults::default_expr_planners();
-    let mut planners = Vec::with_capacity(existing_planners.len() + 2);
+    let mut planners = Vec::with_capacity(existing_planners.len() + 3);
     planners.push(first);
     planners.push(Arc::new(arithmetic::Quotient));
+    planners.push(Arc::new(crate::call::Planner));
     planners.append(&mut existing_planners);
     let state = SessionStateBuilder::new()
         .with_config(config)
@@ -338,6 +339,7 @@ impl Session {
         &mut self,
         statement: &mut Statement,
         prepared: &tables::Statement,
+        parameters: Option<&ParamValues>,
     ) -> Result<Option<Arc<crate::call::Listing>>, DataFusionError> {
         let mut query = statement;
         // Bound: unwraps one Explain wrapper per pass until reaching the inner statement.
@@ -352,6 +354,7 @@ impl Session {
             &self.control,
             &self.executor,
             &self.declared.wasm_used,
+            parameters,
         );
         let listing = if self.information_schema
             && !prepared.declarations_only
@@ -396,7 +399,8 @@ impl Session {
         let catalog = &self.state.config_options().catalog;
         self.information_schema = discovery::requested(&references, &catalog.default_catalog);
         let prepared = Arc::new(tables::Statement::new(Arc::clone(&self.client), parameters, mode));
-        let listing = self.bind_calls(&mut statement, &prepared)?;
+        let bound = if fields.is_some() { None } else { Some(&prepared.parameters) };
+        let listing = self.bind_calls(&mut statement, &prepared, bound)?;
         let original_config = self.state.config().clone();
         let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));
         if planning_config.information_schema() != self.information_schema {
@@ -409,7 +413,10 @@ impl Session {
         *self.state.config_mut() = original_config;
         let discover =
             if self.information_schema { Some((&self.state, listing.as_ref())) } else { None };
-        let (plan, read) = planned?;
+        let (plan, read) = match planned {
+            Err(error) if crate::call::Unbound::caused(&error) => return Ok(None),
+            result => result?,
+        };
         if let Some(fields) = fields {
             let _ = plan.visit(fields)?;
             if fields.count != 0 {

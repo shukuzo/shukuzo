@@ -18,7 +18,7 @@ lede: Read storage keys at any block or time, find every place an account appear
 | [`ss58(bytes)`](#ss58-and-from_ss58) | Scalar | A 32-byte account encoded in the chain's SS58 format |
 | [`from_ss58(address)`](#ss58-and-from_ss58) | Scalar | The 32-byte account of a valid SS58 address for this chain |
 
-Storage lookups, runtime API calls and view functions accept an optional final `block => N` or `timestamp => T` argument, defaulting to the statement's block. `NULL` maps to `None` for `Option<T>` parameters and otherwise returns `NULL`, including for `block` and `timestamp`.
+Storage lookups, runtime API calls and view functions accept an optional final `block => N` or `timestamp => T` argument, defaulting to the statement's block. `NULL` maps to `None` for `Option<T>` parameters and otherwise returns `NULL`, including for `block` and `timestamp`. When a declaration has changed incompatibly since, a call at a constant `block` or `timestamp` returns the type declared at that block.
 
 ## Storage lookup functions
 

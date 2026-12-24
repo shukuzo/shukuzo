@@ -519,30 +519,23 @@ pub(crate) fn simplified(
     options: &Arc<datafusion::common::config::ConfigOptions>,
     expressions: Vec<Expr>,
 ) -> Result<Vec<ScalarValue>> {
-    let mut simplify = None;
+    let simplify = ExprSimplifier::new(
+        SimplifyContext::builder().with_config_options(Arc::clone(options)).build(),
+    );
     let mut values = Vec::with_capacity(expressions.len());
     for expression in expressions {
-        values.push(constant(fold_constant(options, expression, &mut simplify)?)?);
+        values.push(constant(fold_constant(&simplify, expression)?)?);
     }
     Ok(values)
 }
 
-fn fold_constant(
-    options: &Arc<datafusion::common::config::ConfigOptions>,
-    expression: Expr,
-    simplify: &mut Option<ExprSimplifier>,
-) -> Result<Expr> {
+pub(crate) fn fold_constant(simplify: &ExprSimplifier, expression: Expr) -> Result<Expr> {
     if matches!(expression, Expr::Literal(_, _)) {
         return Ok(expression);
     }
     let schema = DFSchema::empty();
     let expression =
         expression.transform_up(|expr| session::arithmetic::checked(expr, &schema))?.data;
-    let simplify = simplify.get_or_insert_with(|| {
-        ExprSimplifier::new(
-            SimplifyContext::builder().with_config_options(Arc::clone(options)).build(),
-        )
-    });
     let expression = simplify.simplify(simplify.coerce(expression, &schema)?)?;
     let _ = expression.apply(session::arithmetic::check_constant)?;
     Ok(expression)
