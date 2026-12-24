@@ -192,51 +192,40 @@ fn normalized_first(
     key: &[u8],
     value: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
-    let depth = base_depth(pin, workspace, first, key, &mut |_| Ok(()))?;
+    let depth = base_depth(pin, workspace, first, key)?;
     let closest = merkle::closest_descendant(key, depth, key.len() * 2, value)?;
-    Ok(closest.0.into_boxed_slice().into_vec())
+    Ok(closest.0)
 }
 
 /// The depth of a native boundary node, using the keys present at its source's first block.
-fn base_depth<F: FnMut(usize) -> Result<(), StoreError>>(
+fn base_depth(
     pin: &crate::pin::Pin<'_>,
     workspace: usize,
     first: u32,
     key: &[u8],
-    reserve: &mut F,
 ) -> Result<usize, StoreError> {
     let mut keys = pin.scan_keys(workspace, first..=first, None)?;
-    let before = preceding(&mut keys, key, reserve)?;
-    reserve(key.len())?;
+    let before = preceding(&mut keys, key)?;
     keys.seek_key(Bound::Excluded(Vec::from(key)));
-    let after = keys.key_in(&Bound::Unbounded, reserve)?;
+    let after = keys.key_in(&Bound::Unbounded, &mut |_| Ok(()))?;
     let neighbours = [before.as_deref(), Some(key), after.as_deref()];
-    reserve(4 * size_of::<usize>())?;
     let depths = merkle::descendant_depths(neighbours.into_iter().flatten());
     // reason: descendant_depths returns one depth per neighbour, including the key itself.
     Ok(*depths.get(usize::from(before.is_some())).expect("the key has a depth"))
 }
 
 /// Finds a smaller key with the longest shared nibble prefix at the source's base block.
-fn preceding<F: FnMut(usize) -> Result<(), StoreError>>(
+fn preceding(
     keys: &mut file::raw::paged::rows::KeyRows<'_>,
     key: &[u8],
-    reserve: &mut F,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let mut before = None;
     let mut possible = 0..key.len() * 2;
     // Bound: binary search halves `possible` each pass until empty or error.
     while possible.start < possible.end {
         let middle = possible.start.midpoint(possible.end);
-        let prefix = key.get(..middle.div_ceil(2)).expect("the prefix cannot exceed the key");
-        reserve(prefix.len())?;
-        let mut from = Vec::from(prefix);
-        if !middle.is_multiple_of(2) {
-            let last = from.last_mut().expect("an odd prefix holds at least one byte");
-            *last &= 0xF0;
-        }
-        keys.seek_key(Bound::Included(from));
-        let found = keys.key_in(&Bound::Unbounded, reserve)?;
+        keys.seek_key(Bound::Included(crate::nodes::head::lowest(key, middle)));
+        let found = keys.key_in(&Bound::Unbounded, &mut |_| Ok(()))?;
         if let Some(found) = found.filter(|found| found.as_slice() < key) {
             // The lexicographic interval from this lower prefix through the key shares the prefix.
             before = Some(found);
@@ -612,10 +601,10 @@ pub(crate) mod tests {
         let pin = held.held(&store.chain().genesis_hash(), &kind);
         let mut keys = file::raw::paged::rows::KeyRows::new(pin.sized().unwrap(), 1..=1, None);
         assert_eq!(
-            preceding(&mut keys, &[0x40, 0x19], &mut |_| Ok(())).unwrap().as_deref(),
+            preceding(&mut keys, &[0x40, 0x19]).unwrap().as_deref(),
             Some([0x40, 0x17].as_slice()),
         );
-        assert_eq!(preceding(&mut keys, &[0x12], &mut |_| Ok(())).unwrap(), None);
+        assert_eq!(preceding(&mut keys, &[0x12]).unwrap(), None);
     }
 
     #[test]

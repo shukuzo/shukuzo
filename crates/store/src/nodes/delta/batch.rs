@@ -378,7 +378,7 @@ impl<'rows, C: FnMut(Option<Prior>)> Update<'_, 'rows, C> {
         if occupied.next().is_some() {
             return Ok(());
         }
-        let nibble = u8::try_from(index).expect("a branch slot fits a nibble");
+        let nibble = edge(index);
         path.append(&top.partial);
         path.push(nibble);
         let mut child = self.read(child.take(), path)?;
@@ -497,13 +497,10 @@ fn external(threshold: Option<usize>, bytes: &[u8]) -> bool {
 }
 
 fn captured(bytes: &[u8], threshold: Option<usize>) -> Prior {
-    let Value::Inline(captured) = Prior::from(node::Value::Inline(bytes)) else {
-        unreachable!("an inline value has inline bytes");
-    };
     if external(threshold, bytes) {
-        Value::NewNode(None, captured)
+        Value::NewNode(None, trie_db::Bytes::from(bytes))
     } else {
-        Value::Inline(captured)
+        Value::Inline(trie_db::Bytes::from(bytes))
     }
 }
 

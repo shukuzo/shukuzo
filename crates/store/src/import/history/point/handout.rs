@@ -48,27 +48,6 @@ impl Handout<Self> for crate::file::Row {
     }
 }
 
-impl Handout<Self> for crate::file::raw::KeyRow {
-    fn take<F: FnMut(usize) -> Result<(), StoreError>>(
-        input: &mut Input<'_>,
-        _: usize,
-        _: usize,
-        decoding: &mut Decoding,
-        reserve: &mut F,
-    ) -> Result<Self, StoreError> {
-        input.take(decoding, reserve)
-    }
-    fn key<'key>(&'key self, _: &'key Branch) -> &'key [u8] {
-        RowFacts::key(self)
-    }
-    fn bytes(&self) -> usize {
-        RowFacts::bytes(self)
-    }
-    fn capacity(&self, _: Option<&Self>) -> usize {
-        RowFacts::capacity(self)
-    }
-}
-
 impl<R: StorageRow> Handout<R> for Handed<R> {
     fn take<F: FnMut(usize) -> Result<(), StoreError>>(
         input: &mut Input<'_>,

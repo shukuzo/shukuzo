@@ -1044,7 +1044,7 @@ pub const fn keys_after(history: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::import::Occurrence;
+    use super::*;
 
     #[test]
     fn signer_encoding_needs_the_envelope_without_an_account_index() {
@@ -1052,12 +1052,27 @@ mod tests {
         let (_directory, store, _) =
             crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
         let view = store.read_view();
-        let entry = crate::close::tests::kept_account_index();
+        let entry = close::tests::kept_account_index();
         let mut charge = shukuzo_core::memory::Charge::default();
-        let _ = view.lookup_encoding(&entry, Occurrence::Signers, 4094, &mut charge).unwrap();
+        let _ = prepare::lookup_declarations(
+            view.committed(),
+            &entry,
+            Occurrence::Signers,
+            4094,
+            &mut charge,
+        )
+        .unwrap()
+        .encoding(&mut charge)
+        .unwrap();
         assert!(matches!(
-            view.lookup_encoding(&entry, Occurrence::Keys, 4094, &mut charge),
-            Err(crate::StoreError::MissingMetadata { block: 4094 })
+            prepare::lookup_declarations(
+                view.committed(),
+                &entry,
+                Occurrence::Keys,
+                4094,
+                &mut charge,
+            ),
+            Err(StoreError::MissingMetadata { block: 4094 })
         ));
     }
 }

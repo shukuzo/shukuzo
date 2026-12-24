@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::import::Direction;
 use crate::import::blocks::BodyWalk;
-use crate::{StoreError, file, finality};
+use crate::{StoreError, file};
 
 /// Reads complete bodies into `output` through the first body reaching either target and returns
 /// the blocks it read. The following body's payload remains unread; an accepted body can exceed
@@ -110,14 +110,13 @@ pub(crate) fn body<'input, Extrinsics: Iterator<Item = Result<&'input [u8], Stor
     admit: &mut shukuzo_core::memory::Charge,
     bytes: &mut usize,
 ) -> Result<Vec<Vec<u8>>, StoreError> {
-    finality::admission(
-        admit,
+    admit.grow(
         count * size_of::<Vec<u8>>() + crate::availability::tree_bytes::<(u32, Vec<Vec<u8>>)>(1)?,
     )?;
     let mut body = Vec::with_capacity(count);
     for extrinsic in extrinsics {
         let extrinsic = extrinsic?;
-        finality::admission(admit, extrinsic.len())?;
+        admit.grow(extrinsic.len())?;
         let total = bytes
             .checked_add(extrinsic.len() + size_of::<Vec<u8>>())
             .ok_or(StoreError::SizeOverflow)?;

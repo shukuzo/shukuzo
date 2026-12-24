@@ -39,7 +39,7 @@ const ROOT: Depth = Depth(MAX_LEVELS);
 /// A node's reference as its parent's encoding holds it: the node itself where it is shorter than
 /// a hash, else its hash.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Reference {
+struct Reference {
     length: u8,
     bytes: H256,
 }
@@ -132,7 +132,7 @@ pub(crate) trait Rows {
 }
 
 /// Whether the first `nibbles` nibbles of `key` are those of `path`.
-pub(crate) fn begins(key: &[u8], path: &[u8], nibbles: usize) -> bool {
+fn begins(key: &[u8], path: &[u8], nibbles: usize) -> bool {
     let whole = nibbles / 2;
     key.get(..whole).is_some_and(|start| Some(start) == path.get(..whole))
         && (nibbles == whole * 2 || nibble(key, nibbles - 1) == nibble(path, nibbles - 1))
@@ -319,7 +319,7 @@ impl Head {
 
 /// A branch node: its partial key in nibbles, its value, its reference at its place in the trie,
 /// and its children in nibble order, each leaf by its reference and each branch by its node.
-pub(crate) struct Branch {
+struct Branch {
     partial: Box<[u8]>,
     value: Option<Box<Payload>>,
     reference: Reference,

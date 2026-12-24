@@ -991,17 +991,6 @@ pub(crate) fn lookup_items(
     Ok(crate::import::index::items::Sources { blocks: range, keys, event, charge })
 }
 
-pub(crate) fn lookup_encoding(
-    published: &Committed,
-    entry: &Entry,
-    occurrence: Occurrence,
-    block: u32,
-    charge: &mut Charge,
-) -> Result<LookupEncoding, StoreError> {
-    let mut scratch = charge.split(0);
-    lookup_declarations(published, entry, occurrence, block, &mut scratch)?.encoding(charge)
-}
-
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
@@ -1027,7 +1016,7 @@ impl LookupDeclarations {
     }
 }
 
-fn lookup_declarations(
+pub(crate) fn lookup_declarations(
     published: &Committed,
     entry: &Entry,
     occurrence: Occurrence,

@@ -462,9 +462,8 @@ pub fn phase(phase: &str) -> Result<Gauge<F64>, PrometheusError> {
 /// The help of `shukuzo_cache_bytes`, which every cache owner's gauge shares.
 const CACHE_BYTES: &str = "Payload bytes [B] each cache's eviction counts, as its owner estimates them; not allocator bytes";
 
-/// The gauge of `cache`'s payload bytes, the figure its eviction counts. The store's caches and
-/// the node's call memo each register one, so the family holds every cache.
-pub fn cache_bytes(cache: &str) -> Result<Gauge<U64>, PrometheusError> {
+/// The gauge of `cache`'s payload bytes, the figure its eviction counts.
+fn cache_bytes(cache: &str) -> Result<Gauge<U64>, PrometheusError> {
     Gauge::with_opts(Opts::new("shukuzo_cache_bytes", CACHE_BYTES).const_label("cache", cache))
 }
 

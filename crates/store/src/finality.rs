@@ -1188,7 +1188,10 @@ impl AuthoritySet {
         proof: Option<&[u8]>,
         verify: F,
     ) -> Result<ControlFlow<u32, Finalized>, StoreError> {
-        let Some(target) = headers.last() else { return Err(StoreError::InvalidHeaderPath) };
+        let Some((first, rest)) = headers.split_first() else {
+            return Err(StoreError::InvalidHeaderPath);
+        };
+        let target = rest.last().unwrap_or(first);
         if let Some(fork) = self.forks.get(self.next)
             && target.number > fork.block.1
         {
@@ -1200,9 +1203,6 @@ impl AuthoritySet {
         let mut next = self.clone();
         let (previous, headers) = match &next.head {
             Head::HardFork { hash, number } => {
-                let Some((first, rest)) = headers.split_first() else {
-                    return Err(StoreError::InvalidHeaderPath);
-                };
                 let first_hash = first.hash();
                 if first_hash != *hash || first.number != *number {
                     return Err(StoreError::InvalidHeaderPath);

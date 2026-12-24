@@ -398,17 +398,6 @@ impl ReadView {
         import::index::prepare::prepare(self, head, entry, occurrence, blocks, direction, budget)
     }
 
-    /// The encoder of the run in force at `block`, with its predecessor on a key boundary.
-    pub fn lookup_encoding(
-        &self,
-        entry: &Entry,
-        occurrence: import::Occurrence,
-        block: u32,
-        charge: &mut Charge,
-    ) -> Result<import::LookupEncoding, StoreError> {
-        import::index::prepare::lookup_encoding(&self.published, entry, occurrence, block, charge)
-    }
-
     /// The maximal block range containing `block` through `head` over which `occurrence` of
     /// `entry` shares one lookup encoding.
     pub fn lookup_encoding_run(

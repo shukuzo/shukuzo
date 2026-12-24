@@ -28,7 +28,7 @@ pub const CALL_BYTES: usize = 32 << 20;
 pub const PREFIX_BYTES: usize = size_of::<u32>();
 
 /// Maximum serialized payload bytes carried inside one wire frame chunk.
-pub const MAX_FRAME_PAYLOAD: usize = FRAME_BYTES - PREFIX_BYTES;
+const MAX_FRAME_PAYLOAD: usize = FRAME_BYTES - PREFIX_BYTES;
 
 const LAST: u32 = 1 << 31;
 const ERROR: u32 = 1 << 30;
@@ -46,7 +46,7 @@ pub enum ReplyKind {
 
 /// Whether a reply frame is followed by more chunks or terminates the reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FramePosition {
+enum FramePosition {
     /// Additional frames follow this chunk.
     More,
     /// Final frame of the reply.
@@ -54,7 +54,7 @@ pub enum FramePosition {
 }
 
 /// Encodes the 4-byte little-endian header for one reply frame chunk.
-pub const fn encode_header(
+const fn encode_header(
     payload_len: usize,
     kind: ReplyKind,
     position: FramePosition,
@@ -232,9 +232,7 @@ pub fn read_request<T: Decode>(
 ) -> Result<Option<T>, FrameError> {
     let Some(size) = read_prefix(&mut socket)? else { return Ok(None) };
     let len = usize::try_from(size).expect("u32 request length fits usize");
-    if len > max_request_bytes.saturating_sub(PREFIX_BYTES) {
-        return Err(FrameError::Oversized);
-    }
+    check_request_len(len, max_request_bytes)?;
     let mut frame = charge.split(0);
     let mut bytes = Vec::new();
     frame.reserve(&mut bytes, len).map_err(FrameError::from_memory)?;
@@ -390,7 +388,8 @@ impl<S> Frames<S> {
 
     /// Sends one file descriptor over the underlying Unix socket via `SCM_RIGHTS`.
     pub fn send_descriptor(&self, descriptor: BorrowedFd<'_>) -> Result<(), FrameError> {
-        send_scm_rights((self.stream)(&self.socket), descriptor)
+        send_descriptor_once((self.stream)(&self.socket).as_fd(), descriptor)
+            .map_err(FrameError::from_io)
     }
 
     /// Streams one complete value or error reply in `FRAME_BYTES` chunks.
@@ -596,7 +595,7 @@ impl Wire {
                 failed = true;
             }
             let count = usize::try_from(header & LENGTH_MASK).expect("frame count fits usize");
-            if count > FRAME_BYTES - PREFIX_BYTES {
+            if count > MAX_FRAME_PAYLOAD {
                 return Err(E::from(FrameError::Malformed));
             }
             let start = bytes.len();
@@ -658,10 +657,6 @@ fn send_descriptor_once(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> i
         return Err(io::Error::from_raw_os_error(Errno::PIPE.raw_os_error()));
     }
     Ok(())
-}
-
-fn send_scm_rights(socket: &UnixStream, descriptor: BorrowedFd<'_>) -> Result<(), FrameError> {
-    send_descriptor_once(socket.as_fd(), descriptor).map_err(FrameError::from_io)
 }
 
 #[cfg(target_os = "linux")]
