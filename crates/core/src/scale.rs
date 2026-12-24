@@ -67,33 +67,14 @@ impl core::error::Error for ScaleError {
 /// beyond [`MAX_DECODE_BYTES`] and nesting beyond [`MAX_DEPTH`].
 pub fn decode_prefix<T: Decode>(bytes: &mut &[u8]) -> Result<T, ScaleError> {
     // The codec limit is exclusive.
-    decode_prefix_counted(bytes, MAX_DECODE_BYTES + 1).map(|(value, _)| value)
+    let mut input = MemTrackingInput::new(bytes, MAX_DECODE_BYTES + 1);
+    Ok(T::decode_with_depth_limit(depth(), &mut input)?)
 }
 
 /// Decodes exactly one `T`, refusing trailing bytes, allocation beyond [`MAX_DECODE_BYTES`]
 /// and nesting beyond [`MAX_DEPTH`].
 pub fn decode_all<T: Decode>(mut bytes: &[u8]) -> Result<T, ScaleError> {
     let value = decode_prefix(&mut bytes)?;
-    complete(value, bytes)
-}
-
-/// Decodes a prefix within an exclusive allocation limit and returns the bytes requested by
-/// the codec. The caller uses that count when allocating against a shared, stack-local limit.
-pub fn decode_prefix_counted<T: Decode>(
-    bytes: &mut &[u8],
-    limit: usize,
-) -> Result<(T, usize), ScaleError> {
-    let mut input = MemTrackingInput::new(bytes, limit);
-    let value = T::decode_with_depth_limit(depth(), &mut input)?;
-    Ok((value, input.used_mem()))
-}
-
-/// Decodes one complete value under the same exclusive limit as [`decode_prefix_counted`].
-pub fn decode_all_counted<T: Decode>(
-    mut bytes: &[u8],
-    limit: usize,
-) -> Result<(T, usize), ScaleError> {
-    let value = decode_prefix_counted(&mut bytes, limit)?;
     complete(value, bytes)
 }
 
@@ -281,31 +262,6 @@ mod tests {
                 ScaleError::Decode("Heap memory limit exceeded while decoding".into())
             );
         }
-    }
-
-    const CAPACITY: usize = 8;
-    #[test]
-    fn counted_decoding_keeps_the_exclusive_limit_and_codec_cause() {
-        let value = vec![7_u8; CAPACITY];
-        let mut encoded = value.encode();
-        encoded.push(0);
-        let mut prefix = encoded.as_slice();
-        let (decoded, used) = decode_prefix_counted::<Vec<u8>>(&mut prefix, CAPACITY + 1).unwrap();
-        assert_eq!(decoded, value);
-        assert_eq!(used, CAPACITY);
-        assert_eq!(prefix, [0]);
-        assert_eq!(
-            decode_all_counted::<Vec<u8>>(&encoded, CAPACITY + 1).unwrap_err(),
-            ScaleError::UnexpectedBytes { count: 1 }
-        );
-        let mut input = encoded.as_slice();
-        let mut sdk = MemTrackingInput::new(&mut input, CAPACITY);
-        let expected = Vec::<u8>::decode(&mut sdk).unwrap_err();
-        assert_eq!(
-            decode_all_counted::<Vec<u8>>(&encoded, CAPACITY).unwrap_err(),
-            ScaleError::Decode(expected)
-        );
-        assert!(matches!(decode_all_counted::<Request<0, 0>>(&[], 0), Err(ScaleError::Decode(_))));
     }
 
     #[derive(Debug)]

@@ -11,6 +11,7 @@ use sc_network::PeerId;
 use sc_network_common::sync::message::{BlockAttributes, BlockRequest, Direction, FromBlock};
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
 use shukuzo_core::block::Block;
+use shukuzo_core::memory::Budget;
 use shukuzo_store::execution::Requests;
 use sp_blockchain::HeaderBackend as _;
 use sp_state_machine::Backend as _;
@@ -364,6 +365,17 @@ fn scale_allocations_share_one_response_budget() {
     drop(peak);
     assert!(permitted > one, "the second block reaches its allocation boundary");
     assert!(permitted < request::RESPONSE_MEMORY, "the exceeding allocation was permitted");
+}
+
+#[test]
+fn a_response_may_spend_its_whole_budget() {
+    let mut memory = Budget::try_new(2).unwrap();
+    let two = [8, 4, 4];
+    assert_eq!(request::decode_retained::<Vec<u8>>(&two, &mut memory).unwrap(), [4, 4]);
+    assert_eq!(memory.remaining(), 0);
+    assert_eq!(request::decode_retained::<u8>(&[9], &mut memory).unwrap(), 9);
+    let refused = request::decode_retained::<Vec<u8>>(&two, &mut memory);
+    assert_matches!(refused, Err(BlockResponseError::ExtractionFailed(_)));
 }
 
 #[test]

@@ -217,20 +217,14 @@ fn decode_prefix<T: parity_scale_codec::Decode>(
     bytes: &mut &[u8],
     memory: &mut Budget,
 ) -> Result<T, BlockResponseError> {
-    let (value, used) =
-        scale::decode_prefix_counted(bytes, memory.remaining()).map_err(scale_error)?;
-    spend(memory, used)?;
-    Ok(value)
+    scale::decode_prefix_with(bytes, |used| spend(memory, used), scale_error)
 }
 
 fn decode_retained<T: parity_scale_codec::Decode>(
     bytes: &[u8],
     memory: &mut Budget,
 ) -> Result<T, BlockResponseError> {
-    let (value, used) =
-        scale::decode_all_counted(bytes, memory.remaining()).map_err(scale_error)?;
-    spend(memory, used)?;
-    Ok(value)
+    scale::decode_all_with(bytes, |used| spend(memory, used), scale_error)
 }
 
 /// Decodes a native block response's requested fields under one response memory budget.
