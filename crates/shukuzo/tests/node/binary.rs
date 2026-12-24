@@ -305,7 +305,7 @@ fn binary_commands() {
     assert_eq!(plain.stdout, output.stdout);
     let (_, _, peak) = cost(measured);
     if cfg!(target_os = "linux") {
-        assert!(peak.is_some_and(|bytes| bytes > 0));
+        assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
     } else {
         assert_eq!(peak, None);
     }
@@ -537,7 +537,7 @@ fn accept_errors_do_not_end_service() {
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
     assert_eq!((blocks, bytes), (0, 0));
     if cfg!(target_os = "linux") {
-        assert!(peak.is_some_and(|bytes| bytes > 0));
+        assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
     } else {
         assert_eq!(peak, None);
     }

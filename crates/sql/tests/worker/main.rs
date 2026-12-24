@@ -516,7 +516,7 @@ async fn flight_service_end_to_end() {
     );
     if cfg!(target_os = "linux") {
         assert!(cost.contains("bytes held"), "{cost}");
-        assert!(!cost.ends_with(", 0 bytes held"), "expected non-zero allocator peak: {cost}");
+        assert!(parse_peak_bytes(&cost) < 4 << 20, "expected incremental allocator peak: {cost}");
     } else {
         assert!(cost.ends_with(", memory unmeasured"), "expected unmeasured off Linux: {cost}");
     }
@@ -919,7 +919,6 @@ async fn wait_worker<F: Fn(i32, i32) -> bool>(ready: F) -> (i32, i32) {
     .expect("expected one zygote and one warm worker")
 }
 
-#[cfg(target_os = "linux")]
 fn parse_peak_bytes(cost: &str) -> u64 {
     let tail = cost.rsplit_once(", ").expect("cost line has comma-separated fields").1;
     let number = tail.strip_suffix(" bytes held").expect("Linux cost line reports bytes held");

@@ -939,6 +939,7 @@ pub(crate) fn check_clean_reuse() {
             let (high_pid, _, high) = run_reuse(&pool, 1, b'A').await;
             let (low_pid, _, low) = run_reuse(&pool, 1, b'R').await;
             assert_eq!((high_pid, low_pid), (first, first));
+            assert!(low < 1 << 20, "trivial reuse must stay near frozen baseline: low={low}");
             assert!(high >= low + (6 << 20), "peak bled across reuse: high={high}, low={low}");
 
             let (grown, _, _) = run_reuse(&pool, 1, b'G').await;

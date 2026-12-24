@@ -283,6 +283,13 @@ static BASE_BLOCK: AtomicUsize = AtomicUsize::new(INITIAL_BASE_BLOCK);
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
+    reason = "standalone writable data baseline at arm, updated under GRANT"
+)]
+static BASELINE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
     reason = "standalone high-water writable data bytes updated under GRANT"
 )]
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -293,13 +300,16 @@ fn record_peak(bytes: usize) {
     let _ = PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
 }
 
-/// Mapped writable data high-water mark of this worker in bytes, or `None` outside a bounded worker.
+/// Mapped writable data added above the worker's frozen image in bytes, or `None` outside a
+/// bounded worker.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn peak_bytes() -> Option<usize> {
     let current = data_bytes()?;
     // reason: reads and updates high-water writable data bytes.
-    Some(PEAK_BYTES.fetch_max(current, Ordering::Relaxed).max(current))
+    let peak = PEAK_BYTES.fetch_max(current, Ordering::Relaxed).max(current);
+    // reason: reads the frozen baseline recorded when this admission armed.
+    Some(peak.saturating_sub(BASELINE_BYTES.load(Ordering::Relaxed)))
 }
 
 /// Mapped writable data high-water mark in bytes (`None` where query memory is unbounded).
@@ -401,7 +411,9 @@ impl Ledger {
         self.apply_limit(self.floor_bytes)?;
         self.tracked_bytes = current;
         self.grew = false;
-        // reason: each admission starts its own high-water mark.
+        // reason: each admission records the frozen baseline before measuring growth.
+        BASELINE_BYTES.store(current, Ordering::Relaxed);
+        // reason: each admission starts its own high-water mark from the frozen baseline.
         PEAK_BYTES.store(current, Ordering::Relaxed);
         Ok(())
     }
