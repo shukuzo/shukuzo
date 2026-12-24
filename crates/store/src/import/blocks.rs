@@ -7,6 +7,7 @@ use std::sync::Arc;
 use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::StoreError;
 use crate::file::{self, Kind, Storage};
@@ -193,7 +194,7 @@ impl Blocks {
             self.at.0,
             published.published.committed.map(|head| head.number()),
         )?
-        .map(|source| source.row(self.at.0, Some(self.appended), self.budget.as_ref(), &mut charge))
+        .map(|source| source.row(self.at.0, None, self.budget.as_ref(), &mut charge))
         .transpose()?
         else {
             return Err(StoreError::MissingHeader { block: self.at.0 });
@@ -383,7 +384,7 @@ impl Blocks {
                     && closed != Some(number)
                     && genesis != Some(number) =>
             {
-                self.header_identity(number, walk.open(number, row, admit)?, admit)?
+                self.header_identity(number, walk.open(number, row, admit)?)?
             }
             Some(_) | None => self.header_row(number, admit, reads, walk)?,
         };
@@ -399,27 +400,21 @@ impl Blocks {
         walk: &mut finality::HeaderWalk<'_>,
     ) -> Result<finality::Row, StoreError> {
         if number == 0 {
-            let header = self.chain.genesis();
-            finality::admission(admit, header.encoded_size())?;
-            return finality::decoded_header(&header.encode(), 0, None, admit);
+            return finality::decoded_header(&self.chain.genesis().encode(), 0, None, admit);
         }
         let Some(row) = walk.row(number, admit, reads)? else {
             return Err(StoreError::MissingHeader { block: number });
         };
-        self.header_identity(number, row, admit)
+        self.header_identity(number, row)
     }
 
     fn header_identity(
         &self,
         number: u32,
         row: finality::Row,
-        admit: &mut shukuzo_core::memory::Charge,
     ) -> Result<finality::Row, StoreError> {
-        if number == self.at.0 {
-            finality::admission(admit, row.header.encoded_size())?;
-            if row.header.hash() != self.at.1 {
-                return Err(StoreError::RecordMismatch);
-            }
+        if number == self.at.0 && BlakeTwo256::hash(&row.encoded) != self.at.1 {
+            return Err(StoreError::RecordMismatch);
         }
         Ok(row)
     }

@@ -544,3 +544,28 @@ fn native_headers_materialize_only_the_requested_candidate() {
         "a missing covered header has no candidate buffer and no table fallback"
     );
 }
+
+#[test]
+fn genesis_and_head_headers_charge_encoded_bytes_once() {
+    let (_directory, store, head, _) = native_headers(None);
+    let captured = store.blocks(&head, 0..=4, None).unwrap();
+    let (genesis, genesis_charge) = captured
+        .headers(0..=0, Direction::Forward, HeaderProof::Omit, None)
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(genesis_charge.bytes(), genesis.encoded.len());
+
+    let (earlier, earlier_charge) = captured
+        .headers(3..=3, Direction::Forward, HeaderProof::Omit, None)
+        .next()
+        .unwrap()
+        .unwrap();
+    let (at_head, head_charge) = captured
+        .headers(4..=4, Direction::Forward, HeaderProof::Omit, None)
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(at_head.encoded.len(), earlier.encoded.len());
+    assert_eq!(head_charge.bytes(), earlier_charge.bytes());
+}
