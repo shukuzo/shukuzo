@@ -1162,16 +1162,19 @@ fn rpc(
 fn bind_errors_name_the_listener() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port().to_string();
-    // reason: the IPv6 loopback held alone, at a port free on IPv4, refuses a listener whose IPv4
-    // address binds. Below the ephemeral range no other test is handed that port meanwhile.
-    let held6 = (20_000_u16..32_768)
-        .filter_map(|port| std::net::TcpListener::bind(("::1", port)).ok())
-        .find(|held6| {
-            std::net::TcpListener::bind(("127.0.0.1", held6.local_addr().unwrap().port())).is_ok()
-        })
-        .unwrap();
+    // reason: a port held on one family alone refuses the listener on that family, and the node's
+    // other addresses bind. Below the ephemeral range no other test is handed that port meanwhile.
+    let hold = |held: &str, free: &str| {
+        (20_000_u16..32_768)
+            .filter_map(|port| std::net::TcpListener::bind((held, port)).ok())
+            .find(|held| {
+                std::net::TcpListener::bind((free, held.local_addr().unwrap().port())).is_ok()
+            })
+            .unwrap()
+    };
+    let held6 = hold("::1", "127.0.0.1");
     let port6 = held6.local_addr().unwrap().port().to_string();
-    let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let wildcard = hold("0.0.0.0", "::1");
     let p2p_port = wildcard.local_addr().unwrap().port().to_string();
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = generated_chain(directory.path());

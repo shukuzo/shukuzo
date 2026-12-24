@@ -332,8 +332,8 @@ fn an_empty_archive_receives_history_from_genesis() {
         );
         drop(held);
         let _ = archive.lead(&mut node, &headers[TOP as usize]).await;
-        assert!(!history.exists());
         complete(&mut archive, &mut node, &headers).await;
+        assert!(!history.exists());
         let (answered, _) = node.rpc.handlers().rpc_query(&call).await.unwrap();
         let (expected, _) = archive.node.rpc.handlers().rpc_query(&call).await.unwrap();
         assert!(expected.contains(r#""success":true"#), "{expected}");
