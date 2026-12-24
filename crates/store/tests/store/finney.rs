@@ -309,7 +309,8 @@ fn raw_signer_decoder(
     let address_binding = shukuzo_core::decode::program::declared::Binding::from(&address_wire);
     shukuzo_core::extrinsic::table::Signer::try_new(
         &declared,
-        address.signer().map(|_| &address_binding),
+        matches!(address, shukuzo_core::schema::declaration::Address::One { .. })
+            .then_some(&address_binding),
         charge,
     )
     .unwrap()

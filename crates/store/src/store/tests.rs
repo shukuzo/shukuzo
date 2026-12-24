@@ -1079,7 +1079,7 @@ fn capture_charge_stays_bounded_as_the_catalogue_grows() {
             entries: BTreeSet::from([entry.clone()]),
             blocks: 0..=header.number,
         }];
-        let held = store.history(&head, &inputs, Some(&budget)).unwrap();
+        let held = store.read_view().history(&head, &inputs, Some(&budget)).unwrap();
         charges.push(limit - budget.remaining());
         drop(held);
         assert_eq!(budget.remaining(), limit);

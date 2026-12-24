@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, AsArray as _};
 use frame_metadata::v14::StorageHasher;
 use parity_scale_codec::Encode as _;
 use serde_json::json;
@@ -138,7 +137,7 @@ fn history_begins_after_the_bootstrap_block() {
             store.changes(&Kind::Storage(file::Storage::Snapshot(entry.clone())), 4093).unwrap();
         assert!(crate::code::declaration(&store, 4093).unwrap().is_none());
         assert_eq!(
-            written(crate::code::raw_batches(&snapshot).unwrap().into_iter().map(Ok)),
+            written(&crate::code::native_rows(&snapshot).unwrap()),
             [(4093, Some(1_u32.encode()))]
         );
     }
@@ -163,27 +162,14 @@ fn history_begins_after_the_bootstrap_block() {
     // reason: a reopened store holds no runtime, so the `:code` snapshot at 4093 types 4094.
     let store = crate::code::open(directory.path(), &document, None);
     let executing = store.code_at(&point, CallContext::Onchain).unwrap();
-    assert_eq!(executing.at(), (4093, headers[0].hash()));
     assert_eq!(executing.code().metadata().unwrap().identity(), before);
 }
 
-/// The `(block, value)` rows of raw batches.
-fn written<Batches: Iterator<Item = Result<arrow::array::RecordBatch, StoreError>>>(
-    batches: Batches,
-) -> Vec<(u32, Option<Vec<u8>>)> {
-    let mut rows = Vec::new();
-    for batch in batches {
-        let batch = batch.unwrap();
-        let blocks = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
-        let values = batch.column(3).as_binary::<i32>();
-        for row in 0..batch.num_rows() {
-            rows.push((
-                blocks.value(row),
-                if values.is_valid(row) { Some(values.value(row).to_vec()) } else { None },
-            ));
-        }
-    }
-    rows
+/// The `(block, value)` pairs of raw rows.
+fn written(rows: &[file::Row]) -> Vec<(u32, Option<Vec<u8>>)> {
+    rows.iter()
+        .map(|row| (row.block, row.version().unwrap().value.map(|value| value.bytes.to_vec())))
+        .collect()
 }
 
 #[test]
@@ -204,6 +190,7 @@ fn first_range_reads_the_first_history_point() {
     let extrinsics = std::collections::BTreeSet::from([Entry::Extrinsics]);
     let check = |closed: bool| {
         let history = store
+            .read_view()
             .history(
                 &head,
                 &[shukuzo_store::import::Requested {
@@ -253,20 +240,13 @@ fn first_range_reads_the_first_history_point() {
         assert_eq!(file::storage(replayed[0].payload()).unwrap().unwrap().bytes, new);
         assert_eq!(!rows.counters().is_empty(), closed);
         // The first history point's body is available, open or closed.
-        for shukuzo_store::availability::Row { available, at: _, absent: _ } in
-            &history.rows(&extrinsics, 4094..=4094, None).unwrap()
-        {
-            assert!(available.contains(&Entry::Extrinsics), "{closed}");
-        }
+        history.require(&extrinsics, 4094..=4094, None).unwrap();
     };
     check(false);
     assert_eq!(crate::support::close(&store).unwrap(), Some(4095..=4095));
     check(true);
     let changes = store.changes(&Kind::Storage(file::Storage::Changes(code)), 4094).unwrap();
-    assert_eq!(
-        written(crate::code::raw_batches(&changes).unwrap().into_iter().map(Ok)),
-        [(4094, Some(new.clone()))]
-    );
+    assert_eq!(written(&crate::code::native_rows(&changes).unwrap()), [(4094, Some(new.clone()))]);
     let executing = store.code_at(&head, CallContext::Onchain).unwrap();
-    assert_eq!(executing.at().0, 4094);
+    assert_eq!(executing.code().hash(), sp_crypto_hashing::blake2_256(&new));
 }

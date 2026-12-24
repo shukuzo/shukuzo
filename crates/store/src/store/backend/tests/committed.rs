@@ -80,7 +80,7 @@ fn heads_apart_survive_reopen_and_finality_below_the_committed_head() {
     let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[]);
     let committed = Some(at(&headers[2]));
     assert_eq!(headers[2].number, limits::SEGMENT_BLOCKS - 1);
-    assert_eq!((store.head(), store.finalized_head()), (committed, Some(at(&headers[0]))));
+    assert_eq!((store.head(), store.read_view().head()), (committed, Some(at(&headers[0]))));
     let view = store.read_view();
     assert_eq!(view.head(), Some(at(&headers[0])));
     assert_eq!(view.finalized(None).unwrap().unwrap().hash(), headers[0].hash());
@@ -92,18 +92,18 @@ fn heads_apart_survive_reopen_and_finality_below_the_committed_head() {
     drop((view, store));
 
     let reopened = chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default());
-    assert_eq!((reopened.head(), reopened.finalized_head()), (committed, Some(at(&headers[0]))));
+    assert_eq!((reopened.head(), reopened.read_view().head()), (committed, Some(at(&headers[0]))));
     assert_eq!(reopened.tree.read().len(), limits::UNFINALIZED_BLOCKS - 1);
     assert_eq!(
         sp_blockchain::HeaderBackend::info(&*reopened).best_hash,
         headers.last().unwrap().hash()
     );
     tests::finalize(&reopened, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
-    assert_eq!((reopened.head(), reopened.finalized_head()), (committed, Some(at(&headers[1]))));
+    assert_eq!((reopened.head(), reopened.read_view().head()), (committed, Some(at(&headers[1]))));
     tests::finalize(&reopened, &[&headers[2], &headers[3]], chain.justify(&headers[3]), Vec::new())
         .unwrap();
     let last = Some(at(&headers[3]));
-    assert_eq!((reopened.head(), reopened.finalized_head()), (last, last));
+    assert_eq!((reopened.head(), reopened.read_view().head()), (last, last));
 }
 
 /// A block whose parent is a committed block from the finalized head up to below the committed
@@ -140,7 +140,7 @@ fn a_block_branching_below_the_committed_head_is_refused() {
 
     tests::finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
     assert_eq!(
-        (store.head(), store.finalized_head()),
+        (store.head(), store.read_view().head()),
         (Some(at(&headers[2])), Some(at(&headers[1])))
     );
     let (displaced, beside) = chain.child(&store, &headers[0], (b"branch", vec![2]), &[]);
@@ -206,7 +206,7 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
     assert_eq!(displaced.displaced_leaves, [(fork.number, fork.hash())]);
     tests::finalize(&store, &[&headers[2]], chain.justify(&headers[2]), Vec::new()).unwrap();
     assert!(!sp_blockchain::Backend::leaves(&*store).unwrap().contains(&fork.hash()));
-    assert_eq!(store.finalized_head(), Some(at(&headers[2])));
+    assert_eq!(store.read_view().head(), Some(at(&headers[2])));
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn a_committed_forced_change_requires_grandpas_persisted_successor() {
             chain.open(directory.path(), None),
             core::slice::from_ref(&signal),
         );
-        let heads = (store.head(), store.finalized_head());
+        let heads = (store.head(), store.read_view().head());
         let voters = vec![(key.clone(), weight)];
         let record = crate::finality::record::grandpa(id, voters, vec![(0, median)]);
         store
@@ -255,11 +255,11 @@ fn a_committed_forced_change_requires_grandpas_persisted_successor() {
                 reason.downcast_ref::<StoreError>(),
                 Some(StoreError::AuthoritySetMismatch { block }) if *block == headers[1].number
             ));
-            assert_eq!((store.head(), store.finalized_head()), heads);
+            assert_eq!((store.head(), store.read_view().head()), heads);
         } else {
             result.unwrap();
             assert!(store.ended().is_none());
-            assert_eq!(store.finalized_head(), Some(at(&headers[2])));
+            assert_eq!(store.read_view().head(), Some(at(&headers[2])));
             assert_eq!(store.authority_set().set_id(), 1);
             assert_eq!(store.set_changes().unwrap(), [(0, median)]);
         }
@@ -321,7 +321,7 @@ fn a_committed_hard_fork_keeps_the_changes_above_it() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = forked_past_the_bound(&chain, directory.path(), 2, &[]);
     let first = &chain.headers[0];
-    assert_eq!(store.finalized_head(), Some(at(first)));
+    assert_eq!(store.read_view().head(), Some(at(first)));
     let authorities =
         vec![(sp_consensus_grandpa::AuthorityId::from(sp_core::Pair::public(&chain.key)), 1)];
     let key = crate::finality::record::GRANDPA_AUTHORITY_SET;
@@ -356,7 +356,7 @@ fn a_committed_hard_fork_keeps_the_changes_above_it() {
         let _import_guard = store.import_lock().write();
         store.cross().unwrap();
     }
-    assert_eq!(store.finalized_head(), Some(at(&headers[2])));
+    assert_eq!(store.read_view().head(), Some(at(&headers[2])));
     let bytes = store.get_aux(key).unwrap().unwrap();
     let crossed = Record::read(&bytes).unwrap();
     assert_eq!((crossed.set_id, &crossed.current_authorities), (1, &authorities));
@@ -409,7 +409,7 @@ fn a_committed_hard_fork_signal_parents_the_changes_above_it() {
         let _import_guard = store.import_lock().write();
         store.cross().unwrap();
     }
-    assert_eq!(store.finalized_head(), Some(at(&headers[1])));
+    assert_eq!(store.read_view().head(), Some(at(&headers[1])));
     let crossed = Record::read(&store.get_aux(key).unwrap().unwrap()).unwrap();
     let mut fork_signal =
         signal(&authorities, &headers[1], vec![signal(&authorities, &headers[3], Vec::new())]);
@@ -442,7 +442,7 @@ fn held_branches_past_the_bound_in_count_commit_nothing() {
         branches.push(branch);
     }
     assert_eq!(store.tree.read().len(), 2 * length);
-    assert_eq!((store.head(), store.finalized_head()), (first, first));
+    assert_eq!((store.head(), store.read_view().head()), (first, first));
 
     let other = &branches[1];
     let (tip, route) = other[1..].split_last().unwrap();
@@ -460,7 +460,7 @@ fn held_branches_past_the_bound_in_count_commit_nothing() {
         .unwrap();
     operation.mark_head(tip.hash()).unwrap();
     sc_client_api::backend::Backend::commit_operation(&*store, operation).unwrap();
-    assert_eq!((store.head(), store.finalized_head()), (Some(at(tip)), Some(at(tip))));
+    assert_eq!((store.head(), store.read_view().head()), (Some(at(tip)), Some(at(tip))));
     let (header, changes) =
         chain.child(&store, tip, (b"other", Vec::from(tip.number.to_le_bytes())), &[]);
     tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
@@ -491,7 +491,7 @@ fn a_stall_past_blocks_pruning_keeps_the_finalized_body() {
     }
     tests::settle(&store).unwrap();
     assert_eq!(store.head().map(|(number, _)| number), Some(2 * chain.blocks_per_file - 1));
-    assert_eq!(store.finalized_head(), Some(at(&headers[1])));
+    assert_eq!(store.read_view().head(), Some(at(&headers[1])));
     let finalized = headers[1].hash();
     assert_eq!(sp_blockchain::Backend::body(&*store, finalized).unwrap(), Some(Vec::new()));
     let _ = store.prune().unwrap();
@@ -558,14 +558,14 @@ fn a_reopen_declaring_a_fork_above_the_finalized_head_crosses_it() {
         Some(crate::pruning::Pruning::default()),
         crate::sync::testing::observed,
     );
-    assert_eq!(reopened.finalized_head(), Some(at(first)));
+    assert_eq!(reopened.read_view().head(), Some(at(first)));
     assert_eq!(reopened.crossing().unwrap(), Some(ControlFlow::Continue((1, headers[2].number))));
     {
         let _import_guard = reopened.import_lock().write();
         reopened.cross().unwrap();
     }
     let crossed = Some(at(&headers[2]));
-    assert_eq!((reopened.head(), reopened.finalized_head()), (crossed, crossed));
+    assert_eq!((reopened.head(), reopened.read_view().head()), (crossed, crossed));
 }
 
 /// A reopen narrowing state pruning while the committed head stands above GRANDPA's keeps the

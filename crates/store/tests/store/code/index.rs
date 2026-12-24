@@ -702,8 +702,8 @@ fn derived_changes_survive_reopen() {
                     entries: BTreeSet::from([first.clone()]),
                     blocks: 27..=31,
                 };
-                let history = store.history(&head, &[requested], None).unwrap();
-                let point = store.require_point(&head, &first, 27);
+                let history = store.read_view().history(&head, &[requested], None).unwrap();
+                let point = store.read_view().require_point(&head, &first, 27);
                 let (exact, _) = history.point_row(
                     &first,
                     27,
@@ -1051,20 +1051,16 @@ fn index_sources_survive_pruning() {
             "{window:?}: Later keeps its own state at the window floor"
         );
         let history = store
+            .read_view()
             .code_history(
                 finalized.last().unwrap(),
                 headers[1].number..=headers[3].number,
-                sp_core::traits::CallContext::Onchain,
                 Some(&crate::budget()),
             )
             .unwrap();
         let mut selected = Vec::new();
-        for shukuzo_store::code::Run { states, selection } in shukuzo_store::code::prepare(
-            history.sources(),
-            sp_core::traits::CallContext::Onchain,
-            &mut history.charge().unwrap(),
-        )
-        .unwrap()
+        for shukuzo_store::code::Run { states, selection } in
+            shukuzo_store::code::prepare(history.sources(), &mut history.charge().unwrap()).unwrap()
         {
             if let Some(selection) = &selection {
                 let _ = selection.code().metadata().unwrap();
@@ -1743,6 +1739,7 @@ fn index_sources_in_interval_proof() {
     // reached; a history capture serves the kept file rather than refusing it.
     let head = store.finalized(None).unwrap().unwrap();
     let history = store
+        .read_view()
         .history(
             &head,
             &[shukuzo_store::import::Requested {
@@ -1752,17 +1749,7 @@ fn index_sources_in_interval_proof() {
             None,
         )
         .unwrap();
-    let mut sources = Vec::new();
-    let _ = history
-        .files(&index(), 30..=30, |kind, blocks| {
-            sources.push((kind.clone(), blocks));
-            Ok(())
-        })
-        .unwrap();
-    assert!(
-        sources.contains(&(Storage::Snapshot(indexed(Occurrence::Keys)), 30..=30)),
-        "the index's own snapshot answers at 30: {sources:?}"
-    );
+    history.require(&BTreeSet::from([index()]), 30..=30, None).unwrap();
 }
 
 #[test]
@@ -1808,6 +1795,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         let head = store.finalized(None).unwrap().unwrap();
         let history = Arc::new(
             store
+                .read_view()
                 .history(
                     &head,
                     &[shukuzo_store::import::Requested {

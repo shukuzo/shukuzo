@@ -388,7 +388,7 @@ fn global_files_preserve_their_rows() {
     assert_eq!(tests::native(&output).1, file::Range::Changes(last..=u32::MAX));
     assert!(read(output).iter().any(|row| row.0 == b"e" && row.1 == u32::MAX));
     head(&producer, u32::MAX, &snapshot);
-    let revision = producer.revision();
+    let revision = producer.read_view().revision();
     let write = producer.core().db.begin_write().unwrap();
     for number in [0_u32, 2, 3, 4] {
         let header = shukuzo_core::block::Header {

@@ -88,7 +88,7 @@ pub(crate) fn store(
 ) -> Result<(Arc<Store>, Rooted), Box<dyn core::error::Error + Send + Sync>> {
     let (chain, genesis) = service::chain(
         config,
-        shukuzo_store::chain::input::Input::parse(document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document).unwrap(),
         Some(&config.data_path.join("executor")),
         Some(command.blocks_per_file),
         None,

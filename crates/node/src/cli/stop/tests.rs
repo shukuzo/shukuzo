@@ -320,6 +320,7 @@ fn hold_capture(
     finalized: &shukuzo_store::finality::Finalized,
 ) -> std::sync::mpsc::SyncSender<()> {
     let capture = store
+        .read_view()
         .history(
             finalized,
             &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
@@ -413,6 +414,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         let (directory, store, finalized) = crate::tests::closing_store();
         shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
         let capture = store
+            .read_view()
             .history(
                 &finalized,
                 &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],

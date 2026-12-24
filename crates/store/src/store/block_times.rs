@@ -191,7 +191,7 @@ impl Clock {
             let table = current.read.open_table(crate::runtime::DURATIONS)?;
             let mut low = from;
             let mut code = None;
-            let selections = declared::selections(&selected, 0..=crate::code::state(head).0)?;
+            let selections = declared::selections(&selected, 0..=crate::code::state(head))?;
             for selection in selections {
                 let (state, held) = selection?;
                 if let Some(code) = code

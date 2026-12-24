@@ -555,7 +555,7 @@ mod tests {
             headers.push(header);
         }
         let (committed, _) = store.head().unwrap();
-        let (finalized, _) = store.finalized_head().unwrap();
+        let (finalized, _) = store.read_view().head().unwrap();
         assert!(committed >= 2 * finalized, "{committed} {finalized}");
         assert_miss(&store, Scope::Canonical, Lookup::Incomplete);
     }

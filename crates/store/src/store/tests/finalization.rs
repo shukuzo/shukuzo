@@ -585,7 +585,7 @@ fn later_finality_links_are_refused_without_writes() {
         )
         .unwrap();
     }
-    let before = (snapshot(&store), store.info(), store.revision(), store.appended());
+    let before = (snapshot(&store), store.info(), store.read_view().revision(), store.appended());
     let published = store.core.published.load_full();
     let aux = vec![(b"route".to_vec(), Some(b"complete".to_vec()))];
     assert_eq!(sc_client_api::backend::AuxStore::get_aux(&*store, b"route").unwrap(), None);
@@ -606,7 +606,10 @@ fn later_finality_links_are_refused_without_writes() {
                 first.hash(), third.hash()
             )
     ));
-    assert_eq!((snapshot(&store), store.info(), store.revision(), store.appended()), before);
+    assert_eq!(
+        (snapshot(&store), store.info(), store.read_view().revision(), store.appended()),
+        before
+    );
     assert!(Arc::ptr_eq(&store.core.published.load_full(), &published));
     assert_eq!(sc_client_api::backend::AuxStore::get_aux(&*store, b"route").unwrap(), None);
     crate::store::backend::tests::finalize(

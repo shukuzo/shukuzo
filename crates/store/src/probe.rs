@@ -4,9 +4,6 @@
 /// A point of this crate that the tests observe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Site {
-    /// A point read that selected a file source, after it released the publication and before it
-    /// reads the file.
-    Detached,
     /// A pin that holds its lease and has not yet taken writing.
     PinLeased,
     /// A prune about to publish.

@@ -102,7 +102,7 @@ impl Recipe {
                 }
                 let (_, loaded) = crate::storage::load_outers(
                     client,
-                    code::state(at).0,
+                    code::state(at),
                     &trees,
                     &entry.definitions,
                     "declarations",
@@ -384,7 +384,7 @@ fn compile_body(
     let operation = if read.is_some() { "calls" } else { "declarations" };
     let (_, loaded) = crate::storage::load_outers(
         client,
-        code::state(block).0,
+        code::state(block),
         &trees,
         &envelope.definitions,
         operation,

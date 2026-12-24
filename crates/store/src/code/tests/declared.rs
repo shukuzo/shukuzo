@@ -15,9 +15,14 @@ use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::declaration::{Address, Compiler, Tree};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
-use crate::code::declared::{self, Declaration, Runtime};
+use crate::code::declared::{self, Declaration, References, Runtime};
 use crate::code::tests::{self, Input};
 use crate::{Store, StoreError};
+
+/// The references of a tree that names the outer call.
+fn call() -> References {
+    References::required(&[&Tree::OuterCall], &[])
+}
 
 /// A row of the declaration history as the database holds it.
 pub(crate) type Row = ((u8, String, String, u32), Vec<u8>);
@@ -430,13 +435,16 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             }
             declared::Definition::Extension(wire) => {
                 assert_eq!(kind, declared::Kind::Extension);
+                let extensions = |blocks, charge: &mut Charge| {
+                    view.declaration_runs(declared::Kind::Extension, "", "", &blocks, charge)
+                };
                 assert_eq!(
-                    view.extensions(&core::ops::RangeInclusive::new(1, 0), &mut charge).unwrap(),
+                    extensions(core::ops::RangeInclusive::new(1, 0), &mut charge).unwrap(),
                     []
                 );
-                assert_eq!(view.extensions(&(8..=8), &mut charge).unwrap(), bound);
-                assert_eq!(view.extensions(&(8..=9), &mut charge).unwrap(), bound);
-                assert_eq!(view.extensions(&(9..=9), &mut charge).unwrap()[0].0, 8);
+                assert_eq!(extensions(8..=8, &mut charge).unwrap(), bound);
+                assert_eq!(extensions(8..=9, &mut charge).unwrap(), bound);
+                assert_eq!(extensions(9..=9, &mut charge).unwrap()[0].0, 8);
                 assert_eq!(wire.root.components[2], Tree::OuterCall);
                 assert_eq!(wire.root.versions, [(0, Vec::new())]);
             }
@@ -456,11 +464,11 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
                 &mut Charge::default(),
             )
             .unwrap();
-            let (_, outers) = view.outers_at(state, &[&Tree::OuterCall], &[], &mut charge).unwrap();
+            let (_, outers) = view.outers(state, call(), &mut charge).unwrap();
             assert_eq!(outers[0].as_ref().unwrap(), &expected_stored);
             assert!(outers[1].is_none());
         }
-        let (_, outers) = view.outers_at(8, &[&Tree::OuterCall], &[], &mut charge).unwrap();
+        let (_, outers) = view.outers(8, call(), &mut charge).unwrap();
         let binding = shukuzo_core::decode::program::declared::Binding {
             tree: &Tree::OuterCall,
             definitions: &[],
@@ -1038,7 +1046,10 @@ fn a_failed_classification_cannot_certify_a_unique_event_source() {
         outcomes.events.as_ref().unwrap_err().to_string(),
         "Generated.Unknown: metadata type 4294967295 does not exist"
     );
-    assert_eq!(outcomes.signer(), Some(outcomes.accounts[0]));
+    assert_eq!(
+        outcomes.address,
+        Ok(Address::One { path: "address.Id".into(), id: outcomes.accounts[0] })
+    );
 }
 
 #[test]
@@ -1115,7 +1126,6 @@ fn each_structural_rule_keeps_all_its_matches() {
     assert_eq!(events[0].name, "Records");
     assert_eq!(events[0].prefix, prefix("Physical", "Records"));
     assert_eq!(one.accounts.len(), 1);
-    assert_eq!(one.signer(), Some(one.accounts[0]));
     let expected = Address::One { path: "address.Id".into(), id: one.accounts[0] };
     assert_eq!(one.address.unwrap(), expected);
 
@@ -1138,7 +1148,6 @@ fn each_structural_rule_keeps_all_its_matches() {
     }
     let duplicate = admitted(registry.clone()).unwrap();
     assert_eq!(duplicate.accounts, [one.accounts[0], registry.types.types.len() as u32 - 1]);
-    assert_eq!(duplicate.signer(), Some(one.accounts[0]));
     assert_eq!(duplicate.address.unwrap(), expected);
 
     let params = &mut registry.types.types[registry.extrinsic.ty.id as usize].ty.type_params;
@@ -1165,10 +1174,8 @@ fn each_structural_rule_keeps_all_its_matches() {
 fn an_address_holds_only_its_declared_accounts() {
     let none = admitted(registry::<AccountId20>()).unwrap();
     assert_eq!(none.accounts, Vec::<u32>::new());
-    assert_eq!(none.signer(), None);
     assert_eq!(none.address.unwrap(), Address::None);
     let several = admitted(registry::<Double>()).unwrap();
-    assert_eq!(several.signer(), None);
     assert_eq!(
         several.address,
         Ok(Address::Several(vec!["address.Id".into(), "address.Raw".into()]))
@@ -1179,7 +1186,6 @@ fn an_address_holds_only_its_declared_accounts() {
     broken.types.types.push(copy);
     let twin = admitted(broken.clone()).unwrap();
     assert_eq!(twin.accounts.len(), 2);
-    assert_eq!(twin.signer(), None);
     assert_eq!(twin.address, several.address);
     broken.types.types[0].id = 99;
     let reason = admitted(broken).unwrap_err().to_string();
@@ -1340,7 +1346,7 @@ fn selected_methods_constants_and_errors_keep_their_complete_declarations() {
     assert_eq!(method.root.docs, ["Result"]);
     assert_eq!(function.root.0, method.root);
     assert_eq!(function.root.1, [37; 32]);
-    let (_, outers) = view.outers_at(0, &[&Tree::OuterCall], &[], &mut Charge::default()).unwrap();
+    let (_, outers) = view.outers(0, call(), &mut Charge::default()).unwrap();
     assert!(outers[0].is_some());
     let constant = read(declared::Kind::Constant, "Demo", "Limit");
     let declared::Definition::Constant(value) = constant.as_ref() else { panic!("constant") };
@@ -1420,16 +1426,19 @@ fn admission_keeps_ambiguous_names_as_unread() {
     assert_eq!(
         store
             .read_view()
-            .outers_at(0, &[&wire.root.fields[0].1], &wire.definitions, &mut Charge::default())
+            .outers(
+                0,
+                References::required(&[&wire.root.fields[0].1], &wire.definitions),
+                &mut Charge::default(),
+            )
             .unwrap()
             .1,
         [None, None]
     );
     assert!(matches!(
-        store.read_view().outers_at(
+        store.read_view().outers(
             0,
-            &[&entry.root.value],
-            &entry.definitions,
+            References::required(&[&entry.root.value], &entry.definitions),
             &mut Charge::default(),
         ),
         Err(StoreError::UnreadDeclaration(cause)) if cause.as_ref() == reason.as_ref()
@@ -1507,7 +1516,10 @@ fn unread_metadata_keeps_the_recorded_cause() {
         tests::coded(input, |number| usize::from(number >= 4), &[], |_| None, 8, None, 1024);
     let budget = Arc::new(Budget::try_new(4 * size_of::<(u32, declared::Held)>()).unwrap());
     let mut charge = budget.charge(0).unwrap();
-    let rows = store.read_view().extensions(&(6..=6), &mut charge).unwrap();
+    let rows = store
+        .read_view()
+        .declaration_runs(declared::Kind::Extension, "", "", &(6..=6), &mut charge)
+        .unwrap();
     assert_eq!(rows, [(4, declared::Held::Untyped(Some(hash)))]);
     selected_metadata(&store, 4).unwrap();
     assert!(
@@ -1573,11 +1585,12 @@ fn listing_separates_execution_from_post_state_at_an_upgrade() {
     let initial = revision(&store);
     for (block, starts) in [(3, [0, 0]), (4, [0, 4]), (5, [4, 4])] {
         assert_eq!(view.declaration_key(block).unwrap(), (initial, starts.map(Some)));
-        let names = view.declared_names(declared::Kind::Storage, block..=block).unwrap();
+        let names =
+            view.names(declared::Kind::Storage, block..=block, &mut Charge::default()).unwrap();
         assert!(names["Generated"].contains("Kept"));
         assert_eq!(names["Generated"].contains("Removed"), block < 4);
     }
-    let history = view.declared_names(declared::Kind::Storage, 0..=5).unwrap();
+    let history = view.names(declared::Kind::Storage, 0..=5, &mut Charge::default()).unwrap();
     assert!(history["Generated"].contains("Removed"));
     assert_eq!(rows(&store), before);
     assert_eq!(revision(&store), initial);

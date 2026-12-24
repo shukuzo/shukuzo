@@ -113,14 +113,6 @@ impl fmt::Debug for Input {
 }
 
 impl Input {
-    /// Parses a chain spec from memory.
-    pub fn parse(document: &[u8]) -> Result<Self, StoreError> {
-        Ok(Self {
-            spec: serde_json::from_slice(document)?,
-            hash: crate::code::history::hash(document),
-        })
-    }
-
     /// Hashes the file as it is read into the JSON decoder's buffer.
     pub fn read<R: Read>(reader: R) -> Result<Self, StoreError> {
         let mut digest =

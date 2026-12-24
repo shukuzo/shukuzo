@@ -231,7 +231,10 @@ async fn block_columns_are_lazy() {
     }
     let prepared = tests::prepared(&store, store.authority_set().head().unwrap());
     for (block, code) in [(0, &old), (1, &invalid)] {
-        let source = prepared.source(block).unwrap().1.unwrap();
+        let source = prepared
+            .sources()
+            .find_map(|(states, source)| states.contains(&block).then_some(source?))
+            .unwrap();
         assert_eq!(source.stored_hash(), BlakeTwo256::hash(code));
     }
     let (old_hash, invalid_hash) = (headers[0].hash(), headers[1].hash());
@@ -1073,7 +1076,10 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
                 assert_eq!(rows.num_rows(), blocks.len());
                 for (row, &block) in blocks.iter().enumerate() {
                     let number = u32::try_from(block).unwrap();
-                    let source = prepared.source(number).unwrap().1.unwrap();
+                    let source = prepared
+                        .sources()
+                        .find_map(|(states, source)| states.contains(&number).then_some(source?))
+                        .unwrap();
                     assert_eq!(source.stored_hash(), stored(block));
                     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(row), number);
                     assert_eq!(

@@ -28,7 +28,7 @@ fn opened(
 ) -> (Arc<shukuzo_store::Store>, crate::service::Service) {
     let (chain, storage) = crate::service::chain(
         config,
-        shukuzo_store::chain::input::Input::parse(document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document).unwrap(),
         None,
         None,
         None,

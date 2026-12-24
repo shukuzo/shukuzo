@@ -495,7 +495,6 @@ fn replayed_files_across_a_range_boundary_survive_reopen() {
         let read = |number: u32| {
             let (row, _) = point::tests::exact(
                 store.core(),
-                &store.chain().genesis_hash(),
                 &entry,
                 &key,
                 number,
@@ -503,10 +502,15 @@ fn replayed_files_across_a_range_boundary_survive_reopen() {
                 point::Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
             );
-            row.unwrap().map(|row| {
-                let value = crate::file::storage(row.payload()).unwrap();
-                (row.block, value.map(|value| value.bytes.to_vec()))
-            })
+            row.unwrap()
+                .map(|row| {
+                    let value = crate::file::storage(row.payload()).unwrap();
+                    (row.block, value.map(|value| value.bytes.to_vec()))
+                })
+                .or_else(|| {
+                    point::tests::deleted(store.core(), &entry, &key, 1..=number)
+                        .map(|block| (block, None))
+                })
         };
         assert_eq!(read(1), Some((1, Some(value.clone()))), "range 0's own Keys");
         assert_eq!(read(32), Some((1, Some(value))), "the next range keeps the write");

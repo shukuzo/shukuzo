@@ -445,12 +445,8 @@ impl Request {
         blocks_per_file: Option<NonZeroU32>,
         stored: Option<&Persisted>,
     ) -> Result<(Self, sp_storage::Storage), StoreError> {
-        let (request, state) = Self::try_from_input(
-            input::Input::parse(document)?,
-            executor,
-            blocks_per_file,
-            stored,
-        )?;
+        let (request, state) =
+            Self::try_from_input(input::Input::read(document)?, executor, blocks_per_file, stored)?;
         Ok((request, state.into_storage()))
     }
 

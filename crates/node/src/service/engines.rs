@@ -481,9 +481,7 @@ fn aura_verifier(client: &Arc<Client>) -> Arc<dyn Verifier<Block>> {
             let client = Arc::clone(client);
             move |parent, ()| {
                 let slot_duration = client.state_at(parent).map(|state| {
-                    state
-                        .execution_code(sp_core::traits::CallContext::Offchain)
-                        .and_then(|selected| selected.code().aura_slot_duration())
+                    state.execution_code().and_then(|selected| selected.code().aura_slot_duration())
                 });
                 async move {
                     let duration = slot_duration?

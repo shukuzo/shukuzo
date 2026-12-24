@@ -26,6 +26,7 @@ async fn reader_preserves_logical_lease() {
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let head = store.authority_set().head().unwrap().clone();
     let captured = store
+        .read_view()
         .history(
             &head,
             &[shukuzo_store::import::Requested {
@@ -35,23 +36,15 @@ async fn reader_preserves_logical_lease() {
             None,
         )
         .unwrap();
-    let mut files = Vec::new();
-    let _ = captured
-        .files(&entry, 4093..=4093, |kind, blocks| {
-            files.push((kind.clone(), blocks));
-            Ok(())
-        })
-        .unwrap();
-    files.retain(|(kind, blocks)| {
-        matches!(kind, file::Storage::Snapshot(_)) && *blocks.start() == 4093
-    });
-    assert_eq!(files.len(), 1);
     let schema = shukuzo_store::schema::raw("key", "value");
     let block = schema.index_of("block").unwrap();
     let source = history::HistoryTable {
         inputs: vec![history::Input {
             typed: None,
-            read: history::Read::Range { kind: files.remove(0).0, blocks: 4093..=4093 },
+            read: history::Read::Range {
+                kind: file::Storage::Snapshot(entry.clone()),
+                blocks: 4093..=4093,
+            },
         }],
         schema: Arc::clone(&schema),
         selection: None,

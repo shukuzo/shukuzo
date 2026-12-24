@@ -513,7 +513,7 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
     config.network.sync_mode = sc_network::config::SyncMode::Full;
     let (chain, genesis) = service::chain(
         &config,
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
         None,
         NonZeroU32::new(32),
         None,

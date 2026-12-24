@@ -8,13 +8,14 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
 
 use crate::file::{self, Kind, Record};
 use crate::finality::{self, Finalized};
 pub use crate::pin::testing::Reader;
-use crate::store::{Catalogue, Committed, Core, Published, Store};
+use crate::store::{Catalogue, Committed, Core, Hold, Published, Store};
 use crate::{StoreError, availability, close, code, import, pin, runtime};
 
 /// A call's capture of the store, as `Store::capture` takes it.
@@ -158,6 +159,20 @@ impl Store {
         self.runtimes.code(&code::history::hash(blob).0, || Ok(blob))
     }
 
+    /// Captures the headers and bodies of `blocks` for one read.
+    pub fn blocks(
+        self: &Arc<Self>,
+        head: &Finalized,
+        blocks: RangeInclusive<u32>,
+        query: Option<&Arc<Budget>>,
+    ) -> Result<import::Blocks, StoreError> {
+        let lease = Hold::Read(self.core.lease(*blocks.start()));
+        let mut captured =
+            import::blocks::capture_view(&self.read_view(), head, blocks, lease, query)?;
+        captured.prepare_bodies()?;
+        Ok(captured)
+    }
+
     /// Selects the runtime at this kept header, even after the store advances.
     pub fn code_at(
         &self,
@@ -169,14 +184,11 @@ impl Store {
             CallContext::Onchain if header.number > 0 => (header.number - 1, header.parent_hash),
             CallContext::Onchain | CallContext::Offchain => (header.number, head.hash()),
         };
-        let capture = code::capture(self, head, at.0..=at.0, context, None)?.check(self)?;
-        let Some((_, Some(source))) = capture.source(at.0) else {
+        let capture = code::capture(self, head, at.0..=at.0, None)?.check(self)?;
+        let Some((_, Some(source))) = capture.sources().next() else {
             return Err(StoreError::MissingCode { block: at.0 });
         };
-        source
-            .prepare(context)?
-            .filter(|selection| selection.at() == at)
-            .ok_or(StoreError::MissingCode { block: at.0 })
+        source.prepare()?.ok_or(StoreError::MissingCode { block: at.0 })
     }
 
     /// Verifies decoded fragments and folds them for a state import.
@@ -202,7 +214,7 @@ impl Store {
             .expect("the temporary file takes the input bytes");
         let file = file::File::import(&mut &*bytes).expect("the claimed bytes decode as a file");
         let budget = Arc::new(
-            shukuzo_core::memory::Budget::try_new(bytes.len() + 4 * file::READ_BYTES)
+            Budget::try_new(bytes.len() + 4 * file::READ_BYTES)
                 .expect("the input fits the resource limit"),
         );
         let mut charge = budget.charge(0).expect("a zero charge fits the budget");
@@ -307,7 +319,11 @@ impl Store {
             self.core.published.load_full()
         };
         let mut names = BTreeSet::from([Entry::Extrinsics]);
-        filed(&published.file_catalogue(crate::store::FileAccess::Physical), &blocks, &mut names)?;
+        filed(
+            published.file_catalogue(crate::store::FileAccess::Physical).candidates(),
+            &blocks,
+            &mut names,
+        )?;
         written(&published, &blocks, &mut names)?;
         let origin = close::start_at(
             &published.read,
@@ -403,16 +419,16 @@ impl Store {
 /// Adds each storage entry a file visible through the end of `blocks` keeps, and each index of
 /// keys in its logical spelling.
 fn filed(
-    catalogue: &crate::store::FileCatalogue<'_>,
+    catalogue: &Catalogue,
     blocks: &RangeInclusive<u32>,
     names: &mut BTreeSet<Entry>,
 ) -> Result<(), StoreError> {
-    for kind in catalogue.candidates().kinds() {
+    for kind in catalogue.kinds() {
         let Kind::Storage(file::Storage::Snapshot(entry) | file::Storage::Changes(entry)) = kind
         else {
             break;
         };
-        if catalogue.first_visible(kind, ..=*blocks.end()).is_none() {
+        if catalogue.nearest(kind, ..=*blocks.end(), import::Direction::Forward).is_none() {
             continue;
         }
         let Entry::Index(_) = entry else {

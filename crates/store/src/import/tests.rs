@@ -8,8 +8,26 @@ use crate::file::{Kind, Storage};
 use crate::{ErrorKind, Store, StoreError};
 
 pub(crate) mod kept;
-mod native_batches;
 pub(crate) mod points;
+
+impl crate::import::Changes {
+    /// The latest native version of `key` at or before `block` in this captured file, read
+    /// within the reader workspace the caller reserves.
+    pub(crate) fn point(
+        &self,
+        key: &[u8],
+        block: u32,
+        allowance: usize,
+    ) -> Result<Option<crate::file::Row>, StoreError> {
+        let mut pages = self.pin.raw(allowance)?;
+        let mut decoding = crate::file::raw::paged::Decoding::default();
+        let Some(row) = allowance.checked_sub(pages.row_required()?) else {
+            return Err(StoreError::InsufficientMemory);
+        };
+        let Some(selected) = pages.select(&mut decoding, key, block)? else { return Ok(None) };
+        Ok(Some(pages.row(&mut decoding, key, &selected, row)?))
+    }
+}
 
 /// A runtime's dummy call enum: one pallet's calls at index 0.
 #[derive(TypeInfo)]

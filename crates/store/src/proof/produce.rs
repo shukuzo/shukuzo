@@ -308,7 +308,7 @@ fn index_sources(
     reader::visit(&current.read, &span, *span.end(), |interval, runtime| {
         let Runtime::Read(code) = runtime else { return Err(StoreError::RecordMismatch) };
         let blocks = (*interval.start()).max(*span.start())..=(*interval.end()).min(*span.end());
-        let state = crate::code::state(*blocks.start()).0;
+        let state = crate::code::state(*blocks.start());
         let mut declared_point =
             reader::Point::recorded(&table, &prepared, state, &code, charge.split(0))?;
         let mut scratch = charge.split(0);

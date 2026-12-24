@@ -126,7 +126,7 @@ fn declarations(
     let mut runs = Vec::new();
     reader::visit(read, &(parent..=number), number, |range, runtime| {
         let schema = if let declared::Runtime::Read(hash) = runtime {
-            let state = code::state(*range.start()).0;
+            let state = code::state(*range.start());
             let mut point =
                 reader::Point::recorded(&table, &prepared, state, &hash, Charge::default())?;
             index::schemas(&mut point, Some(&selected), charge)?.remove(entry)

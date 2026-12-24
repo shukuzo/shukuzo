@@ -188,7 +188,7 @@ fn prepare(document: &[u8], image: Option<&Path>) -> Prepared {
 fn open(mut prepared: Prepared, document: &[u8]) -> Opened {
     let (chain, storage) = service::chain(
         &prepared.config,
-        shukuzo_store::chain::input::Input::parse(document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document).unwrap(),
         Some(&prepared.config.data_path.join("executor")),
         core::num::NonZeroU32::new(64),
         None,

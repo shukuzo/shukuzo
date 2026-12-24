@@ -244,7 +244,6 @@ async fn a_list_of_accounts_does_not_declare_one_signer() {
             outcomes.address,
             Ok(shukuzo_core::schema::declaration::Address::Several(vec!["address[]".into()]))
         );
-        assert_eq!(outcomes.signer(), None);
         let (_directory, mut session) =
             open(shukuzo_test_support::runtime::metadata_code(1, 1, original), None, 1).await;
         let rows =
@@ -290,7 +289,6 @@ async fn only_signed_account_requires_one_declared_account_in_the_address() {
         let meta = shukuzo_store::runtime::Metadata::try_new(&original.encode()).unwrap();
         let outcomes = meta.resolution().as_ref().unwrap();
         assert_eq!(outcomes.address, Ok(expected.clone()));
-        assert_eq!(outcomes.signer(), None);
         let (_directory, mut session) =
             open(shukuzo_test_support::runtime::metadata_code(1, 1, original), None, 1).await;
         let sql = if matches!(expected, shukuzo_core::schema::declaration::Address::Several(_)) {
@@ -1496,10 +1494,10 @@ async fn signer_and_event_reads_see_a_backfilled_block_under_their_own_head() {
     );
 
     let initial = receiver.head();
-    let revision = receiver.revision();
+    let revision = receiver.read_view().revision();
     let during = head.session(None).unwrap().unwrap();
     let stream = during.stream(sql, Vec::new()).await.unwrap();
-    assert_eq!(receiver.revision(), revision);
+    assert_eq!(receiver.read_view().revision(), revision);
     let _ = shukuzo_store::close::testing::copy_test(
         &sender,
         &receiver,
@@ -1509,7 +1507,7 @@ async fn signer_and_event_reads_see_a_backfilled_block_under_their_own_head() {
     )
     .unwrap();
     assert_eq!(receiver.head(), initial);
-    assert!(receiver.revision() > revision);
+    assert!(receiver.read_view().revision() > revision);
     // Each worker request opens a fresh view capped at the statement's head without pinning the
     // earlier publication, so the newly backfilled block is visible while head stays at `initial`.
     let batches: Vec<_> = stream.try_collect().await.unwrap();

@@ -189,7 +189,6 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
                 for _ in 0..2 {
                     let (row, reads) = crate::import::history::point::tests::exact(
                         receiver.core(),
-                        &receiver.chain().genesis_hash(),
                         &entry,
                         key,
                         block,
@@ -243,7 +242,6 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
 
         let (refused, reads) = crate::import::history::point::tests::exact(
             receiver.core(),
-            &receiver.chain().genesis_hash(),
             &entry,
             &keys[0],
             4,
@@ -312,7 +310,6 @@ fn accepted_overlapping_changes_select_latest_native_point_once() {
 
     let (row, reads) = crate::import::history::point::tests::exact(
         receiver.core(),
-        &receiver.chain().genesis_hash(),
         &entry,
         &key,
         4,
@@ -383,7 +380,6 @@ fn overlapping_locations_select_the_exact_predecessor() {
     );
     let (row, reads) = crate::import::history::point::tests::exact(
         receiver.core(),
-        &receiver.chain().genesis_hash(),
         &entry,
         &key,
         10,
@@ -442,7 +438,6 @@ fn ranged_reads_are_admitted_and_counted() {
         let observed = Arc::clone(&admitted);
         let (row, reads) = crate::import::history::point::tests::exact(
             receiver.core(),
-            &receiver.chain().genesis_hash(),
             &entry,
             key,
             4,
@@ -532,111 +527,6 @@ fn repair_excludes_an_open_of_the_replaced_inode() {
             file
         }));
     }
-}
-
-/// A per-call point read releases the publication it loaded once its selected file borrows the
-/// record from a catalogue clone. Paused there while two later publications install, the first
-/// removing that record, the read holds no publication, so only the current one lives, and the
-/// clone alone keeps the removed record; the call's return releases the clone and its root.
-enum Read {
-    Paused,
-    Completed(Box<Result<Option<crate::file::Row>, crate::StoreError>>),
-}
-
-#[test]
-fn a_detached_catalogue_lives_only_for_its_call() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let key = [0x10; 32];
-    let entry = Entry::Main(Entry::of(&key).into_owned());
-    let kind = Kind::Storage(Storage::Snapshot(entry.clone()));
-    let rows =
-        [crate::file::raw::storage(&key, 0, Some(StorageBytes::inline(&[1; 8])), WORK).unwrap()];
-    let _ = record(&store, &kind, crate::file::Range::Snapshot(0), &rows);
-    let identity = Arc::downgrade(
-        store
-            .core()
-            .published
-            .load()
-            .published
-            .catalogue
-            .get(&(kind.clone(), 0))
-            .unwrap()
-            .identity(),
-    );
-    // reason: the receiver outlives the scope's join, and both messages fit even on unwind.
-    let (sent, received) = std::sync::mpsc::sync_channel(2);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test owns the paused reader and joins it before returning"
-    )]
-    std::thread::scope(|scope| {
-        // reason: unwinding drops the sender before the scope joins the paused reader.
-        let (resume, resumed) = std::sync::mpsc::sync_channel(1);
-        let (store, entry) = (&store, &entry);
-        let reading = scope.spawn(move || {
-            let detached = sent.clone();
-            crate::probe::tests::once(crate::probe::Site::Detached, move || {
-                detached.send(Read::Paused).unwrap();
-                resumed.recv().unwrap();
-            });
-            let result = crate::import::history::point::tests::exact(
-                store.core(),
-                &store.chain().genesis_hash(),
-                entry,
-                &key,
-                0,
-                &crate::store::Hold::Work(store.core().lease(0)),
-                crate::import::history::point::Provenance::Applied,
-                &mut shukuzo_core::memory::Charge::default(),
-            )
-            .0;
-            sent.send(Read::Completed(Box::new(result))).unwrap();
-        });
-        match received
-            .recv_timeout(core::time::Duration::from_secs(10))
-            .expect("reader pauses or reports its result")
-        {
-            Read::Paused => {}
-            Read::Completed(result) => {
-                drop(result.unwrap());
-                panic!("reader completed without detaching its catalogue");
-            }
-        }
-        for removed in [true, false] {
-            let _files = store.core().files.write();
-            let write = store.core().db.begin_write().unwrap();
-            let mut published = store.core().facts();
-            if removed {
-                published.remove(&(kind.clone(), 0));
-            }
-            {
-                let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
-                files.retain(|_, _| false).unwrap();
-                for (key, kept) in published.catalogue.iter() {
-                    let _ = files.insert(key, kept.record()).unwrap();
-                }
-            }
-            store.commit_flushed(write, published).unwrap();
-        }
-        assert_eq!(
-            store.core().publications.load(core::sync::atomic::Ordering::Relaxed),
-            1,
-            "the paused read holds no publication"
-        );
-        assert!(identity.upgrade().is_some(), "the catalogue clone keeps the removed record");
-        resume.send(()).unwrap();
-        match received
-            .recv_timeout(core::time::Duration::from_secs(10))
-            .expect("resumed reader reports its result")
-        {
-            Read::Paused => panic!("reader paused twice"),
-            Read::Completed(result) => assert!(result.unwrap().is_some()),
-        }
-        reading.join().unwrap();
-    });
-    assert!(identity.upgrade().is_none(), "the call's return released the clone");
 }
 
 /// A range merge replaces a key-order cursor's segment between its pages; the next page reads
@@ -757,7 +647,6 @@ fn point_reads_below_the_finalized_head_stay_at_their_block() {
     let read = |at: u32| {
         let (row, _) = crate::import::history::point::tests::exact(
             store.core(),
-            &store.chain().genesis_hash(),
             &entry,
             &key,
             at,

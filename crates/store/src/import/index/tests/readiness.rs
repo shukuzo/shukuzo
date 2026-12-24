@@ -650,7 +650,7 @@ fn all_rows(index: &crate::import::Index) -> usize {
 fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), Some(35), true);
-    let before = store.revision();
+    let before = store.read_view().revision();
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let error = lookup(&store, &index, Occurrence::Events, &budget).unwrap_err();
     assert!(
@@ -658,7 +658,7 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
         "{error}"
     );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    assert_eq!(store.revision(), before);
+    assert_eq!(store.read_view().revision(), before);
     let signers = lookup(&store, &index, Occurrence::Signers, &budget).unwrap();
     assert_eq!(prepare::tests::collect(&signers, &[], 0, &mut tests::admission()).unwrap(), []);
 }
@@ -694,7 +694,7 @@ fn missing_interval_refuses_lookup() {
     );
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let (files, revision, held) =
-        (listing(directory.path()), store.revision(), index_files(&store, &index));
+        (listing(directory.path()), store.read_view().revision(), index_files(&store, &index));
     for occurrence in [Occurrence::Events, Occurrence::Signers] {
         let error = lookup(&store, &index, occurrence, &budget).unwrap_err();
         assert!(
@@ -704,7 +704,7 @@ fn missing_interval_refuses_lookup() {
         assert_eq!(error.kind(), crate::ErrorKind::Unavailable);
     }
     assert_eq!(listing(directory.path()), files);
-    assert_eq!(store.revision(), revision);
+    assert_eq!(store.read_view().revision(), revision);
     assert_eq!(index_files(&store, &index), held);
 }
 
@@ -754,10 +754,10 @@ fn a_gap_refuses_its_block_and_keeps_the_next_interval() {
             11
         );
     };
-    let (files, revision) = (listing(directory.path()), store.revision());
+    let (files, revision) = (listing(directory.path()), store.read_view().revision());
     refused(&store);
     assert_eq!(listing(directory.path()), files);
-    assert_eq!(store.revision(), revision);
+    assert_eq!(store.read_view().revision(), revision);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
     assert_eq!(ready_chunks(&store, &index), [(2, 19), (21, 31)]);
@@ -777,7 +777,7 @@ fn open_lookup_uses_committed_rows() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
     let head = store.finalized(None).unwrap().unwrap();
-    let waiting = store.revision();
+    let waiting = store.read_view().revision();
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let error = store
         .read_view()
@@ -792,7 +792,7 @@ fn open_lookup_uses_committed_rows() {
         .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Unavailable, "{error}");
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    assert_eq!(store.revision(), waiting);
+    assert_eq!(store.read_view().revision(), waiting);
     let publication = store.core().published.load_full();
     let held = publication.read.open_table(crate::import::index::OCCURRENCES).unwrap();
     assert!(held.get(31).unwrap().is_none());
@@ -982,7 +982,7 @@ fn reopen_before_drain_keeps_occurrences() {
 fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
-    let before = store.revision();
+    let before = store.read_view().revision();
     let decline = Arc::new(AtomicBool::new(false));
     let declined = Arc::clone(&decline);
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -1013,7 +1013,7 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     assert_eq!(cause.to_string(), "lookup memory refused");
     assert!(attempts.load(Ordering::Relaxed) > 1);
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    assert_eq!(store.revision(), before);
+    assert_eq!(store.read_view().revision(), before);
     assert_eq!(budget.remaining(), admitted);
 
     decline.store(false, Ordering::Relaxed);
@@ -1028,7 +1028,7 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     assert_eq!(blocks, [33, 34]);
     drop(cursor);
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    assert_eq!(store.revision(), before);
+    assert_eq!(store.read_view().revision(), before);
     drop((charge, pinned));
     assert_eq!(budget.remaining(), budget.limit());
 }

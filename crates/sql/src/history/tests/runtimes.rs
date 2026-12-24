@@ -437,14 +437,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     for pass in 0..2 {
         let before = shukuzo_test_utils::allocations::thread().unwrap();
         let captured = Arc::new(
-            store
-                .code_history(
-                    &head,
-                    0..=head.header().number,
-                    sp_core::traits::CallContext::Offchain,
-                    Some(&budget),
-                )
-                .unwrap(),
+            store.read_view().code_history(&head, 0..=head.header().number, Some(&budget)).unwrap(),
         );
         let mut charge = captured.charge().unwrap();
         let runs = shukuzo_store::code::declared::executed_codes(
@@ -621,10 +614,6 @@ async fn functions_read_prepared_code_by_hash() {
         assert_eq!(versions.value(index), *number);
     }
     assert_eq!(column("metadata").as_binary::<i32>().value(0), legacy);
-    assert_eq!(
-        prepared.serialized_metadata().unwrap().get(),
-        format!(r#""0x{}""#, hex::encode(legacy))
-    );
 }
 
 pub(crate) fn legacy_code(spec: u32) -> Vec<u8> {

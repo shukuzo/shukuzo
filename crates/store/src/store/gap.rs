@@ -1289,7 +1289,7 @@ mod tests {
                 )
                 .unwrap();
             store.commit_operation(operation).unwrap();
-            let revision = store.revision();
+            let revision = store.read_view().revision();
             let mut ancestry = store.ancestry(floor).unwrap();
             ancestry
                 .push(
@@ -1309,7 +1309,7 @@ mod tests {
             ancestry.prune(first - 1);
             assert_eq!(ancestry.lowest(), &headers[lowest]);
             assert!(ancestry.next(floor).is_ok(), "a lower floor cannot undo completion");
-            assert_eq!(store.revision(), revision);
+            assert_eq!(store.read_view().revision(), revision);
             assert_eq!(store.lowest_block().unwrap(), Some(headers[5].clone()));
             assert_eq!(ancestry.record().unwrap(), headers[lowest]);
             assert_eq!(store.lowest_block().unwrap(), Some(headers[lowest].clone()));
@@ -1325,7 +1325,11 @@ mod tests {
                 );
             }
             if lowest == 5 {
-                assert_eq!(store.revision(), revision, "an obsolete range records nothing");
+                assert_eq!(
+                    store.read_view().revision(),
+                    revision,
+                    "an obsolete range records nothing"
+                );
             }
         }
     }

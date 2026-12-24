@@ -277,7 +277,7 @@ fn missing_body_rows_refuse_closing_without_recording() {
     write.commit().unwrap();
     store.core().install(store.core().opened(store.core().facts()).unwrap());
     let before = finalization::snapshot(&store);
-    let revision = store.revision();
+    let revision = store.read_view().revision();
     let published = store.core().published.load_full();
     let files = published
         .published
@@ -311,7 +311,7 @@ fn missing_body_rows_refuse_closing_without_recording() {
         "{error:?}"
     );
     assert_eq!(finalization::snapshot(&store), before);
-    assert_eq!(store.revision(), revision);
+    assert_eq!(store.read_view().revision(), revision);
     assert!(Arc::ptr_eq(&store.core().published.load_full(), &published));
     assert!(files.iter().all(|file| store.core().shared.directory.join(file.name()).is_file()));
     let write = store.core().db.begin_write().unwrap();

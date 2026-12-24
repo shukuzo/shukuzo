@@ -23,9 +23,7 @@ fn runs(
     let view = store.read_view();
     let start = view.starting_state().unwrap();
     let head = at.header().number;
-    let captured = view
-        .code_history(at, start..=head, sp_core::traits::CallContext::Offchain, charge.budget())
-        .unwrap();
+    let captured = view.code_history(at, start..=head, charge.budget()).unwrap();
     code::declared::executed_codes(&view, &captured, &(start + 1..=head), charge).unwrap()
 }
 
@@ -61,7 +59,8 @@ fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> 
         let mut specifications = UInt32Builder::with_capacity(count);
         let mut names = StringBuilder::with_capacity(count, 0);
         for run in &held {
-            let version = store.runtime_version(&run.hash).unwrap();
+            let version =
+                shukuzo_store::runtime::record(&store.read_view(), &run.hash, None).unwrap().0;
             specifications.append_value(version.spec_version);
             names.append_value(version.spec_name.as_ref());
         }

@@ -40,7 +40,6 @@ use shukuzo_wasm_form::{FormFile, PeerWeight};
 use shukuzo_workers::shared_page::{ChainEventUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_keystore::KeystorePtr;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::BlockId;
@@ -1242,7 +1241,7 @@ fn handle_state_code(
 ) -> Result<StateCodeReply, WireError> {
     let trie = open_state(store, &op.block)?;
     let root = *trie.root();
-    let selected = trie.execution_code(CallContext::Offchain).map_err(map_code_error)?;
+    let selected = trie.execution_code().map_err(map_code_error)?;
     let code = selected.code();
     let code_hash = code.hash();
     charge.grow(code.version().encoded_size()).map_err(map_memory_error)?;
@@ -1850,7 +1849,7 @@ mod tests {
             config.network.sync_mode = sc_network::config::SyncMode::Full;
             let (chain, genesis) = service::chain(
                 &config,
-                shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+                shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
                 Some(&config.data_path.join("executor")),
                 core::num::NonZeroU32::new(32),
                 None,

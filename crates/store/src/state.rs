@@ -15,7 +15,6 @@ use hash_db::Prefix;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{DefaultError, StorageKey, StorageValue, TrieBackend, TrieBackendBuilder};
 use sp_storage::{ChildInfo, StateVersion};
@@ -667,29 +666,23 @@ impl BlockTrie {
         self.flat().merkle()
     }
 
-    /// The version of the selected runtime, including any chain substitute.
-    pub fn runtime_version(&self) -> Result<sp_version::RuntimeVersion, StoreError> {
-        let flat = self.flat();
-        code::version(&flat.chain, &flat.runtimes, flat)
-    }
-
     /// The state and extrinsics-root versions of the next block, with configured substitutes.
     pub fn execution_version(&self) -> Result<(StateVersion, StateVersion), StoreError> {
-        let selected = self.code(CallContext::Onchain)?;
+        let selected = self.code()?;
         let version = selected.code().version();
         Ok((version.state_version(), version.extrinsics_root_state_version()))
     }
 
     /// The selected runtime admitted by the SDK under this state's execution settings.
-    pub fn execution_code(&self, context: CallContext) -> Result<Selection, StoreError> {
+    pub fn execution_code(&self) -> Result<Selection, StoreError> {
         let flat = self.flat();
-        code::execution_code(&flat.chain, &flat.runtimes, flat, context)
+        code::execution_code(&flat.chain, &flat.runtimes, flat)
     }
 
-    /// The runtime code selected for this state and call context.
-    pub fn code(&self, context: CallContext) -> Result<Selection, StoreError> {
+    /// The runtime code selected for this state.
+    pub fn code(&self) -> Result<Selection, StoreError> {
         let flat = self.flat();
-        code::select(&flat.chain, &flat.runtimes, flat, context)
+        code::select(&flat.chain, &flat.runtimes, flat)
     }
 
     /// Prepares the code `identity` that a child's `changes` write over this state.
@@ -711,7 +704,7 @@ impl BlockTrie {
     /// Whether this parent state supplies a producing runtime proved to lack the Ethereum API.
     pub(crate) fn before_ethereum(&self) -> bool {
         let flat = self.flat();
-        code::original(&flat.runtimes, flat).is_ok_and(|((number, _), code)| {
+        code::original(&flat.runtimes, flat).is_ok_and(|(number, code)| {
             code::before_ethereum(&flat.chain, &flat.runtimes, number, code)
         })
     }

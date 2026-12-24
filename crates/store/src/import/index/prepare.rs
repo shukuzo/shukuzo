@@ -933,7 +933,7 @@ fn index_definition(
         return Err(StoreError::MissingMetadata { block });
     }
     let table = published.read.open_table(declared::DECLARATIONS)?;
-    let state = code::state(*range.start()).0;
+    let state = code::state(*range.start());
     let rows = declared::reader::read(
         &table,
         declared::Kind::Index,
@@ -969,7 +969,7 @@ pub(crate) fn lookup_items(
         unreachable!("an index row declares a domain");
     };
     let table = published.read.open_table(declared::DECLARATIONS)?;
-    let state = code::state(*range.start()).0;
+    let state = code::state(*range.start());
     let mut scratch = charge.split(0);
     let source_rows = declared::reader::read(
         &table,
@@ -1038,7 +1038,7 @@ pub(crate) fn lookup_declarations(
 ) -> Result<LookupDeclarations, StoreError> {
     let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
     let table = published.read.open_table(declared::DECLARATIONS)?;
-    let (state, _) = code::state(block);
+    let state = code::state(block);
     let Some((run_state, declared::Runtime::Read(hash))) =
         declared::selections(&table, 0..=state)?.next_back().transpose()?
     else {
@@ -1127,7 +1127,7 @@ fn check_sources(
             let declared::Runtime::Read(hash) = runtime else {
                 return Err(StoreError::MissingMetadata { block: *part.start() });
             };
-            with_point(published, code::state(*part.start()).0, &hash, scratch, |point, _| {
+            with_point(published, code::state(*part.start()), &hash, scratch, |point, _| {
                 point.event_source().map(|_| ())
             })
             .map_err(|cause| cause.index_sources(&part))?;
@@ -1207,7 +1207,7 @@ fn lookup_typed(
     let table = published.read.open_table(declared::DECLARATIONS)?;
     let member = format!("{path}");
     let parent_start = if occurrence == Occurrence::Keys && start > 0 { start - 1 } else { start };
-    let states = code::state(parent_start).0..=code::state(end).0;
+    let states = code::state(parent_start)..=code::state(end);
     let index_rows =
         declared::reader::read(&table, declared::Kind::Index, "", &member, &states, &mut scratch)?;
     if occurrence == Occurrence::Keys
@@ -1316,11 +1316,11 @@ pub(crate) fn encoding_run(
         declared::Kind::Index,
         "",
         &format!("{path}"),
-        &(0..=code::state(head_num).0),
+        &(0..=code::state(head_num)),
         &mut scratch,
     )?;
     let bounds = 0..=head_num;
-    let at = rows.partition_point(|(state, _)| *state <= code::state(block).0).checked_sub(1);
+    let at = rows.partition_point(|(state, _)| *state <= code::state(block)).checked_sub(1);
     let Some(at) = at else { return Ok(block..=block) };
     let Some(current_span) = span_in(&rows, at, &bounds) else { return Ok(block..=block) };
     if !matches!(rows.get(at), Some((_, declared::Held::Typed { declared: Some(_), retained: _ })))
@@ -1383,7 +1383,7 @@ fn require_lookup_input(
         let declared::Runtime::Read(hash) = runtime else {
             return Err(StoreError::MissingMetadata { block });
         };
-        if !with_point(published, code::state(block).0, &hash, &mut charge, |point, working| {
+        if !with_point(published, code::state(block), &hash, &mut charge, |point, working| {
             Ok(point.signer(working)?.is_some())
         })? {
             return Err(crate::import::index::extract::at_input(

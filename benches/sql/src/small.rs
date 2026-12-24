@@ -94,7 +94,7 @@ impl DeclaredStorage {
             .ss58_format()
             .and_then(|format| shukuzo_core::ss58::Format::bind(u16::from(format)));
         let view = store.read_view();
-        let state = shukuzo_store::code::state(block).0;
+        let state = shukuzo_store::code::state(block);
         let rows =
             view.declarations(declared::Kind::Storage, pallet, name, state, &mut charge).unwrap();
         let Some((_, Held::Typed { declared: Some((definition, _)), retained: _ })) = rows.last()
@@ -106,8 +106,13 @@ impl DeclaredStorage {
             panic!("expected storage entry for {pallet}.{name}");
         };
         let mut compile = |name: &str, tree| {
-            let (_, outers) =
-                view.outers_at(state, &[tree], &storage.definitions, &mut charge).unwrap();
+            let (_, outers) = view
+                .outers(
+                    state,
+                    declared::References::required(&[tree], &storage.definitions),
+                    &mut charge,
+                )
+                .unwrap();
             let binding = Binding {
                 tree,
                 definitions: &storage.definitions,

@@ -807,7 +807,10 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
         !store.have_state_at(headers[1].hash(), 1),
         "execution before its recorded starting state is not kept"
     );
-    assert_eq!(store.require_point(&head, &code, 1).unwrap_err().kind(), ErrorKind::Unavailable);
+    assert_eq!(
+        store.read_view().require_point(&head, &code, 1).unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
     let number = 4;
     {
         let state =
@@ -816,13 +819,18 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
             keys.iter().map(|key| (key.clone(), state.storage(key).unwrap())).collect();
         for (key, expected) in &expected {
             let entry = Entry::Main(Entry::of(key).into_owned());
-            let (row, _) = store.require_point(&head, &entry, number).unwrap().row(
-                key,
-                Provenance::Applied,
-                &mut shukuzo_core::memory::Charge::default(),
-            );
-            let value = row
-                .unwrap()
+            let (rows, _) = store
+                .read_view()
+                .point_pairs(
+                    &head,
+                    &entry,
+                    &[(Some(key), number)],
+                    Provenance::Applied,
+                    &mut shukuzo_core::memory::Charge::default(),
+                )
+                .unwrap();
+            let value = rows[0]
+                .as_ref()
                 .map(|row| crate::file::storage(row.payload()).unwrap().unwrap().bytes.to_vec());
             assert_eq!(&value, expected, "block {number}");
         }
@@ -860,7 +868,7 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
     assert_eq!(first, *states.as_ref().unwrap().start());
     let missing_block = crate::availability::unkept_in(states.as_slice(), &(3..=3)).unwrap();
     assert_eq!(missing_block, 3);
-    let error = store.require_point(&head, &code, missing_block).err().unwrap();
+    let error = store.read_view().require_point(&head, &code, missing_block).err().unwrap();
     assert!(matches!(error, StoreError::MissingHistory { block: 3 }), "{error:?}");
     drop(published);
 }
@@ -993,10 +1001,16 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
                 b"never written".as_slice(),
             ] {
                 let entry = Entry::Main(Entry::of(key).into_owned());
-                let sources = store.require_point(&finalized, &entry, number);
+                let rows = store.read_view().point_pairs(
+                    &finalized,
+                    &entry,
+                    &[(Some(key), number)],
+                    Provenance::Applied,
+                    &mut shukuzo_core::memory::Charge::default(),
+                );
                 if !expected {
                     assert!(
-                        matches!(sources, Err(ref error) if error.kind() == ErrorKind::Unavailable),
+                        matches!(rows, Err(ref error) if error.kind() == ErrorKind::Unavailable),
                         "{parameters:?}: block {number}, key {key:?}"
                     );
                     continue;
@@ -1007,12 +1021,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
                     sdk.as_ref() == oracle.get(key),
                     "{parameters:?}: block {number}, key {key:?}"
                 );
-                let (row, _) = sources.unwrap().row(
-                    key,
-                    Provenance::Applied,
-                    &mut shukuzo_core::memory::Charge::default(),
-                );
-                let actual = row.unwrap().map(|row| {
+                let actual = rows.unwrap().0.remove(0).map(|row| {
                     crate::file::storage(row.payload()).unwrap().unwrap().bytes.to_vec()
                 });
                 assert!(actual == sdk, "{parameters:?}: block {number}, key {key:?}");

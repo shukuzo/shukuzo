@@ -296,42 +296,22 @@ fn check(
             }
         }
     }
-    let mut reader = Vec::new();
-    for rows in rows.chunks(513) {
-        reader.push(
-            shukuzo_store::import::batch(
-                &Entry::Extrinsics,
-                &crate::code::versions(&Entry::Extrinsics, rows).unwrap(),
-                shukuzo_store::import::Keys::Suffix,
-                shukuzo_store::import::Empty::Include,
-            )
-            .unwrap(),
-        );
-    }
     let mut actual = BTreeMap::<u32, BTreeMap<u32, Vec<u8>>>::new();
-    for batch in reader {
-        assert_eq!(batch.schema().field(3).data_type(), &DataType::Binary);
-        let indices = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
-        let blocks = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
-        let hashed = batch.column(2).as_boolean();
-        for row in 0..batch.num_rows() {
-            let number = blocks.value(row);
-            let values = actual.entry(number).or_default();
-            if indices.is_null(row) {
-                assert!(!hashed.value(row));
-                assert!(batch.column(3).is_null(row));
+    for row in &rows {
+        let values = actual.entry(row.block).or_default();
+        let position = headers.iter().position(|header| header.number == row.block).unwrap();
+        let threshold = bodies[position].0.state_value_threshold();
+        for extrinsic in shukuzo_store::file::extrinsics(row.key(), row.payload()).unwrap() {
+            let shukuzo_store::file::Extrinsic { ordinal, hashed, encoded } = extrinsic.unwrap();
+            let Some(ordinal) = ordinal else {
+                assert!(!hashed);
                 continue;
-            }
-            let position = headers.iter().position(|header| header.number == number).unwrap();
-            let encoded = batch.column(3).as_binary::<i32>().value(row).to_vec();
+            };
             assert_eq!(
-                hashed.value(row),
-                bodies[position]
-                    .0
-                    .state_value_threshold()
-                    .is_some_and(|threshold| encoded.len() >= threshold as usize)
+                hashed,
+                threshold.is_some_and(|threshold| encoded.len() >= threshold as usize)
             );
-            assert!(values.insert(indices.value(row), encoded).is_none());
+            assert!(values.insert(ordinal, encoded.to_vec()).is_none());
         }
     }
     for (header, (version, body)) in headers.iter().zip(bodies) {

@@ -7,9 +7,7 @@ use shukuzo_core::block::Block;
 use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
-use shukuzo_core::schema::declaration::Tree;
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
 
 use crate::finality::{self, Finalized};
@@ -147,30 +145,14 @@ impl ReadView {
         Ok(Some(header))
     }
 
-    /// Captures block sources.
-    pub fn blocks(
-        &self,
-        head: &Finalized,
-        blocks: RangeInclusive<u32>,
-        query: Option<&Arc<Budget>>,
-    ) -> Result<import::Blocks, StoreError> {
-        availability::requested(&blocks, head)?;
-        let lease = Hold::Read(self.store.core.lease(*blocks.start()));
-        let mut captured = import::blocks::capture_view(self, head, blocks, lease, query)?;
-        captured.prepare_bodies()?;
-        captured.head(self.published.blocks()?, &self.published)?;
-        Ok(captured)
-    }
-
     /// Captures the code identities and byte locations from this publication.
     pub fn code_history(
         &self,
         head: &Finalized,
         states: RangeInclusive<u32>,
-        context: CallContext,
         budget: Option<&Arc<Budget>>,
     ) -> Result<crate::code::Capture, StoreError> {
-        crate::code::capture(&self.store, head, states, context, budget)?.check_in(
+        crate::code::capture(&self.store, head, states, budget)?.check_in(
             &self.store,
             &self.published,
             crate::code::Headers::Captured,
@@ -193,7 +175,7 @@ impl ReadView {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
         let mut selections = crate::code::declared::selections(&table, 0..=block)?;
         let post = selections.next_back().transpose()?.map(|(state, _)| state);
-        let execution = if post.is_some_and(|state| state > crate::code::state(block).0) {
+        let execution = if post.is_some_and(|state| state > crate::code::state(block)) {
             selections.next_back().transpose()?.map(|(state, _)| state)
         } else {
             post
@@ -258,20 +240,8 @@ impl ReadView {
         charge: &mut Charge,
     ) -> Result<crate::code::declared::Resolved, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        let (state, _) = crate::code::state(block);
+        let state = crate::code::state(block);
         crate::code::declared::reader::storage_at(&table, state, name, charge)
-    }
-
-    /// Resolves only the outer declarations reachable from `trees` at source state `state`,
-    /// together with the source-state interval over which they hold unchanged.
-    pub fn outers_at(
-        &self,
-        state: u32,
-        trees: &[&Tree],
-        definitions: &[Tree],
-        charge: &mut Charge,
-    ) -> Result<(RangeInclusive<u32>, [Outer; 2]), StoreError> {
-        self.outers(state, crate::code::declared::References::required(trees, definitions), charge)
     }
 
     /// Resolves reachable outer declarations and the interval where they stay unchanged.
@@ -328,16 +298,6 @@ impl ReadView {
         Ok(changes)
     }
 
-    /// The extension runs typing `blocks`, starting with the one in force at the first block.
-    /// Each run is keyed by its source state. Keep `charge` with the returned rows.
-    pub fn extensions(
-        &self,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut Charge,
-    ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
-        self.declaration_runs(crate::code::declared::Kind::Extension, "", "", blocks, charge)
-    }
-
     /// The declarations typing execution of `blocks`, keyed by source state.
     /// Keep `charge` with the returned rows.
     pub fn declaration_runs(
@@ -362,16 +322,8 @@ impl ReadView {
         )
     }
 
-    /// Every name of `kind` declared in `states`, grouped by pallet.
-    pub fn declared_names(
-        &self,
-        kind: crate::code::declared::Kind,
-        states: RangeInclusive<u32>,
-    ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
-        self.names(kind, states, &mut Charge::default())
-    }
-
-    /// Names held by a reader's account while it builds its catalogue.
+    /// Every name of `kind` declared in `states`, grouped by pallet, held by a reader's account
+    /// while it builds its catalogue.
     pub fn names(
         &self,
         kind: crate::code::declared::Kind,
@@ -475,7 +427,6 @@ impl ReadView {
                 origin,
                 entry,
                 &blocks,
-                availability::Provenance::Applied,
             ) {
                 let part = part?;
                 if part.blocks.contains(&first) {
@@ -567,14 +518,24 @@ impl ReadView {
         )
     }
 
-    /// A point's availability and sources in this publication.
+    /// Refuses a point read of `entry` at `block` where this publication keeps no state at `block`
+    /// through the finalized `head`: at a kept block an entry holding no value is absent.
     pub fn require_point(
         &self,
         head: &Finalized,
         entry: &Entry,
         block: u32,
-    ) -> Result<availability::Sources, StoreError> {
-        availability::sources_in(&self.store, entry, block, head, &self.published)
+    ) -> Result<(), StoreError> {
+        let chain = self.store.chain();
+        let facts = &self.published.published;
+        let blocks = block..=block;
+        let states = facts.states(head.header().number);
+        let origin = self.published.history_start(chain.blocks_per_file())?;
+        let first =
+            availability::selection::held(chain, facts, states.as_slice(), origin, entry, &blocks)
+                .next()
+                .transpose()?;
+        availability::selection::require(first, &blocks)
     }
 
     /// The finalized block number of `hash` through this publication's head, or `None` when
@@ -634,7 +595,7 @@ impl ReadView {
                 return Err(StoreError::InvalidPrefix);
             }
             if checked.insert(block) {
-                let _ = self.require_point(head, entry, block)?;
+                self.require_point(head, entry, block)?;
             }
         }
         drop(checked);
@@ -668,7 +629,7 @@ impl ReadView {
         provenance: availability::Provenance,
         admit: Charge,
     ) -> Result<import::Rows<crate::file::Row>, StoreError> {
-        let _ = self.require_point(head, &entry, block)?;
+        self.require_point(head, &entry, block)?;
         import::history::point::as_of_rows(
             Arc::clone(&self.store.core),
             Arc::clone(&self.published),
@@ -696,11 +657,11 @@ impl ReadView {
         if self.first_history_point()? > number {
             return Ok(HeadRuntime { code: None, declaration_key });
         }
-        let (parent, context) = crate::code::state(number);
-        let captured = self.code_history(head, parent..=parent, context, None)?;
+        let parent = crate::code::state(number);
+        let captured = self.code_history(head, parent..=parent, None)?;
         let source = captured.sources().next().and_then(|(_, source)| source);
         let code = match source {
-            Some(source) => source.prepare(context)?,
+            Some(source) => source.prepare()?,
             None => None,
         };
         let code = code.map(|selection| H256(selection.code().hash()));

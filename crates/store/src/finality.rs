@@ -1546,11 +1546,6 @@ impl<'bytes> WarpSyncProof<'bytes> {
         Ok(Compact::<u32>::decode(&mut bytes)?.0)
     }
 
-    /// Whether the SDK verified the tagged encoding of this proof.
-    pub fn tagged(&self) -> bool {
-        matches!(self.form, Form::Tagged)
-    }
-
     pub(crate) fn form(&self) -> Form {
         self.form
     }

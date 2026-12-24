@@ -135,7 +135,7 @@ pub(crate) fn build(fixture: Fixture<'_>) -> Serving {
     let document = serde_json::to_vec(&document).unwrap();
     let executor = runtime::executor();
     let (chain, storage) = Request::try_from_input(
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
         &executor,
         Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
         None,

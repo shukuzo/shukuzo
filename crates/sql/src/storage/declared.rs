@@ -64,7 +64,7 @@ impl Rows<Held> {
     }
 
     pub(crate) fn through(kind: Kind, head: u32) -> u32 {
-        if Self::post_state(kind) { head } else { code::state(head).0 }
+        if Self::post_state(kind) { head } else { code::state(head) }
     }
 
     /// First block executed under the code selected at this state.

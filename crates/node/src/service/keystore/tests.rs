@@ -325,7 +325,7 @@ async fn development_roles_install_only_announced_keys_even_with_a_password() {
     );
     let (chain, storage) = crate::service::chain(
         &config,
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
         None,
         None,
         None,

@@ -445,7 +445,6 @@ fn captures(
         store,
         &committed_head,
         from.saturating_sub(1)..=end.saturating_sub(1),
-        sp_core::traits::CallContext::Onchain,
         None,
     )?;
     Ok(Captured { published: captured, revisions, execution_pending })
@@ -509,11 +508,7 @@ fn typed_schemas(
 ) -> Result<changes::Indices, StoreError> {
     let execution_capture = execution_pending.check(store)?;
     let mut code = execution_capture.charge()?;
-    let execution_code = crate::code::prepare(
-        execution_capture.sources(),
-        sp_core::traits::CallContext::Onchain,
-        &mut code,
-    )?;
+    let execution_code = crate::code::prepare(execution_capture.sources(), &mut code)?;
     drop(execution_capture);
     // reason: the prepared runtimes serve only the typing, and drop with it.
     changes::prepared(

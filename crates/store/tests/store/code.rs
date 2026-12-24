@@ -4,7 +4,9 @@ use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, AsArray as _, RecordBatch};
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, RecordBatch, UInt32Array,
+};
 use arrow::datatypes::{DataType, Field, Fields};
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::{Compact, Encode, Output};
@@ -17,7 +19,7 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration;
 use shukuzo_store::chain::Request;
-use shukuzo_store::code::declared::{self, Definition, Held};
+use shukuzo_store::code::declared::{self, Definition, Held, References};
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
@@ -735,64 +737,73 @@ fn write_file(
     bytes
 }
 
+fn native_pages(
+    changes: &shukuzo_store::import::Changes,
+) -> Result<Vec<Vec<shukuzo_store::file::Row>>, StoreError> {
+    let budget = crate::budget();
+    let _workspace = budget.charge(changes.read_bytes()?)?;
+    let mut rows = changes.scan_keys(changes.range(), None, budget.limit())?;
+    let mut output = Vec::new();
+    while let Some(required) = rows.required()? {
+        let _page = budget.charge(required)?;
+        output.push(rows.read(required)?.unwrap());
+    }
+    Ok(output)
+}
+
 fn native_rows(
     changes: &shukuzo_store::import::Changes,
 ) -> Result<Vec<shukuzo_store::file::Row>, StoreError> {
-    let budget = crate::budget();
-    let _workspace = budget.charge(changes.read_bytes()?)?;
-    let mut rows = changes.scan_keys(changes.range(), None, budget.limit())?;
-    let mut output = Vec::new();
-    let mut charge = budget.charge(0)?;
-    while let Some(required) = rows.required()? {
-        charge.grow(required)?;
-        output.extend(rows.read(required)?.unwrap());
-    }
-    Ok(output)
+    Ok(native_pages(changes)?.into_iter().flatten().collect())
 }
 
-fn raw_batches(changes: &shukuzo_store::import::Changes) -> Result<Vec<RecordBatch>, StoreError> {
-    let entry = match changes.kind() {
-        Storage::Snapshot(entry) | Storage::Changes(entry) => entry,
+/// The rows as Arrow columns, a storage key without its entry prefix and a body one row per
+/// extrinsic.
+fn batch(entry: &Entry, rows: &[shukuzo_store::file::Row]) -> Result<RecordBatch, StoreError> {
+    let (mut blocks, mut hashed, mut values) = (Vec::new(), Vec::new(), Vec::new());
+    let first: (&str, ArrayRef) = if *entry == Entry::Extrinsics {
+        let mut indexes = Vec::new();
+        for row in rows {
+            for extrinsic in shukuzo_store::file::extrinsics(row.key(), row.payload())? {
+                let extrinsic = extrinsic?;
+                indexes.push(extrinsic.ordinal);
+                blocks.push(row.block);
+                hashed.push(Some(extrinsic.hashed));
+                values.push(extrinsic.ordinal.map(|_| extrinsic.encoded));
+            }
+        }
+        ("index", Arc::new(UInt32Array::from(indexes)))
+    } else {
+        let prefix = if let Entry::Main(key) = entry { key.bytes() } else { &[] };
+        for row in rows {
+            let value = shukuzo_store::file::storage(row.payload())?;
+            blocks.push(row.block);
+            hashed.push(value.map(|value| value.hashed));
+            values.push(value.map(|value| value.bytes));
+        }
+        let suffixes = rows.iter().map(|row| row.key().strip_prefix(prefix).unwrap());
+        ("suffix", Arc::new(BinaryArray::from_iter_values(suffixes)))
     };
-    let budget = crate::budget();
-    let _workspace = budget.charge(changes.read_bytes()?)?;
-    let mut rows = changes.scan_keys(changes.range(), None, budget.limit())?;
-    let mut output = Vec::new();
-    let mut charge = budget.charge(0)?;
-    while let Some(required) = rows.required()? {
-        let _page = budget.charge(required)?;
-        let rows = rows.read(required)?.unwrap();
-        let rows = versions(entry, &rows)?;
-        charge.grow(shukuzo_store::import::batch_bytes(entry, &rows)?)?;
-        output.push(shukuzo_store::import::batch(
-            entry,
-            &rows,
-            shukuzo_store::import::Keys::Complete,
-            shukuzo_store::import::Empty::Include,
-        )?);
-    }
-    Ok(output)
-}
-
-/// The versions of `entry` that `rows` hold.
-pub(crate) fn versions<'row>(
-    entry: &Entry,
-    rows: &'row [shukuzo_store::file::Row],
-) -> Result<Vec<shukuzo_store::file::Version<'row>>, StoreError> {
-    rows.iter()
-        .map(|row| if *entry == Entry::Extrinsics { row.body_version() } else { row.version() })
-        .collect()
+    let columns: [(&str, ArrayRef); 3] = [
+        ("block", Arc::new(UInt32Array::from(blocks))),
+        ("hashed", Arc::new(BooleanArray::from(hashed))),
+        ("value", Arc::new(BinaryArray::from(values))),
+    ];
+    Ok(RecordBatch::try_from_iter_with_nullable(
+        core::iter::once(first)
+            .chain(columns)
+            .map(|(name, column)| (name, column, name != "block")),
+    )?)
 }
 
 fn declaration(
     store: &Arc<Store>,
     block: u32,
 ) -> Result<Option<shukuzo_store::runtime::Metadata>, StoreError> {
-    let (_, context) = code::state(block);
     let Some(head) = store.finalized(Some(&sp_runtime::generic::BlockId::Number(block)))? else {
         return Ok(None);
     };
-    match store.code_at(&head, context) {
+    match store.code_at(&head, CallContext::Onchain) {
         Ok(selected) => Ok(Some(selected.code().metadata()?)),
         Err(error) if error.kind() == ErrorKind::Unavailable => Ok(None),
         Err(error) => Err(error),
@@ -815,7 +826,7 @@ fn storage_at(
     prefix: &[u8; 32],
     charge: &mut Charge,
 ) -> Result<Option<declared::Resolved>, StoreError> {
-    let state = code::state(block).0;
+    let state = code::state(block);
     let mut names = declared::Definitions::try_new(view, declared::Kind::Storage, state, None)?;
     while let Some(run) = names.next_run(charge)? {
         if run.states().contains(&state)
@@ -842,7 +853,8 @@ fn compile_body(
         panic!("expected extension definition")
     };
     let align_tree = |name: &str, tree: &declaration::Tree, charge: &mut Charge| {
-        let (_, outers) = view.outers_at(state, &[tree], &envelope.definitions, charge)?;
+        let (_, outers) =
+            view.outers(state, References::required(&[tree], &envelope.definitions), charge)?;
         let binding = shukuzo_core::decode::program::declared::Binding {
             tree,
             definitions: &envelope.definitions,
@@ -874,10 +886,9 @@ fn compile_body(
         call,
         extensions,
     ]);
-    let (_, loaded) = view.outers_at(
+    let (_, loaded) = view.outers(
         state,
-        &[&envelope.root.components[0], &envelope.root.components[1], &envelope.root.components[2]],
-        &envelope.definitions,
+        References::required(&envelope.root.components.each_ref(), &envelope.definitions),
         charge,
     )?;
     let outer = loaded.each_ref().map(Option::as_ref);
@@ -955,12 +966,7 @@ fn typed_rows(
     let mut charge = Charge::default();
     let view = store.read_view();
     for (block, rows) in blocks {
-        let batch = shukuzo_store::import::batch(
-            entry,
-            &versions(entry, &rows)?,
-            shukuzo_store::import::Keys::Suffix,
-            shukuzo_store::import::Empty::Include,
-        )?;
+        let batch = batch(entry, &rows)?;
         if *entry == Entry::Extrinsics {
             let found = view.declaration_runs(
                 declared::Kind::Extension,
@@ -970,7 +976,7 @@ fn typed_rows(
                 &mut charge,
             )?;
             if let Some((_, Held::Typed { declared: Some((definition, _)), .. })) = found.last() {
-                let body = compile_body(&view, code::state(block).0, definition, &mut charge)?;
+                let body = compile_body(&view, code::state(block), definition, &mut charge)?;
                 let values: Vec<_> = batch.column(3).as_binary::<i32>().iter().collect();
                 let decoded = body.decode(&values, &mut charge)?;
                 let mut columns = batch.columns()[..3].to_vec();
@@ -1059,29 +1065,21 @@ fn code_selection_pinned() {
         }
         let snapshot = store.state().unwrap();
 
-        let mut selections = Vec::new();
         let backend: sp_state_machine::InMemoryBackend<BlakeTwo256> =
             (expected.clone(), StateVersion::V1).into();
-        for context in [CallContext::Offchain, CallContext::Onchain] {
-            let selected = snapshot.code(context).unwrap();
-            assert_eq!(selected.at(), (headers[index].number, headers[index].hash()));
-            assert_eq!(selected.context(), context);
-            assert_eq!(selected.substitute(), None);
-            let upstream = BackendRuntimeCode::<_, BlakeTwo256>::new(&backend);
-            let code = upstream.runtime_code().unwrap();
-            let bytes = code.code_fetcher.fetch_runtime_code().unwrap();
-            assert_eq!(selected.code().hash(), sp_crypto_hashing::blake2_256(&bytes));
-            assert_eq!(
-                selected.code().version().spec_version,
-                if (2..=3).contains(&index) { 143 } else { 101 }
-            );
-            selections.push(selected);
-        }
-        held.push(selections);
+        let selected = snapshot.code().unwrap();
+        assert_eq!(selected.substitute(), None);
+        let upstream = BackendRuntimeCode::<_, BlakeTwo256>::new(&backend);
+        let code = upstream.runtime_code().unwrap();
+        let bytes = code.code_fetcher.fetch_runtime_code().unwrap();
+        assert_eq!(selected.code().hash(), sp_crypto_hashing::blake2_256(&bytes));
+        assert_eq!(
+            selected.code().version().spec_version,
+            if (2..=3).contains(&index) { 143 } else { 101 }
+        );
+        held.push(selected);
     }
-    for (index, selections) in held.iter().enumerate() {
-        let selected = &selections[0];
-        assert_eq!(selected.at(), (index as u32, headers[index].hash()));
+    for (index, selected) in held.iter().enumerate() {
         assert_eq!(
             selected.code().hash(),
             sp_crypto_hashing::blake2_256(&states[index][well_known_keys::CODE])
@@ -1134,7 +1132,7 @@ fn code_selection_pinned() {
         );
         let (_directory, store, headers, mut authority, document) =
             history_from_headers(&states, headers, declarations, Pruning::default(), hard_forks);
-        let mut expected = [Vec::new(), Vec::new()];
+        let mut expected = Vec::new();
         for (index, state) in states.iter().enumerate() {
             if index > 0 {
                 advance(&store, &mut authority, &headers[index], &states[index - 1], state);
@@ -1183,50 +1181,41 @@ fn code_selection_pinned() {
             let _ = written::record(&store, &store, &bytes, &proven)
                 .map(|changes| changes.unwrap())
                 .unwrap();
-            for (which, context) in
-                [CallContext::Offchain, CallContext::Onchain].into_iter().enumerate()
-            {
-                let snapshot = store.state().unwrap();
-                let selected = snapshot.code(context).unwrap();
-                // reason: a substitute replaces only its declared spec version from its first block.
-                let eligible = index > 0 && index != 2;
-                let key = well_known_keys::CODE;
-                assert_eq!(selected.substitute(), eligible.then_some(from));
-                expected[which].push((selected.code().hash(), selected.substitute()));
-                assert_eq!(
-                    selected.code().hash(),
-                    if eligible {
-                        substitute.hash()
-                    } else {
-                        sp_crypto_hashing::blake2_256(&state[key])
-                    }
-                );
+            let snapshot = store.state().unwrap();
+            let selected = snapshot.code().unwrap();
+            // reason: a substitute replaces only its declared spec version from its first block.
+            let eligible = index > 0 && index != 2;
+            let key = well_known_keys::CODE;
+            assert_eq!(selected.substitute(), eligible.then_some(from));
+            expected.push((selected.code().hash(), selected.substitute()));
+            assert_eq!(
+                selected.code().hash(),
                 if eligible {
-                    assert_eq!(
-                        selected.code().metadata().unwrap().original().1.version(),
-                        metadata_version
-                    );
+                    substitute.hash()
+                } else {
+                    sp_crypto_hashing::blake2_256(&state[key])
                 }
+            );
+            if eligible {
+                assert_eq!(
+                    selected.code().metadata().unwrap().original().1.version(),
+                    metadata_version
+                );
             }
         }
         let head = authority.head().unwrap();
         let states = from - 1..=head.header().number;
-        for (which, context) in
-            [CallContext::Offchain, CallContext::Onchain].into_iter().enumerate()
-        {
-            let history =
-                store.code_history(head, states.clone(), context, Some(&crate::budget())).unwrap();
-            let ranges =
-                code::prepare(history.sources(), context, &mut history.charge().unwrap()).unwrap();
-            assert_eq!(ranges[0].states, from - 1..=from - 1);
-            for code::Run { states: range, selection: selected } in ranges {
-                let selected = selected.unwrap();
-                for number in range {
-                    assert_eq!(
-                        (selected.code().hash(), selected.substitute()),
-                        expected[which][(number - (from - 1)) as usize]
-                    );
-                }
+        let history =
+            store.read_view().code_history(head, states.clone(), Some(&crate::budget())).unwrap();
+        let ranges = code::prepare(history.sources(), &mut history.charge().unwrap()).unwrap();
+        assert_eq!(ranges[0].states, from - 1..=from - 1);
+        for code::Run { states: range, selection: selected } in ranges {
+            let selected = selected.unwrap();
+            for number in range {
+                assert_eq!(
+                    (selected.code().hash(), selected.substitute()),
+                    expected[(number - (from - 1)) as usize]
+                );
             }
         }
     }
@@ -1261,15 +1250,12 @@ fn code_selection_errors_are_exact() {
         advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
     }
     assert!(matches!(
-        store.state().unwrap().code(CallContext::Offchain),
+        store.state().unwrap().code(),
         Err(StoreError::MissingCodeEntry { block: 3 })
     ));
     let directory = shukuzo_test_utils::directory::scratch();
     let empty = written::receiver(directory.path(), &document);
-    assert!(matches!(
-        empty.state().unwrap().code(CallContext::Offchain),
-        Err(StoreError::MissingHead)
-    ));
+    assert!(matches!(empty.state().unwrap().code(), Err(StoreError::MissingHead)));
 }
 
 /// Code history over a window store keeps its runs across closing, reopening and pruning, with
@@ -1325,16 +1311,10 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         {
             let head = authority.head().unwrap().clone();
 
-            let captured = store
-                .code_history(&head, 28..=31, CallContext::Onchain, Some(&crate::budget()))
-                .unwrap();
+            let captured =
+                store.read_view().code_history(&head, 28..=31, Some(&crate::budget())).unwrap();
             assert_eq!(crate::support::close(&store).unwrap(), Some(30..=31));
-            let runs = code::prepare(
-                captured.sources(),
-                captured.context(),
-                &mut captured.charge().unwrap(),
-            )
-            .unwrap();
+            let runs = code::prepare(captured.sources(), &mut captured.charge().unwrap()).unwrap();
             assert_eq!(
                 runs.iter()
                     .map(|code::Run { states: range, selection: selected }| (
@@ -1352,76 +1332,54 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         advance(&store, &mut authority, &headers[4], &states[3], &states[4]);
         {
             let head = authority.head().unwrap().clone();
-            for context in [CallContext::Offchain, CallContext::Onchain] {
-                let history =
-                    store.code_history(&head, 28..=32, context, Some(&crate::budget())).unwrap();
-                let actual: Vec<_> = hashes(&history)
-                    .into_iter()
-                    .flat_map(|(range, selected)| range.map(move |number| (number, selected)))
-                    .collect();
-                let expected: Vec<_> = states
-                    .iter()
-                    .take(5)
-                    .enumerate()
-                    .map(|(index, values)| {
-                        (28 + index as u32, Some(BlakeTwo256::hash(&values[well_known_keys::CODE])))
-                    })
-                    .collect();
-                assert_eq!(actual, expected);
-                let runs = code::prepare(
-                    history.sources(),
-                    history.context(),
-                    &mut history.charge().unwrap(),
-                )
-                .unwrap();
-                let actual: Vec<_> = runs
-                    .iter()
-                    .map(|code::Run { states: range, selection: selected }| {
-                        let selected = selected.as_ref().unwrap();
-                        let point = (*range.start() - 28) as usize;
-                        assert_eq!(selected.at(), (*range.start(), headers[point].hash()));
-                        assert_eq!(selected.context(), context);
-                        let replaced = substituted && point != 0 && point != 2;
-                        assert_eq!(selected.substitute(), replaced.then_some(29));
-                        let bytes = if replaced {
-                            &substitute
-                        } else {
-                            &states[point][well_known_keys::CODE]
-                        };
-                        assert_eq!(
-                            selected.code().hash(),
-                            BlakeTwo256::hash(bytes).to_fixed_bytes()
-                        );
-                        (range.clone(), selected.code().version().spec_version)
-                    })
-                    .collect();
-                let expected = if substituted {
-                    vec![(28..=28, 1), (29..=29, 1), (30..=30, 2), (31..=32, 1)]
-                } else {
-                    vec![(28..=29, 1), (30..=30, 2), (31..=32, 1)]
-                };
-                assert_eq!(actual, expected);
-                let part =
-                    store.code_history(&head, 29..=30, context, Some(&crate::budget())).unwrap();
-                let part =
-                    code::prepare(part.sources(), part.context(), &mut part.charge().unwrap())
-                        .unwrap();
-                assert_eq!(
-                    part.iter().map(|run| run.states.clone()).collect::<Vec<_>>(),
-                    [29..=29, 30..=30]
-                );
-                let unknown =
-                    store.code_history(&head, 0..=30, context, Some(&crate::budget())).unwrap();
-                let unknown = code::prepare(
-                    unknown.sources(),
-                    unknown.context(),
-                    &mut unknown.charge().unwrap(),
-                )
-                .unwrap();
-                // reason: the store holds no state before its bootstrap at 28.
-                assert_eq!(*unknown[0].states.start(), 28);
-                assert_eq!(unknown[0].selection.as_ref().map(|selected| selected.at().0), Some(28));
-            }
+            let history =
+                store.read_view().code_history(&head, 28..=32, Some(&crate::budget())).unwrap();
+            let actual: Vec<_> = hashes(&history)
+                .into_iter()
+                .flat_map(|(range, selected)| range.map(move |number| (number, selected)))
+                .collect();
+            let expected: Vec<_> = states
+                .iter()
+                .take(5)
+                .enumerate()
+                .map(|(index, values)| {
+                    (28 + index as u32, Some(BlakeTwo256::hash(&values[well_known_keys::CODE])))
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            let runs = code::prepare(history.sources(), &mut history.charge().unwrap()).unwrap();
+            let actual: Vec<_> = runs
+                .iter()
+                .map(|code::Run { states: range, selection: selected }| {
+                    let selected = selected.as_ref().unwrap();
+                    let point = (*range.start() - 28) as usize;
+                    let replaced = substituted && point != 0 && point != 2;
+                    assert_eq!(selected.substitute(), replaced.then_some(29));
+                    let bytes =
+                        if replaced { &substitute } else { &states[point][well_known_keys::CODE] };
+                    assert_eq!(selected.code().hash(), BlakeTwo256::hash(bytes).to_fixed_bytes());
+                    (range.clone(), selected.code().version().spec_version)
+                })
+                .collect();
+            let expected = if substituted {
+                vec![(28..=28, 1), (29..=29, 1), (30..=30, 2), (31..=32, 1)]
+            } else {
+                vec![(28..=29, 1), (30..=30, 2), (31..=32, 1)]
+            };
+            assert_eq!(actual, expected);
+            let part =
+                store.read_view().code_history(&head, 29..=30, Some(&crate::budget())).unwrap();
+            let part = code::prepare(part.sources(), &mut part.charge().unwrap()).unwrap();
+            assert_eq!(
+                part.iter().map(|run| run.states.clone()).collect::<Vec<_>>(),
+                [29..=29, 30..=30]
+            );
+            let unknown =
+                store.read_view().code_history(&head, 0..=30, Some(&crate::budget())).unwrap();
+            let unknown = code::prepare(unknown.sources(), &mut unknown.charge().unwrap()).unwrap();
+            // reason: the store holds no state before its bootstrap at 28.
+            assert_eq!(*unknown[0].states.start(), 28);
+            assert!(unknown[0].selection.is_some());
             let earlier = earlier.unwrap();
             let view = store.read_view();
             let executing = |head| view.head_runtime(head).unwrap().code;
@@ -1432,24 +1390,17 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             }
             drop(view);
 
-            let history = store
-                .code_history(&earlier, 28..=29, CallContext::Offchain, Some(&crate::budget()))
-                .unwrap();
+            let history =
+                store.read_view().code_history(&earlier, 28..=29, Some(&crate::budget())).unwrap();
             assert!(history.sources().all(|(range, _)| *range.end() <= 29));
             assert!(matches!(
-                store.code_history(
-                    &earlier,
-                    28..=30,
-                    CallContext::Offchain,
-                    Some(&crate::budget())
-                ),
+                store.read_view().code_history(&earlier, 28..=30, Some(&crate::budget())),
                 Err(StoreError::MissingHistory { block: 30 })
             ));
             assert!(matches!(
-                store.code_history(
+                store.read_view().code_history(
                     &head,
                     core::ops::RangeInclusive::new(31, 30),
-                    CallContext::Offchain,
                     Some(&crate::budget())
                 ),
                 Err(StoreError::InvalidRange)
@@ -1459,9 +1410,8 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         let store = open(directory.path(), &document, None);
         let head = authority.head().unwrap().clone();
 
-        let captured = store
-            .code_history(&head, 28..=32, CallContext::Offchain, Some(&crate::budget()))
-            .unwrap();
+        let captured =
+            store.read_view().code_history(&head, 28..=32, Some(&crate::budget())).unwrap();
         let file = store.pin(&Kind::Chain(shukuzo_store::file::Chain::Merkle), 29).unwrap().file();
         let bootstrap =
             store.pin(&Kind::Chain(shukuzo_store::file::Chain::Merkle), 28).unwrap().file();
@@ -1518,7 +1468,7 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             entries: BTreeSet::from([entry.clone()]),
             blocks: 32..=32,
         };
-        let history = store.history(&kept_head, &[request], None).unwrap();
+        let history = store.read_view().history(&kept_head, &[request], None).unwrap();
         let _ = history.scan(&Kind::Storage(Storage::Changes(entry.clone())), 32..=32).unwrap();
         assert!(matches!(
             history.scan(&Kind::Storage(Storage::Changes(entry.clone())), 31..=31),
@@ -1557,12 +1507,7 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             store.finalized(Some(&sp_runtime::generic::BlockId::Number(29))).unwrap().unwrap();
         let kept_head = store.finalized(None).unwrap().unwrap();
         for call in [CallContext::Offchain, CallContext::Onchain] {
-            let block = match call {
-                CallContext::Offchain => kept_head.header().number,
-                CallContext::Onchain => kept_head.header().number - 1,
-            };
             let selected = store.code_at(&kept_head, call).unwrap();
-            assert_eq!(selected.at(), (block, headers[(block - 28) as usize].hash()));
             assert_eq!(
                 selected.code().hash(),
                 BlakeTwo256::hash(if substituted { &substitute } else { &old }).to_fixed_bytes()
@@ -1586,14 +1531,12 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         );
         assert_eq!(sp_blockchain::Backend::body(&*store, pruned_head.hash()).unwrap(), None,);
         let range = kept_head.header().number - 1..=kept_head.header().number;
-        for call in [CallContext::Offchain, CallContext::Onchain] {
-            let kept =
-                store.code_history(&head, range.clone(), call, Some(&crate::budget())).unwrap();
-            assert_eq!(hashes(&kept), [(range.clone(), Some(BlakeTwo256::hash(&old)))]);
-            let kept =
-                code::prepare(kept.sources(), kept.context(), &mut kept.charge().unwrap()).unwrap();
-            assert!(kept.iter().all(|run| run.selection.is_some()));
-        }
+        let captured =
+            store.read_view().code_history(&head, range.clone(), Some(&crate::budget())).unwrap();
+        assert_eq!(hashes(&captured), [(range, Some(BlakeTwo256::hash(&old)))]);
+        let kept = code::prepare(captured.sources(), &mut captured.charge().unwrap()).unwrap();
+        assert!(kept.iter().all(|run| run.selection.is_some()));
+        drop(captured);
         for index in 5..states.len() {
             // reason: advancing block 64 would close the completed range before its import.
             if headers[index].number == 64 {
@@ -1667,12 +1610,9 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
     }
     {
         let head = authority.head().unwrap().clone();
-        let captured = store
-            .code_history(&head, 2..=5, CallContext::Offchain, Some(&crate::budget()))
-            .unwrap();
-        let runs =
-            code::prepare(captured.sources(), captured.context(), &mut captured.charge().unwrap())
-                .unwrap();
+        let captured =
+            store.read_view().code_history(&head, 2..=5, Some(&crate::budget())).unwrap();
+        let runs = code::prepare(captured.sources(), &mut captured.charge().unwrap()).unwrap();
         assert_eq!(
             runs.iter()
                 .map(|code::Run { states, selection }| {
@@ -1748,11 +1688,9 @@ fn kept_code_matches_imported_head() {
     advance(&store, &mut authority, &headers[0], &all[0], &states[0]);
     let first = authority.head().unwrap().clone();
     let kept = store.code_at(&first, CallContext::Offchain).unwrap();
-    assert_eq!(kept.at(), (30, headers[0].hash()));
     assert_eq!(kept.code().version().spec_version, 1);
     // reason: the first history point executes the bootstrap state's `:code`.
     let executing = store.code_at(&first, CallContext::Onchain).unwrap();
-    assert_eq!(executing.at(), (29, all_headers[0].hash()));
     assert_eq!(executing.code().hash(), kept.code().hash());
     let mut imported = Vec::new();
     let mut future = store.authority_set();
@@ -1779,10 +1717,7 @@ fn kept_code_matches_imported_head() {
                     CallContext::Offchain => point + 1,
                     CallContext::Onchain => point,
                 };
-                let at = (all_headers[source].number, all_headers[source].hash());
                 let selected = store.code_at(head, context).unwrap();
-                assert_eq!(selected.at(), at);
-                assert_eq!(selected.context(), context);
                 assert_eq!(selected.code().version().spec_version, if source >= 3 { 2 } else { 1 });
                 let expected =
                     Code::try_new(&all[source][well_known_keys::CODE], &executor()).unwrap();
@@ -1797,7 +1732,6 @@ fn kept_code_matches_imported_head() {
         }
     }
     assert_eq!(store.head(), Some((33, headers[3].hash())));
-    assert_eq!(kept.at(), (30, headers[0].hash()));
     assert_eq!(kept.code().version().spec_version, 1);
 
     let pin = store.pin(&Kind::Chain(shukuzo_store::file::Chain::Block), 29).unwrap();
@@ -1863,13 +1797,11 @@ fn kept_code_matches_imported_head() {
         Err(ref error) if error.kind() == ErrorKind::Damaged
     );
     assert_matches!(
-        store.code_history(&imported[0], 30..=31, CallContext::Offchain, Some(&crate::budget())),
+        store.read_view().code_history(&imported[0], 30..=31, Some(&crate::budget())),
         Err(ref error) if error.kind() == ErrorKind::Damaged
     );
-    assert_eq!(
-        store.code_at(&imported[1], CallContext::Offchain).unwrap().at(),
-        (32, headers[2].hash())
-    );
+    let kept = store.code_at(&imported[1], CallContext::Offchain).unwrap();
+    assert_eq!(kept.code().version().spec_version, 2);
 }
 
 type BlockRow = (&'static [u8], Option<bool>, Option<&'static [u8]>, u32);
@@ -2043,7 +1975,7 @@ fn schema_range_partitions_by_entry() {
             .unwrap();
         let blocks: Vec<(u32, Arc<Definition>)> = (first + 1..=first + 5)
             .map(|block| {
-                let state = code::state(block).0;
+                let state = code::state(block);
                 let (_, held) = rows.iter().rev().find(|(at, _)| *at <= state).unwrap();
                 let Held::Typed { declared: Some((definition, _)), retained: _ } = held else {
                     panic!("expected typed storage run")
@@ -2838,38 +2770,22 @@ fn historical_code_is_bound_to_points() {
             .map(|changes| changes.unwrap())
             .unwrap();
     }
-    for (context, expected) in [
-        (CallContext::Offchain, vec![(first + 1..=first + 3, 101), (first + 4..=first + 5, 143)]),
-        (CallContext::Onchain, vec![(first + 1..=first + 3, 101), (first + 4..=first + 5, 143)]),
-    ] {
-        let history = source
-            .code_history(
-                authority.head().unwrap(),
-                first + 1..=first + 5,
-                context,
-                Some(&crate::budget()),
-            )
-            .unwrap();
-        let selections =
-            code::prepare(history.sources(), context, &mut history.charge().unwrap()).unwrap();
-        assert_eq!(selections.len(), expected.len());
-        for (code::Run { states: range, selection }, (expected_range, version)) in
-            selections.iter().zip(expected)
-        {
-            let selection = selection.as_ref().unwrap();
-            assert_eq!(*range, expected_range);
-            assert_eq!(
-                selection.at(),
-                (*range.start(), headers[(*range.start() - first) as usize].hash())
-            );
-            assert_eq!(selection.code().version().spec_version, version);
-            assert_eq!(selection.substitute(), None);
-        }
+    let expected = [(first + 1..=first + 3, 101), (first + 4..=first + 5, 143)];
+    let history = source
+        .read_view()
+        .code_history(authority.head().unwrap(), first + 1..=first + 5, Some(&crate::budget()))
+        .unwrap();
+    let selections = code::prepare(history.sources(), &mut history.charge().unwrap()).unwrap();
+    assert_eq!(selections.len(), expected.len());
+    for (code::Run { states: range, selection }, (expected_range, version)) in
+        selections.iter().zip(expected)
+    {
+        let selection = selection.as_ref().unwrap();
+        assert_eq!(*range, expected_range);
+        assert_eq!(selection.code().version().spec_version, version);
+        assert_eq!(selection.substitute(), None);
     }
-    assert!(matches!(
-        receiver.state().unwrap().code(CallContext::Offchain),
-        Err(StoreError::MissingHead)
-    ));
+    assert!(matches!(receiver.state().unwrap().code(), Err(StoreError::MissingHead)));
 }
 
 #[test]
@@ -2942,12 +2858,11 @@ fn code_pruning_is_required() {
     let kind =
         Kind::Storage(Storage::Changes(Entry::Main(Entry::of(well_known_keys::CODE).into_owned())));
     let changes = receiver.changes(&kind, first + 1).unwrap();
-    let batches = raw_batches(&changes).unwrap();
-    assert_eq!(batches.len(), 1);
-    let values = batches[0].column(3).as_binary::<i32>();
-    let numbers = batches[0].column(1).as_primitive::<arrow::datatypes::UInt32Type>();
-    assert_eq!(numbers.values(), &[first + 3]);
-    assert_eq!(values.value(0), recorded.states[3][well_known_keys::CODE]);
+    let rows = native_rows(&changes).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].block, first + 3);
+    let value = rows[0].version().unwrap().value.unwrap();
+    assert_eq!(value.bytes, recorded.states[3][well_known_keys::CODE]);
 }
 
 #[test]
@@ -2963,12 +2878,10 @@ fn vector_code_run_is_unchanged() {
     )]
     let substitutes = source.get("codeSubstitutes").cloned().unwrap_or_else(|| json!({}));
     let (_directory, store, _, _, _document) = history(&states, 8_867_448, substitutes);
-    for context in [CallContext::Offchain, CallContext::Onchain] {
-        let snapshot = store.state().unwrap();
-        let selection = snapshot.code(context).unwrap();
-        assert_eq!(hex::encode(selection.code().hash()), hash);
-        assert_eq!(selection.substitute(), None);
-    }
+    let snapshot = store.state().unwrap();
+    let selection = snapshot.code().unwrap();
+    assert_eq!(hex::encode(selection.code().hash()), hash);
+    assert_eq!(selection.substitute(), None);
 }
 
 mod written;
@@ -3078,18 +2991,15 @@ fn kept_code_hashes_do_not_execute_runtime() {
     let before = made();
     let head = authority.head().unwrap().clone();
     for context in [CallContext::Offchain, CallContext::Onchain] {
-        let source = store.code_history(&head, 1..=2, context, Some(&crate::budget())).unwrap();
+        let source = store.read_view().code_history(&head, 1..=2, Some(&crate::budget())).unwrap();
         assert_eq!(
             hashes(&source),
             vec![(1..=1, Some(BlakeTwo256::hash(&old))), (2..=2, Some(BlakeTwo256::hash(&new)))]
         );
         assert_eq!(made(), before, "{context:?}");
     }
-    let source =
-        store.code_history(&head, 1..=2, CallContext::Offchain, Some(&crate::budget())).unwrap();
-    let runs =
-        code::prepare(source.sources(), CallContext::Offchain, &mut source.charge().unwrap())
-            .unwrap();
+    let source = store.read_view().code_history(&head, 1..=2, Some(&crate::budget())).unwrap();
+    let runs = code::prepare(source.sources(), &mut source.charge().unwrap()).unwrap();
     assert_eq!(runs.len(), 2);
     assert_eq!(made(), before, "preparing the runs reads the facts the store keeps");
     let _ = Code::try_new(&old, &fresh).unwrap();
@@ -3181,7 +3091,7 @@ fn cold_open_compiles_only_head_and_historical_on_first_use() {
         sc_client_api::backend::TrieCacheContext::Untrusted,
     )
     .unwrap();
-    let _ = state.execution_code(CallContext::Offchain).unwrap();
+    let _ = state.execution_code().unwrap();
     assert_eq!(compiled(cache.path()), 2, "first historical use compiles the old runtime");
     drop((state, store, executor));
     // Reopening retains cached historical forms, prunes unheld files, and compiles nothing else.

@@ -901,6 +901,7 @@ mod tests {
         let kind = Kind::Storage(crate::file::Storage::Changes(entry.clone()));
         let blocks = recovery.headers[1].number..=recovery.headers[2].number;
         let history = store
+            .read_view()
             .history(
                 &recovery.finalized[2],
                 &[crate::import::Requested {
@@ -1065,11 +1066,7 @@ mod tests {
                 if point == "runtime-preparation" {
                     let _ = code.metadata().unwrap();
                 } else {
-                    let _ = code
-                        .serialized_call(
-                            crate::runtime::Call::parse("Metadata_metadata", &[]).unwrap(),
-                        )
-                        .unwrap();
+                    let _ = code.aura_slot_duration().unwrap();
                 }
             }
             "closing" => recovery.import(&store, 0, 2, |_, _| {}),
@@ -1243,9 +1240,7 @@ mod tests {
         if point == "runtime-preparation" {
             let _ = code.metadata().unwrap();
         } else {
-            let _ = code
-                .serialized_call(crate::runtime::Call::parse("Metadata_metadata", &[]).unwrap())
-                .unwrap();
+            let _ = code.aura_slot_duration().unwrap();
         }
         drop(code);
         drop(store);
@@ -1260,9 +1255,9 @@ mod tests {
             shukuzo_core::scale::decode_all(row.value()).unwrap();
         assert_eq!(row.version.spec_version, 99);
         let responses = read.open_table(crate::runtime::RESPONSES).unwrap();
-        let response = responses.get((hash, 1, 0)).unwrap().unwrap();
-        assert_ne!(response.value(), b"");
         if point == "runtime-preparation" {
+            let response = responses.get((hash, 1, 0)).unwrap().unwrap();
+            assert_ne!(response.value(), b"");
             let (resolution, version) = row.selected.unwrap().unwrap();
             assert_eq!(version, None);
             let metadata =
@@ -1271,6 +1266,7 @@ mod tests {
             assert_eq!(resolution.unwrap().identity, identity);
         } else {
             assert_eq!(row.selected, None);
+            assert!(row.aura.is_some());
         }
     }
 

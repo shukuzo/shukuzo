@@ -10,7 +10,7 @@ use sp_storage::well_known_keys;
 
 use crate::Store;
 use crate::file::{File, Kind, Range, Row};
-use crate::import::history::point::{self, Seed};
+use crate::import::history::point;
 use crate::store::Committed;
 
 const WORK: usize = 32 << 20;
@@ -96,7 +96,7 @@ fn persisted(
     file
 }
 
-/// Each key's version at each block that `model` holds.
+/// Each key's live version at each block that `model` holds.
 fn expected(model: &Versions, keys: &[(Entry, Vec<u8>)]) -> Vec<Resolved> {
     keys.iter()
         .flat_map(|key| {
@@ -104,6 +104,7 @@ fn expected(model: &Versions, keys: &[(Entry, Vec<u8>)]) -> Vec<Resolved> {
                 model
                     .get(key)
                     .and_then(|versions| versions.range(..=block).next_back())
+                    .filter(|(_, value)| value.is_some())
                     .map(|(block, value)| (*block, value.clone()))
             })
         })
@@ -122,17 +123,13 @@ fn resolved(
     let mut found = Vec::new();
     for (entry, key) in keys {
         for block in 1..=63 {
-            let facts = &published.published;
-            let at = Seed::at(facts, block, crate::availability::Provenance::Reported);
-            let seed = Seed::files(facts, entry, at);
-            let (row, point_reads) = point::exact_in(
+            let (row, point_reads) = point::one(
                 store.core(),
-                Arc::clone(captured.at(block).unwrap()),
-                &store.chain().genesis_hash(),
+                captured.at(block).unwrap(),
                 entry,
                 key,
                 block,
-                (crate::availability::Provenance::Reported, seed),
+                crate::availability::Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
             );
             reads.extend(point_reads);

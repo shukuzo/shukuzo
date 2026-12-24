@@ -224,7 +224,7 @@ impl Reader<'_> {
         let storage = &declared.wire;
         let (_, loaded) = crate::storage::load_outers(
             self.history.client(),
-            code::state(block).0,
+            code::state(block),
             &[&storage.root.value],
             &storage.definitions,
             "declarations",

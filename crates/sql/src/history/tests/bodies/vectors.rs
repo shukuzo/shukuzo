@@ -8,7 +8,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::Declaration;
 use shukuzo_core::schema::declaration::Tree;
-use shukuzo_store::code::declared::{Definition, Held, Kind};
+use shukuzo_store::code::declared::{Definition, Held, Kind, References};
 use shukuzo_test_utils::vectors;
 use sp_runtime::OpaqueExtrinsic;
 use sp_storage::well_known_keys;
@@ -61,7 +61,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
     let context = tests::context(&session);
     let view = store.read_view();
     let mut charge = Charge::default();
-    let (state_at, _) = shukuzo_store::code::state(4094);
+    let state_at = shukuzo_store::code::state(4094);
     let event_def = match view
         .declarations(Kind::Storage, "System", "Events", state_at, &mut charge)
         .unwrap()
@@ -76,7 +76,11 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         panic!("storage definition")
     };
     let (_, event_outers) = view
-        .outers_at(state_at, &[&event_storage.root.value], &event_storage.definitions, &mut charge)
+        .outers(
+            state_at,
+            References::required(&[&event_storage.root.value], &event_storage.definitions),
+            &mut charge,
+        )
         .unwrap();
     let event_decl = Declaration::bound(
         "value",
@@ -161,7 +165,11 @@ fn check_extrinsics(
 ) {
     let Definition::Extension(envelope) = definition else { panic!("extension definition") };
     let (_, addr_outers) = view
-        .outers_at(state_at, &[&envelope.root.components[0]], &envelope.definitions, charge)
+        .outers(
+            state_at,
+            References::required(&[&envelope.root.components[0]], &envelope.definitions),
+            charge,
+        )
         .unwrap();
     let address_decl = Declaration::bound(
         "address",
@@ -181,8 +189,9 @@ fn check_extrinsics(
             let record = Tree::Record(
                 fields.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
             );
-            let (_, ext_outers) =
-                view.outers_at(state_at, &[&record], &envelope.definitions, charge).unwrap();
+            let (_, ext_outers) = view
+                .outers(state_at, References::required(&[&record], &envelope.definitions), charge)
+                .unwrap();
             let decl = Declaration::bound(
                 &version.to_string(),
                 &shukuzo_core::decode::program::declared::Binding {

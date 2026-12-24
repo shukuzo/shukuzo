@@ -3294,7 +3294,6 @@ pub(crate) mod tests {
             let mut charge = Charge::default();
             let (row, reads) = crate::import::history::point::tests::exact(
                 store.core(),
-                &store.chain().genesis_hash(),
                 &entry,
                 &key,
                 block,
@@ -3489,6 +3488,7 @@ pub(crate) mod tests {
         assert_eq!(fresh.storage(&key).unwrap(), expected);
         let head = store.finalized(None).unwrap().unwrap();
         let captured = store
+            .read_view()
             .history(
                 &head,
                 &[crate::import::Requested {
@@ -3562,7 +3562,6 @@ pub(crate) mod tests {
         let entry = Entry::Main(Entry::of(&key).into_owned());
         let (row, reads) = crate::import::history::point::tests::exact(
             store.core(),
-            &store.chain().genesis_hash(),
             &entry,
             &key,
             block,

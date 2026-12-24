@@ -151,6 +151,7 @@ fn narrow_history_respects_both_point_endpoints_across_drain() {
     let entries = std::collections::BTreeSet::from([entry.clone()]);
     let head = store.finalized(None).unwrap().unwrap();
     let history = store
+        .read_view()
         .history(
             &head,
             &[Requested { entries: entries.clone(), blocks: first.number..=last.number }],
@@ -158,7 +159,7 @@ fn narrow_history_respects_both_point_endpoints_across_drain() {
         )
         .unwrap();
     assert!(matches!(
-        history.rows(&entries, outside.number..=outside.number, None),
+        history.require(&entries, outside.number..=outside.number, None),
         Err(crate::StoreError::MissingHistory { block }) if block == outside.number
     ));
     let endpoints = [(first.number, 1), (last.number, 2)];
@@ -730,6 +731,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     let blocks = first.number..=last.number;
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let history = store
+        .read_view()
         .history(
             &head,
             &[Requested {
@@ -741,13 +743,13 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
         .unwrap();
     let history = Arc::new(history);
     let posting = (&alice[..], &source, &alice[..]).encode();
-    check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
+    check_lookup(&store, &index, &posting, &blocks, &budget);
     check_pruned_tail_lookups(&store, &head, &index);
     let retained = budget.limit() - budget.remaining();
     assert!(retained > 0);
     Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
     tests::drain_through(&store, top.number);
-    check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
+    check_lookup(&store, &index, &posting, &blocks, &budget);
     let after_drain = live(&observed);
     let writer = store.overlay.read().statuses();
     drop(history);
@@ -812,28 +814,15 @@ fn check_pruned_lookup_parent(store: &Store, first: &Header, parent: &Header, ke
     assert_eq!(replay.storage(key).unwrap(), Some(1_u32.encode()));
 }
 
-/// Reads the execution metadata and membership of the same scoped lookup.
-fn check_typed_lookup(
-    history: &Arc<crate::import::History>,
+/// Reads the membership of the scoped lookup.
+fn check_lookup(
     store: &Arc<Store>,
     index: &Entry,
-    declared: &crate::runtime::Metadata,
     posting: &[u8],
     blocks: &core::ops::RangeInclusive<u32>,
     budget: &Arc<shukuzo_core::memory::Budget>,
 ) {
     let (first, last) = (*blocks.start(), *blocks.end());
-    // SQL key lookups resolve names starting at the predecessor of their first row.
-    let typed = first - 1..=last;
-    let (runs, _metadata_charge) = history.lookup_metadata(store, typed.clone()).unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].blocks, typed);
-    assert_eq!(runs[0].identity, Some(declared.identity()));
-    let outside = last + 2;
-    assert!(matches!(
-        history.lookup_metadata(store, outside..=outside),
-        Err(crate::StoreError::MissingHistory { block }) if block == last + 1
-    ));
     let view = store.read_view();
     let head = view.finalized(None).unwrap().unwrap();
     let (prepared, refusal) = view
@@ -880,7 +869,7 @@ fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
         entries: std::collections::BTreeSet::from([entry.clone()]),
         blocks: selected..=selected,
     };
-    let history = store.history(&head, &[requested], None).unwrap();
+    let history = store.read_view().history(&head, &[requested], None).unwrap();
     let (row, _) =
         history.point_row(&entry, selected, &wanted, Provenance::Reported, &mut Charge::default());
     let row = row.unwrap().unwrap();

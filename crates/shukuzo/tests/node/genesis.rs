@@ -114,7 +114,7 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
                 crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
             let (chain, _) = service::chain(
                 &config,
-                shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+                shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
                 None,
                 NonZeroU32::new(32),
                 None,

@@ -78,9 +78,10 @@ fn captures_without_files_keep_core() {
     crate::store::tests::forget(&store, &files);
     let store_owner = Arc::downgrade(&store);
     let owner = Arc::downgrade(store.core());
-    let code = store.code_history(&finalized, 0..=0, CallContext::Offchain, None).unwrap();
+    let code = store.read_view().code_history(&finalized, 0..=0, None).unwrap();
     let blocks = store.blocks(&finalized, 0..=0, None).unwrap();
     let history = store
+        .read_view()
         .history(
             &finalized,
             &[crate::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
@@ -92,7 +93,7 @@ fn captures_without_files_keep_core() {
     assert!(store_owner.upgrade().is_none());
     assert!(owner.upgrade().is_some());
     let sources: Vec<_> = code.sources().collect();
-    let selected = sources[0].1.unwrap().prepare(CallContext::Offchain).unwrap().unwrap();
+    let selected = sources[0].1.unwrap().prepare().unwrap().unwrap();
     assert_eq!(selected.code().hash(), expected);
     let headers = blocks
         .headers(0..=0, crate::import::Direction::Forward, crate::import::HeaderProof::Held, None)
@@ -100,7 +101,7 @@ fn captures_without_files_keep_core() {
         .unwrap();
     assert_eq!(headers.len(), 1);
     assert_eq!(headers[0].0.header, header);
-    let _ = history.rows(&BTreeSet::new(), 0..=0, None).unwrap();
+    history.require(&BTreeSet::new(), 0..=0, None).unwrap();
     drop(code);
     assert!(owner.upgrade().is_some());
     drop(blocks);
@@ -152,113 +153,108 @@ fn code_read_failure_is_not_absence() {
     for index in 0..2048 {
         let _ = kept.insert(format!(":padding{index:04}").into_bytes(), vec![0; 64]);
     }
-    for context in [CallContext::Onchain, CallContext::Offchain] {
-        let headers = shukuzo_test_support::history::chain(
-            4091,
-            // reason: genesis's parent hash is zero, as the SDK's genesis block builder sets it.
-            H256::zero(),
-            [LayoutV1::<BlakeTwo256>::trie_root(&kept)],
-        );
-        let (forks, finalized) = crate::finality::tests::signed(&headers);
-        let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
-            "generated",
-            [(sp_storage::well_known_keys::CODE.to_vec(), kept::runtime(false))],
-            &forks,
-        ))
-        .unwrap();
-        let chain = Request::try_new(
-            &document,
-            &shukuzo_test_support::runtime::executor(),
-            NonZeroU32::new(32),
+    let headers = shukuzo_test_support::history::chain(
+        4091,
+        // reason: genesis's parent hash is zero, as the SDK's genesis block builder sets it.
+        H256::zero(),
+        [LayoutV1::<BlakeTwo256>::trie_root(&kept)],
+    );
+    let (forks, finalized) = crate::finality::tests::signed(&headers);
+    let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
+        "generated",
+        [(sp_storage::well_known_keys::CODE.to_vec(), kept::runtime(false))],
+        &forks,
+    ))
+    .unwrap();
+    let chain = Request::try_new(
+        &document,
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap()
+    .0;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = crate::testing::open(
+        directory.path(),
+        chain,
+        Some(Pruning::default()),
+        crate::sync::testing::observed,
+    );
+    let _ = {
+        let _import = store.import_lock().write();
+        store.bootstrap(
+            kept.iter().map(|(key, value)| {
+                Ok(crate::Row {
+                    child: None,
+                    key: key.clone(),
+                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+                })
+            }),
+            finalized[0].header(),
             None,
         )
-        .unwrap()
-        .0;
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::testing::open(
-            directory.path(),
-            chain,
-            Some(Pruning::default()),
-            crate::sync::testing::observed,
-        );
-        let _ = {
-            let _import = store.import_lock().write();
-            store.bootstrap(
-                kept.iter().map(|(key, value)| {
-                    Ok(crate::Row {
-                        child: None,
-                        key: key.clone(),
-                        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                    })
-                }),
-                finalized[0].header(),
-                None,
-            )
-        }
-        .unwrap();
-        // reason: the store reads its own committed state database, which holds the flat
-        // `:code` row, through a backend whose reads fail on demand; the publication's view is
-        // that database's.
-        let fail = Arc::new(AtomicBool::new(false));
-        let bytes = InMemoryBackend::new();
-        let committed = std::fs::read(directory.path().join(crate::store::view::FILE)).unwrap();
-        bytes.set_len(committed.len() as u64).unwrap();
-        bytes.write(0, &committed).unwrap();
-        let db = Database::builder()
-            .set_cache_size(0)
-            .create_with_backend(Fault { bytes, read: Arc::clone(&fail) })
-            .unwrap();
-        let mut store = Arc::into_inner(store).expect("one store handle");
-        Arc::get_mut(crate::store::tests::core_mut(&mut store)).expect("one core handle").state =
-            Arc::new(crate::store::Db::Writer(db));
-        let mut published = store.core().facts();
-        published.view = Arc::new(crate::store::view::View::try_new(&store.core().state).unwrap());
-        store.core().install(store.core().opened(published).unwrap());
-        let store = Arc::new(store);
-        let chain = store.chain();
-        let state = store.state().unwrap();
-        {
-            let selected = crate::code::select(
-                chain,
-                &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
-                state.flat(),
-                context,
-            )
-            .unwrap();
-            assert_eq!(selected.code().hash(), sp_crypto_hashing::blake2_256(&code));
-        }
-        // reason: the failing read is the source's, past the value cache.
-        store.core().values.clear();
-        fail.store(true, Ordering::Relaxed);
-        let error = crate::code::select(
-            chain,
-            &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
-            state.flat(),
-            context,
-        )
-        .err();
-        assert!(
-            // reason: each native read opens its table on the publication's transaction, so the
-            // failed page read can surface from opening it as well as from the table read.
-            error.as_ref().is_some_and(|error| error.kind() == ErrorKind::Backend
-                && causes(error).any(|cause| matches!(
-                    cause.downcast_ref::<redb::Error>(),
-                    Some(redb::Error::Io(_))
-                ))),
-            "{error:?}"
-        );
-        assert!(!fail.load(Ordering::Relaxed));
-        let error = crate::code::select(
-            chain,
-            &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
-            state.flat(),
-            context,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.kind(), ErrorKind::Backend, "{error}");
-        assert!(causes(&error).any(|cause| cause.is::<redb::Error>()), "{error:?}");
     }
+    .unwrap();
+    // reason: the store reads its own committed state database, which holds the flat
+    // `:code` row, through a backend whose reads fail on demand; the publication's view is
+    // that database's.
+    let fail = Arc::new(AtomicBool::new(false));
+    let bytes = InMemoryBackend::new();
+    let committed = std::fs::read(directory.path().join(crate::store::view::FILE)).unwrap();
+    bytes.set_len(committed.len() as u64).unwrap();
+    bytes.write(0, &committed).unwrap();
+    let db = Database::builder()
+        .set_cache_size(0)
+        .create_with_backend(Fault { bytes, read: Arc::clone(&fail) })
+        .unwrap();
+    let mut store = Arc::into_inner(store).expect("one store handle");
+    Arc::get_mut(crate::store::tests::core_mut(&mut store)).expect("one core handle").state =
+        Arc::new(crate::store::Db::Writer(db));
+    let mut published = store.core().facts();
+    published.view = Arc::new(crate::store::view::View::try_new(&store.core().state).unwrap());
+    store.core().install(store.core().opened(published).unwrap());
+    let store = Arc::new(store);
+    let chain = store.chain();
+    let state = store.state().unwrap();
+    {
+        let selected = crate::code::select(
+            chain,
+            &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
+            state.flat(),
+        )
+        .unwrap();
+        assert_eq!(selected.code().hash(), sp_crypto_hashing::blake2_256(&code));
+    }
+    // reason: the failing read is the source's, past the value cache.
+    store.core().values.clear();
+    fail.store(true, Ordering::Relaxed);
+    let error = crate::code::select(
+        chain,
+        &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
+        state.flat(),
+    )
+    .err();
+    assert!(
+        // reason: each native read opens its table on the publication's transaction, so the
+        // failed page read can surface from opening it as well as from the table read.
+        error.as_ref().is_some_and(|error| error.kind() == ErrorKind::Backend
+            && causes(error).any(|cause| matches!(
+                cause.downcast_ref::<redb::Error>(),
+                Some(redb::Error::Io(_))
+            ))),
+        "{error:?}"
+    );
+    assert!(!fail.load(Ordering::Relaxed));
+    let error = crate::code::select(
+        chain,
+        &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
+        state.flat(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Backend, "{error}");
+    assert!(causes(&error).any(|cause| cause.is::<redb::Error>()), "{error:?}");
 }
 
 #[test]
@@ -287,10 +283,9 @@ fn code_selection_is_one_pipeline() {
                 )
                 .collect();
                 let mut covered = Vec::new();
-                for crate::code::Typed { blocks: range, value: run, context } in &typed {
+                for crate::code::Typed { blocks: range, value: run } in &typed {
                     for block in range.clone() {
-                        let (state, expected) = crate::code::state(block);
-                        assert_eq!(*context, expected);
+                        let state = crate::code::state(block);
                         assert!(parents.contains(&state));
                         let (states, start) =
                             runs.iter().find(|(states, _)| states.contains(&state)).unwrap();
@@ -315,13 +310,12 @@ fn statement_reads_no_cached_code() {
         kept::history([bootstrap, upgrade.clone(), upgrade.clone(), upgrade]);
     let head = store.authority_set().head().unwrap().clone();
     let statement = || {
-        let capture = store
-            .code_history(&head, 0..=head.header().number, CallContext::Offchain, None)
-            .unwrap();
+        let capture =
+            store.read_view().code_history(&head, 0..=head.header().number, None).unwrap();
         capture
             .sources()
             .filter_map(|(_, source)| source)
-            .map(|source| source.prepare(CallContext::Offchain).unwrap().unwrap().code().hash())
+            .map(|source| source.prepare().unwrap().unwrap().code().hash())
             .collect::<Vec<_>>()
     };
     store.runtimes().forget_code(expected[1]);
@@ -364,22 +358,18 @@ fn declared_sources_load_no_recorded_code() {
     };
     let (_directory, store, codes) = coded(input, code, &[], |_| None, 40, None, 32);
     let head = store.authority_set().head().unwrap().clone();
-    let capture =
-        store.code_history(&head, 0..=head.header().number, CallContext::Offchain, None).unwrap();
+    let capture = store.read_view().code_history(&head, 0..=head.header().number, None).unwrap();
     let sources: Vec<_> = capture.sources().filter_map(|(_, source)| source).collect();
-    let selections: Vec<_> = sources
-        .iter()
-        .map(|source| source.prepare(CallContext::Offchain).unwrap().unwrap())
-        .collect();
+    let selections: Vec<_> =
+        sources.iter().map(|source| source.prepare().unwrap().unwrap()).collect();
     let kinds: BTreeSet<_> = selections.iter().map(|selection| selection.substitute()).collect();
     assert_eq!(kinds, BTreeSet::from([None, Some(30)]));
     let mut charge = capture.charge().unwrap();
-    let identified: Vec<_> =
-        crate::code::prepare(capture.sources(), CallContext::Offchain, &mut charge)
-            .unwrap()
-            .into_iter()
-            .map(|run| run.selection.unwrap().code().hash())
-            .collect();
+    let identified: Vec<_> = crate::code::prepare(capture.sources(), &mut charge)
+        .unwrap()
+        .into_iter()
+        .map(|run| run.selection.unwrap().code().hash())
+        .collect();
     assert_eq!(identified.len(), 4);
     let expected_identities: Vec<_> = selections
         .iter()
@@ -390,10 +380,6 @@ fn declared_sources_load_no_recorded_code() {
         let _ = store.prepared(hash).unwrap().unwrap().1;
         store.runtimes().forget_code(*hash);
     }
-    assert_eq!(
-        &store.state().unwrap().runtime_version().unwrap(),
-        selections.last().unwrap().code().version()
-    );
     let executed = crate::code::declared::executed_codes(
         &store.read_view(),
         &capture,
@@ -413,25 +399,31 @@ fn declared_sources_load_no_recorded_code() {
     expected.dedup();
     assert_eq!(identities, expected);
     assert!(hashes.iter().all(|hash| store.runtimes().cached(hash).is_none()));
+    assert_eq!(
+        store.state().unwrap().code().unwrap().code().version(),
+        selections.last().unwrap().code().version()
+    );
 }
 
-/// `state_getMetadata` selects the head's executed code by its committed hash and returns the
-/// same metadata on cold and warm calls.
+/// The metadata recorded for the head's executed code is the runtime's on cold and warm reads.
 #[test]
 fn cold_and_warm_metadata_answers_match_the_runtime() {
     let upgrade = kept::runtime(true);
     let (_directory, store, _) =
         kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade.clone()]);
     let answer = || {
-        let selection = store.state().unwrap().code(CallContext::Offchain).unwrap();
-        (selection.code().hash(), selection.code().serialized_metadata().unwrap())
+        let hash = store.state().unwrap().code().unwrap().code().hash();
+        let mut charge = shukuzo_core::memory::Charge::default();
+        let (_, metadata) =
+            crate::runtime::record(&store.read_view(), &hash, Some(&mut charge)).unwrap();
+        (hash, metadata.unwrap())
     };
     let (hash, cold) = answer();
     assert_eq!(hash, sp_crypto_hashing::blake2_256(&upgrade));
     let (_, warm) = answer();
-    assert_eq!(warm.get(), cold.get());
+    assert_eq!(warm, cold);
     let metadata = store.runtime(&upgrade).unwrap().metadata().unwrap();
-    assert_eq!(cold.get(), format!("\"0x{}\"", hex::encode(metadata.original().encode())));
+    assert_eq!(cold, metadata.original().encode());
 }
 
 /// A store bootstrapped at 4091 whose `:code` alternates between two runtimes at each of
@@ -613,16 +605,8 @@ fn code_bytes_read_the_value_path_only() {
         store.runtimes().forget_code(expected);
         assert!(store.runtimes().cached(&expected).is_none());
         let head = store.authority_set().head().unwrap().clone();
-        let capture = store.code_history(&head, 4092..=4092, CallContext::Offchain, None).unwrap();
-        let selected = capture
-            .sources()
-            .next()
-            .unwrap()
-            .1
-            .unwrap()
-            .prepare(CallContext::Offchain)
-            .unwrap()
-            .unwrap();
+        let capture = store.read_view().code_history(&head, 4092..=4092, None).unwrap();
+        let selected = capture.sources().next().unwrap().1.unwrap().prepare().unwrap().unwrap();
         assert_eq!(selected.code().hash(), expected);
         assert_eq!(selected.code().blob(), codes[1]);
     }
@@ -655,7 +639,7 @@ fn code_history_keeps_an_open_tail_after_three_closed_ranges() {
     }
     assert_eq!(merkle, 4, "bootstrap and three closed ranges");
     let head = store.authority_set().head().unwrap().clone();
-    let capture = store.code_history(&head, first..=end, CallContext::Offchain, None).unwrap();
+    let capture = store.read_view().code_history(&head, first..=end, None).unwrap();
     assert_eq!(
         hashes(&capture),
         [
@@ -744,9 +728,7 @@ fn native_code_history_is_kept_code_history() {
         runs
     };
     let history = |states: RangeInclusive<u32>| {
-        store
-            .code_history(&finalized, states, CallContext::Offchain, None)
-            .map(|capture| hashes(&capture))
+        store.read_view().code_history(&finalized, states, None).map(|capture| hashes(&capture))
     };
     assert_eq!(
         history(blocks_per_file - 4..=head).unwrap(),
@@ -835,7 +817,7 @@ fn capture_outlives_replaced_sources() {
         kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade]);
     let head = store.authority_set().head().unwrap().clone();
     let states = 4091..=head.header().number;
-    let held = store.code_history(&head, states.clone(), CallContext::Offchain, None).unwrap();
+    let held = store.read_view().code_history(&head, states.clone(), None).unwrap();
     let runs = hashes(&held);
     assert_eq!(runs.len(), 2);
     assert_eq!(store.core().leased(), Some(4091));
@@ -846,7 +828,7 @@ fn capture_outlives_replaced_sources() {
     assert!(store.core().published.load().published.generations.is_empty());
     assert!(crate::store::tests::only_published(&store));
     assert_eq!(hashes(&held), runs);
-    let latest = store.code_history(&head, states, CallContext::Offchain, None).unwrap();
+    let latest = store.read_view().code_history(&head, states, None).unwrap();
     assert_eq!(hashes(&latest), runs);
     let source = held.sources().next_back().unwrap().1.unwrap().clone();
     drop(held);
@@ -854,7 +836,7 @@ fn capture_outlives_replaced_sources() {
     drop(latest);
     assert_eq!(store.core().leased(), Some(4091));
     store.runtimes().forget_code(source.hash.0);
-    let selected = source.prepare(CallContext::Offchain).unwrap().unwrap();
+    let selected = source.prepare().unwrap().unwrap();
     assert_eq!(selected.code().blob(), kept::runtime(true));
     drop(source);
     assert_eq!(store.core().leased(), None);
@@ -870,9 +852,8 @@ fn returned_code_bytes_keep_their_charge() {
     store.runtimes().forget_code(crate::code::history::hash(&upgrade).0);
     let head = store.authority_set().head().unwrap().clone();
     let caller = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let capture = store
-        .code_history(&head, 4091..=head.header().number, CallContext::Offchain, Some(&caller))
-        .unwrap();
+    let capture =
+        store.read_view().code_history(&head, 4091..=head.header().number, Some(&caller)).unwrap();
     let blob = capture
         .sources()
         .filter_map(|(_, source)| source?.content(Some(&caller)).unwrap())
@@ -937,15 +918,14 @@ fn capture_keeps_its_caller_budget() {
     let head = store.authority_set().head().unwrap().clone();
     let states = 4091..=head.header().number;
     let caller = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let capture =
-        store.code_history(&head, states.clone(), CallContext::Offchain, Some(&caller)).unwrap();
+    let capture = store.read_view().code_history(&head, states.clone(), Some(&caller)).unwrap();
     assert!(Arc::ptr_eq(capture.charge().unwrap().budget().unwrap(), &caller));
     assert!(caller.remaining() < caller.limit());
     drop(capture);
     assert_eq!(caller.remaining(), caller.limit());
     let small = Arc::new(Budget::try_new(1).unwrap());
     assert!(matches!(
-        store.code_history(&head, states, CallContext::Offchain, Some(&small)),
+        store.read_view().code_history(&head, states, Some(&small)),
         Err(ref error) if error.kind() == ErrorKind::Exhausted
     ));
 }
@@ -1005,7 +985,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
                 )
         );
         let head = store.authority_set().head().unwrap().clone();
-        match store.history(
+        match store.read_view().history(
             &head,
             &[crate::import::Requested {
                 entries: BTreeSet::from([entry.clone()]),
@@ -1034,9 +1014,9 @@ fn genesis_code_reads_the_value_path_after_pruning() {
 /// Repeated offchain selections select the same code hash.
 fn head_reuses_code_hash(store: &Store) {
     let state = store.state().unwrap();
-    let expected = state.code(CallContext::Offchain).unwrap().code().hash();
+    let expected = state.code().unwrap().code().hash();
     for _ in 0..2 {
-        assert_eq!(state.code(CallContext::Offchain).unwrap().code().hash(), expected);
+        assert_eq!(state.code().unwrap().code().hash(), expected);
     }
 }
 
@@ -1112,7 +1092,7 @@ fn code_sources_leave_with_pruned_blocks() {
     assert!(first >= last, "obsolete code snapshot still held at {first}");
     let identities = crate::code::history::tests::identities(&store, 0..=head);
     assert!(identities.iter().all(|(block, _)| *block >= first), "{identities:?}");
-    let _ = store.state().unwrap().code(CallContext::Offchain).unwrap();
+    let _ = store.state().unwrap().code().unwrap();
 }
 
 /// `:code` identities are their own derived family, not a section of key history: reopening reads
@@ -1180,7 +1160,7 @@ fn code_identities_survive_reopen_and_pruning() {
     let rows = |opened: &Arc<Store>| crate::code::history::tests::identities(opened, 0..=head);
     let hashes = |store: &Arc<Store>, states| {
         let head = store.authority_set().head().unwrap().clone();
-        hashes(&store.code_history(&head, states, CallContext::Offchain, None).unwrap())
+        hashes(&store.read_view().code_history(&head, states, None).unwrap())
     };
     let expected = changes
         .iter()
@@ -1648,7 +1628,7 @@ fn execution_code_validates_the_selected_substitute() {
     .unwrap();
     let state =
         store.state_at(child.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
-    let refused = state.execution_code(CallContext::Offchain);
+    let refused = state.execution_code();
     assert!(
         matches!(refused, Err(StoreError::Unpreparable(_))),
         "broken substitute must fail execution validation: {refused:?}"

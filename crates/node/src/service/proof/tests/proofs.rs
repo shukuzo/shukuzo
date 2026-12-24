@@ -173,7 +173,6 @@ fn warp_proofs_follow_a_staged_rotation() {
             let _ = serving.grandpa.verify(&encoded, start as u64, authorities).unwrap();
         }
         let ranges = shukuzo_store::finality::WarpSyncProof::try_new(&encoded.0).unwrap();
-        assert_eq!(ranges.tagged(), end != 1);
         assert_eq!(ranges.collect::<Result<Vec<_>, _>>().unwrap().len(), end - start);
         encoded.0.push(0);
         assert!(

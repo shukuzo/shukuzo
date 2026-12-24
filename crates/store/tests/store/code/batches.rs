@@ -102,22 +102,17 @@ fn imported_batches_use_checked_fields() {
                 batch.column_by_name("hashed").unwrap().as_boolean().null_count() == 0
             }));
         }
-        let raw = code::raw_batches(&changes).unwrap();
-        let raw = arrow::compute::concat_batches(&raw[0].schema(), &raw).unwrap();
-        assert_eq!(raw.num_rows(), 2);
-        assert_eq!(
-            raw.column_by_name("key").unwrap().as_binary::<i32>().iter().collect::<Vec<_>>(),
-            [Some(key), Some(key)]
-        );
-        assert_eq!(
-            raw.column_by_name("value").unwrap().as_binary::<i32>().iter().collect::<Vec<_>>(),
-            [Some(values[1].encode().as_slice()), Some(values[2].encode().as_slice())]
+        let raw = code::native_rows(&changes).unwrap();
+        assert!(
+            raw.iter()
+                .map(|row| (row.key(), row.version().unwrap().value.unwrap().bytes))
+                .eq([(key, values[1].encode().as_slice()), (key, values[2].encode().as_slice()),])
         );
     }
 }
 
 #[test]
-fn raw_snapshot_batches_are_bounded() {
+fn raw_snapshot_pages_are_bounded() {
     let prefix = [19; 32];
     let mut state = BTreeMap::from([(
         well_known_keys::CODE.to_vec(),
@@ -141,17 +136,14 @@ fn raw_snapshot_batches_are_bounded() {
         )
         .unwrap();
 
-    let batches = code::raw_batches(&changes).unwrap();
-    assert!(batches.len() > 1);
-    assert!(batches.iter().all(|batch| batch.num_rows() <= 512));
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 8193);
+    let pages = code::native_pages(&changes).unwrap();
+    assert!(pages.len() > 1);
+    assert!(pages.iter().all(|rows| rows.len() <= 512));
+    assert_eq!(pages.iter().map(Vec::len).sum::<usize>(), 8193);
     let mut actual = BTreeMap::new();
-    for batch in batches {
-        let keys = batch.column(0).as_binary::<i32>();
-        let values = batch.column(3).as_binary::<i32>();
-        for row in 0..batch.num_rows() {
-            assert!(actual.insert(keys.value(row).to_vec(), values.value(row).to_vec()).is_none());
-        }
+    for row in pages.iter().flatten() {
+        let value = row.version().unwrap().value.unwrap();
+        assert!(actual.insert(row.key().to_vec(), value.bytes.to_vec()).is_none());
     }
     assert_eq!(actual, expected);
 }

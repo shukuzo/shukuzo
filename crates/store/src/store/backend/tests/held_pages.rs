@@ -108,6 +108,7 @@ fn captured_history_preserves_answers_without_holding_the_floor() {
     let entry = Entry::Main(Entry::of(b"k").into_owned());
     let entries = BTreeSet::from([entry.clone(), Entry::Extrinsics]);
     let capture = held
+        .read_view()
         .history(&head, &[crate::import::Requested { entries, blocks: old..=old }], None)
         .unwrap();
     assert_eq!(held.core().leased(), None, "a captured reader no longer leases its interval");

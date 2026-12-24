@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock};
 
 use shukuzo_core::memory::{Budget, Charge};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_storage::well_known_keys;
 
 use crate::chain::Chain;
@@ -36,18 +35,12 @@ enum Kind {
 ///
 #[derive(Clone)]
 pub struct Selection {
-    at: (u32, H256),
-    context: CallContext,
     kind: Kind,
 }
 
 impl fmt::Debug for Selection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Selection")
-            .field("at", &self.at)
-            .field("context", &self.context)
-            .field("substitute", &self.substitute())
-            .finish_non_exhaustive()
+        f.debug_struct("Selection").field("substitute", &self.substitute()).finish_non_exhaustive()
     }
 }
 
@@ -105,26 +98,16 @@ impl Source {
         self.reader.core.chain.substitutes().values().any(|(from, _)| *from <= self.state)
     }
 
-    /// The selection of this source under `context`; none where its code or its kept header is
-    /// absent.
-    pub fn prepare(&self, context: CallContext) -> Result<Option<Selection>, StoreError> {
+    /// The selection of this source; none where its code or its kept header is absent.
+    pub fn prepare(&self) -> Result<Option<Selection>, StoreError> {
         let Some(content) = self.content(self.reader.charge.budget())? else { return Ok(None) };
         let Some(kept) = &self.header else { return Ok(None) };
-        let header = match kept.get() {
-            Some(header) => *header,
-            None => {
-                let Some(header) = header(&self.reader.core, self.state)? else { return Ok(None) };
-                *kept.get_or_init(|| header)
-            }
-        };
+        if kept.get().is_none() {
+            let Some(header) = header(&self.reader.core, self.state)? else { return Ok(None) };
+            let _ = kept.get_or_init(|| header);
+        }
         let code = content.code(&self.hash, &self.reader.runtimes)?;
-        Ok(Some(Selection::new(
-            &self.reader.core.chain,
-            &self.reader.runtimes,
-            &(self.state, header),
-            context,
-            code,
-        )))
+        Ok(Some(Selection::new(&self.reader.core.chain, &self.reader.runtimes, self.state, code)))
     }
 
     fn content(
@@ -146,13 +129,12 @@ pub fn prepare<
     Sources: IntoIterator<Item = (RangeInclusive<u32>, Option<S>)>,
 >(
     sources: Sources,
-    context: CallContext,
     charge: &mut Charge,
 ) -> Result<Vec<Run>, StoreError> {
     let mut rows = Vec::new();
     for (states, source) in sources {
         let selection = match source {
-            Some(source) => source.borrow().prepare(context)?,
+            Some(source) => source.borrow().prepare()?,
             None => None,
         };
         let run = Run { states, selection };
@@ -181,13 +163,11 @@ fn merge(next: &Run, kept: &mut Run) -> bool {
 
 /// Authenticated runtime identities and their byte locations, resolved in one store call.
 ///
-/// No transaction, catalogue or file outlives that call. The lease keeps the captured states from
-/// pruning, and the charge admits the sources' slots.
+/// No transaction, catalogue or file outlives that call. The sources' lease keeps their states from
+/// pruning, and the charge admits their slots.
 pub struct Capture {
     at: (u32, H256),
     states: RangeInclusive<u32>,
-    context: CallContext,
-    reader: Arc<Reader>,
     sources: Vec<(RangeInclusive<u32>, Option<Source>)>,
     charge: Charge,
 }
@@ -203,25 +183,9 @@ impl fmt::Debug for Capture {
 }
 
 impl Capture {
-    /// The call context the captured runtimes are selected for.
-    pub fn context(&self) -> CallContext {
-        self.context
-    }
-
-    /// The chain input the captured sources were resolved under.
-    pub fn chain(&self) -> &Chain {
-        &self.reader.core.chain
-    }
-
     /// The captured sources, borrowed.
     pub fn sources(&self) -> Sources<'_> {
         Sources { sources: self.sources.iter() }
-    }
-
-    /// The captured source whose states hold `block`, with those states.
-    pub fn source(&self, block: u32) -> Option<(RangeInclusive<u32>, Option<&Source>)> {
-        let index = self.sources.partition_point(|(range, _)| *range.end() < block);
-        self.sources.get(index).filter(|(range, _)| range.contains(&block)).map(borrowed)
     }
 
     /// An empty charge on the budget this capture's sources are admitted to, which a caller
@@ -270,7 +234,6 @@ fn borrowed(
 pub(crate) struct Unchecked {
     at: (u32, H256),
     states: RangeInclusive<u32>,
-    context: CallContext,
     charge: Charge,
     lease: Lease,
 }
@@ -279,7 +242,6 @@ pub(crate) fn capture(
     store: &Store,
     head: &Finalized,
     states: RangeInclusive<u32>,
-    context: CallContext,
     budget: Option<&Arc<Budget>>,
 ) -> Result<Unchecked, StoreError> {
     crate::availability::requested(&states, head)?;
@@ -287,7 +249,6 @@ pub(crate) fn capture(
     Ok(Unchecked {
         at: (head.header().number, head.hash()),
         states,
-        context,
         charge: crate::import::charge(budget, size_of::<Unchecked>())?,
         lease,
     })
@@ -315,14 +276,14 @@ impl Unchecked {
         current: &Arc<crate::store::Committed>,
         headers: Headers,
     ) -> Result<Capture, StoreError> {
-        let Self { at, states, context, charge, lease } = self;
+        let Self { at, states, charge, lease } = self;
         let Some(kept) = header_in(store.core(), current, at.0)? else {
             return Err(StoreError::MissingCode { block: at.0 });
         };
         if kept != at.1 {
             return Err(StoreError::RecordMismatch);
         }
-        let (sources, charge, reader) = history::leased_sources(
+        let (sources, charge) = history::leased_sources(
             store,
             current,
             states.clone(),
@@ -330,7 +291,7 @@ impl Unchecked {
             lease,
             headers,
         )?;
-        Ok(Capture { at, states, context, reader, sources, charge })
+        Ok(Capture { at, states, sources, charge })
     }
 }
 
@@ -359,14 +320,10 @@ pub fn execution(number: u32) -> Option<u32> {
     number.checked_sub(1)
 }
 
-/// The state whose `:code` types post-state `number`, and its context: the execution state
-/// (Onchain), or genesis's own (Offchain).
-pub fn state(number: u32) -> (u32, CallContext) {
-    match execution(number) {
-        Some(state) => (state, CallContext::Onchain),
-        // reason: genesis was not executed, so its own `:code` types it (SHUKUZO 3.14).
-        None => (number, CallContext::Offchain),
-    }
+/// The state whose `:code` types post-state `number`: the execution state, or genesis's own.
+pub fn state(number: u32) -> u32 {
+    // reason: genesis was not executed, so its own `:code` types it (SHUKUZO 3.14).
+    execution(number).unwrap_or(number)
 }
 
 /// The source states typing post-states `blocks`: block n by the code that executed it, read at
@@ -376,7 +333,7 @@ pub fn parents(blocks: &RangeInclusive<u32>) -> RangeInclusive<u32> {
 }
 
 /// The post-states of `blocks` typed by source-state `runs`: the code at state s executed block
-/// s+1 (Onchain), and genesis is typed by its own code (Offchain).
+/// s+1, and genesis is typed by its own code.
 pub fn typing<T: Clone, I: IntoIterator<Item = (RangeInclusive<u32>, T)>>(
     runs: I,
     blocks: &RangeInclusive<u32>,
@@ -389,15 +346,13 @@ pub fn typing<T: Clone, I: IntoIterator<Item = (RangeInclusive<u32>, T)>>(
     }
 }
 
-/// Post-states typed by one source-state run, under the context their code executed in.
+/// Post-states typed by one source-state run.
 #[derive(Debug, Clone)]
 pub struct Typed<T> {
     /// The post-states.
     pub blocks: RangeInclusive<u32>,
     /// What the source-state run carries.
     pub value: T,
-    /// The call context the post-states are typed under.
-    pub context: CallContext,
 }
 
 /// Iterator over the post-states typed by source-state runs, returned by [`typing`].
@@ -455,14 +410,14 @@ fn typed<T: Clone>(
     blocks: &RangeInclusive<u32>,
 ) -> [Option<Typed<T>>; 2] {
     let genesis = if *states.start() == 0 && blocks.contains(&0) {
-        Some(Typed { blocks: 0..=0, value: value.clone(), context: CallContext::Offchain })
+        Some(Typed { blocks: 0..=0, value: value.clone() })
     } else {
         None
     };
     let first = states.start().saturating_add(1).max(*blocks.start());
     let last = states.end().saturating_add(1).min(*blocks.end());
     let onchain = if states.start().checked_add(1).is_some() && first <= last {
-        Some(Typed { blocks: first..=last, value, context: CallContext::Onchain })
+        Some(Typed { blocks: first..=last, value })
     } else {
         None
     };
@@ -473,22 +428,10 @@ impl Selection {
     pub(crate) fn new(
         chain: &Chain,
         runtimes: &runtime::Cache,
-        at: &(u32, H256),
-        context: CallContext,
+        number: u32,
         code: Arc<Code>,
     ) -> Self {
-        let kind = Kind::new(chain, runtimes, at.0, code);
-        Self { at: *at, context, kind }
-    }
-
-    /// The number and hash of the state whose `:code` was selected.
-    pub fn at(&self) -> (u32, H256) {
-        self.at
-    }
-
-    /// The call context the runtime is selected for.
-    pub fn context(&self) -> CallContext {
-        self.context
+        Self { kind: Kind::new(chain, runtimes, number, code) }
     }
 
     /// The code to run: the state's own or the chain input's substitute.
@@ -553,20 +496,18 @@ pub(crate) fn select(
     chain: &Chain,
     runtimes: &runtime::Cache,
     state: &FlatStorage,
-    context: CallContext,
 ) -> Result<Selection, StoreError> {
-    let (at, code) = original(runtimes, state)?;
-    Ok(Selection::new(chain, runtimes, &at, context, code))
+    let (number, code) = original(runtimes, state)?;
+    Ok(Selection::new(chain, runtimes, number, code))
 }
 
 pub(crate) fn execution_code(
     chain: &Chain,
     runtimes: &runtime::Cache,
     state: &FlatStorage,
-    context: CallContext,
 ) -> Result<Selection, StoreError> {
-    let (at, code) = original(runtimes, state)?;
-    let selected = Selection::new(chain, runtimes, &at, context, code);
+    let (number, code) = original(runtimes, state)?;
+    let selected = Selection::new(chain, runtimes, number, code);
     let value = state.get(None, well_known_keys::HEAP_PAGES)?;
     selected
         .code()
@@ -664,33 +605,11 @@ fn blob(state: &FlatStorage) -> Result<Vec<u8>, StoreError> {
     Ok(value.bytes)
 }
 
-/// A recorded version needs neither the stored blob nor its metadata. An unrecorded change,
-/// such as a held block's upgrade, declares its version in the blob.
-pub(crate) fn version(
-    chain: &Chain,
-    runtimes: &runtime::Cache,
-    state: &FlatStorage,
-) -> Result<sp_version::RuntimeVersion, StoreError> {
-    let (at, hash) = source(state)?;
-    let version = match runtimes.version(&hash.0) {
-        Ok(Some(version)) => version,
-        Ok(None) => runtimes.code_with(&hash.0, || blob(state), || Ok(None))?.version().clone(),
-        Err(StoreError::Decode(source)) => {
-            return Err(StoreError::InvalidScale(shukuzo_core::scale::ScaleError::Decode(source)));
-        }
-        Err(error) => return Err(error),
-    };
-    match replaced(chain, at.number, version.spec_version) {
-        Some((_, code)) => Ok(code.version().clone()),
-        None => Ok(version),
-    }
-}
-
 pub(crate) fn original(
     runtimes: &runtime::Cache,
     state: &FlatStorage,
-) -> Result<((u32, H256), Arc<Code>), StoreError> {
+) -> Result<(u32, Arc<Code>), StoreError> {
     let (at, hash) = source(state)?;
     let code = runtimes.code(&hash.0, || blob(state))?;
-    Ok(((at.number, H256::from(at.hash)), code))
+    Ok((at.number, code))
 }

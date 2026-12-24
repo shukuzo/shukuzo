@@ -505,7 +505,14 @@ async fn version_predicates_preserve_canonical_key_domains() {
             panic!("storage entry");
         };
         let (_, outers) = view
-            .outers_at(4095, &[&storage.root.keys[0]], &storage.definitions, &mut charge)
+            .outers(
+                4095,
+                shukuzo_store::code::declared::References::required(
+                    &[&storage.root.keys[0]],
+                    &storage.definitions,
+                ),
+                &mut charge,
+            )
             .unwrap();
         let binding = shukuzo_core::decode::program::declared::Binding {
             tree: &storage.root.keys[0],

@@ -82,7 +82,7 @@ impl Payload {
         let tree = Tree::Record(arm.root.fields.clone());
         let (_, loaded) = storage::load_outers(
             client,
-            code::state(block).0,
+            code::state(block),
             &[&tree],
             &arm.definitions,
             "payload",

@@ -73,6 +73,7 @@ fn direct(
     let entry = Entry::Main(Entry::of(prefix).into_owned());
     let pool = memory::pool();
     let capture = store
+        .read_view()
         .history(
             head,
             &[shukuzo_store::import::Requested {

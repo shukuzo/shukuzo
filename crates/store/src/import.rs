@@ -6,14 +6,13 @@ use core::fmt;
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use arrow::array::{BinaryBuilder, BooleanBuilder, RecordBatch, UInt32Builder};
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 
 #[cfg(any(test, feature = "testing"))]
 use crate::pin::Pin;
-use crate::{StoreError, file, schema};
+use crate::{StoreError, file};
 
 /// A synchronous reader waits for one answer at a time. EOF or another request
 /// before the answer has been delivered ends its read.
@@ -79,7 +78,7 @@ pub use crate::import::blocks::{Blocks, HeaderProof, HeaderSteps};
 pub(crate) mod history;
 pub(crate) mod index;
 pub use crate::import::history::point::{Admitted, AdmittedBatch, Rows};
-pub use crate::import::history::{History, LookupMetadata, Requested, indexed_from, keys_after};
+pub use crate::import::history::{History, Requested, indexed_from, keys_after};
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;
 pub use crate::import::index::items::Posting;
@@ -90,13 +89,6 @@ pub use crate::import::index::prepare::{CandidatePosition, Candidates, Index, Lo
 /// Values reach megabytes, as `:code` and block bodies do, a decoded row of a wide enum holds
 /// every variant's slots, and each batch a query reads is charged to its pool.
 pub const BATCH_BYTES: usize = 8 << 20;
-
-/// The largest byte offset a signed 32-bit Arrow binary column holds.
-const MAX_OFFSET: usize = 2_147_483_647;
-const _: () = assert!(
-    BATCH_BYTES <= MAX_OFFSET,
-    "one batch fits within an Arrow 32-bit binary column offset",
-);
 
 /// A file whose complete point or range was checked against authenticated commitments.
 #[cfg(any(test, feature = "testing"))]
@@ -115,36 +107,6 @@ impl fmt::Debug for Changes {
     }
 }
 
-/// The additional allocation allowance for mapping these versions of `entry` while their bytes
-/// remain live.
-///
-/// It includes Arrow buffers, offsets, validity, and complete-key reconstruction; a body maps to
-/// one Arrow row per extrinsic.
-pub fn batch_bytes(entry: &Entry, rows: &[file::Version<'_>]) -> Result<usize, StoreError> {
-    let mut total: usize = 512;
-    for row in rows {
-        let outputs = match entry {
-            Entry::Extrinsics => {
-                let left = row.extrinsics()?.left();
-                let Ok(left) = usize::try_from(left) else { return Err(StoreError::SizeOverflow) };
-                left
-            }
-            Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => 1,
-        };
-        let doubled =
-            row.key.len().checked_add(value_len(row)).and_then(|bytes| bytes.checked_mul(2));
-        let Some(mapped) = outputs.checked_mul(128) else { return Err(StoreError::SizeOverflow) };
-        let Some(bytes) = doubled
-            .and_then(|bytes| bytes.checked_add(mapped))
-            .and_then(|bytes| bytes.checked_add(total))
-        else {
-            return Err(StoreError::SizeOverflow);
-        };
-        total = bytes;
-    }
-    Ok(total)
-}
-
 /// Whether the empty body's marker row counts as a row of a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Empty {
@@ -154,18 +116,9 @@ pub enum Empty {
     Exclude,
 }
 
-/// Whether a batch's key column holds each key whole or without its entry prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Keys {
-    /// The complete key, including the main-storage entry prefix.
-    Complete,
-    /// The key after the entry prefix.
-    Suffix,
-}
-
-/// The rows [`batch`] maps these versions of `entry` to, checked as [`batch`] checks them.
+/// The rows these versions of `entry` give, refusing a key outside the entry.
 ///
-/// No Arrow columns are built. A body gives one row per extrinsic, and the empty body's marker
+/// A body gives one row per extrinsic, and the empty body's marker
 /// row only with [`Empty::Include`]; a storage entry gives one row per version.
 pub fn count(entry: &Entry, rows: &[file::Version<'_>], empty: Empty) -> Result<usize, StoreError> {
     let prefix = match entry {
@@ -187,127 +140,6 @@ pub fn count(entry: &Entry, rows: &[file::Version<'_>], empty: Empty) -> Result<
         }
     }
     Ok(count)
-}
-
-/// Maps one admitted delivery of versions into canonical Arrow input columns.
-///
-/// Complete keys include the main-storage entry prefix; typed storage decoding consumes suffixes
-/// instead. A body's empty marker row is mapped only with [`Empty::Include`].
-pub fn batch(
-    entry: &Entry,
-    rows: &[file::Version<'_>],
-    keys: Keys,
-    empty: Empty,
-) -> Result<RecordBatch, StoreError> {
-    let prefix = match entry {
-        Entry::Main(key) => key.bytes(),
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
-    };
-    if rows.iter().any(|row| !row.key.starts_with(prefix)) {
-        return Err(StoreError::UnexpectedKey);
-    }
-    if matches!(entry, Entry::Extrinsics) {
-        return bodies(rows, empty);
-    }
-    let (name, start) = match keys {
-        Keys::Complete => ("key", 0),
-        Keys::Suffix => ("suffix", prefix.len()),
-    };
-    let encoded = rows
-        .iter()
-        .map(|row| (row, row.key.get(start..).expect("every key starts with its entry prefix")));
-    let key_bytes = binary_length(encoded.clone().map(|(_, key)| key.len()))?;
-    let value_bytes = binary_length(rows.iter().map(value_len))?;
-    let mut key_column = BinaryBuilder::with_capacity(rows.len(), key_bytes);
-    let mut blocks = UInt32Builder::with_capacity(rows.len());
-    let mut hashed = BooleanBuilder::with_capacity(rows.len());
-    let mut values = BinaryBuilder::with_capacity(rows.len(), value_bytes);
-    for (row, key) in encoded {
-        blocks.append_value(row.block);
-        key_column.append_value(key);
-        match row.value {
-            Some(StorageBytes { hashed: hash, bytes: value }) => {
-                hashed.append_value(hash);
-                values.append_value(value);
-            }
-            None => {
-                hashed.append_null();
-                values.append_null();
-            }
-        }
-    }
-    Ok(RecordBatch::try_new(
-        schema::raw(name, "value"),
-        vec![
-            Arc::new(key_column.finish()),
-            Arc::new(blocks.finish()),
-            Arc::new(hashed.finish()),
-            Arc::new(values.finish()),
-        ],
-    )?)
-}
-
-/// Maps bodies to Arrow columns, one row per extrinsic.
-fn bodies(rows: &[file::Version<'_>], empty: Empty) -> Result<RecordBatch, StoreError> {
-    let (mut outputs, mut value_bytes) = (0_usize, 0_usize);
-    for row in rows {
-        let left = row.extrinsics()?.left();
-        outputs = usize::try_from(left)
-            .ok()
-            .and_then(|left| outputs.checked_add(left))
-            .ok_or(StoreError::CountOverflow)?;
-        value_bytes = value_bytes
-            .checked_add(value_len(row))
-            .filter(|total| *total <= MAX_OFFSET)
-            .ok_or(StoreError::ColumnTooLarge)?;
-    }
-    let mut indexes = UInt32Builder::with_capacity(outputs);
-    let mut blocks = UInt32Builder::with_capacity(outputs);
-    let mut hashed = BooleanBuilder::with_capacity(outputs);
-    let mut values = BinaryBuilder::with_capacity(outputs, value_bytes);
-    for row in rows {
-        for extrinsic in row.extrinsics()? {
-            let file::Extrinsic { ordinal: index, hashed: hash, encoded: value } = extrinsic?;
-            if index.is_none() && empty == Empty::Exclude {
-                continue;
-            }
-            blocks.append_value(row.block);
-            indexes.append_option(index);
-            hashed.append_value(hash);
-            match index {
-                Some(_) => values.append_value(value),
-                None => values.append_null(),
-            }
-        }
-    }
-    Ok(RecordBatch::try_new(
-        schema::bodies(None),
-        vec![
-            Arc::new(indexes.finish()),
-            Arc::new(blocks.finish()),
-            Arc::new(hashed.finish()),
-            Arc::new(values.finish()),
-        ],
-    )?)
-}
-
-/// The bytes of a version's value, none for a deletion.
-fn value_len(row: &file::Version<'_>) -> usize {
-    match row.value {
-        Some(value) => value.bytes.len(),
-        None => 0,
-    }
-}
-
-fn binary_length<Lengths: Iterator<Item = usize>>(lengths: Lengths) -> Result<usize, StoreError> {
-    let mut bytes: usize = 0;
-    for length in lengths {
-        let Some(total) = bytes.checked_add(length).filter(|total| *total <= MAX_OFFSET) else {
-            return Err(StoreError::ColumnTooLarge);
-        };
-        bytes = total;
-    }
-    Ok(bytes)
 }
 
 #[cfg(any(test, feature = "testing"))]

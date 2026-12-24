@@ -416,9 +416,7 @@ fn runtime_facts_commit_unflushed() {
     let before = (writes.flushed.get(), writes.unflushed.get());
     let code = store.runtime(&blob).unwrap();
     let _ = code.metadata().unwrap();
-    let _ = code
-        .serialized_call(crate::runtime::Call::parse("Metadata_metadata", &[]).unwrap())
-        .unwrap();
+    let _ = code.aura_slot_duration().unwrap();
     assert_eq!(writes.flushed.get(), before.0);
     assert!(writes.unflushed.get() > before.1);
     let read = store.core.db.begin_read().unwrap();

@@ -375,7 +375,7 @@ pub(crate) fn open(
 ) -> (Arc<shukuzo_store::Store>, shukuzo_store::genesis::Rooted) {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let (chain, storage) = shukuzo_store::chain::Request::try_from_input(
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
         None,
@@ -686,7 +686,7 @@ fn started(
 ) -> Result<Arc<shukuzo_store::Store>, String> {
     let (chain, _) = crate::service::chain(
         config,
-        shukuzo_store::chain::input::Input::parse(document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document).unwrap(),
         None,
         None,
         None,
@@ -814,7 +814,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         let config = configured_over(&root, &base, &document, SyncMode::Full);
         let (chain, storage) = crate::service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
             None,
             core::num::NonZeroU32::new(32),
             None,
@@ -861,7 +861,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         let config = configured_over(&root, &base, &document, SyncMode::Full);
         let (chain, storage) = crate::service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
             None,
             core::num::NonZeroU32::new(32),
             None,
@@ -949,7 +949,7 @@ async fn proposal(peer_first: bool) {
     let open = || {
         let (chain, storage) = crate::service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
             None,
             None,
             None,

@@ -3617,10 +3617,7 @@ pub(crate) mod tests {
                 let expected = BlakeTwo256::hash(&code);
                 assert_eq!(state.flat().code_hash().unwrap(), Some(expected));
                 assert_eq!(state.storage(well_known_keys::CODE).unwrap(), Some(code));
-                assert_eq!(
-                    state.code(sp_core::traits::CallContext::Offchain).unwrap().code().hash(),
-                    expected.0
-                );
+                assert_eq!(state.code().unwrap().code().hash(), expected.0);
                 assert_eq!(
                     state.storage_root(core::iter::empty(), StateVersion::V1).0,
                     *sdk.root()
@@ -3682,15 +3679,10 @@ pub(crate) mod tests {
         let (second, changes) = signed.child(&store, &first, (b"second", vec![2]), &[]);
         import(&store, &second, changes, Vec::new(), NewBlockState::Best).unwrap();
         let check = |state: &BlockTrie, header: &Header, substitute, hash| {
-            for context in
-                [sp_core::traits::CallContext::Onchain, sp_core::traits::CallContext::Offchain]
-            {
-                let selected = state.code(context).unwrap();
-                assert_eq!(selected.at(), (header.number, header.hash()));
-                assert_eq!(selected.context(), context);
-                assert_eq!(selected.substitute(), substitute);
-                assert_eq!(selected.code().hash(), hash);
-            }
+            assert_eq!(*state.root(), header.state_root);
+            let selected = state.code().unwrap();
+            assert_eq!(selected.substitute(), substitute);
+            assert_eq!(selected.code().hash(), hash);
         };
         let pending =
             Backend::state_at(&*store, second.hash(), TrieCacheContext::Untrusted).unwrap();
@@ -3731,12 +3723,8 @@ pub(crate) mod tests {
             let bytes = 16 << 10;
             let budget = Arc::new(shukuzo_core::memory::Budget::try_new(bytes).unwrap());
             let captured = store
-                .code_history(
-                    &head,
-                    number..=number,
-                    sp_core::traits::CallContext::Offchain,
-                    Some(&budget),
-                )
+                .read_view()
+                .code_history(&head, number..=number, Some(&budget))
                 .expect("code history copies only its requested entry");
             assert_eq!(
                 crate::code::tests::hashes(&captured),
@@ -4869,6 +4857,7 @@ pub(crate) mod tests {
                 store.core.values.clear();
                 let head = store.finalized(None).unwrap().unwrap();
                 let history = store
+                    .read_view()
                     .history(
                         &head,
                         &[crate::import::Requested {
@@ -5005,7 +4994,7 @@ pub(crate) mod tests {
                 drop(published);
                 let head = store.finalized(None).unwrap().unwrap();
                 let capture = || {
-                    store.history(
+                    store.read_view().history(
                         &head,
                         &[crate::import::Requested {
                             entries: BTreeSet::from([Entry::Main(Entry::of(b"a").into_owned())]),
@@ -5800,10 +5789,10 @@ pub(crate) mod tests {
         assert_eq!(store.body(kept.hash()).unwrap(), Some(body.clone()));
         assert!(store.justifications(kept.hash()).unwrap().is_some());
         let head = store.finalized(None).unwrap().unwrap();
-        let bodies = BTreeSet::from([Entry::Extrinsics]);
         let entry = Entry::Main(Entry::of(b"a").into_owned());
         let requested = BTreeSet::from([Entry::Extrinsics, entry.clone()]);
         let history = store
+            .read_view()
             .history(
                 &head,
                 &[crate::import::Requested {
@@ -5813,15 +5802,8 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap();
-        let rows: Vec<_> = history
-            .rows(&bodies, pruned.number..=kept.number, None)
-            .unwrap()
-            .into_iter()
-            .map(|crate::availability::Row { at, available, absent: _ }| {
-                (*at, available.contains(&Entry::Extrinsics))
-            })
-            .collect();
-        assert_eq!(rows, [(pruned.number, false), (kept.number - 1, true)]);
+        let bodies = history.kept(&Entry::Extrinsics, pruned.number..=kept.number).unwrap();
+        assert!(bodies.into_iter().flatten().eq([kept.number - 1, kept.number]));
         assert!(matches!(
             history.scan(
                 &crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Extrinsics)),

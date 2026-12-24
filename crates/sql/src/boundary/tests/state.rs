@@ -107,7 +107,7 @@ fn the_worker_reads_and_updates_both_tries_at_the_head_and_in_history() {
             view.finalized(Some(&sp_runtime::generic::BlockId::Number(block))).unwrap().unwrap();
         let direct = store.state_at(at.hash(), TrieCacheContext::Untrusted).unwrap();
         assert_eq!(remote.opened().root, *direct.root());
-        assert_eq!(remote.opened().version.0, direct.runtime_version().unwrap());
+        assert_eq!(remote.opened().version.0, *direct.code().unwrap().code().version());
         let before = requests.passes();
         for key in [tests::key(), Vec::new()] {
             assert_eq!(remote.storage(&key).unwrap(), direct.storage(&key).unwrap());

@@ -216,8 +216,6 @@ pub enum StoreError {
     ChecksumMismatch,
     /// A child trie rebuilds to another root than the main state names.
     ChildRootMismatch,
-    /// A binary column exceeds 32-bit offsets.
-    ColumnTooLarge,
     /// zstd refused to compress a frame; its error code is attached.
     Compress(zstd::zstd_safe::ErrorCode),
     /// A count does not fit its type.
@@ -752,7 +750,6 @@ impl StoreError {
             }
             Self::BlockTooLarge { block: _, bound: _ }
             | Self::ChangesTooLarge
-            | Self::ColumnTooLarge
             | Self::CountOverflow
             | Self::InsufficientMemory
             | Self::MemoryAdmission(_)
@@ -1025,7 +1022,6 @@ impl StoreError {
             Self::ChildRootMismatch => {
                 output.write_str("child trie rebuilds to another root than the main state names")
             }
-            Self::ColumnTooLarge => output.write_str("binary column exceeds 32-bit offsets"),
             Self::Compress(_) => output.write_str("zstd frame does not compress"),
             Self::CountOverflow => output.write_str("count overflows"),
             Self::CreateRuntime(_) => output.write_str("runtime code does not compile"),
@@ -1408,7 +1404,6 @@ impl error::Error for StoreError {
             | Self::CheckpointMismatch { block: _ }
             | Self::ChecksumMismatch
             | Self::ChildRootMismatch
-            | Self::ColumnTooLarge
             | Self::Compress(_)
             | Self::CountOverflow
             | Self::DatabaseEmpty

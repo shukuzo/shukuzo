@@ -256,16 +256,6 @@ const _: () = assert!(
     "an arm holds its discriminant, name and fields",
 );
 
-impl Address {
-    /// The account to report while scanning the address.
-    pub fn signer(&self) -> Option<u32> {
-        match self {
-            Self::One { id, path: _ } => Some(*id),
-            Self::None | Self::Several(_) => None,
-        }
-    }
-}
-
 /// One runtime's portable metadata, outer-enum selection, and recursive type set.
 #[derive(Debug)]
 pub struct Runtime<'meta> {

@@ -9,9 +9,8 @@ use shukuzo_core::merkle::{Entry, Key};
 
 use crate::file::{self, Kind};
 use crate::finality::Finalized;
-use crate::import::history::point::Seed;
 use crate::state::kept::MerkleSource;
-use crate::store::{Core, Published};
+use crate::store::Published;
 use crate::{Store, StoreError};
 
 /// A source boundary and the selected entries that are available or proved absent.
@@ -56,20 +55,6 @@ impl Inventory {
     /// Whether the set holds `entry`.
     pub fn contains(&self, entry: &Entry) -> bool {
         self.entries.binary_search(entry).is_ok()
-    }
-
-    pub(crate) fn intersection<'call>(
-        &'call self,
-        other: &'call BTreeSet<Entry>,
-    ) -> impl Iterator<Item = &'call Entry> {
-        // reason: a store-wide set meets one requested entry on most reads, so the smaller side
-        // drives the walk and the larger answers each step by search.
-        let (own, theirs) = if other.len() < self.as_slice().len() {
-            (None, Some(other.iter().filter(|entry| self.contains(entry))))
-        } else {
-            (Some(self.as_slice().iter().filter(|entry| other.contains(*entry))), None)
-        };
-        own.into_iter().flatten().chain(theirs.into_iter().flatten())
     }
 
     /// The entries of the set, sorted.
@@ -305,31 +290,6 @@ pub fn requested(blocks: &RangeInclusive<u32>, head: &Finalized) -> Result<(), S
     through(blocks, head.header().number)
 }
 
-/// The proof that the store keeps one entry's history at one block, and the read of a key there.
-///
-/// Built by `sources` from the committed tables and file identities serving the block. No other
-/// code builds one:
-///
-/// ```compile_fail,E0451
-/// let sources = shukuzo_store::availability::Sources { block: 0 };
-/// ```
-pub struct Sources {
-    core: Arc<Core>,
-    chain: sp_core::H256,
-    entry: Entry,
-    part: selection::Part,
-    published: Arc<crate::store::Committed>,
-}
-
-impl core::fmt::Debug for Sources {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Sources")
-            .field("entry", &self.entry)
-            .field("block", self.part.blocks.start())
-            .finish_non_exhaustive()
-    }
-}
-
 #[expect(
     clippy::as_conversions,
     clippy::disallowed_methods,
@@ -338,99 +298,6 @@ impl core::fmt::Debug for Sources {
 )]
 mod tags;
 pub use tags::Provenance;
-
-impl Sources {
-    /// The imported state supplies each value at its own block.
-    pub fn starting_state(&self) -> Result<u32, StoreError> {
-        self.published.starting_state()
-    }
-
-    /// The oldest block the point reader needs to keep for its write provenance.
-    pub fn capture_start(&self) -> u32 {
-        Seed::at(&self.published.published, *self.part.blocks.start(), Provenance::Reported)
-    }
-
-    /// The selected key's raw row, with its source reads and byte counts.
-    pub fn row(
-        &self,
-        key: &[u8],
-        provenance: Provenance,
-        admit: &mut Charge,
-    ) -> (Result<Option<file::Row>, StoreError>, crate::import::history::point::Reads) {
-        if !matches!(self.entry, Entry::Child(_))
-            && !matches!(&self.entry, Entry::Main(wanted) if *wanted == Entry::of(key))
-        {
-            return (Err(StoreError::InvalidPrefix), Vec::new());
-        }
-        let seed = match selection::point(self, provenance) {
-            Ok(seed) => seed,
-            Err(error) => return (Err(error), Vec::new()),
-        };
-        crate::import::history::point::exact_in(
-            &self.core,
-            Arc::clone(&self.published),
-            &self.chain,
-            &self.entry,
-            key,
-            *self.part.blocks.start(),
-            (provenance, seed),
-            admit,
-        )
-    }
-}
-
-/// The sources of a read of `entry` at `block`, refused where the current publication keeps no
-/// state at `block` ([`crate::store::Published::states`] through the finalized `head`): there
-/// every entry is kept, and one holding no value is absent.
-///
-/// It takes the files guard as a recursive read, so a caller may already hold that guard for
-/// reading, as code captures and per-call readers do; no caller may hold it for writing, which
-/// only closing, pruning and pin retirement take, and none of them reads a point.
-pub(crate) fn sources(
-    store: &Store,
-    entry: &Entry,
-    block: u32,
-    head: &Finalized,
-) -> Result<Sources, StoreError> {
-    // reason: as a capture does, the read leases its block before the files lock.
-    let _lease_guard = store.core().lease(block);
-    let published = {
-        let _counting_guard = store.core().files.read_recursive();
-        store.core().published.load_full()
-    };
-    sources_in(store, entry, block, head, &published)
-}
-
-/// Resolves the point from a statement's publication.
-pub(crate) fn sources_in(
-    store: &Store,
-    entry: &Entry,
-    block: u32,
-    head: &Finalized,
-    published: &Arc<crate::store::Committed>,
-) -> Result<Sources, StoreError> {
-    let blocks = block..=block;
-    let states = published.published.states(head.header().number);
-    let origin = published.history_start(store.chain().blocks_per_file())?;
-    let first = selection::held(
-        store.chain(),
-        &published.published,
-        states.as_slice(),
-        origin,
-        entry,
-        &blocks,
-        Provenance::Applied,
-    )
-    .next()
-    .transpose()?;
-    Ok(Sources {
-        core: Arc::clone(store.core()),
-        chain: store.chain().genesis_hash(),
-        entry: entry.clone(),
-        part: selection::require(first, &blocks)?,
-        published: Arc::clone(published),
-    })
-}
 
 /// Whether `published` serves the chain's empty genesis body or a stored body at `block`: one from
 /// its body floor through its committed head, or any before the store's first finalized head,

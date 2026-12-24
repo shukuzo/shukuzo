@@ -176,7 +176,7 @@ fn generated_history_from(base: StateVersion, replay: &Replay) -> GeneratedHisto
     ))
     .unwrap();
     let (chain, genesis_storage) = shukuzo_store::chain::Request::try_from_input(
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
         &runtime::executor(),
         Some(core::num::NonZeroU32::new(number + 2).unwrap()),
         None,
@@ -625,7 +625,7 @@ fn an_imported_state_cannot_execute_an_earlier_block() {
         );
         let (_, storage) = service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
             None,
             core::num::NonZeroU32::new(store.chain().blocks_per_file()),
             None,
@@ -1357,7 +1357,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         drop(writeln!(std::io::stderr(), "runtime cache phase: start"));
         let (chain, genesis) = service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
             Some(&cache),
             core::num::NonZeroU32::new(32),
             None,
@@ -1420,7 +1420,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         let (config, _) = node::configuration(&document, &path, &["--sync=full"], 32);
         let (chain, _) = service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
             Some(&cache),
             core::num::NonZeroU32::new(32),
             None,
@@ -1824,25 +1824,18 @@ fn authenticated_bodies_precede_the_starting_state() {
         ));
         let head = store.finalized(None).unwrap().unwrap();
         let states = history.target.number..=history.target.number;
-        let requested = std::collections::BTreeSet::from([code.clone(), Entry::Extrinsics]);
         let captured = store
+            .read_view()
             .history(
                 &head,
                 &[shukuzo_store::import::Requested {
-                    entries: requested.clone(),
+                    entries: std::collections::BTreeSet::from([code.clone(), Entry::Extrinsics]),
                     blocks: states.clone(),
                 }],
                 None,
             )
             .unwrap();
-        let rows = captured.rows(&requested, states, None).unwrap();
-        assert!(rows.as_slice().iter().all(
-            |shukuzo_store::availability::Row { available, absent, at: _ }| {
-                available.contains(&Entry::Extrinsics)
-                    && !available.contains(&code)
-                    && !absent.contains(&code)
-            }
-        ));
+        assert_eq!(captured.kept(&code, states).unwrap(), []);
         for header in [&history.parent, &history.target] {
             let _ = store
                 .state_at(header.hash(), sc_client_api::TrieCacheContext::Untrusted)
@@ -1909,14 +1902,15 @@ fn authenticated_bodies_precede_the_starting_state() {
             }
             let head = store.finalized(None).unwrap().unwrap();
             let entry = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
-            let read = store.require_point(&head, &entry, probe.number);
+            let read = store.read_view().point_pairs(
+                &head,
+                &entry,
+                &[(Some(well_known_keys::CODE), probe.number)],
+                shukuzo_store::availability::Provenance::Reported,
+                &mut shukuzo_core::memory::Charge::default(),
+            );
             if held {
-                let (row, _) = read.unwrap().row(
-                    well_known_keys::CODE,
-                    shukuzo_store::availability::Provenance::Reported,
-                    &mut shukuzo_core::memory::Charge::default(),
-                );
-                let row = row.unwrap().unwrap();
+                let row = read.unwrap().0.remove(0).unwrap();
                 assert_eq!(
                     shukuzo_store::file::storage(row.payload()).unwrap().unwrap().bytes,
                     history.code

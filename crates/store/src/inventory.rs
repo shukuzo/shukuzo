@@ -59,38 +59,6 @@ fn no_version(
     Ok(rows.version()?.is_none())
 }
 
-/// Whether complete native commitments cover every incoming transition in `blocks`
-/// without a write to this main-trie key. A source's first row is its base state.
-pub(crate) fn unwritten(
-    chain: &sp_core::H256,
-    catalogue: &crate::store::Catalogue,
-    entry: &Entry,
-    blocks: RangeInclusive<u32>,
-) -> Result<bool, StoreError> {
-    let Entry::Main(key) = entry else { return Ok(false) };
-    let merkle = Kind::Chain(Chain::Merkle);
-    let (mut next, end) = (*blocks.start(), *blocks.end());
-    for ((kind, _), record) in catalogue.overlapping(&merkle, &blocks) {
-        let domain = file::domain(kind, &record.record().range);
-        if domain.first == domain.last || domain.last < next {
-            continue;
-        }
-        if domain.first >= next {
-            return Ok(false);
-        }
-        let through = end.min(domain.last);
-        let pin = record.held(chain, kind);
-        if !no_version(&pin, Vec::from(key.bytes()), next..=through)? {
-            return Ok(false);
-        }
-        if through == end {
-            return Ok(true);
-        }
-        next = through + 1;
-    }
-    Ok(false)
-}
-
 /// The first and last block of an inventory source's facts, and whether its first block holds
 /// every entry it names.
 fn source(kind: &Kind, range: &file::Range) -> Option<(u32, u32, Coverage)> {
@@ -629,10 +597,6 @@ pub(crate) mod tests {
             let record = written(&store, &kind, file::Range::Changes(2..=3), &rows);
             published.insert(store.core(), &(kind.clone(), 2), &record).unwrap();
             let chain = store.chain().genesis_hash();
-            assert_eq!(unwritten(&chain, &published.catalogue, &wanted, 2..=3).unwrap(), !changed);
-            assert!(unwritten(&chain, &published.catalogue, &wanted, 3..=3).unwrap());
-            assert!(!unwritten(&chain, &published.catalogue, &wanted, 1..=3).unwrap());
-            assert!(!unwritten(&chain, &published.catalogue, &wanted, 3..=4).unwrap());
             let before = budget.remaining();
             let constant = entry_constant(&chain, &published, &wanted, 0..=3)
                 .map(Result::unwrap)

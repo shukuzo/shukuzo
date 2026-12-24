@@ -134,6 +134,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let head = store.authority_set().head().unwrap().clone();
     let captured = store
+        .read_view()
         .history(
             &head,
             &[shukuzo_store::import::Requested {
@@ -143,14 +144,6 @@ async fn bounded_open_history_survives_append_and_closing() {
             None,
         )
         .unwrap();
-    let mut files = Vec::new();
-    let _ = captured
-        .files(&entry, 4094..=4094, |kind, blocks| {
-            files.push((kind.clone(), blocks));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(files.len(), 1);
     let (_, raw) = tests::raw_read(&tests::statement(&session), &entry, 4094..=4094, 4094).unwrap();
     let index = scale_info::Path {
         segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
@@ -203,7 +196,6 @@ async fn bounded_open_history_survives_append_and_closing() {
         21
     );
     let released = Arc::downgrade(&store);
-    drop(files);
     drop(captured);
     drop(indexed);
     drop(selected);

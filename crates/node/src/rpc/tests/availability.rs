@@ -79,7 +79,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     config.network.sync_mode = sc_network::config::SyncMode::Full;
     let (chain, genesis) = service::chain(
         &config,
-        shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+        shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
         None,
         core::num::NonZeroU32::new(4096),
         None,

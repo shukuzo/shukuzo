@@ -44,7 +44,7 @@ static CHAINS: std::sync::LazyLock<
     [32, 64]
         .map(|blocks| {
             let chain = shukuzo_store::chain::Request::try_from_input(
-                shukuzo_store::chain::input::Input::parse(&slice::document()).unwrap(),
+                shukuzo_store::chain::input::Input::read(slice::document().as_slice()).unwrap(),
                 &shukuzo_test_support::runtime::executor(),
                 Some(core::num::NonZeroU32::new(blocks).unwrap()),
                 None,

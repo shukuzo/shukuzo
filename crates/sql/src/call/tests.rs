@@ -99,7 +99,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     store.commit_operation(operation).unwrap();
     store.close_all().unwrap();
     assert_eq!(store.head(), Some((3, next.hash())));
-    assert!(store.revision() > revision);
+    assert!(store.read_view().revision() > revision);
     assert!(store.have_state_at(next.hash(), 3));
     assert_eq!(before.client.open().latest, at);
     assert_eq!(before.client.open().revision, revision);
@@ -521,7 +521,7 @@ async fn a_call_series_starts_at_the_first_held_state() {
     );
     let (_directory, store, headers) = warped_store(code);
     let head_before = store.head();
-    let revision_before = store.revision();
+    let revision_before = store.read_view().revision();
     let point = "SELECT Example.read(block => 0)";
     let unavailable = call_error(&store, point).await;
     assert!(unavailable.contains("no history is kept at block 0"), "{unavailable}");
@@ -531,7 +531,7 @@ async fn a_call_series_starts_at_the_first_held_state() {
     assert!(store.have_state_at(headers[2].hash(), 2));
 
     assert_eq!(store.head(), head_before);
-    assert_eq!(store.revision(), revision_before);
+    assert_eq!(store.read_view().revision(), revision_before);
     let error = call_error(
         &store,
         "SELECT block FROM blocks WHERE block = 1 AND Example.read(block => block) = 0",

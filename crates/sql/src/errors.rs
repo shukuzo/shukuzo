@@ -56,7 +56,7 @@ impl Errors {
 
     fn load(&mut self, block: u32) -> Result<&mut Cached, DecodeError> {
         let state = match self.point {
-            ResolutionPoint::Execution => code::state(block).0,
+            ResolutionPoint::Execution => code::state(block),
             ResolutionPoint::Post => block,
         };
         if self.cached.as_ref().is_some_and(|cached| !cached.states.contains(&state)) {

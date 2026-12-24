@@ -40,19 +40,14 @@ fn the_pruning_window_cannot_supply_a_state_before_the_received_one() {
     let head = store.finalized(None).unwrap().unwrap();
     let entries = BTreeSet::from([code.clone()]);
     let captured = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested { entries: entries.clone(), blocks: 3..=3 }],
             None,
         )
         .unwrap();
-    let public = captured.rows(&entries, 3..=3, None).unwrap();
-    assert!(
-        public
-            .as_slice()
-            .iter()
-            .all(|row| !row.available.contains(&code) && !row.absent.contains(&code))
-    );
+    assert_eq!(captured.kept(&code, 3..=3).unwrap(), []);
     assert_eq!(
         store
             .availability(2..=2, 4)
@@ -320,7 +315,6 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
                 let entries = BTreeSet::from([entry.clone()]);
                 let (row, _) = point::tests::exact(
                     store.core(),
-                    &store.chain().genesis_hash(),
                     &entry,
                     &case.key,
                     at,
@@ -345,6 +339,7 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
                 .unwrap();
                 assert_eq!(raw, expected, "{name}, state at {at}");
                 let captured = store
+                    .read_view()
                     .history(
                         &finalized,
                         &[crate::import::Requested { entries: entries.clone(), blocks: at..=at }],
@@ -372,15 +367,6 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
                     expected,
                     "{name}, captured point at {at}"
                 );
-                let _ = captured
-                    .files(&entry, at..=at, |_, blocks| {
-                        assert!(
-                            complete || *blocks.start() >= warp_block as u32,
-                            "{name}, wrong source {blocks:?}"
-                        );
-                        Ok(())
-                    })
-                    .unwrap();
                 drop(captured);
                 let proof =
                     crate::proof::produce::interval(&store, at..=at, &entries, None).unwrap();

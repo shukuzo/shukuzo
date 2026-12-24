@@ -661,27 +661,6 @@ async fn events_and_extrinsics_preserve_values() {
     }
     let mut session = tests::session(&store).await;
     let context = tests::context(&session);
-    let head = store.authority_set().head().unwrap().clone();
-    let captured = store
-        .history(
-            &head,
-            &[shukuzo_store::import::Requested {
-                entries: std::collections::BTreeSet::from([Entry::Main(
-                    Entry::of(&key).into_owned(),
-                )]),
-                blocks: 4094..=4095,
-            }],
-            None,
-        )
-        .unwrap();
-    let mut files = Vec::new();
-    let _ = captured
-        .files(&Entry::Main(Entry::of(&key).into_owned()), 4094..=4095, |kind, blocks| {
-            files.push((kind.clone(), blocks));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(files.len(), 2);
     // reason: both raw files are decoded under the bootstrap execution metadata.
     assert_eq!(
         tests::fields(&session, Entry::Main(Entry::of(&key).into_owned()), 4094..=4094)
@@ -695,7 +674,6 @@ async fn events_and_extrinsics_preserve_values() {
             .len(),
         2
     );
-    drop(files);
     let events = Entry::Main(Entry::of(&key).into_owned());
     let (_, source) = tests::table(
         &tests::statement(&session),

@@ -948,18 +948,6 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
 
         let head = store.finalized(None).unwrap().unwrap();
         let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-        let capture = |blocks| {
-            store
-                .history(
-                    &head,
-                    &[shukuzo_store::import::Requested {
-                        entries: BTreeSet::from([entry.clone()]),
-                        blocks,
-                    }],
-                    Some(&budget),
-                )
-                .unwrap()
-        };
         let view = store.read_view();
         for blocks in prepared {
             let (_, refusal) = view
@@ -974,12 +962,6 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
                 .unwrap();
             assert!(refusal.is_none(), "{refusal:?}");
         }
-        let _ = capture(2..=5)
-            .files(&entry, 2..=5, |source, _| {
-                assert!(!matches!(source, file::Storage::Changes(_)));
-                Ok(())
-            })
-            .unwrap();
         check(&store).await;
     }
 }

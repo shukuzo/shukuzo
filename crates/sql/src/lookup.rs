@@ -440,7 +440,7 @@ fn unindexed(request: &Request, block: u32) -> Result<DataFusionError> {
     let Entry::Index(path) = entry else {
         return Err(error::external("lookup")(StoreError::InvalidSource));
     };
-    let (through, _) = shukuzo_store::code::state(head);
+    let through = shukuzo_store::code::state(head);
     let rows = client
         .declarations(Kind::Index, String::new(), format!("{path}"), through)
         .map_err(failure)?;

@@ -434,29 +434,13 @@ struct Indexed {
 impl<R: StorageRow> Rows<R> {
     pub(crate) fn new(
         core: Arc<Core>,
-        chain: &H256,
-        request: Request,
-        hold: crate::store::Hold,
-        publication: Arc<crate::state::kept::Publication>,
-    ) -> Self {
-        let seed = Seed::state(
-            &publication.committed().published,
-            &request.entry,
-            request.block,
-            request.provenance,
-        );
-        Self::from_seed(core, chain, request, hold, publication, seed)
-    }
-
-    pub(crate) fn from_seed(
-        core: Arc<Core>,
         _chain: &H256,
         request: Request,
         hold: crate::store::Hold,
         publication: Arc<crate::state::kept::Publication>,
-        seed: Seed,
     ) -> Self {
         let Request { entry, block, prefix, limit, provenance, admit } = request;
+        let seed = Seed::state(&publication.committed().published, &entry, block, provenance);
         let branch = Arc::clone(publication.layers(block).branch);
         Self {
             core,
@@ -2382,31 +2366,24 @@ fn admit_retained(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Tombstones {
-    Keep,
-    Drop,
-}
-
 enum BranchAnswer {
     Hit(file::Row),
     Deleted,
     Miss,
 }
 
-/// Resolves `key` at `block` from the open branch when present, dropping tombstones when asked.
+/// Resolves `key` at `block` from the open branch when present, where a deletion is no row.
 fn branch_row(
     published: &Committed,
     child: Option<&[u8]>,
     key: &[u8],
     block: u32,
-    tombstones: Tombstones,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<BranchAnswer, StoreError> {
     let branch = published.branch_at(block);
     let Some(place) = branch.get(Trie::of(child), key) else { return Ok(BranchAnswer::Miss) };
     let value = crate::generation::value(branch.changes(place), place.item());
-    if value.is_none() && matches!(tombstones, Tombstones::Drop) {
+    if value.is_none() {
         return Ok(BranchAnswer::Deleted);
     }
     flat_row(key, place.number(), value.as_ref(), admit).map(BranchAnswer::Hit)
@@ -2428,53 +2405,6 @@ fn live_flat_row(
         Provenance::Applied => applied,
     };
     flat_row(key, written, Some(&value), admit).map(Some)
-}
-
-/// Exact logical point in the supplied immutable source view, resolved through [`PairBatch`].
-/// `admit` keeps what the row holds; what the read admits for its readers is released on return.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one exact point borrows its capture, block, provenance and admission"
-)]
-pub(crate) fn exact_in(
-    core: &Arc<Core>,
-    published: Arc<Committed>,
-    _chain: &H256,
-    entry: &Entry,
-    key: &[u8],
-    block: u32,
-    version: (Provenance, Seed),
-    admit: &mut shukuzo_core::memory::Charge,
-) -> (Result<Option<file::Row>, StoreError>, Reads) {
-    let (provenance, seed) = version;
-    let catalogue = published.published.catalogue.clone();
-    let Ok(child) = StorageEntry::try_from_entry(entry).map(StorageEntry::child) else {
-        return (Err(StoreError::InvalidSource), Vec::new());
-    };
-    let mut batch = PairBatch::new(core, &catalogue, entry, child, provenance, Tombstones::Keep);
-    let mut scratch = admit.split(0);
-    let result = (|| {
-        batch.resolved.push(None);
-        let pair = OrderedPair { key, block, slot: 0, seed };
-        let mut flat_cache = FlatCache::Unloaded;
-        batch.classify(&published, &pair, &mut flat_cache, admit, &mut scratch)?;
-        if batch.needs_flat() {
-            batch.resolve(Some(&published), admit, &mut scratch)?;
-        } else {
-            let has_files = batch.has_pending();
-            // reason: the pending files borrow `catalogue`, so the publication releases first.
-            drop(published);
-            if has_files {
-                crate::probe::reach(crate::probe::Site::Detached);
-            }
-            batch.resolve(None, admit, &mut scratch)?;
-        }
-        Ok(match batch.resolved.pop() {
-            Some(row) => row,
-            None => None,
-        })
-    })();
-    (result, batch.stats)
 }
 
 /// The version of `key` at or before `block` that a reader's held `selection` serves from
@@ -2792,7 +2722,6 @@ struct PairBatch<'batch> {
     chain: H256,
     blocks_per_file: u32,
     provenance: Provenance,
-    tombstones: Tombstones,
     resolved: Vec<Option<file::Row>>,
     stats: Reads,
     segments: BTreeMap<u32, Vec<SegmentWork<'batch>>>,
@@ -2868,10 +2797,6 @@ fn push_bucket<V>(map: &mut BTreeMap<u32, Vec<V>>, key: u32, value: V) {
     }
 }
 
-fn keeps_row(tombstones: Tombstones, row: &file::Row) -> Result<bool, StoreError> {
-    Ok(matches!(tombstones, Tombstones::Keep) || file::storage(row.payload())?.is_some())
-}
-
 fn scan_range_items(
     reader: &mut file::raw::paged::Pages<'_>,
     decoding: &mut file::raw::paged::Decoding,
@@ -2918,7 +2843,6 @@ impl<'batch> PairBatch<'batch> {
         entry: &'batch Entry,
         child: Option<&'batch [u8]>,
         provenance: Provenance,
-        tombstones: Tombstones,
     ) -> Self {
         Self {
             catalogue,
@@ -2927,7 +2851,6 @@ impl<'batch> PairBatch<'batch> {
             chain: core.chain.genesis_hash(),
             blocks_per_file: core.chain.blocks_per_file(),
             provenance,
-            tombstones,
             resolved: Vec::new(),
             stats: Reads::new(),
             segments: BTreeMap::new(),
@@ -2936,17 +2859,9 @@ impl<'batch> PairBatch<'batch> {
         }
     }
 
-    fn has_pending(&self) -> bool {
-        !self.segments.is_empty() || !self.ranges.is_empty() || !self.snapshots.is_empty()
-    }
-
-    fn needs_flat(&self) -> bool {
-        self.ranges.values().any(|items| items.iter().any(|item| !item.after_flat))
-    }
-
     fn resolve(
         &mut self,
-        published: Option<&Committed>,
+        published: &Committed,
         admit: &mut shukuzo_core::memory::Charge,
         scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
@@ -2984,7 +2899,7 @@ impl<'batch> PairBatch<'batch> {
         scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         let OrderedPair { key, block, slot, seed } = *pair;
-        match branch_row(published, self.child, key, block, self.tombstones, admit)? {
+        match branch_row(published, self.child, key, block, admit)? {
             BranchAnswer::Hit(row) => {
                 self.store(slot, Some(row));
                 return Ok(());
@@ -3057,10 +2972,7 @@ impl<'batch> PairBatch<'batch> {
         let history = found.history();
         let value = found.value();
         if history.block <= block {
-            if value.is_none()
-                && (matches!(self.tombstones, Tombstones::Drop)
-                    || boundary.is_some_and(|at| at >= history.block))
-            {
+            if value.is_none() {
                 return Ok(());
             }
             let seeded = snapshot.filter(|at| *at >= history.block);
@@ -3135,7 +3047,7 @@ impl<'batch> PairBatch<'batch> {
                 readers,
             )?;
             if let Some(row) = row
-                && keeps_row(self.tombstones, &row)?
+                && file::storage(row.payload())?.is_some()
             {
                 admit_retained(&row, readers, admit)?;
                 self.store(item.slot, Some(row));
@@ -3146,7 +3058,7 @@ impl<'batch> PairBatch<'batch> {
 
     fn resolve_ranges(
         &mut self,
-        published: Option<&Committed>,
+        published: &Committed,
         admit: &mut shukuzo_core::memory::Charge,
         scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
@@ -3225,7 +3137,7 @@ impl<'batch> PairBatch<'batch> {
 
     fn settle_range(
         &mut self,
-        published: Option<&Committed>,
+        published: &Committed,
         fallback_flat: &mut BTreeMap<&'batch [u8], Option<crate::state::flat::Found>>,
         mut item: RangeWork<'batch>,
         range: u32,
@@ -3235,15 +3147,13 @@ impl<'batch> PairBatch<'batch> {
         if let Some((written, row, held)) = item.best.take() {
             if item.boundary.is_some_and(|bound| written <= bound) {
                 self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
-            } else if keeps_row(self.tombstones, &row)? {
+            } else if file::storage(row.payload())?.is_some() {
                 admit.absorb(held);
                 self.store(item.slot, Some(row));
             }
             return Ok(());
         }
         if !item.after_flat {
-            let published =
-                published.expect("an unapplied closed range miss borrows the publication");
             if !fallback_flat.contains_key(item.key) {
                 let point = EntryKey { entry: self.entry, key: item.key };
                 let loaded = flat::<crate::state::flat::Found>(published, &point, scratch)?;
@@ -3354,7 +3264,7 @@ impl<'batch> PairBatch<'batch> {
                 readers,
             )?;
             if let Some(row) = row
-                && keeps_row(self.tombstones, &row)?
+                && file::storage(row.payload())?.is_some()
             {
                 admit_retained(&row, readers, admit)?;
                 self.store(item.slot, Some(row));
@@ -3430,8 +3340,7 @@ pub(crate) fn pairs(
     }
     let child = StorageEntry::try_from_entry(entry)?.child();
     let facts = &published.published;
-    let mut batch =
-        PairBatch::new(core, &facts.catalogue, entry, child, provenance, Tombstones::Drop);
+    let mut batch = PairBatch::new(core, &facts.catalogue, entry, child, provenance);
     admit.reserve(&mut batch.resolved, pairs.len())?;
     batch.resolved.resize_with(pairs.len(), || None);
     let mut ordered: Vec<OrderedPair<'_>> = Vec::new();
@@ -3456,8 +3365,32 @@ pub(crate) fn pairs(
             batch.classify(published, pair, &mut flat_cache, admit, &mut scratch)?;
         }
     }
-    batch.resolve(Some(published), admit, &mut scratch)?;
+    batch.resolve(published, admit, &mut scratch)?;
     Ok((batch.resolved, batch.stats))
+}
+
+/// One pair of `entry` in this publication, with the files its read used.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn one(
+    core: &Core,
+    published: &Committed,
+    entry: &Entry,
+    key: &[u8],
+    block: u32,
+    provenance: Provenance,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> (Result<Option<file::Row>, StoreError>, Reads) {
+    match pairs(core, published, entry, &[(Some(key), block)], provenance, admit) {
+        Ok((mut rows, reads)) => {
+            let row = match rows.pop() {
+                Some(row) => row,
+                None => None,
+            };
+            admit.shrink(rows.capacity() * size_of::<Option<file::Row>>());
+            (Ok(row), reads)
+        }
+        Err(error) => (Err(error), Vec::new()),
+    }
 }
 
 /// Constructs a [`Rows`] stream directly from a pinned publication without capturing history.
@@ -3487,17 +3420,15 @@ pub(crate) fn as_of_rows(
         return Err(StoreError::InvalidPrefix);
     }
     let hold = crate::store::Hold::Read(core.lease(block));
-    let seed = Seed::state(&published.published, &entry, block, provenance);
     let limit = Limit { rows: max_rows, bytes: max_bytes };
     let chain = core.chain.genesis_hash();
     let publication = Arc::new(crate::state::kept::Publication::new(&core, published));
-    let mut rows = Rows::from_seed(
+    let mut rows = Rows::new(
         core,
         &chain,
         Request { entry, block, prefix, limit, provenance, admit },
         hold,
         publication,
-        seed,
     );
     if let Some(key) = after {
         rows.seek(&Bound::Excluded(key), &Bound::Unbounded)?;
@@ -3507,15 +3438,9 @@ pub(crate) fn as_of_rows(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// Exact logical point: select the version from history, then decode only its payload. At the
-    /// flat state's block or later, the key's flat row answers with the block that wrote it.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one synchronous point borrows its block facts, provenance choice and import"
-    )]
+    /// One pair of the current publication under `hold`, with the files its read used.
     pub(crate) fn exact(
         core: &Arc<Core>,
-        chain: &H256,
         entry: &Entry,
         key: &[u8],
         block: u32,
@@ -3527,8 +3452,34 @@ pub(crate) mod tests {
         if let Err(error) = hold.check(&published.published, block) {
             return (Err(error), Vec::new());
         }
-        let seed = Seed::state(&published.published, entry, block, provenance);
-        exact_in(core, published, chain, entry, key, block, (provenance, seed), admit)
+        one(core, &published, entry, key, block, provenance, admit)
+    }
+
+    /// The block deleting `key`, where its last change in `blocks` is a deletion.
+    pub(crate) fn deleted(
+        core: &Arc<Core>,
+        entry: &Entry,
+        key: &[u8],
+        blocks: RangeInclusive<u32>,
+    ) -> Option<u32> {
+        let hold = crate::store::Hold::Work(core.lease(*blocks.start()));
+        let mut changes = crate::import::cursor::Rows::try_new(
+            core.published.load_full(),
+            &core.chain.genesis_hash(),
+            Storage::Changes(entry.clone()),
+            blocks,
+            hold,
+        )
+        .unwrap();
+        let mut last = None;
+        while let Some(page) = changes
+            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+        {
+            last = page.into_iter().rfind(|row| row.key() == key).or(last);
+        }
+        let last = last?;
+        file::storage(last.payload()).unwrap().is_none().then_some(last.block)
     }
 
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -3921,7 +3872,6 @@ pub(crate) mod tests {
                 let point = || {
                     exact(
                         store.core(),
-                        &store.chain().genesis_hash(),
                         &entry,
                         key,
                         1,
@@ -4094,7 +4044,6 @@ pub(crate) mod tests {
 
                         let (row, reads) = exact(
                             store.core(),
-                            &store.chain().genesis_hash(),
                             &entry,
                             wanted,
                             block,
@@ -4110,18 +4059,15 @@ pub(crate) mod tests {
                             (3, 3..) => Some((base + 3, None)),
                             _ => Some((base + 1, Some(b"base".as_slice()))),
                         };
-                        assert_eq!(
-                            row.as_ref().map(|row| row.block),
-                            expected.map(|row| row.0),
-                            "{block}, {key}"
-                        );
-                        assert_eq!(
-                            row.as_ref().map(|row| file::storage(row.payload())
-                                .unwrap()
-                                .map(|value| value.bytes)),
-                            expected.map(|row| row.1),
-                            "{block}, {key}"
-                        );
+                        let value = row.as_ref().map(|row| {
+                            let value = file::storage(row.payload()).unwrap();
+                            (row.block, value.map(|value| value.bytes))
+                        });
+                        let deletion = || {
+                            let changes = base + 2..=block.max(base + 2);
+                            deleted(store.core(), &entry, wanted, changes).map(|at| (at, None))
+                        };
+                        assert_eq!(value.or_else(deletion), expected, "{block}, {key}");
                         if let Some(row) = &row {
                             assert_eq!(row.key(), wanted);
                         }
@@ -4222,7 +4168,6 @@ pub(crate) mod tests {
 
         let (row, _) = exact(
             store.core(),
-            &store.chain().genesis_hash(),
             &entry,
             &key,
             next + 2,
@@ -4259,7 +4204,6 @@ pub(crate) mod tests {
 
         let (row, _) = exact(
             store.core(),
-            &store.chain().genesis_hash(),
             &entry,
             b"key",
             1,
@@ -4885,7 +4829,6 @@ pub(crate) mod tests {
         let check = |store: &Arc<crate::Store>, blocks: &[u32], snapshots: &Snapshots| {
             let head = store.authority_set().head().unwrap().clone();
             let view = store.read_view();
-            let genesis = store.chain().genesis_hash();
             let mut admit = shukuzo_core::memory::Charge::default();
             for &block in blocks {
                 let (expected_main, expected_child) = &snapshots[&block];
@@ -4903,7 +4846,6 @@ pub(crate) mod tests {
                         for key in keys {
                             let (row, _) = exact(
                                 store.core(),
-                                &genesis,
                                 entry,
                                 key,
                                 block,
@@ -5123,7 +5065,6 @@ pub(crate) mod tests {
         let mut refuse = crate::tests::observed_charge(|_| false);
         let (row, _) = exact(
             reopened.store.core(),
-            &reopened.store.chain().genesis_hash(),
             &main_entry,
             &main_keys[0],
             tip,

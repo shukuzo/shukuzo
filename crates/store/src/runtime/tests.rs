@@ -113,7 +113,7 @@ fn aura_slot_duration_persists_before_sharing() {
 }
 
 #[test]
-fn raw_calls_restore_the_metadata_index_after_pruning() {
+fn a_later_answer_restores_the_metadata_index_after_pruning() {
     let blob = crate::import::tests::kept::runtime(true);
     for typed in [true, false] {
         let mut history =
@@ -137,7 +137,7 @@ fn raw_calls_restore_the_metadata_index_after_pruning() {
             let read = history.store.core().db.begin_read().unwrap();
             assert!(read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().is_none());
         }
-        let _ = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
+        let _ = code.aura_slot_duration().unwrap();
         assert_eq!(facts.typed.get().is_some(), typed);
         {
             let read = history.store.core().db.begin_read().unwrap();
@@ -165,12 +165,12 @@ fn cold_core_version_reads_one_record_without_typing_metadata() {
     let state = history.store.state().unwrap();
     let lookups = || crate::sync::testing::counts(&history.store).runtime_lookups;
     let before = lookups();
-    let selection = state.execution_code(sp_core::traits::CallContext::Offchain).unwrap();
+    let selection = state.execution_code().unwrap();
     let code = selection.code();
-    let answer = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
-    assert_eq!(answer.get(), format!(r#""0x{}""#, hex::encode(code.version().encode())));
+    let (version, _) = runtime::record(&history.store.read_view(), &code.hash(), None).unwrap();
+    assert_eq!(*code.version(), version);
     assert_eq!(lookups() - before, 1);
-    let facts = code.facts.get().unwrap();
+    let facts = code.record().unwrap();
     assert!(facts.selected.get().is_some());
     assert!(facts.typed.get().is_none());
 }
@@ -179,7 +179,7 @@ fn cold_core_version_reads_one_record_without_typing_metadata() {
 fn child_root_versions_reuse_the_selected_parent_code() {
     let history = crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
     let state = history.store.state().unwrap();
-    let parent = state.code(sp_core::traits::CallContext::Onchain).unwrap();
+    let parent = state.code().unwrap();
     let version = parent.code().version();
     let before = crate::sync::testing::counts(&history.store).runtime_lookups;
     for _ in 0..2 {
@@ -200,19 +200,19 @@ fn damaged_version_prefix_preserves_store_and_state_errors() {
     let write = store.core().db.begin_write().unwrap();
     let _ =
         write.open_table(runtime::PREPARED).unwrap().insert(hash, b"damaged".as_slice()).unwrap();
-    write.commit().unwrap();
+    store.commit_unfinalized(write).unwrap();
 
-    let state = store.state().unwrap().runtime_version().unwrap_err();
+    let state = store.state().unwrap().code().unwrap().code().metadata().unwrap_err();
     assert!(
         matches!(state, StoreError::InvalidScale(shukuzo_core::scale::ScaleError::Decode(_))),
         "{state}"
     );
-    let stored = store.runtime_version(&hash).unwrap_err();
+    let stored = runtime::record(&store.read_view(), &hash, None).unwrap_err();
     assert!(matches!(stored, StoreError::Decode(_)), "{stored}");
 }
 
 #[test]
-fn version_and_raw_calls_do_not_decode_the_type_registry() {
+fn version_and_recorded_answers_do_not_decode_the_type_registry() {
     let directory = tempfile::tempdir().unwrap();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
@@ -235,8 +235,7 @@ fn version_and_raw_calls_do_not_decode_the_type_registry() {
 
     let code = store.runtime(runtime.blob()).unwrap();
     assert_eq!(code.version(), runtime.version());
-    let call = Call::parse("Core_version", &[]).unwrap();
-    assert_eq!(code.serialized_call(call).unwrap().get(), r#""0x2a""#);
+    assert_eq!(code.record().unwrap().core.get().unwrap().as_ref(), [42]);
     assert!(matches!(code.metadata(), Err(StoreError::InvalidScale(_))));
 }
 
@@ -248,7 +247,7 @@ fn persisted_calls_keep_the_first_canonical_response() {
         let calls: Vec<_> = (0..count).map(|index| [index as u8; 3]).collect();
         let prepared =
             restore(&encoded, calls.iter().map(|bytes| (Call::CORE, bytes.as_slice()))).unwrap();
-        assert_eq!(prepared.core.response.get().unwrap().as_ref(), [0; 3]);
+        assert_eq!(prepared.core.get().unwrap().as_ref(), [0; 3]);
         assert!(prepared.aura.get().is_none());
     }
 }
@@ -278,14 +277,20 @@ fn a_response_only_row_records_the_first_selection_failure() {
     let blob = shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]);
     let hash = {
         let store = open();
-        let code = store.runtime(&blob).unwrap();
-        let _ = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
-        code.hash()
+        let hash = sp_crypto_hashing::blake2_256(&blob);
+        let row = (&version, None::<runtime::Selection<Resolution>>, None::<Vec<u8>>).encode();
+        let write = store.core().db.begin_write().unwrap();
+        let _ = write.open_table(runtime::PREPARED).unwrap().insert(hash, row.as_slice()).unwrap();
+        let answer = version.encode();
+        runtime::write_responses(&write, &hash, [(Call::CORE, answer.as_slice())].into_iter())
+            .unwrap();
+        write.commit().unwrap();
+        hash
     };
     {
         let store = open();
         let facts = runtime::stored_preparation(&store, &hash).unwrap().unwrap();
-        assert_eq!(facts.core.response.get().unwrap().as_ref(), version.encode());
+        assert_eq!(facts.core.get().unwrap().as_ref(), version.encode());
         assert!(facts.metadata().unwrap().is_none());
         let write = store.core().db.begin_write().unwrap();
         let cache = store.runtimes();
@@ -317,7 +322,7 @@ fn a_live_caller_keeps_the_selection_and_responses_recorded_at_admission() {
         let store = open();
         let code = store.runtime(&blob).unwrap();
         let hash = code.hash();
-        let _ = code.serialized_call(Call::CORE).unwrap();
+        let _ = code.aura_slot_duration().unwrap();
         let write = store.core().db.begin_write().unwrap();
         let cache = store.runtimes();
         let selection = cache.admitted(&write, &hash, || Ok(Some(&blob))).unwrap().unwrap();
@@ -329,13 +334,13 @@ fn a_live_caller_keeps_the_selection_and_responses_recorded_at_admission() {
             bytes
         );
         let recorded = admitted.encode();
-        let _ = code.serialized_call(Call::METADATA).unwrap();
-        (hash, code.version().encode(), recorded)
+        let _ = code.metadata().unwrap();
+        (hash, code.version().clone(), recorded)
     };
     let store = open();
     let held = runtime::stored_preparation(&store, &hash).unwrap().unwrap();
-    assert_eq!(held.core.response.get().unwrap().as_ref(), version);
-    assert_eq!(held.legacy.response.get().unwrap().as_ref(), bytes.encode());
+    assert_eq!(held.version, version);
+    assert_eq!(held.legacy.get().unwrap().as_ref(), bytes.encode());
     assert_eq!(
         held.selected_bytes(held.selected.get().unwrap().as_ref().unwrap().1).unwrap(),
         bytes
@@ -349,7 +354,7 @@ fn a_live_caller_keeps_the_selection_and_responses_recorded_at_admission() {
 }
 
 #[test]
-fn metadata_state_call_preparation_flushes_before_sharing() {
+fn metadata_preparation_flushes_before_sharing() {
     let directory = tempfile::tempdir().unwrap();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
@@ -365,6 +370,7 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
                 ),
                 ("Metadata_metadata_versions", vec![123_u32].encode()),
                 ("Metadata_metadata_at_version", vec![1]),
+                ("AuraApi_slot_duration", 6000_u64.encode()),
             ]))
             .unwrap()
     };
@@ -372,7 +378,7 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let cold = runtime("cold");
     let empty = cold.record().unwrap();
     let initial = empty.snapshot();
-    let raw = code.serialized_call(Call::CORE).unwrap();
+    let _ = code.aura_slot_duration().unwrap();
     let facts = code.record().unwrap();
     let before = facts.snapshot();
     let wrong = redb::TableDefinition::<u8, u8>::new(runtime::PREPARED.name());
@@ -381,11 +387,9 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let _ = write.open_table(wrong).unwrap();
     write.commit().unwrap();
 
-    for call in [Call::CORE, Call::METADATA, Call::VERSIONS, Call::version(123)] {
-        for _ in 0..2 {
-            assert!(matches!(cold.serialized_call(call), Err(StoreError::AccessDatabase(_))));
-            assert_eq!(empty.snapshot(), initial);
-        }
+    for _ in 0..2 {
+        assert!(matches!(cold.metadata(), Err(StoreError::AccessDatabase(_))));
+        assert_eq!(empty.snapshot(), initial);
     }
     let error = code.metadata().unwrap_err();
     assert!(
@@ -412,220 +416,7 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     )
     .unwrap();
     assert!(persisted.metadata().unwrap().is_some());
-    let response = &persisted.core;
-    assert_eq!(response.serialized(response.response.get().unwrap()).unwrap().get(), raw.get());
-}
-
-/// Typed consumers and decoded runtime facts allocate no unused raw-RPC JSON view.
-#[test]
-fn metadata_state_call_serializes_only_on_rpc() {
-    let unserialized = |facts: &Prepared| {
-        facts.core.serialized.get().is_none()
-            && facts.legacy.serialized.get().is_none()
-            && facts.versions.response.serialized.get().is_none()
-            && facts.versions.calls.get().is_none_or(|versions| match versions {
-                Ok(calls) => calls.iter().all(|(_, response)| response.serialized.get().is_none()),
-                Err(_) => true,
-            })
-    };
-    let blob = shukuzo_test_support::runtime::metadata_code(
-        1,
-        1,
-        shukuzo_test_support::runtime::empty_metadata(),
-    );
-    let executor = shukuzo_test_support::runtime::executor();
-    let code = runtime::Code::try_new(&blob, &executor).unwrap();
-    let _ = code.metadata().unwrap();
-    let facts = code.record().unwrap();
-    assert!(unserialized(&facts));
-    let encoded = facts.snapshot();
-    let restored = Arc::new(restore(&encoded.0, facts.responses()).unwrap());
-    assert!(unserialized(&restored));
-    let reopened = runtime::Code::authenticated(
-        &blob,
-        &code.hash(),
-        Some(restored),
-        &executor,
-        std::sync::Weak::new(),
-    )
-    .unwrap();
-    let _ = reopened.metadata().unwrap();
-    let _ = reopened.serialized_metadata().unwrap();
-    let facts = reopened.record().unwrap();
-    assert!(unserialized(&facts));
-    let first = reopened.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
-    let second = reopened.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
-    assert!(Arc::ptr_eq(&first, &second));
-    let (_, warm_bytes) = crate::tests::allocated_bytes(|| {
-        let _ = reopened.serialized_metadata().unwrap();
-        let _ = reopened.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
-    });
-    assert_eq!((crate::tests::calls(), warm_bytes), (0, 0), "a warm answer is shared, not built");
-    assert_eq!(facts.snapshot(), encoded);
-
-    let raw_first = runtime::Code::try_new(&blob, &executor).unwrap();
-    let first = raw_first.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
-    let _ = raw_first.metadata().unwrap();
-    let second = raw_first.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
-    assert!(Arc::ptr_eq(&first, &second));
-}
-
-fn metadata_calls(versions: Option<&[u8]>) -> Vec<u8> {
-    let version =
-        shukuzo_test_support::runtime::version("calls", 1, 1, &[("Core", 5), ("Metadata", 1)]);
-    let versions = match versions {
-        Some(bytes) => {
-            let data: String = bytes.iter().map(|byte| format!("\\{byte:02x}")).collect();
-            format!(
-                r#"(data (i32.const 0) "{data}")
-                (func (export "Metadata_metadata_versions") (param i32 i32) (result i64) i64.const {})"#,
-                sp_runtime_interface::pack_ptr_and_len(0, bytes.len() as u32)
-            )
-        }
-        None => String::new(),
-    };
-    let blob = wat::parse_str(format!(
-        r#"(module
-            (memory (export "memory") 2)
-            (global (export "__heap_base") i32 (i32.const 65536))
-            {versions}
-            (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const 0)
-            (func (export "Metadata_metadata_at_version")
-                (param $ptr i32) (param $len i32) (result i64)
-                (i64.or (i64.extend_i32_u (local.get $ptr))
-                    (i64.shl (i64.extend_i32_u (local.get $len)) (i64.const 32)))))"#,
-    ))
-    .unwrap();
-    sp_version::embed::embed_runtime_version(&blob, version).unwrap()
-}
-
-#[test]
-fn metadata_state_call_retains_the_codes_list() {
-    let versions: Vec<u32> = (100..132).chain([u32::MAX, 0, u32::MAX]).collect();
-    let blob = metadata_calls(Some(&versions.encode()));
-    let executor = shukuzo_test_support::runtime::executor();
-    let code = runtime::Code::try_new(&blob, &executor).unwrap();
-    let responses: Vec<_> = versions
-        .iter()
-        .map(|version| {
-            code.serialized_call(
-                Call::parse("Metadata_metadata_at_version", &version.encode()).unwrap(),
-            )
-            .unwrap()
-        })
-        .collect();
-    let facts = code.record().unwrap();
-    assert!(facts.aura.get().is_none(), "metadata belongs only to its response owners");
-    let restored = Arc::new(restore(&facts.encode(), facts.responses()).unwrap());
-    let reopened = runtime::Code::authenticated(
-        &blob,
-        &code.hash(),
-        Some(restored),
-        &executor,
-        std::sync::Weak::new(),
-    )
-    .unwrap();
-    for (version, response) in versions.iter().zip(responses) {
-        let again = code
-            .serialized_call(
-                Call::parse("Metadata_metadata_at_version", &version.encode()).unwrap(),
-            )
-            .unwrap();
-        assert!(Arc::ptr_eq(&response, &again), "listed version {version}");
-        assert_eq!(
-            reopened
-                .serialized_call(
-                    Call::parse("Metadata_metadata_at_version", &version.encode()).unwrap()
-                )
-                .unwrap()
-                .get(),
-            response.get()
-        );
-    }
-}
-
-#[test]
-fn metadata_state_call_keys_and_errors() {
-    let directory = tempfile::tempdir().unwrap();
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let code = store.runtime(&metadata_calls(Some(&vec![14_u32, 15, 17].encode()))).unwrap();
-    let row = || {
-        let read = store.core().db.begin_read().unwrap();
-        runtime::load(&read, &code.hash()).unwrap().map(|facts| facts.snapshot())
-    };
-    assert_eq!(
-        code.serialized_call(
-            Call::parse("Metadata_metadata_at_version", &16_u32.encode()).unwrap()
-        )
-        .unwrap()
-        .get(),
-        "\"0x10000000\""
-    );
-    assert!(row().is_none(), "an unlisted call must create no runtime record");
-    let facts = code.record().unwrap();
-    let call = Call::parse("Metadata_metadata_at_version", &17_u32.encode()).unwrap();
-    assert!(matches!(facts.requested(call), runtime::Requested::Version(17)));
-    let listed = code
-        .serialized_call(Call::parse("Metadata_metadata_at_version", &17_u32.encode()).unwrap())
-        .unwrap();
-    assert_eq!(listed.get(), "\"0x11000000\"");
-    let written = row().unwrap();
-    let shared = code.unserialized_call(call).unwrap();
-    assert!(Arc::ptr_eq(&listed, &shared));
-    assert_eq!(row().unwrap(), written);
-    assert_eq!(
-        code.serialized_call(
-            Call::parse("Metadata_metadata_at_version", &14_u32.encode()).unwrap()
-        )
-        .unwrap()
-        .get(),
-        "\"0x0e000000\""
-    );
-    assert_eq!(
-        code.serialized_call(
-            Call::parse("Metadata_metadata_at_version", &15_u32.encode()).unwrap()
-        )
-        .unwrap()
-        .get(),
-        "\"0x0f000000\""
-    );
-    let legacy = code.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
-    let before = row().expect("a cold listed call persists its facts");
-    for version in 100_u32..120 {
-        let _ = code
-            .serialized_call(
-                Call::parse("Metadata_metadata_at_version", &version.encode()).unwrap(),
-            )
-            .unwrap();
-    }
-    assert_eq!(row().unwrap(), before, "unlisted calls must not change runtime records");
-    assert!(Arc::ptr_eq(
-        &listed,
-        &code
-            .serialized_call(Call::parse("Metadata_metadata_at_version", &17_u32.encode()).unwrap())
-            .unwrap()
-    ));
-    assert!(Arc::ptr_eq(
-        &legacy,
-        &code.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap()
-    ));
-
-    for blob in [metadata_calls(Some(b"invalid")), metadata_calls(None)] {
-        let uncached = store.runtime(&blob).unwrap();
-        assert_eq!(
-            uncached
-                .serialized_call(
-                    Call::parse("Metadata_metadata_at_version", &14_u32.encode()).unwrap()
-                )
-                .unwrap()
-                .get(),
-            "\"0x0e000000\""
-        );
-        let read = store.core().db.begin_read().unwrap();
-        let table = read.open_table(runtime::PREPARED).unwrap();
-        assert!(table.get(uncached.hash()).unwrap().is_none());
-    }
+    assert_eq!(persisted.aura.get().unwrap().response, 6000_u64.encode());
 }
 
 #[test]
@@ -685,35 +476,6 @@ fn blocked_preparation_survives_code_eviction() {
     let hash = sp_crypto_hashing::blake2_256(&blob);
     let touched = runtime::stored_preparation(&store, &hash).unwrap().unwrap();
     assert!(Arc::ptr_eq(&touched, &store.runtimes().prepared(&hash).unwrap()));
-}
-
-#[test]
-fn runtime_calls_refuse_noncanonical_method_arguments() {
-    for method in ["Core_version", "Metadata_metadata", "Metadata_metadata_versions"] {
-        let call = Call::parse(method, &[]).unwrap();
-        assert_eq!(call.method(), method);
-        assert_eq!(call.input(), Vec::<u8>::new());
-        assert_eq!(Call::parse(call.method(), &call.input()), Some(call));
-        for input in [b"\0".as_slice(), &[0, 0, 0, 0]] {
-            assert_eq!(Call::parse(method, input), None, "{method}: {input:?}");
-        }
-    }
-    let method = "Metadata_metadata_at_version";
-    for version in [0_u32, 1, 14, 16, 0x0102_0304, u32::MAX] {
-        let input = version.to_le_bytes();
-        let call = Call::parse(method, &input).unwrap();
-        assert_eq!(call.method(), method);
-        assert_eq!(call.input(), input);
-        assert_eq!(Call::parse(call.method(), &call.input()), Some(call));
-    }
-    for length in [0, 1, 2, 3, 5, 8] {
-        assert_eq!(Call::parse(method, &[0; 8][..length]), None, "{length}");
-    }
-    for method in ["", "Metadata_unknown", "core_version", "Core_version\0"] {
-        for input in [b"".as_slice(), &[0, 0, 0, 0]] {
-            assert_eq!(Call::parse(method, input), None, "{method:?}: {input:?}");
-        }
-    }
 }
 
 #[test]

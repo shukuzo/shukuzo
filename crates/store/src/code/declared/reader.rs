@@ -1083,7 +1083,7 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
     let mut current: Option<Runtime> = None;
     let mut first = 0;
     for selection in
-        code::declared::selections(&table, code::state(*blocks.start()).0..=code::state(head).0)?
+        code::declared::selections(&table, code::state(*blocks.start())..=code::state(head))?
     {
         let (state, runtime) = selection?;
         if state != 0 {
@@ -1178,7 +1178,7 @@ fn unavailable(
     block: u32,
     charge: &mut Charge,
 ) -> StoreError {
-    let Some(code) = code else { return StoreError::MissingCode { block: code::state(block).0 } };
+    let Some(code) = code else { return StoreError::MissingCode { block: code::state(block) } };
     match read
         .open_table(crate::runtime::PREPARED)
         .map_err(StoreError::from)
@@ -1226,54 +1226,6 @@ pub(crate) fn require(
         return Err(StoreError::MissingHistory { block });
     }
     Ok(())
-}
-
-type IdentityRuns = Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)>;
-
-/// The execution metadata identities over `blocks` in `current`, `None` where `:code` is not kept
-/// or its runtime is unread.
-pub(crate) fn identities(
-    chain: &crate::chain::Chain,
-    current: &crate::store::Committed,
-    blocks: &RangeInclusive<u32>,
-    charge: &mut Charge,
-) -> Result<IdentityRuns, StoreError> {
-    let mut working = charge.split(0);
-    let held = history::kept(chain, current, &code::parents(blocks), &mut working)?;
-    let prepared = current.read.open_table(crate::runtime::PREPARED)?;
-    let mut runs = IdentityRuns::new();
-    visit(&current.read, blocks, *blocks.end(), |interval, runtime| {
-        let start = (*interval.start()).max(*blocks.start());
-        let end = (*interval.end()).min(*blocks.end());
-        if start > end {
-            return Ok(true);
-        }
-        let identity = match runtime {
-            Runtime::Read(code) => {
-                let mut scratch = charge.split(0);
-                let Selected { resolution: Some(Ok(outcomes)), spec: _, metadata: _ } =
-                    selected(&prepared, &code, &mut scratch)?
-                else {
-                    return Err(StoreError::RecordMismatch);
-                };
-                Some(outcomes.identity)
-            }
-            Runtime::Unread(_) | Runtime::Missing => None,
-        };
-        for (sub, is_kept) in crate::close::changes::split_kept(start..=end, &held, &mut working)? {
-            let value = if is_kept { identity } else { None };
-            if let Some((last_range, last_id)) = runs.last_mut()
-                && *last_id == value
-                && last_range.end().checked_add(1) == Some(*sub.start())
-            {
-                *last_range = *last_range.start()..=*sub.end();
-            } else {
-                history::push(&mut runs, (sub, value), charge)?;
-            }
-        }
-        Ok(true)
-    })?;
-    Ok(runs)
 }
 
 /// One declared pallet error arm active at a source state.

@@ -324,19 +324,16 @@ fn unknown_block_names_the_block() {
     ]);
     let history = |range: core::ops::RangeInclusive<u32>| {
         store
+            .read_view()
             .history(
                 &head,
                 &[crate::import::Requested { entries: entries.clone(), blocks: range.clone() }],
                 None,
             )
-            .and_then(|history| {
-                let rows = history.rows(&entries, range, None)?;
-                crate::availability::require(&rows, &entries)?;
-                Ok(rows)
-            })
+            .and_then(|history| history.require(&entries, range, None))
     };
-    let _ = history(4092..=4095).unwrap();
-    let _ = history(4091..=4095).unwrap();
+    history(4092..=4095).unwrap();
+    history(4091..=4095).unwrap();
     let published = store.core().published.load();
     assert_eq!(published.published.states(4095), Some(4091..=4095));
     drop(published);
@@ -348,13 +345,18 @@ fn unknown_block_names_the_block() {
         sc_client_api::backend::TrieCacheContext::Untrusted,
     )
     .unwrap();
-    let (row, _) = store.require_point(&head, &entry("Written"), 4091).unwrap().row(
-        &key("Written", 0),
-        Provenance::Applied,
-        &mut shukuzo_core::memory::Charge::default(),
-    );
+    let (rows, _) = store
+        .read_view()
+        .point_pairs(
+            &head,
+            &entry("Written"),
+            &[(Some(&key("Written", 0)), 4091)],
+            Provenance::Applied,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap();
     assert_eq!(
-        row.unwrap().map(|row| crate::file::storage(row.payload())
+        rows[0].as_ref().map(|row| crate::file::storage(row.payload())
             .unwrap()
             .unwrap()
             .bytes
@@ -417,13 +419,19 @@ fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
         .storage(&key)
         .unwrap();
     assert_eq!(expected, None);
-    let (ordinary, _) = store.require_point(&head, &entry, 2).unwrap().row(
-        &key,
-        Provenance::Applied,
-        &mut shukuzo_core::memory::Charge::default(),
-    );
-    assert!(ordinary.unwrap().is_none());
+    let (ordinary, _) = store
+        .read_view()
+        .point_pairs(
+            &head,
+            &entry,
+            &[(Some(&key), 2)],
+            Provenance::Applied,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap();
+    assert!(ordinary[0].is_none());
     let captured = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 1..=2 }],
@@ -473,14 +481,14 @@ fn captured_history_keeps_its_original_sources() {
         })
         .collect();
     let open = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested { entries: absent.clone(), blocks: 4095..=4095 }],
             None,
         )
         .unwrap();
-    let rows = open.rows(&absent, 4095..=4095, None).unwrap();
-    assert!(rows.iter().all(|row| absent.iter().all(|entry| row.absent.contains(entry))));
+    open.require(&absent, 4095..=4095, None).unwrap();
     drop(open);
     for (kind, file) in snapshots {
         let _ = replace(&store, &kind, 4092, Some(file));
@@ -502,6 +510,7 @@ fn captured_history_keeps_its_original_sources() {
         .cloned()
         .collect();
     let captured = store
+        .read_view()
         .history(
             &head,
             &[
@@ -511,16 +520,14 @@ fn captured_history_keeps_its_original_sources() {
             None,
         )
         .unwrap();
-    assert_eq!(captured.rows(&named, range.clone(), None).unwrap(), expected);
-    let rows = captured.rows(&absent, 4093..=4095, None).unwrap();
-    crate::availability::require(&rows, &absent).unwrap();
-    assert!(rows.as_slice().iter().all(
-        |crate::availability::Row { available, absent: empty, at: _ }| {
-            absent.iter().all(|entry| available.contains(entry) && empty.contains(entry))
-        }
-    ));
+    for row in expected.as_slice() {
+        let available = row.available.iter().cloned().collect();
+        captured.require(&available, row.at..=row.at, None).unwrap();
+    }
+    captured.require(&absent, 4093..=4095, None).unwrap();
     let read = || {
-        let rows = captured.rows(&entries, range.clone(), None).unwrap();
+        let kept: Vec<_> =
+            entries.iter().map(|entry| captured.kept(entry, range.clone()).unwrap()).collect();
         let mut input = captured
             .scan(&Kind::Storage(Storage::Changes(entry("Written"))), range.clone())
             .unwrap();
@@ -533,7 +540,7 @@ fn captured_history_keeps_its_original_sources() {
                 page.into_iter().map(|row| (row.key().to_vec(), row.block, row.payload().to_vec())),
             );
         }
-        (rows, values)
+        (kept, values)
     };
     let expected = read();
     let kind = Kind::Storage(Storage::Changes(entry("Written")));
@@ -570,7 +577,8 @@ fn captured_history_keeps_its_original_sources() {
     let requested =
         crate::import::Requested { entries: BTreeSet::from([child.clone()]), blocks: 4092..=4094 };
     let read_child = || {
-        let capture = store.history(&head, core::slice::from_ref(&requested), None).unwrap();
+        let capture =
+            store.read_view().history(&head, core::slice::from_ref(&requested), None).unwrap();
         capture
             .point_row(
                 &child,
@@ -590,7 +598,7 @@ fn captured_history_keeps_its_original_sources() {
     assert!(matches!(read_child(), Err(StoreError::MissingHistory { block: 4093 })));
     let missing =
         crate::import::Requested { entries: BTreeSet::from([child.clone()]), blocks: 4093..=4095 };
-    let capture = store.history(&head, core::slice::from_ref(&missing), None).unwrap();
+    let capture = store.read_view().history(&head, core::slice::from_ref(&missing), None).unwrap();
     assert_eq!(capture.kept(&child, missing.blocks.clone()).unwrap(), []);
     for block in missing.blocks.clone() {
         let (row, _) = capture.point_row(
@@ -602,8 +610,7 @@ fn captured_history_keeps_its_original_sources() {
         );
         assert!(matches!(row, Err(StoreError::MissingHistory { block: at }) if at == block));
     }
-    let rows = capture.rows(&missing.entries, missing.blocks, None).unwrap();
-    let announced = rows.iter().any(|row| row.available.contains(&child));
+    let announced = !capture.kept(&child, missing.blocks).unwrap().is_empty();
 
     let (_directory, store, _) = history_with_child_values(
         core::array::from_fn(|_| code.clone()),
@@ -632,7 +639,7 @@ fn captured_history_keeps_its_original_sources() {
         entries: BTreeSet::from([live.clone(), child.clone()]),
         blocks: 4093..=4093,
     };
-    let capture = store.history(&head, &[requested], None).unwrap();
+    let capture = store.read_view().history(&head, &[requested], None).unwrap();
     let read = |entry| {
         capture
             .point_row(
@@ -653,7 +660,7 @@ fn captured_history_keeps_its_original_sources() {
     // ChildRoots snapshot, hiding a missing predecessor in the live child's capture.
     let only =
         crate::import::Requested { entries: BTreeSet::from([live.clone()]), blocks: 4093..=4093 };
-    let capture = store.history(&head, &[only], None).unwrap();
+    let capture = store.read_view().history(&head, &[only], None).unwrap();
     let mut points = Vec::new();
     let mut cursors = Vec::new();
     for provenance in [Provenance::Applied, Provenance::Reported] {
@@ -698,6 +705,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
     let head = store.authority_set().head().unwrap().clone();
     let entry = entry("Written");
     let captured = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested {
@@ -725,22 +733,44 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
             1,
             "a point decodes the one page holding its run and its value"
         );
-        let calls = calls.load(Ordering::Relaxed);
-        assert!(calls > 0);
-        for refusal in 1..=calls {
+        let admitted = calls.swap(0, Ordering::Relaxed);
+        assert!(admitted > 0);
+        for refusal in 1..=admitted {
             let count = AtomicUsize::new(0);
             let mut admit = crate::tests::observed_charge(move |_| {
                 count.fetch_add(1, Ordering::Relaxed) + 1 != refusal
             });
-            let (value, reads) =
+            let (value, _) =
                 captured.point_row(&entry, block, &query, Provenance::Applied, &mut admit);
             let error = value.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Exhausted);
             assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
-            assert!(reads.len() <= 1 && reads.iter().all(|read| read.payloads <= 1), "{reads:?}");
-            // Only the last charge happens with a reader open.
-            assert_eq!(!reads.is_empty(), refusal == calls, "{block}: {refusal}");
         }
+        // A page of rows keeps the reads it made before its last charge is refused.
+        let first = |refusal| {
+            store.core().shared.cache.clear();
+            let count = Arc::clone(&calls);
+            let admit = crate::tests::observed_charge(move |_| {
+                count.fetch_add(1, Ordering::Relaxed) + 1 != refusal
+            });
+            captured
+                .point_rows(
+                    entry.clone(),
+                    block,
+                    query.clone(),
+                    1,
+                    1 << 20,
+                    Provenance::Applied,
+                    admit,
+                )
+                .unwrap()
+                .next()
+                .unwrap()
+        };
+        assert_eq!(first(0).0.unwrap(), [row]);
+        let (value, reads) = first(calls.swap(0, Ordering::Relaxed));
+        assert!(matches!(value.unwrap_err(), StoreError::InsufficientMemory));
+        assert!(!reads.is_empty(), "{block}");
     }
     // reason: the files' identities keep their checked PageIndex, so an empty output records
     // each file whose kept fences hold its prefix, and a file whose fences do not is never opened.
@@ -792,7 +822,7 @@ fn captures_lease_before_the_files_lock() {
     let capture = || drop(store.blocks(&head, blocks.clone(), None).unwrap());
     std::thread::scope(|scope| {
         let claim = store.core().claim_below(u32::MAX).expect("no lease exists");
-        let capturing = scope.spawn(|| store.history(&head, &inputs, None));
+        let capturing = scope.spawn(|| store.read_view().history(&head, &inputs, None));
         let started = std::time::Instant::now();
         while !capturing.is_finished()
             && crate::store::tests::waiting(&store) == 0
@@ -844,6 +874,7 @@ fn captured_reads_take_no_files_lock() {
     let written = entry("Written");
     let captured = store.blocks(&head, blocks.clone(), None).unwrap();
     let history = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested {
@@ -934,12 +965,13 @@ fn captured_reads_take_no_files_lock() {
 }
 
 #[test]
-fn open_row_count_matches_decoded_row_count() {
+fn open_row_count_reads_each_version_once() {
     let code = runtime(false);
     let (_directory, store, _) = history(core::array::from_fn(|_| code.clone()));
     let head = store.authority_set().head().unwrap().clone();
     let written = entry("Written");
     let captured = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested {
@@ -950,7 +982,7 @@ fn open_row_count_matches_decoded_row_count() {
         )
         .unwrap();
     let Entry::Main(key) = &written else { panic!("main storage entry") };
-    let read = |prefix: &[u8], columns: Option<&[usize]>| {
+    let read = |prefix: &[u8]| {
         let mut reader =
             captured.scan(&Kind::Storage(Storage::Changes(written.clone())), 4093..=4095).unwrap();
         let mut count = 0;
@@ -965,27 +997,14 @@ fn open_row_count_matches_decoded_row_count() {
                 continue;
             }
             let versions = crate::tests::versions(&rows);
-            if columns.is_some_and(<[usize]>::is_empty) {
-                count += crate::import::count(&written, &versions, crate::import::Empty::Include)
-                    .unwrap();
-            } else {
-                let batch = crate::import::batch(
-                    &written,
-                    &versions,
-                    crate::import::Keys::Suffix,
-                    crate::import::Empty::Include,
-                )
-                .unwrap();
-                count += batch.num_rows();
-            }
+            count +=
+                crate::import::count(&written, &versions, crate::import::Empty::Include).unwrap();
         }
         count
     };
     // reason: each open block deletes the previous account's row and writes the next one.
-    assert_eq!(read(&[], Some(&[])), 6);
-    assert_eq!(read(&[], None), 6);
-    assert_eq!(read(&[2; 32], None), 2);
-    assert_eq!(read(&[2; 32], Some(&[])), 2);
+    assert_eq!(read(&[]), 6);
+    assert_eq!(read(&[2; 32]), 2);
 }
 
 #[test]
@@ -997,6 +1016,7 @@ fn history_point_reads_refuse_invalid_limits_entries_and_keys() {
     let number = head.header().number;
     let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     let captured = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested {

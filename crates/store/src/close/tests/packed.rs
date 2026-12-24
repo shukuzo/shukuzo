@@ -572,10 +572,10 @@ fn closing_keeps_empty_sources_and_membership_across_a_restart_and_upgrade() {
             assert_eq!(state.storage(&key).unwrap(), Some(value.encode()));
             if upgrade {
                 assert_eq!(state.storage(well_known_keys::CODE).unwrap().as_ref(), Some(&upgraded));
-                assert_eq!(state.runtime_version().unwrap().spec_version, 2);
+                assert_eq!(state.code().unwrap().code().version().spec_version, 2);
                 let before =
                     store.state_at(chain.headers[0].hash(), TrieCacheContext::Trusted).unwrap();
-                assert_eq!(before.runtime_version().unwrap().spec_version, 1);
+                assert_eq!(before.code().unwrap().code().version().spec_version, 1);
             }
         }
         let captured = store.capture().unwrap();

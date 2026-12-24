@@ -70,17 +70,22 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
         let entry = Entry::Child(child.storage_key().to_vec().into());
         let requested =
             crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 31..=31 };
-        let capture = store.history(&head, core::slice::from_ref(&requested), None).unwrap();
+        let capture =
+            store.read_view().history(&head, core::slice::from_ref(&requested), None).unwrap();
         let kept = capture.kept(&entry, 31..=31).unwrap();
-        let point = store.require_point(&head, &entry, 31);
         let mut charge = shukuzo_core::memory::Charge::default();
+        let point = store.read_view().point_pairs(
+            &head,
+            &entry,
+            &[(Some(&key(1)), 31)],
+            Provenance::Applied,
+            &mut charge,
+        );
         let (exact, _) = capture.point_row(&entry, 31, &key(1), Provenance::Applied, &mut charge);
-        let rows = capture.rows(&requested.entries, requested.blocks, None).unwrap();
-        assert_eq!(rows.as_slice().len(), 1);
-        let available = crate::availability::require(&rows, &requested.entries);
+        let available = capture.require(&requested.entries, requested.blocks, None);
         if held {
-            let (row, _) = point.unwrap().row(&key(1), Provenance::Applied, &mut charge);
-            let value = row.unwrap().unwrap().into_stored().unwrap().unwrap().bytes;
+            let row = point.unwrap().0.remove(0);
+            let value = row.unwrap().into_stored().unwrap().unwrap().bytes;
             assert_eq!(value, vec![129; 40]);
             assert_eq!(kept, core::slice::from_ref(&(31..=31)));
             assert_eq!(exact.unwrap().unwrap().into_stored().unwrap().unwrap().bytes, value);

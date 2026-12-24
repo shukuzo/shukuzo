@@ -295,7 +295,7 @@ fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u
         assert_eq!(store.hash(header.number).unwrap(), held.then_some(hash), "cut {cut}");
         assert_eq!(store.body(hash).unwrap(), held.then(Vec::new), "body at cut {cut}");
         assert_eq!(store.have_state_at(hash, header.number), held, "SDK availability at cut {cut}");
-        let point = store.require_point(&head, &entry, header.number);
+        let point = store.read_view().require_point(&head, &entry, header.number);
         if held {
             let (top, children, _) = &recovery.changes[index];
             let state = store.state_at(hash, TrieCacheContext::Untrusted).unwrap();
@@ -305,7 +305,7 @@ fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u
                 children[0].1,
                 "child row at cut {cut}"
             );
-            let _ = point.unwrap();
+            point.unwrap();
         } else {
             assert!(matches!(point, Err(crate::StoreError::MissingHistory { .. })), "cut {cut}");
         }
@@ -1785,18 +1785,20 @@ fn reads(store: &Arc<Store>, headers: &[Header], key: &[u8], cut: u64) {
         if number == 128 {
             assert!(admitted, "cut {cut}: retained state is admitted");
         }
-        let point = store.require_point(&head, &entry, number);
+        let point = store.read_view().point_pairs(
+            &head,
+            &entry,
+            &[(Some(key), number)],
+            crate::availability::Provenance::Reported,
+            &mut shukuzo_core::memory::Charge::default(),
+        );
         let state =
             store.state_at(headers[(number - 31) as usize].hash(), TrieCacheContext::Untrusted);
         if admitted {
             let expected = Some(value.to_vec());
-            let (row, _) = point.unwrap().row(
-                key,
-                crate::availability::Provenance::Reported,
-                &mut shukuzo_core::memory::Charge::default(),
-            );
-            let actual = row
-                .unwrap()
+            let (rows, _) = point.unwrap();
+            let actual = rows[0]
+                .as_ref()
                 .map(|row| file::storage(row.payload()).unwrap().unwrap().bytes.to_vec());
             assert_eq!(actual, expected, "cut {cut}: point at {number}");
             assert_eq!(

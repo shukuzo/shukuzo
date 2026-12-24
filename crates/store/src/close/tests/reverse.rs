@@ -27,6 +27,7 @@ fn setup(complete: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) 
 
 fn capture(store: &Arc<Store>, entry: &Entry) -> History {
     store
+        .read_view()
         .history(
             &store.finalized(None).unwrap().unwrap(),
             &[crate::import::Requested {

@@ -2222,6 +2222,7 @@ fn items_first_written_in_a_range_close_behind_finality() {
     let head = store.finalized(None).unwrap().unwrap();
     let events = system(b"EventCount");
     let history = store
+        .read_view()
         .history(
             &head,
             &[crate::import::Requested {
@@ -2518,6 +2519,7 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
                         continue;
                     }
                     let answer = store
+                        .read_view()
                         .history(
                             &head,
                             &[crate::import::Requested {
@@ -2526,7 +2528,9 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
                             }],
                             None,
                         )
-                        .and_then(|history| history.files(&index, start..=end, |_, _| Ok(())));
+                        .and_then(|history| {
+                            history.require(&BTreeSet::from([index.clone()]), start..=end, None)
+                        });
                     if let Err(error) = answer {
                         refused.push((start..=end, error.to_string()));
                     }
@@ -2835,7 +2839,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
         assert!(reopened.core().facts().catalogue.contains_key(&key));
     }
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
-    let before = reopened.revision();
+    let before = reopened.read_view().revision();
     let (prepared, refusal) = reopened
         .read_view()
         .prepare_lookup(
@@ -2848,7 +2852,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
         )
         .unwrap();
     assert!(refusal.is_none(), "{refusal:?}");
-    assert_eq!(reopened.revision(), before, "a lookup publishes nothing");
+    assert_eq!(reopened.read_view().revision(), before, "a lookup publishes nothing");
     let mut charge = budget.charge(0).unwrap();
     assert_eq!(
         crate::import::index::prepare::tests::collect(&prepared, &[], 0, &mut charge).unwrap(),

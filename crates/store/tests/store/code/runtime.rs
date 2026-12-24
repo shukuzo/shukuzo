@@ -136,12 +136,12 @@ fn version_and_identity_are_read_by_hash_or_derived() {
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
     let (directory, store, _, _, document) = code::history(&states, 0, json!({}));
     assert_eq!(levels::logged_calls(target), 1, "recording the code derives what it declares");
-    let version = store.runtime_version(&hash).unwrap();
+    let version = store.state().unwrap().code().unwrap().code().version().clone();
     let identity = store.prepared(&hash).unwrap().unwrap().1;
     assert_eq!(levels::logged_calls(target), 1, "recorded code executes no Metadata API again");
     drop(store);
     let reopened = code::written::open(directory.path(), &document);
-    assert_eq!(reopened.runtime_version(&hash).unwrap(), version);
+    assert_eq!(*reopened.state().unwrap().code().unwrap().code().version(), version);
     assert_eq!(reopened.prepared(&hash).unwrap().unwrap().1, identity);
     assert_eq!(levels::logged_calls(target), 1, "prepared code is read by its hash");
 }
@@ -301,7 +301,7 @@ fn aura_slot_duration_is_kept_per_selected_code() {
     let (directory, store, headers, mut authority, document) = code::history(&states, 0, json!({}));
     let check = |store: &shukuzo_store::Store, expected| {
         let state = store.state().unwrap();
-        let selected = state.code(CallContext::Offchain).unwrap();
+        let selected = state.code().unwrap();
         for _ in 0..8 {
             assert_eq!(selected.code().aura_slot_duration().unwrap().as_millis(), expected);
         }

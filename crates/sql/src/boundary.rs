@@ -30,7 +30,6 @@ use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{Clock, HeadRuntime, ReadView, Store, StoreError};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
 use sp_storage::ChildInfo;
 use tokio::io::unix::AsyncFd;
@@ -1412,8 +1411,7 @@ impl Node {
     fn executed_codes(&self, request: Executed, charge: &mut Charge) -> Answer<Executed> {
         let Executed { states, blocks } = request;
         let view = self.view();
-        let source =
-            view.code_history(&self.head, states, CallContext::Offchain, Some(&self.budget))?;
+        let source = view.code_history(&self.head, states, Some(&self.budget))?;
         Ok(declared::executed_codes(&view, &source, &blocks, charge)?)
     }
 
@@ -1567,7 +1565,7 @@ impl Node {
         let view = self.view();
         let trie = view.call_state(&self.head, block, &mut held)?;
         let root = *trie.root();
-        let selected = trie.code(CallContext::Offchain)?;
+        let selected = trie.code()?;
         let code = selected.code();
         let hash = code.hash();
         let form = if have == Some(hash) {

@@ -321,7 +321,11 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
         assert_eq!(schemas.iter().collect::<Vec<_>>(), [Some("Kept")]);
         let names = store
             .read_view()
-            .declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=199)
+            .names(
+                shukuzo_store::code::declared::Kind::Storage,
+                0..=199,
+                &mut shukuzo_core::memory::Charge::default(),
+            )
             .unwrap();
         assert_eq!(names.contains_key("Removed"), !pruned);
         if !pruned {
@@ -1653,6 +1657,7 @@ async fn empty_declared_entry_is_absent() {
     let mut session = tests::session(&store).await;
     let head = store.authority_set().head().unwrap().clone();
     let captured = store
+        .read_view()
         .history(
             &head,
             &[shukuzo_store::import::Requested {

@@ -13,7 +13,6 @@ use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use sc_executor::error::WasmError;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use schnellru::{ByLength, LruMap};
-use serde_json::value::RawValue;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::scale::{self, ScaleError};
 use shukuzo_executor::{Executor, PendingForm};
@@ -131,9 +130,9 @@ pub(crate) struct Instance {
 /// The node's Offchain instance, under its default heap strategy.
 pub(crate) const OFFCHAIN: Instance = Instance { context: CallContext::Offchain, heap_pages: None };
 
-/// Canonical arguments naming a code-only metadata fact, parsed at the RPC boundary.
+/// A code's storage-free metadata or version call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Call(Selector);
+struct Call(Selector);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Selector {
@@ -147,24 +146,6 @@ impl Call {
     const METADATA: Self = Self(Selector::Metadata);
     const VERSIONS: Self = Self(Selector::Versions);
     const CORE: Self = Self(Selector::Core);
-
-    /// The metadata or version call `method` names with `input`; `None` for any other call.
-    #[inline]
-    pub fn parse(method: &str, input: &[u8]) -> Option<Self> {
-        let selector = match input {
-            [] => match method {
-                "Metadata_metadata" => Selector::Metadata,
-                "Metadata_metadata_versions" => Selector::Versions,
-                "Core_version" => Selector::Core,
-                _ => return None,
-            },
-            [first, second, third, fourth] if method == "Metadata_metadata_at_version" => {
-                Selector::Version(u32::from_le_bytes([*first, *second, *third, *fourth]))
-            }
-            _ => return None,
-        };
-        Some(Self(selector))
-    }
 
     fn version(version: u32) -> Self {
         Self(Selector::Version(version))
@@ -259,39 +240,22 @@ pub(crate) struct Prepared {
     version: RuntimeVersion,
     selected: OnceLock<Selection<Arc<Resolution>>>,
     typed: OnceLock<Metadata>,
-    /// The legacy response as `state_getMetadata` serializes it, which is not kept: its hex
-    /// encoding costs about 17 instructions per byte (SDK-HOTSPOTS-8).
-    serialized: OnceLock<Arc<RawValue>>,
-    core: PreparedResponse,
-    legacy: PreparedResponse,
+    core: Response,
+    legacy: Response,
     versions: Versions,
     aura: OnceLock<Aura>,
     preparing: Mutex<()>,
 }
 
-/// An exact response of the selected code and its lazy RPC serialization.
-#[derive(Default)]
+/// An exact response of the selected code.
 #[expect(
     clippy::disallowed_types,
     reason = "each response is derived once on first use and read by every holder of the shared value"
 )]
-struct PreparedResponse {
-    response: OnceLock<Arc<[u8]>>,
-    serialized: OnceLock<Arc<RawValue>>,
-}
-
-impl PreparedResponse {
-    fn serialized(&self, response: &[u8]) -> Result<Arc<RawValue>, StoreError> {
-        if let Some(serialized) = self.serialized.get() {
-            return Ok(Arc::clone(serialized));
-        }
-        let serialized = response_json(response)?;
-        Ok(Arc::clone(self.serialized.get_or_init(|| serialized)))
-    }
-}
+type Response = OnceLock<Arc<[u8]>>;
 
 /// Every advertised version, once, in ascending order.
-type Versioned = Arc<[(u32, PreparedResponse)]>;
+type Versioned = Arc<[(u32, Response)]>;
 
 #[derive(Default)]
 #[expect(
@@ -299,7 +263,7 @@ type Versioned = Arc<[(u32, PreparedResponse)]>;
     reason = "the listed versions are derived once on first use and read by every holder of the shared value"
 )]
 struct Versions {
-    response: PreparedResponse,
+    response: Response,
     calls: OnceLock<Result<Versioned, ScaleError>>,
 }
 
@@ -308,23 +272,16 @@ impl Versions {
         let mut versions = scale::decode_all::<Vec<u32>>(response)?;
         versions.sort_unstable();
         versions.dedup();
-        Ok(versions.into_iter().map(|version| (version, PreparedResponse::default())).collect())
+        Ok(versions.into_iter().map(|version| (version, Response::default())).collect())
     }
 
     #[inline]
-    fn requested(calls: &Result<Versioned, ScaleError>, version: u32) -> Option<&PreparedResponse> {
+    fn requested(calls: &Result<Versioned, ScaleError>, version: u32) -> Option<&Response> {
         // SHUKUZO 6.5: malformed lists leave successful raw answers unchanged and unkept.
         let calls = calls.as_ref().ok()?;
         let index = calls.binary_search_by_key(&version, |(listed, _)| *listed).ok()?;
         calls.get(index).map(|(_, response)| response)
     }
-}
-
-#[derive(Clone, Copy)]
-enum Requested<'response> {
-    Known(&'response PreparedResponse),
-    Version(u32),
-    Unlisted,
 }
 
 struct Aura {
@@ -393,7 +350,7 @@ impl<T: Decode> Decode for RuntimeRow<T> {
 
 #[derive(Default)]
 struct Preparation<'response> {
-    responses: Vec<(Call, &'response PreparedResponse, Arc<[u8]>)>,
+    responses: Vec<(Call, &'response Response, Arc<[u8]>)>,
     versions: Option<Result<Versioned, ScaleError>>,
     typed: Choice<(Metadata, Option<u32>)>,
     aura: Option<Aura>,
@@ -416,38 +373,8 @@ impl Prepared {
 
     fn selected_bytes(&self, version: Option<u32>) -> Result<&[u8], StoreError> {
         let call = Call::metadata(version);
-        let Requested::Known(slot) = self.requested(call) else {
-            return Err(StoreError::MissingRecord);
-        };
-        payload(slot.response.get().ok_or(StoreError::MissingRecord)?, version)
-    }
-
-    /// Reads the original export under the preparation lock. API 2 may have selected
-    /// a different export for typing.
-    fn legacy_metadata<
-        C: core::borrow::Borrow<Code>,
-        F: FnOnce() -> Result<C, StoreError>,
-        T,
-        Read: FnOnce(&[u8]) -> Result<T, StoreError>,
-    >(
-        &self,
-        code: F,
-        read: Read,
-    ) -> Result<T, StoreError> {
-        if let Some(response) = self.legacy.response.get() {
-            return read(payload(response, None)?);
-        }
-        let code = code()?;
-        let bytes = code.borrow().call(&OFFCHAIN, Call::METADATA.method(), &[])?;
-        let metadata = read(payload(&bytes, None)?)?;
-        code.borrow().publish(
-            self,
-            Preparation {
-                responses: vec![(Call::METADATA, &self.legacy, Arc::from(bytes))],
-                ..Preparation::default()
-            },
-        )?;
-        Ok(metadata)
+        let slot = self.requested(call).ok_or(StoreError::MissingRecord)?;
+        payload(slot.get().ok_or(StoreError::MissingRecord)?, version)
     }
 
     #[expect(
@@ -477,32 +404,23 @@ impl Prepared {
                     let _ = facts.versions.calls.get_or_init(|| Versions::decode(&response));
                     &facts.versions.response
                 }
-                (_, VERSION_TAG, version) => {
-                    let Requested::Known(slot) = facts.requested(Call::version(version)) else {
-                        return Err(StoreError::UnsupportedMetadata);
-                    };
-                    slot
-                }
+                (_, VERSION_TAG, version) => facts
+                    .requested(Call::version(version))
+                    .ok_or(StoreError::UnsupportedMetadata)?,
                 _ => return Err(StoreError::UnsupportedMetadata),
             };
-            let _ = slot.response.get_or_init(|| response);
+            let _ = slot.get_or_init(|| response);
         }
         Ok(facts)
     }
 
     #[inline]
-    fn requested(&self, call: Call) -> Requested<'_> {
+    fn requested(&self, call: Call) -> Option<&Response> {
         match call.0 {
-            Selector::Core => Requested::Known(&self.core),
-            Selector::Metadata => Requested::Known(&self.legacy),
-            Selector::Versions => Requested::Known(&self.versions.response),
-            Selector::Version(version) => match self.versions.calls.get() {
-                Some(versions) => match Versions::requested(versions, version) {
-                    Some(response) => Requested::Known(response),
-                    None => Requested::Unlisted,
-                },
-                None => Requested::Version(version),
-            },
+            Selector::Core => Some(&self.core),
+            Selector::Metadata => Some(&self.legacy),
+            Selector::Versions => Some(&self.versions.response),
+            Selector::Version(version) => Versions::requested(self.versions.calls.get()?, version),
         }
     }
 
@@ -520,7 +438,7 @@ impl Prepared {
         fixed
             .into_iter()
             .chain(numbered)
-            .filter_map(|(call, slot)| slot.response.get().map(|bytes| (call, bytes.as_ref())))
+            .filter_map(|(call, slot)| slot.get().map(|bytes| (call, bytes.as_ref())))
     }
 
     #[expect(
@@ -532,9 +450,8 @@ impl Prepared {
             version,
             selected: OnceLock::new(),
             typed: OnceLock::new(),
-            serialized: OnceLock::new(),
-            core: PreparedResponse::default(),
-            legacy: PreparedResponse::default(),
+            core: Response::default(),
+            legacy: Response::default(),
             versions: Versions::default(),
             aura: OnceLock::new(),
             preparing: Mutex::new(()),
@@ -593,16 +510,28 @@ pub fn record(
         return Err(StoreError::UnreadDeclaration(Box::new(reason.clone())));
     }
     let _preparing_guard = facts.preparing.lock();
-    let value = facts.legacy_metadata(
-        || crate::code::history::runtime(store, hash, Some(Arc::clone(&facts))),
-        |bytes| {
-            let mut value = Vec::new();
-            charge.reserve(&mut value, bytes.len())?;
-            value.extend_from_slice(bytes);
-            Ok(value)
-        },
-    )?;
+    // reason: API 2 may have selected a different export for typing.
+    let value = match facts.legacy.get() {
+        Some(response) => admitted(response, charge)?,
+        None => {
+            let code = crate::code::history::runtime(store, hash, Some(Arc::clone(&facts)))?;
+            let response = code.call(&OFFCHAIN, Call::METADATA.method(), &[])?;
+            let value = admitted(&response, charge)?;
+            let responses = vec![(Call::METADATA, &facts.legacy, Arc::from(response))];
+            code.publish(&facts, Preparation { responses, ..Preparation::default() })?;
+            value
+        }
+    };
     Ok((facts.version.clone(), Some(value)))
+}
+
+/// The metadata a legacy `response` carries, copied under `charge`.
+fn admitted(response: &[u8], charge: &mut Charge) -> Result<Vec<u8>, StoreError> {
+    let bytes = payload(response, None)?;
+    let mut value = Vec::new();
+    charge.reserve(&mut value, bytes.len())?;
+    value.extend_from_slice(bytes);
+    Ok(value)
 }
 
 impl Store {
@@ -620,14 +549,6 @@ impl Store {
     /// Queues the worker form of an authenticated code without retaining its bytes.
     pub fn worker_form(&self, hash: &[u8; DIGEST_BYTES]) -> Result<PendingForm, WasmError> {
         self.runtimes().worker_form(hash)
-    }
-
-    /// The version named by an authenticated code hash, from its facts or its kept storage value.
-    pub fn runtime_version(&self, hash: &[u8; DIGEST_BYTES]) -> Result<RuntimeVersion, StoreError> {
-        match self.runtimes().version(hash)? {
-            Some(version) => Ok(version),
-            None => Ok(crate::code::history::runtime(self, hash, None)?.version().clone()),
-        }
     }
 }
 
@@ -819,22 +740,6 @@ impl Cache {
         }
     }
 
-    /// The version of the code `hash` names, from its prepared facts or the row `runtimes`
-    /// records, without reading any call response.
-    pub(crate) fn version(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-    ) -> Result<Option<RuntimeVersion>, StoreError> {
-        let Some(store) = self.store.upgrade() else { return Ok(None) };
-        store.core().report(crate::sync::Event::RuntimeLookup);
-        if let Some(facts) = self.prepared(hash) {
-            return Ok(Some(facts.version.clone()));
-        }
-        let read = store.core().db.begin_read()?;
-        Ok(row::<Resolution, _>(read.open_table(PREPARED), hash, crate::error::scale)?
-            .map(|facts| facts.version))
-    }
-
     /// A cache miss uses the caller's one lookup of prepared facts.
     #[expect(
         clippy::disallowed_types,
@@ -1021,23 +926,6 @@ impl Code {
         self.metadata_with(|| Ok(OFFCHAIN))
     }
 
-    /// The SDK's `state_getMetadata` result for this code: its `Metadata_metadata` return value,
-    /// decoded as `OpaqueMetadata` and converted to RPC `Bytes`, as `sc-rpc`'s `FullState`
-    /// answers (`substrate/client/rpc/src/state/state_full.rs:315-323`). It is kept in
-    /// `runtime-responses` and serialized once while the code's facts are held.
-    pub fn serialized_metadata(&self) -> Result<Arc<RawValue>, StoreError> {
-        let facts = self.prepared(|| Ok(OFFCHAIN), None)?;
-        if let Some(serialized) = facts.serialized.get() {
-            return Ok(Arc::clone(serialized));
-        }
-        let _preparing_guard = facts.preparing.lock();
-        if let Some(serialized) = facts.serialized.get() {
-            return Ok(Arc::clone(serialized));
-        }
-        let serialized = facts.legacy_metadata(|| Ok(self), response_json)?;
-        Ok(Arc::clone(facts.serialized.get_or_init(|| serialized)))
-    }
-
     /// The runtime code as stored, possibly compressed.
     pub fn blob(&self) -> &[u8] {
         &self.blob
@@ -1079,19 +967,6 @@ impl Code {
         self.metadata_with(|| {
             Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? })
         })
-    }
-
-    /// Exact successful SDK `state_call` responses of this code's storage-free metadata APIs.
-    /// Canonical requests select the code's facts directly; other calls belong to the SDK.
-    #[inline]
-    pub fn serialized_call(&self, call: Call) -> Result<Arc<RawValue>, StoreError> {
-        if let Some(facts) = self.facts.get()
-            && let Requested::Known(response) = facts.requested(call)
-            && let Some(serialized) = response.serialized.get()
-        {
-            return Ok(Arc::clone(serialized));
-        }
-        self.unserialized_call(call)
     }
 
     /// Executes an export against the already built state, including a genesis trie.
@@ -1212,62 +1087,6 @@ impl Code {
         })
     }
 
-    fn unserialized_call(&self, call: Call) -> Result<Arc<RawValue>, StoreError> {
-        let facts = self.record()?;
-        let _preparing_guard = facts.preparing.lock();
-        let requested = facts.requested(call);
-        if let Requested::Known(prepared) = requested
-            && let Some(response) = prepared.response.get()
-        {
-            return prepared.serialized(response);
-        }
-        let fetcher = WrappedRuntimeCode(Cow::Borrowed(&self.blob));
-        let runtime_code = code(&self.hash, &fetcher, None);
-        let raw = Arc::<[u8]>::from(self.execute(&runtime_code, call)?);
-        let value = response_json(&raw)?;
-        let versions;
-        let mut preparation = Preparation::default();
-        let selected = match requested {
-            Requested::Known(response) => {
-                if call == Call::VERSIONS {
-                    preparation.versions = Some(Versions::decode(&raw));
-                }
-                response
-            }
-            Requested::Unlisted => return Ok(value),
-            Requested::Version(version) => {
-                let Ok(bytes) = self.execute(&runtime_code, Call::VERSIONS) else {
-                    return Ok(value);
-                };
-                let supplied = Arc::<[u8]>::from(bytes);
-                versions = Versions::decode(&supplied);
-                let Some(selected) = Versions::requested(&versions, version) else {
-                    return Ok(value);
-                };
-                preparation.responses.push((Call::VERSIONS, &facts.versions.response, supplied));
-                preparation.versions = Some(versions.clone());
-                selected
-            }
-        };
-        preparation.responses.push((call, selected, raw));
-        self.publish(&facts, preparation)?;
-        let _ = selected.serialized.get_or_init(|| Arc::clone(&value));
-        Ok(value)
-    }
-
-    /// The Offchain answer of this code's runtime to the canonical `call`.
-    fn execute(&self, runtime_code: &RuntimeCode<'_>, call: Call) -> Result<Vec<u8>, StoreError> {
-        self.executor
-            .execute_call(
-                &mut BasicExternalities::new_empty(),
-                runtime_code,
-                call.method(),
-                &call.input(),
-                CallContext::Offchain,
-            )
-            .map_err(executed)
-    }
-
     fn publish(&self, facts: &Prepared, preparation: Preparation<'_>) -> Result<(), StoreError> {
         let (typed, selected) = match preparation.typed {
             Some(Ok((metadata, version))) => {
@@ -1309,7 +1128,7 @@ impl Code {
             )?;
         }
         for (_, slot, response) in preparation.responses {
-            let _ = slot.response.get_or_init(|| response);
+            let _ = slot.get_or_init(|| response);
         }
         if let Some(versions) = preparation.versions {
             let _ = facts.versions.calls.get_or_init(|| versions);
@@ -1427,7 +1246,7 @@ impl Code {
             }
             Some(_) | None => return Err(StoreError::UnsupportedMetadata),
         };
-        let raw = match selected.response.get() {
+        let raw = match selected.get() {
             Some(response) => Arc::clone(response),
             None => {
                 let response =
@@ -1488,20 +1307,6 @@ fn refused(failure: shukuzo_executor::Failure) -> StoreError {
         shukuzo_executor::Failure::Unpreparable(code) => StoreError::Unpreparable(code),
         shukuzo_executor::Failure::Sdk(error) => StoreError::CallRuntime(error),
     }
-}
-
-/// `failure` of a canonical call as the client states it, as the SDK's `state_call` answers it.
-fn executed(failure: shukuzo_executor::Failure) -> StoreError {
-    match failure {
-        shukuzo_executor::Failure::Sdk(error) => {
-            StoreError::from(sp_blockchain::Error::Execution(error))
-        }
-        unpreparable @ shukuzo_executor::Failure::Unpreparable(_) => refused(unpreparable),
-    }
-}
-
-fn response_json(response: &[u8]) -> Result<Arc<RawValue>, StoreError> {
-    Ok(Arc::from(serde_json::value::to_raw_value(&sp_core::Bytes(Vec::from(response)))?))
 }
 
 #[cfg(test)]

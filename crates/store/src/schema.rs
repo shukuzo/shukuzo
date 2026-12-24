@@ -149,14 +149,6 @@ pub fn batch_rows(fields: &SchemaRef) -> usize {
     (crate::import::BATCH_BYTES / 8 / width.max(1)).clamp(1, BATCH_ROWS)
 }
 
-/// The fields of a body file whose value column is `value`, or binary when untyped.
-pub(crate) fn bodies(value: Option<&Field>) -> SchemaRef {
-    match value {
-        Some(field) => extrinsics(field),
-        None => extrinsics(&Field::new("value", DataType::Binary, true)),
-    }
-}
-
 /// The fields of a body file whose value column is `value`.
 pub fn extrinsics(value: &Field) -> SchemaRef {
     Arc::new(arrow::datatypes::Schema::new(vec![

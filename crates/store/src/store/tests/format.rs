@@ -97,7 +97,7 @@ fn reopened_store_keeps_its_heads_inputs_and_slots_and_refuses_older_versions() 
     let store = chain.reopen_pruned(directory.path(), Pruning::default());
     assert_eq!(fs::read(&slots).unwrap(), fresh);
     let head = store.head();
-    assert_eq!(store.finalized_head(), head);
+    assert_eq!(store.read_view().head(), head);
     let restored = store.authority_set();
     assert!(restored.head().is_some(), "reopen restored no finalized head");
     assert_eq!(store.hash(0).unwrap(), Some(store.info().genesis_hash));

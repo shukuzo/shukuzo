@@ -224,6 +224,7 @@ fn direct(
     let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let captured = store
+        .read_view()
         .history(
             head,
             &[shukuzo_store::import::Requested {

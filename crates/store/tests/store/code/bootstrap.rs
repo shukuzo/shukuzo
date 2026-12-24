@@ -264,7 +264,7 @@ fn bootstrap_is_first_snapshot() {
                         shukuzo_store::code::declared::Kind::Storage,
                         "Physical",
                         "Rows",
-                        shukuzo_store::code::state(point).0,
+                        shukuzo_store::code::state(point),
                         &mut shukuzo_core::memory::Charge::default(),
                     )
                     .unwrap();

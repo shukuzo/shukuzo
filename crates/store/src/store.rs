@@ -341,19 +341,6 @@ impl<'published> FileCatalogue<'published> {
         Err(StoreError::MissingHistory { block: key.1 })
     }
 
-    /// The latest visible snapshot at or below the requested point.
-    pub(crate) fn first_visible<R: core::ops::RangeBounds<u32>>(
-        &self,
-        kind: &Kind,
-        from: R,
-    ) -> Option<(&(Kind, u32), &pin::Kept)> {
-        if self.public {
-            self.rows.first_public(kind, from)
-        } else {
-            self.rows.nearest(kind, from, import::Direction::Forward)
-        }
-    }
-
     pub(crate) fn latest(
         &self,
         entry: &Entry,
@@ -776,15 +763,6 @@ impl Committed {
             .ok_or(StoreError::SizeOverflow)?;
         charge.grow(index_bytes)?;
         self.history_scope(facts, *blocks.end(), charge)
-    }
-
-    /// The physical replay inputs for a typed lookup, with the same upper bound as its history.
-    pub(crate) fn lookup_history(
-        &self,
-        through: u32,
-        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<Self, StoreError> {
-        self.history_scope(self.published.clone(), through, import::charge(budget, 0)?)
     }
 
     /// The held part of a finalized block within this publication's read scope.
@@ -3664,12 +3642,6 @@ impl Store {
         self.core.published.load().published.committed.map(|head| (head.number(), head.hash()))
     }
 
-    /// The finalized head of the publication readers read, at or below [`Self::head`]: the head
-    /// every finalized view reads.
-    pub fn finalized_head(&self) -> Option<(u32, H256)> {
-        self.core.published.load().published.finalized().map(|head| (head.number(), head.hash()))
-    }
-
     /// The lowest finalized canonical block number guaranteed unpruned, when finalized state is
     /// held.
     pub fn first_kept_state(&self) -> Option<u32> {
@@ -3873,39 +3845,6 @@ impl Store {
         ReadView::new(self)
     }
 
-    /// Captures kept block sources without reading file payloads.
-    pub fn blocks(
-        self: &Arc<Self>,
-        head: &Finalized,
-        blocks: RangeInclusive<u32>,
-        query: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<import::Blocks, StoreError> {
-        self.read_view().blocks(head, blocks, query)
-    }
-
-    /// Captures authenticated code-history facts without compiling code.
-    pub fn code_history(
-        self: &Arc<Self>,
-        head: &Finalized,
-        states: RangeInclusive<u32>,
-        context: CallContext,
-        query: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<code::Capture, StoreError> {
-        code::capture(self, head, states, context, query)?.check(self)
-    }
-
-    /// Captures availability and reconstruction files for the requested inputs.
-    /// The inputs keep their entries' union and dependencies; other entry reads refuse
-    /// availability. Named Index inputs also keep their runtime inputs.
-    pub fn history(
-        self: &Arc<Self>,
-        head: &Finalized,
-        inputs: &[import::Requested],
-        query: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<import::History, StoreError> {
-        self.read_view().history(head, inputs, query)
-    }
-
     /// Streams one bounded page of top-level and child storage mutations applied by `hash` to
     /// `receive(child, key, value)`, charging allocations against `charge` and releasing every
     /// store view and lease before returning.
@@ -3971,17 +3910,6 @@ impl Store {
             receive,
         )?;
         Ok(Some(page.has_more))
-    }
-
-    /// The proof a point read of `entry` at `block` takes, refused where the store keeps no
-    /// state at `block` through `head`.
-    pub fn require_point(
-        &self,
-        head: &Finalized,
-        entry: &Entry,
-        block: u32,
-    ) -> Result<availability::Sources, StoreError> {
-        availability::sources(self, entry, block, head)
     }
 
     /// The store's import head (`IMPORT_HEAD`): the finalized head its own import set last, the
@@ -4083,12 +4011,6 @@ impl Store {
         close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())
     }
 
-    /// The length of the head's state database.
-    pub fn state_bytes(&self) -> Result<u64, StoreError> {
-        let path = self.core.shared.directory.join(view::FILE);
-        Ok(fs::metadata(&path).map_err(crate::error::access(&path))?.len())
-    }
-
     /// Bytes held by the database and its referenced immutable files.
     pub fn bytes(&self) -> Result<u64, StoreError> {
         let published = self.core.published.load_full();
@@ -4105,12 +4027,6 @@ impl Store {
             bytes = total;
         }
         Ok(bytes)
-    }
-
-    /// The current publication's catalogue revision, which every change to the files or the
-    /// history they record advances; a non-blocking load.
-    pub fn revision(&self) -> u64 {
-        self.core.published.load().published.revision
     }
 
     /// The first history point recorded by bootstrap or state import.
@@ -5079,7 +4995,7 @@ impl Store {
         }
         let previous = self.core.published.load().published.committed.map(|head| head.hash());
         let state = state()?;
-        let selected = state.code(CallContext::Onchain)?;
+        let selected = state.code()?;
         let code = selected.code();
         let babe_api = sp_crypto_hashing::blake2_64(b"BabeApi");
         if !code.version().apis.iter().any(|(id, _)| *id == babe_api) {

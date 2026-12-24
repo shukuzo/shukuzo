@@ -11,7 +11,6 @@ use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_runtime::OpaqueExtrinsic;
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageCollection};
 use sp_storage::ChildInfo;
@@ -168,7 +167,7 @@ fn pruned_private_parent(
     let child = &headers[40];
     let ordinary = store.state_at(child.parent_hash, TrieCacheContext::Untrusted).unwrap();
     let code = ordinary.flat().code_hash().unwrap().expect("bootstrap runtime code");
-    assert_eq!(ordinary.execution_code(CallContext::Onchain).unwrap().code().hash(), code.0);
+    assert_eq!(ordinary.execution_code().unwrap().code().hash(), code.0);
     drop(ordinary);
     assert!(store.core().facts().first_kept < child.number);
     assert_eq!(store.prune().unwrap(), Some(child.number));
@@ -244,8 +243,7 @@ fn assert_replays(store: &Store, child: &Header, child_info: &ChildInfo, code: H
     }
     assert_eq!(sp_state_machine::Backend::next_storage_key(&parent, &[b'k', 39]).unwrap(), None);
     assert_eq!(parent.flat().code_hash().unwrap(), Some(code));
-    let runtime = parent.execution_code(CallContext::Onchain).unwrap();
-    assert_eq!(runtime.at(), (child.number - 1, child.parent_hash));
+    let runtime = parent.execution_code().unwrap();
     assert_eq!(runtime.code().hash(), code.0);
     assert_eq!(
         sp_state_machine::Backend::child_storage(&parent, child_info, b"key").unwrap(),

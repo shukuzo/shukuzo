@@ -91,7 +91,6 @@ fn drain_preserves_every_main_and_child_native_version() {
             let mut allocated = shukuzo_core::memory::Charge::default();
             let (row, reads) = crate::import::history::point::tests::exact(
                 &store.core,
-                &store.chain().genesis_hash(),
                 entry,
                 key,
                 block,
@@ -99,10 +98,8 @@ fn drain_preserves_every_main_and_child_native_version() {
                 crate::import::history::point::Provenance::Reported,
                 &mut allocated,
             );
-            // reason: the child key's deletion at 4094 keeps its row, whose deletion the
-            // drained head reports.
-            let row = row.unwrap().unwrap();
-            assert_eq!(row.block, if index == 0 { block } else { block.min(4094) });
+            let row = row.unwrap();
+            assert_eq!(allocated.bytes() > 0, row.is_some());
             let expected = if index == 0 {
                 Some(StorageBytes::hashed(vec![(block - 4092) as u8; 64]))
             } else if block == 4093 {
@@ -111,13 +108,19 @@ fn drain_preserves_every_main_and_child_native_version() {
                 None
             };
             assert_eq!(
-                crate::file::storage(row.payload()).unwrap().map(StorageBytes::into_owned),
+                row.as_ref()
+                    .and_then(|row| crate::file::storage(row.payload()).unwrap())
+                    .map(StorageBytes::into_owned),
                 expected
             );
+            // reason: the child key has no row from its deletion at 4094 on.
+            let written = row.map(|row| row.block).or_else(|| {
+                crate::import::history::point::tests::deleted(&store.core, entry, key, 4093..=block)
+            });
+            assert_eq!(written, Some(if index == 0 { block } else { block.min(4094) }));
             // Every block of the open range, the drained head's included, reads its
             // segment's Keys run: the flat row waits for the range's close.
             assert_eq!(reads.len(), 1, "{block}");
-            assert!(allocated.bytes() > 0);
         }
     }
 }
@@ -989,7 +992,6 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     let entry = Entry::Main(Entry::of(&flat).into_owned());
     let (row, _) = crate::import::history::point::tests::exact(
         &store.core,
-        &store.chain().genesis_hash(),
         &entry,
         &flat,
         2 * first + 31,

@@ -6,7 +6,6 @@ use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
 use crate::code::declared::reader::Point;
-use crate::code::history;
 use crate::import::index;
 
 pub(crate) type Indices = BTreeMap<Entry, Ranges>;
@@ -46,42 +45,6 @@ fn fresh_point<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
         return Ok(None);
     }
     Point::fresh(&metadata).map(Some)
-}
-
-/// Splits `span` into maximal contiguous sub-ranges whose parent state is kept in `held` or not.
-pub(crate) fn split_kept(
-    span: RangeInclusive<u32>,
-    held: &[RangeInclusive<u32>],
-    charge: &mut Charge,
-) -> Result<Vec<(RangeInclusive<u32>, bool)>, StoreError> {
-    let mut parts = Vec::new();
-    let mut cursor = *span.start();
-    let end = *span.end();
-    for states in held {
-        let first = if *states.start() == 0 { 0 } else { states.start().saturating_add(1) };
-        let last = states.end().saturating_add(1);
-        if last < cursor {
-            continue;
-        }
-        if first > end {
-            break;
-        }
-        if first > cursor {
-            history::push(&mut parts, (cursor..=first - 1, false), charge)?;
-            cursor = first;
-        }
-        let through = last.min(end);
-        history::push(&mut parts, (cursor..=through, true), charge)?;
-        let Some(next) = through.checked_add(1) else { return Ok(parts) };
-        cursor = next;
-        if cursor > end {
-            return Ok(parts);
-        }
-    }
-    if cursor <= end {
-        history::push(&mut parts, (cursor..=end, false), charge)?;
-    }
-    Ok(parts)
 }
 
 /// An index's ranges in block order, each with its sources where the runtime declares any.

@@ -1446,7 +1446,6 @@ fn a_client_point_read_below_the_window_refuses() {
     let exact = |block| {
         crate::import::history::point::tests::exact(
             store.core(),
-            &store.chain().genesis_hash(),
             &Entry::Main(Entry::of(b"a").into_owned()),
             b"a",
             block,
@@ -1989,7 +1988,7 @@ fn bodies_leave_by_their_own_count() {
                 entries: std::collections::BTreeSet::from([Entry::Extrinsics]),
                 blocks: 8095..=8096,
             }];
-            let capture = store.history(&head, &inputs, None).unwrap();
+            let capture = store.read_view().history(&head, &inputs, None).unwrap();
             assert_eq!(
                 capture.kept(&Entry::Extrinsics, 8095..=8096).unwrap(),
                 core::slice::from_ref(&(8096..=8096))
@@ -2058,8 +2057,8 @@ fn a_history_keeps_only_its_selected_native_files() {
         entries: std::collections::BTreeSet::from([entry]),
         blocks: blocks.clone(),
     }];
-    let first = store.history(&head, &inputs, None).unwrap();
-    let last = store.history(&head, &inputs, None).unwrap();
+    let first = store.read_view().history(&head, &inputs, None).unwrap();
+    let last = store.read_view().history(&head, &inputs, None).unwrap();
     let read = |view: &crate::import::History| {
         let mut rows = view.scan(&kind, blocks.clone()).unwrap();
         rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)

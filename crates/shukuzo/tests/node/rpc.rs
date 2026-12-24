@@ -1782,30 +1782,6 @@ async fn metadata_answers_as_the_sdk() {
             assert_eq!(answer, expected, "{params}");
         }
     }
-    // reason: the SDK's call answers wherever the store's path does not, so each block's result is
-    // also required of the store's path itself.
-    let stored = |at: H256| {
-        node.client
-            .state_at(at)
-            .unwrap()
-            .code(CallContext::Offchain)
-            .and_then(|selection| selection.code().serialized_metadata())
-            .map(|serialized| serialized.get().to_owned())
-    };
-    let bytes = |name| format!("\"0x{}\"", hex::encode(named_metadata(name).encode()));
-    let empty = format!("\"0x{}\"", hex::encode(runtime::empty_metadata().encode()));
-    for (at, expected) in [
-        (hash(0), empty.clone()),
-        (hash(1), empty),
-        (hash(2), bytes("Typed")),
-        (hash(3), bytes("Typed")),
-        (hash(4), bytes("Legacy")),
-        (fork.hash(), bytes("Legacy")),
-    ] {
-        assert_eq!(stored(at).unwrap(), expected, "{at}");
-    }
-    let _ = stored(hash(5)).unwrap_err();
-    let _ = stored(hash(6)).unwrap_err();
     let request =
         json!({"jsonrpc": "2.0", "id": 1, "method": "state_getMetadata", "params": [hash(5)]})
             .to_string();
@@ -1994,14 +1970,7 @@ async fn metadata_surfaces_store_errors() {
         json!(format!("0x{}", hex::encode(named_metadata("Typed").encode()))),
         "{answer}"
     );
-    let code = node
-        .client
-        .state_at(upgraded.hash())
-        .unwrap()
-        .code(CallContext::Offchain)
-        .unwrap()
-        .code()
-        .hash();
+    let code = node.client.state_at(upgraded.hash()).unwrap().code().unwrap().code().hash();
     let closed = Arc::downgrade(&node.store);
     node.shutdown().await;
     assert!(closed.upgrade().is_none(), "shutdown left a task holding Store");
@@ -2350,7 +2319,7 @@ async fn executed_runtime_facts_match_sdk_and_reopen() {
             [&blocks[0], &blocks[1], &blocks[2], &blocks[3], &revisited].into_iter().zip(canonical)
         {
             let hash = header.hash();
-            let selected = node.client.state_at(hash).unwrap().code(CallContext::Offchain).unwrap();
+            let selected = node.client.state_at(hash).unwrap().code().unwrap();
             let metadata = selected.code().metadata().unwrap();
             let duration = selected.code().aura_slot_duration().unwrap().as_millis();
             let sdk = |method| {

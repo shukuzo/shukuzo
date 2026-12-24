@@ -89,6 +89,16 @@ fn captured_headers_decode_after_releasing_catalogue() {
     assert!(held.budget().is_none() && held.bytes() > 0, "the row's bytes come to the caller");
 }
 
+/// The refusal of the header a new capture of block 1 reads, `None` where it holds no header.
+fn refusal(store: &Arc<Store>, head: &Finalized) -> Option<StoreError> {
+    store
+        .blocks(head, 1..=1, None)
+        .unwrap()
+        .headers(1..=1, Direction::Reverse, HeaderProof::Held, None)
+        .next()
+        .map(|row| row.err().unwrap())
+}
+
 #[test]
 fn captured_headers_keep_their_original_identity() {
     let (_directory, store, head) = setup(1);
@@ -123,7 +133,7 @@ fn captured_headers_keep_their_original_identity() {
         .unwrap()
         .unwrap();
     assert_eq!(old.header, header);
-    let error = store.blocks(&head, 1..=1, None).err().unwrap();
+    let error = refusal(&store, &head).unwrap();
     assert!(matches!(error, StoreError::RecordMismatch), "{error}");
     let write = store.core().db.begin_write().unwrap();
     let _ = write
@@ -132,8 +142,7 @@ fn captured_headers_keep_their_original_identity() {
         .remove(crate::block::Key { number: 1, hash: header.hash().0 })
         .unwrap();
     store.commit_unfinalized(write).unwrap();
-    let error = store.blocks(&head, 1..=1, None).err().unwrap();
-    assert!(matches!(error, StoreError::MissingHeader { block: 1 }), "{error}");
+    assert!(refusal(&store, &head).is_none());
 }
 
 #[test]
@@ -197,7 +206,7 @@ fn captured_bodies_survive_replacement_of_open_rows() {
     let mut different = header.clone();
     different.state_root = sp_core::H256::repeat_byte(9);
     put(&different, Some(&encoded));
-    let error = store.blocks(&head, 1..=1, None).err().unwrap();
+    let error = refusal(&store, &head).unwrap();
     assert!(matches!(error, StoreError::RecordMismatch), "{error}");
     put(&header, Some(&[1, 0]));
     assert_eq!(

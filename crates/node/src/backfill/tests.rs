@@ -1366,6 +1366,7 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
     );
     let entry = Entry::Extrinsics;
     let captured = store
+        .read_view()
         .history(
             &head,
             &[shukuzo_store::import::Requested {
@@ -1376,10 +1377,6 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
         )
         .unwrap();
     let blocks = WIDENING_MISSING - 1..=WIDENING_MISSING;
-    let entries = BTreeSet::from([entry.clone()]);
-    let rows = captured.rows(&entries, blocks.clone(), None).unwrap();
-    assert_eq!(rows.as_slice().first().unwrap().at, *blocks.start());
-    shukuzo_store::availability::require(&rows, &entries).unwrap();
     assert_eq!(captured.kept(&entry, blocks).unwrap(), []);
 
     for header in &headers[..=WIDENING_TARGET as usize] {
@@ -3242,7 +3239,7 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
         (
             databases,
             records,
-            store.revision(),
+            store.read_view().revision(),
             store.appended(),
             store.head(),
             store.lowest_block().unwrap(),

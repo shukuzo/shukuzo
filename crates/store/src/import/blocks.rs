@@ -157,11 +157,6 @@ impl Blocks {
         self.hold.at(block)
     }
 
-    /// The query account already owning this captured block view, none for the node's own reads.
-    pub fn budget(&self) -> Option<&Arc<shukuzo_core::memory::Budget>> {
-        self.budget.as_ref()
-    }
-
     /// The first block whose body this capture serves.
     pub(crate) fn body_floor(&self) -> u32 {
         self.body_floor
@@ -170,36 +165,6 @@ impl Blocks {
     /// The captured block range.
     pub fn blocks(&self) -> RangeInclusive<u32> {
         self.blocks.clone()
-    }
-
-    /// Refuses a capture whose head's kept header in `published` no longer has the captured
-    /// identity, before any read.
-    pub(crate) fn head(
-        &self,
-        block_rows: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
-        published: &crate::store::Committed,
-    ) -> Result<(), StoreError> {
-        if self.at.0 == 0 {
-            return if self.chain.genesis_hash() == self.at.1 {
-                Ok(())
-            } else {
-                Err(StoreError::RecordMismatch)
-            };
-        }
-        let mut charge = crate::import::charge(self.budget.as_ref(), 0)?;
-        let Some(finality::Row { header, proof: _, encoded: _ }) = finality::capture(
-            &self.chain.genesis_hash(),
-            block_rows,
-            &published.published.catalogue,
-            self.at.0,
-            published.published.committed.map(|head| head.number()),
-        )?
-        .map(|source| source.row(self.at.0, None, self.budget.as_ref(), &mut charge))
-        .transpose()?
-        else {
-            return Err(StoreError::MissingHeader { block: self.at.0 });
-        };
-        if header.hash() == self.at.1 { Ok(()) } else { Err(StoreError::RecordMismatch) }
     }
 
     /// Each step yields its row with the bytes the row holds, which the caller admits.
@@ -225,37 +190,6 @@ impl Blocks {
         };
         let walk = self.walk(appended);
         HeaderSteps { captured: self, next, range, direction, reads, walk }
-    }
-
-    /// Emits the captured body changes and any snapshots those changes do not cover.
-    pub(crate) fn files<Emit: FnMut(&Storage, RangeInclusive<u32>) -> Result<(), StoreError>>(
-        &self,
-        blocks: &RangeInclusive<u32>,
-        served: u32,
-        emit: &mut Emit,
-    ) -> Result<(), StoreError> {
-        let Some(bodies) = &self.bodies else { return Ok(()) };
-        let catalogue = &bodies.catalogue;
-        let changes = Kind::Storage(Storage::Changes(Entry::Extrinsics));
-        for ((kind, _), record) in catalogue.overlapping(&changes, &(*blocks.start()..=served)) {
-            let held = *record.record().range.blocks().start()
-                ..=served.min(*record.record().range.blocks().end());
-            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
-            emit(kind, held)?;
-        }
-        let snapshot = Kind::Storage(Storage::Snapshot(Entry::Extrinsics));
-        for ((kind, from), record) in catalogue
-            .range(&snapshot, *blocks.start()..=*blocks.end())
-            .take_while(|((_, from), _)| *from <= served)
-        {
-            // A body snapshot supplies only its own block, unless a changes file has it.
-            if catalogue.overlapping(&changes, &(*from..=*from)).next().is_some() {
-                continue;
-            }
-            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
-            emit(kind, record.record().range.blocks())?;
-        }
-        Ok(())
     }
 
     /// Authenticated bodies in the captured pruning window; empty bodies remain present.

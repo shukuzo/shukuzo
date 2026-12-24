@@ -673,7 +673,7 @@ fn finality_stall_is_bounded() {
     executed(&mut headers, &mut states).unwrap();
     let end = 2;
     assert_eq!(headers[end].number, shukuzo_store::limits::SEGMENT_BLOCKS - 1);
-    assert_eq!((store.head(), store.finalized_head()), (at(&headers[end]), at(&headers[0])));
+    assert_eq!((store.head(), store.read_view().head()), (at(&headers[end]), at(&headers[0])));
     assert_eq!(store.info().finalized_hash, headers[0].hash());
     assert_eq!(
         store.info().best_hash,
@@ -711,7 +711,7 @@ fn finality_stall_is_bounded() {
         &[],
     )
     .unwrap();
-    assert_eq!((store.head(), store.finalized_head()), (at(&headers[end]), at(below)));
+    assert_eq!((store.head(), store.read_view().head()), (at(&headers[end]), at(below)));
     let finalized = headers[index - 1].clone();
     finalize(
         &*store,
@@ -720,7 +720,7 @@ fn finality_stall_is_bounded() {
         &[],
     )
     .unwrap();
-    assert_eq!((store.head(), store.finalized_head()), (at(&finalized), at(&finalized)));
+    assert_eq!((store.head(), store.read_view().head()), (at(&finalized), at(&finalized)));
     unexecuted().unwrap();
     assert_eq!(store.info().best_hash, headers[index].hash());
     assert_eq!(

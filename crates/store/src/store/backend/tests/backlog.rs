@@ -52,7 +52,7 @@ fn held_import_waits_for_the_drain() {
     let segment = limits::SEGMENT_BLOCKS;
     let first = usize::try_from(segment - 1 - headers[0].number % segment).unwrap();
     assert_eq!(store.head(), Some((headers[first].number, headers[first].hash())));
-    assert_eq!(store.finalized_head(), Some((headers[0].number, headers[0].hash())));
+    assert_eq!(store.read_view().head(), Some((headers[0].number, headers[0].hash())));
     assert_eq!(store.tree.read().len(), limits::UNFINALIZED_BLOCKS + 1 - first);
     assert_eq!(store.core.import_waits.get(), 0);
 

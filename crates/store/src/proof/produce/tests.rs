@@ -655,7 +655,7 @@ fn a_public_anchor_survives_the_head_becoming_historical() {
     let finalized = store.finalized(None).unwrap().unwrap();
     let request =
         crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 31..=63 };
-    let history = store.history(&finalized, &[request], None).unwrap();
+    let history = store.read_view().history(&finalized, &[request], None).unwrap();
     assert!(matches!(
         history.scan(&file::Kind::Storage(file::Storage::Changes(entry.clone())), 31..=31),
         Err(crate::StoreError::MissingHistory { block: 31 })
@@ -735,7 +735,7 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
     let finalized = store.finalized(None).unwrap().unwrap();
     let request =
         crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 63..=63 };
-    let history = store.history(&finalized, &[request], None).unwrap();
+    let history = store.read_view().history(&finalized, &[request], None).unwrap();
     let (row, _) = history.point_row(
         &entry,
         63,

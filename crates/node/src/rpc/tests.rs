@@ -1520,11 +1520,7 @@ async fn runtime_version_answers_without_compiling() {
     let codes: Vec<_> = blocks
         .iter()
         .map(|block| {
-            let selection = client
-                .state_at(*block)
-                .unwrap()
-                .code(sp_core::traits::CallContext::Offchain)
-                .unwrap();
+            let selection = client.state_at(*block).unwrap().code().unwrap();
             core::ptr::from_ref(selection.code()) as usize
         })
         .collect();

@@ -350,7 +350,7 @@ async fn prepared_starting_state(path: &Path) -> (Service, Header, Header) {
     let (config, mut service) = crate::setup::service(path, &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
-        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+        shukuzo_store::chain::input::Input::read(input.as_slice()).unwrap(),
         None,
         core::num::NonZeroU32::new(service.parts.backend.chain().blocks_per_file()),
         None,
@@ -729,13 +729,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
         for ((header, expected_hash), (spec_version, duration)) in
             [(&genesis, hashes[0]), (&first, hashes[1])].into_iter().zip([(1, 6000), (2, 12000)])
         {
-            let selected = reopened
-                .parts
-                .client
-                .state_at(header.hash())
-                .unwrap()
-                .code(CallContext::Onchain)
-                .unwrap();
+            let selected = reopened.parts.client.state_at(header.hash()).unwrap().code().unwrap();
             assert_eq!(selected.code().hash(), expected_hash);
             assert_eq!(selected.code().version().spec_version, spec_version);
             assert_eq!(selected.code().aura_slot_duration().unwrap().as_millis(), duration);
@@ -804,7 +798,7 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
                 .client
                 .state_at(header.hash())
                 .unwrap()
-                .execution_code(CallContext::Offchain)
+                .execution_code()
                 .and_then(|selection| selection.code().aura_slot_duration())
                 .map(|value| value.as_millis());
             let sdk = sdk.map_err(|error| error.to_string());
@@ -2249,7 +2243,7 @@ fn sdk_node_warp_syncs_to_first_hard_fork() {
         let (config, mut service) = crate::setup::service(serving.path(), &input, &["--sync=warp"]);
         let (_, storage) = service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+            shukuzo_store::chain::input::Input::read(input.as_slice()).unwrap(),
             None,
             core::num::NonZeroU32::new(32),
             None,
@@ -2555,7 +2549,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         node::configuration(&input, target_directory.path(), &["--sync=full", &boot], 32);
     let (chain, storage) = service::chain(
         &config,
-        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+        shukuzo_store::chain::input::Input::read(input.as_slice()).unwrap(),
         None,
         Some(command.blocks_per_file),
         None,
@@ -3610,7 +3604,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
     let (config, mut service) = crate::setup::service(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
-        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+        shukuzo_store::chain::input::Input::read(input.as_slice()).unwrap(),
         None,
         core::num::NonZeroU32::new(32),
         None,
@@ -3753,7 +3747,7 @@ async fn native_babe_ancestors_import_without_babe_built() {
     let (config, service) = crate::setup::service(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
-        shukuzo_store::chain::input::Input::parse(&input).unwrap(),
+        shukuzo_store::chain::input::Input::read(input.as_slice()).unwrap(),
         None,
         core::num::NonZeroU32::new(32),
         None,
@@ -4610,7 +4604,7 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
     .await
     .unwrap();
     assert_eq!(client.info().finalized_hash, second.hash());
-    assert_eq!((store.head(), store.finalized_head()), (committed, Some((2, second.hash()))));
+    assert_eq!((store.head(), store.read_view().head()), (committed, Some((2, second.hash()))));
     drop((network, consensus, authorities, client, store));
     node.stop().await;
     shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;

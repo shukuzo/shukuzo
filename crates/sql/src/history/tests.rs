@@ -172,10 +172,7 @@ fn prepared(
     store: &Arc<Store>,
     head: &shukuzo_store::finality::Finalized,
 ) -> shukuzo_store::code::Capture {
-    store
-        .read_view()
-        .code_history(head, 0..=head.header().number, sp_core::traits::CallContext::Offchain, None)
-        .unwrap()
+    store.read_view().code_history(head, 0..=head.header().number, None).unwrap()
 }
 
 fn statement(session: &Session) -> crate::tables::Statement {
@@ -371,7 +368,7 @@ fn fields(
     blocks: core::ops::RangeInclusive<u32>,
 ) -> arrow::datatypes::SchemaRef {
     let client = session.client();
-    let (through, _) = shukuzo_store::code::state(*blocks.end());
+    let through = shukuzo_store::code::state(*blocks.end());
     match entry {
         Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
             let Some(name) = storage_name(client, &target_prefix, through) else {
@@ -1053,6 +1050,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
     let key = [&later[..], &1_u32.encode()].concat();
     let head = store.authority_set().head().unwrap().clone();
     let captured = store
+        .read_view()
         .history(
             &head,
             &[shukuzo_store::import::Requested {
@@ -1069,12 +1067,17 @@ async fn an_entry_before_its_first_file_reads_absent() {
         let _ = context.deregister_table("point").unwrap();
         let _ = context.register_table("point", Arc::new(ViewTable::new(plan, None))).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM point").await, expected, "{block}");
-        let (row, _) = store.require_point(&head, &entry, block).unwrap().row(
-            &key,
-            shukuzo_store::availability::Provenance::Reported,
-            &mut shukuzo_core::memory::Charge::default(),
-        );
-        let row = row.unwrap();
+        let (mut rows, _) = store
+            .read_view()
+            .point_pairs(
+                &head,
+                &entry,
+                &[(Some(&key), block)],
+                shukuzo_store::availability::Provenance::Reported,
+                &mut shukuzo_core::memory::Charge::default(),
+            )
+            .unwrap();
+        let row = rows.remove(0);
         assert_eq!(row.is_some(), expected == 1, "{block}");
         let hash = store
             .finalized(Some(&sp_runtime::generic::BlockId::Number(block)))
@@ -1818,7 +1821,7 @@ async fn typed_point(
         panic!("typed point requires a prefixed entry");
     };
     let client = session.client();
-    let (through, _) = shukuzo_store::code::state(block);
+    let through = shukuzo_store::code::state(block);
     let name = storage_name(client, target_prefix, through).expect("declared storage entry");
     let declared = crate::storage::Declared::load(statement(session).client, &name, block)?;
     let mut charge = shukuzo_core::memory::Charge::default();
@@ -2008,7 +2011,7 @@ fn test_typed(
     match entry {
         Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
             let mut charge = shukuzo_core::memory::Charge::default();
-            let (through, _) = shukuzo_store::code::state(*blocks.end());
+            let through = shukuzo_store::code::state(*blocks.end());
             let Some(name) = storage_name(&statement.client, target_prefix, through) else {
                 return Ok(None);
             };

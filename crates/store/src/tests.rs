@@ -263,8 +263,3 @@ pub(crate) fn observed_charge<F: Fn(usize) -> bool + Send + Sync + 'static>(
 pub(crate) fn versions(rows: &[crate::file::Row]) -> Vec<crate::file::Version<'_>> {
     rows.iter().map(|row| row.version().unwrap()).collect()
 }
-
-/// The body versions `rows` hold.
-pub(crate) fn bodies(rows: &[crate::file::Row]) -> Vec<crate::file::Version<'_>> {
-    rows.iter().map(|row| row.body_version().unwrap()).collect()
-}

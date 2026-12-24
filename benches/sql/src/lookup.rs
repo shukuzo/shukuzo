@@ -96,7 +96,7 @@ fn expected(
 }
 
 fn direct(
-    store: &Store,
+    store: &Arc<Store>,
     head: &Finalized,
     block: u32,
     prefix: &[u8],
@@ -114,10 +114,12 @@ fn direct(
     let mut batches = Vec::new();
     for (index, key) in keys.iter().enumerate() {
         let entry = Entry::Main(Entry::of(key).into_owned());
-        let sources = store.require_point(head, &entry, block).unwrap();
         let mut reading = admit.split(0);
-        let row = sources.row(key, Provenance::Applied, &mut reading).0.unwrap();
-        let Some(row) = row.filter(|row| row.version().unwrap().value.is_some()) else {
+        let (mut rows, _) = store
+            .read_view()
+            .point_pairs(head, &entry, &[(Some(key), block)], Provenance::Applied, &mut reading)
+            .unwrap();
+        let Some(row) = rows.remove(0).filter(|row| row.version().unwrap().value.is_some()) else {
             continue;
         };
         let version = [row.version().unwrap()];

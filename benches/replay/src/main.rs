@@ -222,8 +222,9 @@ fn run<W: Write>(
     let [spec, source, target] = arguments else { return Err(RunError::Usage { count }) };
     let started = Reading::now(clock);
     let document = bounded(Path::new(spec), SPEC_BYTES)?;
-    let source = Path::new(source);
-    let (mut replay, storage) = Replay::open(&document, source, Path::new(target))?;
+    let (source, target) = (Path::new(source), Path::new(target));
+    let state = target.join("state.redb");
+    let (mut replay, storage) = Replay::open(&document, source, target)?;
     drop(document);
     let opened = Reading::now(clock);
     writeln!(output, "source open: resident {} KiB", status(RESIDENT)?)?;
@@ -250,7 +251,7 @@ fn run<W: Write>(
             replay.figures.rows,
             Seconds(after.cpu.saturating_sub(started.cpu)),
             Seconds(after.wall.saturating_duration_since(started.wall)),
-            replay.target.bytes()?.saturating_add(replay.target.state_bytes()?),
+            replay.target.bytes()?.saturating_add(fs::metadata(&state)?.len()),
             status(PEAK)?,
         )?;
         output.flush()?;

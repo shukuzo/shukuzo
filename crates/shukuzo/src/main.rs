@@ -2391,7 +2391,7 @@ mod tests {
             config,
             run,
             &cli::Log { directives: Vec::new(), colored: false },
-            shukuzo_store::chain::input::Input::parse(document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document).unwrap(),
             crate::Cleanup { opened, tasks },
             startup,
             stop_rx,
@@ -2484,7 +2484,7 @@ mod tests {
     ) -> std::path::PathBuf {
         let (chain, _) = shukuzo_node::service::chain(
             config,
-            shukuzo_store::chain::input::Input::parse(document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document).unwrap(),
             None,
             None,
             None,
@@ -3117,7 +3117,7 @@ mod tests {
         config.network.sync_mode = sc_network::config::SyncMode::Full;
         let (chain, storage) = shukuzo_node::service::chain(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            shukuzo_store::chain::input::Input::read(document.as_slice()).unwrap(),
             None,
             None,
             None,

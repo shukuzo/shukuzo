@@ -226,11 +226,6 @@ impl Outcomes {
         let [event] = self.events.as_deref().ok()? else { return None };
         Some(event)
     }
-
-    /// The registry position of the single account node in this address.
-    pub fn signer(&self) -> Option<u32> {
-        self.address.as_ref().ok()?.signer()
-    }
 }
 
 /// What the metadata of a prepared code declares, or why it cannot be read.

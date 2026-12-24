@@ -385,7 +385,7 @@ pub(crate) fn leased_sources(
     budget: Option<&Arc<Budget>>,
     lease: crate::store::Lease,
     headers: code::Headers,
-) -> Result<(Vec<(RangeInclusive<u32>, Option<Source>)>, Charge, Arc<code::Reader>), StoreError> {
+) -> Result<(Vec<(RangeInclusive<u32>, Option<Source>)>, Charge), StoreError> {
     let (resolved, _resolved) = resolve_in(store, current, states, budget)?;
     let mut charge = crate::import::charge(budget, 0)?;
     let reader = Arc::new(code::Reader {
@@ -411,7 +411,7 @@ pub(crate) fn leased_sources(
         let source = Source { state, header, hash, reader: Arc::clone(&reader) };
         push(&mut sources, (range, Some(source)), &mut charge)?;
     }
-    Ok((sources, charge, reader))
+    Ok((sources, charge))
 }
 
 /// Checks logical header coverage without opening file payloads. A later physical relocation

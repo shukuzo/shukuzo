@@ -30,7 +30,7 @@ fn history(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive<u32>) -> us
         entries: BTreeSet::from([entry.clone()]),
         blocks: blocks.clone(),
     }];
-    let captured = store.history(&head, &inputs, None).unwrap();
+    let captured = store.read_view().history(&head, &inputs, None).unwrap();
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
     let mut rows = captured.scan(&kind, blocks).unwrap();
     let mut read = 0;
@@ -69,40 +69,32 @@ fn reads(cache_bytes: u64) {
     let head = store.finalized(None).unwrap().unwrap();
     for place in places.places.iter().filter(|place| place.name != "at a held block") {
         let name = place.name;
-        let sources = store.require_point(&head, &entry, place.beside.0).unwrap();
+        let read = |key: &[u8], block| {
+            store
+                .read_view()
+                .point_pairs(
+                    &head,
+                    &entry,
+                    &[(Some(key), block)],
+                    shukuzo_store::availability::Provenance::Applied,
+                    &mut shukuzo_core::memory::Charge::default(),
+                )
+                .unwrap()
+        };
         for key in &written {
-            let _ = core::hint::black_box(
-                sources
-                    .row(
-                        key,
-                        shukuzo_store::availability::Provenance::Applied,
-                        &mut shukuzo_core::memory::Charge::default(),
-                    )
-                    .0
-                    .unwrap(),
-            );
+            let _ = core::hint::black_box(read(key, place.beside.0));
         }
         shukuzo_test_utils::bench::bench(
             &format!("require a point of one entry {name} with a {cache_mib} MiB cache"),
             2_000,
-            || store.require_point(&head, &entry, place.number).unwrap(),
+            || store.read_view().require_point(&head, &entry, place.number).unwrap(),
         );
-        let sources = store.require_point(&head, &entry, place.number).unwrap();
         let mut keys = written.iter();
         let calls = u32::try_from(written.len() - 1).unwrap();
         shukuzo_test_utils::bench::bench(
             &format!("point read of written keys {name} with a {cache_mib} MiB cache"),
             calls,
-            || {
-                sources
-                    .row(
-                        keys.next().unwrap(),
-                        shukuzo_store::availability::Provenance::Applied,
-                        &mut shukuzo_core::memory::Charge::default(),
-                    )
-                    .0
-                    .unwrap()
-            },
+            || read(keys.next().unwrap(), place.number),
         );
     }
     let spans = [
