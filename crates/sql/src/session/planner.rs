@@ -6,7 +6,9 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{
     Transformed, TreeNode as _, TreeNodeRecursion, TreeNodeVisitor,
 };
-use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, TableReference};
+use datafusion::common::{
+    DFSchema, DataFusionError, ParamValues, Result, ScalarValue, TableReference,
+};
 use datafusion::datasource;
 use datafusion::execution::SessionState;
 use datafusion::execution::context::SQLOptions;
@@ -409,7 +411,7 @@ fn plan_function(
             "table-function arguments must be bound constants",
         )));
     }
-    let account = plan_expr(statement, argument, context)?;
+    let account = Expr::Literal(plan_expr(statement, argument, context)?, None);
     let source = context.context_provider().get_table_function_source(&bound, vec![account])?;
     let reference = TableReference::bare(format!("{name}({argument})"));
     let plan = LogicalPlanBuilder::scan(reference, source, None)?.build()?;
@@ -525,13 +527,8 @@ fn block_version(
     ) {
         return Err(invalid_block_version(format!("{expression}"), head));
     }
-    let expr = plan_expr(statement, expression, context)?;
-    let options = Arc::new(context.context_provider().options().clone());
-    let values = relation::simplified(&options, vec![expr])?;
-    let [value] = values.as_slice() else {
-        return Err(error::defect("version simplification lost its value"));
-    };
-    match relation::block_number(value) {
+    let value = plan_expr(statement, expression, context)?;
+    match relation::block_number(&value) {
         Ok(block) => Ok(block),
         Err(_failure) => {
             let written = if matches!(
@@ -569,24 +566,12 @@ fn time_version(
     if !allowed {
         return Err(invalid_time_version(expression));
     }
-    at_time(statement, expression, "TIMESTAMP AS OF", context)
-}
-
-fn at_time(
-    statement: &Statement,
-    expression: &ast::Expr,
-    written: &str,
-    context: &mut dyn RelationPlannerContext,
-) -> Result<u32> {
-    let expr = plan_expr(statement, expression, context)?;
-    let options = Arc::new(context.context_provider().options().clone());
-    let values = relation::simplified(&options, vec![expr])?;
-    let [value] = values.as_slice() else { return Err(invalid_time_version(expression)) };
-    let Some(instant) = time::value_nanos(value) else {
+    let value = plan_expr(statement, expression, context)?;
+    let Some(instant) = time::value_nanos(&value) else {
         return Err(invalid_time_version(expression));
     };
     let blocks = statement.client.resolve(
-        core::iter::once(Ok((instant, format!("{written} {expression}")))),
+        core::iter::once(Ok((instant, format!("TIMESTAMP AS OF {expression}")))),
         crate::boundary::Failure::into_error,
     )?;
     let [block] = blocks.as_slice() else {
@@ -605,13 +590,9 @@ fn plan_expr(
     statement: &Statement,
     expression: &ast::Expr,
     context: &mut dyn RelationPlannerContext,
-) -> Result<Expr> {
+) -> Result<ScalarValue> {
     let expr = context.sql_to_expr(expression.clone(), &DFSchema::empty())?;
     let resolved = relation::resolve_placeholders(expr, &statement.parameters)?;
     let options = Arc::new(context.context_provider().options().clone());
-    let values = relation::simplified(&options, vec![resolved])?;
-    let [value] = values.as_slice() else {
-        return Err(error::defect("argument simplification lost its value"));
-    };
-    Ok(Expr::Literal(value.clone(), None))
+    relation::simplified(&options, resolved)
 }

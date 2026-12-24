@@ -453,19 +453,19 @@ pub(crate) fn resolve_placeholders(expression: Expr, parameters: &ParamValues) -
         .data)
 }
 
-/// Evaluates constant expressions under checked arithmetic into scalar values.
+/// Evaluates a constant expression under checked arithmetic.
 pub(crate) fn simplified(
     options: &Arc<datafusion::common::config::ConfigOptions>,
-    expressions: Vec<Expr>,
-) -> Result<Vec<ScalarValue>> {
+    expression: Expr,
+) -> Result<ScalarValue> {
     let simplify = ExprSimplifier::new(
         SimplifyContext::builder().with_config_options(Arc::clone(options)).build(),
     );
-    let mut values = Vec::with_capacity(expressions.len());
-    for expression in expressions {
-        values.push(constant(fold_constant(&simplify, expression)?)?);
+    if let Expr::Literal(value, _) = fold_constant(&simplify, expression)? {
+        Ok(value)
+    } else {
+        Err(DataFusionError::Plan(String::from("table-function arguments must be bound constants")))
     }
-    Ok(values)
 }
 
 pub(crate) fn fold_constant(simplify: &ExprSimplifier, expression: Expr) -> Result<Expr> {
@@ -478,14 +478,6 @@ pub(crate) fn fold_constant(simplify: &ExprSimplifier, expression: Expr) -> Resu
     let expression = simplify.simplify(simplify.coerce(expression, &schema)?)?;
     let _ = expression.apply(session::arithmetic::check_constant)?;
     Ok(expression)
-}
-
-fn constant(expression: Expr) -> Result<ScalarValue> {
-    if let Expr::Literal(value, _) = expression {
-        Ok(value)
-    } else {
-        Err(DataFusionError::Plan(String::from("table-function arguments must be bound constants")))
-    }
 }
 
 pub(crate) fn number(value: &ScalarValue) -> Result<u64> {
@@ -511,7 +503,16 @@ pub(crate) fn block_number(value: &ScalarValue) -> Result<u32> {
 }
 
 pub(crate) fn array(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
-    cast(value, field, &arrow::compute::CastOptions { safe: false, ..Default::default() })
+    coercion(&value.data_type(), field.data_type())?;
+    if let ScalarValue::FixedSizeBinary(length, Some(bytes)) = value
+        && usize::try_from(*length) != Ok(bytes.len())
+    {
+        return Err(DataFusionError::Plan(String::from(
+            "argument has an invalid fixed binary length",
+        )));
+    }
+    let options = arrow::compute::CastOptions { safe: false, ..Default::default() };
+    Ok(arrow::compute::cast_with_options(&value.to_array()?, field.data_type(), &options)?)
 }
 
 /// Exact Arrow layouts take the ordinary argument casts. Named layouts retain the supplied
@@ -525,22 +526,6 @@ pub(crate) fn call_array(value: &ScalarValue, field: &Field) -> Result<ArrayRef>
         return value.to_array();
     }
     array(value, field)
-}
-
-fn cast(
-    value: &ScalarValue,
-    field: &Field,
-    options: &arrow::compute::CastOptions<'_>,
-) -> Result<ArrayRef> {
-    coercion(&value.data_type(), field.data_type())?;
-    if let ScalarValue::FixedSizeBinary(length, Some(bytes)) = value
-        && usize::try_from(*length) != Ok(bytes.len())
-    {
-        return Err(DataFusionError::Plan(String::from(
-            "argument has an invalid fixed binary length",
-        )));
-    }
-    Ok(arrow::compute::cast_with_options(value.to_array()?.as_ref(), field.data_type(), options)?)
 }
 
 fn coercion(source: &DataType, target: &DataType) -> Result<()> {

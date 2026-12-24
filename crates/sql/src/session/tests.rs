@@ -308,14 +308,15 @@ fn number_literals_read_positionally() {
 fn arguments_use_datafusion_constants() {
     let state = SessionContext::new().state();
     let options = state.config_options();
-    let expressions = [
-        logical_expr::lit(2_i64) + logical_expr::lit(5_i64),
-        logical_expr::lit(7_i64) * logical_expr::lit(3_i64),
-    ];
-    let values = crate::relation::simplified(options, Vec::from(expressions)).unwrap();
-    assert_eq!(values, [ScalarValue::Int64(Some(7)), ScalarValue::Int64(Some(21))]);
+    for (expression, expected) in [
+        (logical_expr::lit(2_i64) + logical_expr::lit(5_i64), 7),
+        (logical_expr::lit(7_i64) * logical_expr::lit(3_i64), 21),
+    ] {
+        let value = crate::relation::simplified(options, expression).unwrap();
+        assert_eq!(value, ScalarValue::Int64(Some(expected)));
+    }
     for expression in [logical_expr::placeholder("$1"), logical_expr::col("row_value")] {
-        let error = crate::relation::simplified(options, vec![expression]).unwrap_err();
+        let error = crate::relation::simplified(options, expression).unwrap_err();
         assert!(error.to_string().contains("bound constants"), "{error}");
     }
     for value in [
@@ -347,9 +348,8 @@ fn arguments_use_datafusion_constants() {
         let mut state = context.state();
         state.execution_props_mut().query_execution_start_time =
             Some("1970-01-01T00:00:00Z".parse().unwrap());
-        let expressions = [datafusion::functions::datetime::expr_fn::current_date()];
-        let error = crate::relation::simplified(state.config_options(), Vec::from(expressions))
-            .unwrap_err();
+        let expression = datafusion::functions::datetime::expr_fn::current_date();
+        let error = crate::relation::simplified(state.config_options(), expression).unwrap_err();
         assert!(error.to_string().contains("bound constants"), "{error}");
     }
 }
