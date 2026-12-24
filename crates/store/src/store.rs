@@ -1346,12 +1346,12 @@ struct Snapshot {
     hasher: crate::SeedableRandomState,
 }
 
-/// The guards a commit admitted by `Store::admit` holds: closing and the files lock where a
-/// finalized reimport prepared, and the writer.
-struct WriteGuards<'store> {
-    closing: Option<MutexGuard<'store, Option<CommittedHead>>>,
-    files: Option<parking_lot::RwLockWriteGuard<'store, ()>>,
+/// The guards a commit admitted by `Store::admit` holds: writing, the prepared reimport owning
+/// the files lock, and closing, dropped in that order.
+struct WriteGuards<'store, 'reimport> {
     writing: MutexGuard<'store, ()>,
+    prepared: Option<backend::PreparedReimport<'store, 'reimport>>,
+    closing: Option<MutexGuard<'store, Option<CommittedHead>>>,
 }
 
 /// The consistent head a closed database holds, or why it could not be read, shared by every
@@ -4842,7 +4842,7 @@ impl Store {
             }
         };
         let hashes: Vec<_> = blocks.blocks().map(|block| block.finalized.hash()).collect();
-        let (WriteGuards { closing: _closing_guard, files: _files_guard, writing }, mut prepared) =
+        let WriteGuards { closing: _closing_guard, mut prepared, writing } =
             self.admit(blocks.prefix.len() + 1, recording)?;
         let finality = match blocks.disposition {
             FinalityDisposition::Held => Finality::Held {
@@ -5059,25 +5059,20 @@ impl Store {
         &'store self,
         blocks: usize,
         recording: Option<&'reimport backend::FinalizedReimport>,
-    ) -> Result<
-        (WriteGuards<'store>, Option<backend::PreparedReimport<'store, 'reimport>>),
-        StoreError,
-    > {
+    ) -> Result<WriteGuards<'store, 'reimport>, StoreError> {
         // Bound: Retry only if another writer took capacity before the locks. Admission under
         // the locks succeeds or the wait, preparation or admission check fails.
         loop {
             self.until_closing(|| self.overlay.read().admitted(blocks))?;
             let closing = recording.map(|_| self.closing.lock());
             let prepared = recording.map(|reimport| reimport.prepare(self)).transpose()?;
-            let files = closing.as_ref().map(|_| self.core.files.write());
             let writing = self.core.writing.lock();
             if self.overlay.read().admitted(blocks)? {
-                return Ok((WriteGuards { closing, files, writing }, prepared));
+                return Ok(WriteGuards { writing, prepared, closing });
             }
             // Drain needs closing, so a capacity wait releases every publication lock, and the
             // next attempt waits and prepares again.
             drop(writing);
-            drop(files);
             drop(prepared);
             drop(closing);
         }

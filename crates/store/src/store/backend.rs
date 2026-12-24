@@ -131,6 +131,7 @@ impl FinalizedReimport {
                 body,
             )?);
         }
+        let files = store.core.files.write();
         Ok(PreparedReimport {
             store,
             reimport: self,
@@ -138,6 +139,7 @@ impl FinalizedReimport {
             written,
             appended,
             persisted: 0,
+            files,
         })
     }
 }
@@ -151,6 +153,11 @@ pub(crate) struct PreparedReimport<'store, 'reimport> {
     written: Vec<crate::close::Replacement>,
     appended: u32,
     persisted: usize,
+    #[expect(
+        dead_code,
+        reason = "keeps the files write lock held until the reimport retires or rolls back"
+    )]
+    files: parking_lot::RwLockWriteGuard<'store, ()>,
 }
 
 impl PreparedReimport<'_, '_> {
@@ -224,9 +231,8 @@ impl Drop for PreparedReimport<'_, '_> {
         if self.persisted == 0 {
             return;
         }
-        // Operation locals release files/writing before this owner drops. A commit error can
-        // follow an applied commit, so decide ownership from the database, not publication.
-        let _files_guard = self.store.core.files.write();
+        // `files` stays held until this owner drops. A commit error can follow an applied commit,
+        // so decide ownership from the database, not publication.
         let cleanup: Result<(), StoreError> = (|| {
             let read = self.store.core.db.begin_read()?;
             let files = read.open_table(crate::store::FILES)?;
@@ -772,7 +778,6 @@ impl Store {
     ) -> Result<(), StoreError> {
         let _closing_guard = recording.map(|_| self.closing.lock());
         let mut prepared = recording.map(|reimport| reimport.prepare(self)).transpose()?;
-        let _files_guard = recording.map(|_| self.core.files.write());
         let writing = self.core.writing.lock();
         // reason: below the held blocks the leaves a finality displaces are the forks a bound
         // commit cut.
@@ -5412,7 +5417,6 @@ pub(crate) mod tests {
             .unwrap();
         let closing = store.closing.lock();
         let mut prepared = recording.prepare(&store).unwrap();
-        let files = store.core.files.write();
         let writing = store.core.writing.lock();
         let write = store.core.db.begin_write().unwrap();
         let mut next = store.core.facts();
@@ -5426,7 +5430,7 @@ pub(crate) mod tests {
             Err(StoreError::Write(std::io::Error::other("injected error after application")))
         })();
         assert!(result.is_err());
-        drop((next, writing, files, closing));
+        drop((next, writing, closing));
         drop(prepared);
         assert!(directory.path().join(old.name()).exists(), "a live pin keeps its source");
         for replacement in replacements {
@@ -5444,6 +5448,56 @@ pub(crate) mod tests {
             !directory.path().join(old.name()).exists(),
             "opening consults the applied catalogue, which no longer names the source"
         );
+    }
+
+    #[test]
+    fn finalized_reimport_commit_failure_rolls_back_without_deadlock() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let header = &chain.headers[0];
+        assert!(crate::close::gap::blocks(&store, header.number..=header.number).unwrap());
+        let (next, changes) = chain.child(&store, header, (b"next", vec![1; 40]), &[]);
+        import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
+        let names = || {
+            let mut names = std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name != "pending")
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let before = names();
+        let (store, io, _, _) = crate::store::tests::with_backend(store);
+        let mut operation = store.begin_operation().unwrap();
+        operation
+            .set_block_data(
+                header.clone(),
+                Some(Vec::new()),
+                None,
+                Some(Justifications::from((
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                    chain.justify(header),
+                ))),
+                NewBlockState::Normal,
+            )
+            .unwrap();
+        operation
+            .mark_finalized(
+                next.hash(),
+                Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, chain.justify(&next))),
+            )
+            .unwrap();
+        crate::store::tests::refuse_writes(&io);
+        let error = store.commit_operation(operation).unwrap_err();
+        crate::store::tests::ended_with(&store, &error);
+        assert_eq!(store.info().finalized_hash, header.hash());
+        drop(store);
+        std::fs::remove_file(directory.path().join("paused.redb")).unwrap();
+        let reopened = chain.reopen(directory.path());
+        assert_eq!(reopened.info().finalized_hash, header.hash());
+        assert_eq!(names(), before);
     }
 
     /// A rolled-back operation that persisted body and justification files removes them on drop.
@@ -5466,7 +5520,6 @@ pub(crate) mod tests {
             .unwrap();
         let closing = store.closing.lock();
         let mut prepared = recording.prepare(&store).unwrap();
-        let files = store.core.files.write();
         let writing = store.core.writing.lock();
         let write = store.core.db.begin_write().unwrap();
         let mut next = store.core.facts();
@@ -5474,7 +5527,7 @@ pub(crate) mod tests {
         assert!(prepared.persisted >= 2);
         let uninstalled: Vec<_> =
             prepared.written.iter().take(prepared.persisted).map(|file| file.record.file).collect();
-        drop((next, write, writing, files, closing));
+        drop((next, write, writing, closing));
         drop(prepared);
         for file in uninstalled {
             assert!(!directory.path().join(file.name()).exists());
