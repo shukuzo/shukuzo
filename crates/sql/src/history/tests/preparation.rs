@@ -268,11 +268,14 @@ async fn changes_stop_at_the_first_gap_in_scan_order() {
     let states = tests::raw_states(&tests::ledger_map(), &prefix, 3, 2);
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store).await;
-    for (start, end, direction, expected, gap) in
-        [(4091, 4095, "DESC", [4095, 4094], 4092), (4093, 4097, "ASC", [4094, 4095], 4096)]
-    {
+    for (selected, direction, expected, gap) in [
+        ("BETWEEN 4091 AND 4095", "DESC", &[4095, 4094][..], 4092),
+        ("BETWEEN 4093 AND 4097", "ASC", &[4094, 4095], 4096),
+        ("IN (4091, 4095)", "DESC", &[4095], 4091),
+        ("IN (4094, 4097)", "ASC", &[4094], 4097),
+    ] {
         let sql = format!(
-            "SELECT block FROM changes.Ledger.Map WHERE key_0 = 1 AND block BETWEEN {start} AND {end} ORDER BY block {direction}"
+            "SELECT block FROM changes.Ledger.Map WHERE key_0 = 1 AND block {selected} ORDER BY block {direction}"
         );
         let one = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
         assert_eq!(one.column(0).as_primitive::<UInt32Type>().values(), &expected[..1]);

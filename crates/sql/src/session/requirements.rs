@@ -1,4 +1,3 @@
-use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::compute::SortOptions;
@@ -19,6 +18,8 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::{ExecutionPlan, SortOrderPushdownResult};
+
+use crate::block::set::BlockSet;
 
 // reason: in DataFusion 56.0, sort pushdown forwards output fetch below OFFSET and other
 // row-reducing operators. Its other requirement passes retain each operator's own row bound.
@@ -103,7 +104,7 @@ fn direct(
 }
 
 /// A selective build can prune the other scan with a dynamic filter. Merge
-/// only unfiltered scans of the same block range in their native order.
+/// only unfiltered scans of the same blocks in their native order.
 fn merge_join(
     join: &HashJoinExec,
     order: Option<&PhysicalSortExpr>,
@@ -115,8 +116,8 @@ fn merge_join(
     if !is_block(left) || !is_block(right) {
         return Ok(None);
     }
-    let Some(blocks) = merge_range(join.left().as_ref()) else { return Ok(None) };
-    if merge_range(join.right().as_ref()) != Some(blocks) {
+    let Some(blocks) = merge_blocks(join.left().as_ref()) else { return Ok(None) };
+    if merge_blocks(join.right().as_ref()) != Some(blocks) {
         return Ok(None);
     }
     let options = match order {
@@ -137,7 +138,7 @@ fn merge_join(
     .map(Some)
 }
 
-fn merge_range(mut plan: &dyn ExecutionPlan) -> Option<RangeInclusive<u32>> {
+fn merge_blocks(mut plan: &dyn ExecutionPlan) -> Option<BlockSet> {
     // Bound: each step removes one projection from the path to the scan.
     while let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         plan = projection.input().as_ref();
@@ -146,17 +147,17 @@ fn merge_range(mut plan: &dyn ExecutionPlan) -> Option<RangeInclusive<u32>> {
         return None;
     }
     let blocks = if let Some(scan) = plan.downcast_ref::<crate::block::Scan>() {
-        scan.unfiltered_blocks()?
+        scan.unfiltered_blocks()?.clone()
     } else if let Some(scan) = plan.downcast_ref::<crate::history::Scan>() {
         scan.unfiltered_blocks()?
     } else {
-        plan.downcast_ref::<crate::events::EventsScan>()?.unfiltered_blocks()?
+        plan.downcast_ref::<crate::events::EventsScan>()?.unfiltered_blocks()?.clone()
     };
-    if blocks.start() >= blocks.end() {
+    if blocks.count() < 2 {
         return None;
     }
     // Genesis has state but no calls, events or extrinsics.
-    Some((*blocks.start()).max(1)..=*blocks.end())
+    Some(blocks.within(&(1..=u32::MAX)))
 }
 
 fn is_block(expr: &PhysicalExprRef) -> bool {

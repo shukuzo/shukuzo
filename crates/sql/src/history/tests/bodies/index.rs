@@ -19,6 +19,7 @@ use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys;
 
+use crate::block::set::BlockSet;
 use crate::history::tests::bodies::{self, Call, EventRecord, Ledger};
 use crate::history::tests::{self, runtimes};
 use crate::session::Session;
@@ -2277,7 +2278,8 @@ async fn prepared_keys_splits_across_encoding_change_boundary() {
         Occurrence::Keys,
         &datafusion::common::ScalarValue::UInt64(Some(7)),
     ));
-    let mut prepared = request.prepare(4093..=4095, shukuzo_store::import::Direction::Forward);
+    let mut prepared =
+        request.prepare(BlockSet::from(4093..=4095), shukuzo_store::import::Direction::Forward);
     let first = prepared.keys(None).unwrap().unwrap();
     assert_eq!(first.prefix(), 7_u32.encode().encode().as_slice());
     let boundary = prepared.keys(None).unwrap().unwrap();
@@ -2471,7 +2473,7 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         let client = Arc::new(crate::boundary::Client::connect(socket).unwrap().unwrap());
         let range = first..=first + 1;
         let mut prepared = crate::lookup::Request::member(&client, Occurrence::Calls)
-            .prepare(range.clone(), shukuzo_store::import::Direction::Forward);
+            .prepare(BlockSet::from(range.clone()), shukuzo_store::import::Direction::Forward);
         let tags = accounts::LargeCall::Ledger(accounts::LargeLedger::Store(Vec::new())).encode();
         let mut groups = prepared
             .enter(range.clone(), Some(Entry::Extrinsics), Some(&tags[..2]), None)

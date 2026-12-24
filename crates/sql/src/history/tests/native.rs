@@ -8,6 +8,7 @@ use datafusion::physical_plan;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file;
 
+use crate::block::set::BlockSet;
 use crate::history::{self, tests};
 
 fn values(batches: &[RecordBatch]) -> Vec<u32> {
@@ -43,7 +44,7 @@ async fn reader_preserves_logical_lease() {
             typed: None,
             read: history::Read::Range {
                 kind: file::Storage::Snapshot(entry.clone()),
-                blocks: 4093..=4093,
+                blocks: BlockSet::from(4093..=4093),
             },
         }],
         schema: Arc::clone(&schema),

@@ -29,6 +29,7 @@ mod order;
 mod predicate;
 mod preparation;
 mod probe;
+mod pruning;
 mod relation;
 mod runtime;
 mod session;

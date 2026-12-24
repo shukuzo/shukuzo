@@ -260,7 +260,7 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
             .scan(
                 id,
                 file::Storage::Changes(entry()),
-                blocks(),
+                BlockSet::from(blocks()),
                 Direction::Forward,
                 Some(wide_prefix.clone()),
             )
@@ -307,7 +307,13 @@ fn a_scan_takes_one_round_trip_per_batch() {
     let client = Client::connect(socket).unwrap().unwrap();
     let id = client.history(history()).unwrap();
     let scan = client
-        .scan(id, file::Storage::Changes(entry()), FIRST..=LAST, Direction::Forward, None)
+        .scan(
+            id,
+            file::Storage::Changes(entry()),
+            BlockSet::from(FIRST..=LAST),
+            Direction::Forward,
+            None,
+        )
         .unwrap();
     let mut batches = 0;
     let mut rows = 0;
@@ -348,7 +354,7 @@ fn scans_exhaust_only_their_own_call() {
             let scan = client.scan(
                 id,
                 file::Storage::Changes(entry()),
-                blocks(),
+                BlockSet::from(blocks()),
                 Direction::Forward,
                 Some(vec![7; 1 << 16]),
             )?;
@@ -401,7 +407,13 @@ fn stateless_scan_and_state_drop_views_between_requests() {
     let after_connect = Arc::strong_count(&store);
     let id = client.history(history()).unwrap();
     let scan = client
-        .scan(id, file::Storage::Changes(entry()), FIRST..=LAST, Direction::Forward, None)
+        .scan(
+            id,
+            file::Storage::Changes(entry()),
+            BlockSet::from(FIRST..=LAST),
+            Direction::Forward,
+            None,
+        )
         .unwrap();
     let opened = client.state_open(LAST, None).unwrap();
     assert_eq!(Arc::strong_count(&store), after_connect);

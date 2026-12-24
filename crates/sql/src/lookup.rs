@@ -3,7 +3,7 @@ use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef};
-use arrow::datatypes::Field;
+use arrow::datatypes::{Field, Schema};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
@@ -12,8 +12,10 @@ use shukuzo_store::code::declared::{Definition, Held, Kind};
 use shukuzo_store::import::{self, Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, file};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{self, Client, Failure};
 use crate::history::{self, Capture};
+use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
 use crate::{error, relation};
@@ -22,7 +24,7 @@ const MAX_POSTINGS: NonZeroU32 = NonZeroU32::new(file::PAGE_ROWS).expect("a page
 pub(crate) struct Prepared {
     request: Arc<Request>,
     direction: Direction,
-    remaining: Option<RangeInclusive<u32>>,
+    remaining: BlockSet,
     refusal: Option<Failure>,
 }
 
@@ -50,12 +52,8 @@ impl Request {
         Arc::new(Self { client: Arc::clone(client), occurrence, typed: None })
     }
 
-    pub(crate) fn prepare(
-        self: &Arc<Self>,
-        blocks: RangeInclusive<u32>,
-        direction: Direction,
-    ) -> Prepared {
-        Prepared { request: Arc::clone(self), direction, remaining: Some(blocks), refusal: None }
+    pub(crate) fn prepare(self: &Arc<Self>, blocks: BlockSet, direction: Direction) -> Prepared {
+        Prepared { request: Arc::clone(self), direction, remaining: blocks, refusal: None }
     }
 
     fn source_name(&self) -> &'static str {
@@ -69,19 +67,24 @@ impl Request {
 
 impl Prepared {
     pub(crate) fn step_span(&self, block: u32) -> Result<RangeInclusive<u32>> {
-        let remaining = self.remaining.as_ref().expect("the lookup has another block");
-        let Some((entry, _)) = &self.request.typed else { return Ok(remaining.clone()) };
+        let remaining = self.remaining.hull();
+        let Some((entry, _)) = &self.request.typed else { return Ok(remaining) };
         let file = self
             .request
             .client
             .index_span(entry.clone(), self.request.occurrence, block)
             .map_err(failure)?;
-        Ok(crate::preparation::overlap(file, remaining).expect("the file holds the next block"))
+        Ok(crate::preparation::overlap(file, &remaining).expect("the file holds the next block"))
+    }
+
+    pub(crate) fn prune(&mut self, pruning: &Pruning, schema: &Schema) -> Result<()> {
+        self.remaining = pruning.blocks(core::mem::take(&mut self.remaining), schema)?;
+        Ok(())
     }
 
     pub(crate) fn block(&mut self) -> Result<Option<u32>> {
         self.require()?;
-        Ok(self.remaining.as_ref().map(|range| history::first(range, self.direction)))
+        Ok(self.remaining.first(self.direction))
     }
 
     pub(crate) fn keys(
@@ -89,8 +92,7 @@ impl Prepared {
         control: Option<Arc<StatementControl>>,
     ) -> Result<Option<PostingCursor>> {
         let Some(_) = self.block()? else { return Ok(None) };
-        let remaining = self.remaining.clone().expect("the lookup has another block");
-        self.enter(remaining, None, None, control).map(Some)
+        self.enter(self.remaining.hull(), None, None, control).map(Some)
     }
 
     pub(crate) fn skip(&mut self, run: RangeInclusive<u32>, source: Entry) -> Result<()> {
@@ -106,9 +108,8 @@ impl Prepared {
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
         if let Some((entry, _)) = &self.request.typed
-            && let Some(remaining) = &self.remaining
+            && let Some(at) = self.remaining.first(self.direction)
         {
-            let at = history::first(remaining, self.direction);
             let encoding = self
                 .request
                 .client
@@ -146,10 +147,10 @@ impl Prepared {
         run: RangeInclusive<u32>,
         source: Option<Entry>,
     ) -> Result<(Capture, RangeInclusive<u32>)> {
-        let remaining = self.remaining.take().expect("the lookup has another block");
-        let span = crate::preparation::overlap(run, &remaining).expect("the run meets this scan");
+        let span = crate::preparation::overlap(run, &self.remaining.hull())
+            .expect("the run meets this scan");
         let (index, blocks) = self.capture(span, source)?;
-        self.remaining = history::after(&remaining, &blocks, self.direction);
+        let _ = self.remaining.take(usize::MAX, &blocks, self.direction);
         Ok((index, blocks))
     }
 
@@ -164,13 +165,20 @@ impl Prepared {
         Err(failure(error))
     }
 
+    /// Keeps the `refusal` of the block past `span` when that block is wanted: a gap is none.
+    fn refuse(&mut self, refusal: Option<Failure>, span: &RangeInclusive<u32>) {
+        if refusal.is_some() && self.remaining.follows(span, self.direction) {
+            self.refusal = refusal;
+        }
+    }
+
     fn capture(
         &mut self,
         mut blocks: RangeInclusive<u32>,
         source: Option<Entry>,
     ) -> Result<(Capture, RangeInclusive<u32>)> {
         let direction = self.direction;
-        let request = &self.request;
+        let request = Arc::clone(&self.request);
         let entry = match &request.typed {
             Some((entry, _)) => entry.clone(),
             None => source.clone().expect("direct occurrence has a source"),
@@ -185,34 +193,36 @@ impl Prepared {
             let (span, refusal) = client
                 .kept_extent(source, blocks, direction)
                 .map_err(|error| error.into_error().context(name))?;
-            if let Some(error) = refusal {
-                self.refusal = Some(error);
-            }
+            self.refuse(refusal, &span);
             blocks = span;
         }
         if occurrence == Occurrence::Keys && direction == Direction::Reverse {
             match client.open().first.clone() {
                 Ok(parent) if parent != 0 && blocks.contains(&parent) && parent < *blocks.end() => {
-                    self.refusal = Some(Failure::MissingParent(parent));
                     blocks = import::keys_after(parent)..=*blocks.end();
+                    self.refuse(Some(Failure::MissingParent(parent)), &blocks);
                 }
                 Ok(_) | Err(Failure::MissingHead) => {}
                 Err(error) => return Err(failure(error)),
             }
         }
-        let boundary::Lookup { id, blocks, refusal } =
-            match client.prepare_lookup(entry, occurrence, blocks, direction) {
-                Ok(prepared) => prepared,
-                Err(Failure::MissingParent(block)) if occurrence == Occurrence::Keys => {
-                    return Err(unindexed(request, block)?);
-                }
-                Err(Failure::UnknownIndex(block)) if request.typed.is_some() => {
-                    return Err(unindexed(request, block)?);
-                }
-                Err(error) => return Err(failure(error)),
-            };
-        if let Some(error) = refusal {
-            self.refusal = Some(error);
+        let boundary::Lookup { id, blocks, refusal } = match client.prepare_lookup(
+            entry,
+            occurrence,
+            self.remaining.within(&blocks),
+            direction,
+        ) {
+            Ok(prepared) => prepared,
+            Err(Failure::MissingParent(block)) if occurrence == Occurrence::Keys => {
+                return Err(unindexed(&request, block)?);
+            }
+            Err(Failure::UnknownIndex(block)) if request.typed.is_some() => {
+                return Err(unindexed(&request, block)?);
+            }
+            Err(error) => return Err(failure(error)),
+        };
+        if refusal.is_some() {
+            self.refusal = refusal;
         }
         Ok((Capture { client: Arc::clone(client), id }, blocks))
     }

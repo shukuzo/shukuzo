@@ -215,6 +215,7 @@ async fn the_recorded_slice_answers_as_declared() {
     prepared_text_fields_match_the_bound_result(&built.store).await;
     discovery_lists_the_installed_catalogs_and_declared_point_keys(&built.store).await;
     analyze_reports_the_same_measurements_as_the_trailer(&built.store).await;
+    a_scan_reads_only_the_blocks_its_filters_want(&built.store).await;
 }
 
 async fn every_table_declares_offset_strings_and_bytes_at_every_depth(store: &Arc<Store>) {
@@ -527,9 +528,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
     let low = first + 4;
     let high = first + 94;
     let sql = format!("SELECT block FROM {changes} WHERE block = {low} OR block = {high}");
-    let sparse = format!(
-        "SubtensorModule.Keys blocks {low}, {high} (2 blocks), where block = UInt32({low}) OR block = UInt32({high})"
-    );
+    let sparse = format!("SubtensorModule.Keys blocks {low}, {high} (2 blocks)");
     explain(store, &sql, &[("reads", &sparse), ("holds", "nothing")]).await;
 
     let sql = format!(
@@ -538,7 +537,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
            AND address."Id" = '5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT'"#
     );
     let indexed = format!(
-        r#"extrinsics blocks {low} to {high} (91 blocks), index key given, where (block = UInt32({low}) OR block = UInt32({high})) AND address."Id" = Utf8("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
+        r#"extrinsics blocks {low}, {high} (2 blocks), index key given, where address."Id" = Utf8("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
     );
     explain(store, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
@@ -555,6 +554,50 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
         ],
     )
     .await;
+}
+
+async fn a_scan_reads_only_the_blocks_its_filters_want(store: &Arc<Store>) {
+    let first = shukuzo_test_support::slice::slice().first.0.number + 1;
+    let [low, middle, high] = [first + 3, first + 40, first + 90];
+    for (relation, column) in [
+        ("blocks", "hash"),
+        ("events", "event"),
+        ("extrinsics", "hash"),
+        ("calls", "call"),
+        ("events.System.ExtrinsicSuccess", "value"),
+        ("calls.Timestamp.set", "value"),
+        ("changes.Timestamp.Now", "value"),
+    ] {
+        for (selected, wanted) in [
+            (format!("block IN ({low}, {middle}, {high}, {middle})"), vec![low, middle, high]),
+            (
+                format!("block = {high} OR block BETWEEN {low} AND {low} + 1"),
+                vec![low, low + 1, high],
+            ),
+            (
+                format!(
+                    "block BETWEEN {low} AND {low} + 3 AND block NOT IN ({low} + 1, {low} + 2)"
+                ),
+                vec![low, low + 3],
+            ),
+        ] {
+            let sql = |filter: &str| {
+                format!("SELECT block, {column} FROM {relation} WHERE {filter} ORDER BY block")
+            };
+            let (rows, (blocks, _, _)) = statement(store, &sql(&selected)).await;
+            assert_eq!(blocks, u64::try_from(wanted.len()).unwrap(), "{relation}: {selected}");
+            let mut expected = Vec::new();
+            for block in wanted {
+                expected.extend(statement(store, &sql(&format!("block = {block}"))).await.0);
+            }
+            let schema = expected[0].schema();
+            assert_eq!(
+                compute::concat_batches(&schema, &rows).unwrap(),
+                compute::concat_batches(&schema, &expected).unwrap(),
+                "{relation}: {selected}"
+            );
+        }
+    }
 }
 
 async fn statement(store: &Arc<Store>, sql: &str) -> (Vec<RecordBatch>, (u64, u64, Option<u64>)) {

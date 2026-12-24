@@ -44,6 +44,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
+use crate::block::set::BlockSet;
 use crate::history::tests::tree::Tree;
 use crate::history::tests::wide::Wide;
 use crate::history::{self, tests};
@@ -848,7 +849,10 @@ async fn dropped_stream_stops_producer() {
     let source = history::HistoryTable {
         inputs: vec![history::Input {
             typed: None,
-            read: history::Read::Range { kind: file::Storage::Changes(entry), blocks: 4093..=4095 },
+            read: history::Read::Range {
+                kind: file::Storage::Changes(entry),
+                blocks: BlockSet::from(4093..=4095),
+            },
         }],
         schema,
         selection: None,
@@ -1966,7 +1970,7 @@ fn fixture_read(
         .into_iter()
         .map(|(kind, blocks)| history::Input {
             typed: typed.clone(),
-            read: history::Read::Range { kind, blocks },
+            read: history::Read::Range { kind, blocks: BlockSet::from(blocks) },
         })
         .collect();
     Ok((blocks, history::scan(statement, &schema, inputs)?))

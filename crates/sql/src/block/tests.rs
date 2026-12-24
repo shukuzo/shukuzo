@@ -1,14 +1,20 @@
 use std::sync::Arc;
 
 use arrow::array::AsArray as _;
-use arrow::datatypes::{DataType, Schema, UInt32Type};
+use arrow::datatypes::{DataType, UInt32Type};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr;
 use futures::TryStreamExt as _;
 
-use crate::block::{BlocksColumn, BlocksTable};
+use crate::block::set::BlockSet;
+use crate::relation::{self, Exact};
 
 type Case = (logical_expr::Expr, fn(u32) -> bool);
+
+/// The blocks `filter` admits, and whether it admits every one of them.
+fn admitted(filter: &logical_expr::Expr) -> Option<(BlockSet, bool)> {
+    relation::blocks(filter, "block").map(|(blocks, exact)| (blocks, exact == Exact::Yes))
+}
 
 #[test]
 fn exact_block_integer_filters() {
@@ -42,140 +48,108 @@ fn exact_block_integer_filters() {
                 .and(logical_expr::col("block").lt(logical_expr::lit(6_u32))),
             |_| false,
         ),
+        (logical_expr::col("block").not_eq(logical_expr::lit(7_u32)), |block| block != 7),
+        (
+            logical_expr::col("block")
+                .eq(logical_expr::lit(4_u32))
+                .or(logical_expr::col("block").eq(logical_expr::lit(9_u32))),
+            |block| matches!(block, 4 | 9),
+        ),
+        (
+            logical_expr::col("block")
+                .not_between(logical_expr::lit(4_u32), logical_expr::lit(9_u32)),
+            |block| !(4..=9).contains(&block),
+        ),
+        (
+            logical_expr::col("block")
+                .in_list(vec![logical_expr::lit(9_u32), logical_expr::lit(5_u32)], false),
+            |block| matches!(block, 5 | 9),
+        ),
+        (
+            logical_expr::col("block")
+                .in_list(vec![logical_expr::lit(9_u32), logical_expr::lit(5_u32)], true),
+            |block| !matches!(block, 5 | 9),
+        ),
     ];
     for blocks in [0..=0, 0..=3, 4..=9, 5..=8, 7..=7, 8..=12, u32::MAX - 2..=u32::MAX] {
         for (filter, predicate) in cases {
-            assert!(crate::block::exact_number_filter(filter, "block"));
-            let selected = crate::block::narrowed_bounds(filter, "block", blocks.clone()).unwrap();
-            assert!(
-                selected.is_empty()
-                    || (blocks.contains(selected.start()) && blocks.contains(selected.end())),
-                "{filter} selected {selected:?} outside {blocks:?}"
+            assert!(admitted(filter).unwrap().1, "{filter}");
+            let selected = relation::narrowed(
+                BlockSet::from(blocks.clone()),
+                core::slice::from_ref(filter),
+                "block",
             );
             let expected: Vec<_> = blocks.clone().filter(|block| predicate(*block)).collect();
-            assert_eq!(selected.collect::<Vec<_>>(), expected, "{filter} in {blocks:?}");
+            let selected: Vec<_> = selected.ranges().flatten().collect();
+            assert_eq!(selected, expected, "{filter} in {blocks:?}");
         }
     }
-    for filter in [
-        logical_expr::col("block").eq(logical_expr::lit(7.5_f64)),
-        logical_expr::col("block").eq(logical_expr::lit(7_i64)),
-        logical_expr::col("block").not_eq(logical_expr::lit(7_u32)),
-        logical_expr::col("block")
-            .eq(logical_expr::lit(4_u32))
-            .or(logical_expr::col("block").eq(logical_expr::lit(9_u32))),
-        logical_expr::col("block").not_between(logical_expr::lit(4_u32), logical_expr::lit(9_u32)),
-    ] {
-        assert!(!crate::block::exact_number_filter(&filter, "block"));
-    }
-    for (filter, exact, expected) in [
+    assert_eq!(admitted(&logical_expr::col("block").eq(logical_expr::lit(7.5_f64))), None);
+    for (filter, expected) in [
         (
             logical_expr::col("block")
                 .gt(logical_expr::lit(5_u32))
                 .and(logical_expr::col("block").gt_eq(logical_expr::lit(5_u32))),
-            true,
-            6..=u32::MAX,
+            BlockSet::from(6..=u32::MAX),
         ),
         (
             logical_expr::col("block")
                 .lt(logical_expr::lit(5_u32))
                 .and(logical_expr::col("block").lt_eq(logical_expr::lit(5_u32))),
-            true,
-            0..=4,
+            BlockSet::from(0..=4),
         ),
         (
             logical_expr::col("block")
                 .gt(logical_expr::lit(5_u32))
                 .or(logical_expr::col("block").gt_eq(logical_expr::lit(5_u32))),
-            false,
-            5..=u32::MAX,
+            BlockSet::from(5..=u32::MAX),
         ),
         (
             logical_expr::col("block")
                 .lt(logical_expr::lit(5_u32))
                 .or(logical_expr::col("block").lt_eq(logical_expr::lit(5_u32))),
-            false,
-            0..=5,
+            BlockSet::from(0..=5),
         ),
         (
             logical_expr::col("block")
                 .between(logical_expr::lit(1_u32), logical_expr::lit(5_u32))
                 .or(logical_expr::col("block")
                     .between(logical_expr::lit(3_u32), logical_expr::lit(9_u32))),
-            false,
-            1..=9,
+            BlockSet::from(1..=9),
         ),
         (
             logical_expr::col("block")
                 .lt(logical_expr::lit(3_u32))
                 .or(logical_expr::col("block").gt(logical_expr::lit(7_u32))),
-            false,
-            0..=u32::MAX,
+            [0..=2, 8..=u32::MAX].into_iter().collect(),
         ),
         (
             logical_expr::col("block").gt(logical_expr::lit(5_u32)).and(
                 logical_expr::col("block")
                     .in_list(vec![logical_expr::lit(9_u32), logical_expr::lit(5_u32)], false),
             ),
-            false,
-            6..=9,
+            BlockSet::from(9..=9),
         ),
     ] {
-        assert_eq!(crate::block::exact_number_filter(&filter, "block"), exact, "{filter}");
-        assert_eq!(
-            crate::block::narrowed_bounds(&filter, "block", 0..=u32::MAX),
-            Some(expected),
-            "{filter}"
-        );
+        assert_eq!(admitted(&filter), Some((expected, true)), "{filter}");
     }
+    // A literal of another type may still be cast: its block is covered, and never complemented.
+    let cast = logical_expr::col("block").eq(logical_expr::lit(7_i64));
+    assert_eq!(admitted(&cast), Some((BlockSet::from(7..=7), false)));
     for filter in [
         logical_expr::col("block")
             .eq(logical_expr::lit(5_u32))
             .or(logical_expr::col("timestamp").gt(logical_expr::lit(0_u64))),
+        logical_expr::col("block").not_eq(logical_expr::lit(7_i64)),
         logical_expr::col("block")
-            .in_list(vec![logical_expr::lit(5_u32), logical_expr::lit(9_u32)], true),
+            .in_list(vec![logical_expr::lit(ScalarValue::UInt32(None))], true),
         logical_expr::col("block").in_list(
             vec![logical_expr::lit(5_u32), logical_expr::lit(ScalarValue::UInt32(None))],
             false,
         ),
     ] {
-        assert_eq!(crate::block::narrowed_bounds(&filter, "block", 0..=u32::MAX), None, "{filter}");
+        assert_eq!(admitted(&filter), None, "{filter}");
     }
-}
-
-#[test]
-fn selected_numbers_follow_the_reading_order_and_the_limit() {
-    let (_directory, store, proven, _) = crate::history::tests::store(1, None);
-    let head = proven.blocks().last().unwrap();
-    let client = crate::boundary::tests::connect(store.read_view(), head).unwrap();
-    let scan = |range, reverse| BlocksTable {
-        client: Arc::clone(&client),
-        name: "blocks".into(),
-        range,
-        columns: vec![BlocksColumn::Block],
-        schema: Arc::new(Schema::new(vec![BlocksColumn::Block.field()])),
-        reverse,
-        limit: None,
-    };
-    for (reverse, limit, expected) in [
-        (false, Some(0), None),
-        (false, Some(1), Some(10..=10)),
-        (false, Some(5), Some(10..=14)),
-        (false, Some(6), Some(10..=14)),
-        (false, None, Some(10..=14)),
-        (true, Some(0), None),
-        (true, Some(1), Some(14..=14)),
-        (true, Some(2), Some(13..=14)),
-        (true, Some(5), Some(10..=14)),
-        (true, Some(usize::MAX), Some(10..=14)),
-        (true, None, Some(10..=14)),
-    ] {
-        assert_eq!(scan(10..=14, reverse).selected(limit), expected, "{reverse} {limit:?}");
-    }
-    for reverse in [false, true] {
-        assert_eq!(scan(core::ops::RangeInclusive::new(1, 0), reverse).selected(None), None);
-        assert_eq!(scan(0..=u32::MAX, reverse).selected(None), Some(0..=u32::MAX));
-    }
-    assert_eq!(scan(0..=u32::MAX, true).selected(Some(1)), Some(u32::MAX..=u32::MAX));
 }
 
 #[test]
@@ -198,14 +172,12 @@ fn widening_casts_and_single_side_and_narrow_block_spans() {
         ),
         (cast_u64.between(logical_expr::lit(2_u64), logical_expr::lit(6_u64)), 2..=6),
     ] {
-        assert!(crate::block::exact_number_filter(&filter, "block"));
-        assert_eq!(crate::block::narrowed_bounds(&filter, "block", 0..=u32::MAX), Some(expected));
+        assert_eq!(admitted(&filter), Some((BlockSet::from(expected), true)), "{filter}");
     }
     let mixed = logical_expr::col("block")
         .between(logical_expr::lit(4_u32), logical_expr::lit(9_u32))
         .and(logical_expr::col("timestamp").gt(logical_expr::lit(0_u64)));
-    assert!(!crate::block::exact_number_filter(&mixed, "block"));
-    assert_eq!(crate::block::narrowed_bounds(&mixed, "block", 0..=u32::MAX), Some(4..=9));
+    assert_eq!(admitted(&mixed), Some((BlockSet::from(4..=9), false)));
 }
 
 #[tokio::test]

@@ -17,6 +17,7 @@ use shukuzo_store::pruning::Pruning;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys;
 
+use crate::block::set::BlockSet;
 use crate::history::tests;
 use crate::session::Session;
 use crate::session::tests::Head;
@@ -367,7 +368,7 @@ async fn empty_history_preserves_status_inputs() {
     let scan = captured
         .scan(
             file::Storage::Changes(entry.clone()),
-            4094..=4095,
+            BlockSet::from(4094..=4095),
             shukuzo_store::import::Direction::Forward,
             None,
             "history",

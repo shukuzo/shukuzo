@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode};
 use parking_lot::Mutex;
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::{ReadView, file};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{
     Answer, BlockHeaders, Blocks, Count, Extrinsics, Failure, NextOrdinals, NextPostings, Reads,
     Visit,
@@ -48,22 +49,24 @@ pub struct Progress {
 pub(crate) struct Scan {
     inputs: Vec<Requested>,
     storage: file::Storage,
-    blocks: Blocks,
+    /// The blocks still to read; `position` is in the first range of them.
+    blocks: BlockSet,
     direction: Direction,
     prefix: Option<Vec<u8>>,
     position: Option<import::cursor::Position>,
+    request: usize,
+    /// Holds the `request` bytes of this scan and those of its position.
     retained: Charge,
-    source: Charge,
 }
 
 impl Scan {
     pub(crate) fn new(
         inputs: Vec<Requested>,
         storage: file::Storage,
-        blocks: Blocks,
+        blocks: BlockSet,
         direction: Direction,
         prefix: Option<Vec<u8>>,
-        mut charge: Charge,
+        retained: Charge,
     ) -> Self {
         Self {
             inputs,
@@ -72,20 +75,18 @@ impl Scan {
             direction,
             prefix,
             position: None,
-            retained: charge.split(0),
-            source: charge,
+            request: retained.bytes(),
+            retained,
         }
     }
 
+    /// The cursor over the next range, or `None` past the last one.
     pub(crate) fn open(
         &self,
-        view: &ReadView,
-        head: &Finalized,
-        budget: &Arc<Budget>,
-    ) -> Result<import::cursor::Rows, Failure> {
-        let history = view.history(head, &self.inputs, Some(budget))?;
-        let mut cursor =
-            history.scan(&file::Kind::Storage(self.storage.clone()), self.blocks.clone())?;
+        history: &import::History,
+    ) -> Result<Option<(Blocks, import::cursor::Rows)>, Failure> {
+        let Some(range) = self.blocks.first_range(self.direction) else { return Ok(None) };
+        let mut cursor = history.scan(&file::Kind::Storage(self.storage.clone()), range.clone())?;
         cursor.select_reverse(self.direction)?;
         if let Some(prefix) = &self.prefix {
             cursor.restrict_prefix(prefix.clone())?;
@@ -93,7 +94,7 @@ impl Scan {
         if let Some(position) = self.position.clone() {
             cursor.resume(position)?;
         }
-        Ok(cursor)
+        Ok(Some((range, cursor)))
     }
 
     pub(crate) fn visit(
@@ -104,49 +105,41 @@ impl Scan {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<Visit> {
-        if self.position.as_ref().is_some_and(import::cursor::Position::is_done) {
-            return Ok((Vec::new(), Progress { read: 0, reads: Vec::new(), continued: false }));
-        }
-        let mut cursor = self.open(view, head, budget)?;
         let pass_charge = Mutex::new(budget.charge(0)?);
         let mut output_charge = budget.charge(0)?;
         let mut versions = Vec::new();
+        let mut held: usize = 0;
         let mut read: u64 = 0;
-        let continued = cursor.visit(
-            charge,
-            &|bytes| Ok(pass_charge.lock().resize(bytes)?),
-            Some(&|| self.source.active()),
-            size(limit),
-            &mut |rows, count| {
-                read = u64::try_from(count).expect("row count fits u64");
-                let most = rows.size_hint().1.expect("a visit's rows come from a slice");
-                output_charge.reserve(&mut versions, most)?;
-                for row in rows {
-                    let row = row?;
-                    let value_len = match &row.value {
-                        Some(value) => value.bytes.len(),
-                        None => 0,
-                    };
-                    let mut key = Vec::new();
-                    output_charge.reserve(&mut key, row.key.len())?;
-                    key.extend_from_slice(row.key);
-                    let value = match row.value {
-                        Some(value) => {
-                            let mut bytes = Vec::new();
-                            output_charge.reserve(&mut bytes, value_len)?;
-                            bytes.extend_from_slice(value.bytes);
-                            Some((value.hashed, bytes))
-                        }
-                        None => None,
-                    };
-                    versions.push(Version { key, block: row.block, value });
-                }
-                Ok(())
-            },
-        )?;
+        let mut continued = false;
+        let reads = self.deliver(view, head, budget, charge, |cursor, charge| {
+            let left = NonZeroUsize::new(size(limit).get() - versions.len());
+            let delivered = cursor.visit(
+                charge,
+                &|bytes| Ok(pass_charge.lock().resize(bytes)?),
+                Some(&|| budget.active()),
+                left.expect("the request has room"),
+                &mut |rows, count| {
+                    read += u64::try_from(count).expect("row count fits u64");
+                    let most = rows.size_hint().1.expect("a visit's rows come from a slice");
+                    output_charge.reserve(&mut versions, most)?;
+                    for row in rows {
+                        let row = row?;
+                        held += row.key.len()
+                            + row.value.as_ref().map(|value| value.bytes.len()).unwrap_or(0);
+                        versions.push(version(&row, &mut output_charge)?);
+                    }
+                    Ok(())
+                },
+            )?;
+            continued |= delivered;
+            if !delivered {
+                return Ok(None);
+            }
+            let full = held >= crate::table::BATCH_BYTES;
+            Ok(Some(if full { 0 } else { size(limit).get() - versions.len() }))
+        })?;
         drop(pass_charge);
         charge.absorb(output_charge);
-        let reads = self.finish(cursor, charge)?;
         Ok((versions, Progress { read, reads, continued }))
     }
 
@@ -158,42 +151,94 @@ impl Scan {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<Count> {
-        if self.position.as_ref().is_some_and(import::cursor::Position::is_done) {
-            return Ok((None, Vec::new()));
-        }
-        let mut cursor = self.open(view, head, budget)?;
         let pass_charge = Mutex::new(budget.charge(0)?);
-        let count = cursor.count_storage(
-            charge,
-            &|bytes| Ok(pass_charge.lock().resize(bytes)?),
-            Some(&|| self.source.active()),
-            size(limit),
-        )?;
+        let mut total = None;
+        let reads = self.deliver(view, head, budget, charge, |cursor, charge| {
+            let count = cursor.count_storage(
+                charge,
+                &|bytes| Ok(pass_charge.lock().resize(bytes)?),
+                Some(&|| budget.active()),
+                size(limit),
+            )?;
+            let Some(count) = count else { return Ok(None) };
+            let counted = total.unwrap_or(0) + count;
+            total = Some(counted);
+            Ok(Some(size(limit).get().saturating_sub(counted)))
+        })?;
         drop(pass_charge);
-        let reads = self.finish(cursor, charge)?;
-        let count = count.map(|rows| u64::try_from(rows).expect("row count fits u64"));
-        Ok((count, reads))
+        let total = total.map(|rows| u64::try_from(rows).expect("row count fits u64"));
+        Ok((total, reads))
     }
 
-    fn finish(
+    /// Calls `read` for the deliveries of one range after the other, while it answers that its
+    /// request has room for more rows; no answer is a range's end. The last range gives a request
+    /// one delivery.
+    fn deliver<
+        F: FnMut(&mut import::cursor::Rows, &mut Charge) -> Result<Option<usize>, Failure>,
+    >(
         &mut self,
-        cursor: import::cursor::Rows,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
         charge: &mut Charge,
+        mut read: F,
     ) -> Result<Reads, Failure> {
         let mut reads = Vec::new();
-        charge.reserve(&mut reads, cursor.counters().len())?;
-        reads.extend_from_slice(cursor.counters());
-        let next = cursor.into_position();
-        self.retained.resize(next.bytes())?;
-        self.position = Some(next);
+        if self.blocks.is_empty() {
+            return Ok(reads);
+        }
+        let history = view.history(head, &self.inputs, Some(budget))?;
+        // Bound: each pass but the last ends one of the finite ranges.
+        loop {
+            let Some((range, mut cursor)) = self.open(&history)? else { break };
+            let last = self.blocks.hull() == range;
+            let mut room = read(&mut cursor, charge)?;
+            // Bound: each pass takes rows of the finite range.
+            while !last && room.is_some_and(|room| room > 0) {
+                room = read(&mut cursor, charge)?;
+            }
+            charge.reserve(&mut reads, cursor.counters().len())?;
+            reads.extend_from_slice(cursor.counters());
+            let next = cursor.into_position();
+            self.retained.resize(self.request + next.bytes())?;
+            if next.is_done() {
+                let _ = self.blocks.take(usize::MAX, &range, self.direction);
+                self.position = None;
+            } else {
+                self.position = Some(next);
+            }
+            if last || room == Some(0) {
+                break;
+            }
+        }
         Ok(reads)
     }
+}
+
+fn version(row: &file::Version<'_>, charge: &mut Charge) -> Result<Version, MemoryError> {
+    let key = copied(row.key, charge)?;
+    let value = match &row.value {
+        Some(value) => Some((value.hashed, copied(value.bytes, charge)?)),
+        None => None,
+    };
+    Ok(Version { key, block: row.block, value })
+}
+
+fn copied(bytes: &[u8], charge: &mut Charge) -> Result<Vec<u8>, MemoryError> {
+    let mut copy = Vec::new();
+    charge.reserve(&mut copy, bytes.len())?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
 }
 
 struct PostingSeek {
     prefix: Vec<u8>,
     direction: Direction,
+    /// The blocks still to read; `position` is in the first range of them.
+    blocks: BlockSet,
     position: Option<import::CandidatePosition>,
+    request: usize,
+    /// Holds the `request` bytes of this seek and those of its position.
     charge: Charge,
 }
 
@@ -201,7 +246,7 @@ struct PostingSeek {
 pub(crate) struct Postings {
     entry: Entry,
     occurrence: Occurrence,
-    blocks: Blocks,
+    blocks: BlockSet,
     direction: Direction,
     seek: Option<PostingSeek>,
 }
@@ -210,7 +255,7 @@ impl Postings {
     pub(crate) const fn new(
         entry: Entry,
         occurrence: Occurrence,
-        blocks: Blocks,
+        blocks: BlockSet,
         direction: Direction,
     ) -> Self {
         Self { entry, occurrence, blocks, direction, seek: None }
@@ -227,7 +272,7 @@ impl Postings {
             head,
             self.entry.clone(),
             self.occurrence,
-            self.blocks.clone(),
+            self.blocks.hull(),
             direction,
             budget,
         )?;
@@ -262,8 +307,16 @@ impl Postings {
         direction: Direction,
         budget: &Arc<Budget>,
     ) -> Result<(), Failure> {
-        let charge = budget.charge(prefix.capacity())?;
-        self.seek = Some(PostingSeek { prefix, direction, position: None, charge });
+        let request = prefix.capacity() + self.blocks.encoded_size();
+        let charge = budget.charge(request)?;
+        self.seek = Some(PostingSeek {
+            prefix,
+            direction,
+            blocks: self.blocks.clone(),
+            position: None,
+            request,
+            charge,
+        });
         Ok(())
     }
 
@@ -275,14 +328,12 @@ impl Postings {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<NextPostings> {
-        self.page(view, head, budget, charge, |cursor, index, charge| {
-            let mut rows = Vec::new();
-            let mut bytes: usize = 0;
-            for _ in 0..limit.get() {
-                if bytes >= crate::table::BATCH_BYTES {
-                    break;
-                }
-                let Some(found) = cursor.advance(index, charge) else { break };
+        let mut rows = Vec::new();
+        let mut bytes: usize = 0;
+        let read = self.page(view, head, budget, charge, |cursor, index, charge| {
+            // Bound: each pass adds a row to the request or ends the range.
+            while rows.len() < size(limit).get() && bytes < crate::table::BATCH_BYTES {
+                let Some(found) = cursor.advance(index, charge) else { return Ok(true) };
                 let (row, held) = found?;
                 let continues = cursor.continues();
                 bytes = bytes.saturating_add(held.bytes());
@@ -290,8 +341,9 @@ impl Postings {
                 charge.reserve(&mut rows, 1)?;
                 rows.push((row, continues));
             }
-            Ok(rows)
-        })
+            Ok(false)
+        })?;
+        Ok((rows, read))
     }
 
     pub(crate) fn ordinals(
@@ -302,50 +354,57 @@ impl Postings {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<NextOrdinals> {
-        self.page(view, head, budget, charge, |cursor, index, charge| {
-            let mut rows = Vec::new();
-            for _ in 0..limit.get() {
-                let Some(posting) = cursor.posting(index, charge) else { break };
+        let mut rows = Vec::new();
+        let read = self.page(view, head, budget, charge, |cursor, index, charge| {
+            // Bound: each pass adds a posting to the request or ends the range.
+            while rows.len() < size(limit).get() {
+                let Some(posting) = cursor.posting(index, charge) else { return Ok(true) };
                 crate::table::push(&mut rows, posting?, charge)?;
             }
-            Ok(rows)
-        })
+            Ok(false)
+        })?;
+        Ok((rows, read))
     }
 
+    /// Calls `read` with a cursor over one range after the other, while it answers that it read
+    /// the range to its end. Answers the bytes read.
     fn page<
-        T: Default,
-        F: FnOnce(&mut import::Candidates, &import::Index, &mut Charge) -> Result<T, Failure>,
+        F: FnMut(&mut import::Candidates, &import::Index, &mut Charge) -> Result<bool, Failure>,
     >(
         &mut self,
         view: &ReadView,
         head: &Finalized,
         budget: &Arc<Budget>,
         charge: &mut Charge,
-        read: F,
-    ) -> Result<(T, u64), Failure> {
+        mut read: F,
+    ) -> Result<u64, Failure> {
         let Some(current) = &self.seek else { return Err(Failure::InvalidHandle) };
-        if current.position.as_ref().is_some_and(import::CandidatePosition::is_done) {
-            return Ok((T::default(), 0));
+        let mut bytes_read = 0;
+        if current.blocks.is_empty() {
+            return Ok(bytes_read);
         }
         let index = self.open(view, head, current.direction, budget)?;
         let seek = self.seek.as_mut().expect("the cursor has a seek position");
-        let mut cursor = index.cursor_in(
-            self.blocks.clone(),
-            &seek.prefix,
-            seek.direction,
-            usize::MAX,
-            charge,
-        )?;
-        if let Some(position) = seek.position.clone() {
-            cursor.resume(position)?;
+        // Bound: each pass but the last ends one of the finite ranges.
+        while let Some(range) = seek.blocks.first_range(seek.direction) {
+            let mut cursor =
+                index.cursor_in(range.clone(), &seek.prefix, seek.direction, usize::MAX, charge)?;
+            if let Some(position) = seek.position.clone() {
+                cursor.resume(position)?;
+            }
+            let ended = read(&mut cursor, &index, charge)?;
+            bytes_read += cursor.read_bytes();
+            if ended {
+                let _ = seek.blocks.take(usize::MAX, &range, seek.direction);
+                seek.position = None;
+                continue;
+            }
+            let next = cursor.into_position();
+            seek.charge.resize(seek.request + next.bytes())?;
+            seek.position = Some(next);
+            break;
         }
-        let rows = read(&mut cursor, &index, charge)?;
-        let bytes_read = cursor.read_bytes();
-        let next = cursor.into_position();
-        drop(index);
-        seek.charge.resize(seek.prefix.capacity() + next.bytes())?;
-        seek.position = Some(next);
-        Ok((rows, bytes_read))
+        Ok(bytes_read)
     }
 }
 

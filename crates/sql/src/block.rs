@@ -10,12 +10,9 @@ use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{ColumnStatistics, DataFusionError, Result, ScalarValue, Statistics};
+use datafusion::common::{ColumnStatistics, DataFusionError, Result, Statistics};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::analysis::{AnalysisContext, ExprBoundaries};
-use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::SchedulingType;
@@ -34,12 +31,13 @@ use shukuzo_core::memory::Charge;
 use shukuzo_store::{StoreError, import};
 use sp_core::H256;
 
+use crate::block::set::BlockSet;
 use crate::boundary::Client;
 use crate::predicate::{self, Predicate};
-use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
-use crate::{history, session, table};
+use crate::{history, relation, session, table};
 
+pub(crate) mod set;
 pub(crate) mod time;
 
 #[cfg(test)]
@@ -138,7 +136,7 @@ pub(crate) fn provider(
     let source = BlocksTable {
         client,
         name,
-        range: blocks,
+        blocks: BlockSet::from(blocks),
         columns: Vec::from(BlocksColumn::ALL),
         schema: fields(),
         reverse: false,
@@ -157,7 +155,7 @@ pub(crate) struct BlocksTable {
     client: Arc<Client>,
     name: datafusion::common::TableReference,
     /// The blocks selected by the pushed filters.
-    range: RangeInclusive<u32>,
+    blocks: BlockSet,
     columns: Vec<BlocksColumn>,
     schema: SchemaRef,
     reverse: bool,
@@ -201,7 +199,7 @@ impl TableProvider for BlocksTable {
         };
         let schema =
             Arc::new(Schema::new(columns.iter().map(|column| column.field()).collect::<Vec<_>>()));
-        let range = self.narrow_range(filters)?;
+        let blocks = self.narrow_blocks(filters)?;
         let predicate = Predicate::compile(
             state,
             &self.schema,
@@ -209,18 +207,22 @@ impl TableProvider for BlocksTable {
                 .iter()
                 .filter(|filter| !predicate::ranged(filter) && !predicate::hashed(filter)),
         )?;
-        if range.is_empty() {
+        if blocks.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
         let properties = Arc::new(
-            time::order(crate::order::properties(&schema, &["block"]), &self.client, &range)?
-                .with_scheduling_type(SchedulingType::Cooperative),
+            time::order(
+                crate::order::properties(&schema, &["block"]),
+                &self.client,
+                &blocks.hull(),
+            )?
+            .with_scheduling_type(SchedulingType::Cooperative),
         );
         Ok(Arc::new(Scan {
             source: Self {
                 client: Arc::clone(&self.client),
                 name: self.name.clone(),
-                range,
+                blocks,
                 columns,
                 schema,
                 reverse: self.reverse,
@@ -243,16 +245,14 @@ pub(crate) struct Scan {
 
 impl DisplayAs for Scan {
     fn fmt_as(&self, _display: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Blocks: block={}..={}", self.source.range.start(), self.source.range.end())
+        let blocks = self.source.blocks.hull();
+        write!(f, "Blocks: block={}..={}", blocks.start(), blocks.end())
     }
 }
 
 impl Scan {
-    pub(crate) fn unfiltered_blocks(&self) -> Option<RangeInclusive<u32>> {
-        if self.predicate.is_some() {
-            return None;
-        }
-        Some(self.source.range.clone())
+    pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
+        if self.predicate.is_some() { None } else { Some(&self.source.blocks) }
     }
 
     pub(crate) fn describe(&self) -> Result<Option<String>> {
@@ -266,7 +266,7 @@ impl Scan {
         {
             return Ok(None);
         }
-        let mut detail = session::execution::blocks(&self.source.range);
+        let mut detail = session::execution::blocks(&self.source.blocks);
         predicate::describe(
             &mut detail,
             self.source.direction(),
@@ -316,11 +316,11 @@ impl ExecutionPlan for Scan {
     ) -> Result<Arc<Statistics>> {
         // A minimum or maximum given here would make DataFusion answer the aggregate with a
         // literal that cannot be null, where the statement's declared schema says it can.
-        let rows = self.source.selected(self.source.limit).as_ref().map(count).unwrap_or(0);
+        let rows = self.source.blocks.count().min(self.source.limit.unwrap_or(usize::MAX));
         Ok(Arc::new(Statistics {
             num_rows: if self.predicate.is_some() {
                 Precision::Absent
-            } else if self.source.kept(&self.source.range) {
+            } else if self.source.kept(&self.source.blocks.hull()) {
                 Precision::Exact(rows)
             } else {
                 Precision::Inexact(rows)
@@ -396,59 +396,43 @@ impl Headers<'_> {
     }
 }
 
-pub(crate) fn bounded(mut blocks: RangeInclusive<u32>, filters: &[Expr]) -> RangeInclusive<u32> {
-    for filter in filters {
-        if let Some(selected) = narrowed_bounds(filter, "block", blocks.clone()) {
-            blocks = selected;
-        }
-    }
-    blocks
+/// The blocks of `blocks` that pushed block and timestamp filters admit.
+pub(crate) fn narrow(client: &Client, blocks: BlockSet, filters: &[Expr]) -> Result<BlockSet> {
+    timed(client, relation::narrowed(blocks, filters, "block"), filters)
 }
 
-pub(crate) fn narrow(
-    client: &Client,
-    blocks: RangeInclusive<u32>,
-    filters: &[Expr],
-) -> Result<RangeInclusive<u32>> {
-    timed(client, bounded(blocks, filters), filters)
-}
-
-fn timed(
-    client: &Client,
-    mut range: RangeInclusive<u32>,
-    filters: &[Expr],
-) -> Result<RangeInclusive<u32>> {
+fn timed(client: &Client, mut blocks: BlockSet, filters: &[Expr]) -> Result<BlockSet> {
     for filter in filters {
-        if !range.is_empty()
+        if !blocks.is_empty()
             && let Some((times, _)) = relation::span(filter, "timestamp", time::literal)
         {
-            range = time::select(client, range, &times, filter)?;
+            blocks = blocks.within(&time::select(client, blocks.hull(), &times, filter)?);
         }
     }
-    Ok(range)
+    Ok(blocks)
 }
 
 impl BlocksTable {
-    /// `range` narrowed by pushed block, hash, and timestamp filters.
-    fn narrow_range(&self, filters: &[Expr]) -> Result<RangeInclusive<u32>> {
-        let mut range = bounded(self.range.clone(), filters);
+    /// The blocks that pushed block, hash, and timestamp filters admit.
+    fn narrow_blocks(&self, filters: &[Expr]) -> Result<BlockSet> {
+        let mut blocks = relation::narrowed(self.blocks.clone(), filters, "block");
         for filter in filters {
-            if !range.is_empty()
+            if !blocks.is_empty()
                 && let Some((hash, _)) = relation::hash_equality(filter, "hash")
             {
-                range = match self
+                let number = self
                     .client
                     .numbers(vec![hash])
                     .map_err(|failure| failure.into_error().context("blocks"))?
                     .pop()
-                    .expect("one answer for the requested hash")
-                {
-                    Some(number) if range.contains(&number) => number..=number,
-                    Some(_) | None => RangeInclusive::new(1, 0),
+                    .expect("one answer for the requested hash");
+                blocks = match number {
+                    Some(number) => blocks.within(&(number..=number)),
+                    None => BlockSet::default(),
                 };
             }
         }
-        timed(&self.client, range, filters)
+        timed(&self.client, blocks, filters)
     }
 
     fn execute(
@@ -477,7 +461,7 @@ impl BlocksTable {
             {
                 from = from.max(time::from(&source.client)?);
             }
-            let mut remaining = source.selected(None);
+            let mut remaining = source.blocks.clone();
             let mut limit = source.limit;
             let mut condition = predicate.map(|predicate| (predicate, Charge::default()));
             let mut captured = None;
@@ -486,7 +470,7 @@ impl BlocksTable {
                 if left == 0 {
                     return None;
                 }
-                let (file, range) = source.next_batch(&mut remaining, step.min(left), from)?;
+                let (file, blocks) = source.next_batch(&mut remaining, step.min(left), from)?;
                 let mut input = Headers {
                     context: &context,
                     file: &file,
@@ -495,7 +479,7 @@ impl BlocksTable {
                     control: control.as_deref(),
                     held: Vec::new(),
                 };
-                let batch = source.filtered(&range, &filter_columns, &mut condition, &mut input);
+                let batch = source.filtered(&blocks, &filter_columns, &mut condition, &mut input);
                 table::delivered(&mut limit, batch.map(Some))
             }))
         })
@@ -503,7 +487,7 @@ impl BlocksTable {
 
     fn filtered(
         &self,
-        range: &RangeInclusive<u32>,
+        blocks: &BlockSet,
         columns: &[BlocksColumn],
         condition: &mut Option<(Arc<Predicate>, Charge)>,
         input: &mut Headers<'_>,
@@ -511,40 +495,26 @@ impl BlocksTable {
         if self.columns.contains(&BlocksColumn::Timestamp)
             || columns.contains(&BlocksColumn::Timestamp)
         {
-            time::require_span(&self.client, range, &self.range)?;
+            time::require_span(&self.client, &blocks.hull(), &self.blocks.hull())?;
         }
-        self.require(range)?;
+        self.require(&blocks.hull())?;
         let mut rows = Vec::new();
         let mut window;
         let selected = if let Some((predicate, scratch)) = condition {
             window = scratch.split(0);
-            window.reserve(&mut rows, count(range)).map_err(crate::error::external("blocks"))?;
-            rows.extend(self.numbers(range.clone()));
-            let batch = self.batch(range, columns, &predicate.schema, None, input)?;
+            window.reserve(&mut rows, blocks.count()).map_err(crate::error::external("blocks"))?;
+            rows.extend(blocks.numbers(self.direction()));
+            let batch = self.batch(blocks, columns, &predicate.schema, None, input)?;
             predicate.retain(&batch, &mut rows, &mut window)?;
             Some(rows.as_slice())
         } else {
             None
         };
-        self.batch(range, &self.columns, &self.schema, selected, input)
+        self.batch(blocks, &self.columns, &self.schema, selected, input)
     }
 
     const fn direction(&self) -> import::Direction {
         if self.reverse { import::Direction::Reverse } else { import::Direction::Forward }
-    }
-
-    /// The numbers the scan emits: the range cut to `limit` in reading order; none at limit 0.
-    fn selected(&self, limit: Option<usize>) -> Option<RangeInclusive<u32>> {
-        let (start, end) = (*self.range.start(), *self.range.end());
-        if start > end || limit == Some(0) {
-            return None;
-        }
-        // reason: the range holds a block and the limit is at least 1.
-        let span = limit
-            .and_then(|limit| u32::try_from(limit - 1).ok())
-            .map(|span| span.min(end - start))
-            .unwrap_or(end - start);
-        Some(if self.reverse { end - span..=end } else { start..=start + span })
     }
 
     fn kept(&self, range: &RangeInclusive<u32>) -> bool {
@@ -552,40 +522,26 @@ impl BlocksTable {
             || self.client.open().lowest.is_some_and(|from| (*range.start()).max(1) >= from)
     }
 
+    /// The next blocks in reading order, and the range of their file's blocks still to read.
     fn next_batch(
         &self,
-        remaining: &mut Option<RangeInclusive<u32>>,
+        remaining: &mut BlockSet,
         step: usize,
         from: u32,
-    ) -> Option<(RangeInclusive<u32>, RangeInclusive<u32>)> {
-        let range = remaining.take()?;
+    ) -> Option<(RangeInclusive<u32>, BlockSet)> {
         let direction = self.direction();
         let width = self.client.open().blocks_per_file;
-        let at = history::first(&range, direction);
-        let start = at / width * width;
-        let mut file =
-            (*range.start()).max(start)..=(*range.end()).min(start.saturating_add(width - 1));
-        let span = u32::try_from(step - 1).expect("one batch fits u32");
-        let batch = if self.reverse {
-            if from <= at && from > 1 {
-                file = (*file.start()).max(from)..=at;
-            }
-            (*file.start()).max(at.saturating_sub(span))..=at
-        } else if at == 0 && from > 1 {
-            file = 0..=0;
-            0..=0
-        } else {
-            at..=(*file.end()).min(at.saturating_add(span))
-        };
-        *remaining = history::after(&range, &batch, direction);
+        let at = remaining.first(direction)?;
+        let mut first = at / width * width;
+        let mut last = first.saturating_add(width - 1);
+        if self.reverse && from <= at && from > 1 {
+            first = first.max(from);
+        } else if !self.reverse && at == 0 && from > 1 {
+            last = 0;
+        }
+        let file = remaining.within(&(first..=last)).hull();
+        let batch = remaining.take(step, &(first..=last), direction);
         Some((file, batch))
-    }
-
-    fn numbers(
-        &self,
-        range: RangeInclusive<u32>,
-    ) -> Either<core::iter::Rev<RangeInclusive<u32>>, RangeInclusive<u32>> {
-        if self.reverse { Either::Left(range.rev()) } else { Either::Right(range) }
     }
 
     fn require(&self, range: &RangeInclusive<u32>) -> Result<()> {
@@ -609,7 +565,7 @@ impl BlocksTable {
 
     fn batch(
         &self,
-        range: &RangeInclusive<u32>,
+        blocks: &BlockSet,
         fields: &[BlocksColumn],
         schema: &SchemaRef,
         selected: Option<&[u32]>,
@@ -617,11 +573,11 @@ impl BlocksTable {
     ) -> Result<RecordBatch> {
         let numbers = match selected {
             Some(values) => Either::Left(values.iter().copied()),
-            None => Either::Right(self.numbers(range.clone())),
+            None => Either::Right(blocks.numbers(self.direction())),
         };
         let rows = match selected {
             Some(values) => values.len(),
-            None => count(range),
+            None => blocks.count(),
         };
         let mut hashes = Vec::new();
         let mut headers = None;
@@ -633,7 +589,7 @@ impl BlocksTable {
             }
         }
         if !hashes.is_empty() || headers.is_some() {
-            self.read_headers(range, selected, input, &mut hashes, headers.as_mut())?;
+            self.read_headers(blocks, selected, input, &mut hashes, headers.as_mut())?;
         }
         let mut hashes = hashes.into_iter();
         let mut columns = Vec::with_capacity(fields.len());
@@ -667,14 +623,14 @@ impl BlocksTable {
 
     fn read_headers(
         &self,
-        range: &RangeInclusive<u32>,
+        blocks: &BlockSet,
         selected: Option<&[u32]>,
         input: &mut Headers<'_>,
         hashes: &mut [(HashColumn, FixedSizeBinaryBuilder)],
         mut headers: Option<&mut (BinaryBuilder, Charge)>,
     ) -> Result<()> {
         let ranges = match selected {
-            None => Either::Left(core::iter::once(range.clone())),
+            None => Either::Left(blocks.read(self.direction())),
             Some([]) => return Ok(()),
             Some(rows) => Either::Right(
                 rows.chunk_by(|left, right| left.abs_diff(*right) == 1).map(group_span),
@@ -684,12 +640,16 @@ impl BlocksTable {
         if !saved {
             self.fetch(input, ranges.clone().collect())?;
         }
-        let mut offset = 0;
+        let mut read = blocks.numbers(self.direction());
+        let mut held = input.held.iter();
         for span in ranges {
             let mut previous = None;
-            for required in self.numbers(span.clone()) {
-                let index = if saved { self.offset(range, required) } else { offset };
-                let Some(encoded) = input.held.get(index) else { return Err(missing(required)) };
+            for required in set::numbers(span.clone(), self.direction()) {
+                let skipped =
+                    if saved { read.position(|block| block == required) } else { Some(0) };
+                let Some(encoded) = skipped.and_then(|skipped| held.nth(skipped)) else {
+                    return Err(missing(required));
+                };
                 let row = Header::decode(&mut encoded.as_slice())
                     .map_err(crate::error::external("block"))?;
                 if row.number.0 != required {
@@ -703,15 +663,9 @@ impl BlocksTable {
                     self.append_hash(*column, builder, &row, encoded, &span, previous.as_ref())?;
                 }
                 previous = Some(row.parent_hash);
-                offset += 1;
             }
         }
         Ok(())
-    }
-
-    fn offset(&self, range: &RangeInclusive<u32>, required: u32) -> usize {
-        let distance = if self.reverse { range.end() - required } else { required - range.start() };
-        usize::try_from(distance).expect("a batch fits usize")
     }
 
     fn fetch(&self, input: &mut Headers<'_>, ranges: Vec<RangeInclusive<u32>>) -> Result<()> {
@@ -789,52 +743,6 @@ fn group_span(group: &[u32]) -> RangeInclusive<u32> {
 
 fn missing(block: u32) -> DataFusionError {
     crate::error::external("block")(StoreError::MissingHeader { block })
-}
-
-pub(crate) fn physical_bounds(
-    filter: &Arc<dyn PhysicalExpr>,
-    schema: &SchemaRef,
-    name: &str,
-    blocks: RangeInclusive<u32>,
-) -> Result<Option<RangeInclusive<u32>>> {
-    let context = AnalysisContext::new(vec![ExprBoundaries {
-        column: Column::new(name, 0),
-        interval: Some(Interval::try_new(
-            ScalarValue::UInt32(Some(*blocks.start())),
-            ScalarValue::UInt32(Some(*blocks.end())),
-        )?),
-        distinct_count: Precision::Absent,
-    }]);
-    let context = datafusion::physical_expr::analysis::analyze(filter, context, schema)?;
-    let boundary = context.boundaries.first().expect("the analysis keeps its one column");
-    let Some(interval) = &boundary.interval else { return Ok(None) };
-    Ok(Some(match (interval.lower(), interval.upper()) {
-        (ScalarValue::UInt32(Some(first)), ScalarValue::UInt32(Some(last))) => {
-            (*blocks.start()).max(*first)..=(*blocks.end()).min(*last)
-        }
-        _ => blocks,
-    }))
-}
-
-pub(crate) fn exact_number_filter(filter: &Expr, name: &str) -> bool {
-    matches!(relation::block_span(filter, name), Some((_, Exact::Yes)))
-}
-
-/// The integer range covering every block `filter` can admit, including inexact hulls.
-pub(crate) fn narrowed_bounds(
-    filter: &Expr,
-    name: &str,
-    blocks: RangeInclusive<u32>,
-) -> Option<RangeInclusive<u32>> {
-    let (span, _) = relation::block_span(filter, name)?;
-    Some(relation::bounded(&span, blocks, relation::UpperBound::Clamp))
-}
-
-/// The count of numbers in a range that holds one.
-fn count(numbers: &RangeInclusive<u32>) -> usize {
-    // reason: the range is not empty.
-    usize::try_from(numbers.end() - numbers.start()).expect("a block count fits the address space")
-        + 1
 }
 
 /// What is known of `column` without reading it: a block always has its number.

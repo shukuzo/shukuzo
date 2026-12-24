@@ -42,6 +42,8 @@ mod state;
 pub use remote::{Calls, Cursor, Remote};
 pub use state::{Forms, Opened, ReadGate};
 
+pub use crate::block::set::BlockSet;
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -1153,7 +1155,7 @@ requests! {
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
-    StartScan scan(id: Handle, storage: file::Storage, blocks: Blocks, direction: Direction, prefix: Option<Vec<u8>>) -> Handle;
+    StartScan scan(id: Handle, storage: file::Storage, blocks: BlockSet, direction: Direction, prefix: Option<Vec<u8>>) -> Handle;
     Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Vec<Version>, Progress);
     Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
     BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Vec<Vec<u8>>, (u64, u64, u64));
@@ -1162,7 +1164,7 @@ requests! {
     IndexSpan index_span(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
     Extent kept_extent(entry: Entry, blocks: Blocks, direction: Direction) -> (Blocks, Option<Failure>);
     EncodingRun lookup_encoding_run(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
-    PrepareLookup prepare_lookup(entry: Entry, occurrence: Occurrence, blocks: Blocks, direction: Direction) -> Lookup;
+    PrepareLookup prepare_lookup(entry: Entry, occurrence: Occurrence, blocks: BlockSet, direction: Direction) -> Lookup;
     Encoding [Clone, Copy] encoding(id: Handle, block: u32) -> import::LookupDeclarations;
     Sources [Clone, Copy] source_names(id: Handle, block: u32) -> (Blocks, Arc<declared::Definition>);
     Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
@@ -1683,9 +1685,15 @@ impl Node {
         let StartScan { id, storage, blocks, direction, prefix } = request;
         let inputs = self.history_inputs(id)?;
         let mut owner = self.budget.charge(0)?;
-        owner.grow(storage.encoded_size() + prefix.encoded_size() + inputs.encoded_size())?;
+        owner.grow(
+            storage.encoded_size()
+                + blocks.encoded_size()
+                + prefix.encoded_size()
+                + inputs.encoded_size(),
+        )?;
         let scan = Scan::new(inputs.clone(), storage, blocks, direction, prefix, owner);
-        drop(scan.open(&self.view(), &self.head, &self.budget)?);
+        let history = self.view().history(&self.head, inputs, Some(&self.budget))?;
+        drop(scan.open(&history)?);
         self.keep(scan, Capture::Scan)
     }
 
@@ -1727,19 +1735,17 @@ impl Node {
             &self.head,
             entry.clone(),
             occurrence,
-            blocks,
+            blocks.hull(),
             direction,
             &self.budget,
         )?;
-        let span = index.blocks();
-        Ok(Lookup {
-            id: self.keep(
-                Postings::new(entry, occurrence, span.clone(), direction),
-                Capture::Postings,
-            )?,
-            blocks: span,
-            refusal: refusal.map(Failure::from),
-        })
+        let held = index.blocks();
+        let refusal = refusal.filter(|_| blocks.follows(&held, direction)).map(Failure::from);
+        let blocks = blocks.within(&held);
+        let span = blocks.hull();
+        let id =
+            self.keep(Postings::new(entry, occurrence, blocks, direction), Capture::Postings)?;
+        Ok(Lookup { id, blocks: span, refusal })
     }
 
     fn encoding(&mut self, request: Encoding, charge: &mut Charge) -> Answer<Encoding> {

@@ -5,23 +5,19 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, BooleanArray};
+use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
-use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
 };
-use datafusion::physical_expr::expressions::{
-    BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
-    NotExpr,
-};
-use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
@@ -36,9 +32,11 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::file;
 use shukuzo_store::import::{Direction, Occurrence};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{Client, Handle, ReplyBuffer};
 use crate::predicate::{self, Predicate};
-use crate::session::control::{BlockSet, StatementControl};
+use crate::pruning::Pruning;
+use crate::session::control::StatementControl;
 use crate::tables::Statement;
 use crate::{block, error, relation, session, status, table};
 
@@ -94,14 +92,20 @@ pub(crate) fn changes(
         if interval.contains(&0) {
             reads.push(Input {
                 typed: Some(Arc::clone(&typed)),
-                read: Read::Range { kind: file::Storage::Snapshot(entry.clone()), blocks: 0..=0 },
+                read: Read::Range {
+                    kind: file::Storage::Snapshot(entry.clone()),
+                    blocks: BlockSet::from(0..=0),
+                },
             });
             interval = 1..=*interval.end();
         }
         if !interval.is_empty() {
             reads.push(Input {
                 typed: Some(typed),
-                read: Read::Range { kind: file::Storage::Changes(entry.clone()), blocks: interval },
+                read: Read::Range {
+                    kind: file::Storage::Changes(entry.clone()),
+                    blocks: BlockSet::from(interval),
+                },
             });
         }
     }
@@ -124,7 +128,7 @@ fn change_boundaries(
         if start < *part.start() {
             reads.push(Input {
                 typed: None,
-                read: Read::Missing { blocks: start..=*part.start() - 1 },
+                read: Read::Missing { blocks: BlockSet::from(start..=*part.start() - 1) },
             });
         }
         if *part.start() < first {
@@ -132,7 +136,7 @@ fn change_boundaries(
                 typed: Some(point_typed(Arc::clone(selected), Some(Arc::clone(aligned)))),
                 read: Read::Range {
                     kind: file::Storage::Changes(selected.entry.clone()),
-                    blocks: *part.start()..=(*part.end()).min(first - 1),
+                    blocks: BlockSet::from(*part.start()..=(*part.end()).min(first - 1)),
                 },
             });
         }
@@ -141,7 +145,8 @@ fn change_boundaries(
         }
         start = *part.end() + 1;
     }
-    reads.push(Input { typed: None, read: Read::Missing { blocks: start..=*blocks.end() } });
+    let blocks = BlockSet::from(start..=*blocks.end());
+    reads.push(Input { typed: None, read: Read::Missing { blocks } });
     reads
 }
 
@@ -208,17 +213,20 @@ impl Capture {
         Ok(Self { client: Arc::clone(client), id })
     }
 
+    /// A capture for `blocks`, and the part of it that holds the first of them in reading order:
+    /// that one alone when no part does, so that its read refuses it.
     pub(crate) fn entered(
         client: &Arc<Client>,
         entry: &Entry,
-        blocks: &RangeInclusive<u32>,
+        blocks: &BlockSet,
         direction: Direction,
         relation: &'static str,
     ) -> Result<(Self, RangeInclusive<u32>)> {
-        let block = first(blocks, direction);
-        let captured = Self::history(client, entry, blocks.clone(), relation)?;
+        let hull = blocks.hull();
+        let block = first(&hull, direction);
+        let captured = Self::history(client, entry, hull.clone(), relation)?;
         let kept = client
-            .kept(captured.id, entry.clone(), blocks.clone())
+            .kept(captured.id, entry.clone(), hull)
             .map_err(|error| error.into_error().context(relation))?;
         let covered = kept.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block);
         Ok((captured, covered))
@@ -227,7 +235,7 @@ impl Capture {
     fn scan(
         &self,
         kind: file::Storage,
-        blocks: RangeInclusive<u32>,
+        blocks: BlockSet,
         direction: Direction,
         prefix: Option<Vec<u8>>,
         relation: &'static str,
@@ -238,20 +246,6 @@ impl Capture {
             .map_err(|error| error.into_error().context(relation))?;
         Ok(Self { client: Arc::clone(&self.client), id })
     }
-}
-
-pub(crate) fn after(
-    blocks: &RangeInclusive<u32>,
-    span: &RangeInclusive<u32>,
-    direction: Direction,
-) -> Option<RangeInclusive<u32>> {
-    if blocks == span {
-        return None;
-    }
-    Some(match direction {
-        Direction::Forward => *span.end() + 1..=*blocks.end(),
-        Direction::Reverse => *blocks.start()..=*span.start() - 1,
-    })
 }
 
 pub(crate) enum Relation {
@@ -298,7 +292,7 @@ pub(crate) fn point(
     let read = Read::Point {
         entry,
         block,
-        blocks: 0..=block,
+        blocks: BlockSet::from(0..=block),
         provenance: shukuzo_store::availability::Provenance::Reported,
     };
     let table = HistoryTable {
@@ -389,8 +383,13 @@ pub(crate) fn read(
     let mut inputs = Vec::with_capacity(postings.len());
     for (span, request) in postings {
         let read = match request {
-            Some(request) => Read::Indexed { postings: Arc::new(request), blocks: span },
-            None => Read::Range { kind: file::Storage::Changes(Entry::Extrinsics), blocks: span },
+            Some(request) => {
+                Read::Indexed { postings: Arc::new(request), blocks: BlockSet::from(span) }
+            }
+            None => Read::Range {
+                kind: file::Storage::Changes(Entry::Extrinsics),
+                blocks: BlockSet::from(span),
+            },
         };
         inputs.push(Input { typed: typed.clone(), read });
     }
@@ -448,22 +447,22 @@ struct Input {
 enum Read {
     Range {
         kind: file::Storage,
-        blocks: RangeInclusive<u32>,
+        blocks: BlockSet,
     },
     Missing {
-        blocks: RangeInclusive<u32>,
+        blocks: BlockSet,
     },
     Point {
         entry: Entry,
         block: u32,
-        blocks: RangeInclusive<u32>,
+        blocks: BlockSet,
         /// Whether the statement selects `block` or `timestamp`, whose write a flat row derives.
         provenance: shukuzo_store::availability::Provenance,
     },
     /// The extrinsics a signer's postings name within `blocks`.
     Indexed {
         postings: Arc<crate::lookup::Request>,
-        blocks: RangeInclusive<u32>,
+        blocks: BlockSet,
     },
 }
 
@@ -589,7 +588,7 @@ impl HistoryTable {
             predicate,
             exclude_empty: self.schema.fields().find("extrinsic").is_some(),
             reverse: Direction::Forward,
-            pruning: Vec::new(),
+            pruning: Pruning::default(),
         });
         Ok(plan)
     }
@@ -642,7 +641,9 @@ impl HistoryTable {
             clippy::disallowed_methods,
             reason = "inputs that start at the same block keep the order their sources were selected in"
         )]
-        inputs.sort_by_key(|input| input.blocks().map(|blocks| *blocks.start()));
+        inputs.sort_by_key(|input| {
+            input.blocks().and_then(|blocks| blocks.first(Direction::Forward))
+        });
         Ok(inputs)
     }
 
@@ -662,9 +663,6 @@ impl HistoryTable {
                 blocks
             }
         };
-        if blocks.is_empty() {
-            return Ok(false);
-        }
         *blocks = block::narrow(client, blocks.clone(), filters)?;
         Ok(blocks.is_empty())
     }
@@ -726,14 +724,19 @@ impl HistoryTable {
         })
     }
 
+    /// The blocks of the inputs that read more than one.
+    fn blocks(&self) -> BlockSet {
+        self.inputs.iter().filter_map(Input::blocks).flat_map(BlockSet::ranges).collect()
+    }
+
     fn ordered(&self) -> Option<RangeInclusive<u32>> {
         let mut blocks: Option<RangeInclusive<u32>> = None;
         for input in &self.inputs {
-            let input = input.blocks()?;
+            let input = input.blocks()?.hull();
             blocks = Some(match blocks {
                 Some(blocks) if blocks.end() > input.start() => return None,
                 Some(blocks) => *blocks.start()..=*input.end(),
-                None => input.clone(),
+                None => input,
             });
         }
         blocks
@@ -747,7 +750,7 @@ impl HistoryTable {
             &[]
         } else if self.extrinsics()
             && self.inputs.array_windows().all(|[left, right]| {
-                matches!((left.blocks(), right.blocks()), (Some(left), Some(right)) if left.end() < right.start())
+                matches!((left.blocks(), right.blocks()), (Some(left), Some(right)) if left.hull().end() < right.hull().start())
             })
         {
             if self.schema.fields().find("extrinsic").is_some() {
@@ -778,11 +781,11 @@ pub(crate) struct Scan {
     predicate: Option<Arc<Predicate>>,
     exclude_empty: bool,
     reverse: Direction,
-    pruning: Vec<Arc<dyn PhysicalExpr>>,
+    pruning: Pruning,
 }
 
 impl Scan {
-    pub(crate) fn unfiltered_blocks(&self) -> Option<RangeInclusive<u32>> {
+    pub(crate) fn unfiltered_blocks(&self) -> Option<BlockSet> {
         if self.predicate.is_some() || !self.pruning.is_empty() {
             return None;
         }
@@ -791,7 +794,7 @@ impl Scan {
                 return None;
             }
         }
-        self.source.ordered()
+        self.source.ordered().map(|_| self.source.blocks())
     }
 
     pub(crate) fn describe(&self) -> Result<Option<String>> {
@@ -809,15 +812,22 @@ impl Scan {
             None => String::from("history "),
         };
         let point = first.point_read();
-        let keys = if point.is_none() { self.dynamic_keys(|name| name == "block")? } else { None };
+        let keys = if point.is_none() {
+            self.pruning.computed_keys(|name| name == "block")?
+        } else {
+            None
+        };
         if keys == Some(1) {
             detail.push_str("blocks depend on a filter computed during execution");
         } else {
-            let selected = self.planned_blocks(point)?;
-            if selected.ranges().next().is_none() {
+            let selected = match point {
+                Some(block) => BlockSet::from(block..=block),
+                None => self.pruning.blocks(self.source.blocks(), &self.source.schema)?,
+            };
+            if selected.is_empty() {
                 return Ok(None);
             }
-            detail.push_str(&session::execution::spans(selected.ranges()));
+            detail.push_str(&session::execution::blocks(&selected));
             if keys.is_some() {
                 detail.push_str(", filter on several keys computed during execution");
             }
@@ -835,7 +845,7 @@ impl Scan {
                 (_, true) => write!(detail, ", {} keys given", targets.len())?,
                 (_, false) => write!(detail, ", {} key prefixes given", targets.len())?,
             }
-            if self.dynamic_keys(|name| name.starts_with("key_"))?.is_some() {
+            if self.pruning.computed_keys(|name| name.starts_with("key_"))?.is_some() {
                 detail.push_str(", filter on keys computed during execution");
             }
         } else if first.typed.as_ref().is_some_and(|typed| !typed.prefix.is_empty()) {
@@ -845,117 +855,13 @@ impl Scan {
         Ok(Some(detail))
     }
 
-    /// The number of columns in a filter computed during execution that reads a `named` one.
-    /// Only a filter on block alone is certain to supply a block predicate.
-    fn dynamic_keys<Named: Fn(&str) -> bool>(&self, named: Named) -> Result<Option<usize>> {
-        let mut count = None;
-        for filter in &self.pruning {
-            if filter.exists(|expr| {
-                if !expr.is::<DynamicFilterPhysicalExpr>() {
-                    return Ok(false);
-                }
-                let keys = expr.children();
-                if keys.iter().any(|key| {
-                    key.downcast_ref::<Column>().is_some_and(|column| named(column.name()))
-                }) {
-                    count = Some(keys.len());
-                }
-                Ok(count == Some(1))
-            })? {
-                break;
-            }
-        }
-        Ok(count)
-    }
-
-    fn admitting(&self) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
-        let schema = blocks();
-        let mut admitting = Vec::new();
-        for filter in self.pruning.iter().chain(
-            self.predicate
-                .iter()
-                .filter(|filter| filter.schema.index_of("block").is_ok())
-                .map(|filter| &filter.expression),
-        ) {
-            if let Some(implied) = implied(&resolved(filter)?, &schema)? {
-                admitting.extend(
-                    datafusion::physical_expr::split_conjunction(&implied).into_iter().cloned(),
-                );
-            }
-        }
-        Ok(admitting)
-    }
-
     /// The reads of `entry` that the filters leave, as far as they are computed.
     fn targets(&self, entry: &Entry, typed: Option<&Typed>) -> Result<Vec<keys::Target>> {
-        let filters = self.pruning.iter().chain(self.predicate.iter().map(|own| &own.expression));
-        let filter = datafusion::physical_expr::conjunction(filters.cloned());
-        keys::targets(entry, typed, &resolved(&filter)?, self.source.ss58)
+        let mut filters = self.pruning.resolved(&self.source.schema)?;
+        filters.extend(self.predicate.iter().map(|own| Arc::clone(&own.expression)));
+        let filter = datafusion::physical_expr::conjunction(filters);
+        keys::targets(entry, typed, &filter, self.source.ss58)
     }
-
-    fn planned_blocks(&self, point: Option<u32>) -> Result<BlockSet> {
-        let mut spans = BlockSet::default();
-        if let Some(block) = point {
-            spans.insert_range(block..=block);
-            return Ok(spans);
-        }
-        let filters = self.admitting()?;
-        let mut files = BlockSet::default();
-        for input in &self.source.inputs {
-            let Some(range) = input.blocks() else { continue };
-            if !filters.is_empty() && !input.indexed() {
-                files.insert_range(range.clone());
-            } else if filters.is_empty() || selected(input, &filters)? {
-                spans.insert_range(range.clone());
-            }
-        }
-        if files.ranges().next().is_some() {
-            filter_blocks(&files, &filters, &mut spans)?;
-        }
-        Ok(spans)
-    }
-}
-
-/// An admitted comparison changes truth only at an integer literal or just above it.
-/// Evaluate the same mask as the scan once at the start of each such interval.
-fn filter_blocks(
-    spans: &BlockSet,
-    filters: &[Arc<dyn PhysicalExpr>],
-    selected: &mut BlockSet,
-) -> Result<()> {
-    let mut cuts = BTreeSet::new();
-    for filter in filters {
-        let _ = filter.apply(|expr| {
-            if let Some(ScalarValue::UInt32(Some(value))) =
-                expr.downcast_ref::<Literal>().map(Literal::value)
-            {
-                let _ = cuts.insert(*value);
-                let _ = cuts.insert(value.saturating_add(1));
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-    }
-    let mut intervals = Vec::new();
-    for span in spans.ranges() {
-        let mut start = *span.start();
-        #[expect(clippy::disallowed_methods, reason = "a block set holds only nonempty spans")]
-        for &cut in cuts.range(span.clone()) {
-            if start < cut {
-                intervals.push(start..=cut - 1);
-                start = cut;
-            }
-        }
-        intervals.push(start..=*span.end());
-    }
-    let starts = intervals.iter().map(|span| *span.start());
-    let mask = block_mask(arrow::array::UInt32Array::from_iter_values(starts), filters)?;
-    // reason: the mask has one entry for the start of each interval.
-    for (range, admitted) in intervals.into_iter().zip(&mask) {
-        if admitted == Some(true) {
-            selected.insert_range(range);
-        }
-    }
-    Ok(())
 }
 
 impl DisplayAs for Scan {
@@ -1004,8 +910,7 @@ impl ExecutionPlan for Scan {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        for filter in
-            self.pruning.iter().chain(self.predicate.iter().map(|predicate| &predicate.expression))
+        for filter in self.pruning.filters().chain(self.predicate.iter().map(|own| &own.expression))
         {
             match f(filter)? {
                 TreeNodeRecursion::Continue => {}
@@ -1020,7 +925,7 @@ impl ExecutionPlan for Scan {
         let mut scan = self.clone();
         scan.fetch = crate::order::fetch(self.fetch, limit);
         if limit.is_some() {
-            scan.pruning = Vec::new();
+            scan.pruning = Pruning::default();
         }
         Some(Arc::new(scan))
     }
@@ -1047,15 +952,10 @@ impl ExecutionPlan for Scan {
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
         let mut scan = self.clone();
         let point = self.source.inputs.iter().any(|input| input.point_read().is_some());
-        for filter in child_pushdown_result.parent_filters.iter().filter(|_| self.fetch.is_none()) {
-            // reason: a join's dynamic filter is one expression over every key until it resolves,
-            // so its conjuncts are split when the scan reads them, not here.
-            let columns = datafusion::physical_expr::utils::collect_columns(&filter.filter);
-            if columns.iter().any(|column| {
-                column.name() == "block" || (point && column.name().starts_with("key_"))
-            }) {
-                scan.pruning.push(Arc::clone(&filter.filter));
-            }
+        if self.fetch.is_none() {
+            scan.pruning.keep(&child_pushdown_result, |name| {
+                name == "block" || (point && name.starts_with("key_"))
+            });
         }
         // reason: the scan only skips blocks and keys the filters reject; answering `No` leaves
         // every filter with the parent, which applies it to the rows the scan keeps.
@@ -1069,7 +969,7 @@ impl ExecutionPlan for Scan {
         // A reset TopK owns a fresh filter; an old bound must not prune its next execution.
         let mut scan = self.as_ref().clone();
         scan.metrics = ExecutionPlanMetricsSet::new();
-        scan.pruning = Vec::new();
+        scan.pruning = Pruning::default();
         Ok(Arc::new(scan))
     }
     fn metrics(&self) -> Option<MetricsSet> {
@@ -1116,223 +1016,6 @@ impl ExecutionPlan for Scan {
             Ok(batches::batches(context, scan, counters))
         }))
     }
-}
-
-/// `filter` with the filters computed during execution as they now stand.
-fn resolved(filter: &Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
-    Ok(Arc::clone(filter)
-        .transform_up(|expr| {
-            Ok(match expr.snapshot()? {
-                Some(snapshot) => Transformed::yes(snapshot),
-                None => Transformed::no(expr),
-            })
-        })?
-        .data)
-}
-
-enum Step<'expr> {
-    Visit(&'expr Arc<dyn PhysicalExpr>),
-    Combine(Operator),
-}
-
-/// An expression over [`blocks`] true for the block of every row `expr` keeps; none when `expr`
-/// implies nothing about the block.
-fn implied(
-    expr: &Arc<dyn PhysicalExpr>,
-    schema: &SchemaRef,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    folded(
-        expr,
-        |current| {
-            if !evaluable(current)? {
-                return implied_struct_block_list(current, schema);
-            }
-            let current = Arc::clone(current);
-            datafusion::physical_expr::utils::reassign_expr_columns(current, schema).map(Some)
-        },
-        |op, left, right| Arc::new(BinaryExpr::new(left, op, right)),
-    )
-}
-
-/// What `leaf` makes of the operands of `expr`, joined by `both` across conjunctions and
-/// disjunctions; none when `expr` keeps rows that `leaf` says nothing about.
-fn folded<
-    T,
-    Leaf: Fn(&Arc<dyn PhysicalExpr>) -> Result<Option<T>>,
-    Both: Fn(Operator, T, T) -> T,
->(
-    expr: &Arc<dyn PhysicalExpr>,
-    leaf: Leaf,
-    both: Both,
-) -> Result<Option<T>> {
-    let mut stack = vec![Step::Visit(expr)];
-    let mut values = Vec::new();
-    // Bound: each pop visits one expression node or combines two child results.
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Visit(current) => {
-                let value = leaf(current)?;
-                if value.is_none()
-                    && let Some(binary) = current.downcast_ref::<BinaryExpr>()
-                    && matches!(binary.op(), Operator::And | Operator::Or)
-                {
-                    stack.push(Step::Combine(*binary.op()));
-                    stack.push(Step::Visit(binary.right()));
-                    stack.push(Step::Visit(binary.left()));
-                    continue;
-                }
-                values.push(value);
-            }
-            Step::Combine(op) => {
-                let right = values.pop().expect("right operand pushed before Combine");
-                let left = values.pop().expect("left operand pushed before Combine");
-                values.push(match (left, right) {
-                    (Some(left), Some(right)) => Some(both(op, left, right)),
-                    (Some(side), None) | (None, Some(side)) if op == Operator::And => Some(side),
-                    _ => None,
-                });
-            }
-        }
-    }
-    Ok(values.pop().expect("root expression produces one result"))
-}
-
-fn implied_struct_block_list(
-    expr: &Arc<dyn PhysicalExpr>,
-    schema: &SchemaRef,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    // reason: a join on several keys keeps the rows whose keys, as one struct, are among its
-    // build rows', so a kept row's block is one of those rows' blocks.
-    let Some(list) = expr.downcast_ref::<InListExpr>() else { return Ok(None) };
-    if list.negated() {
-        return Ok(None);
-    }
-    let Some(keys) = list.expr().downcast_ref::<ScalarFunctionExpr>() else { return Ok(None) };
-    if keys.name() != "struct" {
-        return Ok(None);
-    }
-    let Some(field) = keys.args().iter().position(|key| {
-        key.downcast_ref::<Column>().is_some_and(|column| column.name() == "block")
-    }) else {
-        return Ok(None);
-    };
-    let mut blocks = Vec::with_capacity(list.len());
-    for row in list.list() {
-        let Some(ScalarValue::Struct(row)) = row.downcast_ref::<Literal>().map(Literal::value)
-        else {
-            return Ok(None);
-        };
-        if row.column(field).data_type() != &DataType::UInt32 {
-            return Ok(None);
-        }
-        let block: Arc<dyn PhysicalExpr> =
-            Arc::new(Literal::new(ScalarValue::try_from_array(row.column(field), 0)?));
-        blocks.push(block);
-    }
-    Ok(Some(Arc::new(InListExpr::try_new(
-        Arc::new(Column::new("block", 0)),
-        blocks,
-        false,
-        schema,
-    )?)))
-}
-
-/// The schema of one `block` column the admitting conjuncts read.
-fn blocks() -> SchemaRef {
-    Arc::new(arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
-        "block",
-        DataType::UInt32,
-        false,
-    )]))
-}
-
-/// Whether `expr` names only `block` and literals through comparisons, conjunctions,
-/// disjunctions, negation, null tests and lists, none of which fails on a block number.
-fn evaluable(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
-    expr.exists(|node| {
-        let leaf = node.downcast_ref::<Column>().is_some_and(|column| column.name() == "block")
-            || node.downcast_ref::<Literal>().is_some();
-        let comparison = node.downcast_ref::<BinaryExpr>().is_some_and(|binary| {
-            matches!(
-                binary.op(),
-                Operator::Eq
-                    | Operator::NotEq
-                    | Operator::Lt
-                    | Operator::LtEq
-                    | Operator::Gt
-                    | Operator::GtEq
-                    | Operator::IsDistinctFrom
-                    | Operator::IsNotDistinctFrom
-                    | Operator::And
-                    | Operator::Or
-            )
-        });
-        let list_or_not =
-            node.downcast_ref::<InListExpr>().is_some() || node.downcast_ref::<NotExpr>().is_some();
-        let null_test = node.downcast_ref::<IsNullExpr>().is_some()
-            || node.downcast_ref::<IsNotNullExpr>().is_some();
-        let named = leaf || comparison;
-        let wrapped = list_or_not || null_test;
-        Ok(!(named || wrapped))
-    })
-    .map(|unsupported| !unsupported)
-}
-
-/// Whether the admitting conjuncts can admit a block of `input`'s range.
-fn selected(input: &Input, admitting: &[Arc<dyn PhysicalExpr>]) -> Result<bool> {
-    let Some(blocks) = input.blocks() else { return Ok(true) };
-    let schema = self::blocks();
-    for filter in admitting {
-        if datafusion::physical_expr::intervals::utils::check_support(filter, &schema)
-            && block::physical_bounds(filter, &schema, "block", blocks.clone())?.is_none()
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Keeps the rows of `rows` whose block every admitting conjunct admits.
-fn admit(rows: &mut Vec<file::Version<'_>>, admitting: &[Arc<dyn PhysicalExpr>]) -> Result<()> {
-    if admitting.is_empty() || rows.is_empty() {
-        return Ok(());
-    }
-    let groups = rows.chunk_by(|row, next| row.block == next.block);
-    // reason: `chunk_by` yields no empty group.
-    let first_blocks =
-        groups.map(|group| group.first().expect("a chunk holds at least one row").block);
-    let admitted =
-        block_mask(arrow::array::UInt32Array::from_iter_values(first_blocks), admitting)?;
-    // reason: rows arrive grouped by block, in the order of the block column.
-    let mut at = 0;
-    // reason: the early return above leaves rows nonempty.
-    let mut previous = rows.first().expect("rows are nonempty past the early return").block;
-    rows.retain(|row| admits(row.block, &mut previous, &mut at, &admitted));
-    Ok(())
-}
-
-fn block_mask(
-    numbers: arrow::array::UInt32Array,
-    admitting: &[Arc<dyn PhysicalExpr>],
-) -> Result<BooleanArray> {
-    let batch = arrow::array::RecordBatch::try_new(blocks(), vec![Arc::new(numbers)])?;
-    let mut admitted = BooleanArray::from(vec![true; batch.num_rows()]);
-    for conjunct in admitting {
-        let mask = conjunct.evaluate(&batch)?.into_array(batch.num_rows())?;
-        admitted = arrow::compute::and(&admitted, mask.as_boolean())?;
-    }
-    Ok(admitted)
-}
-
-/// Whether `admitted` admits `block`, the block of the next row: the block at `at`, which moves
-/// on to the next one where `block` differs from `previous`, the block of the row before.
-fn admits(block: u32, previous: &mut u32, at: &mut usize, admitted: &BooleanArray) -> bool {
-    if block != *previous {
-        *at += 1;
-        *previous = block;
-    }
-    // reason: a block a conjunct maps to NULL fails it, as in a WHERE clause.
-    arrow::array::Array::is_valid(admitted, *at) && admitted.value(*at)
 }
 
 fn value_literal(filters: &[Expr]) -> Result<Option<ArrayRef>> {
@@ -1397,37 +1080,37 @@ impl Input {
 
     /// Keep the incompatible part as its own input. A limit can end before it is opened.
     fn split_calls(&self, runs: &crate::calls::Runs, inputs: &mut Vec<Self>) {
-        let range = self.blocks().expect("a call reads bodies over a block range");
-        runs.parts(range, |part| {
-            let mut input = self.clone();
-            input.restrict(part);
-            input.split_window(inputs);
+        let blocks = self.blocks().expect("a call reads bodies over a block range");
+        runs.parts(&blocks.hull(), |part| {
+            if let Some(input) = self.within(&part) {
+                input.split_window(inputs);
+            }
         });
     }
 
-    fn split_window(mut self, inputs: &mut Vec<Self>) {
+    fn split_window(self, inputs: &mut Vec<Self>) {
         if let Some(aligned) = self.typed.as_ref().and_then(|typed| typed.aligned.as_deref())
-            && let Some(first) = aligned.first()
-            && let Some(range) = self.blocks().cloned()
-            && *range.start() < first
-            && first <= *range.end()
+            && let Some(last) = aligned.first().and_then(|first| first.checked_sub(1))
+            && self.blocks().is_some()
         {
-            let mut earlier = self.clone();
-            earlier.restrict(*range.start()..=first - 1);
-            inputs.push(earlier);
-            self.restrict(first..=*range.end());
+            inputs.extend(self.within(&(0..=last)));
+            inputs.extend(self.within(&(last + 1..=u32::MAX)));
+        } else {
+            inputs.push(self);
         }
-        inputs.push(self);
     }
 
-    fn restrict(&mut self, part: RangeInclusive<u32>) {
+    /// The input over its blocks in `part`; none when no block is.
+    fn within(&self, part: &RangeInclusive<u32>) -> Option<Self> {
+        let mut input = self.clone();
         let (Read::Missing { blocks }
         | Read::Range { blocks, kind: _ }
-        | Read::Indexed { blocks, postings: _ }) = &mut self.read
+        | Read::Indexed { blocks, postings: _ }) = &mut input.read
         else {
             unreachable!("a body input spans a block range")
         };
-        *blocks = part;
+        *blocks = blocks.within(part);
+        if blocks.is_empty() { None } else { Some(input) }
     }
 
     fn point_read(&self) -> Option<u32> {
@@ -1443,7 +1126,7 @@ impl Input {
         matches!(self.read, Read::Indexed { postings: _, blocks: _ })
     }
 
-    fn blocks(&self) -> Option<&RangeInclusive<u32>> {
+    fn blocks(&self) -> Option<&BlockSet> {
         match &self.read {
             Read::Missing { blocks }
             | Read::Range { blocks, kind: _ }

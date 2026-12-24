@@ -4,7 +4,6 @@ use core::fmt;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
-use std::collections::BTreeMap;
 
 use arrow::array::RecordBatch;
 use datafusion::common::runtime::JoinSetTracer;
@@ -12,6 +11,8 @@ use datafusion::common::{DataFusionError, Result};
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt as _};
 use parking_lot::Mutex;
+
+use crate::block::set::BlockSet;
 
 /// The three measurements of a completed statement, in Flight wire order.
 ///
@@ -45,62 +46,6 @@ impl fmt::Display for Cost {
             }
             None => write!(f, "{blocks} blocks read, {bytes} bytes fetched, memory unmeasured"),
         }
-    }
-}
-
-/// Disjoint, non-adjacent inclusive block intervals holding the distinct blocks one statement read.
-#[derive(Default)]
-pub(crate) struct BlockSet {
-    ranges: BTreeMap<u32, u32>,
-    count: u64,
-}
-
-impl BlockSet {
-    pub(crate) fn ranges(&self) -> impl Iterator<Item = RangeInclusive<u32>> + Clone {
-        self.ranges.iter().map(|(&first, &last)| first..=last)
-    }
-
-    pub(crate) fn insert_range(&mut self, range: RangeInclusive<u32>) {
-        if range.is_empty() {
-            return;
-        }
-        let mut start = *range.start();
-        let mut end = *range.end();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "..=start has an unbounded lower bound, so BTreeMap::range cannot panic"
-        )]
-        let previous = self.ranges.range(..=start).next_back().map(|(&first, &last)| (first, last));
-        if let Some((previous_start, previous_end)) = previous {
-            if previous_end >= end {
-                return;
-            }
-            if u64::from(previous_end) + 1 >= u64::from(start) {
-                start = previous_start;
-                self.count -= u64::from(previous_end) - u64::from(previous_start) + 1;
-                let _ = self.ranges.remove(&previous_start);
-            }
-        }
-        let limit = end.saturating_add(1);
-        // Bound: each pass removes one overlapping or right-adjacent interval from the finite map.
-        while let Some((next_start, next_end)) = self.next_overlapping(start, limit) {
-            end = end.max(next_end);
-            self.count -= u64::from(next_end) - u64::from(next_start) + 1;
-            let _ = self.ranges.remove(&next_start);
-        }
-        self.count += u64::from(end) - u64::from(start) + 1;
-        let _ = self.ranges.insert(start, end);
-    }
-
-    fn next_overlapping(&self, start: u32, limit: u32) -> Option<(u32, u32)> {
-        if start > limit {
-            return None;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "start <= limit is checked on the line above"
-        )]
-        self.ranges.range(start..=limit).next().map(|(&first, &last)| (first, last))
     }
 }
 
@@ -181,7 +126,7 @@ impl StatementControl {
 
     /// The total distinct blocks whose data this statement actually read.
     pub(crate) fn blocks_read(&self) -> u64 {
-        self.blocks.lock().count
+        u64::try_from(self.blocks.lock().count()).expect("a block count fits in u64")
     }
 
     /// The bytes this statement requested from closed files, excluding cache hits.
@@ -192,10 +137,7 @@ impl StatementControl {
 
     /// Clears recorded read counts between statements served by one reused worker.
     pub(crate) fn reset(&self) {
-        let mut blocks = self.blocks.lock();
-        blocks.ranges.clear();
-        blocks.count = 0;
-        drop(blocks);
+        *self.blocks.lock() = BlockSet::default();
         // reason: reset runs between statements while no operator holds a reference.
         self.bytes_fetched.store(0, Ordering::Relaxed);
     }

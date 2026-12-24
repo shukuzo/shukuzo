@@ -12,7 +12,6 @@ use arrow::datatypes::{DataType, Field};
 use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::Count;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -21,6 +20,7 @@ use shukuzo_store::file::{Row, Storage, Version};
 use shukuzo_store::import::{Direction, Unread, cursor};
 use shukuzo_store::{StoreError, schema};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{self, Client, Failure};
 use crate::history::keys::Target;
 use crate::history::{self, Capture, Input, Read, Scan, Typed};
@@ -82,7 +82,6 @@ struct Delivery {
     counters: Counters,
     control: Option<Arc<StatementControl>>,
     removed: Option<Arc<str>>,
-    admitting: Vec<Arc<dyn PhysicalExpr>>,
     /// Whether the cursor's own count answers a count of the input's rows. Such a scan reports
     /// the rows its passes read; any other reports the rows delivered.
     countable: bool,
@@ -156,10 +155,9 @@ impl Delivery {
         last_block: &mut Option<u32>,
         receive: &mut Receive,
     ) -> Result<Option<T>> {
-        let mut versions = held(rows);
+        let versions = held(rows);
         undeclared(&versions, self.removed.as_deref())?;
         self.counters.rows.add(if self.countable { read } else { versions.len() });
-        history::admit(&mut versions, &self.admitting)?;
 
         let mut distinct_blocks: usize = 0;
         for row in &versions {
@@ -324,7 +322,7 @@ pub(crate) struct PointRows {
     exact: bool,
     after: Option<Vec<u8>>,
     batch_size: NonZeroUsize,
-    blocks: Option<RangeInclusive<u32>>,
+    blocks: Option<BlockSet>,
     first_write: Option<u32>,
     counters: Counters,
     control: Option<Arc<StatementControl>>,
@@ -348,7 +346,7 @@ impl PointRows {
                 require_writes(&rows, first)?;
             }
             if let Some(blocks) = &self.blocks {
-                rows.retain(|row| blocks.contains(&row.block));
+                rows.retain(|row| blocks.contains(row.block));
             }
             if !rows.is_empty() {
                 return Ok(Some((self.index, rows)));
@@ -443,36 +441,35 @@ pub(crate) struct Reading<'scan> {
 pub(crate) fn rows(
     index: usize,
     input: &Input,
-    remaining: &mut Option<RangeInclusive<u32>>,
-    admitting: Vec<Arc<dyn PhysicalExpr>>,
+    remaining: &mut BlockSet,
     reading: Reading<'_>,
 ) -> Result<Option<Source>> {
     let typed = input.typed.as_deref();
     let direction = reading.scan.reverse;
     let client = &reading.scan.source.client;
     match &input.read {
-        Read::Missing { blocks } => Err(error::external("changes")(StoreError::MissingHistory {
-            block: history::first(blocks, direction),
-        })),
-        Read::Range { kind, blocks } => {
+        Read::Missing { blocks: _ } => {
+            Err(error::external("changes")(StoreError::MissingHistory {
+                block: history::first(&remaining.hull(), direction),
+            }))
+        }
+        Read::Range { kind, blocks: _ } => {
             let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
-            let range = remaining.take();
-            let range = range.as_ref().unwrap_or(blocks);
             crate::probe::reach(crate::probe::Site::BeforeHistory {
                 config: reading.context.session_config(),
             });
             let relation =
                 if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
-            let (captured, span) = Capture::entered(client, entry, range, direction, relation)?;
-            *remaining = history::after(range, &span, direction);
-            if !has_writes(client, typed, &span)? {
+            let (captured, covered) =
+                Capture::entered(client, entry, remaining, direction, relation)?;
+            let blocks = remaining.take(usize::MAX, &covered, direction);
+            if !has_writes(client, typed, &blocks.hull())? {
                 client
-                    .require(captured.id, BTreeSet::from([entry.clone()]), span)
+                    .require(captured.id, BTreeSet::from([entry.clone()]), blocks.hull())
                     .map_err(|error| error.into_error().context("history"))?;
                 return Ok(None);
             }
-            file_rows(&FileInput { index, view: &captured, kind, typed }, &span, admitting, reading)
-                .map(Some)
+            file_rows(&FileInput { index, view: &captured, kind, typed }, blocks, reading).map(Some)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
         Read::Point { entry, block, blocks, provenance } => {
@@ -528,12 +525,7 @@ struct FileInput<'input> {
     typed: Option<&'input Typed>,
 }
 
-fn file_rows(
-    file: &FileInput<'_>,
-    blocks: &RangeInclusive<u32>,
-    admitting: Vec<Arc<dyn PhysicalExpr>>,
-    reading: Reading<'_>,
-) -> Result<Source> {
+fn file_rows(file: &FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Result<Source> {
     let FileInput { index, view, kind, typed } = *file;
     let Reading { context, scan, counters, batch_size: _ } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
@@ -542,12 +534,12 @@ fn file_rows(
     let prefix = typed
         .filter(|typed| !typed.prefix.is_empty())
         .map(|typed| history::slot(entry, &typed.prefix));
-    let cursor = view.scan(kind.clone(), blocks.clone(), direction, prefix, relation)?;
+    let cursor = view.scan(kind.clone(), blocks, direction, prefix, relation)?;
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {
             matches!(typed.declared, history::Declared::Storage(_)) && typed.removed.is_none()
         });
-    let countable = storage_input && scan.fetch.is_none() && admitting.is_empty();
+    let countable = storage_input && scan.fetch.is_none();
     let control = context.session_config().get_extension::<StatementControl>();
     let reader = Box::new(FileRows {
         index,
@@ -556,7 +548,6 @@ fn file_rows(
             counters,
             control,
             removed: typed.and_then(|typed| typed.removed.clone()),
-            admitting,
             countable,
         },
         last_block: None,
@@ -568,14 +559,13 @@ fn file_rows(
 pub(crate) fn indexed_rows(
     index: usize,
     postings: &mut lookup::Prepared,
-    blocks: &RangeInclusive<u32>,
+    blocks: RangeInclusive<u32>,
     member: Option<&[u8]>,
     reading: Reading<'_>,
 ) -> Result<Source> {
     let Reading { context, scan: _, counters, batch_size: _ } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let cursor =
-        postings.enter(blocks.clone(), Some(Entry::Extrinsics), member, control.clone())?;
+    let cursor = postings.enter(blocks, Some(Entry::Extrinsics), member, control.clone())?;
     let (client, covered) = cursor.source();
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
@@ -639,7 +629,7 @@ impl KeyWrites {
                 let Some(span) = self.spans.pop() else { return Ok(None) };
                 let cursor = self.captured.scan(
                     Storage::Changes(self.entry.clone()),
-                    span,
+                    BlockSet::from(span),
                     self.direction,
                     Some(Vec::from(key)),
                     "events",

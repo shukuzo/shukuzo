@@ -19,6 +19,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
 use shukuzo_store::import::{Direction, Occurrence};
 
+use crate::block::set::BlockSet;
 use crate::lookup::{self, Request};
 use crate::predicate::Predicate;
 use crate::session::control::StatementControl;
@@ -50,7 +51,7 @@ pub(crate) fn table(
     }
     let request = Arc::new(Request::new(statement, &entry, Occurrence::Keys, value));
     let operator = Relation { schema, request, predicate: None };
-    let table = Reader::keys(operator, blocks.clone());
+    let table = Reader::keys(operator, BlockSet::from(blocks.clone()));
     let plan = LogicalPlanBuilder::scan(
         NAME,
         datafusion::datasource::provider_as_source(Arc::new(table)),
@@ -95,7 +96,7 @@ impl Relation {
         let predicate = Predicate::compile(
             state,
             &self.schema,
-            filters.iter().filter(|filter| !crate::block::exact_number_filter(filter, "block")),
+            filters.iter().filter(|filter| !crate::predicate::ranged(filter)),
         )?;
         Ok(Self { schema, request: Arc::clone(&self.request), predicate })
     }
@@ -103,7 +104,7 @@ impl Relation {
     pub(crate) fn execute(
         &self,
         context: Arc<TaskContext>,
-        blocks: RangeInclusive<u32>,
+        blocks: BlockSet,
         direction: Direction,
         fetch: Option<usize>,
     ) -> SendableRecordBatchStream {

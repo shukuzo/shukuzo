@@ -13,7 +13,7 @@ use shukuzo_core::ss58::Format;
 
 use crate::history::{self, Declared, Typed};
 use crate::storage::{Declaration, KeyPart, KeyUse};
-use crate::{relation, session};
+use crate::{pruning, relation, session};
 
 /// One read of a map: a whole key, or every key under a prefix.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -44,7 +44,7 @@ pub(crate) fn targets(
         return Ok(vec![Target { key: history::slot(entry, &[]), exact: false }]);
     };
     let fields = aligned.fields();
-    let keys = history::folded(
+    let keys = pruning::folded(
         filter,
         |expr| {
             listed(expr, declared, ss58, |column, value| {

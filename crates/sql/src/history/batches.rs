@@ -9,6 +9,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{Row, Storage};
 use shukuzo_store::import::{Direction, Occurrence};
 
+use crate::block::set::BlockSet;
 use crate::calls::Selected;
 use crate::history::native::{self, Counters};
 use crate::history::{self, HistoryTable, Read, Scan, decode};
@@ -20,7 +21,8 @@ struct Projection {
     batch_size: NonZeroUsize,
     next_input: usize,
     postings: Option<crate::lookup::Prepared>,
-    remaining: Option<core::ops::RangeInclusive<u32>>,
+    /// The blocks of the current input still to read, once it is entered.
+    remaining: Option<BlockSet>,
     rows: Option<native::Source>,
     decoder: Option<decode::Batches>,
     active: Option<Box<decode::Recipe>>,
@@ -91,15 +93,26 @@ impl Projection {
     fn enter(&mut self, source: &HistoryTable, index: usize, bound: NonZeroUsize) -> Result<bool> {
         let input = source.inputs.get(index).expect("the scan selects its inputs");
         let Some(blocks) = input.blocks() else { return Ok(true) };
-        let block = match &mut self.postings {
+        let pruning = &self.scan.pruning;
+        let first = match &mut self.postings {
             Some(prepared) => {
-                let Some(block) = prepared.block()? else {
-                    self.postings = None;
-                    return Ok(false);
-                };
-                block
+                prepared.prune(pruning, &source.schema)?;
+                prepared.block()?
             }
-            None => history::first(self.remaining.as_ref().unwrap_or(blocks), self.scan.reverse),
+            None => {
+                let remaining = match self.remaining.take() {
+                    Some(remaining) => remaining,
+                    None => blocks.clone(),
+                };
+                let remaining = pruning.blocks(remaining, &source.schema)?;
+                let first = remaining.first(self.scan.reverse);
+                self.remaining = Some(remaining);
+                first
+            }
+        };
+        let Some(block) = first else {
+            self.postings = None;
+            return Ok(false);
         };
         if let Some(typed) = input.typed.as_deref()
             && let Some(aligned) = typed.aligned.as_deref()
@@ -119,8 +132,9 @@ impl Projection {
         }
         if self.postings.is_none()
             && let Read::Indexed { postings, blocks: _ } = &input.read
+            && let Some(remaining) = self.remaining.take()
         {
-            self.postings = Some(postings.prepare(blocks.clone(), self.scan.reverse));
+            self.postings = Some(postings.prepare(remaining, self.scan.reverse));
         }
         if let Some(runs) = input.calls()
             && let Some(passed) = runs.skip(block, &mut Charge::default())?
@@ -149,15 +163,11 @@ impl Projection {
                 self.next_input
             };
             let input = source.inputs.get(index).expect("the index is below the input count");
-            let admitting = self.scan.admitting()?;
-            let admitted = history::selected(input, &admitting)?;
-            if !admitted || !self.enter(&source, index, bound)? {
-                if admitted && self.postings.is_some() {
-                    continue;
+            if !self.enter(&source, index, bound)? {
+                if self.postings.is_none() {
+                    self.remaining = None;
+                    self.next_input += 1;
                 }
-                self.postings = None;
-                self.remaining = None;
-                self.next_input += 1;
                 continue;
             }
             let reading = native::Reading {
@@ -169,13 +179,13 @@ impl Projection {
             if let Some(prepared) = &mut self.postings {
                 let (blocks, selected) = match self.active.as_deref() {
                     Some(decode::Recipe::Body { blocks, projection }) => {
-                        (blocks, projection.call_selection())
+                        (blocks.clone(), projection.call_selection())
                     }
-                    _ => (input.blocks().expect("a hash reads a body range"), None),
+                    _ => (input.blocks().expect("a hash reads a body range").hull(), None),
                 };
                 let member = match selected {
                     Some(Selected::Absent) => {
-                        prepared.skip(blocks.clone(), Entry::Extrinsics)?;
+                        prepared.skip(blocks, Entry::Extrinsics)?;
                         continue;
                     }
                     Some(Selected::Arm(tags)) => Some(tags.as_slice()),
@@ -187,8 +197,10 @@ impl Projection {
                 };
                 return native::indexed_rows(index, prepared, blocks, member, reading).map(Some);
             }
-            let rows = native::rows(index, input, &mut self.remaining, admitting, reading)?;
-            if self.remaining.is_none() {
+            let remaining = self.remaining.get_or_insert_default();
+            let rows = native::rows(index, input, remaining, reading)?;
+            if remaining.is_empty() {
+                self.remaining = None;
                 self.next_input += 1;
             }
             if rows.is_some() {

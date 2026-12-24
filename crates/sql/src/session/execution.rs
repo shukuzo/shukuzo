@@ -1,5 +1,4 @@
 use core::fmt::Write as _;
-use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, StringBuilder};
@@ -27,6 +26,7 @@ use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion::physical_plan::{self, ExecutionPlan};
 use futures::{Stream, TryStreamExt as _, stream};
 
+use crate::block::set::BlockSet;
 use crate::session::control::Cost;
 
 pub(crate) mod reader;
@@ -162,18 +162,11 @@ impl Report {
     }
 }
 
-/// A reader's selected range.
-pub(crate) fn blocks(range: &RangeInclusive<u32>) -> String {
-    spans(core::iter::once(range.clone()))
-}
-
-pub(crate) fn spans<I: Iterator<Item = RangeInclusive<u32>> + Clone>(ranges: I) -> String {
-    let count = ranges
-        .clone()
-        .map(|range| u64::from(*range.end()) + 1 - u64::from(*range.start()))
-        .sum::<u64>();
+/// A reader's selected blocks.
+pub(crate) fn blocks(selected: &BlockSet) -> String {
+    let count = selected.count();
     let mut detail = String::from(if count == 1 { "block " } else { "blocks " });
-    for (index, range) in ranges.enumerate() {
+    for (index, range) in selected.ranges().enumerate() {
         let first = range.start();
         let last = range.end();
         if index > 0 {

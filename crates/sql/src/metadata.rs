@@ -25,9 +25,10 @@ use shukuzo_core::schema::declaration::{Fields, Tree};
 use shukuzo_store::code;
 use shukuzo_store::code::declared::{Definition, Kind, Method, References, ValueUse};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{Client, Handle, LayoutRequest};
 use crate::errors::Errors;
-use crate::relation::{self, Exact, UpperBound};
+use crate::relation::{self, Exact};
 use crate::session::execution::reader::{Reader, Source};
 use crate::{error, export, preparation, storage, table};
 
@@ -95,9 +96,9 @@ impl TableProvider for Table {
             };
             let exact = match kind {
                 Some((_, exact)) => Some(exact),
-                None => match relation::block_span(filter, "first_block") {
+                None => match relation::blocks(filter, "first_block") {
                     Some((_, exact)) => Some(exact),
-                    None => relation::block_span(filter, "last_block").map(|(_, exact)| exact),
+                    None => relation::blocks(filter, "last_block").map(|(_, exact)| exact),
                 },
             };
             pushdown.push(match exact {
@@ -128,15 +129,14 @@ impl TableProvider for Table {
             }
             Self::Metadata { client, name: _ } => (Arc::clone(client), 0),
         };
-        let blocks = start..=client.open().head.number;
-        let first =
-            relation::block_bounds(filters, "first_block", blocks.clone(), UpperBound::Clamp);
-        let last = relation::block_bounds(filters, "last_block", blocks.clone(), UpperBound::Clamp);
+        let blocks = BlockSet::from(start..=client.open().head.number);
+        let first = relation::narrowed(blocks.clone(), filters, "first_block");
+        let last = relation::narrowed(blocks.clone(), filters, "last_block");
         if first.is_empty() || last.is_empty() {
             return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema)));
         }
         let Self::Metadata { client: _, name } = self else {
-            let scan = crate::runtime::Scan { client, blocks: blocks.clone(), first, last, schema };
+            let scan = crate::runtime::Scan { client, blocks: blocks.hull(), first, last, schema };
             return Ok(Arc::new(Reader::new(Source::Runtimes(scan), blocks, limit)));
         };
         let mut kinds = Vec::from(KINDS);
@@ -157,8 +157,8 @@ struct Scan {
     client: Arc<Client>,
     schema: SchemaRef,
     kinds: Vec<(Kind, &'static str)>,
-    first: RangeInclusive<u32>,
-    last: RangeInclusive<u32>,
+    first: BlockSet,
+    last: BlockSet,
 }
 
 impl PartitionStream for Scan {
@@ -534,13 +534,13 @@ impl Row<'_> {
     }
 
     fn can_match(&self, scan: &Scan) -> bool {
-        scan.first.start() <= scan.last.end()
-            && preparation::overlap(self.blocks.clone(), &scan.first).is_some()
-            && preparation::overlap(self.blocks.clone(), &scan.last).is_some()
+        scan.first.hull().start() <= scan.last.hull().end()
+            && scan.first.meets(&self.blocks)
+            && scan.last.meets(&self.blocks)
     }
 
     fn matches(&self, scan: &Scan) -> bool {
-        scan.first.contains(self.blocks.start()) && scan.last.contains(self.blocks.end())
+        scan.first.contains(*self.blocks.start()) && scan.last.contains(*self.blocks.end())
     }
 
     fn append(

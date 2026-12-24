@@ -12,6 +12,7 @@ use datafusion::logical_expr::{Expr, Operator, utils};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use sp_core::H256;
 
+use crate::block::set::BlockSet;
 use crate::{history, runtime, session};
 
 /// The lower and upper bound of a column span.
@@ -21,7 +22,7 @@ pub(crate) struct Span<T> {
     pub high: Bound<T>,
 }
 
-/// Whether a span matches every value of its filter or only a covering hull.
+/// Whether the values read from a filter are those it admits or only cover them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Exact {
     Yes,
@@ -100,6 +101,22 @@ fn integer_column(expr: &Expr, name: &str) -> Option<DataType> {
     }
 }
 
+/// The number an integer literal states.
+#[expect(clippy::wildcard_enum_match_arm, reason = "only integers state a number")]
+pub(crate) fn integer(value: &ScalarValue) -> Option<i128> {
+    match *value {
+        ScalarValue::Int8(number) => number.map(i128::from),
+        ScalarValue::Int16(number) => number.map(i128::from),
+        ScalarValue::Int32(number) => number.map(i128::from),
+        ScalarValue::Int64(number) => number.map(i128::from),
+        ScalarValue::UInt8(number) => number.map(i128::from),
+        ScalarValue::UInt16(number) => number.map(i128::from),
+        ScalarValue::UInt32(number) => number.map(i128::from),
+        ScalarValue::UInt64(number) => number.map(i128::from),
+        _ => None,
+    }
+}
+
 /// Extracts an exact integer literal as `i128`, with whether its type already matches `target`.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -123,26 +140,8 @@ fn integer_literal(expr: &Expr, target: &DataType) -> Option<(i128, Exact)> {
                 expr = &cast.expr;
             }
             Expr::Literal(value, _) => {
-                let (number, exact) = match (target, value) {
-                    (DataType::UInt32, ScalarValue::UInt32(Some(number))) => {
-                        (i128::from(*number), Exact::Yes)
-                    }
-                    (DataType::UInt64, ScalarValue::UInt64(Some(number))) => {
-                        (i128::from(*number), Exact::Yes)
-                    }
-                    (DataType::Int64, ScalarValue::Int64(Some(number))) => {
-                        (i128::from(*number), Exact::Yes)
-                    }
-                    (_, ScalarValue::Int8(Some(number))) => (i128::from(*number), Exact::Hull),
-                    (_, ScalarValue::Int16(Some(number))) => (i128::from(*number), Exact::Hull),
-                    (_, ScalarValue::Int32(Some(number))) => (i128::from(*number), Exact::Hull),
-                    (_, ScalarValue::Int64(Some(number))) => (i128::from(*number), Exact::Hull),
-                    (_, ScalarValue::UInt8(Some(number))) => (i128::from(*number), Exact::Hull),
-                    (_, ScalarValue::UInt16(Some(number))) => (i128::from(*number), Exact::Hull),
-                    (_, ScalarValue::UInt32(Some(number))) => (i128::from(*number), Exact::Hull),
-                    (_, ScalarValue::UInt64(Some(number))) => (i128::from(*number), Exact::Hull),
-                    _ => return None,
-                };
+                let number = integer(value)?;
+                let exact = if value.data_type() == *target { Exact::Yes } else { Exact::Hull };
                 let signed = if negate { number.checked_neg()? } else { number };
                 let precision = if unwrapped { Exact::Hull } else { exact };
                 return Some((signed, precision));
@@ -152,18 +151,44 @@ fn integer_literal(expr: &Expr, target: &DataType) -> Option<(i128, Exact)> {
     }
 }
 
-enum SpanStep<'expr> {
+enum Step<'expr> {
     Visit(&'expr Expr),
     And,
     Or,
 }
 
-fn combine_span_and<T: Ord + Clone>(values: &mut Vec<Option<(Span<T>, Exact)>>) {
+/// The values of a column that a filter admits: what both or either of two filters admit.
+trait Admitted: Sized {
+    fn both(self, other: Self) -> Self;
+    fn either(self, other: Self) -> (Self, Exact);
+}
+
+impl<T: Ord> Admitted for Span<T> {
+    fn both(self, other: Self) -> Self {
+        self.intersect(other)
+    }
+
+    fn either(self, other: Self) -> (Self, Exact) {
+        (self.hull(other), Exact::Hull)
+    }
+}
+
+impl Admitted for BlockSet {
+    fn both(self, other: Self) -> Self {
+        self.intersect(&other)
+    }
+
+    fn either(self, other: Self) -> (Self, Exact) {
+        (self.union(&other), Exact::Yes)
+    }
+}
+
+fn combine_and<V: Admitted>(values: &mut Vec<Option<(V, Exact)>>) {
     let right = values.pop().expect("right operand pushed before And");
     let left = values.pop().expect("left operand pushed before And");
     let combined = match (left, right) {
         (Some((left, left_exact)), Some((right, right_exact))) => {
-            Some((left.intersect(right), left_exact.max(right_exact)))
+            Some((left.both(right), left_exact.max(right_exact)))
         }
         (Some((side, _)), None) | (None, Some((side, _))) => Some((side, Exact::Hull)),
         (None, None) => None,
@@ -171,40 +196,33 @@ fn combine_span_and<T: Ord + Clone>(values: &mut Vec<Option<(Span<T>, Exact)>>) 
     values.push(combined);
 }
 
-fn combine_span_or<T: Ord + Clone>(values: &mut Vec<Option<(Span<T>, Exact)>>) {
+fn combine_or<V: Admitted>(values: &mut Vec<Option<(V, Exact)>>) {
     let right = values.pop().expect("right operand pushed before Or");
     let left = values.pop().expect("left operand pushed before Or");
     let combined = match (left, right) {
-        (Some((left, _)), Some((right, _))) => Some((left.hull(right), Exact::Hull)),
+        (Some((left, left_exact)), Some((right, right_exact))) => {
+            let (admitted, exact) = left.either(right);
+            Some((admitted, exact.max(left_exact).max(right_exact)))
+        }
         _ => None,
     };
     values.push(combined);
 }
 
-/// The span of a column that one comparison admits. `column` recognizes the column and says how
-/// its comparisons read a `literal`.
+/// The span of a column that one comparison with a `literal` admits.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "other expressions and comparison operators stay with DataFusion evaluation"
 )]
-fn compared<
-    'filter,
-    T: Ord + Clone,
-    C,
-    Column: Fn(&'filter Expr) -> Option<C>,
-    Literal: Fn(&'filter Expr, &C) -> Option<(T, Exact)>,
->(
+fn compared<'filter, T: Ord + Clone, Literal: Fn(&'filter Expr) -> Option<T>>(
     filter: &'filter Expr,
-    column: &Column,
+    name: &str,
     literal: &Literal,
 ) -> Option<(Span<T>, Exact)> {
     match filter {
         Expr::BinaryExpr(expr) => {
-            let (op, key, other) = match column(&expr.left) {
-                Some(key) => (expr.op, key, &expr.right),
-                None => (expr.op.swap()?, column(&expr.right)?, &expr.left),
-            };
-            let (value, exact) = literal(other, &key)?;
+            let (op, other) = comparison(expr, name)?;
+            let value = literal(other)?;
             let (low, high) = match op {
                 Operator::Eq => (Bound::Included(value.clone()), Bound::Included(value)),
                 Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
@@ -213,21 +231,17 @@ fn compared<
                 Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
                 _ => return None,
             };
-            Some((Span { low, high }, exact))
+            Some((Span { low, high }, Exact::Yes))
         }
-        Expr::Between(expr) if !expr.negated => {
-            let key = column(&expr.expr)?;
-            let (low, low_exact) = literal(&expr.low, &key)?;
-            let (high, high_exact) = literal(&expr.high, &key)?;
-            let span = Span { low: Bound::Included(low), high: Bound::Included(high) };
-            Some((span, low_exact.max(high_exact)))
+        Expr::Between(expr) if !expr.negated && column(&expr.expr, name) => {
+            let (low, high) = (literal(&expr.low)?, literal(&expr.high)?);
+            Some((Span { low: Bound::Included(low), high: Bound::Included(high) }, Exact::Yes))
         }
-        Expr::InList(expr) if !expr.negated => {
-            let key = column(&expr.expr)?;
+        Expr::InList(expr) if !expr.negated && column(&expr.expr, name) => {
             let (first, rest) = expr.list.split_first()?;
-            let mut covered = Span::point(literal(first, &key)?.0);
+            let mut covered = Span::point(literal(first)?);
             for item in rest {
-                covered = covered.hull(Span::point(literal(item, &key)?.0));
+                covered = covered.hull(Span::point(literal(item)?));
             }
             Some((covered, Exact::Hull))
         }
@@ -235,73 +249,116 @@ fn compared<
     }
 }
 
-/// The span of a column that `filter` admits, its comparisons read as in [`compared`].
-fn admitted<
-    'filter,
-    T: Ord + Clone,
-    C,
-    Column: Fn(&'filter Expr) -> Option<C>,
-    Literal: Fn(&'filter Expr, &C) -> Option<(T, Exact)>,
->(
+/// What `filter` admits of a column, each of its comparisons read by `compared`.
+fn admitted<'filter, V: Admitted, F: Fn(&'filter Expr) -> Option<(V, Exact)>>(
     filter: &'filter Expr,
-    column: Column,
-    literal: Literal,
-) -> Option<(Span<T>, Exact)> {
-    let mut stack = vec![SpanStep::Visit(filter)];
-    let mut values: Vec<Option<(Span<T>, Exact)>> = Vec::new();
-    // Bound: each pop evaluates one expression node or combines two child spans.
+    compared: F,
+) -> Option<(V, Exact)> {
+    let mut stack = vec![Step::Visit(filter)];
+    let mut values = Vec::new();
+    // Bound: each pop evaluates one expression node or combines what two children admit.
     while let Some(step) = stack.pop() {
         match step {
-            SpanStep::Visit(Expr::BinaryExpr(expr)) if expr.op == Operator::And => {
-                stack.push(SpanStep::And);
-                stack.push(SpanStep::Visit(&expr.right));
-                stack.push(SpanStep::Visit(&expr.left));
+            Step::Visit(Expr::BinaryExpr(expr)) if expr.op == Operator::And => {
+                stack.push(Step::And);
+                stack.push(Step::Visit(&expr.right));
+                stack.push(Step::Visit(&expr.left));
             }
-            SpanStep::Visit(Expr::BinaryExpr(expr)) if expr.op == Operator::Or => {
-                stack.push(SpanStep::Or);
-                stack.push(SpanStep::Visit(&expr.right));
-                stack.push(SpanStep::Visit(&expr.left));
+            Step::Visit(Expr::BinaryExpr(expr)) if expr.op == Operator::Or => {
+                stack.push(Step::Or);
+                stack.push(Step::Visit(&expr.right));
+                stack.push(Step::Visit(&expr.left));
             }
-            SpanStep::Visit(current) => values.push(compared(current, &column, &literal)),
-            SpanStep::And => combine_span_and(&mut values),
-            SpanStep::Or => combine_span_or(&mut values),
+            Step::Visit(current) => values.push(compared(current)),
+            Step::And => combine_and(&mut values),
+            Step::Or => combine_or(&mut values),
         }
     }
-    values.pop().expect("root filter produces one span result")
+    values.pop().expect("root filter produces one result")
 }
 
-/// The span of an integer block column `name` admitted by `filter`, handling bare `UInt32` and
-/// lossless widening casts (`Int64`, `UInt64`, `UInt32`).
-pub(crate) fn block_span(filter: &Expr, name: &str) -> Option<(Span<i128>, Exact)> {
-    admitted(filter, |expr| integer_column(expr, name), integer_literal)
+/// The blocks whose number compares with `value` as `op` says.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "other comparison operators stay with DataFusion evaluation"
+)]
+pub(crate) fn compared_blocks(op: Operator, value: i128) -> Option<BlockSet> {
+    let last = i128::from(u32::MAX);
+    let (low, high) = match op {
+        Operator::Eq | Operator::NotEq => (value, value),
+        Operator::Lt => (0, value.saturating_sub(1)),
+        Operator::LtEq => (0, value),
+        Operator::Gt => (value.saturating_add(1), last),
+        Operator::GtEq => (value, last),
+        _ => return None,
+    };
+    // reason: a bound that fits no block number after the clamp lies beyond every block.
+    let blocks = match (u32::try_from(low.max(0)), u32::try_from(high.min(last))) {
+        (Ok(low), Ok(high)) => BlockSet::from(low..=high),
+        _ => BlockSet::default(),
+    };
+    Some(if op == Operator::NotEq { blocks.complement() } else { blocks })
 }
 
-pub(crate) fn bounded(
-    span: &Span<i128>,
-    blocks: RangeInclusive<u32>,
-    upper: UpperBound,
-) -> RangeInclusive<u32> {
-    let start = i128::from(*blocks.start());
-    let end = i128::from(*blocks.end());
-    let first = match span.low {
-        Bound::Unbounded => start,
-        Bound::Included(value) => value,
-        Bound::Excluded(value) => value.saturating_add(1),
+/// The blocks that one filter over the integer block column `name` admits, for the bare `UInt32`
+/// column and its lossless widening casts. Only what exact literals name is complemented.
+#[expect(clippy::wildcard_enum_match_arm, reason = "other expressions stay with DataFusion")]
+fn block_filter(filter: &Expr, name: &str) -> Option<(BlockSet, Exact)> {
+    let (blocks, exact, negated) = match filter {
+        Expr::Literal(ScalarValue::Boolean(Some(false) | None), _) => {
+            (BlockSet::default(), Exact::Yes, false)
+        }
+        Expr::BinaryExpr(expr) => {
+            let (op, key, other) = match integer_column(&expr.left, name) {
+                Some(key) => (expr.op, key, &expr.right),
+                None => (expr.op.swap()?, integer_column(&expr.right, name)?, &expr.left),
+            };
+            let (value, exact) = integer_literal(other, &key)?;
+            let negated = op == Operator::NotEq;
+            let blocks = compared_blocks(if negated { Operator::Eq } else { op }, value)?;
+            (blocks, exact, negated)
+        }
+        Expr::Between(expr) => {
+            let key = integer_column(&expr.expr, name)?;
+            let (low, low_exact) = integer_literal(&expr.low, &key)?;
+            let (high, high_exact) = integer_literal(&expr.high, &key)?;
+            let blocks = compared_blocks(Operator::GtEq, low)?
+                .intersect(&compared_blocks(Operator::LtEq, high)?);
+            (blocks, low_exact.max(high_exact), expr.negated)
+        }
+        Expr::InList(expr) => {
+            let key = integer_column(&expr.expr, name)?;
+            let mut blocks = BlockSet::default();
+            let mut exact = Exact::Yes;
+            for item in &expr.list {
+                let (value, item_exact) = integer_literal(item, &key)?;
+                exact = exact.max(item_exact);
+                if let Ok(block) = u32::try_from(value) {
+                    blocks.insert_range(block..=block);
+                }
+            }
+            (blocks, exact, expr.negated)
+        }
+        _ => return None,
+    };
+    match (negated, exact) {
+        (false, _) => Some((blocks, exact)),
+        (true, Exact::Yes) => Some((blocks.complement(), exact)),
+        (true, Exact::Hull) => None,
     }
-    .max(start);
-    let ceiling = if upper == UpperBound::Clamp { end } else { i128::from(u32::MAX) };
-    let last = match span.high {
-        Bound::Unbounded => end.max(first),
-        Bound::Included(value) => value,
-        Bound::Excluded(value) => value.saturating_sub(1),
-    }
-    .min(ceiling);
-    if first > last {
-        return RangeInclusive::new(1, 0);
-    }
-    let first = u32::try_from(first).expect("the first bound is clamped to the block range");
-    let last = u32::try_from(last).expect("the last bound is clamped to the block range");
-    first..=last
+}
+
+/// The blocks that `filter` admits by the integer block column `name`.
+pub(crate) fn blocks(filter: &Expr, name: &str) -> Option<(BlockSet, Exact)> {
+    admitted(filter, |filter| block_filter(filter, name))
+}
+
+/// The blocks of `wanted` that all `filters` admit by the integer block column `name`.
+pub(crate) fn narrowed(wanted: BlockSet, filters: &[Expr], name: &str) -> BlockSet {
+    filters
+        .iter()
+        .filter_map(|filter| blocks(filter, name))
+        .fold(wanted, |wanted, (admitted, _)| wanted.intersect(&admitted))
 }
 
 /// Whether explicit upper block bounds above `base.end()` are clamped or preserved for coverage
@@ -312,27 +369,23 @@ pub(crate) enum UpperBound {
     Preserve,
 }
 
-/// Computes the requested block range from pushed-down `filters` over `column`.
+/// The range that holds every block of `base` that `filters` admit by `column`.
 pub(crate) fn block_bounds(
     filters: &[Expr],
     column: &str,
     base: RangeInclusive<u32>,
     upper: UpperBound,
 ) -> RangeInclusive<u32> {
-    let mut combined: Option<Span<i128>> = None;
-    for filter in filters {
-        if matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(false)), _)) {
-            return RangeInclusive::new(1, 0);
-        }
-        if let Some((span, _)) = block_span(filter, column) {
-            combined = Some(match combined {
-                Some(current) => current.intersect(span),
-                None => span,
-            });
-        }
+    if upper == UpperBound::Clamp {
+        return narrowed(BlockSet::from(base), filters, column).hull();
     }
-    let Some(span) = combined else { return base };
-    bounded(&span, base, upper)
+    let hull = narrowed(BlockSet::from(*base.start()..=u32::MAX), filters, column).hull();
+    if *hull.end() < u32::MAX {
+        return hull;
+    }
+    // reason: no filter bounds what reaches the last block number, so the base does, and only a
+    // lower bound above it asks for a block past it.
+    if hull.start() == base.start() { base } else { *hull.start()..=*base.end().max(hull.start()) }
 }
 
 fn equalities(filter: &Expr) -> impl Iterator<Item = &BinaryExpr> {
@@ -389,11 +442,7 @@ pub(crate) fn span<'filter, T: Ord + Clone, F: Fn(&'filter Expr) -> Option<T>>(
     name: &str,
     literal: F,
 ) -> Option<(Span<T>, Exact)> {
-    admitted(
-        filter,
-        |expr| if column(expr, name) { Some(()) } else { None },
-        |expr, ()| Some((literal(expr)?, Exact::Yes)),
-    )
+    admitted(filter, |filter| compared(filter, name, &literal))
 }
 
 fn low_key<T>(bound: &Bound<T>) -> Option<(&T, bool)> {

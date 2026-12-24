@@ -15,6 +15,7 @@ use shukuzo_core::decode::program::bytes;
 use shukuzo_core::memory::Charge;
 use shukuzo_store::code::declared::Execution;
 
+use crate::block::set::BlockSet;
 use crate::boundary::Client;
 use crate::metadata::column;
 use crate::{block, error, table};
@@ -47,8 +48,8 @@ pub(crate) fn fields() -> SchemaRef {
 pub(crate) struct Scan {
     pub client: Arc<Client>,
     pub blocks: RangeInclusive<u32>,
-    pub first: RangeInclusive<u32>,
-    pub last: RangeInclusive<u32>,
+    pub first: BlockSet,
+    pub last: BlockSet,
     pub schema: SchemaRef,
 }
 
@@ -71,7 +72,7 @@ impl Scan {
                 .executed_codes(0..=*scan.blocks.end(), scan.blocks.clone())
                 .map_err(error::remote("runtimes"))?;
             runs.retain(|run| {
-                scan.first.contains(run.blocks.start()) && scan.last.contains(run.blocks.end())
+                scan.first.contains(*run.blocks.start()) && scan.last.contains(*run.blocks.end())
             });
             if let Some(fetch) = fetch {
                 runs.truncate(fetch);

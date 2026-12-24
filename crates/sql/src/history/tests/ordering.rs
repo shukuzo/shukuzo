@@ -15,6 +15,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::Storage;
 
+use crate::block::set::BlockSet;
 use crate::history::{self, tests};
 
 #[tokio::test]
@@ -25,7 +26,10 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
 
     let input = |blocks| history::Input {
         typed: None,
-        read: history::Read::Range { kind: Storage::Changes(entry.clone()), blocks },
+        read: history::Read::Range {
+            kind: Storage::Changes(entry.clone()),
+            blocks: BlockSet::from(blocks),
+        },
     };
     let schema = shukuzo_store::schema::raw("key", "value");
     let block = schema.index_of("block").unwrap();
@@ -127,7 +131,7 @@ async fn selective_joins_prune_the_other_history_scan() {
         let dynamic = plan
             .exists(|node| {
                 let Some(scan) = node.downcast_ref::<history::Scan>() else { return Ok(false) };
-                Ok(scan.dynamic_keys(|name| name == "block")? == Some(1))
+                Ok(scan.pruning.computed_keys(|name| name == "block")? == Some(1))
             })
             .unwrap();
         assert!(dynamic, "{sql}");

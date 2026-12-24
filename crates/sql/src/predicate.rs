@@ -94,7 +94,7 @@ pub(crate) fn describe(
 }
 
 pub(crate) fn ranged(filter: &Expr) -> bool {
-    block::exact_number_filter(filter, "block")
+    matches!(relation::blocks(filter, "block"), Some((_, Exact::Yes)))
         || matches!(
             relation::span(filter, "timestamp", block::time::literal),
             Some((_, Exact::Yes))

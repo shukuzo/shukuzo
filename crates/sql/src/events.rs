@@ -33,6 +33,7 @@ use shukuzo_store::code::declared::{EventRecord, Kind, Outcomes, Resolved, Stora
 use shukuzo_store::import::{Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, schema};
 
+use crate::block::set::BlockSet;
 use crate::boundary::{Client, ReplyBuffer};
 use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
@@ -41,7 +42,7 @@ use crate::session::control::StatementControl;
 use crate::tables::Statement;
 use crate::{block, error, history, session, status, storage, table};
 
-/// Maximum same-run block groups resolved in one batched `AsOf` pair lookup.
+/// Maximum same-run blocks resolved in one batched `AsOf` pair lookup.
 const INDEXED_PAIR_BATCH_LEN: usize = 64;
 /// Maximum stored event-entry writes pulled per `KeyWrites` cursor delivery.
 const KEY_WRITE_BATCH_LEN: usize = 64;
@@ -411,7 +412,7 @@ pub(crate) fn fields(
 }
 
 fn view(statement: &Statement, table: EventsTable, entries: BTreeSet<Entry>) -> Result<ViewTable> {
-    let blocks = table.blocks.clone();
+    let blocks = table.blocks.hull();
     let plan =
         LogicalPlanBuilder::scan("events", datasource::provider_as_source(Arc::new(table)), None)?;
     status::table(statement, plan.build()?, entries, blocks)
@@ -464,7 +465,7 @@ pub(crate) fn ordinary(
         output: None,
         mode: ScanMode::Ordinary,
         schema,
-        blocks,
+        blocks: BlockSet::from(blocks),
     };
     view(statement, table, entries)
 }
@@ -496,7 +497,7 @@ pub(crate) fn indexed(
         output: None,
         mode: ScanMode::Indexed(Arc::new(request)),
         schema,
-        blocks: blocks.clone(),
+        blocks: BlockSet::from(blocks),
     };
     view(statement, table, entries)
 }
@@ -758,7 +759,7 @@ pub(crate) struct EventsTable {
     output: Option<Arc<Selection>>,
     mode: ScanMode,
     schema: SchemaRef,
-    blocks: RangeInclusive<u32>,
+    blocks: BlockSet,
 }
 
 impl fmt::Debug for EventsTable {
@@ -841,7 +842,8 @@ impl TableProvider for EventsTable {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
         let order = crate::order::properties(&projected_schema, &["block", "event"]);
-        let properties = Arc::new(block::time::order(order, &self.input.reader.client, &selected)?);
+        let properties =
+            Arc::new(block::time::order(order, &self.input.reader.client, &selected.hull())?);
         let name = match self.mode {
             ScanMode::Ordinary => calls::Name::parse(filters.iter()),
             ScanMode::Indexed(_) => None,
@@ -880,7 +882,7 @@ pub(crate) struct EventsScan {
     output: Arc<Projection>,
     predicate: Option<Arc<Predicate>>,
     name: Option<calls::Name>,
-    blocks: RangeInclusive<u32>,
+    blocks: BlockSet,
     direction: Direction,
     limit: Option<usize>,
     properties: Arc<PlanProperties>,
@@ -898,7 +900,8 @@ impl DisplayAs for EventsScan {
             ScanMode::Ordinary => "Events",
             ScanMode::Indexed(_) => "IndexedEvents",
         };
-        write!(f, "{kind}: blocks={}..={}", self.blocks.start(), self.blocks.end())
+        let blocks = self.blocks.hull();
+        write!(f, "{kind}: blocks={}..={}", blocks.start(), blocks.end())
     }
 }
 
@@ -984,11 +987,11 @@ fn posted(schema: &SchemaRef) -> bool {
 }
 
 impl EventsScan {
-    pub(crate) fn unfiltered_blocks(&self) -> Option<RangeInclusive<u32>> {
+    pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
         if self.predicate.is_some() || matches!(self.mode, ScanMode::Indexed(_)) {
             return None;
         }
-        Some(self.blocks.clone())
+        Some(&self.blocks)
     }
 
     pub(crate) fn describe(&self) -> Result<String> {
@@ -1035,16 +1038,11 @@ impl EventsScan {
         let batch_rows =
             schema::batch_rows(&self.output.schema).min(table::batch_size(&context).get());
         table::stream(Arc::clone(&self.output.schema), context, move || {
-            let first = history::first(&scan.blocks, scan.direction);
-            let mut prepared = indexed.prepare(scan.blocks.clone(), scan.direction);
-            let active = scan.indexed_run(first, &prepared)?;
-            let cursor = active.cursor(&mut prepared, control.clone())?;
             let mut state = IndexedCursor {
-                prepared,
-                cursor,
+                prepared: indexed.prepare(scan.blocks.clone(), scan.direction),
+                cursor: None,
                 batch_rows,
                 reply: ReplyBuffer::new(Charge::default()),
-                active,
                 compiled: None,
             };
             Ok(core::iter::from_fn(move || {
@@ -1191,6 +1189,8 @@ struct ValueSpan {
     value: Option<Vec<u8>>,
 }
 
+const _: () = assert!(size_of::<ValueSpan>() <= 64, "a value read ahead fits a cache line");
+
 /// One stored value covers the remaining blocks of the span.
 struct PendingRepeat {
     bytes: Vec<u8>,
@@ -1200,6 +1200,8 @@ struct PendingRepeat {
 
 /// Active state for walking one runtime identity `Run` over `span`.
 struct ActiveRun {
+    /// Values read ahead for single blocks, in reading order.
+    values: VecDeque<ValueSpan>,
     span: RangeInclusive<u32>,
     writes: history::KeyWrites,
     write_buffer: VecDeque<history::KeyWrite>,
@@ -1214,7 +1216,7 @@ struct EventsStream {
     scan: EventsScan,
     control: Option<Arc<StatementControl>>,
     batch_rows: NonZeroUsize,
-    remaining: Option<RangeInclusive<u32>>,
+    remaining: BlockSet,
     compiled: Option<Compiled>,
     active_run: Option<ActiveRun>,
     singles: Vec<(u32, Vec<u8>)>,
@@ -1229,7 +1231,7 @@ impl EventsStream {
         control: Option<Arc<StatementControl>>,
         batch_size: NonZeroUsize,
     ) -> Self {
-        let remaining = Some(scan.blocks.clone());
+        let remaining = scan.blocks.clone();
         let row_limit = schema::batch_rows(&scan.output.schema).min(batch_size.get());
         let rows = row_limit.min(scan.limit.unwrap_or(row_limit));
         let batch_rows = NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN);
@@ -1270,10 +1272,10 @@ impl EventsStream {
                 return Ok(Some(batch));
             }
             if self.active_run.is_none() {
-                if self.remaining.is_none() {
+                self.active_run = self.open_run()?;
+                if self.active_run.is_none() {
                     return Ok(None);
                 }
-                self.active_run = Some(self.open_run()?);
                 continue;
             }
             let next = self.next_value_span()?;
@@ -1297,9 +1299,8 @@ impl EventsStream {
 
     fn continues_run(&self) -> bool {
         let current = self.compiled.as_ref().expect("the run is bound");
-        self.remaining.as_ref().is_some_and(|range| {
-            current.run.blocks.contains(&history::first(range, self.scan.direction))
-        })
+        let next = self.remaining.first(self.scan.direction);
+        next.is_some_and(|block| current.run.blocks.contains(&block))
     }
 
     fn singles_ready(&self) -> bool {
@@ -1390,6 +1391,9 @@ impl EventsStream {
         // Bound: each pass consumes one write or reaches the end of this run.
         loop {
             let active = self.active_run.as_mut().expect("the next run is open");
+            if let Some(value) = active.values.pop_front() {
+                return Ok(Some(value));
+            }
             if active.finished {
                 return Ok(None);
             }
@@ -1433,15 +1437,19 @@ impl EventsStream {
         let active = self.active_run.as_mut().expect("the next run is open");
         let Some(end) = active.reverse_end.take() else { return Ok(None) };
         let Some(history::KeyWrite { block, bytes }) = next_write else {
-            return Ok(Some(ValueSpan { span: first..=end, value: self.seed_at(first)? }));
+            return Ok(Some(ValueSpan { span: first..=end, value: self.value_at(first)? }));
         };
         active.reverse_end = Some(block - 1);
         Ok(Some(ValueSpan { span: block..=end, value: bytes }))
     }
 
-    fn open_run(&mut self) -> Result<ActiveRun> {
-        let range = self.remaining.take().expect("the scan has another block");
-        let block = history::first(&range, self.scan.direction);
+    /// Opens the next range of the remaining blocks, or the next single blocks together.
+    fn open_run(&mut self) -> Result<Option<ActiveRun>> {
+        let direction = self.scan.direction;
+        let ahead = if self.scan.limit.is_some() { 1 } else { INDEXED_PAIR_BATCH_LEN };
+        let Some(range) = self.remaining.first_range(direction) else { return Ok(None) };
+        let singles = single(&range);
+        let block = history::first(&range, direction);
         if self.compiled.is_none() {
             let run = self.scan.input.enter(block, error::declared::Rule::Events)?;
             self.compiled = Some(self.scan.compile(run)?);
@@ -1449,15 +1457,16 @@ impl EventsStream {
         let reader = &self.scan.input.reader;
         let current = self.compiled.as_ref().expect("the run is bound");
         let entry = current.run.source();
-        let blocks = crate::preparation::overlap(current.run.blocks.clone(), &range)
-            .expect("the run meets this scan");
-        let (captured, span) = history::Capture::entered(
-            &reader.client,
-            &entry,
-            &blocks,
-            self.scan.direction,
-            "events",
-        )?;
+        let blocks = if singles {
+            self.remaining.read(direction).take(ahead).take_while(single).collect()
+        } else {
+            BlockSet::from(range)
+        };
+        let blocks = blocks.within(&current.run.blocks);
+        let (captured, covered) =
+            history::Capture::entered(&reader.client, &entry, &blocks, direction, "events")?;
+        let blocks = blocks.within(&covered);
+        let span = blocks.hull();
         reader
             .client
             .require_state_range(span.clone())
@@ -1466,47 +1475,74 @@ impl EventsStream {
             .client
             .require(captured.id, BTreeSet::from([entry.clone()]), span.clone())
             .map_err(error::remote("events"))?;
-        self.remaining = history::after(&range, &span, self.scan.direction);
-        let first = *span.start();
-        let last = *span.end();
-        let after_first = if first < last { (first + 1)..=last } else { RangeInclusive::new(1, 0) };
-        let writes = history::key_writes(
-            captured,
-            entry,
-            after_first,
-            self.scan.direction,
-            self.control.clone(),
-        )?;
-        let (forward_active, reverse_end) = match self.scan.direction {
-            Direction::Forward => (Some((first, self.seed_at(first)?)), None),
-            Direction::Reverse => (None, Some(last)),
-        };
-        Ok(ActiveRun {
+        let _ = self.remaining.take(usize::MAX, &span, direction);
+        let (first, last) = (*span.start(), *span.end());
+        let mut values = VecDeque::new();
+        let mut written = RangeInclusive::new(1, 0);
+        let mut forward_active = None;
+        let mut reverse_end = None;
+        if singles {
+            values = self.values(&blocks)?;
+        } else {
+            if first < last {
+                written = first + 1..=last;
+            }
+            match direction {
+                Direction::Forward => forward_active = Some((first, self.value_at(first)?)),
+                Direction::Reverse => reverse_end = Some(last),
+            }
+        }
+        let writes =
+            history::key_writes(captured, entry, written, direction, self.control.clone())?;
+        Ok(Some(ActiveRun {
+            values,
             span,
             writes,
             write_buffer: VecDeque::new(),
             forward_active,
             reverse_end,
             finished: false,
-        })
+        }))
     }
 
-    fn seed_at(&self, block: u32) -> Result<Option<Vec<u8>>> {
-        let current = self.compiled.as_ref().expect("a seed belongs to the current run");
+    fn value_at(&self, block: u32) -> Result<Option<Vec<u8>>> {
+        let value = self.values(&BlockSet::from(block..=block))?.pop_front();
+        Ok(value.and_then(|value| value.value))
+    }
+
+    /// The value in force at each of `blocks`, in reading order.
+    fn values(&self, blocks: &BlockSet) -> Result<VecDeque<ValueSpan>> {
+        let current = self.compiled.as_ref().expect("a value belongs to the current run");
+        let blocks = blocks.numbers(self.scan.direction);
         let mut reply = ReplyBuffer::new(Charge::default());
-        let mut rows = history::as_of_blocks(
+        let rows = history::as_of_blocks(
             &self.scan.input.reader.client,
             &current.run.source(),
-            core::iter::once(block),
+            blocks.clone(),
             Provenance::Applied,
             &mut reply,
             self.control.as_deref(),
         )
-        .map_err(|failure| failure.context(format!("events at block {block}")))?;
-        let Some(Some(row)) = rows.pop() else { return Ok(None) };
-        let value = shukuzo_store::file::storage(row.payload).map_err(at_block(block))?;
-        Ok(value.map(|value| Vec::from(value.bytes)))
+        .map_err(|failure| match blocks.clone().next() {
+            Some(first) => failure.context(format!("events at block {first}")),
+            None => failure,
+        })?;
+        let mut values = VecDeque::with_capacity(rows.len());
+        // reason: `as_of_blocks` returns one slot per submitted block in order.
+        for (block, row) in blocks.zip(rows) {
+            let value = match row {
+                Some(row) => shukuzo_store::file::storage(row.payload).map_err(at_block(block))?,
+                None => None,
+            };
+            let value = value.map(|value| Vec::from(value.bytes));
+            values.push_back(ValueSpan { span: block..=block, value });
+        }
+        Ok(values)
     }
+}
+
+fn single(range: &RangeInclusive<u32>) -> bool {
+    range.start() == range.end()
 }
 
 fn pop_next_write(
@@ -1714,10 +1750,10 @@ impl Programs {
 
 struct IndexedCursor {
     prepared: lookup::Prepared,
-    cursor: Option<lookup::GroupedCursor>,
+    /// The open run's postings and the entry they name events of.
+    cursor: Option<(Entry, lookup::GroupedCursor)>,
     batch_rows: usize,
     reply: ReplyBuffer,
-    active: Run,
     compiled: Option<Compiled>,
 }
 
@@ -1734,10 +1770,11 @@ fn next_indexed_batch(
     };
     // Bound: each pass opens the next run or consumes groups of its finite cursor.
     loop {
-        let Some(cursor) = &mut state.cursor else {
+        let Some((entry, cursor)) = &mut state.cursor else {
             let Some(block) = state.prepared.block()? else { return Ok(None) };
-            state.active = scan.indexed_run(block, &state.prepared)?;
-            state.cursor = state.active.cursor(&mut state.prepared, control.cloned())?;
+            let run = scan.indexed_run(block, &state.prepared)?;
+            let cursor = run.cursor(&mut state.prepared, control.cloned())?;
+            state.cursor = cursor.map(|cursor| (run.source(), cursor));
             continue;
         };
         let Some(first) = cursor.next_block()? else {
@@ -1770,7 +1807,7 @@ fn next_indexed_batch(
         } else {
             stored = history::as_of_blocks(
                 &scan.input.reader.client,
-                &state.active.source(),
+                entry,
                 items.iter().map(|(block, _)| *block),
                 Provenance::Reported,
                 &mut state.reply,

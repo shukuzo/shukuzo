@@ -1,6 +1,5 @@
 //! The streaming relations whose input is fixed when the table is bound.
 use core::fmt;
-use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
@@ -19,6 +18,7 @@ use datafusion::physical_plan::{
 };
 use shukuzo_store::import::Direction;
 
+use crate::block::set::BlockSet;
 use crate::relation::Fixed;
 use crate::session::execution;
 use crate::{index, order, runtime};
@@ -33,14 +33,14 @@ pub(crate) enum Source {
 #[derive(Debug, Clone)]
 pub(crate) struct Reader {
     source: Source,
-    blocks: RangeInclusive<u32>,
+    blocks: BlockSet,
     properties: Arc<PlanProperties>,
     fetch: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
 }
 
 impl Reader {
-    pub(crate) fn new(source: Source, blocks: RangeInclusive<u32>, fetch: Option<usize>) -> Self {
+    pub(crate) fn new(source: Source, blocks: BlockSet, fetch: Option<usize>) -> Self {
         let properties = match &source {
             Source::Metadata(input) => order::properties(input.schema(), &[]),
             Source::Keys { input, direction: _ } => order::properties(input.schema(), &["block"]),
@@ -55,7 +55,7 @@ impl Reader {
         }
     }
 
-    pub(crate) fn keys(input: index::Relation, blocks: RangeInclusive<u32>) -> Self {
+    pub(crate) fn keys(input: index::Relation, blocks: BlockSet) -> Self {
         Self::new(Source::Keys { input, direction: Direction::Forward }, blocks, None)
     }
 
@@ -101,7 +101,7 @@ impl TableProvider for Reader {
         let Source::Keys { input, direction: _ } = &self.source else {
             unreachable!("only keys is bound through the reader as a provider")
         };
-        let blocks = crate::block::bounded(self.blocks.clone(), filters);
+        let blocks = crate::relation::narrowed(self.blocks.clone(), filters, "block");
         let input = input.project(state, projection, filters)?;
         if blocks.is_empty() {
             return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::clone(
