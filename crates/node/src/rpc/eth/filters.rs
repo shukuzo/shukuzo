@@ -239,6 +239,8 @@ fn encode<S: serde::Serialize>(ext: &Extensions, result: &S) -> Result<Box<RawVa
     Ok(raw)
 }
 
+const LOST_PENDING: &str = "pending transaction filter lost readiness events";
+
 async fn pending(
     calls: &RuntimeCalls,
     ext: &Extensions,
@@ -249,33 +251,35 @@ async fn pending(
     maximum: usize,
 ) -> Result<Box<RawValue>, RpcError> {
     if *lost {
-        return Err(RpcError::from(EthError::Internal(
-            "pending transaction filter lost readiness events",
-        )));
+        return Err(RpcError::from(EthError::Internal(LOST_PENDING)));
     }
     if waiting.is_empty() {
         let count = events.len();
         if count > logs::MAX_LOGS {
             *lost = true;
-            return Err(RpcError::from(EthError::Internal(
-                "pending transaction filter lost readiness events",
-            )));
+            return Err(RpcError::from(EthError::Internal(LOST_PENDING)));
         }
         charge.reserve(waiting, count)?;
-        for _ in 0..count {
-            match events.try_recv() {
-                Ok(item) => waiting.push(item),
+        // Probe once even when empty so a closed broadcast sender is observed.
+        for _ in 0..count.max(1) {
+            let item = match events.try_recv() {
+                Ok(item) => item,
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(
                     broadcast::error::TryRecvError::Lagged(_)
                     | broadcast::error::TryRecvError::Closed,
                 ) => {
                     *lost = true;
-                    return Err(RpcError::from(EthError::Internal(
-                        "pending transaction filter lost readiness events",
-                    )));
+                    return Err(RpcError::from(EthError::Internal(LOST_PENDING)));
                 }
+            };
+            if waiting.len() == waiting.capacity()
+                && let Err(error) = charge.reserve(waiting, 1)
+            {
+                *lost = true;
+                return Err(RpcError::from(error));
             }
+            waiting.push(item);
         }
     }
     let mut hashes = Vec::new();
@@ -353,4 +357,34 @@ async fn log_changes(
     *previous = Some(upper);
     *delivered = next_floor;
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_closed_pending_filter_reports_lost_readiness_events() {
+        let node = crate::rpc::eth::tests::native(false);
+        let calls = node.calls();
+        let mut ext = Extensions::new();
+        let _ = ext.insert(crate::rpc::answer::ResponseLimit::new(1 << 20, 0));
+        let (tx, mut rx) = broadcast::channel(4);
+        drop(tx);
+        let mut waiting = Vec::new();
+        let mut lost = false;
+        let budget = Arc::new(Budget::try_new(1 << 20).unwrap());
+        let mut charge = budget.charge(0).unwrap();
+
+        for _ in 0..2 {
+            let error =
+                pending(&calls, &ext, &mut rx, &mut waiting, &mut lost, &mut charge, 1 << 20)
+                    .await
+                    .unwrap_err();
+            let object = ErrorObjectOwned::from(error);
+            assert_eq!(object.code(), -32603);
+            assert_eq!(object.message(), LOST_PENDING);
+            assert!(lost);
+        }
+    }
 }
