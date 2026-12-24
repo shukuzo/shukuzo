@@ -9,13 +9,12 @@ use serde_json::{Map, Value, json};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 
-use crate::rpc::concurrency::{Connection, Permits};
 use crate::rpc::eth::runtime::Execution;
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::transaction::Status;
 use crate::rpc::eth::{EthError, fee, stored};
 use crate::rpc::remote::services::PoolInventory;
-use crate::rpc::{RpcError, RuntimeCalls, memo};
+use crate::rpc::{RpcError, RuntimeCalls, concurrency};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(from = "bool")]
@@ -74,10 +73,12 @@ pub(crate) async fn speculative(
     extensions: &Extensions,
     detail: Transactions,
 ) -> Result<Option<Value>, RpcError> {
-    let permits = match extensions.get::<Permits>() {
-        Some(permits) => Arc::clone(permits),
-        None => Connection::of(extensions).acquire().await,
-    };
+    let permits = concurrency::admit_runtime(
+        extensions,
+        &simulation.serving,
+        simulation.calls.memo.runtime_slots(),
+    )
+    .await;
     let calls = simulation.calls.clone();
     let pool = Arc::clone(&simulation.pool);
     crate::blocking::run(move || {
@@ -87,7 +88,7 @@ pub(crate) async fn speculative(
         pending_at(&calls, &best, inventory.as_ref(), detail)
     })
     .await
-    .map_err(|cause| RpcError::Call(memo::Failure::Join(Arc::new(cause))))?
+    .map_err(RpcError::Task)?
 }
 
 const PENDING_BLOCK: &str = "EthereumRuntimeRPCApi_pending_block";

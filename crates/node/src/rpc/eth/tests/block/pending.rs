@@ -225,3 +225,23 @@ async fn block_passes_all_ready_extrinsics_before_the_futures() {
     let pending = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(pending["number"], "0xb");
 }
+
+#[tokio::test]
+async fn block_waits_for_a_runtime_slot_without_holding_a_serving_permit() {
+    let vector = recorded();
+    let (node, rpc) = load(&vector).await;
+    let slots = node.memo.runtime_slots().available_permits();
+    let held = std::sync::Arc::clone(node.memo.runtime_slots())
+        .acquire_many_owned(u32::try_from(slots).unwrap())
+        .await
+        .unwrap();
+    let mut call = Box::pin(tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])));
+    let _ =
+        tokio::time::timeout(core::time::Duration::from_millis(50), &mut call).await.unwrap_err();
+    assert_eq!(node.pool.available_permits(), 1);
+    drop(held);
+    let answer = call.await;
+    assert_eq!(answer["hash"], Value::Null);
+    assert_eq!(node.pool.available_permits(), 1);
+    assert_eq!(node.memo.runtime_slots().available_permits(), slots);
+}
