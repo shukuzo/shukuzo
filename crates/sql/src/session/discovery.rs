@@ -19,6 +19,7 @@ use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use futures::TryStreamExt as _;
 
 use crate::call;
+use crate::session::arithmetic;
 
 const TABLE_COLUMNS: &[&str] = &["table_catalog", "table_schema", "table_name"];
 const ROUTINE_COLUMNS: &[&str] = &["specific_name", "routine_name"];
@@ -199,13 +200,16 @@ impl PartitionStream for RoutinesStream {
             for name in kept {
                 let _ = scalar.insert(String::from(name.as_ref()), listing.describe(&name)?);
             }
+            let mut aggregate = ctx.aggregate_functions().clone();
+            let sum = arithmetic::sum();
+            let _ = aggregate.insert(String::from(sum.name()), sum);
             let scoped = Arc::new(TaskContext::new(
                 ctx.task_id(),
                 ctx.session_id(),
                 ctx.session_config().clone(),
                 scalar,
                 ctx.higher_order_functions().clone(),
-                ctx.aggregate_functions().clone(),
+                aggregate,
                 ctx.window_functions().clone(),
                 ctx.runtime_env(),
             ));

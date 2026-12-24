@@ -134,11 +134,15 @@ async fn the_catalogue_describes_the_functions_it_binds() {
                  WHERE specific_name = 'ss58' AND parameter_mode = 'OUT') AS results, \
                 (SELECT count(*) FROM information_schema.parameters \
                  WHERE specific_name = 'sum' AND parameter_mode = 'IN' AND rid = 0) AS taken, \
+                (SELECT data_type FROM information_schema.parameters o \
+                 WHERE o.specific_name = 'sum' AND o.parameter_mode = 'OUT' AND o.rid = \
+                       (SELECT rid FROM information_schema.parameters \
+                        WHERE specific_name = 'sum' AND data_type = 'Int64')) AS summed, \
                 (SELECT count(DISTINCT description) FROM information_schema.routines r \
                  WHERE r.routine_name = 'count') AS texts",
     )
     .await;
-    assert_eq!(engine, [["true", "1", "1"]]);
+    assert_eq!(engine, [["true", "1", "Decimal(38, 0)", "1"]]);
 }
 
 #[tokio::test]

@@ -163,6 +163,27 @@ async fn integer_sums_use_exact_decimals() {
 }
 
 #[tokio::test]
+async fn a_distinct_count_of_text_stands_beside_a_row_count() {
+    let (_directory, store, _, _document) = tests::store(1, None);
+    let session = tests::session(&store).await;
+    let sql = "SELECT count(DISTINCT x), count(*), sum(1) FROM (VALUES ('a'), ('b'), ('a')) v(x)";
+    let batch = session.execute(sql, Vec::new()).await.unwrap();
+    let values: Vec<_> = batch
+        .columns()
+        .iter()
+        .map(|column| ScalarValue::try_from_array(column, 0).unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ScalarValue::Int64(Some(2)),
+            ScalarValue::Int64(Some(3)),
+            ScalarValue::Decimal128(Some(3), 38, 0),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn sql_rejects_ambiguous_struct_member_names() {
     let (_directory, store, _, _document) = tests::store(1, None);
     let session = tests::session(&store).await;

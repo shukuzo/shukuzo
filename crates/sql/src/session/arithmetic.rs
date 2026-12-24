@@ -9,16 +9,20 @@ use datafusion::common::types::NativeType;
 use datafusion::common::{
     self, Column, DFSchema, DataFusionError, ExprSchema, Result, ScalarValue, SchemaError,
 };
+use datafusion::functions_aggregate;
 use datafusion::logical_expr::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::planner::{
+    ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawWindowExpr,
+};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Coercion, ColumnarValue, Documentation, Expr,
     ExprSchemable as _, GroupsAccumulator, Operator, ReversedUDAF, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, StatisticsArgs, TypeSignature, TypeSignatureClass, Volatility,
+    WindowFunctionDefinition,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 
@@ -239,10 +243,36 @@ pub(crate) fn operand_type(expression: &Expr, schema: &DFSchema) -> Result<DataT
 /// (`select_div_scale`: 16 significant digits for a quotient of weight zero, never fewer than either
 /// operand's scale). Arrow types `l / r` with scale `s1 + 4` (`arrow-arith` `numeric.rs:924-931`),
 /// which keeps 4 of the 9 decimals of `free / 1e9`.
+/// Binds `sum` to [`sum`].
 #[derive(Debug)]
-pub(crate) struct Quotient;
+pub(crate) struct Planner(Arc<AggregateUDF>);
 
-impl ExprPlanner for Quotient {
+impl Default for Planner {
+    fn default() -> Self {
+        Self(sum())
+    }
+}
+
+impl ExprPlanner for Planner {
+    fn plan_aggregate(
+        &self,
+        mut expr: RawAggregateExpr,
+    ) -> Result<PlannerResult<RawAggregateExpr>> {
+        if expr.func.name() == self.0.name() {
+            expr.func = Arc::clone(&self.0);
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+
+    fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
+        if let WindowFunctionDefinition::AggregateUDF(func) = &mut expr.func_def
+            && func.name() == self.0.name()
+        {
+            *func = Arc::clone(&self.0);
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+
     fn plan_binary_op(
         &self,
         expr: RawBinaryExpr,
@@ -462,8 +492,15 @@ pub(crate) fn check_constant(expr: &Expr) -> Result<TreeNodeRecursion> {
     Ok(TreeNodeRecursion::Continue)
 }
 
+/// The exact sum a statement binds. The registry keeps the engine's, which its optimizer puts over
+/// partial counts after coercion.
+pub(crate) fn sum() -> Arc<AggregateUDF> {
+    let engine = functions_aggregate::sum::sum_udaf();
+    Arc::new(AggregateUDF::new_from_impl(IntegerSum::new(engine)))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct IntegerSum {
+struct IntegerSum {
     engine: Arc<AggregateUDF>,
     signature: Signature,
 }
@@ -472,7 +509,7 @@ const SUM_INTEGER_PRECISION: u8 = 28;
 const SUM_RESULT_PRECISION: u8 = 38;
 
 impl IntegerSum {
-    pub(crate) fn new(engine: Arc<AggregateUDF>) -> Self {
+    fn new(engine: Arc<AggregateUDF>) -> Self {
         let mut signature = engine.signature().clone();
         let TypeSignature::OneOf(types) = &mut signature.type_signature else {
             unreachable!("the native sum signature has alternatives for its numeric types");

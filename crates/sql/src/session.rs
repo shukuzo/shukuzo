@@ -14,8 +14,8 @@ use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SessionState, SessionStateDefaults};
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::planner::ExprPlanner;
-use datafusion::logical_expr::{AggregateUDF, LogicalPlan};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -144,10 +144,6 @@ pub(crate) fn template(
     config.options_mut().sql_parser.map_string_types_to_utf8view = false;
     config.options_mut().sql_parser.parse_float_as_decimal = true;
     config.options_mut().sql_parser.enable_ident_normalization = false;
-    let mut aggregates = SessionStateDefaults::default_aggregate_functions();
-    if let Some(sum) = aggregates.iter_mut().find(|function| function.name() == "sum") {
-        *sum = Arc::new(AggregateUDF::new_from_impl(arithmetic::IntegerSum::new(Arc::clone(sum))));
-    }
     let format = ss58::format(ss58_format);
     let mut scalars = SessionStateDefaults::default_scalar_functions();
     scalars.push(Arc::new(ss58::encode(format)));
@@ -157,7 +153,7 @@ pub(crate) fn template(
     let mut existing_planners = SessionStateDefaults::default_expr_planners();
     let mut planners = Vec::with_capacity(existing_planners.len() + 3);
     planners.push(first);
-    planners.push(Arc::new(arithmetic::Quotient));
+    planners.push(Arc::new(arithmetic::Planner::default()));
     planners.push(Arc::new(crate::call::Planner));
     planners.append(&mut existing_planners);
     let state = SessionStateBuilder::new()
@@ -173,7 +169,7 @@ pub(crate) fn template(
         ))
     }));
     let mut state = state
-        .with_aggregate_functions(aggregates)
+        .with_aggregate_functions(SessionStateDefaults::default_aggregate_functions())
         .with_window_functions(SessionStateDefaults::default_window_functions())
         .with_table_function_list(table_functions)
         .with_optimizer_rule(Arc::new(history::ValuePaths));
