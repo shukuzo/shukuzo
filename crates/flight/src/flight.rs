@@ -408,17 +408,8 @@ fn run_single_blocking(
     let head = lease.head().1;
     let answer = Answers::send(lease.worker(), task, reply).and_then(|mut answers| answers.read());
     match answer {
-        Ok(Some(AnswerFrame::End(Terminal::Refusal { code, message }))) => {
-            if let Err(error) = lease.finish() {
-                return Err(boundary_error_status(error));
-            }
-            Err(Status::new(Code::from_i32(code), message))
-        }
         Ok(Some(AnswerFrame::End(terminal))) => {
-            if let Err(error) = lease.finish() {
-                return Err(boundary_error_status(error));
-            }
-            Ok((terminal, head))
+            finish_answered(lease, terminal).map(|answered| (answered, head))
         }
         Ok(Some(AnswerFrame::FlightData(_))) => {
             cancel_lease(lease);
@@ -427,6 +418,17 @@ fn run_single_blocking(
         Ok(None) => Err(finish_after_eof_status(lease, stack_bytes, metrics)),
         Err(error) => Err(finish_or_cancel_status(lease, error, stack_bytes, metrics)),
     }
+}
+
+/// Ends the lease of a worker that answered `terminal`. When the pool refused it memory, that is
+/// why the statement failed, whatever the worker made of the failed mapping.
+fn finish_answered(lease: FlightLease, terminal: Terminal) -> Result<Terminal, Status> {
+    let ending = lease.finish().map_err(boundary_error_status)?;
+    let Terminal::Refusal { code, message } = terminal else { return Ok(terminal) };
+    Err(match ending.refusal.as_ref().map(wire_refusal) {
+        Some(refusal) => flight::exhausted_status(Some(&refusal)),
+        None => Status::new(Code::from_i32(code), message),
+    })
 }
 
 fn finish_after_eof_status(
@@ -532,12 +534,12 @@ fn run_stream_blocking(
         }
     };
     match stream_worker_frames(lease.worker(), task, reply, tx, ready) {
-        StreamOutcome::Done(terminal) => match lease.finish() {
-            Ok(_) => {
+        StreamOutcome::Done(terminal) => match finish_answered(lease, terminal) {
+            Ok(answered) => {
                 // reason: the receiver may have dropped right as the final frame arrived.
-                tx.blocking_send(StreamEvent::End(terminal)).unwrap_or(());
+                tx.blocking_send(StreamEvent::End(answered)).unwrap_or(());
             }
-            Err(error) => send_stream_failure(tx, boundary_error_status(error)),
+            Err(status) => send_stream_failure(tx, status),
         },
         StreamOutcome::Cancelled => cancel_lease(lease),
         StreamOutcome::Eof => {
@@ -582,9 +584,6 @@ impl RemoteStream {
             }
             Some(StreamEvent::End(Terminal::Cost { blocks, bytes, peak })) => {
                 flight::trailers_status(blocks, bytes, peak)
-            }
-            Some(StreamEvent::End(Terminal::Refusal { code, message })) => {
-                Status::new(Code::from_i32(code), message)
             }
             Some(StreamEvent::End(_)) => Status::internal("unexpected terminal frame on DoGet"),
             Some(StreamEvent::Failed(status)) => status,
@@ -1570,8 +1569,10 @@ mod tests {
         PendingFlightHandle,
     };
     use shukuzo_node::sockets::{self, Sockets};
-    use shukuzo_sql::boundary::{AnswerFrame, Failure, FlightFrame, Task, Terminal};
-    use shukuzo_sql::flight::{self, BlockTarget, Budget, H256, Memory, Metrics, Server};
+    use shukuzo_sql::boundary::{AnswerFrame, Failure, FlightFrame, QueryPayload, Task, Terminal};
+    use shukuzo_sql::flight::{
+        self, BlockTarget, Budget, H256, Memory, Metrics, Server, StatementBackend as _,
+    };
     use shukuzo_store::frame::{self, Frames};
     use shukuzo_test_utils::allocations::{self, Counting, Hooked, Hooks};
     use substrate_prometheus_endpoint::Registry;
@@ -1995,6 +1996,61 @@ mod tests {
         drop(calls);
         assert_eq!(budget.remaining(), budget.limit());
         drop(flight_servers);
+    }
+
+    /// A worker that outlives a refused mapping words it itself, and only the pool knows why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_mapping_reaches_the_client_with_the_figures_of_the_pool() {
+        let (boundary, _fast, _control, mut flight_servers) = boundary_with_flight_slots(1);
+        let node = Arc::new(flight_servers.remove(0));
+        let serving = thread::spawn(move || {
+            let mut frames = Frames::new(Arc::clone(&node), |sock| sock);
+            let refusal = WireRefusal { held: 200, needed: 100, free: 50, budget: 1000 };
+            for refusal in [None, None, Some(refusal), Some(refusal)] {
+                let _ = boundary::read_request(&node, &mut Default::default()).unwrap().unwrap();
+                let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+                let head = FlightExecReply { head: (1, H256::repeat_byte(1)) };
+                boundary::reply_flight_open(&mut frames, Ok((&head, worker_serving.as_fd())))
+                    .unwrap();
+                let worker = Arc::new(worker_node);
+                let _ = frame::read_request::<Task>(
+                    &worker,
+                    shukuzo_sql::boundary::MAX_REQUEST_BYTES,
+                    &mut Default::default(),
+                )
+                .unwrap();
+                let answer = AnswerFrame::End(Terminal::Refusal {
+                    code: Code::Internal.into(),
+                    message: String::from("cannot create module"),
+                });
+                Frames::new(worker, |sock| sock)
+                    .reply::<AnswerFrame, Failure>(Ok(&answer))
+                    .unwrap();
+                let ending = FlightEnding { exit: FlightExit::Exited(0), refusal };
+                boundary::reply_flight_ending(&mut frames, &ending).unwrap();
+            }
+        });
+        let blocking = tokio::runtime::Handle::current();
+        let backend =
+            crate::flight::BoundaryBackend::new(boundary, 1, flight::STACK_BYTES, blocking);
+        let query = || QueryPayload::Sql { sql: String::from("SELECT 1"), parameters: Vec::new() };
+        for (code, message) in [
+            (Code::Internal, "cannot create module"),
+            (
+                Code::ResourceExhausted,
+                "query memory exhausted: the statement holds 200 bytes and needs 100 more; \
+                 50 of the 1000-byte budget are free",
+            ),
+        ] {
+            let reply = || Arc::new(Memory::default());
+            let task = Task::Describe { query: query() };
+            let single = backend.run_single_with_head(None, task, reply(), None).await;
+            let mut stream = backend.execute(None, query(), reply(), None, (None, None));
+            for status in [single.unwrap_err(), stream.next().await.unwrap().unwrap_err()] {
+                assert_eq!((status.code(), status.message()), (code, message));
+            }
+        }
+        serving.join().unwrap();
     }
 
     #[tokio::test(start_paused = true)]

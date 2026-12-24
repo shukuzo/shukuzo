@@ -405,6 +405,11 @@ pub fn preempted_status(refusal: Option<&Refusal>) -> Status {
     memory_status("query preempted for serving memory", "serving needs", refusal)
 }
 
+/// Formats a refusal of query memory with its four-figure ledger.
+pub fn exhausted_status(refusal: Option<&Refusal>) -> Status {
+    memory_status("query memory exhausted", "needs", refusal)
+}
+
 /// Maps a worker POSIX exit code and optional refusal ledger to its Flight gRPC status.
 pub fn exited_status(
     code: i32,
@@ -413,7 +418,7 @@ pub fn exited_status(
     metrics: Option<&Metrics>,
 ) -> Status {
     if code == shukuzo_allocator::EXIT_ALLOCATION {
-        return memory_status("query memory exhausted", "needs", refusal);
+        return exhausted_status(refusal);
     }
     if code == shukuzo_workers::zygote::EXIT_STACK {
         if let Some(metrics) = metrics {
