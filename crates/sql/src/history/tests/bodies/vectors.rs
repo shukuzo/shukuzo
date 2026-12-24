@@ -26,7 +26,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         panic!("kept V16 metadata")
     };
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
-    for number in [8_870_129, 8_870_204, 8_874_603] {
+    let blocks = [8_870_129, 8_870_204, 8_874_603].map(|number| {
         let bytes = vectors::protected(format!("shapes/finney/{number}.json"));
         let vector: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let events =
@@ -37,85 +37,82 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             .iter()
             .map(|encoded| hex::decode(encoded.as_str().unwrap().trim_start_matches("0x")).unwrap())
             .collect();
-        let before = BTreeMap::from([
+        (number, events, body)
+    });
+    let state = |events: &[u8]| {
+        BTreeMap::from([
             (well_known_keys::CODE.to_vec(), blob.clone()),
-            (key.clone(), vec![0]),
-        ]);
-        let state = BTreeMap::from([
-            (well_known_keys::CODE.to_vec(), blob.clone()),
-            (key.clone(), events.clone()),
-        ]);
-        let (_directory, store, _, _document) = tests::closed(
-            vec![before.clone(), state, before],
-            [
-                Vec::new(),
-                body.iter()
-                    .map(|bytes| OpaqueExtrinsic::decode_all(&mut bytes.as_slice()).unwrap())
-                    .collect(),
-                Vec::new(),
-            ],
-            Some(42),
-            &[],
-        );
-        let mut session = tests::session(&store, 64 << 20).await;
-        let context = tests::context(&session);
-        let view = store.read_view();
-        let mut charge = Charge::default();
-        let (state_at, _) = shukuzo_store::code::state(4094);
-        let event_def = match view
-            .declarations(Kind::Storage, "System", "Events", state_at, &mut charge)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .1
-        {
-            Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
-            other => panic!("unexpected System.Events declaration: {other:?}"),
-        };
-        let Definition::Storage { entry: event_storage, prefix: _ } = event_def.as_ref() else {
-            panic!("storage definition")
-        };
-        let (_, event_outers) = view
-            .outers_at(
-                state_at,
-                &[&event_storage.root.value],
-                &event_storage.definitions,
-                &mut charge,
-            )
-            .unwrap();
-        let event_decl = Declaration::bound(
-            "value",
-            &shukuzo_core::decode::program::declared::Binding {
-                tree: &event_storage.root.value,
-                definitions: &event_storage.definitions,
-                outer: event_outers.each_ref().map(Option::as_ref),
-            },
-            &mut charge,
-        )
+            (key.clone(), events.to_vec()),
+        ])
+    };
+    let mut states = vec![state(&[0])];
+    states.extend(blocks.iter().map(|(_, events, _)| state(events)));
+    let extrinsics = |body: &[Vec<u8>]| {
+        body.iter().map(|bytes| OpaqueExtrinsic::decode_all(&mut &bytes[..]).unwrap()).collect()
+    };
+    let [first, second, third] = blocks.each_ref().map(|(_, _, body)| extrinsics(body));
+    let (_directory, store, _, _document) = tests::bootstrapped(
+        blob.clone(),
+        states,
+        [Vec::new(), first, second, third],
+        &tests::Setup { format: Some(42), snapshots: &[], close: true },
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let context = tests::context(&session);
+    let view = store.read_view();
+    let mut charge = Charge::default();
+    let (state_at, _) = shukuzo_store::code::state(4094);
+    let event_def = match view
+        .declarations(Kind::Storage, "System", "Events", state_at, &mut charge)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
+    {
+        Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
+        other => panic!("unexpected System.Events declaration: {other:?}"),
+    };
+    let Definition::Storage { entry: event_storage, prefix: _ } = event_def.as_ref() else {
+        panic!("storage definition")
+    };
+    let (_, event_outers) = view
+        .outers_at(state_at, &[&event_storage.root.value], &event_storage.definitions, &mut charge)
         .unwrap();
-        let ext_def = match view
-            .declarations(Kind::Extension, "", "", state_at, &mut charge)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .1
-        {
-            Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
-            other => panic!("unexpected Extension declaration: {other:?}"),
-        };
+    let event_decl = Declaration::bound(
+        "value",
+        &shukuzo_core::decode::program::declared::Binding {
+            tree: &event_storage.root.value,
+            definitions: &event_storage.definitions,
+            outer: event_outers.each_ref().map(Option::as_ref),
+        },
+        &mut charge,
+    )
+    .unwrap();
+    let ext_def = match view
+        .declarations(Kind::Extension, "", "", state_at, &mut charge)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
+    {
+        Held::Typed { declared: Some((definition, _)), retained: _ } => definition,
+        other => panic!("unexpected Extension declaration: {other:?}"),
+    };
 
-        let events_key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
-        let records = Entry::Main(Entry::of(&events_key).into_owned());
-        let (_, source) = tests::table(
-            &tests::statement(&session),
-            records.clone(),
-            4094..=4095,
-            tests::fields(&session, records, 4094..=4095),
-        )
-        .unwrap();
-        let _ = context.register_table("records", Arc::new(source)).unwrap();
+    let events_key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
+    let records = Entry::Main(Entry::of(&events_key).into_owned());
+    let (_, source) = tests::table(
+        &tests::statement(&session),
+        records.clone(),
+        4094..=4096,
+        tests::fields(&session, records, 4094..=4096),
+    )
+    .unwrap();
+    let _ = context.register_table("records", Arc::new(source)).unwrap();
+    let ss58 = shukuzo_core::ss58::Format::bind(42);
+    for (block, (number, events, body)) in (4094..).zip(&blocks) {
         let batches = context
-            .sql("SELECT block, value FROM records WHERE block = 4094")
+            .sql(&format!("SELECT block, value FROM records WHERE block = {block}"))
             .await
             .unwrap()
             .collect()
@@ -123,24 +120,33 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             .unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), 4094);
-        let ss58 = shukuzo_core::ss58::Format::bind(42);
+        assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), block);
         let encoded_events = event_decl
             .native()
             .native_literal(batches[0].column(1).as_ref(), 0, ss58, &mut charge)
             .unwrap()
             .unwrap();
-        assert_eq!(encoded_events, events, "{number} event vector");
+        assert_eq!(&encoded_events, events, "{number} event vector");
 
         let items = tests::rows(
             &mut session,
-            "SELECT x.*, c.pallet, c.name FROM extrinsics x \
-             JOIN calls c USING (block, extrinsic) \
-             WHERE x.block = 4094 AND c.block = 4094 AND c.call = 0 ORDER BY x.extrinsic",
+            &format!(
+                "SELECT x.*, c.pallet, c.name FROM extrinsics x \
+                 JOIN calls c USING (block, extrinsic) \
+                 WHERE x.block = {block} AND c.block = {block} AND c.call = 0 ORDER BY x.extrinsic"
+            ),
         )
         .await;
         assert_eq!(items.num_rows(), body.len(), "{number} body");
-        check_extrinsics((&view, state_at), &ext_def, &items, &body, native, ss58, &mut charge);
+        check_extrinsics(
+            (&view, state_at),
+            &ext_def,
+            &items,
+            (block, body),
+            native,
+            ss58,
+            &mut charge,
+        );
     }
 }
 
@@ -148,7 +154,7 @@ fn check_extrinsics(
     (view, state_at): (&shukuzo_store::ReadView, u32),
     definition: &Definition,
     batch: &arrow::array::RecordBatch,
-    body: &[Vec<u8>],
+    (block, body): (u32, &[Vec<u8>]),
     native: &frame_metadata::v16::RuntimeMetadataV16,
     ss58: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
@@ -202,7 +208,7 @@ fn check_extrinsics(
         .unwrap();
         assert_eq!(
             batch.column_by_name("block").unwrap().as_primitive::<UInt32Type>().value(row),
-            4094
+            block
         );
         assert_eq!(
             batch.column_by_name("extrinsic").unwrap().as_primitive::<UInt32Type>().value(row),

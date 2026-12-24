@@ -239,21 +239,28 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
 }
 
 #[tokio::test]
-async fn newest_calls_read_only_entered_runs() {
+async fn calls_read_each_entered_run_once() {
     let (directory, store, document) = store(Fixture::Upgrades);
     let mut session = tests::session(&store, 64 << 20).await;
     let reads = crate::probe::tests::Watch::bodies(&store);
-    let sql = format!(
-        "SELECT block FROM calls WHERE block BETWEEN {FIRST} AND {} ORDER BY block DESC LIMIT 5",
+    let ascending = format!(
+        "SELECT block FROM calls WHERE block BETWEEN {FIRST} AND {} ORDER BY block",
         FIRST + BLOCKS - 1
     );
-    let _ =
-        session.prepare(&sql.replace("SELECT block", "SELECT *"), Vec::new(), false).await.unwrap();
+    let sql = format!("{ascending} DESC LIMIT 5");
+    for sql in [&ascending, &sql] {
+        let every = sql.replace("SELECT block", "SELECT *");
+        let _ = session.prepare(&every, Vec::new(), false).await.unwrap();
+    }
     assert_eq!(reads.passes(), 0);
+    let rows = tests::rows(&mut session, &ascending).await;
+    let blocks = rows.column(0).as_primitive::<UInt32Type>();
+    assert!(blocks.values().iter().copied().eq(FIRST..FIRST + BLOCKS));
+    assert_eq!(reads.passes(), BLOCKS as usize);
     let rows = tests::rows(&mut session, &sql).await;
     let blocks = rows.column(0).as_primitive::<UInt32Type>();
     assert!(blocks.values().iter().copied().eq((FIRST..FIRST + BLOCKS).rev().take(5)));
-    assert_eq!(reads.passes(), 5);
+    assert_eq!(reads.passes(), BLOCKS as usize + 5);
 
     drop((reads, session, store));
     crate::boundary::tests::drain();
@@ -271,22 +278,4 @@ async fn newest_calls_read_only_entered_runs() {
     assert!(explain.num_rows() > 0);
     let error = tests::first_error(&session, &lookup).await;
     assert!(shukuzo_core::error::report(&error).contains("database lacks a record"), "{error}");
-}
-
-#[tokio::test]
-async fn forward_calls_read_each_run_once() {
-    let (_directory, store, _) = store(Fixture::Upgrades);
-    let mut session = tests::session(&store, 64 << 20).await;
-    let reads = crate::probe::tests::Watch::bodies(&store);
-    let sql = format!(
-        "SELECT block FROM calls WHERE block BETWEEN {FIRST} AND {} ORDER BY block",
-        FIRST + BLOCKS - 1
-    );
-    let _ =
-        session.prepare(&sql.replace("SELECT block", "SELECT *"), Vec::new(), false).await.unwrap();
-    assert_eq!(reads.passes(), 0);
-    let rows = tests::rows(&mut session, &sql).await;
-    let blocks = rows.column(0).as_primitive::<UInt32Type>();
-    assert!(blocks.values().iter().copied().eq(FIRST..FIRST + BLOCKS));
-    assert_eq!(reads.passes(), BLOCKS as usize);
 }

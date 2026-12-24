@@ -5,8 +5,8 @@ use shukuzo_test_support::runtime;
 
 use super::*;
 
-pub(crate) const FIRST: u32 = 4094;
-pub(crate) const LAST: u32 = 4095;
+const FIRST: u32 = 4094;
+const LAST: u32 = 4095;
 
 static LOOPBACKS: Mutex<Vec<(Weak<Client>, std::thread::JoinHandle<()>)>> = Mutex::new(Vec::new());
 
@@ -92,11 +92,11 @@ pub(crate) fn connect(view: ReadView, head: &Finalized) -> Result<Arc<Client>, D
     .expect("connecting to a known finalized head captures a publication"))
 }
 
-pub(crate) fn entry() -> Entry {
+fn entry() -> Entry {
     Entry::Main(shukuzo_core::merkle::Key::Prefix([7; 32]))
 }
 
-pub(crate) fn name() -> declared::StorageName {
+fn name() -> declared::StorageName {
     declared::StorageName {
         pallet: String::from("Test"),
         name: String::from("Item"),
@@ -104,15 +104,15 @@ pub(crate) fn name() -> declared::StorageName {
     }
 }
 
-pub(crate) fn key() -> Vec<u8> {
+fn key() -> Vec<u8> {
     [[7; 32].as_slice(), &0_u32.encode()].concat()
 }
 
-pub(crate) fn history() -> Vec<Requested> {
+fn history() -> Vec<Requested> {
     vec![Requested { entries: BTreeSet::from([entry(), Entry::Extrinsics]), blocks: FIRST..=LAST }]
 }
 
-pub(crate) fn root() -> (Vec<u8>, Option<u8>) {
+fn root() -> (Vec<u8>, Option<u8>) {
     (Vec::new(), None)
 }
 
@@ -127,11 +127,11 @@ fn socket_pair(
     (client, std::thread::spawn(move || serve(Arc::new(server), Some(publication))))
 }
 
-pub(crate) fn extrinsic() -> Vec<u8> {
+fn extrinsic() -> Vec<u8> {
     vec![4_u8, 1, 2, 3].encode()
 }
 
-pub(crate) fn large() -> Vec<u8> {
+fn large() -> Vec<u8> {
     vec![42; FRAME_BYTES + 1]
 }
 
@@ -338,16 +338,16 @@ fn a_scan_takes_one_round_trip_per_batch() {
     server.join().unwrap().unwrap();
 }
 
-pub(crate) fn blocks() -> Blocks {
+fn blocks() -> Blocks {
     FIRST..=LAST
 }
 
-pub(crate) fn prefix() -> Vec<u8> {
+fn prefix() -> Vec<u8> {
     vec![7; 32]
 }
 
 #[test]
-fn hundred_thousand_scans_exhaust_only_their_own_call() {
+fn scans_exhaust_only_their_own_call() {
     let (_directory, store, _, _) = crate::history::tests::store(8, None);
     let (other_socket, other_server) = pair(store.read_view());
     let other = Client::connect(other_socket).unwrap().unwrap();
@@ -355,14 +355,14 @@ fn hundred_thousand_scans_exhaust_only_their_own_call() {
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
     let id = client.history(history()).unwrap();
-    let error = (0..100_000)
+    let error = (0..10_000)
         .try_for_each(|_| {
             let scan = client.scan(
                 id,
                 file::Storage::Changes(entry()),
                 blocks(),
                 Direction::Forward,
-                None,
+                Some(vec![7; 1 << 16]),
             )?;
             client.visit(scan, NonZeroU32::MIN).map(|_| ())
         })

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use arrow::array::{Array as _, AsArray as _};
 use arrow::datatypes::{UInt8Type, UInt16Type};
 use serde_json::{Value, json};
@@ -11,7 +9,6 @@ use shukuzo_store::pruning::Pruning;
 use crate::history::tests;
 use crate::session::Session;
 use crate::session::tests::Head;
-use crate::table;
 
 #[tokio::test]
 async fn preserve_accepted_input() {
@@ -52,16 +49,8 @@ async fn preserve_accepted_input() {
             value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
         });
         shukuzo_store::testing::bootstrap(&store, rows, &head);
-        let session =
-            Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
-        let context = tests::context(&session);
-        let client = crate::boundary::tests::connect(store.read_view(), &head).unwrap();
-        let _ = context
-            .register_table("chains", Arc::new(table::chains(client.open()).unwrap()))
-            .unwrap();
-        let rows = context.sql("SELECT * FROM chains").await.unwrap().collect().await.unwrap();
-        assert_eq!(rows.len(), 1);
-        let row = &rows[0];
+        let mut session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
+        let row = tests::rows(&mut session, "SELECT * FROM chains").await;
         assert_eq!(row.num_rows(), 1);
         assert_eq!(
             row.schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),

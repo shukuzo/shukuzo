@@ -60,15 +60,6 @@ async fn kept_history_ordered_limits_match_full_scan() {
             }
         }
     }
-    for (inner, outer) in [("ASC", "DESC"), ("DESC", "ASC")] {
-        let sql = format!(
-            "SELECT block FROM (SELECT block FROM rows ORDER BY block {inner} LIMIT 19 OFFSET 1) ORDER BY block {outer}"
-        );
-        let actual = runtimes::collect(&context, &sql).await;
-        let expected =
-            runtimes::collect(&context, &sql.replace("FROM rows", "FROM reference")).await;
-        assert_eq!(actual, expected, "{sql}");
-    }
     for direction in ["ASC", "DESC"] {
         let query = format!(
             "SELECT block FROM rows WHERE block BETWEEN 4093 AND 4095 ORDER BY block {direction} LIMIT 19"
@@ -77,36 +68,13 @@ async fn kept_history_ordered_limits_match_full_scan() {
         let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
         assert!(!text.contains("SortExec") && !text.contains("FilterExec"), "{text}");
     }
-}
 
-/// A sort above a limit orders the rows the limit kept: the outer order never selects rows from
-/// the other end of history. An order whose first key is the block answers as an in-memory copy
-/// of the same rows does, in either direction and under any limit.
-#[tokio::test]
-async fn kept_history_orders_the_rows_an_inner_limit_kept() {
-    let (_directory, store, _, _) = tests::store(16, None);
-    let session = tests::session(&store, 64 << 20).await;
-    let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = tests::table(
-        &tests::statement(&session),
-        entry.clone(),
-        4093..=4095,
-        tests::fields(&session, entry, 4093..=4095),
-    )
-    .unwrap();
-    let context = tests::context(&session);
-    let _ = context.register_table("rows", Arc::new(table)).unwrap();
-    let full = context.sql("SELECT * FROM rows").await.unwrap();
-    let reference = MemTable::try_new(
-        Arc::new(full.schema().as_arrow().clone()),
-        vec![full.collect().await.unwrap()],
-    )
-    .unwrap();
-    let _ = context.register_table("reference", Arc::new(reference)).unwrap();
+    // A sort above a limit orders the rows the limit kept: the outer order never selects rows
+    // from the other end of history.
     let mut statements = Vec::new();
     for inner in ["ASC", "DESC"] {
         for outer in ["ASC", "DESC"] {
-            for limit in ["LIMIT 2", "LIMIT 2 OFFSET 0", "LIMIT 3 OFFSET 1"] {
+            for limit in ["LIMIT 2", "LIMIT 3 OFFSET 1", "LIMIT 19 OFFSET 1"] {
                 statements.push((
                     format!("SELECT block FROM rows ORDER BY block {inner} {limit}"),
                     Some(format!("block {outer}")),
@@ -157,6 +125,7 @@ async fn kept_history_orders_the_rows_an_inner_limit_kept() {
         };
         assert_eq!(runtimes::collect(&context, &sql).await, expected, "{sql}");
     }
+    ordered_offsets(&context, "rows", ["block", "suffix"]).await;
 }
 
 fn slice(batch: &RecordBatch, skip: usize, fetch: usize) -> RecordBatch {
@@ -289,23 +258,6 @@ async fn offsets_over_memory_match_sorted_slices() {
 }
 
 #[tokio::test]
-async fn offsets_over_history_match_sorted_slices() {
-    let (_directory, store, _, _) = tests::store(16, None);
-    let session = tests::session(&store, 64 << 20).await;
-    let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = tests::table(
-        &tests::statement(&session),
-        entry.clone(),
-        4093..=4095,
-        tests::fields(&session, entry, 4093..=4095),
-    )
-    .unwrap();
-    let context = tests::context(&session);
-    let _ = context.register_table("t", Arc::new(table)).unwrap();
-    ordered_offsets(&context, "t", ["block", "suffix"]).await;
-}
-
-#[tokio::test]
 async fn offsets_over_blocks_match_sorted_slices() {
     let states =
         vec![
@@ -314,15 +266,7 @@ async fn offsets_over_blocks_match_sorted_slices() {
         ];
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
     let table = tests::blocks::table(&session, 0..=5).unwrap();
     let context = tests::context(&session);

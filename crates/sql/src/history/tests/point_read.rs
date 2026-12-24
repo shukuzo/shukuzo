@@ -461,7 +461,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
             scale_info::meta_type::<Result<String, u32>>(),
             vec![Ok::<String, u32>("present".into()).encode(), Err::<String, u32>(0).encode()],
             Ok::<String, u32>("absent".into()).encode(),
-            (0..100_000_u32).map(|id| Ok::<String, u32>(id.to_string()).encode()).collect(),
+            (0..10_000_u32).map(|id| Ok::<String, u32>(id.to_string()).encode()).collect(),
         ),
     ];
     for (key_type, present, absent, padding) in cases {

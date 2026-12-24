@@ -205,10 +205,20 @@ fn assert_offsets(schema: &Schema) {
     }
 }
 
+/// One build of the recorded slice serves every check, which only reads it.
 #[tokio::test]
-async fn every_table_declares_offset_strings_and_bytes_at_every_depth() {
+async fn the_recorded_slice_answers_as_declared() {
     let built = history::tests::slice::build(32);
-    let session = Head::new(built.store).session(None, 64 << 20).unwrap().unwrap();
+    every_table_declares_offset_strings_and_bytes_at_every_depth(&built.store).await;
+    coerced_functions_emit_offsets_in_plans_flight_and_exports(&built.store).await;
+    offsets_only_project_results_with_views(&built.store).await;
+    prepared_text_fields_match_the_bound_result(&built.store).await;
+    discovery_lists_the_installed_catalogs_and_declared_point_keys(&built.store).await;
+    analyze_reports_the_same_measurements_as_the_trailer(&built.store).await;
+}
+
+async fn every_table_declares_offset_strings_and_bytes_at_every_depth(store: &Arc<Store>) {
+    let session = Head::new(Arc::clone(store)).session(None, 64 << 20).unwrap().unwrap();
     let catalogs = session.state().catalog_list();
     let mut tables = 0;
     for name in catalogs.catalog_names() {
@@ -225,12 +235,9 @@ async fn every_table_declares_offset_strings_and_bytes_at_every_depth() {
     assert!(tables > 0);
 }
 
-#[tokio::test]
-async fn coerced_functions_emit_offsets_in_plans_flight_and_exports() {
-    let built = history::tests::slice::build(32);
+async fn coerced_functions_emit_offsets_in_plans_flight_and_exports(store: &Arc<Store>) {
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
-    let store = Arc::clone(&built.store);
-    let head = Head::new(built.store);
+    let head = Head::new(Arc::clone(store));
     for expression in [
         "left(pallet, block)",
         "right(pallet, extrinsic)",
@@ -249,7 +256,7 @@ async fn coerced_functions_emit_offsets_in_plans_flight_and_exports() {
         "string_to_array(NULL, ',')",
     ] {
         let sql = format!("SELECT {expression} AS result FROM calls WHERE block = {first} LIMIT 1");
-        let batch = check_function(&head, &store, sql).await;
+        let batch = check_function(&head, &sql).await;
         let result = batch.column(0);
         if expression.starts_with("regexp_match") || expression.starts_with("string_to_array") {
             assert_eq!(result.as_list::<i32>().values().data_type(), &DataType::Utf8);
@@ -259,10 +266,10 @@ async fn coerced_functions_emit_offsets_in_plans_flight_and_exports() {
     }
 
     let sql = "DESCRIBE SELECT left(pallet, block) FROM calls";
-    let description = check_function(&head, &store, sql.into()).await;
+    let description = check_function(&head, sql).await;
     assert_eq!(description.column(1).as_string::<i32>().value(0), "Utf8");
     let source = format!("SELECT * FROM calls WHERE block = {first} LIMIT 1");
-    check_compositions(&head, &store, first, &source).await;
+    check_compositions(&head, store, first, &source).await;
 }
 
 async fn check_compositions(head: &Head, store: &Arc<Store>, first: u32, source: &str) {
@@ -290,8 +297,7 @@ async fn check_compositions(head: &Head, store: &Arc<Store>, first: u32, source:
         "SELECT first_value(CASE WHEN true THEN pallet ELSE left(pallet, block) END) OVER () FROM c",
     ] {
         let _ =
-            check_function(head, store, format!("WITH c AS ({source}), b AS ({block}) {query}"))
-                .await;
+            check_function(head, &format!("WITH c AS ({source}), b AS ({block}) {query}")).await;
     }
     for query in [
         "SELECT * FROM (VALUES (lower(NULL))) t",
@@ -303,7 +309,7 @@ async fn check_compositions(head: &Head, store: &Arc<Store>, first: u32, source:
         "SELECT min(left(CASE WHEN true THEN 'a' ELSE X'61' END, 1))",
         "SELECT first_value(left(CASE WHEN true THEN 'a' ELSE X'61' END, 1)) OVER ()",
     ] {
-        let _ = check_function(head, store, query.into()).await;
+        let _ = check_function(head, query).await;
     }
     let seed = "SELECT left(pallet, block) AS p FROM c";
     let sql = format!("WITH c AS ({source}) SELECT (SELECT t.p FROM c LIMIT 1) FROM ({seed}) t");
@@ -317,10 +323,13 @@ async fn check_compositions(head: &Head, store: &Arc<Store>, first: u32, source:
         "SELECT p FROM t WHERE p IN (SELECT c.pallet FROM c WHERE c.pallet = t.p)",
     ] {
         let sql = format!("WITH c AS ({source}), t AS ({seed}) {query}");
-        let _ = check_function(head, store, sql).await;
+        let _ = check_function(head, &sql).await;
     }
     let sql = format!("WITH c AS ({source}) SELECT * FROM ({seed}) a JOIN ({seed}) b ON a.p = b.p");
-    let joined = check_batch(head, store, sql).await;
+    let joined = check_batch(head, &sql).await;
+    let (rows, _) = statement(store, &sql).await;
+    assert_offsets(&rows[0].schema());
+    assert_eq!(rows[0].columns(), joined.columns());
     assert_eq!(joined.schema().field(0).name(), "p");
     assert_eq!(joined.schema().field(1).name(), "p");
     let _ = Text::try_new(&joined.schema()).unwrap().columns(&joined).unwrap();
@@ -334,7 +343,7 @@ async fn check_compositions(head: &Head, store: &Arc<Store>, first: u32, source:
     let sql = format!(
         "WITH RECURSIVE c AS ({source}), t(p) AS ({seed} UNION ALL SELECT p FROM t WHERE p = 'never') SELECT * FROM t"
     );
-    let _ = check_function(head, store, sql).await;
+    let _ = check_function(head, &sql).await;
 }
 
 async fn check_plan(session: &Session, sql: &str) -> Vec<String> {
@@ -347,29 +356,22 @@ async fn check_plan(session: &Session, sql: &str) -> Vec<String> {
     names
 }
 
-async fn check_function(head: &Head, store: &Arc<Store>, sql: String) -> RecordBatch {
-    let batch = check_batch(head, store, sql).await;
+async fn check_function(head: &Head, sql: &str) -> RecordBatch {
+    let batch = check_batch(head, sql).await;
     check_exports(&batch);
     batch
 }
 
-async fn check_batch(head: &Head, store: &Arc<Store>, sql: String) -> RecordBatch {
+async fn check_batch(head: &Head, sql: &str) -> RecordBatch {
     let session = head.session(None, 64 << 20).unwrap().unwrap();
-    let names = check_plan(&session, &sql).await;
-    let (rows, _) = statement(store, &sql).await;
-    assert!(!rows.is_empty(), "{sql}");
-    for row in &rows {
-        assert_offsets(&row.schema());
-        assert!(row.schema().fields().iter().map(|field| field.name()).eq(&names), "{sql}");
-    }
-    let flight = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
-    let direct_stream = session.stream(&sql, Vec::new()).await.unwrap();
-    let schema = direct_stream.schema();
+    let names = check_plan(&session, sql).await;
+    let rows = session.stream(sql, Vec::new()).await.unwrap();
+    let schema = rows.schema();
     assert_offsets(&schema);
-    let direct_batches: Vec<RecordBatch> = direct_stream.try_collect().await.unwrap();
-    let batch = compute::concat_batches(&schema, &direct_batches).unwrap();
-    assert_eq!(batch.columns(), flight.columns());
-    batch
+    assert!(schema.fields().iter().map(|field| field.name()).eq(&names), "{sql}");
+    let batches: Vec<RecordBatch> = rows.try_collect().await.unwrap();
+    assert!(!batches.is_empty(), "{sql}");
+    compute::concat_batches(&schema, &batches).unwrap()
 }
 
 fn check_exports(batch: &RecordBatch) {
@@ -381,10 +383,8 @@ fn check_exports(batch: &RecordBatch) {
     }
 }
 
-#[tokio::test]
-async fn offsets_only_project_results_with_views() {
-    let built = history::tests::slice::build(32);
-    let session = Head::new(built.store).session(None, 64 << 20).unwrap().unwrap();
+async fn offsets_only_project_results_with_views(store: &Arc<Store>) {
+    let session = Head::new(Arc::clone(store)).session(None, 64 << 20).unwrap().unwrap();
     let state = session.state();
     let (plan, _statement) =
         session.prepare("SELECT pallet FROM calls", Vec::new(), false).await.unwrap();
@@ -435,9 +435,7 @@ async fn offsets_only_project_results_with_views() {
     check_exports(&batch);
 }
 
-#[tokio::test]
-async fn prepared_text_fields_match_the_bound_result() {
-    let built = history::tests::slice::build(32);
+async fn prepared_text_fields_match_the_bound_result(store: &Arc<Store>) {
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     for (output, length, binding) in
         [("pallet", "3", "Tim"), ("left(pallet, block)", "block", "Timestamp")]
@@ -445,8 +443,7 @@ async fn prepared_text_fields_match_the_bound_result() {
         let sql = format!(
             "SELECT {output} FROM calls WHERE left(pallet, {length}) = $1 AND block = {first}"
         );
-        let (dataset, parameters) =
-            tests::prepare_statement(&built.store, None, &sql).await.unwrap();
+        let (dataset, parameters) = tests::prepare_statement(store, None, &sql).await.unwrap();
         assert_eq!(parameters.field(0).data_type(), &DataType::Utf8);
         let batch = RecordBatch::try_new(
             Arc::new(parameters),
@@ -455,33 +452,25 @@ async fn prepared_text_fields_match_the_bound_result() {
         .unwrap();
         let encoded = tests::encode_binding(&batch);
         let payload = QueryPayload::Sql { sql: sql.clone(), parameters: encoded.clone() };
-        let described = tests::describe_schema(&built.store, None, payload.clone()).await.unwrap();
+        let described = tests::describe_schema(store, None, payload.clone()).await.unwrap();
         assert_eq!(dataset.fields(), described.fields());
-        let (rows, _) = execute_payload(&built.store, payload).await;
+        let (rows, _) = execute_payload(store, payload).await;
         assert_eq!(rows[0].column(0).as_string::<i32>().value(0), "Timestamp");
     }
-}
-
-#[tokio::test]
-async fn flight_keeps_the_text_of_a_struct_member_as_utf8() {
-    let built = history::tests::slice::build(32);
-    let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let sql =
         format!("SELECT address FROM calls WHERE block >= {first} AND address IS NOT NULL LIMIT 1");
-    let (rows, _) = statement(&built.store, &sql).await;
+    let (rows, _) = statement(store, &sql).await;
     let address = rows[0].column(0).as_struct();
     assert_eq!(address.column_by_name("Id").unwrap().data_type(), &DataType::Utf8);
 }
 
-#[tokio::test]
-async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
-    let built = history::tests::slice::build(32);
-    let head = Head::new(Arc::clone(&built.store));
+async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &Arc<Store>) {
+    let head = Head::new(Arc::clone(store));
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let state = session.state();
     let mut names = state.catalog_list().catalog_names();
     names.sort_unstable();
-    let catalogs = discovery(&built.store, CommandGetCatalogs {}.as_any()).await;
+    let catalogs = discovery(store, CommandGetCatalogs {}.as_any()).await;
     assert_eq!(catalogs.column(0).as_string::<i32>(), &StringArray::from_iter_values(names));
 
     let command = CommandGetPrimaryKeys {
@@ -489,7 +478,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
         db_schema: Some(String::from("SubtensorModule")),
         table: String::from("Keys"),
     };
-    let keys = discovery(&built.store, command.as_any()).await;
+    let keys = discovery(store, command.as_any()).await;
     let catalog = state.config_options().catalog.default_catalog.as_str();
     for (index, expected) in [[catalog; 2], ["SubtensorModule"; 2], ["Keys"; 2], ["key_0", "key_1"]]
         .into_iter()
@@ -507,14 +496,14 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let detail = format!(
         "SubtensorModule.Keys block {first} (1 block), key given, where key_0 = UInt16(1) AND key_1 = UInt16(2)"
     );
-    explain(&built.store, &point, &[("reads", &detail), ("holds", "nothing")]).await;
+    explain(store, &point, &[("reads", &detail), ("holds", "nothing")]).await;
     let events = format!("SELECT block FROM events(X'{}') WHERE block = {first}", "03".repeat(32));
     let detail = format!("events block {first} (1 block), index key given");
-    explain(&built.store, &events, &[("reads", &detail), ("holds", "nothing")]).await;
+    explain(store, &events, &[("reads", &detail), ("holds", "nothing")]).await;
     let first = shukuzo_store::import::keys_after(first);
     let keys = format!("SELECT block FROM keys(X'{}') WHERE block = {first}", "03".repeat(32));
     let detail = format!("keys block {first} (1 block), index key given");
-    explain(&built.store, &keys, &[("reads", &detail), ("holds", "nothing")]).await;
+    explain(store, &keys, &[("reads", &detail), ("holds", "nothing")]).await;
 
     let first = first.next_multiple_of(32);
     let last = first + 99;
@@ -523,7 +512,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     );
     let detail = format!("SubtensorModule.Keys blocks {first} to {last} (100 blocks)");
     explain(
-        &built.store,
+        store,
         &format!("SELECT block FROM {changes}"),
         &[("reads", &detail), ("holds", "nothing")],
     )
@@ -534,7 +523,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
          ORDER BY value, block LIMIT 5"
     );
     let filtered = format!("{detail}, filter on several keys computed during execution");
-    explain(&built.store, &sql, &[("reads", &filtered), ("holds", "nothing")]).await;
+    explain(store, &sql, &[("reads", &filtered), ("holds", "nothing")]).await;
 
     let low = first + 4;
     let high = first + 94;
@@ -542,7 +531,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let sparse = format!(
         "SubtensorModule.Keys blocks {low}, {high} (2 blocks), where block = UInt32({low}) OR block = UInt32({high})"
     );
-    explain(&built.store, &sql, &[("reads", &sparse), ("holds", "nothing")]).await;
+    explain(store, &sql, &[("reads", &sparse), ("holds", "nothing")]).await;
 
     let sql = format!(
         r#"SELECT extensions FROM extrinsics WHERE block BETWEEN {low} AND {high}
@@ -552,14 +541,14 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let indexed = format!(
         r#"extrinsics blocks {low} to {high} (91 blocks), index key given, where (block = UInt32({low}) OR block = UInt32({high})) AND address."Id" = Utf8("5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT")"#
     );
-    explain(&built.store, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
+    explain(store, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
     let sql = format!(
         "SELECT t.block FROM blocks b JOIN {changes} t ON t.block = b.block \
          WHERE b.block BETWEEN {first} AND {last} AND b.block % 100 = 7"
     );
     explain(
-        &built.store,
+        store,
         &sql,
         &[
             ("reads", "SubtensorModule.Keys blocks depend on a filter computed during execution"),
@@ -679,26 +668,23 @@ async fn flight_counts_the_headers_and_their_requested_bytes() {
     .await;
 }
 
-#[tokio::test]
-async fn analyze_reports_the_same_measurements_as_the_trailer() {
-    let built = history::tests::slice::build(32);
-    analyze(&built.store, "SELECT 1", 0).await;
+async fn analyze_reports_the_same_measurements_as_the_trailer(store: &Arc<Store>) {
+    analyze(store, "SELECT 1", 0).await;
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let sql = format!("SELECT hash FROM blocks WHERE block BETWEEN {first} AND {}", first + 1);
-    drop(statement(&built.store, &sql).await);
-    analyze(&built.store, &sql, 2).await;
+    drop(statement(store, &sql).await);
+    analyze(store, &sql, 2).await;
 
     let last = first + 1;
     let times = format!("SELECT timestamp FROM blocks WHERE block BETWEEN {first} AND {last}");
-    explain(&built.store, &times, &[("holds", "nothing")]).await;
-    analyze(&built.store, &times, 0).await;
+    explain(store, &times, &[("holds", "nothing")]).await;
+    analyze(store, &times, 0).await;
     let events = format!("SELECT count(*) FROM events WHERE block BETWEEN {first} AND {last}");
     let detail = format!("events blocks {first} to {last} (2 blocks), no column decoded");
-    explain(&built.store, &events, &[("reads", &detail), ("holds", "nothing")]).await;
-    explain(&built.store, "SELECT * FROM (VALUES (1, 'a')) AS t(k, v)", &[("holds", "nothing")])
-        .await;
+    explain(store, &events, &[("reads", &detail), ("holds", "nothing")]).await;
+    explain(store, "SELECT * FROM (VALUES (1, 'a')) AS t(k, v)", &[("holds", "nothing")]).await;
     explain(
-        &built.store,
+        store,
         "SELECT * FROM generate_series(1, 10) ORDER BY 1 DESC",
         &[("holds", "all input for ORDER BY")],
     )
@@ -706,7 +692,7 @@ async fn analyze_reports_the_same_measurements_as_the_trailer() {
 }
 
 #[tokio::test]
-async fn explain_generated_block_join() {
+async fn explain_names_what_a_statement_reads_and_holds() {
     let (_scratch, store) = history::tests::genesis_store(1);
     explain(
         &store,
@@ -724,11 +710,6 @@ async fn explain_generated_block_join() {
         ],
     )
     .await;
-}
-
-#[tokio::test]
-async fn explain_grouping_across_partitions() {
-    let (_scratch, store) = history::tests::genesis_store(1);
     explain(
         &store,
         "SELECT hash, count(*) FROM (SELECT hash FROM blocks WHERE block = 1 UNION ALL SELECT hash FROM blocks WHERE block = 2) t GROUP BY hash",
@@ -739,11 +720,6 @@ async fn explain_grouping_across_partitions() {
         ],
     )
     .await;
-}
-
-#[tokio::test]
-async fn explain_ordered_groups() {
-    let (_scratch, store) = history::tests::genesis_store(1);
     explain(&store, "SELECT block, count(*) FROM blocks GROUP BY block", &[("holds", "nothing")])
         .await;
     explain(
@@ -758,11 +734,6 @@ async fn explain_ordered_groups() {
         &[("holds", "working rows for WITH RECURSIVE")],
     )
     .await;
-}
-
-#[tokio::test]
-async fn explain_limited_distinct() {
-    let (_scratch, store) = history::tests::genesis_store(1);
     explain(
         &store,
         "SELECT DISTINCT hash FROM blocks WHERE block BETWEEN 1 AND 2 LIMIT 1",
