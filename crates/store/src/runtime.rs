@@ -1018,9 +1018,7 @@ impl Code {
 
     /// The runtime's metadata, derived on first use and kept.
     pub fn metadata(&self) -> Result<Metadata, StoreError> {
-        let facts = self.prepared(|| Ok(OFFCHAIN), None)?;
-        // reason: prepared succeeds only after a selected typed metadata value is present.
-        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
+        self.metadata_with(|| Ok(OFFCHAIN))
     }
 
     /// The SDK's `state_getMetadata` result for this code: its `Metadata_metadata` return value,
@@ -1078,12 +1076,9 @@ impl Code {
         &self,
         heap_pages: F,
     ) -> Result<Metadata, StoreError> {
-        let facts = self.prepared(
-            || Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? }),
-            None,
-        )?;
-        // reason: prepared succeeds only after a selected typed metadata value is present.
-        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
+        self.metadata_with(|| {
+            Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? })
+        })
     }
 
     /// Exact successful SDK `state_call` responses of this code's storage-free metadata APIs.
@@ -1176,6 +1171,15 @@ impl Code {
             facts: OnceLock::new(),
             store,
         })
+    }
+
+    fn metadata_with<F: FnOnce() -> Result<Instance, StoreError>>(
+        &self,
+        instance: F,
+    ) -> Result<Metadata, StoreError> {
+        let facts = self.prepared(instance, None)?;
+        // reason: prepared succeeds only after a selected typed metadata value is present.
+        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
     }
 
     fn configuration<T: Decode>(&self) -> Result<T, StoreError> {
@@ -1397,8 +1401,7 @@ impl Code {
         supplied: &'facts mut Option<Result<Versioned, ScaleError>>,
         names: Option<&mut Names>,
     ) -> Result<(Metadata, Option<u32>), StoreError> {
-        let api = self.version.apis.iter().find(|(id, _)| *id == METADATA_API);
-        let (call, selected, expected) = match api.map(|(_, version)| *version) {
+        let (call, selected, expected) = match self.version.api_version(&METADATA_API) {
             Some(1) => (Call::METADATA, &facts.legacy, None),
             Some(2) => {
                 let versions = match facts.versions.calls.get() {

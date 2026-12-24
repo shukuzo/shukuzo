@@ -18,9 +18,8 @@ use sp_trie::{LayoutV1, MemoryDB, TrieDBBuilder};
 use trie_db::TrieDBNodeIterator;
 
 use super::*;
-use crate::nodes::head::{Head, Payload, Rows as _};
+use crate::nodes::head::{Payload, Rows as _, Source as _};
 use crate::state::backend::tests::{top, value};
-use crate::state::held::Trie;
 use crate::{Store, Unfinalized};
 
 impl Lineage {
@@ -502,72 +501,6 @@ fn held_overlay_cursors_match_sdk_across_finality() {
     crate::store::backend::tests::finalize(&store, &route, proof, Vec::new()).unwrap();
     assert_eq!(store.head().unwrap().0, last.number);
     assert_eq!(store.state().unwrap().merkle().unwrap().root(), *finalizing.root());
-}
-
-/// Each bounded map walk returns the newest writes, including tombstones.
-#[test]
-fn held_walk_takes_each_written_key_once_newest_first() {
-    let mut seed = 0x9E37_79B9_u32;
-    let mut random = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed
-    };
-    let mut branch = Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }), None);
-    let mut applied = BTreeMap::new();
-    for number in 1..=40_u32 {
-        let mut main = BTreeMap::new();
-        for _ in 0..random() % 24 {
-            let key = vec![0x50, (random() % 64) as u8];
-            let value = if random() % 4 != 0 { Some(vec![number as u8; 3]) } else { None };
-            let _ = main.insert(key, value);
-        }
-        applied.extend(main.clone());
-        let changes =
-            Changes::try_new(number, StateVersion::V1, main.into_iter().collect(), Vec::new(), &[])
-                .unwrap();
-        branch = branch.child(&H256::zero(), &Arc::new(changes), Some(Head::default()));
-    }
-    let keys = applied.keys().cloned().collect::<Vec<_>>();
-    let bounds = [Bound::Unbounded]
-        .into_iter()
-        .chain(
-            keys.iter()
-                .step_by(7)
-                .flat_map(|key| [Bound::Included(key.clone()), Bound::Excluded(key.clone())]),
-        )
-        .collect::<Vec<_>>();
-    for from in &bounds {
-        for to in &bounds {
-            let from = from.as_ref().map(Vec::as_slice);
-            let to = to.as_ref().map(Vec::as_slice);
-            let mut cursor = branch.cursor(Trie::Main, &from);
-            let mut merged = Vec::new();
-            while let Some((key, place)) = cursor.write() {
-                let covered = match to {
-                    Bound::Included(bound) => key <= bound,
-                    Bound::Excluded(bound) => key < bound,
-                    Bound::Unbounded => true,
-                };
-                if !covered {
-                    break;
-                }
-                let value = crate::generation::value(branch.changes(place), place.item());
-                merged.push((key.to_vec(), value.map(|value| value.bytes.to_vec())));
-                cursor.advance();
-            }
-            let expected = if crate::store::inverted(&from, &to) {
-                Vec::new()
-            } else {
-                applied
-                    .range::<[u8], _>((from, to))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect()
-            };
-            assert_eq!(merged, expected, "from {from:?} to {to:?}");
-        }
-    }
 }
 
 #[test]

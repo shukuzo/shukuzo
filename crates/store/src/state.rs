@@ -28,7 +28,6 @@ use crate::chain::Chain;
 use crate::changes::Changes;
 use crate::code::{self, Selection};
 use crate::nodes::SharedCache;
-use crate::nodes::head::Source as _;
 use crate::state::diff::TransitionKeys;
 use crate::state::held::{Branch, HeldBlocks};
 use crate::store::{Core, Reconstructed};
@@ -393,11 +392,7 @@ pub(crate) fn entries<F: FnOnce() -> Result<MerkleValues, StoreError>>(
     Ok(match child {
         Some(child) => kept::Entries::Child(child.clone()),
         None => match kept::within_entry(bounds) {
-            Some(entry) => kept::Entries::Single(match entry {
-                Key::Prefix(prefix) => Key::Prefix(prefix),
-                Key::Short(short) => Key::Short(Box::<[u8]>::from(short)),
-                Key::ChildRoots => Key::ChildRoots,
-            }),
+            Some(prefix) => kept::Entries::Single(Key::Prefix(prefix)),
             None => kept::Entries::Listed(listed()?),
         },
     })
@@ -415,11 +410,11 @@ fn nibbles(prefix: &Prefix<'_>) -> usize {
 }
 
 pub(crate) fn node_bounds(prefix: &Prefix<'_>) -> (Vec<u8>, Bound<Vec<u8>>) {
-    let start = [prefix.0, prefix.1.as_slice()].concat();
+    let mut start = Vec::from(prefix.0);
     let mut end = start.clone();
-    if prefix.1.is_some() {
-        // reason: the partial nibble appended its byte above.
-        *end.last_mut().expect("a partial nibble appends its byte") |= 0x0F;
+    if let Some(odd) = prefix.1 {
+        start.push(odd);
+        end.push(odd | 0x0F);
     }
     let end = match prefix_end(&end, Vec::from) {
         Some(end) => Bound::Excluded(end),
@@ -824,7 +819,7 @@ pub(crate) struct TrieRows<'state> {
 
 struct ChargedSource<'state> {
     state: &'state FlatStorage,
-    held: &'state parking_lot::Mutex<Charge>,
+    held: Option<&'state parking_lot::Mutex<Charge>>,
 }
 
 impl crate::nodes::head::Source for ChargedSource<'_> {
@@ -834,7 +829,7 @@ impl crate::nodes::head::Source for ChargedSource<'_> {
         Self: 'source;
 
     fn rows<'source>(&'source self, child: Option<&'source ChildInfo>) -> Self::Rows<'source> {
-        TrieRows { state: self.state, child, held: Some(self.held) }
+        TrieRows { state: self.state, child, held: self.held }
     }
 }
 
@@ -1173,29 +1168,24 @@ impl FlatStorage {
         mut charge: Option<&mut Charge>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(head) = self.head() {
-            match (child, charge) {
-                (None, None) => return head.node(self, hash, prefix),
-                (None, Some(charge)) => {
-                    let held = parking_lot::Mutex::new(charge.split(0));
-                    let source = ChargedSource { state: self, held: &held };
-                    let node = head.node(&source, hash, prefix)?;
-                    charge.absorb(held.into_inner());
-                    return Ok(node);
+            let held = charge.as_mut().map(|charge| parking_lot::Mutex::new(charge.split(0)));
+            let node = match child {
+                None => {
+                    head.node(&ChargedSource { state: self, held: held.as_ref() }, hash, prefix)?
                 }
-                (Some(child), charge) => {
-                    let Some(trie) = head.children.get(child.storage_key()) else {
-                        return Ok(None);
-                    };
-                    let Some(charge) = charge else {
-                        return trie.node(hash, prefix, &self.rows(Some(child)));
-                    };
-                    let held = parking_lot::Mutex::new(charge.split(0));
-                    let rows = TrieRows { state: self, child: Some(child), held: Some(&held) };
-                    let node = trie.node(hash, prefix, &rows)?;
-                    charge.absorb(held.into_inner());
-                    return Ok(node);
-                }
+                Some(child) => match head.children.get(child.storage_key()) {
+                    Some(trie) => trie.node(
+                        hash,
+                        prefix,
+                        &TrieRows { state: self, child: Some(child), held: held.as_ref() },
+                    )?,
+                    None => return Ok(None),
+                },
+            };
+            if let (Some(charge), Some(held)) = (charge, held) {
+                charge.absorb(held.into_inner());
             }
+            return Ok(node);
         }
         let cached = match &mut charge {
             Some(charge) => self.cache.read(hash, charge)?,
@@ -1491,16 +1481,10 @@ impl FlatStorage {
             crate::nodes::head::NextStrict::Exact(found) => return Ok(Some(found)),
             crate::nodes::head::NextStrict::Leaf(lower) => lower,
         };
-        if let Some(cursor) = previous {
-            let ReadCursor { child: cursor_child, rows, position } = *cursor;
-            let next = rows.continue_at(&lower)?;
-            if let Some(continued) = next {
-                return self.advance_cursor(Box::new(ReadCursor {
-                    child: cursor_child,
-                    rows: continued,
-                    position,
-                }));
-            }
+        if let Some(mut cursor) = previous
+            && cursor.rows.continue_at(&lower)?
+        {
+            return self.advance_cursor(cursor);
         }
         self.open_next_key(child, &(Bound::Included(lower.as_slice()), Bound::Unbounded))
     }

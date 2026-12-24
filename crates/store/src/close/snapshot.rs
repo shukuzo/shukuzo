@@ -12,9 +12,6 @@ use crate::{BlockTrie, StoreError};
 /// vector element after a value's first and no empty-body marker.
 pub(crate) type Counts = BTreeMap<u32, u32>;
 
-/// The longest prefix a main entry is named by.
-const PREFIX_BYTES: usize = 32;
-
 /// A changes region this closing streamed: its domain and logical counts.
 pub(crate) struct Current {
     pub range: file::Range,
@@ -39,7 +36,7 @@ pub(crate) fn rows<'input>(
             unreachable!("the caller closes snapshots of storage entries only")
         }
     };
-    let mut successor = [0; PREFIX_BYTES];
+    let mut successor = [0; crate::state::kept::PREFIX_BYTES];
     let upper = match entry {
         Entry::Main(Key::Short(_)) => Bound::Included(prefix),
         Entry::Main(Key::Prefix(_) | Key::ChildRoots) => {

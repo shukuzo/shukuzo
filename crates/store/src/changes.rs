@@ -17,12 +17,6 @@ const READ_BUFFER: usize = 4096;
 /// Initial item reservation cap when streaming untrusted `Changes` counts.
 const INITIAL_ITEMS: usize = 64;
 
-/// Length in bytes of a main-trie boundary prefix key (`merkle::Key::Prefix`).
-const PREFIX_BYTES: usize = 32;
-
-/// Maximum encoded length of a SCALE `Compact<u32>`.
-const COMPACT_MAX_BYTES: usize = 5;
-
 /// Bits per word in the compact `u64` bitsets.
 const BITS_PER_WORD: usize = 64;
 
@@ -141,27 +135,16 @@ fn bit_set(bits: &[u64], index: usize) -> bool {
     bits.get(word).is_some_and(|slot| (slot & 1_u64.wrapping_shl(bit)) != 0)
 }
 
-/// Start and end key offsets for `index` in `ends`.
-fn key_span(ends: &[(u32, u32)], index: usize) -> (usize, usize) {
+/// Start and end offsets for `index` in `ends`, selected by `field`.
+fn span(ends: &[(u32, u32)], index: usize, field: fn(&(u32, u32)) -> u32) -> (usize, usize) {
     let start = match index.checked_sub(1) {
-        Some(previous) => {
-            cast::widen_u32_to_usize(ends.get(previous).expect("an index below the item count").0)
-        }
+        Some(previous) => cast::widen_u32_to_usize(field(
+            ends.get(previous).expect("an index below the item count"),
+        )),
         None => 0,
     };
-    let end = cast::widen_u32_to_usize(ends.get(index).expect("an index below the item count").0);
-    (start, end)
-}
-
-/// Start and end value offsets for `index` in `ends`.
-fn value_span(ends: &[(u32, u32)], index: usize) -> (usize, usize) {
-    let start = match index.checked_sub(1) {
-        Some(previous) => {
-            cast::widen_u32_to_usize(ends.get(previous).expect("an index below the item count").1)
-        }
-        None => 0,
-    };
-    let end = cast::widen_u32_to_usize(ends.get(index).expect("an index below the item count").1);
+    let end =
+        cast::widen_u32_to_usize(field(ends.get(index).expect("an index below the item count")));
     (start, end)
 }
 
@@ -185,15 +168,7 @@ struct Measured {
 /// Exact byte length of `Compact::<u32>(length)` in SCALE, refusing lengths past `u32::MAX`.
 fn compact_len(length: usize) -> Result<u64, StoreError> {
     let Ok(narrowed) = u32::try_from(length) else { return Err(StoreError::ChangesTooLarge) };
-    Ok(if narrowed < 1 << 6 {
-        1
-    } else if narrowed < 1 << 14 {
-        2
-    } else if narrowed < 1 << 30 {
-        4
-    } else {
-        5
-    })
+    Ok(cast::widen_usize_to_u64(crate::file::raw::compact_len(u64::from(narrowed))))
 }
 
 /// Adds `added` to `total`, refusing when the format-3 SCALE size exceeds `u32::MAX`.
@@ -215,7 +190,7 @@ fn canonical_merkle_key(key: &MerkleKey) -> bool {
     match key {
         shukuzo_core::merkle::Key::Prefix(bytes) => !bytes.starts_with(prefix),
         shukuzo_core::merkle::Key::Short(bytes) => {
-            bytes.len() < PREFIX_BYTES && !bytes.starts_with(prefix)
+            bytes.len() < crate::state::kept::PREFIX_BYTES && !bytes.starts_with(prefix)
         }
         shukuzo_core::merkle::Key::ChildRoots => true,
     }
@@ -456,28 +431,9 @@ fn read_storage_rows<R: std::io::Read>(
     Ok(())
 }
 
-/// Stack sink for encoding `Compact<u32>` without heap allocation.
-struct StackBytes {
-    bytes: [u8; COMPACT_MAX_BYTES],
-    len: usize,
-}
-
-impl parity_scale_codec::Output for StackBytes {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            let slot = self.bytes.get_mut(self.len).expect("compact u32 fits in 5 bytes");
-            *slot = byte;
-            self.len += 1;
-        }
-    }
-}
-
 /// Writes `value` as a SCALE `Compact<u32>` without heap allocation.
 fn write_compact<W: std::io::Write>(writer: &mut W, value: u32) -> Result<(), StoreError> {
-    let mut stack = StackBytes { bytes: [0; COMPACT_MAX_BYTES], len: 0 };
-    Compact(value).encode_to(&mut stack);
-    let encoded = stack.bytes.get(..stack.len).expect("compact u32 fits in 5 bytes");
-    writer.write_all(encoded).map_err(StoreError::Write)
+    Compact(value).using_encoded(|encoded| writer.write_all(encoded).map_err(StoreError::Write))
 }
 
 /// Writes `bytes` as a SCALE byte vector (`Compact(len)` then raw bytes).
@@ -511,11 +467,9 @@ fn write_storage_encoded<W: std::io::Write>(
     changes: &Changes,
 ) -> Result<(), StoreError> {
     writer.write_all(&changes.number.to_le_bytes()).map_err(StoreError::Write)?;
-    let inner = match changes.version() {
-        StateVersion::V0 => 0_u8,
-        StateVersion::V1 => 1_u8,
-    };
-    writer.write_all(&[inner]).map_err(StoreError::Write)?;
+    changes
+        .version()
+        .using_encoded(|encoded| writer.write_all(encoded).map_err(StoreError::Write))?;
     write_storage_rows(writer, &changes.main())?;
     write_compact(writer, narrow(changes.children_len()))?;
     for (child, rows) in changes.children() {
@@ -721,7 +675,7 @@ impl Changes {
     }
 
     fn item_key(&self, item: u32) -> &[u8] {
-        let (start, end) = key_span(&self.ends, cast::widen_u32_to_usize(item));
+        let (start, end) = span(&self.ends, cast::widen_u32_to_usize(item), |pair| pair.0);
         self.keys.get(start..end).expect("item key offsets lie within keys")
     }
 
@@ -729,7 +683,7 @@ impl Changes {
         if bit_set(&self.absent, cast::widen_u32_to_usize(item)) {
             return None;
         }
-        let (start, end) = value_span(&self.ends, cast::widen_u32_to_usize(item));
+        let (start, end) = span(&self.ends, cast::widen_u32_to_usize(item), |pair| pair.1);
         Some(self.values.get(start..end).expect("item value offsets lie within values"))
     }
 
@@ -775,11 +729,7 @@ pub(crate) fn row(version: StateVersion, changes: &Changes) -> Result<Vec<u8>, S
     let encoder = zstd::stream::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)
         .map_err(StoreError::Write)?;
     let mut writer = std::io::BufWriter::with_capacity(READ_BUFFER, encoder);
-    let outer = match version {
-        StateVersion::V0 => 0_u8,
-        StateVersion::V1 => 1_u8,
-    };
-    writer.write_all(&[outer]).map_err(StoreError::Write)?;
+    version.using_encoded(|encoded| writer.write_all(encoded).map_err(StoreError::Write))?;
     // reason: reload derives the merkle delta from the storage rows its header root checks, so
     // the row keeps none.
     write_storage_encoded(&mut writer, changes)?;
@@ -816,9 +766,7 @@ pub(crate) mod tests {
         pub(crate) fn values_len(&self) -> usize {
             self.values.len()
         }
-    }
 
-    impl Changes {
         /// Reconstructs canonical format-3 SCALE bytes for equality and wire-format checks.
         pub(crate) fn encoded(&self) -> Vec<u8> {
             let mut encoded = Vec::new();

@@ -218,8 +218,7 @@ pub struct Outcomes {
 impl Outcomes {
     /// The unique event-record source, when there is one.
     pub fn event(&self) -> Option<Entry> {
-        let [event] = self.events.as_deref().ok()? else { return None };
-        Some(Entry::Main(Key::Prefix(event.prefix)))
+        self.event_source().map(|event| Entry::Main(Key::Prefix(event.prefix)))
     }
 
     /// The unique event-record entry name and prefix, when there is one.

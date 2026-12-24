@@ -132,21 +132,10 @@ pub(crate) fn entry_from_bounds<'bounds>(
     Some(Entry::of(from))
 }
 
-/// The exclusive successor of a main prefix entry; short and maximum entries have none.
-pub(crate) fn entry_end(entry: &Key<&[u8]>) -> Option<Vec<u8>> {
-    let Key::Prefix(end) = *entry else { return None };
-    crate::state::prefix_end(&end, Vec::from)
-}
-
 /// The one main prefix entry containing the complete bounds, when there is one.
-pub(crate) fn within_entry<'bounds>(
-    bounds: &(Bound<&'bounds [u8]>, Bound<&'bounds [u8]>),
-) -> Option<Key<&'bounds [u8]>> {
-    let entry = entry_from_bounds(bounds)?;
-    if !matches!(entry, Key::Prefix(_)) {
-        return None;
-    }
-    let contains = if let Some(end) = entry_end(&entry) {
+pub(crate) fn within_entry(bounds: &(Bound<&[u8]>, Bound<&[u8]>)) -> Option<[u8; PREFIX_BYTES]> {
+    let Key::Prefix(prefix) = entry_from_bounds(bounds)? else { return None };
+    let contains = if let Some(end) = crate::state::prefix_end(&prefix, Vec::from) {
         match bounds.1 {
             Bound::Included(to) => to < end.as_slice(),
             Bound::Excluded(to) => to <= end.as_slice(),
@@ -155,11 +144,11 @@ pub(crate) fn within_entry<'bounds>(
     } else {
         true
     };
-    if contains { Some(entry) } else { None }
+    if contains { Some(prefix) } else { None }
 }
 
 /// Bytes in a main storage prefix, as in [`Key::Prefix`].
-const PREFIX_BYTES: usize = 32;
+pub(crate) const PREFIX_BYTES: usize = 32;
 
 pub(crate) enum Entries {
     /// The initial main prefix before the rest of the inventory is needed.
@@ -459,33 +448,34 @@ impl<R: StorageRow> HistoryRows<R> {
         result.transpose()
     }
 
-    /// Continues this unbounded cursor to `lower` without walking removals before it, or drops it
-    /// (`Ok(None)`) when reseeking is needed: succeeds when the next buffered or merged raw key is
+    /// Continues this unbounded cursor to `lower` without walking removals before it, returning
+    /// `false` when reseeking is needed: succeeds when the next buffered or merged raw key is
     /// already at or above `lower`, or when standing between listed entries (advancing the entry
     /// index and held cursor to `lower`).
-    pub(crate) fn continue_at(mut self, lower: &[u8]) -> Result<Option<Self>, StoreError> {
+    pub(crate) fn continue_at(&mut self, lower: &[u8]) -> Result<bool, StoreError> {
         if !matches!(self.scan.to, Bound::Unbounded) || self.scan.ended {
-            return Ok(None);
+            return Ok(false);
         }
         if let Some(first) = self.page.as_slice().first() {
-            if self.scan.layers.as_ref().is_none_or(|(_, branch, _)| first.key(branch) < lower) {
-                return Ok(None);
-            }
-            return Ok(Some(self));
+            return Ok(self
+                .scan
+                .layers
+                .as_ref()
+                .is_some_and(|(_, branch, _)| first.key(branch) >= lower));
         }
         if let Some(rows) = &mut self.rows {
             if !lower.starts_with(rows.prefix()) {
-                return Ok(None);
+                return Ok(false);
             }
-            let Some((batch, _)) = rows.handed(Some(lower)) else { return Ok(None) };
+            let Some((batch, _)) = rows.handed(Some(lower)) else { return Ok(false) };
             let batch = batch?;
             if batch.is_empty() {
-                return Ok(None);
+                return Ok(false);
             }
             self.page = batch.into_iter();
-            return Ok(Some(self));
+            return Ok(true);
         }
-        let Entries::Listed(merkle) = &self.scan.entries else { return Ok(None) };
+        let Entries::Listed(merkle) = &self.scan.entries else { return Ok(false) };
         self.scan.from = Bound::Included(Vec::from(lower));
         if let Some(rest) = merkle.elements().get(self.scan.entry..) {
             self.scan.entry +=
@@ -497,7 +487,7 @@ impl<R: StorageRow> HistoryRows<R> {
                 held.advance();
             }
         }
-        Ok(Some(self))
+        Ok(true)
     }
 
     fn flat_position(&self) -> &FlatPosition {
@@ -605,7 +595,7 @@ impl<R: StorageRow> HistoryRows<R> {
             } {
                 continue;
             }
-            if beyond(current, &self.scan.to) {
+            if file::packed::directory::beyond(current, &self.scan.to.as_ref().map(Vec::as_slice)) {
                 self.scan.ended = true;
                 return Ok(None);
             }
@@ -649,7 +639,9 @@ impl<R: StorageRow> HistoryRows<R> {
     fn unlisted(&self, listed: Option<&[u8]>) -> Option<Key<&[u8]>> {
         let (key, _) = self.scan.held_cursor.as_ref()?.write()?;
         let entry = Entry::of(key);
-        if beyond(key, &self.scan.to) || listed.is_some_and(|listed| entry.bytes() >= listed) {
+        if file::packed::directory::beyond(key, &self.scan.to.as_ref().map(Vec::as_slice))
+            || listed.is_some_and(|listed| entry.bytes() >= listed)
+        {
             None
         } else {
             Some(entry)
@@ -735,7 +727,9 @@ impl<R: StorageRow> HistoryRows<R> {
                 }
             }
         };
-        if child.is_none() && beyond(key, &self.scan.to) {
+        if child.is_none()
+            && file::packed::directory::beyond(key, &self.scan.to.as_ref().map(Vec::as_slice))
+        {
             return Ok(false);
         }
         let listed = element.is_some() || !listed_entries;
@@ -835,15 +829,6 @@ impl<R: StorageRow> Iterator for HistoryRows<R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.next_position().map(|row| row.and_then(|row| self.pair(row)))
-    }
-}
-
-/// Whether the inclusive or exclusive upper bound excludes this key.
-fn beyond(key: &[u8], to: &Bound<Vec<u8>>) -> bool {
-    match to {
-        Bound::Included(to) => key > to.as_slice(),
-        Bound::Excluded(to) => key >= to.as_slice(),
-        Bound::Unbounded => false,
     }
 }
 
@@ -1038,7 +1023,7 @@ fn indexes_hold(
 /// The file selections one reader derived at one block from one publication: each entry's,
 /// derived by the entry's first point read there and held for its later keys. A read at another
 /// block derives them again. Their owning Publication fixes the committed inputs for their life.
-pub(crate) struct Selections {
+struct Selections {
     block: u32,
     /// Each entry's selection, in entry order.
     entries: Vec<(Entry, Selection)>,

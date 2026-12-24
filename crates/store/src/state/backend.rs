@@ -20,9 +20,6 @@ use crate::nodes::delta::Delta;
 use crate::state::kept::{HistoryRows, Scan};
 use crate::state::{BlockTrie, FlatStorage, OverlayEvent};
 
-/// The length of a block hash in bytes.
-const BLOCK_HASH_LENGTH: usize = 32;
-
 /// A captured trie walk. The first step selects keys or pairs for the entire walk.
 pub struct RawIter(Walk);
 
@@ -270,7 +267,7 @@ impl FlatStorage {
         T,
         Hit: FnOnce(
             &crate::cache::Values,
-            &[u8; BLOCK_HASH_LENGTH],
+            &[u8; H256::len_bytes()],
             Option<&[u8]>,
             &mut Receive,
         ) -> Option<Result<T, StoreError>>,
@@ -307,7 +304,7 @@ impl FlatStorage {
     }
 
     /// The hash of the block whose state this is; `None` before the first block.
-    fn hash(&self) -> Option<&[u8; BLOCK_HASH_LENGTH]> {
+    fn hash(&self) -> Option<&[u8; H256::len_bytes()]> {
         match &self.unfinalized {
             Some(applied) => Some(&applied.at.hash),
             None => self.at.as_ref().map(|at| &at.hash),
@@ -1115,10 +1112,10 @@ pub(crate) mod tests {
             let bounds = (Bound::Included(prefix.as_slice()), to);
             let entry = crate::state::kept::within_entry(&bounds);
             assert_eq!(entry.is_some(), single, "exclusive end and maximum entry must be bounded");
-            if let Some(entry) = entry {
-                assert_eq!(entry.bytes(), prefix);
+            if let Some(found) = entry {
+                assert_eq!(found, prefix);
                 assert_eq!(
-                    crate::state::kept::entry_end(&entry),
+                    crate::state::prefix_end(&found, Vec::from),
                     match &end {
                         Bound::Excluded(end) => Some(end.clone()),
                         Bound::Included(_) | Bound::Unbounded => None,

@@ -724,7 +724,7 @@ impl Branch {
     /// The write of the same key before `place`, a place of this branch, or none where the base's
     /// files hold every earlier one.
     fn previous(&self, place: Place) -> Option<Place> {
-        let row = usize::try_from(place.item).expect("a pointer holds at least 32 bits");
+        let row = crate::state::widen(place.item);
         let link = self.payload(place).links.get(row);
         let link = link.expect("`child` makes one link for each storage row");
         link.filter(|previous| previous.number() > self.path.base.number)
