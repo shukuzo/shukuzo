@@ -443,7 +443,7 @@ impl Identify {
             tokio::select! {
                 event = self.service.next() => match event {
                     None => {
-                        tracing::warn!(target: LOG_TARGET, "transport service stream ended, terminating identify event loop");
+                        tracing::debug!(target: LOG_TARGET, "transport service stream ended, terminating identify event loop");
                         return
                     },
                     Some(TransportEvent::ConnectionEstablished { peer, endpoint }) => {

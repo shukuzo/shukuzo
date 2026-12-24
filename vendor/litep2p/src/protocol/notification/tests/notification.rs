@@ -1136,3 +1136,10 @@ async fn drop_handle_exits_protocol() {
         "Expected `next_event` to return true when `command_rx` is dropped"
     );
 }
+
+#[tokio::test]
+async fn closed_transport_service_exits_protocol() {
+    let (mut protocol, _handle, _manager, sender) = make_notification_protocol();
+    drop(sender);
+    assert!(protocol.next_event().await);
+}

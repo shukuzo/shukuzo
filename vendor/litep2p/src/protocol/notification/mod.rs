@@ -1608,7 +1608,7 @@ impl NotificationProtocol {
 
     /// Handle next notification event.
     ///
-    /// Returns `true` when the user command stream was dropped.
+    /// Returns `true` when the user command stream was dropped or the transport service closed.
     async fn next_event(&mut self) -> bool {
         // biased select is used because the substream events must be prioritized above other events
         // that is because a closed substream is detected by either `substreams` or `negotiation`
@@ -1773,7 +1773,7 @@ impl NotificationProtocol {
                     self.on_substream_open_failure(substream, error).await;
                 }
                 Some(TransportEvent::DialFailure { peer, addresses }) => self.on_dial_failure(peer, addresses).await,
-                None => (),
+                None => return true,
             },
             result = self.pending_validations.select_next_some(), if !self.pending_validations.is_empty() => {
                 if let Err(error) = self.on_validation_result(result.0, result.1).await {
