@@ -330,7 +330,7 @@ impl Session {
         let schema = if fields.count == 0 {
             execution::physical_plan(&self.state, &plan).await?.schema()
         } else {
-            exported::offsets(plan.schema().as_arrow())?
+            exported::offsets(plan.schema().as_arrow())
         };
         Ok(Some((schema, fields)))
     }

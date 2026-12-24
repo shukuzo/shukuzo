@@ -94,7 +94,7 @@ fn project(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let schema = plan.schema();
     let mut expressions = Vec::new();
     for (index, (qualifier, field)) in schema.iter().enumerate() {
-        let target = exported::offset_type(field.data_type())?;
+        let target = exported::offset_type(field.data_type());
         if target != *field.data_type() {
             if expressions.is_empty() {
                 expressions.reserve(schema.fields().len());
@@ -225,7 +225,7 @@ impl ParameterFields {
             && !field.data_type().is_null()
             && let btree_map::Entry::Vacant(slot) = self.inferred.entry(ordinal)
         {
-            let _ = slot.insert(exported::offset_field(field)?);
+            let _ = slot.insert(exported::offset_field(field));
         }
         Ok(TreeNodeRecursion::Continue)
     }
@@ -285,7 +285,7 @@ impl Read {
             plan = plan.replace_params_with_values(parameters)?;
         }
         if self.describe {
-            return LogicalPlanBuilder::describe(exported::offsets(plan.schema().as_arrow())?)?
+            return LogicalPlanBuilder::describe(exported::offsets(plan.schema().as_arrow()))?
                 .build();
         }
         Ok(plan)
