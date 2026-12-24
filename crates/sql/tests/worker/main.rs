@@ -89,6 +89,10 @@ fn main() -> ExitCode {
         };
     }
 
+    // Jemalloc maps 2 MiB of index for every GiB of addresses it enters, so an image and its growth
+    // are only the same in every child when the children's layout is.
+    #[cfg(target_os = "linux")]
+    let _ = nix::sys::personality::set(nix::sys::personality::Persona::ADDR_NO_RANDOMIZE).unwrap();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     runtime.block_on(async {
@@ -1047,6 +1051,11 @@ async fn clean_worker_reuse_and_retirement() {
     let baseline_free = running.pool.free_bytes();
     let expected_free = running.started.pool - pool::charge(running.started.image).unwrap();
     assert_eq!(baseline_free, expected_free);
+    // A replacement may start before the zygote has reported the old worker's end, which returns
+    // that worker's memory.
+    let replaced = async |old| {
+        wait_worker(|_, worker| worker != old && running.pool.free_bytes() == baseline_free).await.1
+    };
 
     // Clean SQL queries (including VERSION AS OF, pallet table, and GetTables discovery)
     // must reuse the exact same worker PID with zero VersionPlanner/Client retention.
@@ -1117,15 +1126,11 @@ async fn clean_worker_reuse_and_retirement() {
     // OP_UP growth (> 24 MiB floor) must force worker exit.
     let (_, _) =
         run_sql(&running.server, "SELECT length(repeat('a', 40000000)) AS n").await.unwrap();
-    let (_, after_growth) = wait_worker(|_, _| true).await;
-    assert_ne!(after_growth, worker_pid, "OP_UP growth must retire SQL worker");
-    assert_eq!(running.pool.free_bytes(), baseline_free);
+    let after_growth = replaced(worker_pid).await;
 
     // SQL error / refusal must force worker exit.
     let _ = run_sql(&running.server, "SELECT 1 / 0").await.unwrap_err();
-    let (_, after_error) = wait_worker(|_, _| true).await;
-    assert_ne!(after_error, after_growth, "SQL error must retire SQL worker");
-    assert_eq!(running.pool.free_bytes(), baseline_free);
+    let after_error = replaced(after_growth).await;
 
     // Wasm runtime API invocation must force worker exit.
     let (wasm_batches, _) =
@@ -1134,9 +1139,7 @@ async fn clean_worker_reuse_and_retirement() {
         ScalarValue::try_from_array(wasm_batches[0].column(0), 0).unwrap(),
         ScalarValue::UInt32(Some(7))
     );
-    let (_, after_wasm) = wait_worker(|_, _| true).await;
-    assert_ne!(after_wasm, after_error, "Wasm call must retire SQL worker");
-    assert_eq!(running.pool.free_bytes(), baseline_free);
+    let after_wasm = replaced(after_error).await;
 
     // Cancellation (dropping an active DoGet stream) must force worker exit.
     let endless = "SELECT a.value, b.value FROM generate_series(1, 1000000) AS a(value) \
@@ -1146,17 +1149,14 @@ async fn clean_worker_reuse_and_retirement() {
     let mut active = running.server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     let _ = active.next().await.unwrap().unwrap();
     drop(active);
-    let (_, after_cancel) = wait_worker(|_, worker| worker != after_wasm).await;
-    assert_ne!(after_cancel, after_wasm);
-    assert_eq!(running.pool.free_bytes(), baseline_free);
+    let after_cancel = replaced(after_wasm).await;
 
     // A statement is described and then executed, and a worker serves 256 calls after its first.
     for served in 0..=128 {
         assert_eq!(wait_worker(|_, _| true).await.1, after_cancel, "retired after {served}");
         let _ = run_sql(&running.server, "SELECT 1 AS n").await.unwrap();
     }
-    let (_, after_reuses) = wait_worker(|_, worker| worker != after_cancel).await;
-    assert_eq!(running.pool.free_bytes(), baseline_free);
+    let after_reuses = replaced(after_cancel).await;
 
     // Declaration key upgrade must retire warm worker and replace zygote.
     running.pool.finalized(None);

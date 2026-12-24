@@ -64,6 +64,9 @@ frame-metadata = { workspace = true, features = ["current", "legacy", "std"] }
 sp-runtime = { workspace = true, features = ["serde"] }
 sp-crypto-hashing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true, features = ["personality"] }
+
 [lints]
 workspace = true
 

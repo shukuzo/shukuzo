@@ -9852,6 +9852,7 @@ dependencies = [
  "frame-metadata",
  "futures",
  "hex",
+ "nix 0.31.3",
  "parity-scale-codec",
  "parking_lot 0.12.5",
  "parquet",
