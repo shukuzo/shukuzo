@@ -555,9 +555,9 @@ impl Blob {
         Ok(Self { bytes: Vec::from(bytes), charge })
     }
 
-    /// Takes the file reader's buffer and charges the capacity it retains.
-    fn owned(bytes: Vec<u8>, budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
-        let charge = crate::import::charge(budget, bytes.capacity())?;
+    /// Takes the file reader's buffer and adjusts its existing charge to the capacity it retains.
+    fn owned(bytes: Vec<u8>, mut charge: Charge) -> Result<Self, StoreError> {
+        charge.resize(bytes.capacity())?;
         Ok(Self { bytes, charge })
     }
 
@@ -604,7 +604,7 @@ pub(crate) fn read(
         return Ok(Some(Content::Code(code)));
     }
     let mut workspace = crate::import::charge(budget, 0)?;
-    let blob = crate::state::kept::value(
+    let read = crate::state::kept::value(
         publication,
         &publication.core().chain.genesis_hash(),
         number,
@@ -612,14 +612,19 @@ pub(crate) fn read(
         &mut workspace,
         &mut |value| {
             let Some(value) = value else { return Ok(None) };
-            let blob = match value.bytes {
-                Cow::Borrowed(bytes) => Blob::try_new(bytes, budget)?,
-                Cow::Owned(bytes) => Blob::owned(bytes, budget)?,
-            };
-            Ok(Some(blob.shared()?))
+            Ok(Some(match value.bytes {
+                Cow::Borrowed(bytes) => Ok(Blob::try_new(bytes, budget)?),
+                Cow::Owned(bytes) => Err(bytes),
+            }))
         },
     )?;
-    Ok(blob.map(Content::Blob))
+    let blob = match read {
+        Some(Ok(blob)) => blob,
+        // reason: an owned buffer is still under the read's charge.
+        Some(Err(bytes)) => Blob::owned(bytes, workspace)?,
+        None => return Ok(None),
+    };
+    Ok(Some(Content::Blob(blob.shared()?)))
 }
 
 /// A runtime's code: derived where the runtime cache holds it, otherwise its kept bytes.
@@ -726,7 +731,8 @@ pub(crate) mod tests {
         let mut bytes = Vec::with_capacity(16);
         bytes.extend([7; 8]);
         let address = bytes.as_ptr();
-        let transferred = Blob::owned(bytes, Some(&small)).unwrap();
+        let charge = crate::import::charge(Some(&small), 16).unwrap();
+        let transferred = Blob::owned(bytes, charge).unwrap();
         assert_eq!(transferred.bytes().as_ptr(), address);
         assert_eq!((transferred.charged(), small.remaining()), (16, 0));
         drop(transferred);

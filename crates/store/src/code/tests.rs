@@ -959,6 +959,39 @@ fn returned_code_bytes_keep_their_charge() {
     assert_eq!(caller.remaining(), caller.limit());
 }
 
+/// A cold read of closed code needs room for its bytes once: the read's charge becomes the blob's.
+#[test]
+fn closed_code_is_charged_once() {
+    // A custom section of 1 << 19 bytes, longer than the file reader's workspace.
+    let mut code = kept::runtime(true);
+    code.extend([0, 0x80, 0x80, 0x20, 1, b'p']);
+    code.resize(code.len() + (1 << 19) - 2, 0);
+    let blocks_per_file = crate::limits::SEGMENT_BLOCKS;
+    let (_directory, store, [_, code]) = coded(
+        Input { codes: [kept::runtime(false), code], ..Input::kept(0) },
+        |number| usize::from(number != 0),
+        &[],
+        |_| None,
+        blocks_per_file + 1,
+        None,
+        blocks_per_file,
+    );
+    let hash = crate::code::history::hash(&code);
+    store.runtimes().forget_code(hash.0);
+    let caller = Arc::new(Budget::try_new(code.len() + (384 << 10)).unwrap());
+    let content = crate::code::history::read(
+        &crate::state::kept::Publication::current(store.core()),
+        store.runtimes(),
+        1,
+        &hash,
+        Some(&caller),
+    )
+    .unwrap();
+    let Some(Content::Blob(blob)) = content else { panic!("cold code is read as its bytes") };
+    assert_eq!(blob.bytes(), code);
+    assert_eq!(caller.remaining() + blob.charged(), caller.limit());
+}
+
 /// A capture requested under a caller's budget charges its sources to that budget, keeps it for
 /// the preparation of its runs, and returns every byte when it drops; a budget too small for its
 /// first slot refuses the capture.
