@@ -9,6 +9,7 @@ use std::os::fd::AsFd as _;
 use std::sync::{Arc, Barrier};
 
 use rustix::process::{self, Resource};
+use shukuzo_allocator::Mapping;
 use shukuzo_workers::pool::{Limits, ServingPool};
 use shukuzo_workers::serve::{self, Config, Generation, Inherited, Ready};
 use shukuzo_workers::shared_page::{
@@ -55,8 +56,9 @@ fn run_burst_64_threads() {
     let barrier = Barrier::new(BURST_THREADS);
 
     // Wave 1: synchronized 64-thread 320 MiB allocate / check / drop cycles.
+    let stacks = Mapping::Memory(BURST_THREADS * THREAD_STACK_BYTES);
     std::thread::scope(|scope| {
-        let threads = shukuzo_allocator::try_granted(BURST_THREADS * THREAD_STACK_BYTES, || {
+        let threads = shukuzo_allocator::try_granted(stacks, || {
             let spawn = |thread_idx: usize| {
                 let barrier = &barrier;
                 let peak_data = &peak_data;
@@ -141,8 +143,9 @@ fn run_spawn_blocking_burst(blocking: usize) {
     let workers: usize = 2;
     let stack_bytes: usize = 2 << 20;
     let grant = (workers + blocking) * stack_bytes;
+    let stacks = Mapping::Memory(grant);
     let runtime =
-        shukuzo_allocator::try_granted(grant, || -> io::Result<tokio::runtime::Runtime> {
+        shukuzo_allocator::try_granted(stacks, || -> io::Result<tokio::runtime::Runtime> {
             let runtime = Builder::new_multi_thread()
                 .worker_threads(workers)
                 .max_blocking_threads(blocking)

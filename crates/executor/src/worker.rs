@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use sc_executor::error::WasmError;
+use shukuzo_allocator::Mapping;
 use shukuzo_wasm_form::FormFile;
 use shukuzo_wasm_memory::{Bound, Growing};
 use sp_core::traits::{Externalities, ReadRuntimeVersion, ReadRuntimeVersionExt};
@@ -135,7 +136,9 @@ fn initialize(config: &mut wasmtime::Config) -> Result<Linker<Bound<Guest, Growi
 fn attach(linker: &Linker<Bound<Guest, Growing>>, file: FormFile) -> Result<Linked, WasmError> {
     let metadata = file.file().metadata().map_err(form::access)?;
     let bytes = usize::try_from(metadata.len()).map_err(form::access)?;
-    let Some(linked) = shukuzo_allocator::try_granted(bytes, || file.link(linker.engine())) else {
+    let Some(linked) =
+        shukuzo_allocator::try_granted(Mapping::File(bytes), || file.link(linker.engine()))
+    else {
         return Err(WasmError::Other(format!(
             "cannot create module: {}",
             rustix::io::Errno::NOMEM

@@ -32,6 +32,8 @@ use rustyline::error::ReadlineError;
 #[cfg(target_os = "linux")]
 use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_service::Configuration;
+#[cfg(target_os = "linux")]
+use shukuzo_allocator::Mapping;
 use shukuzo_core::block::Block;
 use shukuzo_node::blocking;
 use shukuzo_node::cli::logging::{LoggingError, event};
@@ -597,7 +599,7 @@ impl PreparedServing {
             config,
             id_provider: None,
         };
-        let prepared = shukuzo_allocator::try_granted(rpc_stack_grant, || {
+        let prepared = shukuzo_allocator::try_granted(Mapping::Memory(rpc_stack_grant), || {
             self.child.services.prepare(endpoint, |_| ())
         })
         .ok_or(ServingError::Allocation)?
@@ -735,11 +737,10 @@ fn spawn_wakeup_guard(
     services: &serving::Services,
     on_fatal: shukuzo_node::boundary::OnFatal,
 ) -> Result<shukuzo_node::rpc::remote::client::WakeupThread, ServingError> {
-    shukuzo_allocator::try_granted(shukuzo_workers::budget::THREAD_STACK_BYTES, || {
-        services.wakeup(on_fatal)
-    })
-    .ok_or(ServingError::Allocation)?
-    .map_err(ServingError::from)
+    let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_STACK_BYTES);
+    shukuzo_allocator::try_granted(stack, || services.wakeup(on_fatal))
+        .ok_or(ServingError::Allocation)?
+        .map_err(ServingError::from)
 }
 
 #[cfg(target_os = "linux")]
@@ -815,7 +816,8 @@ fn serving_root_budget(limit: usize) -> Result<Arc<shukuzo_core::memory::Budget>
 #[cfg(target_os = "linux")]
 fn spawn_grant_thread(budget: &Arc<shukuzo_core::memory::Budget>) -> Result<(), ServingError> {
     let worker_budget = Arc::clone(budget);
-    let _ = shukuzo_allocator::try_granted(shukuzo_workers::budget::THREAD_STACK_BYTES, || {
+    let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_STACK_BYTES);
+    let _ = shukuzo_allocator::try_granted(stack, || {
         #[expect(
             clippy::disallowed_methods,
             reason = "serving child stops the grant thread via Budget::stop_grower and exits without stalling respawn on an in-flight OP_UP"
@@ -934,9 +936,10 @@ fn prepare_granted_serving(
             .with_sockets(Arc::clone(&sockets)),
         )
     };
-    let runtime =
-        shukuzo_allocator::try_granted(serving.stack_bytes(), || serving_runtime(&budget))
-            .ok_or(ServingError::Allocation)??;
+    let runtime = shukuzo_allocator::try_granted(Mapping::Memory(serving.stack_bytes()), || {
+        serving_runtime(&budget)
+    })
+    .ok_or(ServingError::Allocation)??;
     let built = build_serving_child(
         &runtime,
         &budget,

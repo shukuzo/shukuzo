@@ -139,11 +139,21 @@ pub const fn settle() -> bool {
     true
 }
 
+/// What a mapping made outside the allocator takes.
+#[derive(Clone, Copy)]
+pub enum Mapping {
+    /// Bytes of memory, which the pool grants.
+    Memory(usize),
+    /// Bytes of a file mapped privately and never written. The kernel counts them as data until
+    /// they are read-only, but their pages stay the file's, so the pool grants nothing for them.
+    File(usize),
+}
+
 #[cfg(not(target_os = "linux"))]
 /// Run a mapping attempt without a kernel data account.
 #[expect(clippy::unnecessary_wraps, reason = "only the Linux grant ledger can refuse an attempt")]
 pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
-    _bytes: usize,
+    _mapping: Mapping,
     attempt: F,
 ) -> Option<Result<T, E>> {
     Some(attempt())
@@ -328,6 +338,8 @@ struct Ledger {
     tracked_bytes: usize,
     soft_bytes: usize,
     in_flight: usize,
+    /// Bytes of the [`Mapping::File`] attempts in flight, which the limit covers above `soft_bytes`.
+    file_bytes: usize,
     grew: bool,
     /// What the process maps beside its charged bytes, or zero until [`account`] states it.
     fixed_bytes: usize,
@@ -347,6 +359,7 @@ static GRANT: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
     tracked_bytes: 0,
     soft_bytes: 0,
     in_flight: 0,
+    file_bytes: 0,
     grew: false,
     fixed_bytes: 0,
     charged_bytes: 0,
@@ -398,7 +411,8 @@ impl Ledger {
     }
 
     fn apply_limit(&mut self, soft: usize) -> io::Result<()> {
-        let current = Some(u64::try_from(soft).map_err(|_overflow| io::ErrorKind::InvalidInput)?);
+        let limit = soft.saturating_add(self.file_bytes);
+        let current = Some(u64::try_from(limit).map_err(|_overflow| io::ErrorKind::InvalidInput)?);
         let maximum = Some(self.hard_bytes);
         process::setrlimit(Resource::Data, Rlimit { current, maximum })?;
         self.soft_bytes = soft;
@@ -422,7 +436,8 @@ impl Ledger {
         if grants_fd < 0_i32 {
             return Plan::Inactive;
         }
-        let Some(count) = data_bytes() else { exit_grant() };
+        let Some(mapped) = data_bytes() else { exit_grant() };
+        let count = mapped.saturating_sub(self.file_bytes);
         record_peak(count);
         let want = want(self, count);
         let current = self.soft_bytes;
@@ -503,6 +518,15 @@ impl Ledger {
     fn update_tracked(&mut self, count: usize, added: usize) {
         let base = if self.in_flight == 0 { count } else { self.tracked_bytes.max(count) };
         self.tracked_bytes = base.saturating_add(added);
+    }
+
+    fn resize_file(&mut self, file_bytes: usize) -> io::Result<()> {
+        let previous = core::mem::replace(&mut self.file_bytes, file_bytes);
+        let applied = self.apply_limit(self.soft_bytes);
+        if applied.is_err() {
+            self.file_bytes = previous;
+        }
+        applied
     }
 }
 
@@ -901,7 +925,9 @@ fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Opti
 
 #[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
-struct InFlight;
+struct InFlight {
+    file: usize,
+}
 
 #[cfg(target_os = "linux")]
 impl Drop for InFlight {
@@ -909,31 +935,48 @@ impl Drop for InFlight {
         {
             let mut lock = ledger();
             lock.in_flight -= 1;
+            if self.file != 0 {
+                let rest = lock.file_bytes - self.file;
+                if lock.resize_file(rest).is_err() {
+                    exit_grant();
+                }
+            }
         }
         settle_down_nonblocking();
     }
 }
 
 #[cfg(target_os = "linux")]
-/// Reserve `bytes` up front, returning `None` if refused, and hold the grant across `attempt`.
+/// Reserve `mapping` up front, returning `None` if refused, and hold the grant across `attempt`.
 ///
 /// Unhooked mappings created during `attempt` (such as fixed thread stacks) stay inside
 /// `tracked_bytes` instead of inflating `BASE_BLOCK` or failing with `EAGAIN`.
 pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
-    bytes: usize,
+    mapping: Mapping,
     attempt: F,
 ) -> Option<Result<T, E>> {
+    let (bytes, file) = match mapping {
+        Mapping::Memory(bytes) => (bytes, 0),
+        Mapping::File(bytes) => (0, bytes),
+    };
     let _in_flight_guard = {
         let mut socket = None;
         match settle_with(&mut socket, |_, _| bytes, Some(OP_UP)) {
             Settlement::Refused => return None,
-            Settlement::Inactive(mut lock) => lock.in_flight += 1,
+            Settlement::Inactive(mut lock) => {
+                lock.in_flight += 1;
+                InFlight { file: 0 }
+            }
             Settlement::Ready { mut lock, count } => {
+                if file != 0 {
+                    let files = lock.file_bytes + file;
+                    lock.resize_file(files).ok()?;
+                }
                 lock.update_tracked(count, bytes);
                 lock.in_flight += 1;
+                InFlight { file }
             }
         }
-        InFlight
     };
     Some(attempt())
 }

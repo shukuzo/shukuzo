@@ -44,6 +44,12 @@ const WASM: &str = r#"(module
             (br_if $more (i32.lt_u (local.get $n) (i32.const 8))))
         (i64.const 0)))"#;
 
+// Its 24 MiB image needs more than a worker starts with, but less than two heads above that.
+const SMALL: &str = r#"(module
+    (memory (export "memory") 384)
+    (data (i32.const 0) "a")
+    (data (i32.const 25165823) "z"))"#;
+
 struct Declaration {
     worker: Worker,
     directory: Directory,
@@ -112,6 +118,14 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
             let error = worker.call(&linked, &mut ext, "exhaust", &[]).unwrap_err();
             writeln!(socket, "{error}")?;
         }
+        [b'k'] => {
+            let socket = Arc::new(socket);
+            let file = directory.open(&name)?;
+            sample(&socket)?;
+            let linked = worker.link(file).unwrap();
+            sample(&socket)?;
+            drop(linked);
+        }
         [b's'] => {
             let socket = Arc::new(socket);
             ext.register_extension(ReadRuntimeVersionExt::new(Sample(Arc::clone(&socket))));
@@ -168,6 +182,9 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
         request.socket().write_all(&[command]).unwrap();
         if command == b's' {
             checkpoints(&request);
+        } else if command == b'k' {
+            let (_, floor) = observe(&request, "before link");
+            assert_eq!(observe(&request, "linked").1, floor);
         } else {
             let mut error = String::new();
             let _ = request.socket().read_to_string(&mut error).unwrap();
@@ -192,14 +209,20 @@ async fn run(pool: &Pool<()>, command: u8) -> pool::Ending {
 async fn exercise(pool: Pool<()>, commands: &[u8]) {
     for &command in commands {
         let ending = run(&pool, command).await;
-        assert_eq!(ending.refusal.is_none(), command == b's');
+        assert_eq!(ending.refusal.is_none(), matches!(command, b'l' | b's' | b'k'));
     }
 }
 
-fn check(path: &Path, head: &[u8; 32], other: &[u8; 32], budget: usize, commands: &[u8]) {
+fn check(
+    path: &Path,
+    head: &[u8; 32],
+    other: &[u8; 32],
+    (query_memory, query_bytes): (usize, usize),
+    commands: &[u8],
+) {
     let limits = Limits {
-        query_memory: budget,
-        query_bytes: 48 << 20,
+        query_memory,
+        query_bytes,
         stack_bytes: 8 << 20,
         call_bytes: 1 << 20,
         cpus: NonZeroUsize::MIN,
@@ -238,9 +261,11 @@ pub(crate) fn check_limits() {
         (hash, file.file().metadata().unwrap().len())
     };
     let (head, _) = prepare(r#"(module (memory (export "memory") 2048))"#);
+    let (small, _) = prepare(SMALL);
     let (other, bytes) = prepare(WASM);
     assert!(bytes >= u64::try_from(INITIAL).unwrap());
     let path = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
-    check(&path, &head, &other, INITIAL, b"li");
-    check(&path, &head, &other, BUDGET, b"sg");
+    check(&path, &head, &other, (INITIAL, 48 << 20), b"li");
+    check(&path, &head, &other, (BUDGET, 48 << 20), b"sg");
+    check(&path, &head, &small, (BUDGET, 24 << 20), b"k");
 }

@@ -34,6 +34,7 @@
 
 use core::ptr::NonNull;
 
+use shukuzo_allocator::Mapping;
 use wasmtime::{
     AsContextMut as _, Caller, Extern, ExternType, Func, Global, Instance, InstancePre, Memory,
     Store, StoreContextMut, TypedFunc, Val, WasmParams, WasmResults,
@@ -331,7 +332,7 @@ impl View for Growing {
         let view = &mut store.data_mut().view;
         let granted = if view.admits(initial) {
             view.heap_end = initial;
-            shukuzo_allocator::try_granted(initial, || pre.instantiate(store))
+            shukuzo_allocator::try_granted(Mapping::Memory(initial), || pre.instantiate(store))
         } else {
             None
         };
@@ -383,7 +384,7 @@ impl View for Growing {
             return;
         }
         view.heap_end = limit;
-        let grown = shukuzo_allocator::try_granted(limit - current, || {
+        let grown = shukuzo_allocator::try_granted(Mapping::Memory(limit - current), || {
             memory.grow(&mut access.0, pages - bytes / page)
         });
         if !matches!(grown, Some(Ok(_))) {

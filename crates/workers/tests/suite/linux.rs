@@ -12,6 +12,7 @@ use std::sync::Arc;
 use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
 use rustix::process::{self, Pid, PidfdFlags, Resource, Rlimit, Signal, WaitOptions};
+use shukuzo_allocator::Mapping;
 use shukuzo_workers::pool::{self, Call, Limits, Pool};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -170,23 +171,19 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     );
     // Exercise the public try_granted() primitive directly over raw anonymous mappings.
     let direct = 80 << 20;
-    assert!(
-        shukuzo_allocator::try_granted(crate::BUDGET.query_memory, || Ok::<(), ()>(())).is_none()
-    );
-    let reserved = shukuzo_allocator::try_granted(direct, || {
+    let whole = Mapping::Memory(crate::BUDGET.query_memory);
+    assert!(shukuzo_allocator::try_granted(whole, || Ok::<(), ()>(())).is_none());
+    let reserved = shukuzo_allocator::try_granted(Mapping::Memory(direct), || {
         let reserved = process::getrlimit(Resource::Data).current;
-        assert!(shukuzo_allocator::try_granted(1, || Ok::<(), ()>(())).is_some());
+        assert!(shukuzo_allocator::try_granted(Mapping::Memory(1), || Ok::<(), ()>(())).is_some());
         assert_eq!(process::getrlimit(Resource::Data).current, reserved);
-        assert!(
-            shukuzo_allocator::try_granted(crate::BUDGET.query_memory, || Ok::<(), ()>(()))
-                .is_none()
-        );
+        assert!(shukuzo_allocator::try_granted(whole, || Ok::<(), ()>(())).is_none());
         Ok::<_, ()>(reserved)
     })
     .expect("direct try_granted() probe must succeed")
     .unwrap();
     assert_eq!(process::getrlimit(Resource::Data).current, Some(u64::try_from(initial).unwrap()));
-    let mapped = shukuzo_allocator::try_granted(direct, || {
+    let mapped = shukuzo_allocator::try_granted(Mapping::Memory(direct), || {
         assert!(shukuzo_allocator::settle());
         assert_eq!(process::getrlimit(Resource::Data).current, reserved);
         let prot = ProtFlags::READ | ProtFlags::WRITE;

@@ -6,6 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Barrier};
 
 use rustix::process::{self, Resource, Rlimit};
+use shukuzo_allocator::Mapping;
 
 #[test]
 fn refused_grants_never_start_the_mapping() {
@@ -15,7 +16,9 @@ fn refused_grants_never_start_the_mapping() {
     shukuzo_allocator::install(socket, 1 << 30).unwrap();
     peer.write_all(&0_u64.to_le_bytes()).unwrap();
     let result: Option<rustix::io::Result<()>> =
-        shukuzo_allocator::try_granted(1 << 30, || panic!("mapping without a grant"));
+        shukuzo_allocator::try_granted(Mapping::Memory(1 << 30), || {
+            panic!("mapping without a grant")
+        });
     assert_eq!(result, None);
     let mut request = [0; shukuzo_allocator::MESSAGE_BYTES];
     peer.read_exact(&mut request).unwrap();
