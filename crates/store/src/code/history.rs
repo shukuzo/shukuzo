@@ -138,20 +138,16 @@ pub(crate) fn at(
 }
 
 /// The identities over `states`, from the one the first state has, each slot admitted to
-/// `admit` before it is allocated.
-pub(crate) fn identities<
-    T: ReadableTable<u32, Option<[u8; HASH_BYTES]>>,
-    F: FnMut(usize) -> Result<(), StoreError>,
->(
+/// `charge` before it is allocated.
+fn identities<T: ReadableTable<u32, Option<[u8; HASH_BYTES]>>>(
     table: &T,
     states: RangeInclusive<u32>,
-    mut admit: F,
+    charge: &mut Charge,
 ) -> Result<Vec<(u32, Option<H256>)>, StoreError> {
     let mut identities = Vec::new();
     for row in table.range(..=*states.end())?.rev() {
         let (block, hash) = row?;
-        file::raw::room(&mut identities, &mut admit)?;
-        identities.push((block.value(), hash.value().map(H256::from)));
+        push(&mut identities, (block.value(), hash.value().map(H256::from)), charge)?;
         if block.value() <= *states.start() {
             break;
         }
@@ -309,9 +305,7 @@ fn resolve_in(
 ) -> Result<(Vec<Resolved>, Charge), StoreError> {
     let mut charge = crate::import::charge(budget, 0)?;
     let mut working = crate::import::charge(budget, 0)?;
-    let identities = identities(current.identities()?, states.clone(), |bytes| {
-        working.grow(bytes).map_err(StoreError::from)
-    })?;
+    let identities = identities(current.identities()?, states.clone(), &mut working)?;
     let start = current
         .history_start(store.chain().blocks_per_file())?
         .map(crate::close::HistoryStart::flat);
@@ -483,7 +477,8 @@ pub(crate) fn content(store: &Store, hash: &[u8; HASH_BYTES]) -> Result<Content,
     }
     let Some(head) = store.head() else { return Err(StoreError::MissingCode { block: 0 }) };
     let head = head.0;
-    let identities = identities(store.core().published.load().identities()?, 0..=head, |_| Ok(()))?;
+    let identities =
+        identities(store.core().published.load().identities()?, 0..=head, &mut Charge::default())?;
     let Some(at) =
         identities.iter().rposition(|(_, value)| value.is_some_and(|value| value.0 == *hash))
     else {
@@ -664,12 +659,9 @@ pub(crate) fn changed(
     let Some(element) = changes.merkle_rows().find(|row| row.key == well_known_keys::CODE) else {
         return Err(StoreError::MissingRecord);
     };
-    match (changes.storage_row(at).1, element.value) {
+    match (changes.storage_row(at).1, authenticated_value(element.value.as_ref())) {
         (None, None) => Ok(Some(None)),
-        (Some(_), Some(StorageBytes { hashed: true, bytes })) => {
-            Ok(Some(Some(H256::from_slice(bytes))))
-        }
-        (Some(_), Some(StorageBytes { hashed: false, bytes })) => Ok(Some(Some(hash(bytes)))),
+        (Some(_), Some(identity)) => Ok(Some(Some(identity))),
         (Some(_), None) | (None, Some(_)) => Err(StoreError::RecordMismatch),
     }
 }
@@ -706,7 +698,12 @@ pub(crate) mod tests {
     ) -> Vec<(u32, Option<sp_core::H256>)> {
         let read = redb::ReadableDatabase::begin_read(store.core().db.as_ref()).unwrap();
         let table = read.open_table(crate::code::history::IDENTITIES).unwrap();
-        crate::code::history::identities(&table, states, |_| Ok(())).unwrap()
+        crate::code::history::identities(
+            &table,
+            states,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap()
     }
 
     impl Blob {

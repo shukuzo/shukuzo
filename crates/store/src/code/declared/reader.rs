@@ -34,10 +34,7 @@ fn required(layout: &Outer, kind: OuterEnum) -> Result<&Stored, StoreError> {
         Some(Ok(stored)) => Ok(stored),
         Some(Err(reason)) => Err(StoreError::UnreadDeclaration(Box::new((**reason).clone()))),
         None => {
-            let name = match kind {
-                OuterEnum::Call => "outer call",
-                OuterEnum::Event => "outer event",
-            };
+            let name = kind.slot(["outer call", "outer event"]);
             Err(DecodeError::MissingDeclaration { path: String::from(name) }.into())
         }
     }
@@ -71,22 +68,18 @@ impl Resolved {
         tree: &'tree Tree,
         definitions: &'tree [Tree],
     ) -> Result<Binding<'tree>, StoreError> {
-        let mut needed = References::reachable(tree, definitions);
-        let mut outer = [None, None];
-        // Bound: each pass fills one of two outer slots until none is needed or lookup fails.
-        loop {
-            if needed.calls && outer[0].is_none() {
-                let stored = self.outer(OuterEnum::Call)?;
-                outer[0] = Some(stored);
-                needed.events |= stored.peer() == Some(OuterEnum::Event);
-            } else if needed.events && outer[1].is_none() {
-                let stored = self.outer(OuterEnum::Event)?;
-                outer[1] = Some(stored);
-                needed.calls |= stored.peer() == Some(OuterEnum::Call);
-            } else {
-                break;
-            }
-        }
+        let outer = dependencies(References::required(&[tree], definitions), |kind| {
+            let stored = self.outer(kind)?;
+            let peer = stored.peer();
+            Ok((
+                Some(stored),
+                References {
+                    calls: peer == Some(OuterEnum::Call),
+                    events: peer == Some(OuterEnum::Event),
+                    errors: false,
+                },
+            ))
+        })?;
         Ok(Binding { tree, definitions, outer })
     }
 
@@ -239,17 +232,13 @@ fn readable(
     if start == 0 {
         return Ok(Some(states.clone()));
     }
-    let mut first = None;
-    for selection in code::declared::selections(table, states.clone())?.rev() {
+    for selection in code::declared::selections(table, states.clone())? {
         let (state, runtime) = selection?;
         if matches!(runtime, Runtime::Read(_)) {
-            first = Some(state.max(start)..=*states.end());
-        }
-        if state <= start {
-            break;
+            return Ok(Some(state.max(start)..=*states.end()));
         }
     }
-    Ok(first)
+    Ok(None)
 }
 
 pub(crate) fn steps(
@@ -484,10 +473,7 @@ fn load_outers_in(
     let (mut start, mut bound) = (0_u32, end);
     let mut input = Input::Recorded { table, state };
     let layouts = dependencies(needed, |kind| {
-        let name = match kind {
-            OuterEnum::Call => Kind::OuterCall,
-            OuterEnum::Event => Kind::OuterEvent,
-        };
+        let name = kind.slot([Kind::OuterCall, Kind::OuterEvent]);
         let row = input.load(name, "", "", charge)?;
         if let Some(row) = &row {
             start = start.max(row.state);
@@ -1137,6 +1123,28 @@ pub(crate) fn runtimes<F: FnMut(Run, Charge) -> Result<bool, StoreError>>(
     })
 }
 
+/// The runtime selection holding at `state` and its uninterrupted interval through `head`.
+fn selection_at(
+    table: &DeclarationsTable,
+    state: u32,
+    head: u32,
+) -> Result<(RangeInclusive<u32>, Option<Runtime>), StoreError> {
+    let mut start = 0;
+    let mut end = head;
+    let mut active = None;
+    for selection in code::declared::selections(table, state..=head)? {
+        let (at, runtime) = selection?;
+        if at <= state {
+            start = at;
+            active = Some(runtime);
+        } else {
+            end = at - 1;
+            break;
+        }
+    }
+    Ok((start..=end, active))
+}
+
 /// The post-state runtime holding at `block`, with its complete post-state interval through `head`.
 pub(crate) fn post_state_runtime(
     read: &redb::ReadTransaction,
@@ -1148,18 +1156,7 @@ pub(crate) fn post_state_runtime(
         return Ok(None);
     }
     let table = read.open_table(code::declared::DECLARATIONS)?;
-    let mut current: Option<(u32, Runtime)> = None;
-    let mut end = head;
-    for selection in code::declared::selections(&table, block..=head)? {
-        let (state, runtime) = selection?;
-        if state <= block {
-            current = Some((state, runtime));
-        } else {
-            end = state.saturating_sub(1);
-            break;
-        }
-    }
-    let Some((start, runtime)) = current else { return Ok(None) };
+    let (blocks, Some(runtime)) = selection_at(&table, block, head)? else { return Ok(None) };
     let Some(code) = runtime.code() else { return Ok(None) };
     let prepared = read.open_table(crate::runtime::PREPARED)?;
     let Selected { spec, resolution: Some(resolution), metadata: _ } =
@@ -1167,7 +1164,7 @@ pub(crate) fn post_state_runtime(
     else {
         return Err(StoreError::RecordMismatch);
     };
-    Ok(Some(Run { blocks: start..=end, spec, resolution }))
+    Ok(Some(Run { blocks, spec, resolution }))
 }
 
 /// The source state of missing code and the executing block of an absent API are distinct.
@@ -1441,25 +1438,11 @@ pub(crate) fn errors_at(
             state: ErrorDeclarations::Untyped,
         });
     }
-    let mut valid_from = 0;
-    let mut valid_until = head;
-    let mut active = None;
-    for row in code::declared::selections(table, state..=head)? {
-        let (at, runtime) = row?;
-        if at <= state {
-            valid_from = at;
-            active = Some(runtime);
-        } else {
-            valid_until = at - 1;
-            break;
-        }
-    }
+    let (span, active) = selection_at(table, state, head)?;
     if !matches!(active, Some(Runtime::Read(_))) {
-        return Ok(ErrorsAt {
-            states: valid_from..=valid_until,
-            state: ErrorDeclarations::Untyped,
-        });
+        return Ok(ErrorsAt { states: span, state: ErrorDeclarations::Untyped });
     }
+    let (mut valid_from, mut valid_until) = span.into_inner();
 
     let mut collector = ErrorCollector {
         input: Input::Recorded { table, state },

@@ -264,21 +264,12 @@ pub struct References {
 impl References {
     /// The outer declarations a reader needs to bind these trees.
     pub fn required(trees: &[&Tree], definitions: &[Tree]) -> Self {
-        let mut needed = Self::default();
-        for tree in trees {
-            let each = Self::reachable(tree, definitions);
-            needed.calls |= each.calls;
-            needed.events |= each.events;
-            needed.errors |= each.errors;
-        }
-        needed
-    }
-
-    pub(crate) fn reachable(tree: &Tree, definitions: &[Tree]) -> Self {
         let mut references = Self::default();
         let mut visited = vec![false; definitions.len()];
         let mut pending = Vec::with_capacity(definitions.len());
-        references.visit(tree, Some((&mut visited, &mut pending)), WALK);
+        for tree in trees {
+            references.visit(tree, Some((&mut visited, &mut pending)), WALK);
+        }
         // Bound: each definition slot enters `pending` at most once.
         while let Some(index) = pending.pop() {
             if let Some(body) = definitions.get(index) {
