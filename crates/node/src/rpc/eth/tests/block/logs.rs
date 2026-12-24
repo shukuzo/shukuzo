@@ -552,6 +552,9 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
     let (server, _methods) = subscription_server(&node, 1);
     let mut ws = socket(&server).await;
     let answers = connections.recv().await.unwrap().answers;
+    // reason: the session releases its upgrade's input credit before it writes a pong.
+    ws.0.send_ping().await.unwrap();
+    assert!(matches!(ws.1.receive().await.unwrap(), ReceivedMessage::Pong));
     let before = answers.remaining();
     let id = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
     shukuzo_test_utils::wait::completed("the idle subscription releases its answer", async {
