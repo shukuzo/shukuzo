@@ -1,20 +1,17 @@
-//! Bit lengths, store widths and bit orders decoded into Arrow and reconstructed, beside
-//! scale-bits conversion and metadata-driven skipping on the same bytes.
+//! Bit lengths, store widths and bit orders, beside scale-bits.
 
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanBuilder, ListBuilder};
 use arrow::datatypes::{DataType, Field};
 use scale_bits::scale::format::{Format, OrderFormat, StoreFormat};
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefBitSequence};
+use scale_info::{TypeDef, TypeDefBitSequence};
 
-const COUNT: usize = 256;
-const ROWS: usize = 1024;
+use crate::payload_cases;
+use crate::support::schema;
 
 pub(crate) fn run() {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<(u8, u16, u32, u64, ())>()).id;
-    let registry: PortableRegistry = registry.into();
+    let (registry, id) = schema::registry::<(u8, u16, u32, u64, ())>();
     let TypeDef::Tuple(tuple) = &registry.types[id as usize].ty.type_def else {
         panic!("store declarations form a tuple")
     };
@@ -35,61 +32,37 @@ pub(crate) fn run() {
                 bit_store_type: (*store_id).into(),
                 bit_order_type: ids[4].into(),
             });
-            let declared = crate::columns::portable(registry, id);
-            let program = declared.program();
+            let declared = schema::from_registry(registry, id);
             let format = Format::new(store, order);
             for bits in [0, 1, width + 1, 4096] {
-                let values: Vec<Vec<bool>> = (0..COUNT)
+                let values: Vec<Vec<bool>> = (0..payload_cases::MAX_ROWS)
                     .map(|row| (0..bits).map(|bit| (row + bit) % 3 == 0).collect())
                     .collect();
-                let encoded: Vec<_> = values
-                    .iter()
-                    .map(|value| scale_bits::encode_using_format(value.iter().copied(), format))
-                    .collect();
-                for count in [1, 16, COUNT] {
+                let encode = |values: &[Vec<bool>]| -> Vec<_> {
+                    values
+                        .iter()
+                        .map(|value| scale_bits::encode_using_format(value.iter().copied(), format))
+                        .collect()
+                };
+                let encoded = encode(&values);
+                for count in payload_cases::BATCHES {
                     let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
-                    let mut rest = inputs.clone();
-                    let mut decode = || {
-                        crate::columns::finish(crate::columns::fill(&program, &inputs, &mut rest))
-                    };
-                    let column = Arc::clone(decode().value());
-                    let library = || library(&inputs, format, program.field(), count * bits);
-                    assert_eq!(column.as_ref(), library().as_ref());
-                    let encode = || {
-                        (0..count)
-                            .map(|row_index| declared.encode(column.as_ref(), row_index))
-                            .collect::<Vec<_>>()
-                    };
-                    let name =
-                        format!("{count} bit sequences of {bits} bits with {store:?} {order:?}");
-                    let iterations = (ROWS / count) as u32;
-                    shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
-                    shukuzo_test_utils::bench::bench(
-                        &format!("read {name} with scale-bits into Arrow"),
-                        iterations,
-                        library,
+                    crate::columns::round_trip(
+                        &declared,
+                        &format!("{count} bit sequences of {bits} bits with {store:?} {order:?}"),
+                        &inputs,
+                        ("scale-bits", |inputs| {
+                            array(inputs, format, &declared.field, count * bits)
+                        }),
+                        ("scale-bits", |_| encode(&values[..count])),
                     );
-                    shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
-                    shukuzo_test_utils::bench::bench(
-                        &format!("write {name} with scale-bits"),
-                        iterations,
-                        || {
-                            values[..count]
-                                .iter()
-                                .map(|value| {
-                                    scale_bits::encode_using_format(value.iter().copied(), format)
-                                })
-                                .collect::<Vec<_>>()
-                        },
-                    );
-                    crate::columns::measure_pass(&declared, &program, &inputs, &name, iterations);
                 }
             }
         }
     }
 }
 
-fn library(inputs: &[&[u8]], format: Format, field: &Field, bits: usize) -> ArrayRef {
+fn array(inputs: &[&[u8]], format: Format, field: &Field, bits: usize) -> ArrayRef {
     let DataType::List(item) = field.data_type() else { panic!("bits form a list of booleans") };
     let mut builder = ListBuilder::with_capacity(BooleanBuilder::with_capacity(bits), inputs.len())
         .with_field(Arc::clone(item));

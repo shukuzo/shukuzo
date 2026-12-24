@@ -1,25 +1,20 @@
-//! Storage suffixes decoded into Arrow and reconstructed, beside frame-decode, native hashing,
-//! the codec and Arrow on identical keys. Opaque hashes are copied without decoding a value.
+//! Storage key suffixes decoded into Arrow and rebuilt from it, beside frame-decode, the codec
+//! and native hashing on identical keys. A hash alone decodes to its own bytes and is never rebuilt.
 
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray};
-use arrow::datatypes::{DataType, FieldRef};
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use scale_info::{PortableRegistry, Registry};
+use scale_info::PortableRegistry;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::storage::{self, KeyBatch};
 
-use crate::columns::Declared;
-
-const COUNT: usize = 256;
-const ROWS: usize = 4096;
+use crate::support::schema;
+use crate::{columns, payload_cases};
 
 pub(crate) fn run() {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<Vec<u8>>()).id;
-    let declared = crate::columns::portable(registry.into(), id);
+    let declared = schema::schema::<Vec<u8>>();
     let programs = [declared.program()];
     let prefix = frame_decode::storage::encode_storage_key_prefix("Pallet", "Map");
     for hasher in [
@@ -32,106 +27,73 @@ pub(crate) fn run() {
         StorageHasher::Twox256,
     ] {
         let info = StorageInfo {
-            keys: vec![StorageKeyInfo { hasher, key_id: id }].into(),
-            value_id: id,
+            keys: vec![StorageKeyInfo { hasher, key_id: declared.id }].into(),
+            value_id: declared.id,
             default_value: None,
             use_old_v9_storage_hashers: false,
         };
         let widths: &[usize] = if hasher.ends_with_key() { &[0, 32, 4096] } else { &[32] };
         for &width in widths {
-            let keys: Vec<_> = (0..COUNT)
-                .map(|row| {
-                    let value = vec![row as u8; width];
-                    let suffix = if hasher.ends_with_key() {
-                        suffix(hasher, &value)
-                    } else {
-                        hash(hasher, &value.encode())[..hasher.len_excluding_key()].to_vec()
-                    };
-                    [prefix.as_slice(), &suffix].concat()
-                })
+            let keys: Vec<_> = (0..payload_cases::MAX_ROWS)
+                .map(|row| [&prefix[..], &suffix(hasher, &vec![row as u8; width])].concat())
                 .collect();
-            for count in [1, 16, COUNT] {
+            for count in payload_cases::BATCHES {
                 let keys = &keys[..count];
-                let suffixes: Vec<_> = keys.iter().map(|key| &key[32..]).collect();
-                let name = if hasher.ends_with_key() {
-                    format!("{count} storage keys of {width} bytes with {hasher:?}")
-                } else {
-                    format!("{count} opaque storage keys with {hasher:?}")
-                };
+                let suffixes: Vec<_> = keys.iter().map(|key| &key[prefix.len()..]).collect();
                 let decode = || {
                     KeyBatch::try_new(&programs, &[hasher], &suffixes, &mut Charge::default())
                         .unwrap()
                 };
+                let library = || library(keys, &info, declared.registry());
                 let batch = decode();
                 let (_, column) = batch.columns().next().unwrap();
-                let (_, expected) = library(keys, &info, &declared);
-                assert_eq!(column.as_ref(), expected.as_ref(), "{name}");
-                let encode = || {
-                    if hasher.ends_with_key() {
-                        (0..count)
-                            .map(|index| {
-                                let encoded = declared.encode(column.as_ref(), index);
-                                let mut output =
-                                    Vec::with_capacity(hasher.len_excluding_key() + encoded.len());
-                                storage::append_reversible_key(hasher, &encoded, &mut output)
-                                    .unwrap();
-                                output
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        let hashes = column.as_fixed_size_binary();
-                        (0..count).map(|row| hashes.value(row).to_vec()).collect::<Vec<_>>()
-                    }
-                };
-                assert!(encode().iter().map(Vec::as_slice).eq(suffixes.iter().copied()), "{name}");
-                let iterations = (ROWS / count) as u32;
+                let name = format!("{count} storage keys of {width} bytes with {hasher:?}");
+                assert_eq!(column.as_ref(), library().as_ref(), "{name}");
+                let iterations = columns::iterations(count);
                 shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
                 shukuzo_test_utils::bench::bench(
                     &format!("parse {name} with frame-decode and Arrow"),
                     iterations,
-                    || library(keys, &info, &declared),
+                    library,
                 );
-                shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
-                let floor = if hasher.ends_with_key() {
-                    format!("reconstruct {name} with the codec and hashing")
-                } else {
-                    format!("copy {name} from Arrow")
+                if !hasher.ends_with_key() {
+                    continue;
+                }
+
+                let encode = || {
+                    (0..count)
+                        .map(|row| {
+                            let encoded = declared.encode(column.as_ref(), row).unwrap().unwrap();
+                            let mut output =
+                                Vec::with_capacity(hasher.len_excluding_key() + encoded.len());
+                            storage::append_reversible_key(hasher, &encoded, &mut output).unwrap();
+                            output
+                        })
+                        .collect::<Vec<_>>()
                 };
-                shukuzo_test_utils::bench::bench(&floor, iterations, || {
-                    if hasher.ends_with_key() {
-                        let values = column.as_binary::<i32>();
-                        (0..count).map(|row| suffix(hasher, values.value(row))).collect::<Vec<_>>()
-                    } else {
-                        let hashes = column.as_fixed_size_binary();
-                        (0..count).map(|row| hashes.value(row).to_vec()).collect::<Vec<_>>()
-                    }
-                });
+                let hash = || {
+                    let values = column.as_binary::<i32>();
+                    (0..count).map(|row| suffix(hasher, values.value(row))).collect::<Vec<_>>()
+                };
+                assert_eq!(encode(), suffixes, "{name}");
+                assert_eq!(hash(), suffixes, "{name}");
+                shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
+                shukuzo_test_utils::bench::bench(
+                    &format!("encode {name} with the codec and hashing"),
+                    iterations,
+                    hash,
+                );
             }
         }
     }
 }
 
-fn library(
-    keys: &[Vec<u8>],
-    info: &StorageInfo<'_, u32>,
-    declared: &Declared,
-) -> (FieldRef, ArrayRef) {
-    let hasher = info.keys[0].hasher;
-    let values = keys.iter().map(|key| part(key, info, declared.registry()));
-    let field = &declared.field;
-    if hasher.ends_with_key() {
-        (Arc::clone(field), Arc::new(BinaryArray::from_iter_values(values)))
+fn library(keys: &[Vec<u8>], info: &StorageInfo<'_, u32>, registry: &PortableRegistry) -> ArrayRef {
+    let values = keys.iter().map(|key| part(key, info, registry));
+    if info.keys[0].hasher.ends_with_key() {
+        Arc::new(BinaryArray::from_iter_values(values))
     } else {
-        (
-            Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(DataType::FixedSizeBinary(hasher.len_excluding_key() as i32))
-                    .with_nullable(false),
-            ),
-            Arc::new(FixedSizeBinaryArray::try_from_iter(values).unwrap()),
-        )
+        Arc::new(FixedSizeBinaryArray::try_from_iter(values).unwrap())
     }
 }
 
@@ -151,12 +113,16 @@ fn part<'a>(key: &'a [u8], info: &StorageInfo<'_, u32>, registry: &PortableRegis
     }
 }
 
+/// What follows the prefix in the key of `value`.
 fn suffix(hasher: StorageHasher, value: &[u8]) -> Vec<u8> {
     let width = hasher.len_excluding_key();
     let mut suffix = vec![0; width];
     value.encode_to(&mut suffix);
     let digest = hash(hasher, &suffix[width..]);
     suffix[..width].copy_from_slice(&digest[..width]);
+    if !hasher.ends_with_key() {
+        suffix.truncate(width);
+    }
     suffix
 }
 

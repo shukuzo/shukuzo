@@ -1,12 +1,10 @@
-//! Null rows and finishing unwritten columns, beside direct Arrow null-array construction.
-//! Finish-only calls receive decoders whose null rows were appended before measurement.
+//! Null rows appended to columns that hold nothing else, beside arrow's own null arrays.
 
 use scale_info::TypeInfo;
 use shukuzo_core::memory::Charge;
 
-use crate::columns;
-
-const ROWS: usize = 4096;
+use crate::support::schema;
+use crate::{columns, payload_cases};
 
 pub(crate) fn run() {
     measure::<u32>("u32");
@@ -18,34 +16,22 @@ pub(crate) fn run() {
 }
 
 fn measure<T: TypeInfo + 'static>(shape: &str) {
-    let declared = columns::schema::<T>();
+    let declared = schema::schema::<T>();
     let program = declared.program();
-    let field = &declared.field;
-    for count in [1, 16, 256] {
-        let filled = || {
+    for count in payload_cases::BATCHES {
+        let ours = || {
             let mut charge = Charge::default();
             let mut decoder = program.decoder(count, &mut charge).unwrap();
             for _ in 0..count {
                 decoder.append_null(&mut charge).unwrap();
             }
-            (decoder, charge)
+            columns::finish((decoder, charge))
         };
-        let finish = || columns::finish(filled());
-        let arrow = || arrow::array::new_null_array(field.data_type(), count);
-        let column = finish();
-        assert_eq!(column.value().as_ref(), arrow().as_ref());
+        let library = || arrow::array::new_null_array(declared.field.data_type(), count);
+        assert_eq!(ours().value().as_ref(), library().as_ref());
         let name = format!("{count} null {shape} rows");
-        let iterations = (ROWS / count) as u32;
-        shukuzo_test_utils::bench::bench(&format!("append and finish {name}"), iterations, finish);
-        shukuzo_test_utils::bench::bench(
-            &format!("append and finish {name} with arrow"),
-            iterations,
-            arrow,
-        );
-        let mut decoders: Vec<_> = (0..=iterations).map(|_| filled()).collect();
-        shukuzo_test_utils::bench::bench(&format!("finish {name}"), iterations, || {
-            columns::finish(decoders.pop().unwrap())
-        });
-        shukuzo_test_utils::bench::bench(&format!("finish {name} with arrow"), iterations, arrow);
+        let iterations = columns::iterations(count);
+        shukuzo_test_utils::bench::bench(&format!("append {name}"), iterations, ours);
+        shukuzo_test_utils::bench::bench(&format!("build {name} with arrow"), iterations, library);
     }
 }

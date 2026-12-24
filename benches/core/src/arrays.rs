@@ -8,30 +8,30 @@ use arrow::array::{
 };
 use arrow::buffer::{BooleanBuffer, OffsetBuffer};
 use arrow::datatypes::DataType;
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive};
+use scale_info::{TypeDef, TypeDefPrimitive};
 
-use crate::columns;
-
-const COUNT: usize = 256;
+use crate::support::schema;
+use crate::{columns, payload_cases};
 
 pub(crate) fn run() {
     fixed::<0>();
     fixed::<4>();
     fixed::<64>();
-    columns::measure(&columns::schema::<()>(), "unit values", &[(); COUNT], |values, _| {
-        Arc::new(BooleanArray::new(BooleanBuffer::new_set(values.len()), None))
-    });
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<[u8; 32]>()).id;
-    let registry: PortableRegistry = registry.into();
-    let values: Vec<_> = (0..COUNT).map(|row| [row as u8; 32]).collect();
+    columns::measure(
+        &schema::schema::<()>(),
+        "unit values",
+        &[(); payload_cases::MAX_ROWS],
+        |values, _| Arc::new(BooleanArray::new(BooleanBuffer::new_set(values.len()), None)),
+    );
+    let (registry, id) = schema::registry::<[u8; 32]>();
+    let values: Vec<_> = (0..payload_cases::MAX_ROWS).map(|row| [row as u8; 32]).collect();
     for (name, primitive) in [
         ("unsigned 256 bit integers", TypeDefPrimitive::U256),
         ("signed 256 bit integers", TypeDefPrimitive::I256),
     ] {
         let mut registry = registry.clone();
         registry.types[id as usize].ty.type_def = TypeDef::Primitive(primitive);
-        columns::measure(&columns::portable(registry, id), name, &values, |values, _| {
+        columns::measure(&schema::from_registry(registry, id), name, &values, |values, _| {
             Arc::new(
                 FixedSizeBinaryArray::try_from_iter(values.iter().map(<[u8; 32]>::as_slice))
                     .unwrap(),
@@ -41,10 +41,11 @@ pub(crate) fn run() {
 }
 
 fn fixed<const N: usize>() {
-    let values: Vec<[u32; N]> =
-        (0..COUNT).map(|row| core::array::from_fn(|item| (row * N + item) as u32)).collect();
+    let values: Vec<[u32; N]> = (0..payload_cases::MAX_ROWS)
+        .map(|row| core::array::from_fn(|item| (row * N + item) as u32))
+        .collect();
     columns::measure(
-        &columns::schema::<[u32; N]>(),
+        &schema::schema::<[u32; N]>(),
         &format!("arrays of {N} u32 values"),
         &values,
         |values, field| {

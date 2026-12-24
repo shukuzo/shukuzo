@@ -11,15 +11,17 @@ use sp_trie::{LayoutV0, NodeCodec, PrefixedMemoryDB};
 use trie_db::node::{Node, Value};
 use trie_db::{ChildReference, NibbleSlice, NibbleVec, NodeCodec as _, TrieBuilder};
 
+use crate::{columns, payload_cases};
+
 type Nodes = PrefixedMemoryDB<BlakeTwo256>;
 
-const WORK: usize = 1024;
+const CALLS: u32 = 1024;
 
 pub(crate) fn run() {
     movement();
     for (short, kind) in [(true, "short"), (false, "prefix")] {
         for bytes in [8, 64] {
-            for count in [1, 16, 256] {
+            for count in payload_cases::BATCHES {
                 let mut rows: Vec<_> = (0..count)
                     .map(|index| {
                         let key = if short {
@@ -58,8 +60,8 @@ fn movement() {
                 };
                 assert_eq!(ours(), sdk());
                 let name = format!("reposition a {name} by {depth} nibbles");
-                shukuzo_test_utils::bench::bench(&name, WORK as u32, ours);
-                shukuzo_test_utils::bench::bench(&format!("{name} with trie-db"), WORK as u32, sdk);
+                shukuzo_test_utils::bench::bench(&name, CALLS, ours);
+                shukuzo_test_utils::bench::bench(&format!("{name} with trie-db"), CALLS, sdk);
             }
             for (from, depth) in
                 [(0, 0), (0, 1), (0, 64), (1, 0), (1, 32), (64, 0), (64, 63), (64, 64)]
@@ -69,8 +71,8 @@ fn movement() {
                 let sdk = || descendant(&prefix, from, depth, &node);
                 assert_eq!(ours(), sdk());
                 let name = format!("reencode a {name} from {from} to {depth} nibbles");
-                shukuzo_test_utils::bench::bench(&name, WORK as u32, ours);
-                shukuzo_test_utils::bench::bench(&format!("{name} with trie-db"), WORK as u32, sdk);
+                shukuzo_test_utils::bench::bench(&name, CALLS, ours);
+                shukuzo_test_utils::bench::bench(&format!("{name} with trie-db"), CALLS, sdk);
             }
         }
     }
@@ -171,7 +173,7 @@ fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
     assert_eq!(actual, root);
     assert_eq!(live(nodes), expected);
     let count = rows.len();
-    let iterations = (WORK / count) as u32;
+    let iterations = columns::iterations(count);
     let values: Vec<_> =
         (0..=iterations).map(|_| MerkleValues::try_new(boundaries.clone()).unwrap()).collect();
     let mut index = 0;
@@ -193,11 +195,6 @@ fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
     shukuzo_test_utils::bench::bench(&format!("materialize {name} again"), iterations, || {
         materialize(&warm)
     });
-    shukuzo_test_utils::bench::bench(
-        &format!("materialize {name} again with trie-db"),
-        iterations,
-        || build(rows),
-    );
 }
 
 fn materialize(values: &MerkleValues) -> (H256, Nodes) {

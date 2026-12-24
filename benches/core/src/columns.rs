@@ -1,127 +1,55 @@
+//! Values of one declared type decoded, encoded and passed over by the core library, beside
+//! another library doing the same work on the same bytes.
+
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef};
-use arrow::datatypes::{DataType, Field, FieldRef};
-use frame_metadata::v14::{ExtrinsicMetadata, RuntimeMetadataV14};
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
+use arrow::array::ArrayRef;
+use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use scale_decode::visitor::IgnoreVisitor;
-use scale_info::{PortableRegistry, Registry, TypeInfo};
-use shukuzo_core::decode::program::declared::{Binding, Selection};
-use shukuzo_core::decode::program::walk::{self, Stored};
+use scale_info::form::PortableForm;
+use scale_info::{
+    Path, PortableRegistry, PortableType, Type, TypeDef, TypeDefComposite, TypeDefPrimitive,
+};
+use shukuzo_core::decode::Column;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::decode::program::{Decoder, Program};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
-use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
-use shukuzo_core::ss58::Format;
 
-const ROWS: usize = 4096;
+use crate::payload_cases;
+use crate::support::schema::Declared;
 
-pub(crate) fn stored_outers(runtime: &Runtime<'_>) -> [Option<Stored>; 2] {
-    let [call, event] = runtime.outer();
-    let pack = |kind, id| {
-        let bytes = walk::encode(kind, &runtime.outer_tree(id).unwrap(), |site| {
-            Ok(if matches!(site.tree, Tree::Account) {
-                vec![(String::from("account"), 0)]
-            } else {
-                Vec::new()
-            })
-        })
-        .unwrap();
-        Stored::read(&bytes, &mut Charge::default()).unwrap()
+/// The rows each line works through, so that every batch size takes about as long.
+const ROWS: usize = 1024;
+
+pub(crate) fn iterations(count: usize) -> u32 {
+    (ROWS / count) as u32
+}
+
+pub(crate) fn fields(field: &Field) -> &Fields {
+    let DataType::Struct(fields) = field.data_type() else { panic!("{field} is a struct") };
+    fields
+}
+
+/// A record of `count` integers, each a type of its own, and the record's id.
+pub(crate) fn integers(count: usize) -> (PortableRegistry, u32) {
+    let ty = |id, definition: TypeDef<PortableForm>| {
+        PortableType::new(id, Type::new(Path::default(), [], definition, Vec::new()))
     };
-    [call.map(|id| pack(OuterEnum::Call, id)), event.map(|id| pack(OuterEnum::Event, id))]
+    let id = count as u32;
+    let fields = (0..id).map(|index| {
+        scale_info::Field::new(Some(format!("field_{index}")), index.into(), None, Vec::new())
+    });
+    let record = ty(id, TypeDefComposite::new(fields).into());
+    let integers = (0..id).map(|index| ty(index, TypeDefPrimitive::U32.into()));
+    (PortableRegistry { types: integers.chain([record]).collect() }, id)
 }
 
-pub(crate) struct Declared {
-    pub metadata: Arc<RuntimeMetadataPrefixed>,
-    pub id: u32,
-    pub wire: Arc<Wire<Tree>>,
-    pub outer: [Option<Stored>; 2],
-    pub declaration: Declaration,
-    pub field: FieldRef,
-}
-
-impl Declared {
-    pub(crate) fn from_metadata(metadata: Arc<RuntimeMetadataPrefixed>, id: u32) -> Self {
-        let runtime = Runtime::read(&metadata.1).unwrap();
-        let outer = stored_outers(&runtime);
-        let wire = Arc::new(runtime.tree(id).unwrap());
-        let binding = Binding {
-            tree: &wire.root,
-            definitions: &wire.definitions,
-            outer: [outer[0].as_ref(), outer[1].as_ref()],
-        };
-        let mut charge = Charge::default();
-        let declaration = Declaration::bound("value", &binding, &mut charge).unwrap();
-        let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
-        let field = Arc::clone(domain.field());
-        Self { metadata, id, wire, outer, declaration, field }
-    }
-
-    pub(crate) fn binding(&self) -> Binding<'_> {
-        Binding {
-            tree: &self.wire.root,
-            definitions: &self.wire.definitions,
-            outer: [self.outer[0].as_ref(), self.outer[1].as_ref()],
-        }
-    }
-
-    pub(crate) fn registry(&self) -> &PortableRegistry {
-        shukuzo_core::schema::registry(&self.metadata.1).unwrap()
-    }
-
-    pub(crate) fn program(&self) -> Program {
-        let selection = Selection::new(Arc::clone(&self.field)).with_ss58(Format::bind(42));
-        Program::declared(&self.binding(), &selection, &mut Charge::default()).unwrap()
-    }
-
-    pub(crate) fn selected(&self, paths: &[&[usize]]) -> Program {
-        let selection = Selection::new(Arc::clone(&self.field))
-            .with_ss58(Format::bind(42))
-            .project(paths)
-            .unwrap();
-        Program::declared(&self.binding(), &selection, &mut Charge::default()).unwrap()
-    }
-
-    pub(crate) fn encode(&self, array: &dyn Array, row: usize) -> Vec<u8> {
-        self.declaration
-            .native()
-            .native_literal(array, row, Format::bind(42), &mut Charge::default())
-            .unwrap()
-            .unwrap()
-    }
-}
-
-pub(crate) fn scan_selection() -> Selection {
-    Selection::new(Arc::new(Field::new("scan", DataType::Null, true)))
-}
-
-pub(crate) fn schema<T: TypeInfo + 'static>() -> Declared {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
-    portable(registry.into(), id)
-}
-
-pub(crate) fn portable(types: PortableRegistry, id: u32) -> Declared {
-    Declared::from_metadata(Arc::new(metadata(types)), id)
-}
-
-pub(crate) fn metadata(types: PortableRegistry) -> RuntimeMetadataPrefixed {
-    RuntimeMetadataPrefixed(
-        frame_metadata::META_RESERVED,
-        RuntimeMetadata::V14(RuntimeMetadataV14 {
-            types,
-            pallets: Vec::new(),
-            extrinsic: ExtrinsicMetadata {
-                ty: 0.into(),
-                version: 4,
-                signed_extensions: Vec::new(),
-            },
-            ty: 0.into(),
-        }),
-    )
+pub(crate) fn declare(name: &str, binding: &Binding<'_>) -> FieldRef {
+    let mut charge = Charge::default();
+    let declaration = Declaration::bound(name, binding, &mut charge).unwrap();
+    Arc::clone(Domain::new_charged(&[declaration], &mut charge).unwrap().field())
 }
 
 pub(crate) fn fill<'p, 'i>(
@@ -139,12 +67,15 @@ pub(crate) fn fill<'p, 'i>(
     (decoder, charge)
 }
 
-pub(crate) fn finish(
-    (decoder, mut charge): (Decoder<'_, '_>, Charge),
-) -> shukuzo_core::decode::Column {
+pub(crate) fn finish((decoder, mut charge): (Decoder<'_, '_>, Charge)) -> Column {
     decoder.finish(&mut charge).unwrap()
 }
 
+pub(crate) fn skip(input: &mut &[u8], id: u32, types: &PortableRegistry) {
+    scale_decode::visitor::decode_with_visitor(input, id, types, IgnoreVisitor::new()).unwrap();
+}
+
+/// Measures `values` of a Rust type, whose codec and arrow's own `array` are the other library.
 pub(crate) fn measure<T: Encode + Decode>(
     declared: &Declared,
     shape: &str,
@@ -152,71 +83,66 @@ pub(crate) fn measure<T: Encode + Decode>(
     array: impl Fn(&[T], &Field) -> ArrayRef,
 ) {
     let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
-    let program = declared.program();
-    let field = &declared.field;
-    for count in [1, 16, values.len()] {
-        let values = &values[..count];
+    for count in payload_cases::BATCHES {
         let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
-        let mut rest = inputs.clone();
-        let mut decode = || finish(fill(&program, &inputs, &mut rest));
-        let column = Arc::clone(decode().value());
-        assert_eq!(column.as_ref(), array(values, field).as_ref());
-        let encode =
-            || (0..count).map(|index| declared.encode(column.as_ref(), index)).collect::<Vec<_>>();
-        let name = format!("{count} {shape}");
-        let iterations = (ROWS / count) as u32;
-        shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
-        shukuzo_test_utils::bench::bench(
-            &format!("read {name} with parity-scale-codec into Arrow"),
-            iterations,
-            || {
+        round_trip(
+            declared,
+            &format!("{count} {shape}"),
+            &inputs,
+            ("parity-scale-codec", |inputs| {
                 let values: Vec<_> =
                     inputs.iter().map(|input| T::decode_all(&mut &input[..]).unwrap()).collect();
-                array(&values, field)
-            },
+                array(&values, &declared.field)
+            }),
+            ("parity-scale-codec", |_| values[..count].iter().map(Encode::encode).collect()),
         );
-        shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
-        shukuzo_test_utils::bench::bench(
-            &format!("write {name} with parity-scale-codec"),
-            iterations,
-            || values.iter().map(Encode::encode).collect::<Vec<_>>(),
-        );
-        measure_pass(declared, &program, &inputs, &name, iterations);
     }
 }
 
-pub(crate) fn measure_pass(
+/// Measures `inputs`, values of `declared`, in both directions beside `read` and `write`.
+pub(crate) fn round_trip(
     declared: &Declared,
-    program: &Program,
-    inputs: &[&[u8]],
     name: &str,
-    iterations: u32,
+    inputs: &[&[u8]],
+    (reader, read): (&str, impl Fn(&[&[u8]]) -> ArrayRef),
+    (writer, write): (&str, impl Fn(&ArrayRef) -> Vec<Vec<u8>>),
 ) {
-    let id = declared.id;
-    let pass = || {
-        let mut remaining = 0;
+    let program = declared.program();
+    let mut rest = inputs.to_vec();
+    let mut decode = || finish(fill(&program, inputs, &mut rest));
+    let column = Arc::clone(decode().value());
+    let encode = || {
+        (0..inputs.len())
+            .map(|row| declared.encode(column.as_ref(), row).unwrap().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(column.as_ref(), read(inputs).as_ref(), "{name}");
+    assert_eq!(encode(), inputs, "{name}");
+    assert_eq!(write(&column), inputs, "{name}");
+
+    let iterations = iterations(inputs.len());
+    shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
+    shukuzo_test_utils::bench::bench(
+        &format!("read {name} into Arrow with {reader}"),
+        iterations,
+        || read(inputs),
+    );
+    shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
+    shukuzo_test_utils::bench::bench(&format!("write {name} with {writer}"), iterations, || {
+        write(&column)
+    });
+    shukuzo_test_utils::bench::bench(&format!("pass over {name}"), iterations, || {
         for &input in inputs {
             let mut input = input;
             program.pass(&mut input, &mut Charge::default()).unwrap();
-            remaining += core::hint::black_box(input).len();
+            assert_eq!(input, b"");
         }
-        remaining
-    };
-    let skip = || {
-        let mut remaining = 0;
+    });
+    shukuzo_test_utils::bench::bench(&format!("skip {name} with scale-decode"), iterations, || {
         for &input in inputs {
             let mut input = input;
-            scale_decode::visitor::decode_with_visitor(
-                &mut input,
-                id,
-                declared.registry(),
-                IgnoreVisitor::<PortableRegistry>::new(),
-            )
-            .unwrap();
-            remaining += core::hint::black_box(input).len();
+            skip(&mut input, declared.id, declared.registry());
+            assert_eq!(input, b"");
         }
-        remaining
-    };
-    shukuzo_test_utils::bench::bench(&format!("pass over {name}"), iterations, pass);
-    shukuzo_test_utils::bench::bench(&format!("skip {name} with scale-decode"), iterations, skip);
+    });
 }

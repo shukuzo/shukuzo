@@ -1,17 +1,14 @@
-//! Recursive values represented by their canonical SCALE bytes, with depth and row count
-//! varied independently, beside metadata validation and direct Arrow construction or copying.
+//! Recursive values, kept as their canonical SCALE bytes, with depth and row count varied
+//! independently, beside validating the bytes by type and copying them.
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, BinaryBuilder};
+use arrow::array::{AsArray as _, BinaryArray};
 use parity_scale_codec::Encode;
-use scale_decode::visitor::IgnoreVisitor;
-use scale_info::{PortableRegistry, TypeInfo};
+use scale_info::TypeInfo;
 
-use crate::columns;
-
-const COUNT: usize = 256;
-const ROWS: usize = 1024;
+use crate::support::schema;
+use crate::{columns, payload_cases};
 
 #[derive(Encode, TypeInfo)]
 struct Node {
@@ -20,20 +17,13 @@ struct Node {
 }
 
 pub(crate) fn run() {
-    let declared = columns::schema::<Node>();
-    let program = declared.program();
-    let id = declared.id;
+    let declared = schema::schema::<Node>();
     let validate = |mut input: &[u8]| {
-        scale_decode::visitor::decode_with_visitor(
-            &mut input,
-            id,
-            declared.registry(),
-            IgnoreVisitor::<PortableRegistry>::new(),
-        )
-        .unwrap();
+        columns::skip(&mut input, declared.id, declared.registry());
+        assert_eq!(input, b"");
     };
     for depth in [0, 4, 16, 64] {
-        let encoded: Vec<_> = (0..COUNT)
+        let encoded: Vec<_> = (0..payload_cases::MAX_ROWS)
             .map(|row| {
                 let mut node = Node { value: row as u32, next: None };
                 for level in 0..depth {
@@ -42,48 +32,28 @@ pub(crate) fn run() {
                 node.encode()
             })
             .collect();
-        for count in [1, 16, COUNT] {
+        for count in payload_cases::BATCHES {
             let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
-            let mut rest = inputs.clone();
-            let mut decode = || columns::finish(columns::fill(&program, &inputs, &mut rest));
-            let column = Arc::clone(decode().value());
-            let library = || -> ArrayRef {
-                let mut encoded = BinaryBuilder::with_capacity(count, 0);
-                for &input in &inputs {
-                    validate(input);
-                    encoded.append_value(input);
-                }
-                Arc::new(encoded.finish())
-            };
-            assert_eq!(column.as_ref(), library().as_ref());
-            let encode = || {
-                (0..count).map(|index| declared.encode(column.as_ref(), index)).collect::<Vec<_>>()
-            };
-            let copy = || {
-                let values = column.as_binary::<i32>();
-                (0..count)
-                    .map(|row| {
-                        let input = values.value(row);
-                        validate(input);
-                        input.to_vec()
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let name = format!("{count} recursive values of depth {depth}");
-            let iterations = (ROWS / count) as u32;
-            shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
-            shukuzo_test_utils::bench::bench(
-                &format!("read {name} with scale-decode into Arrow"),
-                iterations,
-                library,
+            columns::round_trip(
+                &declared,
+                &format!("{count} recursive values of depth {depth}"),
+                &inputs,
+                ("scale-decode", |inputs| {
+                    Arc::new(BinaryArray::from_iter_values(
+                        inputs.iter().inspect(|input| validate(input)),
+                    ))
+                }),
+                ("scale-decode", |column| {
+                    let values = column.as_binary::<i32>();
+                    (0..count)
+                        .map(|row| {
+                            let input = values.value(row);
+                            validate(input);
+                            input.to_vec()
+                        })
+                        .collect()
+                }),
             );
-            shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
-            shukuzo_test_utils::bench::bench(
-                &format!("validate and copy {name} with scale-decode"),
-                iterations,
-                copy,
-            );
-            columns::measure_pass(&declared, &program, &inputs, &name, iterations);
         }
     }
 }

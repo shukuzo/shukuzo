@@ -1,26 +1,15 @@
-//! Decoding an extrinsic into its typed row: the first signed extrinsic of the committed Finney
+//! Decoding an extrinsic into its typed row: the first signed extrinsic of the recorded Finney
 //! slice's first block, typed by Finney's metadata.
 
-use frame_metadata::RuntimeMetadataPrefixed;
-use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode};
-use shukuzo_core::block::Header;
+use parity_scale_codec::{Compact, Decode as _, Encode};
 use shukuzo_core::memory::Charge;
-use sp_runtime::OpaqueExtrinsic;
 
-use crate::envelope::Extrinsics;
-
-/// One slice block: its header, body and justification.
-type Block = (Header, Vec<OpaqueExtrinsic>, Option<Vec<u8>>);
+use crate::support::extrinsic::Body;
+use crate::{columns, finney, payload_cases};
 
 pub(crate) fn run() {
-    let encoded = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
-    let metadata = RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap();
-    let extrinsics = Extrinsics::from_metadata(&metadata.1);
-    let blocks = zstd::decode_all(
-        shukuzo_test_utils::vectors::protected("slice/blocks.scale.zst").as_slice(),
-    )
-    .unwrap();
-    let blocks = Vec::<Block>::decode_all(&mut blocks.as_slice()).unwrap();
+    let body = Body::try_new(&finney::metadata().1).unwrap();
+    let blocks: Vec<finney::Block> = finney::slice("blocks");
     let extrinsic = blocks[0]
         .1
         .iter()
@@ -32,8 +21,14 @@ pub(crate) fn run() {
             payload[0] & 0b1000_0000 != 0
         })
         .unwrap();
-
-    shukuzo_test_utils::bench::bench("decode a signed extrinsic", 1_000, || {
-        extrinsics.body.decode(&[Some(&extrinsic)], &mut Charge::default()).unwrap()
-    });
+    for count in payload_cases::BATCHES {
+        let inputs = vec![Some(extrinsic.as_slice()); count];
+        let decode = || body.decode(&inputs, &mut Charge::default()).unwrap();
+        assert_eq!(body.encode(&decode(), count - 1).unwrap(), extrinsic);
+        shukuzo_test_utils::bench::bench(
+            &format!("decode {count} signed extrinsics"),
+            columns::iterations(count),
+            decode,
+        );
+    }
 }

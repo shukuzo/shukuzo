@@ -44,28 +44,20 @@ pub(crate) fn run() {
                         )))
                     }
                 };
-                let projected = decode::select(&root, &paths).unwrap();
-                assert_eq!(projected, direct());
+                let ours = || decode::select(&root, &paths).unwrap();
+                assert_eq!(ours(), direct());
                 let name = format!("{selection} paths from {width} fields at depth {depth}");
-                shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, || {
-                    decode::select(&root, &paths).unwrap()
-                });
+                shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, ours);
                 shukuzo_test_utils::bench::bench(
                     &format!("select {name} with arrow"),
                     CALLS,
                     direct,
                 );
             }
-            let whole = [&[][..]];
-            let selected = decode::select(&root, &whole).unwrap();
-            assert!(Arc::ptr_eq(&selected, &root));
-            let name = format!("the whole root of {width} fields at depth {depth}");
-            shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, || {
-                decode::select(&root, &whole).unwrap()
-            });
-            shukuzo_test_utils::bench::bench(&format!("select {name} with arrow"), CALLS, || {
-                Arc::clone(&root)
-            });
+            let ours = || decode::select(&root, &[&[]]).unwrap();
+            assert!(Arc::ptr_eq(&ours(), &root));
+            let name = format!("select the whole root of {width} fields at depth {depth}");
+            shukuzo_test_utils::bench::bench(&name, CALLS, ours);
         }
     }
 }

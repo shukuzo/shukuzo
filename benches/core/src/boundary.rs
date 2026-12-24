@@ -37,35 +37,31 @@ pub(crate) fn run() {
 
 fn value<T: Decode + Encode + PartialEq + Debug>(name: &str, value: &T, iterations: u32) {
     let bytes = value.encode();
-    let mut prefix = bytes.clone();
-    let tail = [0xFD, 0xFC];
-    prefix.extend_from_slice(&tail);
-    assert_eq!(&shukuzo_core::scale::decode_all::<T>(&bytes).unwrap(), value);
+    let prefix = [&bytes[..], &[0xFD, 0xFC]].concat();
+    let exact = || shukuzo_core::scale::decode_all::<T>(&bytes).unwrap();
+    let codec = || T::decode_all(&mut bytes.as_slice()).unwrap();
+    let first = || {
+        let mut input = prefix.as_slice();
+        (shukuzo_core::scale::decode_prefix::<T>(&mut input).unwrap(), input)
+    };
+    let codec_first = || {
+        let mut input = prefix.as_slice();
+        (T::decode(&mut input).unwrap(), input)
+    };
+    assert_eq!(&exact(), value);
+    assert_eq!(first(), codec_first());
 
-    shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, || {
-        shukuzo_core::scale::decode_all::<T>(&bytes).unwrap()
-    });
+    shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, exact);
     shukuzo_test_utils::bench::bench(
         &format!("decode {name} with parity-scale-codec"),
         iterations,
-        || T::decode_all(&mut bytes.as_slice()).unwrap(),
+        codec,
     );
+    let name = format!("decode a prefix holding {name}");
+    shukuzo_test_utils::bench::bench(&name, iterations, first);
     shukuzo_test_utils::bench::bench(
-        &format!("decode a prefix holding {name}"),
+        &format!("{name} with parity-scale-codec"),
         iterations,
-        || {
-            let mut input = prefix.as_slice();
-            let value = shukuzo_core::scale::decode_prefix::<T>(&mut input).unwrap();
-            (value, input)
-        },
-    );
-    shukuzo_test_utils::bench::bench(
-        &format!("decode a prefix holding {name} with parity-scale-codec"),
-        iterations,
-        || {
-            let mut input = prefix.as_slice();
-            let value = T::decode(&mut input).unwrap();
-            (value, input)
-        },
+        codec_first,
     );
 }

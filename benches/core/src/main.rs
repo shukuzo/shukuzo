@@ -1,9 +1,8 @@
-//! The core library's benchmarks, one module per subject: `cargo run --locked --release -p shukuzo-core_bench -- value`
+//! The core library's benchmarks, one module per subject: `cargo run --locked --release -p shukuzo-core_bench -- merkle`
 //! runs one.
 //!
 //! With no argument it prints the counts of every group.
 
-mod agreements;
 #[path = "../../allocator.rs"]
 mod allocator;
 mod arrays;
@@ -18,12 +17,11 @@ mod columns;
 mod command;
 mod compiling;
 mod contracts;
-mod declarations;
 mod entry;
 mod envelope;
 mod events;
 mod extrinsic;
-mod fields;
+mod finney;
 mod inventory;
 mod keys;
 mod merkle;
@@ -33,17 +31,13 @@ mod paths;
 mod payload;
 #[path = "../../../crates/core/tests/core/payload_cases.rs"]
 mod payload_cases;
-mod programs;
 mod projection;
-mod reconstruct;
 mod recursion;
-mod roots;
+mod runtimes;
 mod scanning;
 mod shapes;
-mod tables;
+pub mod support;
 mod text;
-mod trie;
-mod value;
 mod variants;
 
 use shukuzo_test_utils::bench::counts;
@@ -51,8 +45,6 @@ use shukuzo_test_utils::bench::counts;
 fn main() -> std::process::ExitCode {
     let catalogue = counts::Catalogue::new(
         &[
-            ("value", value::run),
-            ("agreements", agreements::run),
             ("extrinsic", extrinsic::run),
             ("merkle", merkle::run),
             ("shapes", shapes::run),
@@ -61,26 +53,21 @@ fn main() -> std::process::ExitCode {
             ("catalog", catalog::run),
             ("choices", choices::run),
             ("compiling", compiling::run),
-            ("tables", tables::run),
+            ("runtimes", runtimes::run),
             ("keys", keys::run),
             ("projection", projection::run),
-            ("programs", programs::run),
-            ("trie", trie::run),
             ("envelope", envelope::run),
             ("text", text::run),
             ("arrays", arrays::run),
             ("bits", bits::run),
             ("recursion", recursion::run),
-            ("reconstruct", reconstruct::run),
             ("inventory", inventory::run),
             ("nodes", nodes::run),
             ("entry", entry::run),
             ("events", events::run),
             ("padding", padding::run),
             ("paths", paths::run),
-            ("roots", roots::run),
             ("variants", variants::run),
-            ("declarations", declarations::run),
             ("contracts", contracts::run),
             ("scanning", scanning::run),
         ],

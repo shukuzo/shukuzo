@@ -1,61 +1,38 @@
-//! Cold portable declarations beside graph analysis and declared Arrow field construction.
+//! Reading a runtime's types and declaring the requested roots, beside finding which types are
+//! recursive in their graph.
 
-use std::sync::Arc;
-
-use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::Runtime;
 
-use crate::{catalog_cases, fields};
+use crate::support::schema;
+use crate::{catalog_cases, columns};
 
 const CALLS: u32 = 128;
 
 pub(crate) fn run() {
     catalog_cases::cases(|count, shape, registry| {
-        let metadata = Arc::new(crate::columns::metadata(registry));
+        let metadata = schema::metadata(registry);
         let runtime = Runtime::read(&metadata.1).unwrap();
+        let types = runtime.registry();
+        let graph = || catalog_cases::graph(types);
+        for (ty, recursive) in types.types.iter().zip(graph()) {
+            assert_eq!(!runtime.tree(ty.id).unwrap().definitions.is_empty(), recursive);
+        }
+        shukuzo_test_utils::bench::bench(
+            &format!("find the recursive types of {count} {shape} with petgraph"),
+            CALLS,
+            graph,
+        );
         catalog_cases::roots(count, |roots| {
-            let expected: Vec<_> = roots
-                .iter()
-                .map(|&(name, id)| {
-                    let wire = runtime.tree(id).unwrap();
-                    let mut charge = Charge::default();
-                    let decl = Declaration::bound(name, &(&wire).into(), &mut charge).unwrap();
-                    let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
-                    Arc::clone(domain.field())
-                })
-                .collect();
-            let name = format!("{count} types and {} roots of {shape}", roots.len());
             shukuzo_test_utils::bench::bench(
-                &format!("prepare declarations of {name}"),
+                &format!("read {count} {shape} and declare {} roots", roots.len()),
                 CALLS,
                 || {
                     let runtime = Runtime::read(&metadata.1).unwrap();
                     roots
                         .iter()
                         .map(|&(name, id)| {
-                            let wire = runtime.tree(id).unwrap();
-                            let mut charge = Charge::default();
-                            let decl =
-                                Declaration::bound(name, &(&wire).into(), &mut charge).unwrap();
-                            let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
-                            Arc::clone(domain.field())
+                            columns::declare(name, &(&runtime.tree(id).unwrap()).into())
                         })
-                        .collect::<Vec<_>>()
-                },
-            );
-            shukuzo_test_utils::bench::bench(
-                &format!("analyze the type graph of {name} with petgraph"),
-                CALLS,
-                || catalog_cases::graph(runtime.registry()),
-            );
-            shukuzo_test_utils::bench::bench(
-                &format!("assemble the declared fields of {name} with arrow"),
-                CALLS,
-                || {
-                    expected
-                        .iter()
-                        .map(|field| Arc::new(fields::construct(field)))
                         .collect::<Vec<_>>()
                 },
             );

@@ -1,147 +1,41 @@
-//! Borrowed signers and preamble/account projections across signed, bare, general and mixed
-//! body rows, beside the codec, frame-decode and direct Arrow construction.
+//! Signers and the preamble read from signed, bare, general and mixed body rows, beside the
+//! codec, and frame-decode with arrow.
 
-use core::hint;
+use core::iter;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, StructArray, UInt8Array};
 use arrow::buffer::NullBuffer;
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::datatypes::Fields;
 use frame_decode::extrinsics::ExtrinsicType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v16};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::decode::program::declared::Binding;
-use shukuzo_core::extrinsic;
-use shukuzo_core::extrinsic::table::{self, DeclaredBody, Signer};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::alignment::{Declaration, Domain};
-use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree, Wire};
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
 
+use crate::support::extrinsic::Body;
+use crate::{columns, finney, payload_cases};
+
 type Address = MultiAddress<AccountId32, u32>;
 type Envelope = Preamble<Address, [u8; 64], u16>;
-
-const ROWS: usize = 1024;
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts each variant index")]
 mod calls;
 
 use calls::{Call, SystemCall};
 
-pub(crate) struct Extrinsics {
-    pub wire: Wire<extrinsic::Envelope<Tree>>,
-    pub outer: [Option<shukuzo_core::decode::program::walk::Stored>; 2],
-    pub selected: Fields,
-    pub body: DeclaredBody,
-    pub signer: Signer,
-}
-
-impl Extrinsics {
-    pub(crate) fn from_metadata(metadata: &RuntimeMetadata) -> Self {
-        let runtime = Runtime::read(metadata).unwrap();
-        Self::from_runtime(&runtime)
-    }
-
-    pub(crate) fn from_runtime(runtime: &Runtime<'_>) -> Self {
-        let raw = table::envelope(runtime).unwrap();
-        let mut compiler = Compiler::new(runtime);
-        let (address_tree, address_info) = compiler.address(raw.components[0]).unwrap();
-        let sig_tree = compiler.tree(raw.components[1]).unwrap();
-        let call_tree = compiler.tree(raw.components[2]).unwrap();
-        let mut versions = Vec::with_capacity(raw.versions.len());
-        for (version, members) in &raw.versions {
-            let mut trees = Vec::with_capacity(members.len());
-            for (name, id) in members {
-                trees.push((name.clone(), compiler.tree(*id).unwrap()));
-            }
-            versions.push((*version, trees));
-        }
-        let wire = compiler
-            .finish(extrinsic::Envelope {
-                general: raw.general,
-                components: [address_tree, sig_tree, call_tree],
-                versions,
-            })
-            .unwrap();
-        let outer = crate::columns::stored_outers(runtime);
-        let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
-        let mut charge = Charge::default();
-        let field_for = |name: &str, tree: &Tree, nullable: bool, charge: &mut Charge| {
-            let decl = Declaration::bound(
-                name,
-                &Binding { tree, definitions: &wire.definitions, outer: outer_refs },
-                charge,
-            )
-            .unwrap();
-            let field = Domain::new_charged(core::slice::from_ref(&decl), charge)
-                .unwrap()
-                .field()
-                .as_ref()
-                .clone();
-            if nullable { field.with_nullable(true) } else { field }
-        };
-        let address_field = field_for("address", &wire.root.components[0], true, &mut charge);
-        let signature_field = field_for("signature", &wire.root.components[1], true, &mut charge);
-        let call_field = field_for("call", &wire.root.components[2], false, &mut charge);
-        let extensions_field = if wire.root.versions.is_empty() {
-            Field::new("extensions", DataType::Null, true)
-        } else {
-            let mut fields = vec![Field::new("tag", DataType::Utf8, false)];
-            for (version, declared) in &wire.root.versions {
-                let record = Tree::Record(
-                    declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
-                );
-                let label = version.to_string();
-                fields.push(field_for(&label, &record, true, &mut charge));
-            }
-            Field::new("extensions", DataType::Struct(Fields::from(fields)), true)
-        };
-        let selected = Fields::from(vec![
-            Field::new("preamble", DataType::UInt8, false),
-            address_field,
-            signature_field,
-            call_field,
-            extensions_field,
-        ]);
-        let body =
-            DeclaredBody::compile(&wire, outer_refs, selected.clone(), None, &mut charge).unwrap();
-        let address_binding = Binding {
-            tree: &wire.root.components[0],
-            definitions: &wire.definitions,
-            outer: outer_refs,
-        };
-        let signer = Signer::try_new(
-            &wire.root,
-            address_info.signer().map(|_| &address_binding),
-            &mut charge,
-        )
-        .unwrap();
-        Self { wire, outer, selected, body, signer }
-    }
-
-    pub(crate) fn select(&self, selected: Fields) -> DeclaredBody {
-        let outer_refs = [self.outer[0].as_ref(), self.outer[1].as_ref()];
-        DeclaredBody::compile(&self.wire, outer_refs, selected, None, &mut Charge::default())
-            .unwrap()
-    }
-}
-
 pub(crate) fn run() {
-    let metadata = metadata();
-    let extrinsics = Extrinsics::from_metadata(&metadata.1);
-    let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("portable V16 metadata") };
-    let preamble_fields: Fields = vec![Arc::clone(&extrinsics.selected[0])].into();
-    let preamble_body = extrinsics.select(preamble_fields.clone());
-    for bytes in [0, 32, 4096] {
-        let call = call(bytes);
-        let encode = |envelope: Envelope| {
-            let mut payload = envelope.encode();
-            payload.extend_from_slice(&call);
-            payload.encode()
-        };
+    let metadata = metadata(1, 1);
+    let native = finney::v16(&metadata);
+    let body = Body::try_new(&metadata.1).unwrap();
+    let preamble = Fields::from(vec![Arc::clone(&body.selected[0])]);
+    let selected = body.compile_selected(preamble.clone());
+    for bytes in payload_cases::BYTE_WIDTHS {
+        let call = Call::System(SystemCall::Remark { remark: vec![0xAB; bytes] });
+        let encode = |envelope: Envelope| [envelope.encode(), call.encode()].concat().encode();
         let signed = |address| encode(Envelope::Signed(address, [17; 64], 19));
         let samples = [
             ("Id", signed(Address::Id(AccountId32::new([13; 32])))),
@@ -153,99 +47,42 @@ pub(crate) fn run() {
             ("bare", encode(Envelope::Bare(4))),
             ("general", encode(Envelope::General(0, 19))),
         ];
-        let mut cases = Vec::new();
+        let mixed = samples.iter().map(|(_, encoded)| Some(encoded.as_slice())).chain([None]);
+        let mut cases = vec![("mixed", mixed.collect())];
         if bytes == 32 {
             cases.extend(
-                samples.iter().map(|(name, encoded)| (*name, vec![Some(encoded.as_slice())])),
+                samples.iter().map(|(kind, encoded)| (*kind, vec![Some(encoded.as_slice())])),
             );
         }
-        let mixed: Vec<_> =
-            samples.iter().map(|(_, encoded)| Some(encoded.as_slice())).chain([None]).collect();
-        cases.push(("mixed", mixed));
         for (kind, samples) in cases {
-            for count in [1, 16, 256] {
+            for count in payload_cases::BATCHES {
                 let inputs: Vec<_> = samples.iter().copied().cycle().take(count).collect();
-                for &input in inputs.iter().flatten() {
-                    let read = extrinsics
-                        .signer
-                        .account(
-                            &mut table::Payload::encoded(input).unwrap(),
-                            &mut Charge::default(),
-                        )
-                        .unwrap();
-                    assert_eq!(read, codec_account(input));
-                }
-                let iterations = (ROWS / count) as u32;
+                let iterations = columns::iterations(count);
                 let name = format!("{count} {kind} body rows with {bytes} call bytes");
-                shukuzo_test_utils::bench::bench(
-                    &format!("read signed accounts from {name}"),
-                    iterations,
-                    || {
-                        let mut found = 0;
-                        for &input in inputs.iter().flatten() {
-                            if let Some(account) = hint::black_box(
-                                extrinsics
-                                    .signer
-                                    .account(
-                                        &mut table::Payload::encoded(input).unwrap(),
-                                        &mut Charge::default(),
-                                    )
-                                    .unwrap(),
-                            ) {
-                                found += account.len();
-                            }
-                        }
-                        found
-                    },
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("read signed accounts from {name} with the codec"),
-                    iterations,
-                    || {
-                        let mut found = 0;
-                        for &input in inputs.iter().flatten() {
-                            if let Some(account) = hint::black_box(codec_account(input)) {
-                                found += account.len();
-                            }
-                        }
-                        found
-                    },
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("read signed accounts from {name} with frame-decode"),
-                    iterations,
-                    || {
-                        let mut found = 0;
-                        for &input in inputs.iter().flatten() {
-                            if let Some(account) = hint::black_box(frame_account(input, native)) {
-                                found += account.len();
-                            }
-                        }
-                        found
-                    },
-                );
-                let library = || library(&inputs, native, &preamble_fields);
-                let expected = library();
-                let prepared = || preamble_body.decode(&inputs, &mut Charge::default()).unwrap();
-                let selected = || {
-                    extrinsics
-                        .select(preamble_fields.clone())
-                        .decode(&inputs, &mut Charge::default())
-                        .unwrap()
+
+                let encoded = || inputs.iter().copied().flatten();
+                let signers = || {
+                    encoded()
+                        .map(|input| body.signed_account(input, &mut Charge::default()).unwrap())
+                        .collect::<Vec<_>>()
                 };
-                assert_eq!(prepared().as_ref(), expected.as_ref());
+                let codec = || encoded().map(account).collect::<Vec<_>>();
+                assert_eq!(signers(), codec(), "{name}");
+                let signed = format!("read signed accounts from {name}");
+                shukuzo_test_utils::bench::bench(&signed, iterations, signers);
                 shukuzo_test_utils::bench::bench(
-                    &format!("decode {name} selecting preamble"),
+                    &format!("{signed} with the codec"),
                     iterations,
-                    prepared,
+                    codec,
                 );
+
+                let preambles = || selected.decode(&inputs, &mut Charge::default()).unwrap();
+                let library = || library(&inputs, native, &preamble);
+                assert_eq!(preambles().as_ref(), library().as_ref(), "{name}");
+                let decoded = format!("decode the preambles of {name}");
+                shukuzo_test_utils::bench::bench(&decoded, iterations, preambles);
                 shukuzo_test_utils::bench::bench(
-                    &format!("select and decode preamble from {name}"),
-                    iterations,
-                    selected,
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("parse {name} selecting preamble with frame-decode and Arrow"),
+                    &format!("{decoded} with frame-decode and Arrow"),
                     iterations,
                     library,
                 );
@@ -254,32 +91,14 @@ pub(crate) fn run() {
     }
 }
 
-fn codec_account(mut bytes: &[u8]) -> Option<&[u8]> {
+fn account(mut bytes: &[u8]) -> Option<&[u8]> {
     let Compact(length) = Compact::<u32>::decode(&mut bytes).unwrap();
     assert_eq!(length as usize, bytes.len());
     match Preamble::<(), (), ()>::decode(&mut bytes).unwrap() {
-        Preamble::Signed(..) => account(bytes),
+        // The address's first variant is the only one that names an account.
+        Preamble::Signed(..) => (bytes[0] == 0).then(|| &bytes[1..33]),
         Preamble::Bare(_) | Preamble::General(..) => None,
     }
-}
-
-fn account(mut address: &[u8]) -> Option<&[u8]> {
-    match u8::decode(&mut address).unwrap() {
-        0 | 3 => Some(&address[..32]),
-        2 => {
-            let Compact(length) = Compact::<u32>::decode(&mut address).unwrap();
-            address[..length as usize].get(..32)
-        }
-        1 | 4 => None,
-        5..=u8::MAX => unreachable!("the SDK address has five variants"),
-    }
-}
-
-fn frame_account<'a>(bytes: &'a [u8], metadata: &v16::RuntimeMetadataV16) -> Option<&'a [u8]> {
-    let parsed =
-        frame_decode::extrinsics::decode_extrinsic(&mut &bytes[..], metadata, &metadata.types)
-            .unwrap();
-    parsed.signature_payload().and_then(|signature| account(&bytes[signature.address_range()]))
 }
 
 fn library(
@@ -307,11 +126,9 @@ fn library(
     Arc::new(StructArray::new(fields.clone(), vec![column], Some(present)))
 }
 
-pub(crate) fn call(bytes: usize) -> Vec<u8> {
-    Call::System(SystemCall::Remark { remark: vec![0xAB; bytes] }).encode()
-}
-
-pub(crate) fn metadata() -> Arc<RuntimeMetadataPrefixed> {
+/// A runtime whose extrinsic declares `versions` extension versions, each of the same `count`
+/// extensions.
+pub(crate) fn metadata(count: usize, versions: u8) -> RuntimeMetadataPrefixed {
     let unit = scale_info::meta_type::<()>();
     let metadata = v16::RuntimeMetadataV16::new(
         vec![v16::PalletMetadata {
@@ -335,12 +152,18 @@ pub(crate) fn metadata() -> Arc<RuntimeMetadataPrefixed> {
             address_ty: scale_info::meta_type::<Address>(),
             signature_ty: scale_info::meta_type::<[u8; 64]>(),
             call_ty: scale_info::meta_type::<Call>(),
-            transaction_extensions_by_version: BTreeMap::from([(0, vec![Compact(0)])]),
-            transaction_extensions: vec![v16::TransactionExtensionMetadata {
-                identifier: "Nonce",
-                ty: scale_info::meta_type::<u16>(),
-                implicit: unit,
-            }],
+            transaction_extensions_by_version: (0..versions)
+                .map(|version| (version, (0..count as u32).map(Compact).collect()))
+                .collect(),
+            transaction_extensions: iter::repeat_n(
+                v16::TransactionExtensionMetadata {
+                    identifier: "Extension",
+                    ty: scale_info::meta_type::<u16>(),
+                    implicit: unit,
+                },
+                count,
+            )
+            .collect(),
         },
         Vec::new(),
         v16::OuterEnums {
@@ -350,5 +173,10 @@ pub(crate) fn metadata() -> Arc<RuntimeMetadataPrefixed> {
         },
         v16::CustomMetadata { map: BTreeMap::new() },
     );
-    Arc::new(metadata.into())
+    let mut metadata = RuntimeMetadataPrefixed::from(metadata);
+    let RuntimeMetadata::V16(native) = &mut metadata.1 else { panic!("the metadata is V16") };
+    for (index, extension) in native.extrinsic.transaction_extensions.iter_mut().enumerate() {
+        extension.identifier = format!("Extension{index}");
+    }
+    metadata
 }

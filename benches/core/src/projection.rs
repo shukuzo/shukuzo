@@ -4,15 +4,14 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, NullArray, StructArray, UInt32Array, UInt64Array};
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::datatypes::Field;
 use parity_scale_codec::Encode;
 use scale_decode::visitor::types::Composite;
 use scale_decode::visitor::{DecodeError, IgnoreVisitor, Visitor};
 use scale_info::{PortableRegistry, TypeInfo};
-use shukuzo_core::memory::Charge;
 
-const COUNT: usize = 256;
-const ROWS: usize = 4096;
+use crate::support::schema;
+use crate::{columns, payload_cases};
 
 #[derive(Encode, TypeInfo)]
 struct Record {
@@ -29,19 +28,21 @@ struct Pair {
 }
 
 pub(crate) fn run() {
-    let declared = crate::columns::schema::<Record>();
+    let declared = schema::schema::<Record>();
     let id = declared.id;
     let sizes = [0, 32, 4096].map(|bytes| {
-        let values: Vec<_> = (0..COUNT)
-            .map(|row| Record {
-                number: row as u32,
-                payload: vec![row as u8; bytes],
-                pair: Pair { amount: (row as u64) << 32, flag: row % 2 == 0 },
-                tail: vec![row as u16; 4],
+        let encoded: Vec<_> = (0..payload_cases::MAX_ROWS)
+            .map(|row| {
+                Record {
+                    number: row as u32,
+                    payload: vec![row as u8; bytes],
+                    pair: Pair { amount: (row as u64) << 32, flag: row % 2 == 0 },
+                    tail: vec![row as u16; 4],
+                }
+                .encode()
             })
             .collect();
-        let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
-        (bytes, values, encoded)
+        (bytes, encoded)
     });
     for (name, paths, selected) in [
         ("nothing", &[][..], [false, false]),
@@ -50,35 +51,11 @@ pub(crate) fn run() {
         ("number and pair amount", &[&[0][..], &[2, 0][..]][..], [true, true]),
     ] {
         let program = declared.selected(paths);
-        for count in [1, 16, COUNT] {
-            let nulls = || {
-                let mut charge = Charge::default();
-                let mut decoder = program.decoder(count, &mut charge).unwrap();
-                for _ in 0..count {
-                    decoder.append_null(&mut charge).unwrap();
-                }
-                decoder.finish(&mut charge).unwrap()
-            };
-            let expected = arrow::array::new_null_array(program.field().data_type(), count);
-            assert_eq!(nulls().value().as_ref(), expected.as_ref());
-            let iterations = (ROWS / count) as u32;
-            shukuzo_test_utils::bench::bench(
-                &format!("append and finish {count} null rows selecting {name}"),
-                iterations,
-                nulls,
-            );
-            shukuzo_test_utils::bench::bench(
-                &format!("build {count} null rows selecting {name} with Arrow"),
-                iterations,
-                || arrow::array::new_null_array(program.field().data_type(), count),
-            );
-        }
-        for (bytes, values, encoded) in &sizes {
-            for count in [1, 16, COUNT] {
+        for (bytes, encoded) in &sizes {
+            for count in payload_cases::BATCHES {
                 let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
                 let mut rest = inputs.clone();
-                let mut decode =
-                    || crate::columns::finish(crate::columns::fill(&program, &inputs, &mut rest));
+                let mut decode = || columns::finish(columns::fill(&program, &inputs, &mut rest));
                 let library = || {
                     let values: Vec<_> = inputs
                         .iter()
@@ -95,14 +72,9 @@ pub(crate) fn run() {
                         .collect();
                     array(&values, program.field(), selected)
                 };
-                let expected: Vec<_> = values[..count]
-                    .iter()
-                    .map(|value| (Some(u64::from(value.number)), Some(value.pair.amount)))
-                    .collect();
-                let expected = array(&expected, program.field(), selected);
-                assert_eq!(decode().value().as_ref(), expected.as_ref());
+                assert_eq!(decode().value().as_ref(), library().as_ref());
                 let name = format!("{count} structs with {bytes} omitted bytes selecting {name}");
-                let iterations = (ROWS / count) as u32;
+                let iterations = columns::iterations(count);
                 shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
                 shukuzo_test_utils::bench::bench(
                     &format!("visit {name} with scale-decode and Arrow"),
@@ -114,18 +86,11 @@ pub(crate) fn run() {
     }
 }
 
-fn fields(field: &Field) -> &Fields {
-    let DataType::Struct(fields) = field.data_type() else {
-        panic!("selected members form a struct")
-    };
-    fields
-}
-
 fn array(values: &[(Option<u64>, Option<u64>)], field: &Field, selected: [bool; 2]) -> ArrayRef {
     if selected == [false, false] {
         return Arc::new(NullArray::new(values.len()));
     }
-    let members = fields(field);
+    let members = columns::fields(field);
     let mut columns: Vec<ArrayRef> = Vec::new();
     if selected[0] {
         columns.push(Arc::new(UInt32Array::from_iter_values(
@@ -136,7 +101,11 @@ fn array(values: &[(Option<u64>, Option<u64>)], field: &Field, selected: [bool; 
         let pair = &members[columns.len()];
         let amounts =
             Arc::new(UInt64Array::from_iter_values(values.iter().map(|value| value.1.unwrap())));
-        columns.push(Arc::new(StructArray::new(fields(pair).clone(), vec![amounts], None)));
+        columns.push(Arc::new(StructArray::new(
+            columns::fields(pair).clone(),
+            vec![amounts],
+            None,
+        )));
     }
     Arc::new(StructArray::new(members.clone(), columns, None))
 }

@@ -1,20 +1,18 @@
 //! Call and event name lookup in Finney metadata beside direct pallet and registry searches.
 
 use core::hint;
-use std::sync::Arc;
 
 use frame_metadata::v16::RuntimeMetadataV16;
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
-use parity_scale_codec::DecodeAll as _;
 use scale_info::TypeDef;
 use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
+
+use crate::finney;
 
 const CALLS: u32 = 4096;
 
 pub(crate) fn run() {
-    let encoded = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
-    let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
-    let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney's metadata is V16") };
+    let metadata = finney::metadata();
+    let native = finney::v16(&metadata);
     let runtime = Runtime::read(&metadata.1).unwrap();
     let call_wire = runtime.outer_tree(runtime.outer()[0].unwrap()).unwrap();
     let event_wire = runtime.outer_tree(runtime.outer()[1].unwrap()).unwrap();
@@ -88,6 +86,7 @@ fn measure(
     let lookup = || lookup_wire(wire, hint::black_box(pallet), hint::black_box(name));
     let direct = || find(metadata, event, hint::black_box(pallet), hint::black_box(name));
     assert_eq!(lookup(), expected);
+    assert_eq!(direct(), expected);
     shukuzo_test_utils::bench::bench(operation, CALLS, lookup);
     shukuzo_test_utils::bench::bench(&format!("{operation} with scale-info"), CALLS, direct);
 }

@@ -9521,7 +9521,6 @@ dependencies = [
  "arrow",
  "frame-decode",
  "frame-metadata",
- "hash-db",
  "hex",
  "parity-scale-codec",
  "petgraph 0.8.3",
@@ -9535,10 +9534,10 @@ dependencies = [
  "sp-core",
  "sp-crypto-hashing",
  "sp-runtime",
+ "sp-state-machine",
  "sp-storage",
  "sp-trie",
  "trie-db",
- "zstd 0.14.5",
 ]
 
 [[package]]

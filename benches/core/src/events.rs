@@ -1,230 +1,174 @@
-//! Recorded Finney event records and whole values beside codec traversal and Arrow construction.
+//! Recorded Finney event records, separate and as whole `System.Events` values, beside
+//! scale-decode finding each opaque event's end and arrow holding the parts.
 
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, FixedSizeBinaryBuilder, ListArray, StringArray, StructArray, UInt32Array,
+    Array as _, ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray, ListArray, StringArray,
+    StructArray, UInt32Array,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{DataType, Field, Fields};
-use frame_decode::storage::StorageTypeInfo as _;
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
-use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
-use scale_decode::visitor::IgnoreVisitor;
+use arrow::datatypes::{DataType, Field, UInt32Type};
+use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use scale_info::{PortableRegistry, TypeDef};
 
-use crate::columns::Declared;
+use crate::support::schema::Declared;
+use crate::{columns, finney, payload_cases};
 
-const WORK: usize = 1024;
+/// The phases by index; only the first holds a value, the extrinsic's number.
+const PHASES: [&str; 3] = ["ApplyExtrinsic", "Finalization", "Initialization"];
 
-#[expect(trivial_numeric_casts, reason = "the derived encoder casts each variant index")]
-mod phase;
-
-pub(crate) use phase::Phase;
-
-pub(crate) struct Record<'a> {
-    pub phase: Phase,
-    pub pallet: &'a str,
-    pub name: &'a str,
-    pub event: &'a [u8],
-    pub topics: Vec<[u8; 32]>,
-    pub encoded: &'a [u8],
+struct Record<'a> {
+    phase: &'static str,
+    applied: Option<u32>,
+    pallet: &'a str,
+    name: &'a str,
+    event: &'a [u8],
+    topics: Vec<[u8; 32]>,
 }
 
 pub(crate) fn run() {
-    let bytes = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
-    let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap());
-    let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney V16 metadata") };
-    let value_id = native.storage_info("System", "Events").unwrap().value_id;
-    let TypeDef::Sequence(sequence) = &native.types.resolve(value_id).unwrap().type_def else {
-        panic!("System.Events is a sequence")
-    };
-    let record_id = sequence.type_param.id;
-    let event_id = native.outer_enums.event_enum_ty.id;
-    let records_declared = Declared::from_metadata(Arc::clone(&metadata), record_id);
-    let values_declared = Declared::from_metadata(Arc::clone(&metadata), value_id);
-    for (number, expected_count) in [(8_870_129, 186), (8_870_204, 174), (8_874_603, 128)] {
-        let block: serde_json::Value = serde_json::from_slice(
-            &shukuzo_test_utils::vectors::protected(format!("shapes/finney/{number}.json")),
-        )
-        .unwrap();
-        let encoded = hex::decode(block["events"].as_str().unwrap()).unwrap();
-        let mut input = encoded.as_slice();
-        let count = Compact::<u32>::decode(&mut input).unwrap().0 as usize;
-        assert_eq!(count, expected_count);
-        let original = records(&mut input, count, event_id, &native.types);
-        for count in [1, 16, 256] {
-            let chunks: Vec<_> =
-                original.iter().cycle().take(count).map(|record| record.encoded).collect();
-            let mut whole = Compact(count as u32).encode();
-            whole.extend(chunks.iter().flat_map(|chunk| chunk.iter()).copied());
-            for is_whole in [false, true] {
-                let declared = if is_whole { &values_declared } else { &records_declared };
-                let program = declared.program();
-                let field = program.field();
-                let inputs: Vec<_> = if is_whole { vec![whole.as_slice()] } else { chunks.clone() };
-                let bytes: usize = inputs.iter().map(|input| input.len()).sum();
-                let mut cursors = inputs.clone();
-                let mut ours = || {
-                    crate::columns::finish(crate::columns::fill(&program, &inputs, &mut cursors))
-                };
-                let library = || {
-                    let decoded = if is_whole {
-                        let mut input = inputs[0];
-                        let count = Compact::<u32>::decode(&mut input).unwrap().0 as usize;
-                        records(&mut input, count, event_id, &native.types)
-                    } else {
-                        inputs
-                            .iter()
-                            .map(|input| {
-                                let mut input = *input;
-                                parse_record(&mut input, event_id, &native.types)
-                            })
-                            .collect::<Vec<_>>()
+    let metadata = finney::metadata();
+    let native = finney::v16(&metadata);
+    let (types, event) = (&native.types, native.outer_enums.event_enum_ty.id);
+    let [value, record] =
+        finney::events(native).map(|id| Declared::try_new(Arc::clone(&metadata), id).unwrap());
+    for (number, records) in finney::blocks(native) {
+        for count in payload_cases::BATCHES {
+            let inputs: Vec<_> = records.iter().cycle().take(count).map(Vec::as_slice).collect();
+            columns::round_trip(
+                &record,
+                &format!("{count} System.Events records of block {number}"),
+                &inputs,
+                ("scale-decode", |inputs| {
+                    let records: Vec<_> =
+                        inputs.iter().map(|input| read(&mut &input[..], event, types)).collect();
+                    array(&records, &record.field)
+                }),
+                ("scale-decode", |column| {
+                    let records = column.as_struct();
+                    (0..count)
+                        .map(|row| {
+                            let mut output = Vec::new();
+                            write(records, row, event, types, &mut output);
+                            output
+                        })
+                        .collect()
+                }),
+            );
+            let whole = [Compact(count as u32).encode(), inputs.concat()].concat();
+            columns::round_trip(
+                &value,
+                &format!("one System.Events value of {count} records of block {number}"),
+                &[&whole],
+                ("scale-decode", |inputs| {
+                    let mut input = inputs[0];
+                    let Compact(count) = Compact::<u32>::decode(&mut input).unwrap();
+                    let records: Vec<_> =
+                        (0..count).map(|_| read(&mut input, event, types)).collect();
+                    let DataType::List(item) = value.field.data_type() else {
+                        panic!("System.Events is a list")
                     };
-                    array(&decoded, field, is_whole)
-                };
-                let expected = library();
-                let actual = ours();
-                assert_eq!(actual.value().as_ref(), expected.as_ref());
-                let form = if is_whole {
-                    "one System.Events value"
-                } else {
-                    "separate System.Events records"
-                };
-                let name = format!(
-                    "{count} records from block {number} as {form} in {bytes} encoded bytes"
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("decode {name}"),
-                    (WORK / count) as u32,
-                    ours,
-                );
-                shukuzo_test_utils::bench::bench(
-                    &format!("decode {name} with the codec, scale-decode and Arrow"),
-                    (WORK / count) as u32,
-                    library,
-                );
-            }
+                    Arc::new(ListArray::new(
+                        Arc::clone(item),
+                        OffsetBuffer::from_lengths([records.len()]),
+                        array(&records, item),
+                        None,
+                    ))
+                }),
+                ("scale-decode", |column| {
+                    let records = column.as_list::<i32>().value(0);
+                    let mut output = Compact(records.len() as u32).encode();
+                    for row in 0..records.len() {
+                        write(records.as_struct(), row, event, types, &mut output);
+                    }
+                    vec![output]
+                }),
+            );
         }
     }
 }
 
-pub(crate) fn records<'a>(
-    input: &mut &'a [u8],
-    count: usize,
-    event_id: u32,
-    registry: &'a PortableRegistry,
-) -> Vec<Record<'a>> {
-    (0..count).map(|_| parse_record(input, event_id, registry)).collect()
-}
-
-fn parse_record<'a>(
-    input: &mut &'a [u8],
-    event_id: u32,
-    registry: &'a PortableRegistry,
-) -> Record<'a> {
-    let TypeDef::Variant(pallets) = &registry.resolve(event_id).unwrap().type_def else {
-        panic!("outer events are variants")
-    };
+fn read<'a>(input: &mut &'a [u8], event: u32, types: &'a PortableRegistry) -> Record<'a> {
+    let phase = PHASES[usize::from(u8::decode(input).unwrap())];
+    let applied = (phase == PHASES[0]).then(|| u32::decode(input).unwrap());
     let start = *input;
-    let phase = Phase::decode(input).unwrap();
-    let event = *input;
-    scale_decode::visitor::decode_with_visitor(input, event_id, registry, IgnoreVisitor::new())
-        .unwrap();
-    let event = &event[..event.len() - input.len()];
-    let pallet = pallets.variants.iter().find(|variant| variant.index == event[0]).unwrap();
-    let [wrapped] = &pallet.fields[..] else { panic!("a pallet event wraps one enum") };
-    let TypeDef::Variant(variants) = &registry.resolve(wrapped.ty.id).unwrap().type_def else {
-        panic!("pallet events are variants")
+    columns::skip(input, event, types);
+    let encoded = &start[..start.len() - input.len()];
+    let variant = |id: u32, index: u8| {
+        let TypeDef::Variant(choices) = &types.resolve(id).unwrap().type_def else {
+            panic!("events are enums of enums")
+        };
+        choices.variants.iter().find(|variant| variant.index == index).unwrap()
     };
-    let name = &variants.variants.iter().find(|variant| variant.index == event[1]).unwrap().name;
-    let topics = Vec::<[u8; 32]>::decode(input).unwrap();
+    let pallet = variant(event, encoded[0]);
     Record {
         phase,
+        applied,
         pallet: &pallet.name,
-        name,
-        event,
-        topics,
-        encoded: &start[..start.len() - input.len()],
+        name: &variant(pallet.fields[0].ty.id, encoded[1]).name,
+        event: encoded,
+        topics: Vec::decode(input).unwrap(),
     }
 }
 
-pub(crate) fn fields(field: &Field) -> &Fields {
-    let DataType::Struct(fields) = field.data_type() else {
-        panic!("event containers are structs")
-    };
-    fields
-}
-
-pub(crate) fn array(records: &[Record<'_>], field: &Field, whole: bool) -> ArrayRef {
-    if whole {
-        let DataType::List(item) = field.data_type() else {
-            panic!("System.Events is an Arrow list")
-        };
-        return Arc::new(ListArray::new(
-            Arc::clone(item),
-            OffsetBuffer::new(vec![0, records.len() as i32].into()),
-            record_array(records, item),
-            None,
-        ));
-    }
-    record_array(records, field)
-}
-
-fn record_array(records: &[Record<'_>], field: &Field) -> ArrayRef {
-    let root = fields(field);
-    let phase = fields(&root[0]);
-    let applied: Vec<_> = records
-        .iter()
-        .map(|record| match record.phase {
-            Phase::ApplyExtrinsic(number) => Some(number),
-            Phase::Finalization | Phase::Initialization => None,
-        })
-        .collect();
-    let phases = Arc::new(StructArray::new(
-        phase.clone(),
+fn array(records: &[Record<'_>], field: &Field) -> ArrayRef {
+    let members = columns::fields(field);
+    let phases = StructArray::new(
+        columns::fields(&members[0]).clone(),
         vec![
-            Arc::new(StringArray::from_iter_values(records.iter().map(
-                |record| match record.phase {
-                    Phase::ApplyExtrinsic(_) => "ApplyExtrinsic",
-                    Phase::Finalization => "Finalization",
-                    Phase::Initialization => "Initialization",
-                },
-            ))),
-            Arc::new(UInt32Array::from(applied)),
+            Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.phase))),
+            Arc::new(UInt32Array::from_iter(records.iter().map(|record| record.applied))),
         ],
         None,
-    ));
-    let mut topics = FixedSizeBinaryBuilder::with_capacity(
-        records.iter().map(|record| record.topics.len()).sum(),
-        32,
     );
-    let mut offsets = Vec::with_capacity(records.len() + 1);
-    offsets.push(0);
-    let mut length = 0;
-    for record in records {
-        for topic in &record.topics {
-            topics.append_value(topic).unwrap();
-        }
-        length += record.topics.len() as i32;
-        offsets.push(length);
-    }
-    let events = Arc::new(StructArray::new(
-        fields(&root[1]).clone(),
+    let events = StructArray::new(
+        columns::fields(&members[1]).clone(),
         vec![
             Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.pallet))),
             Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.name))),
             Arc::new(BinaryArray::from_iter_values(records.iter().map(|record| record.event))),
         ],
         None,
-    ));
-    let DataType::List(item) = root[2].data_type() else { panic!("topics are an Arrow list") };
-    let topics = Arc::new(ListArray::new(
-        Arc::clone(item),
-        OffsetBuffer::new(offsets.into()),
-        Arc::new(topics.finish()),
+    );
+    let DataType::List(topic) = members[2].data_type() else { panic!("topics are a list") };
+    let topics: Vec<_> =
+        records.iter().flat_map(|record| record.topics.as_flattened()).copied().collect();
+    let topics = ListArray::new(
+        Arc::clone(topic),
+        OffsetBuffer::from_lengths(records.iter().map(|record| record.topics.len())),
+        Arc::new(FixedSizeBinaryArray::new(32, topics.into(), None)),
         None,
-    ));
-    Arc::new(StructArray::new(root.clone(), vec![phases, events, topics], None))
+    );
+    Arc::new(StructArray::new(
+        members.clone(),
+        vec![Arc::new(phases), Arc::new(events), Arc::new(topics)],
+        None,
+    ))
+}
+
+fn write(
+    records: &StructArray,
+    row: usize,
+    event: u32,
+    types: &PortableRegistry,
+    output: &mut Vec<u8>,
+) {
+    let phases = records.column(0).as_struct();
+    let phase = phases.column(0).as_string::<i32>().value(row);
+    let index = PHASES.iter().position(|name| *name == phase).unwrap();
+    (index as u8).encode_to(output);
+    if index == 0 {
+        phases.column(1).as_primitive::<UInt32Type>().value(row).encode_to(output);
+    }
+    let encoded = records.column(1).as_struct().column(2).as_binary::<i32>().value(row);
+    let mut rest = encoded;
+    columns::skip(&mut rest, event, types);
+    assert_eq!(rest, b"");
+    output.extend_from_slice(encoded);
+    let topics = records.column(2).as_list::<i32>().value(row);
+    Compact(topics.len() as u32).encode_to(output);
+    for topic in topics.as_fixed_size_binary().iter() {
+        output.extend_from_slice(topic.unwrap());
+    }
 }
