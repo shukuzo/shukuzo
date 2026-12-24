@@ -21,7 +21,7 @@ pub(crate) const CACHE_SHARDS: usize = 32;
 
 /// The value cache receives one sixteenth of the budget: 16 MiB of the node's 256 MiB, which a
 /// replay of historical runtime calls found to hold all but 1,757 of 2.39 million repeated reads.
-pub(crate) const VALUE_SHARE: u64 = 16;
+const VALUE_SHARE: u64 = 16;
 
 /// The cache budget's shares, one for each of its owners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,10 +75,12 @@ impl Resident for Vec<u8> {
     }
 }
 
-/// The bytes a shared allocation of `length` bytes owns: Arc's two reference counts and
-/// allocation padding belong to the cache owner.
+/// Arc's two reference counts and allocation padding, which belong to the cache owner.
+pub(crate) const SHARED_OVERHEAD: usize = 3 * size_of::<usize>() - 1;
+
+/// The bytes a shared allocation of `length` bytes owns.
 pub(crate) fn shared(length: usize) -> usize {
-    length.saturating_add(3 * size_of::<usize>() - 1)
+    length.saturating_add(SHARED_OVERHEAD)
 }
 
 /// Checked decoded bytes, an `ArrayIndex` with its parsed offsets, or a prepared Keys dictionary.
@@ -825,16 +827,14 @@ impl Cache {
     }
 
     fn shard(key: &Key) -> usize {
-        let hash = u64::from_le_bytes(*key.hash.0.first_chunk().expect("a hash holds 8 bytes"));
-        let index = (hash ^ key.offset) % cast::widen_usize_to_u64(CACHE_SHARDS);
-        usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize")
+        usize::from(key.hash.0[0] ^ key.offset.to_le_bytes()[0]) & (CACHE_SHARDS - 1)
     }
 }
 
 /// A storage entry at a block or at the advancing head: the block's hash fixes its header, the
 /// header its state root, and the root every main and child value and absence.
 /// The length of a block hash.
-const BLOCK_BYTES: usize = 32;
+const BLOCK_BYTES: usize = crate::block::HASH_BYTES;
 
 /// The length of a stored length.
 const LENGTH_BYTES: usize = 4;
@@ -934,7 +934,7 @@ impl EntryKey<'_> {
 /// A length an entry stores.
 #[inline]
 fn stored(length: [u8; LENGTH_BYTES]) -> usize {
-    usize::try_from(u32::from_le_bytes(length)).expect("a u32 fits in usize")
+    cast::widen_u32_to_usize(u32::from_le_bytes(length))
 }
 
 /// Whether `entry` carries `expected`'s exact scope, child and key.
@@ -1044,8 +1044,8 @@ type ValueShard = Mutex<ValueEntries>;
 // shard takes the bits beneath the tag.
 const SHARD_SHIFT: u32 = 64 - 7 - CACHE_SHARDS.trailing_zeros();
 const _: () = assert!(
-    CACHE_SHARDS.is_power_of_two() && CACHE_SHARDS <= 1 << 16,
-    "the shard count is a power of two and its index fits in 16 bits",
+    CACHE_SHARDS.is_power_of_two() && CACHE_SHARDS <= 256,
+    "the shard count is a power of two and its index fits in a byte",
 );
 
 struct PendingWrite {
@@ -1249,8 +1249,7 @@ impl Values {
     }
 
     fn shard_index(hash: u64) -> usize {
-        let index = (hash >> SHARD_SHIFT) % cast::widen_usize_to_u64(CACHE_SHARDS);
-        usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize")
+        usize::from((hash >> SHARD_SHIFT).to_le_bytes()[0]) & (CACHE_SHARDS - 1)
     }
 
     fn shard_by_hash(&self, key_hash: u64) -> Option<&ValueShard> {
@@ -1258,7 +1257,7 @@ impl Values {
     }
 
     fn collect_writes(&self, changes: &crate::changes::Changes) -> Vec<PendingWrite> {
-        let total = usize::try_from(changes.merkle_item()).expect("item count fits usize");
+        let total = cast::widen_u32_to_usize(changes.merkle_item());
         let mut pending = Vec::with_capacity(total);
         let main = changes.main();
         for offset in 0..main.len() {

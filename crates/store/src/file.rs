@@ -251,11 +251,8 @@ impl<'payload> Iterator for Extrinsics<'payload> {
 /// child trie, whose regions share a Keys dictionary and whose segments form arrays.
 pub(crate) fn trie(kind: &Kind) -> bool {
     matches!(
-        kind,
-        Kind::Storage(
-            Storage::Changes(Entry::Main(_) | Entry::Child(_))
-                | Storage::Snapshot(Entry::Main(_) | Entry::Child(_))
-        )
+        packed::RegionRole::of(kind),
+        packed::RegionRole::Changes | packed::RegionRole::Snapshot
     )
 }
 
@@ -618,7 +615,7 @@ impl File {
 }
 
 /// The bytes of a file's hash.
-const HASH_BYTES: usize = 32;
+const HASH_BYTES: usize = crate::block::HASH_BYTES;
 
 impl redb::Value for File {
     type SelfType<'value> = Self;

@@ -152,8 +152,7 @@ pub(crate) fn extrinsics(value: &[u8], refuse: Refuse) -> Result<Extrinsics<'_>,
     let left = left.0;
     // reason: each extrinsic takes at least its length's byte, so a count beyond the row's bytes
     // is refused before a reader reserves for it.
-    let Ok(count) = usize::try_from(left) else { return Err(refuse()) };
-    if count > rest.len() {
+    if crate::cast::widen_u32_to_usize(left) > rest.len() {
         return Err(refuse());
     }
     Ok(Extrinsics { value, at: value.len() - rest.len(), left, refuse })
@@ -180,8 +179,7 @@ impl<'row> Extrinsics<'row> {
         let Ok(length) = parity_scale_codec::Compact::<u32>::decode(&mut after_length) else {
             return Err((self.refuse)());
         };
-        let length = length.0;
-        let Ok(length) = usize::try_from(length) else { return Err((self.refuse)()) };
+        let length = crate::cast::widen_u32_to_usize(length.0);
         let prefix = start.len() - after_length.len();
         let Some(encoded) = prefix.checked_add(length).and_then(|end| start.get(..end)) else {
             return Err((self.refuse)());

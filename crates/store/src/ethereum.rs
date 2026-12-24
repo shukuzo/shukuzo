@@ -53,7 +53,7 @@ pub use tags::{Lookup, Scope, Target};
 // The suffix is empty for a finalized header (whose number identifies it), or the displaced
 // native hash. Eight hash bytes select candidate headers; the complete digest resolves collisions.
 const PREFIX: usize = 8;
-const HASH_BYTES: usize = 32;
+const HASH_BYTES: usize = crate::block::HASH_BYTES;
 const CANONICAL_GAP: u8 = 2;
 const FORK_GAP: u8 = 4;
 const UNDIGESTED: (u8, [u8; PREFIX]) = (6, [0; PREFIX]);

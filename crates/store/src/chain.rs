@@ -40,21 +40,17 @@ pub(crate) mod tests;
 pub(crate) struct Document {
     name: String,
     id: String,
-    #[serde(rename = "chainType")]
     #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
     chain_type: Option<IgnoredAny>,
-    #[serde(rename = "bootNodes")]
     #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
     boot_nodes: IgnoredAny,
-    #[serde(rename = "telemetryEndpoints")]
     #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
     telemetry_endpoints: Option<IgnoredAny>,
-    #[serde(rename = "protocolId")]
     #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
     protocol_id: Option<IgnoredAny>,
     // reason: sc-chain-spec keeps the retired key as a unit read only for backward
     // compatibility (`chain_spec.rs:300-303`), so `null` loads and any other value refuses.
-    #[serde(rename = "consensusEngine", default)]
+    #[serde(default)]
     #[expect(dead_code, reason = "serde requires null when the retired key is present")]
     consensus_engine: (),
     #[serde(default)]
@@ -62,7 +58,6 @@ pub(crate) struct Document {
     properties: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     code_substitutes: BTreeMap<String, Bytes>,
-    #[serde(rename = "genesis")]
     #[expect(dead_code, reason = "the input decoder has already separated genesis")]
     genesis: IgnoredAny,
     shukuzo: Option<Declaration>,
@@ -139,7 +134,7 @@ struct Declaration {
 /// sc-consensus-grandpa's `AuthoritySetHardFork` (`lib.rs:525-541`), field for field.
 ///
 /// The chain input's identity encodes the fields in this order.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuthoritySetHardFork {
     /// The new authority set id.
@@ -257,7 +252,7 @@ impl From<Arc<Chain>> for Request {
 }
 
 /// The length of a code hash.
-const CODE_HASH_BYTES: usize = 32;
+const CODE_HASH_BYTES: usize = crate::block::HASH_BYTES;
 
 /// The inputs a store keeps, in the order `Chain::write` encodes them.
 #[derive(Decode)]
@@ -599,9 +594,9 @@ impl Request {
     }
 }
 
-/// A hard fork as the chain input it is, with the encoding the store binds.
-fn hard_fork(fork: &AuthoritySetHardFork) -> (ChainInput, Vec<u8>) {
-    (ChainInput::HardFork { block: fork.block.1 }, fork.encode())
+/// A hard fork as the chain input it is, with its value for equality comparison.
+fn hard_fork(fork: &AuthoritySetHardFork) -> (ChainInput, &AuthoritySetHardFork) {
+    (ChainInput::HardFork { block: fork.block.1 }, fork)
 }
 
 /// A code substitute as the chain input it is, with the hash of its code.
