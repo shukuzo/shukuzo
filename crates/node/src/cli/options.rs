@@ -806,6 +806,28 @@ const PEER: &str = "a multiaddress ending in /p2p/<peer id>";
 const CIDR: &str = "an IP network in CIDR notation";
 
 impl Root {
+    /// The slot of the option `name`, where that option takes no value.
+    fn flag(&mut self, name: &str) -> Option<&mut Option<()>> {
+        Some(match name {
+            "dev" => &mut self.dev,
+            "validator" => &mut self.validator,
+            "no-grandpa" => &mut self.no_grandpa,
+            "force-authoring" => &mut self.force,
+            "discover-local" => &mut self.discover,
+            "no-mdns" => &mut self.no_mdns,
+            "tmp" => &mut self.tmp,
+            "rpc-external" | "unsafe-rpc-external" => &mut self.rpc_external,
+            "enable-warp-sync-checkpoint-rpc" => &mut self.warp_sync_checkpoint_rpc,
+            "rpc-rate-limit-trust-proxy-headers" => &mut self.rate_limit_trust_proxy_headers,
+            "prometheus-external" => &mut self.prometheus_external,
+            "no-prometheus" => &mut self.no_prometheus,
+            "reserved-only" => &mut self.reserved_only,
+            "allow-private-ip" | "allow-private-ipv4" => &mut self.allow_private_ip,
+            "no-private-ip" | "no-private-ipv4" => &mut self.no_private_ip,
+            _ => return None,
+        })
+    }
+
     /// Reads the service option `token` names, or returns `false` where it names none.
     #[expect(
         clippy::too_many_lines,
@@ -821,47 +843,12 @@ impl Root {
             Token::Short { letter: letter @ 'd', value } => ("base-path", value, short(letter)),
             Token::Short { letter: _, value: _ } | Token::Positional(_) => return Ok(false),
         };
+        if let Some(slot) = self.flag(name) {
+            reader.flag(&option, inline)?;
+            reader.once(slot, &option, ())?;
+            return Ok(true);
+        }
         match name {
-            "dev"
-            | "validator"
-            | "no-grandpa"
-            | "force-authoring"
-            | "discover-local"
-            | "no-mdns"
-            | "tmp"
-            | "rpc-external"
-            | "unsafe-rpc-external"
-            | "enable-warp-sync-checkpoint-rpc"
-            | "rpc-rate-limit-trust-proxy-headers"
-            | "prometheus-external"
-            | "no-prometheus"
-            | "reserved-only"
-            | "allow-private-ip"
-            | "allow-private-ipv4"
-            | "no-private-ip"
-            | "no-private-ipv4" => {
-                reader.flag(&option, inline)?;
-                let slot = match name {
-                    "dev" => &mut self.dev,
-                    "validator" => &mut self.validator,
-                    "no-grandpa" => &mut self.no_grandpa,
-                    "force-authoring" => &mut self.force,
-                    "discover-local" => &mut self.discover,
-                    "no-mdns" => &mut self.no_mdns,
-                    "tmp" => &mut self.tmp,
-                    "rpc-external" | "unsafe-rpc-external" => &mut self.rpc_external,
-                    "enable-warp-sync-checkpoint-rpc" => &mut self.warp_sync_checkpoint_rpc,
-                    "rpc-rate-limit-trust-proxy-headers" => {
-                        &mut self.rate_limit_trust_proxy_headers
-                    }
-                    "prometheus-external" => &mut self.prometheus_external,
-                    "no-prometheus" => &mut self.no_prometheus,
-                    "reserved-only" => &mut self.reserved_only,
-                    "allow-private-ip" | "allow-private-ipv4" => &mut self.allow_private_ip,
-                    _ => &mut self.no_private_ip,
-                };
-                reader.once(slot, &option, ())?;
-            }
             "sealing" => {
                 let value = reader.value(&option, inline)?;
                 let text = reader.text(&option, value)?;

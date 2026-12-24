@@ -12,7 +12,7 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_storage::ChildInfo;
 use sp_trie::TrieConfiguration as _;
 
-use crate::finality::{self, Finalized};
+use crate::finality::Finalized;
 use crate::{StoreError, cast};
 
 /// Values obtained from an SDK proof at one finalized state; absence is a proved value.
@@ -367,7 +367,7 @@ pub(crate) fn apply(
         let Some(sum) = bytes.checked_add(entry) else { return Err(StoreError::SizeOverflow) };
         bytes = sum;
     }
-    finality::admission(admit, bytes)?;
+    admit.grow(bytes)?;
     let mut pass = crate::import::Pass::default();
     previous.try_apply(changes, |key, _| key.len() * 2, |size| pass.row(admit, size))
 }
@@ -446,7 +446,7 @@ pub(crate) fn canonical(
         let Some(sum) = bytes.checked_add(row) else { return Err(StoreError::SizeOverflow) };
         bytes = sum;
     }
-    finality::admission(admit, bytes)?;
+    admit.grow(bytes)?;
     let mut pass = crate::import::Pass::default();
     let mut elements = Vec::with_capacity(rows.len());
     for shukuzo_core::merkle::Row { entry, value } in rows {

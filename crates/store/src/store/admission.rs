@@ -146,7 +146,6 @@ impl Admission {
         }
     }
 
-    /// The admitted directory and what it holds.
     /// Whether the open creates the store: its directory holds nothing an earlier run kept.
     pub(crate) const fn fresh(&self) -> bool {
         matches!(self.source, Source::Fresh(_))

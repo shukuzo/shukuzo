@@ -16,7 +16,8 @@ use parking_lot::Mutex;
 /// The three measurements of a completed statement, in Flight wire order.
 ///
 /// Bytes fetched are spans of the store's closed files asked for by this statement;
-/// peak bytes are the worker's mapped high-water mark from the allocator hooks when measured.
+/// peak bytes are what the statement added to the worker's mapped memory at its highest, when
+/// measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cost {
     pub blocks: u64,

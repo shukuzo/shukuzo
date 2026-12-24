@@ -114,14 +114,7 @@ impl FinalizedReimport {
             appended,
         )?;
         if let Some((version, body)) = &self.body
-            && crate::store::blockchain::Read::new(store, store.core.files.read())
-                .encoded_body(&self.header.hash(), |encoded, refuse| {
-                    for extrinsic in crate::block::extrinsics(encoded, refuse)? {
-                        let _ = extrinsic?;
-                    }
-                    Ok(())
-                })?
-                .is_none()
+            && !store.has_body(&self.header.hash())?
         {
             written.push(crate::close::gap::prepare_body(
                 store,

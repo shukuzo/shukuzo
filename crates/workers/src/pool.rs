@@ -1186,12 +1186,8 @@ async fn reconcile_image(
         zygote_hold.absorb(guard);
     }
     let admit_cost = slot_cost.checked_sub(image_cost).ok_or(ErrorKind::InvalidData)?;
-    let warm_cap = if pre_fork == 0 {
-        0
-    } else {
-        let extra = memory.budget.saturating_sub(minimum) / image_cost.max(1);
-        extra.saturating_add(1).min(pre_fork).min(max_workers)
-    };
+    let extra = memory.budget.saturating_sub(minimum) / image_cost.max(1);
+    let warm_cap = extra.saturating_add(1).min(pre_fork).min(max_workers);
     Ok((image_cost, admit_cost, warm_cap))
 }
 

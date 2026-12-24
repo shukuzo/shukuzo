@@ -255,9 +255,10 @@ async fn pending(
             *lost = true;
             return Err(RpcError::from(EthError::Internal(LOST_PENDING)));
         }
-        charge.reserve(waiting, count)?;
         // Probe once even when empty so a closed broadcast sender is observed.
-        for _ in 0..count.max(1) {
+        let probes = count.max(1);
+        charge.reserve(waiting, probes)?;
+        for _ in 0..probes {
             let item = match events.try_recv() {
                 Ok(item) => item,
                 Err(broadcast::error::TryRecvError::Empty) => break,
@@ -269,12 +270,6 @@ async fn pending(
                     return Err(RpcError::from(EthError::Internal(LOST_PENDING)));
                 }
             };
-            if waiting.len() == waiting.capacity()
-                && let Err(error) = charge.reserve(waiting, 1)
-            {
-                *lost = true;
-                return Err(RpcError::from(error));
-            }
             waiting.push(item);
         }
     }

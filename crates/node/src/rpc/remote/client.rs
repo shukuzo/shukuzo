@@ -855,7 +855,7 @@ impl RemoteClient {
         )]
         let handle = std::thread::Builder::new()
             .name(String::from("remote-wakeup"))
-            .stack_size(crate::rpc::server::RPC_THREAD_STACK_BYTES)
+            .stack_size(shukuzo_workers::budget::THREAD_STACK_BYTES)
             .spawn(move || runtime.block_on(run_wakeup_loop(wakeup, shutdown_receiver)))
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         Ok(WakeupThread { shutdown: Some(shutdown_sender), handle: Some(handle) })

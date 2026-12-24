@@ -23,10 +23,10 @@ pub(crate) fn materialize(
     admit: &mut Charge,
 ) -> Result<MerkleValues, StoreError> {
     let mut rows = Vec::new();
-    crate::finality::admission(admit, values.len() * size_of::<Row>())?;
+    admit.grow(values.len() * size_of::<Row>())?;
     rows.try_reserve_exact(values.len()).map_err(|_| StoreError::OutOfMemory)?;
     for (key, StorageBytes { hashed, bytes: value }) in values {
-        crate::finality::admission(admit, key.len() + value.len())?;
+        admit.grow(key.len() + value.len())?;
         rows.push(Row {
             entry: Entry::of(key).into_owned(),
             value: StorageBytes { hashed: *hashed, bytes: value.clone() },

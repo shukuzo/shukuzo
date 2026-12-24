@@ -87,9 +87,6 @@ const GATED_SLICE_MEDIUM_BYTES: usize = 4 << 20;
 /// Maximum encoded request frame accepted on the dedicated Flight lane (`FlightExec` is ~40 B).
 const MAX_FLIGHT_REQUEST_BYTES: usize = 1 << 10;
 
-/// Stack size for dedicated boundary lane OS threads.
-const BOUNDARY_THREAD_STACK_BYTES: usize = 2 << 20;
-
 /// Admitted Flight SQL statement held on an async Flight-lane socket until Reply 2 (`FlightEnding`).
 pub struct AdmittedFlight {
     /// Selected finalized head `(number, hash)` sent in Reply 1.
@@ -558,7 +555,7 @@ impl Server {
             )]
             let spawned = thread::Builder::new()
                 .name(name)
-                .stack_size(BOUNDARY_THREAD_STACK_BYTES)
+                .stack_size(shukuzo_workers::budget::THREAD_STACK_BYTES)
                 .spawn(move || {
                     let _disconnect_guard = guard;
                     // reason: a thread can always lower its own priority.

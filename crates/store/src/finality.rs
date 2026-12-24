@@ -1988,7 +1988,7 @@ pub(crate) fn decoded_row_at(
     let (encoded, proofs) = file::raw::block_payload(&payload)?;
     let start = encoded.as_ptr().addr() - payload.as_ptr().addr();
     let end = start + encoded.len();
-    admission(admit, payload.capacity())?;
+    admit.grow(payload.capacity())?;
     let (header, proof) = decoded_parts(
         encoded,
         appended.unwrap_or(0),
@@ -2013,7 +2013,7 @@ pub(crate) fn decoded_header(
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Row, StoreError> {
     let (header, proof) = decoded_parts(encoded, appended, proofs, admit)?;
-    admission(admit, encoded.len())?;
+    admit.grow(encoded.len())?;
     Ok(Row { header, proof, encoded: Vec::from(encoded) })
 }
 
@@ -2025,7 +2025,7 @@ fn decoded_parts(
 ) -> Result<(Header, Option<Vec<u8>>), StoreError> {
     let header: Header = shukuzo_core::scale::decode_all_with(
         encoded,
-        |bytes| admission(admit, bytes),
+        |bytes| Ok(admit.grow(bytes)?),
         crate::error::scale,
     )?;
     let mut selected = None;
@@ -2037,15 +2037,7 @@ fn decoded_parts(
             selected = Some(proof);
         }
     })?;
-    let proof = selected
-        .map(|proof| admission(admit, proof.len()).map(|()| Vec::from(proof)))
-        .transpose()?;
+    let proof =
+        selected.map(|proof| admit.grow(proof.len()).map(|()| Vec::from(proof))).transpose()?;
     Ok((header, proof))
-}
-
-pub(crate) fn admission(
-    admit: &mut shukuzo_core::memory::Charge,
-    bytes: usize,
-) -> Result<(), StoreError> {
-    Ok(admit.grow(bytes)?)
 }

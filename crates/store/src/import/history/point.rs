@@ -509,7 +509,7 @@ impl<R: StorageRow> Rows<R> {
                 Bound::Unbounded => 0,
             })
             .sum();
-        crate::finality::admission(&mut self.admit, bytes)?;
+        self.admit.grow(bytes)?;
         let lower = lower_bound(&from, self.prefix.as_slice());
         self.ended = crate::store::inverted(&lower, &to)
             || matches!((lower, to),
@@ -589,10 +589,8 @@ impl<R: StorageRow> Rows<R> {
         if retained <= self.reserved {
             self.reserved -= retained;
         } else {
-            if let Err(error) =
-                crate::finality::admission(&mut self.admit, retained - self.reserved)
-            {
-                return Some((Err(error), reads));
+            if let Err(error) = self.admit.grow(retained - self.reserved) {
+                return Some((Err(StoreError::from(error)), reads));
             }
             self.reserved = 0;
         }
@@ -1128,7 +1126,7 @@ fn batch_reserve(
 ) -> Result<(), StoreError> {
     *used = used.checked_add(bytes).ok_or(StoreError::SizeOverflow)?;
     if *used > *reserved {
-        crate::finality::admission(admit, *used - *reserved)?;
+        admit.grow(*used - *reserved)?;
         *reserved = *used;
     }
     Ok(())
@@ -1950,7 +1948,7 @@ pub(crate) fn select<'selection>(
 ) -> Result<Option<Selected<'selection>>, StoreError> {
     let Lookup { core, tables, catalogue, indexes, blocks_per_file } = *lookup;
     let entry = point.entry;
-    crate::finality::admission(admit, 2 * entry.encoded_size())?;
+    admit.grow(2 * entry.encoded_size())?;
     let boundary = selection.boundary();
     let mut reading = Reading {
         core,
@@ -2267,7 +2265,7 @@ fn child_prefixed(
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<u8>, StoreError> {
     let prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-    crate::finality::admission(admit, child.len() + prefix.len())?;
+    admit.grow(child.len() + prefix.len())?;
     Ok([prefix, child].concat())
 }
 
@@ -2366,7 +2364,7 @@ fn flat_row(
     let value = value.copied();
     let bytes = file::raw::storage_bytes(key, value.as_ref())?;
     let charged = bytes.checked_add(size_of::<file::Row>()).ok_or(StoreError::SizeOverflow)?;
-    crate::finality::admission(admit, charged)?;
+    admit.grow(charged)?;
     file::raw::storage(key, written, value, bytes)
 }
 
@@ -2561,7 +2559,7 @@ fn read_held(
     let (answering, file) = (Answering::of(kind), kept.record().file);
     // reason: a snapshot's first read opens its reader here, admitting its workspace.
     let (reader, decoding) = opened.open(core)?;
-    crate::finality::admission(admit, point.key.len())?;
+    admit.grow(point.key.len())?;
     let result = read_version(reader, decoding, chosen, answering, written, point, admit);
     let recorded = counted(stats, &file, &mem::take(reader.reads_mut()));
     result.and_then(|row| recorded.map(|()| row))
@@ -2592,7 +2590,7 @@ fn read_version(
     let Some(selected) = found else { return Ok(None) };
     let sum = key.len().checked_add(selected.payload());
     let bytes = sum.ok_or(StoreError::SizeOverflow)?;
-    crate::finality::admission(admit, bytes)?;
+    admit.grow(bytes)?;
     let row = reader.row::<file::Row>(decoding, key, &selected, bytes)?;
     Ok(Some(if answering == Answering::Snapshot { row.seed() } else { row }))
 }
@@ -3099,7 +3097,7 @@ impl<'batch> PairBatch<'batch> {
             let bytes = pin.region_bytes(&region)?;
             let retained = bytes.checked_add(READ_ROW_BYTES).ok_or(StoreError::SizeOverflow)?;
             let mut readers = admit.split(0);
-            crate::finality::admission(&mut readers, retained)?;
+            readers.grow(retained)?;
             let mut reader = pin.into_region(&region, opening, bytes)?;
             let mut decoding = file::raw::paged::Decoding::default();
             let result =
@@ -3207,7 +3205,7 @@ impl<'batch> PairBatch<'batch> {
             let bytes = pin.region_bytes(region)?;
             let retained = bytes.checked_add(READ_ROW_BYTES).ok_or(StoreError::SizeOverflow)?;
             let mut readers = admit.split(0);
-            crate::finality::admission(&mut readers, retained)?;
+            readers.grow(retained)?;
             let mut reader = pin.into_region(region, opening, bytes)?;
             let mut decoding = file::raw::paged::Decoding::default();
             let result = scan_range_items(
@@ -3308,7 +3306,7 @@ impl<'batch> PairBatch<'batch> {
             let bytes = pin.region_bytes(&region)?;
             let retained = bytes.checked_add(READ_ROW_BYTES).ok_or(StoreError::SizeOverflow)?;
             let mut readers = admit.split(0);
-            crate::finality::admission(&mut readers, retained)?;
+            readers.grow(retained)?;
             let mut reader = pin.into_region(&region, opening, bytes)?;
             let mut decoding = file::raw::paged::Decoding::default();
             let result = self.read_snapshot_items(

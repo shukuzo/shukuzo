@@ -542,13 +542,6 @@ impl Program {
         declared::compile(source, selection, Some(report), OuterLink::Link, charge)
     }
 
-    #[cfg(feature = "testing")]
-    /// About the bytes this program holds: itself, its field and its op, walk and column tables.
-    /// A holder of the program charges them for as long as it keeps it.
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>() + self.layout.field.size() + self.layout.bytes
-    }
-
     /// Passes over one value of the root type, validated as an unselected value is.
     pub fn pass(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
         admission::vector::<usize>(admit, self.layout.recursive)?;
@@ -2556,7 +2549,6 @@ impl<'input> Run<'_, '_, 'input> {
     fn fixed(
         &mut self,
         fixed: &decode::fixed::Fixed,
-        validity: &[NodeId],
         inputs: &[&[u8]],
         counts: &[usize],
         first: usize,
@@ -2564,7 +2556,7 @@ impl<'input> Run<'_, '_, 'input> {
     ) -> Result<(), DecodeError> {
         let count = counts.iter().sum();
         let at = if rows.is_empty() { At::From(first) } else { At::Each(rows) };
-        for &node in validity {
+        for &node in fixed.validity() {
             self.valid(node, at, count)?;
         }
         let program = self.program;
@@ -2703,7 +2695,7 @@ impl<'input> Run<'_, '_, 'input> {
         };
         let whole = size.is_some_and(|size| fits_whole(inputs, &lists.choices, size));
         if whole && let Some(fixed) = fixed {
-            self.fixed(fixed, fixed.validity(), inputs, &lists.choices, first, &lists.rows)?;
+            self.fixed(fixed, inputs, &lists.choices, first, &lists.rows)?;
             // reason: the choices hold one count for each input.
             for (input, &count) in inputs.iter_mut().zip(&lists.choices) {
                 *input = input

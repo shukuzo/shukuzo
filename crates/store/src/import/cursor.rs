@@ -894,7 +894,7 @@ fn row_bytes(version: &crate::file::Version<'_>) -> usize {
 /// Charges a file reader's workspace beside the call's.
 fn file_workspace(call: &mut Call<'_>, bytes: usize) -> Result<Charge, StoreError> {
     let mut charge = call.admit.split(0);
-    crate::finality::admission(&mut charge, bytes)?;
+    charge.grow(bytes)?;
     Ok(charge)
 }
 

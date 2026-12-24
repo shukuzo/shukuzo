@@ -43,9 +43,6 @@ mod metrics;
 pub mod prometheus;
 mod websocket;
 
-/// Stack size of each JSON-RPC serving thread, bounded so serving-child grants account for it once.
-pub const RPC_THREAD_STACK_BYTES: usize = budget::THREAD_STACK_BYTES;
-
 const MEGABYTE: u32 = 1024 * 1024;
 const ID_LENGTH: usize = size_of::<u128>();
 /// The byte length of a subscription identifier formatted by `EthereumIds`.
@@ -830,7 +827,7 @@ fn spawn_threads(
         )]
         let _ = std::thread::Builder::new()
             .name(format!("shukuzo-rpc-{index}"))
-            .stack_size(RPC_THREAD_STACK_BYTES)
+            .stack_size(budget::THREAD_STACK_BYTES)
             .spawn(move || serve(&worker, receiver, &shared, &stopping))?;
     }
     Ok(Arc::<[Thread]>::from(threads))

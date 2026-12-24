@@ -1764,7 +1764,7 @@ fn spawn_shared_page_sync(
 ) {
     let initial_major = *sync_transitions.borrow_and_update();
     let (initial_listening, initial_peers) = network_sync(&**network);
-    let mut current = SyncUpdate {
+    let initial = SyncUpdate {
         is_major_syncing: initial_major,
         is_listening: initial_listening,
         connected_peers: initial_peers,
@@ -1776,7 +1776,7 @@ fn spawn_shared_page_sync(
         "shared-page-sync",
         None,
         supervised(Arc::downgrade(store), "shared-page-sync", async move {
-            writer.publish_sync(current);
+            writer.publish_sync(initial);
             // Bound: publishes one sync update whenever major-sync, peer count, or listen status
             // changes until sync streams close.
             loop {
@@ -1795,11 +1795,7 @@ fn spawn_shared_page_sync(
                     }
                 };
                 let (is_listening, connected_peers) = network_sync(&*network);
-                let next = SyncUpdate { is_major_syncing, is_listening, connected_peers };
-                if next != current {
-                    current = next;
-                    writer.publish_sync(current);
-                }
+                writer.publish_sync(SyncUpdate { is_major_syncing, is_listening, connected_peers });
             }
             Ok::<(), core::convert::Infallible>(())
         })

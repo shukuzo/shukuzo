@@ -85,10 +85,8 @@ impl Shape {
 
     /// Restricts one declaration before merging. An empty path selects the whole root.
     pub fn project(mut self, paths: &[Vec<String>]) -> Result<Self, AlignmentError> {
-        if !paths.is_empty() && paths.iter().all(|path| !path.is_empty()) {
-            self.root.focus(paths, &mut self.allocation, decode::ARROW)?;
-            self.allocation.resize(self.root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
-        }
+        self.root.focus(paths, &mut self.allocation, decode::ARROW)?;
+        self.allocation.resize(self.root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
         Ok(self)
     }
 
@@ -952,7 +950,7 @@ impl Node {
     fn same(&self, other: &Self, depth: Depth) -> bool {
         let Some(below) = depth.descend() else { return false };
         match (&self.kind, &other.kind) {
-            (Kind::Leaf(left), Kind::Leaf(right)) => left.same(right),
+            (Kind::Leaf(left), Kind::Leaf(right)) => left == right,
             (Kind::Wide { signed: left }, Kind::Wide { signed: right }) => left == right,
             (Kind::Unit, Kind::Unit) => true,
             (
@@ -1231,10 +1229,6 @@ impl Leaf {
             return Ok(());
         }
         if self == &other { Ok(()) } else { Err(AlignmentError::Incompatible) }
-    }
-
-    fn same(&self, other: &Self) -> bool {
-        self == other
     }
 
     fn datatype(
