@@ -147,7 +147,7 @@ async fn sessions_from_one_template_keep_their_registrations() {
     ));
     assert!(first.state_mut().deregister_udf("ss58").unwrap().is_some());
     assert!(second.state().scalar_functions().contains_key("ss58"));
-    assert!(owner.template().clone().catalog_list().is_none());
+    assert_eq!(owner.state().catalog_list().catalog_names(), Vec::<String>::new());
     assert_eq!(rows(&mut first, "SELECT 1 AS one").await.num_rows(), 1);
 
     drop((first, second));

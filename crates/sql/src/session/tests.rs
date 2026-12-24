@@ -7,8 +7,8 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::execution::SessionState;
-use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::logical_expr::planner::RelationPlanner;
 use datafusion::logical_expr::{self, LogicalPlan};
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt as _;
@@ -19,27 +19,29 @@ use shukuzo_store::finality::Finalized;
 use sp_runtime::generic::BlockId;
 
 use crate::boundary::{self, Client, ReadGate};
-use crate::session::{Declared, Parameters, Relations, Session, template};
+use crate::session::control::StatementControl;
+use crate::session::{self, Declared, Parameters, Relations, Session, planner};
 use crate::tables;
 
 /// Test-only in-process session builder over the boundary socket pair.
 pub(crate) struct Head {
     store: Arc<Store>,
-    template: SessionStateBuilder,
-    runtime: Arc<RuntimeEnv>,
+    state: SessionState,
     executor: Arc<parking_lot::Mutex<Worker>>,
 }
 
 impl Head {
     pub(crate) fn new(store: Arc<Store>) -> Self {
         let ss58 = store.chain().ss58_format().map(u16::from);
-        let (template, runtime) = template(ss58).expect("test template builds");
+        let control = Arc::new(StatementControl::default());
+        let versions = Arc::new(planner::VersionPlanner::default());
+        let state = session::template(ss58, &control, &versions).expect("test template builds");
         let worker = Worker::in_process(None).expect("test executor worker builds");
-        Self { store, template, runtime, executor: Arc::new(parking_lot::Mutex::new(worker)) }
+        Self { store, state, executor: Arc::new(parking_lot::Mutex::new(worker)) }
     }
 
-    pub(crate) const fn template(&self) -> &SessionStateBuilder {
-        &self.template
+    pub(crate) const fn state(&self) -> &SessionState {
+        &self.state
     }
 
     pub(crate) fn session(
@@ -54,20 +56,30 @@ impl Head {
         else {
             return Ok(None);
         };
-        let declared = Arc::new(Declared::load(&client)?);
+        let control = Arc::new(StatementControl::default());
+        let versions = Arc::new(planner::VersionPlanner::default());
+        let declared = Arc::new(Declared::load(&client, &versions)?);
         declared.bind_catalog(&client);
-        let session = Session::try_new_session(
-            &self.template,
-            &self.runtime,
-            Arc::clone(&self.executor),
-            declared,
-            client,
-        )?;
+        let relation: Arc<dyn RelationPlanner> = Arc::<planner::VersionPlanner>::clone(&versions);
+        let mut state = SessionStateBuilder::new_from_existing(self.state.clone())
+            .with_type_planner(Arc::<planner::VersionPlanner>::clone(&versions))
+            .with_relation_planners(vec![relation])
+            .with_catalog_list(Arc::clone(&declared.catalogs))
+            .build();
+        state.config_mut().set_extension(Arc::clone(&control));
+        for name in tables::FUNCTIONS {
+            state.register_udtf(
+                name,
+                Arc::new(tables::TableFunction { name, versions: Arc::clone(&versions) }),
+            );
+        }
+        let session =
+            Session::from_state(state, control, Arc::clone(&self.executor), declared, client);
         Ok(Some(session))
     }
 
-    pub(crate) fn template_mut(&mut self) -> &mut SessionStateBuilder {
-        &mut self.template
+    pub(crate) const fn state_mut(&mut self) -> &mut SessionState {
+        &mut self.state
     }
 }
 
@@ -278,11 +290,11 @@ fn number_literals_read_positionally() {
         ("1e75", widest.as_str()),
     ] {
         let mut text = String::from(literal);
-        crate::session::positional(&mut text).unwrap();
+        session::positional(&mut text).unwrap();
         assert_eq!(text, expected, "{literal}");
     }
     for literal in ["1e76", "1e77", "1e99999999999999999999"] {
-        let error = crate::session::positional(&mut String::from(literal)).unwrap_err();
+        let error = session::positional(&mut String::from(literal)).unwrap_err();
         assert_eq!(
             format!("{error}"),
             format!(

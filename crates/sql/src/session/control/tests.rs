@@ -9,6 +9,7 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Volatility;
+use datafusion::logical_expr::registry::FunctionRegistry as _;
 use futures::TryStreamExt as _;
 
 use crate::session::tests::Head;
@@ -19,18 +20,17 @@ async fn partitions_and_aggregates_preserve_answers() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut head = Head::new(store);
     let count = Arc::clone(&calls);
-    head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
-        datafusion::logical_expr::create_udf(
-            "observe_number",
-            vec![DataType::UInt32],
-            DataType::UInt32,
-            Volatility::Volatile,
-            Arc::new(move |arguments| {
-                let _ = count.fetch_add(1, Ordering::SeqCst);
-                Ok(arguments[0].clone())
-            }),
-        ),
-    ));
+    let observe = datafusion::logical_expr::create_udf(
+        "observe_number",
+        vec![DataType::UInt32],
+        DataType::UInt32,
+        Volatility::Volatile,
+        Arc::new(move |arguments| {
+            let _ = count.fetch_add(1, Ordering::SeqCst);
+            Ok(arguments[0].clone())
+        }),
+    );
+    let _ = head.state_mut().register_udf(Arc::new(observe)).unwrap();
     let copied = head
         .session(None)
         .unwrap()
@@ -127,6 +127,11 @@ fn statement_control_deduplicates_blocks_and_sums_bytes_across_deliveries() {
     control.record_range(u32::MAX..=u32::MAX);
     assert_eq!(control.blocks_read(), u64::try_from(reference.len()).unwrap());
     assert_eq!(control.bytes_fetched(), expected_bytes);
+    control.reset();
+    assert_eq!(control.blocks_read(), 0);
+    assert_eq!(control.bytes_fetched(), 0);
+    control.record_range(1..=3);
+    assert_eq!(control.blocks_read(), 3);
 }
 
 impl crate::session::control::StatementControl {

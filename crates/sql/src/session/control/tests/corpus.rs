@@ -8,6 +8,7 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
 use datafusion::common::runtime::SpawnedTask;
+use datafusion::logical_expr::registry::FunctionRegistry as _;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
@@ -299,12 +300,9 @@ fn panics_end_their_statements_under_the_node_hook() {
         let recorded = Head::new(built.store);
         let (_directory, store) = tests::genesis_store(8);
         let mut head = Head::new(store);
-        let functions = head.template_mut().scalar_functions().get_or_insert_default();
-        functions.push(Arc::new(ScalarUDF::new_from_impl(PanicsTyping(Signature::any(
-            1,
-            Volatility::Volatile,
-        )))));
-        functions.push(Arc::new(datafusion::logical_expr::create_udf(
+        let typing =
+            ScalarUDF::new_from_impl(PanicsTyping(Signature::any(1, Volatility::Volatile)));
+        let invoked = datafusion::logical_expr::create_udf(
             "panics",
             vec![DataType::Int64],
             DataType::Int64,
@@ -312,7 +310,10 @@ fn panics_end_their_statements_under_the_node_hook() {
             Arc::new(|_: &[ColumnarValue]| -> datafusion::common::Result<ColumnarValue> {
                 panic!("invoked")
             }),
-        )));
+        );
+        for function in [typing, invoked] {
+            let _ = head.state_mut().register_udf(Arc::new(function)).unwrap();
+        }
         let corpus = runtime.block_on(corpus(&head, &recorded));
         let handed = shukuzo_test_utils::process::handed_directory();
         if let Some(directory) = &handed {

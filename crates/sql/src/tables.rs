@@ -243,14 +243,12 @@ impl TableProvider for CatalogScan {
 #[derive(Debug)]
 pub(crate) struct TableFunction {
     pub name: &'static str,
+    pub versions: Arc<crate::session::planner::VersionPlanner>,
 }
 
 impl TableFunctionImpl for TableFunction {
     fn call_with_args(&self, args: TableFunctionArgs<'_, '_>) -> Result<Arc<dyn TableProvider>> {
-        let Some(state) = args.session().as_any().downcast_ref::<SessionState>() else {
-            return Err(error::defect("table function requires a session state"));
-        };
-        let Some(statement) = state.config().get_extension::<Statement>() else {
+        let Some(statement) = self.versions.statement() else {
             return Err(error::defect(&format!("{} called outside statement planning", self.name)));
         };
         let last = statement.client.open().head.number;

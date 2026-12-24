@@ -11,7 +11,7 @@ use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SessionState, SessionStateDefaults};
 use datafusion::logical_expr::planner::ExprPlanner;
@@ -69,16 +69,18 @@ pub(crate) struct Declared {
 }
 
 impl Declared {
-    pub(crate) fn load(client: &Client) -> Result<Self, DataFusionError> {
+    pub(crate) fn load(
+        client: &Client,
+        versions: &Arc<planner::VersionPlanner>,
+    ) -> Result<Self, DataFusionError> {
         let key = client.open().declaration_key;
-        let versions = Arc::new(planner::VersionPlanner::default());
         let tables::Declarations { catalogs, functions, schemas } =
-            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, &versions)?;
+            tables::declare(DEFAULT_CATALOG, DEFAULT_SCHEMA, client, versions)?;
         Ok(Self {
             key,
             catalogs: Arc::new(catalogs),
             functions: Arc::new(functions),
-            versions,
+            versions: Arc::clone(versions),
             schemas,
             wasm_used: parking_lot::Mutex::new(false),
         })
@@ -93,7 +95,6 @@ impl Declared {
     }
 
     pub(crate) fn finish_statement(&self) -> bool {
-        self.versions.clear();
         self.schemas.clear();
         core::mem::take(&mut *self.wasm_used.lock())
     }
@@ -117,17 +118,21 @@ impl core::fmt::Debug for Session {
     }
 }
 
-/// The configuration, runtime services, and built-in + `ss58` functions every worker starts from.
+/// The built session state, runtime services, and built-in + `ss58` functions every worker starts
+/// from.
 pub(crate) fn template(
     ss58_format: Option<u16>,
-) -> Result<(SessionStateBuilder, Arc<RuntimeEnv>), DataFusionError> {
+    control: &Arc<StatementControl>,
+    versions: &Arc<planner::VersionPlanner>,
+) -> Result<SessionState, DataFusionError> {
     let mut config = SessionConfig::new()
         // reason: a statement reads its sources once, in order; a wider plan buys wall time
         // with the same or more CPU and holds a batch per partition.
         .with_target_partitions(1)
         .with_default_catalog_and_schema(DEFAULT_CATALOG, DEFAULT_SCHEMA)
         .with_information_schema(false)
-        .with_create_default_catalog_and_schema(false);
+        .with_create_default_catalog_and_schema(false)
+        .with_extension(Arc::clone(control));
     config.options_mut().optimizer.prefer_existing_sort = true;
     // reason: one pass suffices because materialize has already pushed filters into joins and
     // scans for every statement before the main pass runs.
@@ -165,7 +170,7 @@ pub(crate) fn template(
     table_functions.extend(tables::FUNCTIONS.into_iter().map(|name| {
         Arc::new(datafusion::catalog::TableFunction::new(
             String::from(name),
-            Arc::new(tables::TableFunction { name }),
+            Arc::new(tables::TableFunction { name, versions: Arc::clone(versions) }),
         ))
     }));
     let mut state = state
@@ -183,7 +188,12 @@ pub(crate) fn template(
         .with_object_list_cache_limit(0)
         .with_file_statistics_cache_limit(0)
         .build_arc()?;
-    Ok((state, runtime))
+    let mut state = state
+        .with_runtime_env(runtime)
+        .with_type_planner(Arc::<planner::VersionPlanner>::clone(versions))
+        .build();
+    state.register_relation_planner(Arc::<planner::VersionPlanner>::clone(versions))?;
+    Ok(state)
 }
 
 fn install_physical_rules(state: &mut SessionStateBuilder) {
@@ -234,24 +244,14 @@ pub(crate) enum Relations {
 }
 
 impl Session {
-    pub(crate) fn try_new_session(
-        template: &SessionStateBuilder,
-        runtime: &Arc<RuntimeEnv>,
+    pub(crate) const fn from_state(
+        state: SessionState,
+        control: Arc<StatementControl>,
         executor: Arc<parking_lot::Mutex<Worker>>,
         declared: Arc<Declared>,
         client: Arc<Client>,
-    ) -> Result<Self, DataFusionError> {
-        let versions = Arc::clone(&declared.versions);
-        let mut state = template
-            .clone()
-            .with_runtime_env(Arc::clone(runtime))
-            .with_type_planner(Arc::<planner::VersionPlanner>::clone(&versions))
-            .build();
-        let control = Arc::new(StatementControl::default());
-        state.config_mut().set_extension(Arc::clone(&control));
-        state.register_relation_planner(versions)?;
-        state.register_catalog_list(Arc::clone(&declared.catalogs));
-        Ok(Self { state, control, executor, information_schema: false, declared, client })
+    ) -> Self {
+        Self { state, control, executor, information_schema: false, declared, client }
     }
 
     pub(crate) const fn control(&self) -> &Arc<StatementControl> {
@@ -401,16 +401,12 @@ impl Session {
         let prepared = Arc::new(tables::Statement::new(Arc::clone(&self.client), parameters, mode));
         let bound = if fields.is_some() { None } else { Some(&prepared.parameters) };
         let listing = self.bind_calls(&mut statement, &prepared, bound)?;
-        let original_config = self.state.config().clone();
-        let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));
-        if planning_config.information_schema() != self.information_schema {
-            planning_config.options_mut().catalog.information_schema = self.information_schema;
-        }
-        *self.state.config_mut() = planning_config;
         // One fork serves one statement, including lazy schema reads during execution.
         self.declared.versions.bind(Arc::clone(&prepared));
+        if self.information_schema {
+            self.state.config_mut().options_mut().catalog.information_schema = true;
+        }
         let planned = planner::plan(&self.state, statement, count).await;
-        *self.state.config_mut() = original_config;
         let discover =
             if self.information_schema { Some((&self.state, listing.as_ref())) } else { None };
         let (plan, read) = match planned {

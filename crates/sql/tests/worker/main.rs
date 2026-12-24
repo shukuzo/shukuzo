@@ -1057,14 +1057,35 @@ async fn clean_worker_reuse_and_retirement() {
             2 => "SELECT count(*) FROM \"System\".\"Number\" VERSION AS OF 1",
             _ => "SELECT count(*) FROM \"System\".\"Number\"",
         };
-        let (batches, _) = run_sql(&running.server, sql).await.unwrap();
+        let (batches, cost) = run_sql(&running.server, sql).await.unwrap();
         assert!(!batches.is_empty(), "round {round}: {sql}");
+        if round % 4 == 0 {
+            assert!(
+                cost.starts_with("0 blocks read, 0 bytes fetched, "),
+                "StatementControl counts bled across reuse on round {round}: {cost}"
+            );
+        }
         let (cur_zygote, cur_worker) = wait_worker(|_, _| true).await;
         assert_eq!(cur_zygote, zygote_pid);
         assert_eq!(
             cur_worker, worker_pid,
             "round {round} ({sql}) forked a new worker instead of reusing {worker_pid}"
         );
+    }
+    for sql in [
+        "SELECT count(*) FROM information_schema.tables",
+        "SELECT \"System.Number\"()",
+        "SELECT 1 AS n",
+    ] {
+        let (batches, cost) = run_sql(&running.server, sql).await.unwrap();
+        assert!(!batches.is_empty(), "{sql}");
+        if sql == "SELECT 1 AS n" {
+            assert!(
+                cost.starts_with("0 blocks read, 0 bytes fetched, "),
+                "StatementControl counts bled after info_schema/UDF: {cost}"
+            );
+        }
+        assert_eq!(wait_worker(|_, _| true).await, (zygote_pid, worker_pid));
     }
     let tables_cmd =
         arrow_flight::sql::CommandGetTables { include_schema: true, ..Default::default() }

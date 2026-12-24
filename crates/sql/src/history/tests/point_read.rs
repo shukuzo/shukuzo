@@ -142,8 +142,7 @@ async fn a_point_schema_never_captures_history() {
     let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
         Box::new(|| panic!("schema discovery captured history")),
     ))));
-    let config = head.template_mut().config().take().unwrap();
-    *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
+    head.state_mut().config_mut().set_extension(Arc::clone(&hook));
     for sql in ["SELECT value FROM Measure.Map", "SELECT * FROM Measure.Map VERSION AS OF 4095"] {
         let session = head.session(None).unwrap().unwrap();
         let _ = session.schema(sql, Vec::new()).await.unwrap();

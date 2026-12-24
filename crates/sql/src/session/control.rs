@@ -188,6 +188,16 @@ impl StatementControl {
         // reason: read counters are pure totals synchronized by stream completion.
         self.bytes_fetched.load(Ordering::Relaxed)
     }
+
+    /// Clears recorded read counts between statements served by one reused worker.
+    pub(crate) fn reset(&self) {
+        let mut blocks = self.blocks.lock();
+        blocks.ranges.clear();
+        blocks.count = 0;
+        drop(blocks);
+        // reason: reset runs between statements while no operator holds a reference.
+        self.bytes_fetched.store(0, Ordering::Relaxed);
+    }
 }
 
 /// A panic's payload, and the output `DataFusion`'s tracer erases from each task.

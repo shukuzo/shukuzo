@@ -1422,8 +1422,7 @@ async fn filtered_blocks_capture_once_per_file() {
     let mut head = Head::new(Arc::clone(&store));
     let captures =
         Arc::new(crate::probe::tests::HistoryCaptures(core::sync::atomic::AtomicUsize::new(0)));
-    let config = head.template_mut().config().take().unwrap();
-    *head.template_mut().config() = Some(config.with_extension(Arc::clone(&captures)));
+    head.state_mut().config_mut().set_extension(Arc::clone(&captures));
     let session = head.session(None).unwrap().unwrap();
     let target = hex::encode(headers[1].parent_hash);
     let sql = format!(

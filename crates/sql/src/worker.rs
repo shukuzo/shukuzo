@@ -24,8 +24,7 @@ use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::{Constraint, DataFusionError, ScalarValue};
-use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::SessionState;
 use flatbuffers::VerifierOptions;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
@@ -34,8 +33,8 @@ use tonic::{Code, Status};
 
 use crate::boundary::{Client, DeclarationInit, Failure, QueryPayload, Task, Terminal};
 use crate::error::Refusal;
-use crate::session::control::Cost;
-use crate::session::planner::ParameterFields;
+use crate::session::control::{Cost, StatementControl};
+use crate::session::planner::{ParameterFields, VersionPlanner};
 use crate::session::{self, Declared, Session};
 use crate::{flight, status};
 
@@ -90,8 +89,9 @@ impl From<sc_executor_common::error::WasmError> for WorkerError {
 
 /// Declaration state built once on the single-threaded zygote and inherited by every forked worker.
 pub struct Loaded {
-    template: SessionStateBuilder,
-    runtime: Arc<RuntimeEnv>,
+    state: SessionState,
+    control: Arc<StatementControl>,
+    versions: Arc<VersionPlanner>,
     executor: Arc<parking_lot::Mutex<Worker>>,
     declared: Option<Arc<Declared>>,
 }
@@ -104,13 +104,13 @@ impl fmt::Debug for Loaded {
     }
 }
 
-/// Loads the SQL template, Wasmtime runtime, and optional head declarations on the zygote.
+/// Loads the SQL session state, Wasmtime runtime, and optional head declarations on the zygote.
 ///
 /// Drops the temporary declaration client before returning so the frozen zygote holds no open
 /// connections and no head facts.
 pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
     let loaded = load_with(socket, Worker::try_new)?;
-    warmup(&loaded.template, &loaded.runtime)?;
+    warmup(&loaded.state)?;
     Ok(loaded)
 }
 
@@ -121,32 +121,32 @@ fn load_with<F: FnOnce() -> Result<Worker, sc_executor_common::error::WasmError>
     session::control::install_tracer();
     let DeclarationInit { ss58_format, client } = Client::connect_declaration(socket)?;
     let executor = build_worker()?;
-    let (template, runtime) = session::template(ss58_format)?;
+    let control = Arc::new(StatementControl::default());
+    let versions = Arc::new(VersionPlanner::default());
+    let mut state = session::template(ss58_format, &control, &versions)?;
     let declared = match client {
         Some(client) => {
-            let declared = Declared::load(&client)?;
+            let declared = Arc::new(Declared::load(&client, &versions)?);
             drop(client);
-            Some(Arc::new(declared))
+            state.register_catalog_list(Arc::clone(&declared.catalogs));
+            Some(declared)
         }
         None => None,
     };
     Ok(Loaded {
-        template,
-        runtime,
+        state,
+        control,
+        versions,
         executor: Arc::new(parking_lot::Mutex::new(executor)),
         declared,
     })
 }
 
-fn warmup(
-    template: &SessionStateBuilder,
-    runtime_env: &Arc<RuntimeEnv>,
-) -> Result<(), WorkerError> {
+fn warmup(state: &SessionState) -> Result<(), WorkerError> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .event_interval(1)
         .build()
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let state = template.clone().with_runtime_env(Arc::clone(runtime_env)).build();
     rt.block_on(async {
         let logical = state.create_logical_plan("SELECT 1 AS n").await?;
         let physical = state.create_physical_plan(&logical).await?;
@@ -202,6 +202,8 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
         .as_ref()
         .is_some_and(|declared| declared.key == client.open().declaration_key);
     let outcome = session::control::contained(|| run_task(loaded, &client, task));
+    loaded.versions.clear();
+    loaded.control.reset();
     let wasm_attempted = loaded.declared.as_deref().is_some_and(Declared::finish_statement);
     let clean_completion = matches!(outcome, Ok(Ok(_)));
     let terminal = match outcome {
@@ -223,7 +225,7 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
     let exclusive_client = Arc::strong_count(&client) == 1;
     drop(client);
     let wasm_touched = wasm_attempted || loaded.executor.lock().head().is_some();
-    let pool_empty = loaded.runtime.memory_pool.reserved() == 0;
+    let pool_empty = loaded.state.runtime_env().memory_pool.reserved() == 0;
     let statement_ok = clean_completion && sent_ok && declaration_matches;
     let state_clean = exclusive_client && !wasm_touched && pool_empty;
     Ok(statement_ok && state_clean)
@@ -242,22 +244,22 @@ fn select_declared(loaded: &Loaded, client: &Arc<Client>) -> Result<Arc<Declared
     {
         return Ok(Arc::clone(existing));
     }
-    Declared::load(client).map(Arc::new).map_err(|error| sql_error(&error))
+    Declared::load(client, &loaded.versions).map(Arc::new).map_err(|error| sql_error(&error))
 }
 
-fn open_session(
-    loaded: &Loaded,
-    declared: Arc<Declared>,
-    client: &Arc<Client>,
-) -> Result<Session, Status> {
-    Session::try_new_session(
-        &loaded.template,
-        &loaded.runtime,
+fn open_session(loaded: &Loaded, declared: Arc<Declared>, client: &Arc<Client>) -> Session {
+    let mut state = loaded.state.clone();
+    // A write to a clone copies the function maps every statement shares.
+    if loaded.declared.as_ref().is_none_or(|existing| existing.key != declared.key) {
+        state.register_catalog_list(Arc::clone(&declared.catalogs));
+    }
+    Session::from_state(
+        state,
+        Arc::clone(&loaded.control),
         Arc::clone(&loaded.executor),
         declared,
         Arc::clone(client),
     )
-    .map_err(|error| sql_error(&error))
 }
 
 fn run_prepare(
@@ -267,7 +269,7 @@ fn run_prepare(
     rt: &tokio::runtime::Runtime,
     sql: &str,
 ) -> Result<Terminal, Status> {
-    let session = open_session(loaded, declared, client)?;
+    let session = open_session(loaded, declared, client);
     let schemas = rt.block_on(session.schemas(sql, None)).map_err(|error| sql_error(&error))?;
     let (dataset, parameters) = match schemas {
         Some((schema, fields)) => {
@@ -288,7 +290,7 @@ fn run_describe(
     let schema = match query {
         QueryPayload::Sql { sql, parameters } => {
             let bound = decode_parameters(Bytes::from(parameters))?;
-            let session = open_session(loaded, declared, client)?;
+            let session = open_session(loaded, declared, client);
             let schema =
                 rt.block_on(session.schema(&sql, bound)).map_err(|error| sql_error(&error))?;
             schema_bytes(&schema)?
@@ -342,7 +344,7 @@ fn run_execute(
     match query {
         QueryPayload::Sql { sql, parameters } => {
             let bound = decode_parameters(Bytes::from(parameters))?;
-            let session = open_session(loaded, declared, client)?;
+            let session = open_session(loaded, declared, client);
             let control = Arc::clone(session.control());
             let batches =
                 rt.block_on(session.stream(&sql, bound)).map_err(|error| sql_error(&error))?;
