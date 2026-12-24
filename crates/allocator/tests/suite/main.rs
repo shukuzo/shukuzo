@@ -170,3 +170,59 @@ fn covered_calls_and_record_do_not_block_on_withheld_op_up() {
     assert_eq!(shukuzo_allocator::reserve_bytes(), before_reserve);
     drop(concurrent);
 }
+
+const RESET_CHILD: &str = "SHUKUZO_TEST_RESET_REFUSED";
+
+/// A refused `OP_UP` leaves `grew` clear so the worker can still reset to frozen, while an
+/// accepted `OP_UP` latches `grew` even after `OP_DOWN` lowers the limit back to the floor.
+#[test]
+fn refused_grant_does_not_block_reset_to_frozen() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test re-runs itself to own a fresh grant ledger"
+    )]
+    let parent = std::env::var_os(RESET_CHILD).is_none();
+    if parent {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "refused_grant_does_not_block_reset_to_frozen", "--nocapture"])
+            .env(RESET_CHILD, "1")
+            .env("MALLOC_CONF", MALLOC_CONF)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let maximum = Some(1 << 30);
+    process::setrlimit(Resource::Data, Rlimit { current: maximum, maximum }).unwrap();
+    let (bootstrap, _bootstrap_peer) = UnixStream::pair().unwrap();
+    let (grants, mut peer) = UnixStream::pair().unwrap();
+    shukuzo_allocator::install(bootstrap, 32 << 20).unwrap();
+    let image = shukuzo_allocator::freeze().unwrap();
+    shukuzo_allocator::arm(grants).unwrap();
+
+    peer.write_all(&0_u64.to_le_bytes()).unwrap();
+    assert!(!shukuzo_allocator::reserve(128 << 20));
+    let mut request = [0; shukuzo_allocator::MESSAGE_BYTES];
+    peer.read_exact(&mut request).unwrap();
+    assert_eq!(shukuzo_allocator::decode_message(&request).op, shukuzo_allocator::OP_UP);
+    assert!(
+        shukuzo_allocator::reset_to_frozen(),
+        "a refused grant must not prevent resetting to the frozen image"
+    );
+
+    shukuzo_allocator::rearm().unwrap();
+    let grown = image + (256 << 20);
+    peer.write_all(&u64::try_from(grown).unwrap().to_le_bytes()).unwrap();
+    assert!(shukuzo_allocator::reserve(128 << 20));
+    peer.read_exact(&mut request).unwrap();
+    assert_eq!(shukuzo_allocator::decode_message(&request).op, shukuzo_allocator::OP_UP);
+
+    peer.write_all(&0_u64.to_le_bytes()).unwrap();
+    shukuzo_allocator::record(0);
+    peer.read_exact(&mut request).unwrap();
+    assert_eq!(shukuzo_allocator::decode_message(&request).op, shukuzo_allocator::OP_DOWN);
+    assert!(
+        !shukuzo_allocator::reset_to_frozen(),
+        "an accepted grant must keep blocking reset to frozen after shrinking back"
+    );
+}

@@ -437,7 +437,7 @@ impl Ledger {
         Ok(current)
     }
 
-    fn plan(&mut self, want: usize) -> Plan {
+    fn plan(&self, want: usize) -> Plan {
         // reason: reads the grant socket while serialized under `GRANT`.
         let grants_fd = GRANTS.load(Ordering::Acquire);
         if grants_fd < 0_i32 {
@@ -475,7 +475,6 @@ impl Ledger {
         let needed = min_rounded.max(floor);
         let target = wanted.max(floor);
         if current < needed {
-            self.grew = true;
             Plan::Up { fd: grants_fd, needed, target, count }
         } else if current > target
             && current >= kept.saturating_add(head.saturating_mul(2))
@@ -566,9 +565,11 @@ fn settle_with(
                 if granted == 0 {
                     return Settlement::Refused;
                 }
-                if ledger().apply_limit(granted).is_err() {
+                let mut raised = ledger();
+                if raised.apply_limit(granted).is_err() {
                     exit_grant();
                 }
+                raised.grew = true;
             }
             Plan::Down { fd, target } => {
                 if socket.is_none() {
