@@ -359,6 +359,9 @@ impl Clock {
                 blocks = tail;
                 continue;
             }
+            if !self.blocks().contains(&first) {
+                return Err(self.missing(first));
+            }
             let mut low = first;
             let mut high = first;
             let mut count = 1;
@@ -449,5 +452,28 @@ mod tests {
         for (slot, duration) in [(max + 1, 1), (max + 1, 2)] {
             assert!(matches!(start(slot.to_le_bytes(), duration), Err(StoreError::TimeOverflow)));
         }
+    }
+
+    #[test]
+    fn gather_refuses_a_block_past_the_head() {
+        let file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (1_u64..=10).flat_map(u64::to_le_bytes).collect();
+        file.write_all_at(&bytes, 0).unwrap();
+        let clock = Clock {
+            file: Arc::new(file),
+            from: 1,
+            head: 10,
+            runs: Arc::from([Run {
+                blocks: 1..=10,
+                code: Some((sp_core::H256::zero(), Duration::Declared(6_000))),
+            }]),
+            charge: Charge::default(),
+        };
+        let mut gathered = Vec::new();
+        assert!(matches!(
+            clock.gather(&[11, 10], |time| gathered.push(time)),
+            Err(StoreError::MissingHistory { block: 11 })
+        ));
+        assert_eq!(gathered, Vec::new());
     }
 }
