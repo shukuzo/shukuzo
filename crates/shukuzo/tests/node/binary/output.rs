@@ -547,7 +547,18 @@ fn a_second_node_skips_busy_default_listeners_and_dials_out_only() {
     let start = |path| binary::started(binary::command(&[]), &chain, Some(path), &["--no-mdns"]);
     let (first, lines) = start(base.as_path());
     let rpc = " Running JSON-RPC server: addr=";
-    let _ = binary::announcements(&lines, [rpc]);
+    let [p2p, flight, prometheus, _] = binary::announcements(
+        &lines,
+        [
+            " Listening on ",
+            " Running Flight SQL server: addr=",
+            " Running Prometheus server: addr=",
+            rpc,
+        ],
+    );
+    assert!(p2p.contains("/tcp/30333/"), "{p2p}");
+    assert!(flight.ends_with(":8815"), "{flight}");
+    assert!(prometheus.ends_with(":9615"), "{prometheus}");
     let second_base = directory.path().join("second");
     let (second, lines) = start(second_base.as_path());
     let deadline = wait::Deadline::new(wait::START);

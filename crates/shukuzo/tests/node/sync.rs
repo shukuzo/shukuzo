@@ -63,6 +63,7 @@ use sp_runtime::{DigestItem, Justifications};
 use sp_state_machine::Backend as _;
 use sp_storage::{StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
+use tracing_log::log;
 
 use crate::node::{self, Running};
 use crate::queue;
@@ -137,6 +138,12 @@ impl Node {
             incoming(blocks),
         )
         .await
+    }
+
+    async fn close(self) {
+        let Self { client, queue, tasks } = self;
+        drop((client, queue));
+        shukuzo_test_support::service::shutdown(tasks).await;
     }
 }
 
@@ -316,6 +323,7 @@ async fn digest_selects_engine() {
             "{imported:?}"
         );
         assert_eq!(weights(&node.client), [None, None, Some(0), Some(0)]);
+        node.close().await;
     }
 }
 
@@ -842,6 +850,7 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
             });
             assert_eq!(sdk, ours, "{target}");
             assert_eq!(sdk.is_err(), refused, "{target}");
+            node.close().await;
         }
     });
 }
@@ -900,6 +909,7 @@ fn aura_slot_duration_follows_substitute_activation() {
         >(&*node.client, fork.hash())
         .unwrap();
         assert_eq!(selected.code().aura_slot_duration().unwrap(), sdk);
+        node.close().await;
     });
 }
 
@@ -941,6 +951,7 @@ async fn full_sync_stops_at_justification_less_set_change() {
         .collect::<Vec<_>>();
     assert_eq!(needs_justification, [true, false, false]);
     assert_eq!(node.client.info().finalized_number, 0);
+    node.close().await;
 }
 
 /// Imported forward, a standard set change signalled with a delay, whose signalling block
@@ -1009,6 +1020,8 @@ async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
         },
     )
     .await;
+    drop(finality);
+    node.close().await;
 }
 
 /// The bound address another in-process node dials to reach `network`.
@@ -1444,42 +1457,107 @@ fn voter_finalization_commits() {
     });
 }
 
+struct Hold(tokio::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>);
+
+impl log::Log for Hold {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "hold"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let (release, released) = std::sync::mpsc::sync_channel(1);
+            self.0.try_send(release).unwrap();
+            wait::receive("the parked RPC worker is released", &released).unwrap();
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 /// A started node's directory stays open after its tasks have ended and every handle the caller
-/// held has dropped, while an owner of its store that no task registry lists, as a JSON-RPC
-/// serving thread is until it observes the server's stop, has not let go: its database has not
-/// closed and a second open is refused. Once that owner lets go, the database closes and the
-/// directory opens again.
+/// held has dropped, while an in-flight RPC blocking worker still holds its store: its database
+/// has not closed and a second open is refused. Once that worker finishes, the database closes
+/// and the directory opens again.
 #[test]
 fn directory_reopens_once_the_store_is_released() {
-    run(async |[directory]| {
-        let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (config, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
-        let store = Arc::clone(&service.parts.backend);
-        let (tasks, ..) = Running::start(config, service);
-        let (release, gate) = futures::channel::oneshot::channel::<()>();
-        let owner = Arc::clone(&store);
-        let owning = tokio::spawn(async move {
-            wait::completed("the startup gate is released", gate).await.unwrap();
-            drop(owner);
+    shukuzo_test_utils::process::alone(|| {
+        let (entering, mut entered) = tokio::sync::mpsc::channel(1);
+        log::set_boxed_logger(Box::new(Hold(entering))).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+        run(async |[directory]| {
+            let version = shukuzo_test_support::runtime::version(
+                "hold",
+                1,
+                1,
+                &[("Core", 5), ("Metadata", 1), ("GrandpaApi", 3)],
+            );
+            let authority: sp_consensus_grandpa::AuthorityId =
+                sp_core::ed25519::Public::from_raw([1; 32]).into();
+            let mut data = shukuzo_test_support::runtime::Segment::default();
+            let version = data.put(&version.encode());
+            let metadata = data
+                .put(&Encode::encode(&shukuzo_test_support::runtime::empty_metadata().encode()));
+            let authorities = data.put(&vec![(authority, 1_u64)].encode());
+            let target = data.put(b"hold");
+            let code = data.module(
+                r#"(import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))"#,
+                &format!(
+                    r#"(func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
+                (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata})
+                (func (export "GrandpaApi_grandpa_authorities") (param i32 i32) (result i64) i64.const {authorities})
+                (func (export "Test_hold") (param i32 i32) (result i64)
+                    (call $log (i32.const 2) (i64.const {target}) (i64.const {target}))
+                    i64.const 0)"#
+                ),
+            );
+            let root = BlakeTwo256::trie_root(
+                vec![(well_known_keys::CODE.to_vec(), code.clone())],
+                StateVersion::V1,
+            );
+            let genesis = history::header(0, H256::zero(), root);
+            let input = serde_json::to_vec(&shukuzo_test_support::spec::document(
+                "hold",
+                [(well_known_keys::CODE.to_vec(), code)],
+                &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
+            ))
+            .unwrap();
+            let (config, service) =
+                crate::setup::service(directory.path(), &input, &["--sync=full"]);
+            let store = Arc::clone(&service.parts.backend);
+            let (tasks, network, rpc, _) = Running::start(config, service);
+            let address = rpc.address();
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let body =
+                r#"{"jsonrpc":"2.0","id":1,"method":"state_call","params":["Test_hold","0x"]}"#;
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes()).await.unwrap();
+            let release =
+                wait::completed("the RPC worker enters the runtime", entered.recv()).await.unwrap();
+            drop((network, rpc));
+            tasks.stop().await;
+            let closed = store.closed();
+            drop(store);
+            assert!(!closed.wait(Duration::ZERO));
+            let (config, command) =
+                node::configuration(&input, directory.path(), &["--sync=full"], 32);
+            let refused = node::store(&config, &command, &input).map(drop).unwrap_err();
+            assert!(
+                matches!(
+                    refused.downcast_ref::<shukuzo_store::StoreError>(),
+                    Some(shukuzo_store::StoreError::StoreBusy)
+                ),
+                "{refused:#}"
+            );
+            release.send(()).unwrap();
+            shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+            drop(stream);
+            let (_, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
+            crate::setup::close(service).await;
         });
-        tasks.stop().await;
-        let closed = store.closed();
-        drop(store);
-        assert!(!closed.wait(Duration::ZERO));
-        let (config, command) = node::configuration(&input, directory.path(), &["--sync=full"], 32);
-        let refused = node::store(&config, &command, &input).map(drop).unwrap_err();
-        assert!(
-            matches!(
-                refused.downcast_ref::<shukuzo_store::StoreError>(),
-                Some(shukuzo_store::StoreError::StoreBusy)
-            ),
-            "{refused:#}"
-        );
-        release.send(()).unwrap();
-        shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
-        let (_, service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
-        crate::setup::close(service).await;
-        wait::completed("the queued startup task releases its store", owning).await.unwrap();
     });
 }
 
@@ -3190,6 +3268,9 @@ fn warp_target_finalizes_from_proof() {
             )))
         );
         assert_eq!(store.state().unwrap().merkle().unwrap().root(), target.state_root);
+        drop((node, store));
+        running.stop().await;
+        peer.stop().await;
     });
 }
 
@@ -3596,7 +3677,7 @@ fn warp_state_import_updates_block_announce_handshake() {
             .await;
             assert_eq!(observed, (target.hash(), target.number));
             drop((sync, network));
-            shukuzo_test_support::service::shutdown(follower.tasks.tasks).await;
+            follower.stop().await;
             tasks.stop().await;
         }
     });
@@ -4143,6 +4224,7 @@ async fn aura_no_equivocation_aux_writes() {
     let mut key = b"slot_header_map".to_vec();
     key.extend(Encode::encode(&slot));
     assert!(node.client.get_aux(&key).unwrap().is_none());
+    node.close().await;
 }
 
 #[tokio::test]
@@ -4426,12 +4508,6 @@ async fn blocks_without_finality_commit_past_the_bound() {
     source.stop().await;
 }
 
-/// Finalizing past the held tip keeps the SDK from trying to download the competing fork
-/// in reverse and getting disconnected for repeated requests before it serves block one.
-fn competing_chain() -> Vec<(Header, Option<Vec<u8>>)> {
-    proven_chain(&generated::genesis(), 1, 2100, 0, &[2100])
-}
-
 /// Full sync follows the SDK's forced set at 1,300 and finalizes 1,600 under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_sync_finalizes_across_an_undeclared_forced_change() {
@@ -4508,7 +4584,9 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     let target_directory = shukuzo_test_utils::directory::scratch();
     let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let held_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[]);
-    let proving_blocks = competing_chain();
+    // reason: finalizing past the held tip keeps the SDK from trying to download the competing
+    // fork in reverse and getting disconnected for repeated requests before it serves block one.
+    let proving_blocks = proven_chain(&generated::genesis(), 1, 2100, 10_000, &[2100]);
     let refused = proving_blocks[0].0.hash();
     let mut listing: serde_json::Value = serde_json::from_slice(&input).unwrap();
     listing["badBlocks"] = json!([format!("{refused:#x}")]);
@@ -4786,8 +4864,10 @@ fn babe_execution_restarts_inside_a_later_epoch() {
                 assert_eq!(following.parts.client.info().finalized_hash, finalized.hash());
                 if number == stopped {
                     let closed = store.closed();
-                    drop((store, following));
-                    assert!(closed.wait(wait::START));
+                    drop(store);
+                    crate::setup::close(following).await;
+                    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout))
+                        .await;
                     (store, following) = crate::setup::full(directory.path(), &document);
                     assert_eq!(following.parts.client.info().best_hash, finalized.hash());
                     first = stopped + 1;
@@ -4798,6 +4878,8 @@ fn babe_execution_restarts_inside_a_later_epoch() {
                 assert_eq!(*state.root(), finalized.state_root);
             }
             assert_eq!(following.parts.client.info().best_hash, headers[85].hash());
+            drop(store);
+            crate::setup::close(following).await;
         }
     });
 }

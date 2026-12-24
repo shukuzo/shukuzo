@@ -695,12 +695,7 @@ fn readers_use_the_recorded_blocks_per_file_without_a_flag() {
     let prove =
         ["prove", "--at", head.as_str(), "--key", "0x00", "--output", proof.to_str().unwrap()];
     let output = collected(
-        Command::new(env!("CARGO_BIN_EXE_shukuzo"))
-            .args(prove)
-            .arg("--chain")
-            .arg(&chain)
-            .arg("--base-path")
-            .arg(&base),
+        command(&prove).arg("--chain").arg(&chain).arg("--base-path").arg(&base),
         None,
         wait::START,
     );
@@ -708,8 +703,7 @@ fn readers_use_the_recorded_blocks_per_file_without_a_flag() {
     assert!(proof.is_file());
     // reason: the readers take no file range length: each reads the one the store recorded.
     let refused = collected(
-        Command::new(env!("CARGO_BIN_EXE_shukuzo"))
-            .args(prove)
+        command(&prove)
             .arg("--chain")
             .arg(&chain)
             .arg("--base-path")
@@ -1153,9 +1147,8 @@ fn bind_errors_name_the_listener() {
         if flag != "--prometheus-port" {
             ports.push("--no-prometheus");
         }
-        let stderr = directory.path().join("stderr");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_shukuzo"))
-            .args([
+        let output = collected(
+            command(&[
                 "--chain",
                 chain.to_str().unwrap(),
                 "--base-path",
@@ -1163,13 +1156,12 @@ fn bind_errors_name_the_listener() {
                 flag,
                 value,
             ])
-            .args(ports)
-            .stderr(fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
-        let status = wait::exit(&mut child, wait::START);
-        let stderr = fs::read_to_string(stderr).unwrap();
-        assert!(!status.success(), "{stderr}");
+            .args(ports),
+            None,
+            wait::START,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
         assert!(stderr.contains(&refusal) && stderr.contains(flag), "{flag} {value}: {stderr}");
         assert!(!directory.path().join("base/chains/generated/store").exists());
     }

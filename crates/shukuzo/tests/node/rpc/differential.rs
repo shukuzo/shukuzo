@@ -300,7 +300,7 @@ fn points(hashes: &[sp_core::H256]) -> Vec<(String, String)> {
         ),
         (
             "method escaped",
-            r#"{"jsonrpc":"2.0","id":1,"method":"chain_getHeader","params":[]}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"chain_\u0067etHeader","params":[]}"#.to_owned(),
         ),
     ];
     let forms: [(&str, &str, Value); 46] = [

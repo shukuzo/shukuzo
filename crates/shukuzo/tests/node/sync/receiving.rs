@@ -738,5 +738,7 @@ fn restart_never_sends_a_third_identical_state_request() {
                 .unwrap_err()
                 .is_cancelled()
         );
+        drop((receiver, server, store));
+        crate::setup::close(service).await;
     });
 }
