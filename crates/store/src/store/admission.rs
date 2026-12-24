@@ -529,7 +529,7 @@ fn read_only(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadOnlyData
     if metadata.len() == 0 {
         return Err(StoreError::StoreEmpty);
     }
-    let (database, _) =
+    let database =
         store::builder(cache_bytes).open_read_only_with_recovery(path, roots == Roots::Verified)?;
     Ok(database)
 }

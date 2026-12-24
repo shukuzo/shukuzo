@@ -54,15 +54,6 @@ and above, but not Cortex-M0. There is no filesystem, so storage is supplied by 
 `StorageBackend` and passing it to `Builder::create_with_backend()`. The `cache_metrics`,
 `chrono_v0_4` and `uuid` features are unavailable.
 
-## Development
-
-[`just`](https://github.com/casey/just) and rootless
-[`podman`](https://podman.io/) are required.
-Toolchain setup, dependency vendoring, and `cargo-deny` checks may use network access without
-compiling project dependencies. Other development recipes continue to run on
-the host. Cargo build artifacts are cached in the `redb-sandbox-target` Podman
-volume; remove that volume to force a clean sandbox build.
-
 ## License
 
 Licensed under either of

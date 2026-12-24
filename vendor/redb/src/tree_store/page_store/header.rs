@@ -867,10 +867,9 @@ mod test {
                 .to_owned()
         };
         for verify in [false, true] {
-            let (view, recovery) = Database::builder()
+            let view = Database::builder()
                 .open_read_only_with_recovery(copy.path(), verify)
                 .unwrap();
-            assert!(recovery);
             assert_eq!(value(&view), expected);
             drop(view);
             assert!(std::fs::read(copy.path()).unwrap() == image);

@@ -92,7 +92,7 @@ pub(crate) fn check_existing(
     if metadata.len() == 0 {
         return Err(StoreError::DatabaseEmpty);
     }
-    let (db, _) = builder.open_read_only_with_recovery(path, roots == Roots::Verified)?;
+    let db = builder.open_read_only_with_recovery(path, roots == Roots::Verified)?;
     let read = db.begin_read()?;
     let found = match read.open_table(VERSIONS) {
         Ok(table) => table.get(())?.map(|row| row.value()),

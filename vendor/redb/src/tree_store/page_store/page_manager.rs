@@ -549,21 +549,19 @@ impl TransactionalMemory {
             cache_size,
             mode,
         )
-        .map(|(mem, _)| mem)
     }
 
     #[cfg(not(redb_no_std))]
     pub(crate) fn recovery_view(
         file: Box<dyn StorageBackend>,
         page_size: usize,
-        region_size: Option<u64>,
         cache_size: usize,
-    ) -> Result<(Self, bool), DatabaseError> {
+    ) -> Result<Self, DatabaseError> {
         Self::open(
             file,
             false,
             page_size,
-            region_size,
+            None,
             cache_size,
             OpenMode::RecoveryView,
         )
@@ -576,7 +574,7 @@ impl TransactionalMemory {
         requested_region_size: Option<u64>,
         cache_size: usize,
         mode: OpenMode,
-    ) -> Result<(Self, bool), DatabaseError> {
+    ) -> Result<Self, DatabaseError> {
         assert!(page_size.is_power_of_two() && page_size >= DB_HEADER_SIZE);
 
         let region_size = requested_region_size.unwrap_or(MAX_USABLE_REGION_SPACE);
@@ -677,7 +675,7 @@ impl TransactionalMemory {
         if needs_recovery && mode == OpenMode::ReadOnly {
             return Err(DatabaseError::RepairAborted);
         }
-        let (header, kept_primary_and_layout) = unrepaired.finalize(file_len)?;
+        let (header, _) = unrepaired.finalize(file_len)?;
         if needs_recovery && mode == OpenMode::Writable {
             storage
                 .write(0, DB_HEADER_SIZE, true)?
@@ -694,7 +692,7 @@ impl TransactionalMemory {
 
         assert!(page_size >= DB_HEADER_SIZE);
 
-        let mem = Self {
+        Ok(Self {
             unpersisted: Mutex::new(UnpersistedState::default()),
             storage,
             state: Mutex::new(state),
@@ -707,8 +705,7 @@ impl TransactionalMemory {
             page_size: page_size.try_into().unwrap(),
             region_size,
             region_header_with_padding_size: region_header_size,
-        };
-        Ok((mem, needs_recovery || !kept_primary_and_layout))
+        })
     }
 
     // An order read from a corrupted file would otherwise size a multi-terabyte read buffer, whose

@@ -1031,7 +1031,7 @@ impl Database {
     fn select_recovery_primary(
         mem: &Arc<TransactionalMemory>,
         repair_callback: &dyn Fn(&mut RepairSession),
-    ) -> Result<bool, DatabaseError> {
+    ) -> Result<(), DatabaseError> {
         if !Self::primary_verifies(mem)? {
             if mem.used_two_phase_commit() {
                 return Err(DatabaseError::Storage(StorageError::Corrupted(
@@ -1056,9 +1056,8 @@ impl Database {
                     "Failed to repair database. All roots are corrupted".to_string(),
                 )));
             }
-            return Ok(true);
         }
-        Ok(false)
+        Ok(())
     }
 
     fn do_repair(
@@ -1552,37 +1551,28 @@ impl Builder {
     ///
     /// If opening for writing would need to recover, this selects the same committed roots
     /// in memory. Set `verify_checksums` to select those roots as an integrity check would,
-    /// even when opening for writing would load the allocator directly. The second result
-    /// reports whether recovery was needed. Without checksum verification the view follows ordinary
-    /// writable open: it checks the allocator first and scans the trees only if that open would
-    /// need to rebuild the allocator. Release the read-only database before opening it for writing.
+    /// even when opening for writing would load the allocator directly. Without checksum
+    /// verification the view follows ordinary writable open: it checks the allocator first and
+    /// scans the trees only if that open would need to rebuild the allocator. Release the
+    /// read-only database before opening it for writing.
     #[cfg(not(redb_no_std))]
     pub fn open_read_only_with_recovery(
         &self,
         path: impl AsRef<Path>,
         verify_checksums: bool,
-    ) -> Result<(ReadOnlyDatabase, bool), DatabaseError> {
+    ) -> Result<ReadOnlyDatabase, DatabaseError> {
         let file = OpenOptions::new().read(true).open(path)?;
         let backend = ReadOnlyBackend::new(Box::new(FileBackend::new_internal(file, true)?));
-        let (mem, header_recovery) = TransactionalMemory::recovery_view(
+        let mem = TransactionalMemory::recovery_view(
             Box::new(backend),
             self.page_size,
-            None,
             self.cache_size,
         )?;
         let mem = Arc::new(mem);
-        let mut rolled_back = false;
-        if verify_checksums {
-            rolled_back = Database::select_recovery_primary(&mem, &|_| {})?;
+        if verify_checksums || Database::get_allocator_state_table(&mem)?.is_none() {
+            Database::select_recovery_primary(&mem, &|_| {})?;
         }
-        let allocator_recovery = Database::get_allocator_state_table(&mem)?.is_none();
-        if !verify_checksums && allocator_recovery {
-            rolled_back = Database::select_recovery_primary(&mem, &|_| {})?;
-        }
-        Ok((
-            ReadOnlyDatabase::with_memory(mem)?,
-            header_recovery || allocator_recovery || rolled_back,
-        ))
+        ReadOnlyDatabase::with_memory(mem)
     }
 
     /// Open an existing or create a new database in the given `file`.
