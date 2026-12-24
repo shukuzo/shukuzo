@@ -510,15 +510,9 @@ async fn relations_match_sdk_trie_reads() {
         for (block, expected) in (4093..).zip(&trie_states) {
             let mut actual = BTreeMap::new();
             for entry in &entries {
-                let rows = history::point(
-                    &tests::statement(&session),
-                    entry.clone(),
-                    block,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
+                let rows =
+                    history::point(&tests::statement(&session), entry.clone(), block, None, None)
+                        .unwrap();
                 let batches =
                     DataFrame::new(session.state().clone(), rows).collect().await.unwrap();
                 for batch in batches {
@@ -536,34 +530,21 @@ async fn relations_match_sdk_trie_reads() {
         for (block, expected) in (4093..).zip(&trie_states) {
             for key in &keys {
                 let entry = Entry::Main(Entry::of(key).into_owned());
-                let rows = history::point(
-                    &tests::statement(&session),
-                    entry,
-                    block,
+                let actual: Vec<_> = history::as_of_pairs(
+                    session.client(),
+                    &entry,
+                    &[(Some(key), block)],
+                    shukuzo_store::availability::Provenance::Reported,
+                    &mut shukuzo_core::memory::Charge::default(),
                     None,
-                    None,
-                    Some((*key).clone()),
                 )
-                .unwrap();
-                let actual: Vec<_> = DataFrame::new(session.state().clone(), rows)
-                    .collect()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .flat_map(|batch| {
-                        let keys = batch.column(0).as_binary::<i32>();
-                        let values = batch.column(3).as_binary::<i32>();
-                        (0..batch.num_rows())
-                            .map(|row| {
-                                assert!(
-                                    values.is_valid(row),
-                                    "point of {key:?} at {block}, closed {close}"
-                                );
-                                (keys.value(row).to_vec(), values.value(row).to_vec())
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
+                .unwrap()
+                .iter()
+                .flatten()
+                .map(|row| {
+                    (row.key().to_vec(), row.version().unwrap().value.unwrap().bytes.to_vec())
+                })
+                .collect();
                 assert_eq!(
                     actual.len(),
                     usize::from(expected.contains_key(*key)),

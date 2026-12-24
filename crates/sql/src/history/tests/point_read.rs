@@ -1545,3 +1545,225 @@ async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_
     let error = shukuzo_core::error::report(&error);
     assert!(error.contains("out of range Int64"), "expected cast overflow error, got: {error}");
 }
+
+/// Subnets 1, 2 and 3 are owned by accounts 1, 2 and 2, and subnet 4 by an account without a
+/// balance; accounts 1 to 40 have one, and every pair of a subnet and an account 1 to 4 a value.
+fn owned() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
+    let map = |name, hashers, key, value| {
+        tests::entry(name, v14::StorageEntryType::Map { hashers, key, value }, None)
+    };
+    let subnet = scale_info::meta_type::<u16>();
+    let account = scale_info::meta_type::<AccountId32>();
+    let value = scale_info::meta_type::<u32>();
+    let pair = scale_info::meta_type::<(u16, AccountId32)>();
+    let (twox, blake) = (v14::StorageHasher::Twox64Concat, v14::StorageHasher::Blake2_128Concat);
+    let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+        ("Measure", 7),
+        "Physical",
+        vec![
+            map("Owner", vec![twox.clone()], subnet, account),
+            map("Account", vec![blake.clone()], account, value),
+            map("Pair", vec![twox, blake], pair, value),
+        ],
+    )]);
+    let prefix = |name| frame_decode::storage::encode_storage_key_prefix("Physical", name);
+    let twox = |id: u16| [&hashing::twox_64(&id.encode())[..], &id.encode()].concat();
+    let blake = |id: u8| [&hashing::blake2_128(&[id; 32])[..], &[id; 32]].concat();
+    let mut state = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+    )]);
+    state.extend(
+        (1..=40_u8).map(|id| {
+            ([&prefix("Account")[..], &blake(id)].concat(), (u32::from(id) * 100).encode())
+        }),
+    );
+    for (subnet, owner) in [(1_u16, 1_u8), (2, 2), (3, 2), (4, 99)] {
+        let _ = state.insert([&prefix("Owner")[..], &twox(subnet)].concat(), vec![owner; 32]);
+        state.extend((1..=4_u8).map(|id| {
+            (
+                [&prefix("Pair")[..], &twox(subnet), &blake(id)].concat(),
+                (u32::from(subnet) * 10 + u32::from(id)).encode(),
+            )
+        }));
+    }
+    let states = vec![state; 2];
+    let (directory, store, headers, mut authority, _document) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    let _ = tests::close(&store);
+    (directory, store)
+}
+
+/// The address of the account whose bytes are all `id`.
+fn address(id: u8, format: u16) -> String {
+    AccountId32::new([id; 32]).to_ss58check_with_version(Ss58AddressFormat::from(format))
+}
+
+/// A filter that names keys reads those keys alone, whatever its form.
+#[tokio::test]
+async fn a_filter_reads_only_the_keys_it_admits() {
+    let (_directory, store) = owned();
+    let mut session = tests::session(&store).await;
+    let (first, second) = (address(1, 42), address(2, 42));
+    for (table, filter, expected, keys, read) in [
+        ("Account", format!("key_0 IN ('{first}')"), &[100][..], Some(", key"), 1),
+        (
+            "Account",
+            format!("key_0 IN ('{first}', '{second}', '{first}')"),
+            &[100, 200],
+            Some(", 2 keys"),
+            2,
+        ),
+        (
+            "Account",
+            format!("key_0 = '{first}' OR key_0 = '{second}'"),
+            &[100, 200],
+            Some(", 2 keys"),
+            2,
+        ),
+        ("Account", format!("key_0 IN ('{first}', NULL)"), &[100], Some(", key"), 1),
+        ("Account", format!("key_0 = '{first}' OR value = 200"), &[100, 200], None, 40),
+        ("Account", format!("key_0 <> '{first}' AND value < 300"), &[200], None, 40),
+        ("Account", format!("key_0 = '{first}' AND key_0 = '{second}'"), &[], None, 0),
+        ("Pair", String::from("key_0 = 1"), &[11, 12, 13, 14], Some(", key prefix"), 4),
+        (
+            "Pair",
+            String::from("key_0 IN (1, -1, 100000)"),
+            &[11, 12, 13, 14],
+            Some(", key prefix"),
+            4,
+        ),
+        (
+            "Pair",
+            String::from("key_0 IN (1, 3) AND value % 10 < 2"),
+            &[11, 31],
+            Some(", 2 key prefixes"),
+            8,
+        ),
+        (
+            "Pair",
+            format!("key_0 IN (1, 3) AND key_1 IN ('{first}', '{second}')"),
+            &[11, 12, 31, 32],
+            Some(", 4 keys"),
+            4,
+        ),
+        (
+            "Pair",
+            format!("(key_0 = 1 AND key_1 = '{first}') OR key_0 = 1"),
+            &[11, 12, 13, 14],
+            Some(", key prefix"),
+            4,
+        ),
+        (
+            "Pair",
+            format!("(key_0 = 1 AND key_1 = '{first}') OR key_0 = 2"),
+            &[11, 21, 22, 23, 24],
+            Some(", 2 key prefixes"),
+            5,
+        ),
+        ("Pair", format!("key_1 = '{first}'"), &[11, 21, 31, 41], None, 16),
+    ] {
+        let sql = format!("SELECT value FROM Measure.{table} WHERE {filter} ORDER BY value");
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), expected, "{sql}");
+        let reads = reads(&store, &sql).await;
+        let given = reads.find(" given").map(|end| &reads[reads[..end].rfind(", ").unwrap()..end]);
+        assert_eq!(given, keys, "{sql}: {reads}");
+        assert_eq!(reads.is_empty(), read == 0, "{sql}: {reads}");
+        let plan = tests::measured(&session, &sql).await;
+        assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), read, "{sql}");
+    }
+    let limited = "SELECT value FROM Measure.Pair WHERE key_0 IN (1, 2) LIMIT 3";
+    assert_eq!(tests::rows(&mut session, limited).await.num_rows(), 3);
+    let plan = tests::measured(&session, limited).await;
+    assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), 3);
+    store.record_first_kept_test(4094).unwrap();
+    let pair = format!("key_0 = 1 AND key_1 = '{first}'");
+    for filter in ["key_0 = 1", &pair] {
+        let session = tests::session(&store).await;
+        let sql = format!("SELECT value FROM Measure.Pair VERSION AS OF 4093 WHERE {filter}");
+        let stream = session.stream(&sql, Vec::new()).await.unwrap();
+        let refused = datafusion::physical_plan::common::collect(stream).await.expect_err(&sql);
+        assert_eq!(
+            crate::error::wording(&refused).to_string(),
+            "storage: no history is kept at block 4093",
+            "{sql}"
+        );
+    }
+}
+
+/// What `EXPLAIN` says that `sql` reads.
+async fn reads(store: &Arc<Store>, sql: &str) -> String {
+    let session = tests::session(store).await;
+    let explained = session.stream(&format!("EXPLAIN {sql}"), Vec::new()).await.unwrap();
+    let batches = datafusion::physical_plan::common::collect(explained).await.unwrap();
+    let lines = batches.iter().flat_map(cells).filter(|line| line[0] == "reads");
+    lines.map(|mut line| line.swap_remove(1)).collect::<Vec<_>>().join("\n")
+}
+
+/// A join reads the keys its other side holds, in either order and for either side kept.
+#[tokio::test]
+async fn a_join_reads_only_the_keys_of_its_other_side() {
+    let (_directory, store) = owned();
+    let mut session = tests::session(&store).await;
+    let texts = format!("(VALUES ('{}'), ('wrong'), ('{}'))", address(1, 42), address(1, 105));
+    for (sql, expected, read) in [
+        (
+            "SELECT o.key_0, a.value FROM Measure.Owner o JOIN Measure.Account a
+             ON o.value = a.key_0 WHERE o.key_0 = 1",
+            &[["1", "100"]][..],
+            2,
+        ),
+        (
+            "SELECT o.key_0, a.value FROM Measure.Account a JOIN Measure.Owner o
+             ON o.value = a.key_0 WHERE o.key_0 = 1",
+            &[["1", "100"]],
+            2,
+        ),
+        (
+            "SELECT o.key_0, a.value FROM Measure.Owner o JOIN Measure.Account a
+             ON o.value = a.key_0 ORDER BY o.key_0",
+            &[["1", "100"], ["2", "200"], ["3", "200"]],
+            6,
+        ),
+        (
+            "SELECT o.key_0, a.value FROM Measure.Owner o LEFT JOIN Measure.Account a
+             ON o.value = a.key_0 ORDER BY o.key_0",
+            &[["1", "100"], ["2", "200"], ["3", "200"], ["4", ""]],
+            6,
+        ),
+        (
+            "SELECT o.key_0, p.value FROM Measure.Owner o JOIN Measure.Pair p
+             ON o.key_0 = p.key_0 AND o.value = p.key_1 ORDER BY o.key_0",
+            &[["1", "11"], ["2", "22"], ["3", "32"]],
+            7,
+        ),
+        (
+            "SELECT 1, value FROM Measure.Account
+             WHERE key_0 IN (SELECT value FROM Measure.Owner WHERE key_0 = 1)",
+            &[["1", "100"]],
+            2,
+        ),
+        (
+            "SELECT o.key_0, a.value FROM Measure.Owner o JOIN Measure.Account a
+             ON o.value = a.key_0 WHERE o.key_0 = 9",
+            &[],
+            0,
+        ),
+        (
+            &format!(
+                "SELECT count(*), a.value FROM {texts} t(text) JOIN Measure.Account a
+                 ON t.text = a.key_0 GROUP BY a.value"
+            ),
+            &[["1", "100"]],
+            1,
+        ),
+    ] {
+        assert_eq!(cells(&tests::rows(&mut session, sql).await), expected, "{sql}");
+        let plan = tests::measured(&session, sql).await;
+        assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), read, "{sql}");
+        let reads = reads(&store, sql).await;
+        assert!(reads.contains(", filter on keys computed during execution"), "{sql}: {reads}");
+    }
+}

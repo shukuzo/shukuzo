@@ -1,7 +1,9 @@
+use core::iter::Peekable;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::vec;
 
 use arrow::array::{BinaryArray, BooleanArray, RecordBatch, UInt32Array};
 use arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
@@ -13,11 +15,13 @@ use datafusion::physical_plan::metrics::Count;
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::{Row, Storage, Version};
 use shukuzo_store::import::{Direction, cursor};
 use shukuzo_store::{StoreError, schema};
 
 use crate::boundary::{self, Client, Failure};
+use crate::history::keys::Target;
 use crate::history::{self, Capture, Input, Read, Scan, Typed};
 use crate::session::control::StatementControl;
 use crate::{error, lookup};
@@ -397,15 +401,17 @@ fn require_writes(rows: &[Row], first: u32) -> Result<()> {
     Ok(())
 }
 
-enum PointSource {
-    Exact(Option<(Vec<Row>, Reads)>),
-    Prefix(Capture),
-}
-
 pub(crate) struct PointRows {
     index: usize,
+    client: Arc<Client>,
+    entry: Entry,
+    block: u32,
+    provenance: Provenance,
+    targets: Peekable<vec::IntoIter<Target>>,
+    /// The prefix whose rows are being read.
+    prefix: Option<Capture>,
+    batch_size: NonZeroUsize,
     charge: Charge,
-    rows: PointSource,
     blocks: Option<RangeInclusive<u32>>,
     first_write: Option<u32>,
     counters: Counters,
@@ -416,14 +422,7 @@ impl PointRows {
     pub(crate) fn advance(&mut self) -> Result<Option<(usize, Vec<Row>)>> {
         // Bound: each pass consumes one point-row batch from the finite iterator until it ends.
         loop {
-            let next = match &mut self.rows {
-                PointSource::Exact(item) => item.take(),
-                PointSource::Prefix(cursor) => cursor
-                    .client
-                    .next_point(cursor.id)
-                    .map_err(|error| error.into_error().context("point"))?,
-            };
-            let Some((mut rows, reads)) = next else { return Ok(None) };
+            let Some((mut rows, reads)) = self.read()? else { return Ok(None) };
             let mut bytes = rows.capacity() * size_of::<Row>();
             for row in &rows {
                 bytes += row.capacity();
@@ -450,6 +449,54 @@ impl PointRows {
             if !rows.is_empty() {
                 return Ok(Some((self.index, rows)));
             }
+        }
+    }
+
+    /// Whole keys go out a batch at a time, and a prefix is read to its end.
+    fn read(&mut self) -> Result<Option<(Vec<Row>, Reads)>> {
+        // Bound: each pass ends a prefix or takes a target.
+        loop {
+            if let Some(cursor) = &self.prefix {
+                let next = cursor
+                    .client
+                    .next_point(cursor.id)
+                    .map_err(|error| error.into_error().context("point"))?;
+                if next.is_some() {
+                    return Ok(next);
+                }
+                self.prefix = None;
+            }
+            let Some(target) = self.targets.next() else { return Ok(None) };
+            if !target.exact {
+                let id = self
+                    .client
+                    .as_of_rows(
+                        self.entry.clone(),
+                        self.block,
+                        target.key,
+                        history::row_limit(self.batch_size),
+                        self.provenance,
+                    )
+                    .map_err(|error| error.into_error().context("storage"))?;
+                self.prefix = Some(Capture { client: Arc::clone(&self.client), id });
+                continue;
+            }
+            let mut keys = vec![target.key];
+            // Bound: one batch of keys.
+            while keys.len() < self.batch_size.get()
+                && let Some(Target { key, exact: _ }) = self.targets.next_if(|next| next.exact)
+            {
+                keys.push(key);
+            }
+            let pairs: Vec<_> = keys.iter().map(|key| (Some(key.as_slice()), self.block)).collect();
+            let (rows, reads) = self.client.point_pairs(
+                &self.entry,
+                history::point_keys(&pairs),
+                self.provenance,
+                "storage",
+                &mut self.charge,
+            )?;
+            return Ok(Some((rows.into_iter().flatten().collect(), reads)));
         }
     }
 
@@ -514,21 +561,35 @@ pub(crate) fn rows(
                 .map(Some)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
-        Read::Point { entry, block, blocks, prefix, exact, provenance } => point_rows(
-            index,
-            client,
-            &PointKey {
-                entry,
+        Read::Point { entry, block, blocks, provenance } => {
+            let reported = matches!(provenance, Provenance::Reported);
+            let targets = reading.scan.targets(entry, typed)?;
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            let first_write = if reported && typed.is_some() {
+                Some(client.open().starting_state.clone().map_err(Failure::into_error)?)
+            } else {
+                None
+            };
+            let decoded = schema::batch_rows(&reading.scan.source.schema);
+            let decoded = NonZeroUsize::new(decoded).expect("a batch decodes a row");
+            Ok(Some(Source::Owned(Box::new(PointRows {
+                index,
+                client: Arc::clone(client),
+                entry: entry.clone(),
                 block: *block,
-                blocks,
-                prefix,
-                exact: *exact,
-                known_only: typed.is_some(),
                 provenance: *provenance,
-            },
-            reading,
-        )
-        .map(|rows| Some(Source::Owned(rows))),
+                targets: targets.into_iter().peekable(),
+                prefix: None,
+                batch_size: reading.batch_size.min(decoded),
+                charge: Charge::default(),
+                blocks: if reported { Some(blocks.clone()) } else { None },
+                first_write,
+                counters: reading.counters,
+                control: reading.context.session_config().get_extension::<StatementControl>(),
+            }))))
+        }
     }
 }
 
@@ -550,16 +611,6 @@ struct FileInput<'input> {
     view: &'input Capture,
     kind: &'input Storage,
     typed: Option<&'input Typed>,
-}
-
-struct PointKey<'key> {
-    entry: &'key Entry,
-    block: u32,
-    blocks: &'key RangeInclusive<u32>,
-    prefix: &'key Vec<u8>,
-    exact: bool,
-    known_only: bool,
-    provenance: shukuzo_store::availability::Provenance,
 }
 
 fn file_rows(
@@ -618,60 +669,6 @@ pub(crate) fn indexed_rows(
         counters,
         control,
     })))
-}
-
-fn point_rows(
-    index: usize,
-    client: &Arc<Client>,
-    key: &PointKey<'_>,
-    reading: Reading<'_>,
-) -> Result<Box<PointRows>> {
-    let PointKey { entry, block, blocks, prefix, exact, provenance, known_only: _ } = *key;
-    let Reading { context, scan: _, counters, batch_size } = reading;
-    let control = context.session_config().get_extension::<StatementControl>();
-    let mut charge = Charge::default();
-    let first_write = if key.known_only
-        && matches!(provenance, shukuzo_store::availability::Provenance::Reported)
-    {
-        Some(client.open().starting_state.clone().map_err(Failure::into_error)?)
-    } else {
-        None
-    };
-    let rows = if exact {
-        let (mut found, reads) = client.point_pairs(
-            entry,
-            history::point_keys(&[(Some(prefix), block)]),
-            provenance,
-            &mut charge,
-        )?;
-        let row = found.pop().expect("one answer for the requested key");
-        PointSource::Exact(Some((Vec::from_iter(row), reads)))
-    } else {
-        let id = client
-            .as_of_rows(
-                entry.clone(),
-                block,
-                prefix.clone(),
-                history::row_limit(batch_size),
-                provenance,
-            )
-            .map_err(|error| error.into_error().context("point"))?;
-        PointSource::Prefix(Capture { client: Arc::clone(client), id })
-    };
-    let filter_blocks = if matches!(provenance, shukuzo_store::availability::Provenance::Reported) {
-        Some(blocks.clone())
-    } else {
-        None
-    };
-    Ok(Box::new(PointRows {
-        index,
-        charge,
-        rows,
-        blocks: filter_blocks,
-        first_write,
-        counters,
-        control,
-    }))
 }
 
 /// Streams stored writes and removals of one key across D1 sub-spans in `Forward` or `Reverse`

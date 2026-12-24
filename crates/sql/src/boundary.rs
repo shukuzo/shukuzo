@@ -485,13 +485,14 @@ impl Client {
         entry: &Entry,
         next: Next,
         provenance: Provenance,
+        operation: &'static str,
         charge: &mut Charge,
     ) -> Result<(Vec<Option<Row>>, Reads), DataFusionError> {
         self.batches(
             charge,
             next,
             |pairs| Request::Pairs(Pairs { entry: entry.clone(), pairs, provenance }),
-            crate::error::remote("point"),
+            crate::error::remote(operation),
             |(rows, reads): &mut (Vec<Option<Row>>, Reads), (found, files), owner| {
                 append(rows, found, owner)?;
                 append(reads, files, owner)
@@ -1199,7 +1200,6 @@ requests! {
     Layouts layouts(id: Handle, values: Vec<LayoutRequest>; charge) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
     Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
-    Point require_point(entry: Entry, block: u32) -> u32;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, provenance: Provenance) -> (Vec<Option<Row>>, Reads);
     Writes key_write_ranges(entry: Entry, key: Vec<u8>, blocks: Blocks) -> Vec<Blocks>;
     AsOf as_of_rows(entry: Entry, block: u32, prefix: Vec<u8>, rows: NonZeroU32, provenance: Provenance) -> Handle;
@@ -1429,11 +1429,6 @@ impl Node {
             rows.push((RecordedVersion(version), bytes));
         }
         Ok(rows)
-    }
-
-    fn require_point(&self, request: Point, _charge: &Charge) -> Answer<Point> {
-        let Point { entry, block } = request;
-        Ok(self.view().require_point(&self.head, &entry, block)?.capture_start())
     }
 
     fn point_pairs(&self, request: Pairs, charge: &mut Charge) -> Answer<Pairs> {

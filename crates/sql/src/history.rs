@@ -1,3 +1,4 @@
+use core::fmt::Write as _;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
@@ -9,8 +10,9 @@ use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
@@ -25,6 +27,7 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
@@ -42,6 +45,7 @@ use crate::{block, error, relation, session, status, table};
 
 mod batches;
 mod decode;
+mod keys;
 mod native;
 mod projection;
 
@@ -151,7 +155,7 @@ pub(crate) fn as_of_pairs(
     admit: &mut Charge,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::Row>>> {
-    let (rows, reads) = client.point_pairs(entry, point_keys(pairs), provenance, admit)?;
+    let (rows, reads) = client.point_pairs(entry, point_keys(pairs), provenance, "point", admit)?;
     let temporary = size_of_val(reads.as_slice());
     if let Some(control) = control {
         let mut bytes: u64 = 0;
@@ -314,26 +318,13 @@ pub(crate) fn point(
     block: u32,
     declared: Option<Arc<crate::storage::Declaration>>,
     aligned: Option<Arc<crate::storage::Aligned>>,
-    prefix: Option<Vec<u8>>,
 ) -> Result<LogicalPlan> {
-    let keyless = declared.as_ref().is_some_and(|declared| declared.hasher_count() == 0);
     let (schema, typed) = point_schema(block, declared, aligned)?;
-    let exact = prefix.is_some() || keyless;
-    let key = match prefix {
-        Some(prefix) => prefix,
-        None => Vec::from(entry_prefix(&entry)),
-    };
     let ss58 = statement.client.format();
-    let _ = statement
-        .client
-        .require_point(entry.clone(), block)
-        .map_err(|error| error.into_error().context("storage"))?;
     let read = Read::Point {
         entry,
         block,
         blocks: 0..=block,
-        prefix: key,
-        exact,
         provenance: shukuzo_store::availability::Provenance::Reported,
     };
     let table = HistoryTable {
@@ -492,8 +483,6 @@ enum Read {
         entry: Entry,
         block: u32,
         blocks: RangeInclusive<u32>,
-        prefix: Vec<u8>,
-        exact: bool,
         /// Whether the statement selects `block` or `timestamp`, whose write a flat row derives.
         provenance: shukuzo_store::availability::Provenance,
     },
@@ -694,14 +683,7 @@ impl HistoryTable {
             Read::Missing { blocks }
             | Read::Range { blocks, kind: _ }
             | Read::Indexed { blocks, postings: _ } => blocks,
-            Read::Point {
-                blocks,
-                entry: _,
-                block: _,
-                prefix: _,
-                exact: _,
-                provenance: current,
-            } => {
+            Read::Point { blocks, entry: _, block: _, provenance: current } => {
                 *current = provenance;
                 blocks
             }
@@ -856,11 +838,11 @@ impl Scan {
             None => String::from("history "),
         };
         let point = first.point_read();
-        let keys = if point.is_none() { self.dynamic_keys()? } else { None };
+        let keys = if point.is_none() { self.dynamic_keys(|name| name == "block")? } else { None };
         if keys == Some(1) {
             detail.push_str("blocks depend on a filter computed during execution");
         } else {
-            let selected = self.planned_blocks(point.map(|(block, _)| block))?;
+            let selected = self.planned_blocks(point)?;
             if selected.ranges().next().is_none() {
                 return Ok(None);
             }
@@ -871,10 +853,20 @@ impl Scan {
         }
         if self.source.inputs.iter().any(Input::indexed) {
             detail.push_str(", index key given");
-        } else if matches!(point, Some((_, true)))
-            && storage.is_some_and(|declared| declared.hasher_count() > 0)
-        {
-            detail.push_str(", key given");
+        } else if let Read::Point { entry, block: _, blocks: _, provenance: _ } = &first.read {
+            let targets = self.targets(entry, first.typed.as_deref())?;
+            let exact = targets.iter().all(|target| target.exact);
+            match (targets.as_slice(), exact) {
+                ([], _) => return Ok(None),
+                ([target], _) if target.key.len() == entry_prefix(entry).len() => {}
+                ([_], true) => detail.push_str(", key given"),
+                ([_], false) => detail.push_str(", key prefix given"),
+                (_, true) => write!(detail, ", {} keys given", targets.len())?,
+                (_, false) => write!(detail, ", {} key prefixes given", targets.len())?,
+            }
+            if self.dynamic_keys(|name| name.starts_with("key_"))?.is_some() {
+                detail.push_str(", filter on keys computed during execution");
+            }
         } else if first.typed.as_ref().is_some_and(|typed| !typed.prefix.is_empty()) {
             detail.push_str(", key prefix given");
         }
@@ -882,8 +874,9 @@ impl Scan {
         Ok(Some(detail))
     }
 
+    /// The number of columns in a filter computed during execution that reads a `named` one.
     /// Only a filter on block alone is certain to supply a block predicate.
-    fn dynamic_keys(&self) -> Result<Option<usize>> {
+    fn dynamic_keys<Named: Fn(&str) -> bool>(&self, named: Named) -> Result<Option<usize>> {
         let mut count = None;
         for filter in &self.pruning {
             if filter.exists(|expr| {
@@ -892,7 +885,7 @@ impl Scan {
                 }
                 let keys = expr.children();
                 if keys.iter().any(|key| {
-                    key.downcast_ref::<Column>().is_some_and(|column| column.name() == "block")
+                    key.downcast_ref::<Column>().is_some_and(|column| named(column.name()))
                 }) {
                     count = Some(keys.len());
                 }
@@ -920,6 +913,13 @@ impl Scan {
             }
         }
         Ok(admitting)
+    }
+
+    /// The reads of `entry` that the filters leave, as far as they are computed.
+    fn targets(&self, entry: &Entry, typed: Option<&Typed>) -> Result<Vec<keys::Target>> {
+        let filters = self.pruning.iter().chain(self.predicate.iter().map(|own| &own.expression));
+        let filter = datafusion::physical_expr::conjunction(filters.cloned());
+        keys::targets(entry, typed, &resolved(&filter)?, self.source.ss58)
     }
 
     fn planned_blocks(&self, point: Option<u32>) -> Result<BlockSet> {
@@ -994,15 +994,7 @@ impl DisplayAs for Scan {
             [
                 Input {
                     typed: _,
-                    read:
-                        Read::Point {
-                            entry: _,
-                            block: _,
-                            blocks: _,
-                            prefix: _,
-                            exact: _,
-                            provenance: _,
-                        },
+                    read: Read::Point { entry: _, block: _, blocks: _, provenance: _ },
                 },
             ] => "History latest keys",
             _ if inputs.iter().any(Input::indexed) => "History indexed inputs",
@@ -1083,16 +1075,19 @@ impl ExecutionPlan for Scan {
         _config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
         let mut scan = self.clone();
+        let point = self.source.inputs.iter().any(|input| input.point_read().is_some());
         for filter in child_pushdown_result.parent_filters.iter().filter(|_| self.fetch.is_none()) {
             // reason: a join's dynamic filter is one expression over every key until it resolves,
             // so its conjuncts are split when the scan reads them, not here.
             let columns = datafusion::physical_expr::utils::collect_columns(&filter.filter);
-            if columns.iter().any(|column| column.name() == "block") {
+            if columns.iter().any(|column| {
+                column.name() == "block" || (point && column.name().starts_with("key_"))
+            }) {
                 scan.pruning.push(Arc::clone(&filter.filter));
             }
         }
-        // reason: the scan only skips blocks the filters reject; answering `No` leaves every
-        // filter with the parent, which applies it to the rows the scan keeps.
+        // reason: the scan only skips blocks and keys the filters reject; answering `No` leaves
+        // every filter with the parent, which applies it to the rows the scan keeps.
         Ok(FilterPushdownPropagation {
             filters: vec![PushedDown::No; child_pushdown_result.parent_filters.len()],
             updated_node: Some(Arc::new(scan)),
@@ -1108,6 +1103,24 @@ impl ExecutionPlan for Scan {
     }
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+    fn statistics_from_inputs(
+        &self,
+        _inputs: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&self.schema());
+        if let [Input { typed, read: Read::Point { entry, block: _, blocks: _, provenance: _ } }] =
+            self.source.inputs.as_slice()
+        {
+            let targets = self.targets(entry, typed.as_deref())?;
+            // reason: a join builds on the side of fewer rows only when both sides state some, and
+            // a prefix bounds none.
+            let exact = targets.iter().all(|target| target.exact);
+            statistics.num_rows =
+                Precision::Inexact(if exact { targets.len() } else { usize::MAX });
+        }
+        Ok(Arc::new(statistics))
     }
     fn execute(
         &self,
@@ -1446,11 +1459,9 @@ impl Input {
         *blocks = part;
     }
 
-    fn point_read(&self) -> Option<(u32, bool)> {
-        if let Read::Point { block, exact, entry: _, blocks: _, prefix: _, provenance: _ } =
-            &self.read
-        {
-            Some((*block, *exact))
+    fn point_read(&self) -> Option<u32> {
+        if let Read::Point { block, entry: _, blocks: _, provenance: _ } = &self.read {
+            Some(*block)
         } else {
             None
         }
@@ -1466,9 +1477,7 @@ impl Input {
             Read::Missing { blocks }
             | Read::Range { blocks, kind: _ }
             | Read::Indexed { blocks, postings: _ } => Some(blocks),
-            Read::Point { entry: _, block: _, blocks: _, prefix: _, exact: _, provenance: _ } => {
-                None
-            }
+            Read::Point { entry: _, block: _, blocks: _, provenance: _ } => None,
         }
     }
 }

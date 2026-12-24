@@ -1006,7 +1006,6 @@ async fn storage_points_apply_writes_and_tombstones() {
             block,
             None,
             None,
-            None,
         )
         .unwrap();
         let table = ViewTable::new(plan, None);
@@ -1066,8 +1065,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
     let expected = 4093..=4095;
     assert_eq!(captured.kept(&entry, 4093..=4095).unwrap(), [expected]);
     for (block, expected) in [(4093, 0), (4094, 0), (4095, 1)] {
-        let plan =
-            history::point(&statement(&session), entry.clone(), block, None, None, None).unwrap();
+        let plan = history::point(&statement(&session), entry.clone(), block, None, None).unwrap();
         let _ = context.deregister_table("point").unwrap();
         let _ = context.register_table("point", Arc::new(ViewTable::new(plan, None))).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM point").await, expected, "{block}");
@@ -1825,7 +1823,7 @@ async fn typed_point(
     let declared = crate::storage::Declared::load(statement(session).client, &name, block)?;
     let mut charge = shukuzo_core::memory::Charge::default();
     let (_, storage) = declared.point(&name, block, &mut charge)?;
-    let plan = history::point(&statement(session), entry, block, Some(storage), None, None)?;
+    let plan = history::point(&statement(session), entry, block, Some(storage), None)?;
     let view = ViewTable::new(plan, None);
     Ok((block..=block, view))
 }

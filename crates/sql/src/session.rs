@@ -49,7 +49,7 @@ mod requirements;
 pub(crate) mod tests;
 
 /// Maximum distinct build keys pushed as an IN-list dynamic filter into probe scans.
-const JOIN_INLIST_MAX_VALUES: usize = 8_192;
+pub(crate) const JOIN_INLIST_MAX_VALUES: usize = 8_192;
 /// Maximum byte budget for build-side IN-list dynamic filters pushed into probe scans.
 const JOIN_INLIST_MAX_BYTES: usize = 512 * 1024;
 

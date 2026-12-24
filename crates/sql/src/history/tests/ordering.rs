@@ -127,7 +127,7 @@ async fn selective_joins_prune_the_other_history_scan() {
         let dynamic = plan
             .exists(|node| {
                 let Some(scan) = node.downcast_ref::<history::Scan>() else { return Ok(false) };
-                Ok(scan.dynamic_keys()? == Some(1))
+                Ok(scan.dynamic_keys(|name| name == "block")? == Some(1))
             })
             .unwrap();
         assert!(dynamic, "{sql}");

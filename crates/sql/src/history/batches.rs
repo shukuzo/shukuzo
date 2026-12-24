@@ -82,9 +82,7 @@ impl Projection {
             .inputs
             .get(index)
             .expect("native rows are tagged with a source input");
-        let Read::Point { entry, block, blocks: _, prefix: _, exact: _, provenance: _ } =
-            &input.read
-        else {
+        let Read::Point { entry, block, blocks: _, provenance: _ } = &input.read else {
             unreachable!("only point reads deliver owned rows")
         };
         decoding.point_block = Some(*block);
@@ -215,7 +213,7 @@ impl Projection {
             Read::Range { kind: Storage::Changes(entry) | Storage::Snapshot(entry), blocks: _ } => {
                 entry
             }
-            Read::Point { entry: _, block: _, blocks: _, prefix: _, exact: _, provenance: _ }
+            Read::Point { entry: _, block: _, blocks: _, provenance: _ }
             | Read::Missing { blocks: _ }
             | Read::Indexed { postings: _, blocks: _ } => {
                 unreachable!("file rows read files")

@@ -9,7 +9,6 @@ use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::ColumnarValue;
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema;
 
 use crate::tables::Statement;
@@ -90,6 +89,8 @@ pub(crate) fn lookup(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyUse {
     Predicate,
+    /// One of the values a filter admits. Text that spells no account is no key.
+    Candidate,
     Argument,
 }
 
@@ -102,6 +103,7 @@ pub(crate) struct KeyPart {
 struct Reversible {
     hasher: StorageHasher,
     native: schema::alignment::Shape,
+    usage: KeyUse,
     argument: Option<(FieldRef, Arc<schema::alignment::FieldOwner>)>,
 }
 
@@ -132,7 +134,7 @@ impl KeyPart {
             Self::input(value, field.data_type(), usage, charge)?
         };
         let argument = if usage == KeyUse::Argument { Some((field, owner)) } else { None };
-        Ok(Self { values, reversible: Some(Reversible { hasher, native, argument }) })
+        Ok(Self { values, reversible: Some(Reversible { hasher, native, usage, argument }) })
     }
 
     pub(crate) fn append(
@@ -152,12 +154,18 @@ impl KeyPart {
         {
             return Ok(false);
         }
-        if let Some(Reversible { hasher, native, argument }) = &self.reversible {
+        if let Some(Reversible { hasher, native, usage, argument }) = &self.reversible {
             let mut scratch = charge.split(0);
-            let Some(encoded) = native
-                .native_literal(self.values.as_ref(), row, ss58, &mut scratch)
-                .map_err(error::external("storage key literal"))?
-            else {
+            let encoded = match native.native_literal(self.values.as_ref(), row, ss58, &mut scratch)
+            {
+                Err(schema::alignment::AlignmentError::InvalidAccount {
+                    text: _,
+                    error: _,
+                    format: _,
+                }) if *usage == KeyUse::Candidate => None,
+                encoded => encoded.map_err(error::external("storage key literal"))?,
+            };
+            let Some(encoded) = encoded else {
                 if let Some((field, _)) = argument {
                     return Err(error::declared::argument(field));
                 }
@@ -281,33 +289,9 @@ pub(crate) fn table(
     block: u32,
     aligned: Arc<Aligned>,
     own: &Arc<Declaration>,
-    lookup: Lookup,
 ) -> Result<ViewTable> {
     let entry = own.entry.clone();
-    let plan = if matches!(lookup, Lookup::Missing) {
-        let _ = statement
-            .client
-            .require_point(entry.clone(), block)
-            .map_err(error::remote("storage"))?;
-        crate::table::empty(aligned.fields())?
-    } else {
-        let prefix = match lookup {
-            Lookup::Key(suffix) => {
-                let Entry::Main(key) = &entry else {
-                    unreachable!("typed pallet storage is in the main trie");
-                };
-                Some([key.bytes(), suffix.as_slice()].concat())
-            }
-            Lookup::Scan | Lookup::Missing => None,
-        };
-        history::point(
-            statement,
-            entry.clone(),
-            block,
-            Some(Arc::clone(own)),
-            Some(aligned),
-            prefix,
-        )?
-    };
+    let plan =
+        history::point(statement, entry.clone(), block, Some(Arc::clone(own)), Some(aligned))?;
     status::table(statement, plan, Some(BTreeSet::from([entry])), block..=block)
 }

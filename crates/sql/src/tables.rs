@@ -943,7 +943,6 @@ struct PlannedPoint {
     block: u32,
     aligned: Arc<storage::Aligned>,
     own: Arc<storage::Declaration>,
-    lookup: storage::Lookup,
     writes: Option<RangeInclusive<u32>>,
 }
 
@@ -1485,7 +1484,8 @@ fn plan_point_scan(
     };
     let at = block.unwrap_or(last);
     let keys = relation::key_equalities(filters.filters);
-    let lookup = storage::lookup(statement, &own, &keys, storage::KeyScope::Exact)?;
+    // reason: a key the map cannot hold is refused before the statement runs.
+    let _ = storage::lookup(statement, &own, &keys, storage::KeyScope::Exact)?;
     let writes = if filters.projected_time == TimeProjection::Included || filters.times.is_some() {
         let clock = statement.client.open().clock.clone().map_err(error::remote("timestamp"))?;
         let state_start = *clock.start() - 1;
@@ -1501,7 +1501,7 @@ fn plan_point_scan(
     } else {
         None
     };
-    Ok(PlannedScan::Point(Box::new(PlannedPoint { block: at, aligned, own, lookup, writes })))
+    Ok(PlannedScan::Point(Box::new(PlannedPoint { block: at, aligned, own, writes })))
 }
 
 fn plan_changes_scan(
@@ -1568,13 +1568,7 @@ fn build_provider(
         )?),
         PlannedScan::Point(point) => {
             writes = point.writes;
-            Arc::new(storage::table(
-                statement,
-                point.block,
-                point.aligned,
-                &point.own,
-                point.lookup,
-            )?)
+            Arc::new(storage::table(statement, point.block, point.aligned, &point.own)?)
         }
         PlannedScan::Changes(changes) => Arc::new(build_changes(statement, *changes)?),
         PlannedScan::Lookup(lookup) if lookup.events => Arc::new(events::indexed(

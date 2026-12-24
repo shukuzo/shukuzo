@@ -194,6 +194,7 @@ impl Reader<'_> {
                 Ok(Some((key, request.block)))
             },
             Provenance::Applied,
+            "point",
             charge,
         )?;
         let temporary = size_of_val(rows.as_slice()) + size_of_val(reads.as_slice());
