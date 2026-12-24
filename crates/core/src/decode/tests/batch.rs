@@ -392,3 +392,23 @@ fn all_null_finalization_preserves_each_allocation_refusal() {
         }
     }
 }
+
+#[test]
+fn empty_extend_allocates_and_charges_nothing() {
+    let (registry, id) = differential::registered::<u32>();
+    let program = differential::declared_of(registry, id).program(None);
+    let mut setup = Charge::default();
+    let probe = program.decoder(16, &mut setup).unwrap();
+    let header_bytes = setup.bytes();
+    drop(probe);
+
+    let budget = Arc::new(Budget::try_new(header_bytes).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let decoder = program.decoder(16, &mut charge).unwrap();
+    assert_eq!(budget.remaining(), 0);
+    let decoder = decoder.extend(&mut [], &mut charge).unwrap();
+    assert_eq!(charge.bytes(), header_bytes);
+    let mut finish_charge = Charge::default();
+    let column = decoder.finish(&mut finish_charge).unwrap();
+    assert_eq!(column.value().len(), 0);
+}

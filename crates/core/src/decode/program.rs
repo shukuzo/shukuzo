@@ -1704,12 +1704,15 @@ impl<'program, 'input> Decoder<'program, 'input> {
     }
 
     /// Like [`Self::extend`], supplying a block-bound resolver for any selected `ModuleError`.
-    pub fn extend_with(
+    fn extend_with(
         mut self,
         inputs: &mut [&'input [u8]],
         errors: Option<(u32, &mut dyn ErrorResolver)>,
         admit: &mut Charge,
     ) -> Result<Self, DecodeError> {
+        if inputs.is_empty() {
+            return Ok(self);
+        }
         let (root, at) = (self.program.root, At::From(self.rows));
         self.grow_rows(inputs.len(), admit)?;
         self.run_with(admit, errors).op(root, inputs, at, decode::ARROW)?;
