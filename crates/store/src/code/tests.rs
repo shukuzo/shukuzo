@@ -1685,3 +1685,68 @@ fn conflicting_runtime_identities_are_refused_without_writes() {
     check::<CodeHash>([None, Some(H256::repeat_byte(1)), Some(H256::repeat_byte(2))]);
     check::<HeapPages>([None, Some(1024), Some(2048)]);
 }
+
+#[test]
+fn execution_code_validates_the_selected_substitute() {
+    let version = shukuzo_test_support::runtime::version("sub", 7, 1, &[("Core", 4)]);
+    let valid = shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]);
+    let broken = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let broken = shukuzo_test_support::runtime::embedded(broken, &version);
+
+    let state = BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), valid.clone())]);
+    let headers = shukuzo_test_support::history::chain(
+        0,
+        H256::zero(),
+        core::iter::once(LayoutV1::<BlakeTwo256>::trie_root(state.clone())),
+    );
+    let (forks, finalized) = crate::finality::tests::signed(&headers);
+    let mut document = shukuzo_test_support::spec::document("generated", state.clone(), &forks);
+    document["codeSubstitutes"] = serde_json::json!({"1": format!("0x{}", hex::encode(&broken))});
+    let chain = Request::try_new(
+        &serde_json::to_vec(&document).unwrap(),
+        &shukuzo_test_support::runtime::executor(),
+        Some(NonZeroU32::new(32).unwrap()),
+        None,
+    )
+    .unwrap()
+    .0;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = crate::testing::open(directory.path(), chain, None, crate::sync::testing::observed);
+    let _ = {
+        let _import = store.import_lock().write();
+        store.bootstrap(
+            state.into_iter().map(|(key, value)| {
+                Ok(crate::Row {
+                    child: None,
+                    key,
+                    value: StorageBytes { hashed: value.len() >= 33, bytes: value },
+                })
+            }),
+            finalized[0].header(),
+            None,
+        )
+    }
+    .unwrap();
+    let child = shukuzo_test_support::history::child(
+        finalized[0].header(),
+        finalized[0].header().state_root,
+    );
+    crate::store::backend::tests::import(
+        &store,
+        &child,
+        Vec::new(),
+        Vec::new(),
+        sc_client_api::backend::NewBlockState::Best,
+    )
+    .unwrap();
+    let state =
+        store.state_at(child.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
+    let refused = state.execution_code(CallContext::Offchain);
+    assert!(
+        matches!(refused, Err(StoreError::Unpreparable(_))),
+        "broken substitute must fail execution validation: {refused:?}"
+    );
+}

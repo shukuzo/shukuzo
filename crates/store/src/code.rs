@@ -566,25 +566,15 @@ pub(crate) fn execution_code(
     context: CallContext,
 ) -> Result<Selection, StoreError> {
     let (at, code) = original(runtimes, state)?;
+    let selected = Selection::new(chain, runtimes, &at, context, code);
     let value = state.get(None, well_known_keys::HEAP_PAGES)?;
-    code.validate_execution(heap_pages(value.as_ref().map(|value| value.bytes.as_slice())))?;
-    Ok(Selection::new(chain, runtimes, &at, context, code))
+    selected
+        .code()
+        .validate_execution(heap_pages(value.as_ref().map(|value| value.bytes.as_slice())))?;
+    Ok(selected)
 }
 
-/// Prepares the stored code and its selected replacement at the state's heap.
-fn prepare_at<F: FnMut(Option<&Code>) -> Result<sp_version::RuntimeVersion, StoreError>>(
-    chain: &Chain,
-    number: u32,
-    mut prepare: F,
-) -> Result<(), StoreError> {
-    let version = prepare(None)?;
-    if let Some((_, substitute)) = replaced(chain, number, version.spec_version) {
-        let _ = prepare(Some(substitute))?;
-    }
-    Ok(())
-}
-
-/// Prepares the code admitted with a block or a warp target.
+/// Prepares the code admitted with a block or a warp target, and its selected replacement.
 pub(crate) fn prepare_blob(
     chain: &Chain,
     runtimes: &runtime::Cache,
@@ -593,13 +583,12 @@ pub(crate) fn prepare_blob(
     pages: Option<u64>,
 ) -> Result<(), StoreError> {
     let (number, identity) = at;
-    prepare_at(chain, number, |replacement| {
-        let Some(code) = replacement else { return runtimes.prepare(identity, blob, pages) };
-        let hash = H256(code.hash());
-        let version = runtimes.prepare(&hash, code.blob(), pages)?;
-        runtimes.warm(&hash, Arc::from(code.blob()));
-        Ok(version)
-    })?;
+    let version = runtimes.prepare(identity, blob, pages)?;
+    if let Some((_, substitute)) = replaced(chain, number, version.spec_version) {
+        let hash = H256(substitute.hash());
+        let _ = runtimes.prepare(&hash, substitute.blob(), pages)?;
+        runtimes.warm(&hash, Arc::from(substitute.blob()));
+    }
     runtimes.warm(identity, Arc::from(blob));
     Ok(())
 }
