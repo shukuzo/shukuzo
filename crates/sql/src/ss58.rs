@@ -203,33 +203,36 @@ pub(crate) fn expressions(
         let ast::Expr::Function(function) = call else {
             return core::ops::ControlFlow::Continue(());
         };
-        if let [part] = function.name.0.as_slice() {
-            if let Some(ident) = part.as_ident()
-                && ident.value.contains('.')
-                && let Err(error) = bindings.get(&ident.value)
+        let (name, owned) = match function.name.0.as_slice() {
+            [part] if let Some(name) = part.as_ident() => (name.value.clone(), None),
+            [owner, member]
+                if let (Some(owner), Some(member)) = (owner.as_ident(), member.as_ident()) =>
             {
-                return core::ops::ControlFlow::Break(Err(error));
+                let name = format!("{}.{}", owner.value, member.value);
+                (name, Some((owner.value.clone(), member.value.clone())))
             }
+            _ => return core::ops::ControlFlow::Continue(()),
+        };
+        if !name.contains('.') {
             return core::ops::ControlFlow::Continue(());
         }
-        if let [owner, member] = function.name.0.as_slice()
-            && let (Some(owner), Some(member)) = (owner.as_ident(), member.as_ident())
+        let udf = match bindings.get(&name) {
+            Ok(udf) => udf,
+            Err(error) => return core::ops::ControlFlow::Break(Err(error)),
+        };
+        let Some(udf) = udf else {
+            return if owned.is_some() {
+                core::ops::ControlFlow::Break(Ok(owned))
+            } else {
+                core::ops::ControlFlow::Continue(())
+            };
+        };
+        if let ast::FunctionArguments::List(list) = &mut function.args
+            && let Err(error) = coordinate(&udf, &mut list.args)
+            // reason: a quoted name is the function's own, and the engine checks its arguments.
+            && owned.is_some()
         {
-            let udf = match bindings.get(&format!("{}.{}", owner.value, member.value)) {
-                Ok(udf) => udf,
-                Err(error) => return core::ops::ControlFlow::Break(Err(error)),
-            };
-            let Some(udf) = udf else {
-                return core::ops::ControlFlow::Break(Ok(Some((
-                    owner.value.clone(),
-                    member.value.clone(),
-                ))));
-            };
-            if let ast::FunctionArguments::List(list) = &mut function.args
-                && let Err(error) = coordinate(&udf, &mut list.args)
-            {
-                return core::ops::ControlFlow::Break(Err(error));
-            }
+            return core::ops::ControlFlow::Break(Err(error));
         }
         core::ops::ControlFlow::Continue(())
     });

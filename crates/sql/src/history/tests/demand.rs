@@ -281,10 +281,14 @@ async fn multifile_changes_count_and_generate_series_scan_once() {
     assert_eq!(sampled.column(0).as_primitive::<Int64Type>().values(), &[1, 31, 61, 91, 121, 151]);
     assert_eq!(sampled.column(1).as_primitive::<UInt32Type>().values(), &[1, 31, 61, 91, 121, 151]);
 
-    let by_time = tests::rows(
-        &mut session,
-        "SELECT Measure.Total(timestamp => ts) AS total FROM generate_series(TIMESTAMP '1970-01-01T00:00:03Z', TIMESTAMP '1970-01-01T00:01:03Z', INTERVAL '30 seconds') AS t(ts)",
-    )
-    .await;
-    assert_eq!(by_time.column(0).as_primitive::<UInt32Type>().values(), &[2, 32, 62]);
+    for name in ["Measure.Total", "\"Measure.Total\""] {
+        let by_time = tests::rows(
+            &mut session,
+            &format!(
+                "SELECT {name}(timestamp => ts) AS total FROM generate_series(TIMESTAMP '1970-01-01T00:00:03Z', TIMESTAMP '1970-01-01T00:01:03Z', INTERVAL '30 seconds') AS t(ts)"
+            ),
+        )
+        .await;
+        assert_eq!(by_time.column(0).as_primitive::<UInt32Type>().values(), &[2, 32, 62]);
+    }
 }
