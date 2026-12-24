@@ -163,7 +163,7 @@ impl<'body> Reader<'body> {
     /// Takes `byte` after whitespace.
     fn eat(&mut self, byte: u8) -> Option<()> {
         if self.whitespace()? == byte {
-            let _: () = self.at += 1;
+            self.at += 1;
             Some(())
         } else {
             None
@@ -174,7 +174,7 @@ impl<'body> Reader<'body> {
     fn literal(&mut self, word: &[u8]) -> Option<()> {
         let rest = self.bytes.get(self.at..).expect("the position lies within the body");
         if rest.starts_with(word) {
-            let _: () = self.at += word.len();
+            self.at += word.len();
             Some(())
         } else {
             None
@@ -231,8 +231,8 @@ impl<'body> Reader<'body> {
                 _ => self.skip()?,
             }
         }
-        if kind != Kind::Invalid {
-            (if version { Some(()) } else { None })?;
+        if kind != Kind::Invalid && !version {
+            return None;
         }
         Some(Envelope {
             id: if kind == Kind::Notification { Id::Null } else { id? },

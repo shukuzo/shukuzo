@@ -47,15 +47,10 @@ struct Scrape {
     collecting: Arc<Semaphore>,
 }
 
-fn encode_metrics(
-    registry: &Registry,
-    boundary: &BoundaryClient,
-    bytes: &mut Vec<u8>,
-) -> Result<(), BoxError> {
-    let remote_bytes = boundary.call(MetricsGatherRequest)?;
-    bytes.extend_from_slice(&remote_bytes);
-    TextEncoder::new().encode(&registry.gather(), bytes)?;
-    Ok(())
+fn encode_metrics(registry: &Registry, boundary: &BoundaryClient) -> Result<Vec<u8>, BoxError> {
+    let mut bytes = boundary.call(MetricsGatherRequest)?;
+    TextEncoder::new().encode(&registry.gather(), &mut bytes)?;
+    Ok(bytes)
 }
 
 impl Scrape {
@@ -74,9 +69,7 @@ impl Scrape {
             let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
             let _collecting_guard = collecting;
             let _serving_guard = serving;
-            let mut bytes = Vec::new();
-            encode_metrics(&registry, &boundary, &mut bytes)?;
-            Ok(Bytes::from(bytes))
+            Ok(Bytes::from(encode_metrics(&registry, &boundary)?))
         })
         .await?
     }
@@ -192,9 +185,7 @@ pub async fn serve_remote(
                         answer.await
                     }
                 });
-                let connection = server
-                    .serve_connection_with_upgrades(TokioIo::new(io), service)
-                    .into_owned();
+                let connection = server.serve_connection(TokioIo::new(io), service).into_owned();
                 tasks.push(drive(connection, waiting).boxed());
             }
             Some(task) = receiver.recv() => tasks.push(task),

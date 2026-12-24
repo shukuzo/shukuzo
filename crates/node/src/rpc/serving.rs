@@ -148,15 +148,6 @@ impl Services {
         )?;
         Ok(Prepared { server, captured })
     }
-
-    /// Capture the in-memory method table before the server takes its native entries.
-    pub fn start<T, F: FnOnce(&jsonrpsee::RpcModule<()>) -> T>(
-        &self,
-        endpoint: Endpoint<'_>,
-        capture: F,
-    ) -> Result<Started<T>, BoxError> {
-        Ok(self.prepare(endpoint, capture)?.start())
-    }
 }
 
 pub fn seed_hasher(seed: u64) -> SeedableRandomState {

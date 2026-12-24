@@ -401,15 +401,21 @@ fn take_from_root(root: &Arc<Budget>, own: usize, bytes: usize, taken: Option<Ch
 pub(crate) enum Shape {
     Single,
     Batch,
-    Pending {
-        id: Id<'static>,
-        point: Box<PendingPoint>,
-    },
-    Returned {
-        name: &'static str,
-        started: Option<std::time::Instant>,
-        answer: Box<crate::rpc::answer::PendingAnswer>,
-    },
+    Pending { id: Id<'static>, point: Box<PendingPoint> },
+    Returned(Box<ReturnedAnswer>),
+}
+
+pub(crate) struct ReturnedAnswer {
+    name: &'static str,
+    started: Option<std::time::Instant>,
+    request: Request,
+    answer: crate::rpc::answer::PendingAnswer,
+}
+
+impl ReturnedAnswer {
+    pub(crate) fn bytes_capacity(&self) -> usize {
+        self.answer.bytes_capacity()
+    }
 }
 
 pub(crate) struct PendingPoint {
@@ -440,7 +446,6 @@ pub(crate) enum Inline {
 
 /// The answer to a request body that waited: a call's response, or a batch's answers joined.
 pub(crate) enum Reply {
-    Call(MethodResponse),
     Native(Answer),
     Subscription { bytes: bytes::Bytes, success: bool },
     Batch(bytes::Bytes),
@@ -450,7 +455,6 @@ pub(crate) enum Reply {
 impl Reply {
     pub(crate) fn into_bytes(self) -> bytes::Bytes {
         match self {
-            Self::Call(answer) => bytes::Bytes::from(answer.into_result().into_bytes()),
             Self::Native(answer) => answer.into_bytes(),
             Self::Batch(answers) | Self::Subscription { bytes: answers, success: _ } => answers,
             Self::Refusal(chunk) => bytes::Bytes::copy_from_slice(chunk.as_slice()),
@@ -463,13 +467,16 @@ impl Reply {
 
     fn is_success(&self) -> bool {
         match self {
-            Self::Call(answer) => answer.is_success(),
             Self::Native(answer) => answer.is_success(),
             Self::Batch(_) => true,
             Self::Subscription { success, bytes: _ } => *success,
             Self::Refusal(_) => false,
         }
     }
+}
+
+fn error_refusal(error: ErrorObjectOwned) -> Reply {
+    Reply::Refusal(Chunk::from(MethodResponse::error(Id::Null, error).into_result().into_bytes()))
 }
 
 async fn refuse(
@@ -588,7 +595,7 @@ impl Subscriptions {
         max_response: usize,
         root: Arc<Budget>,
     ) -> Self {
-        let local_permits = usize::try_from(max_per_conn).expect("per-conn sub limit fits usize");
+        let local_permits = crate::cast::widen_u32_to_usize(max_per_conn);
         Self {
             local: Arc::new(Semaphore::new(local_permits)),
             max_per_conn,
@@ -608,7 +615,7 @@ impl Subscriptions {
 
     /// Releases global subscription permits for subscriptions that have ended on this connection.
     pub(crate) fn reconcile(&self) {
-        let max = usize::try_from(self.max_per_conn).expect("per-conn sub limit fits usize");
+        let max = crate::cast::widen_u32_to_usize(self.max_per_conn);
         let active = max.saturating_sub(self.local.available_permits());
         let mut held = self.global_held.borrow_mut();
         if held.len() > active {
@@ -654,8 +661,7 @@ impl Subscriptions {
         let (message, delivery) = match channel.pending.take() {
             Some(item) => item,
             None => match channel.poll_next(context) {
-                Poll::Ready(Some(item)) => item,
-                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(item) => item,
                 Poll::Pending => return Poll::Pending,
             },
         };
@@ -820,29 +826,24 @@ enum ReadyReply {
 }
 
 impl Channel {
-    fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<(String, Delivery)>> {
+    fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<(String, Delivery)> {
         let order = if self.prefer_gated {
             [Delivery::Gated, Delivery::Ungated]
         } else {
             [Delivery::Ungated, Delivery::Gated]
         };
-        let mut any_open = false;
         for delivery in order {
             let slot = match delivery {
                 Delivery::Gated => &mut self.gated,
                 Delivery::Ungated => &mut self.ungated,
             };
             let Some(pipe) = slot.as_mut() else { continue };
-            match pipe.receiver.poll_recv(context) {
-                Poll::Ready(Some(message)) => {
-                    self.prefer_gated = matches!(delivery, Delivery::Ungated);
-                    return Poll::Ready(Some((message, delivery)));
-                }
-                Poll::Ready(None) => *slot = None,
-                Poll::Pending => any_open = true,
+            if let Poll::Ready(Some(message)) = pipe.receiver.poll_recv(context) {
+                self.prefer_gated = matches!(delivery, Delivery::Ungated);
+                return Poll::Ready((message, delivery));
             }
         }
-        if any_open { Poll::Pending } else { Poll::Ready(None) }
+        Poll::Pending
     }
 
     fn take_ready_reply(&mut self, key: &[u8]) -> ReadyReply {
@@ -912,53 +913,61 @@ impl Calls {
     /// The answer to one request body of `shape`; `None` for a notification or a batch of them.
     pub(crate) async fn answer(
         &self,
-        mut shape: Shape,
+        shape: Shape,
         body: &[u8],
         limiter: Option<&Limiter>,
         input: Option<&mut Arc<Charge>>,
     ) -> Option<Reply> {
-        let returned_call = self.resume_returned_metrics(&shape);
-        let held_request = match &mut shape {
-            Shape::Returned { name: _, started: _, answer } => answer.take_request(),
-            Shape::Pending { id: _, point: _ } | Shape::Single | Shape::Batch => None,
-        };
         self.connection.ready().await;
-        let request = match self.admit_request(held_request, body.len()).await {
-            Ok(request) => request,
-            Err(error) => {
-                finished(returned_call, Outcome::Error, Limit::Passed);
-                return Some(Reply::Call(MethodResponse::error(Id::Null, error)));
-            }
-        };
-        let answer = match shape {
-            Shape::Returned { name: _, started: _, answer } => {
-                let replied = request.kept_async(*answer).await.map(Reply::Native);
-                let outcome = match &replied {
-                    Ok(reply) => reply.outcome(),
-                    Err(_) => Outcome::Error,
-                };
+        let (request, answer) = match shape {
+            Shape::Returned(returned) => {
+                let ReturnedAnswer { name, started, request, answer } = *returned;
+                let returned_call = started.and_then(|at| {
+                    self.metrics.as_deref().map(|metrics| metrics.resume(self.transport, name, at))
+                });
+                let replied = request.kept_async(answer).await.map(Reply::Native);
+                let outcome = replied.as_ref().map(Reply::outcome).unwrap_or(Outcome::Error);
                 finished(returned_call, outcome, Limit::Passed);
-                replied
+                (request, replied)
             }
             Shape::Pending { id, point } => {
-                self.call(
-                    &request,
-                    InputId { value: id, decoded: None },
-                    Params::new(None),
-                    Some(Method::Pending(point)),
-                    limiter,
-                    None,
-                )
-                .await
+                let request = match self.admit_request(body.len()).await {
+                    Ok(request) => request,
+                    Err(error) => return Some(error_refusal(ErrorObjectOwned::from(error))),
+                };
+                let answer = self
+                    .call(
+                        &request,
+                        InputId { value: id, decoded: None },
+                        Params::new(None),
+                        Some(Method::Pending(point)),
+                        limiter,
+                        None,
+                    )
+                    .await;
+                (request, answer)
             }
-            Shape::Single => match Envelope::parse(body) {
-                Some(envelope) => self.single(&request, envelope, limiter, input).await,
-                None => {
-                    let (id, code) = Self::refused(body)?;
-                    refuse(&request, &id, ErrorObjectOwned::from(code)).await
-                }
-            },
-            Shape::Batch => return self.batch(&request, body, limiter, input.as_deref()).await,
+            Shape::Single => {
+                let request = match self.admit_request(body.len()).await {
+                    Ok(request) => request,
+                    Err(error) => return Some(error_refusal(ErrorObjectOwned::from(error))),
+                };
+                let answer = match Envelope::parse(body) {
+                    Some(envelope) => self.single(&request, envelope, limiter, input).await,
+                    None => {
+                        let (id, code) = Self::refused(body)?;
+                        refuse(&request, &id, ErrorObjectOwned::from(code)).await
+                    }
+                };
+                (request, answer)
+            }
+            Shape::Batch => {
+                let request = match self.admit_request(body.len()).await {
+                    Ok(request) => request,
+                    Err(error) => return Some(error_refusal(ErrorObjectOwned::from(error))),
+                };
+                return self.batch(&request, body, limiter, input.as_deref()).await;
+            }
         };
         Some(match answer {
             Ok(reply) => reply,
@@ -967,10 +976,7 @@ impl Calls {
                 let id = envelope::invalid(body).unwrap_or(Id::Null);
                 match refuse(&request, &id, ErrorObjectOwned::from(error)).await {
                     Ok(reply) => reply,
-                    Err(fallback) => Reply::Call(MethodResponse::error(
-                        Id::Null,
-                        ErrorObjectOwned::from(fallback),
-                    )),
+                    Err(fallback) => error_refusal(ErrorObjectOwned::from(fallback)),
                 }
             }
         })
@@ -1019,28 +1025,8 @@ impl Calls {
         }
     }
 
-    fn resume_returned_metrics(&self, shape: &Shape) -> Option<metrics::Call<'_>> {
-        let Shape::Returned { name, started: Some(at), answer: _ } = shape else { return None };
-        self.metrics.as_deref().map(|metrics| metrics.resume(self.transport, name, *at))
-    }
-
-    async fn admit_request(
-        &self,
-        held: Option<Request>,
-        body_len: usize,
-    ) -> Result<Request, RpcError> {
-        match held {
-            Some(request) => Ok(request),
-            None => {
-                Request::admitted(
-                    self.max_response,
-                    body_len,
-                    self.connection.clone(),
-                    &self.answers,
-                )
-                .await
-            }
-        }
+    async fn admit_request(&self, body_len: usize) -> Result<Request, RpcError> {
+        Request::admitted(self.max_response, body_len, self.connection.clone(), &self.answers).await
     }
 
     /// An inline `Sync` or unsubscription SDK callback, answered through the shared answer
@@ -1073,13 +1059,13 @@ impl Calls {
         let answer = self.ready(&id, Params::new(params), callback, extensions);
         match request.try_returned(answer) {
             Ok(answer) => inline_answer(&request, &id, started, Ok(answer)),
-            Err(mut pending) if self.answers.has_grower() => {
-                pending.attach_request(request);
-                Inline::Deferred(Shape::Returned {
+            Err(pending) if self.answers.has_grower() => {
+                Inline::Deferred(Shape::Returned(Box::new(ReturnedAnswer {
                     name,
                     started: started.map(|call| call.started_at()),
+                    request,
                     answer: pending,
-                })
+                })))
             }
             Err(pending) => {
                 drop(pending);
@@ -1168,18 +1154,17 @@ impl Calls {
                 )
                 .await;
             }
-            RpcBatchRequestConfig::Limit(limit) => {
-                usize::try_from(limit).expect("a batch limit of 32 bits fits in usize")
-            }
+            RpcBatchRequestConfig::Limit(limit) => crate::cast::widen_u32_to_usize(limit),
             RpcBatchRequestConfig::Unlimited => usize::MAX,
         };
         let Some(batch) = envelope::batch(body) else {
             return refused_batch(request, ErrorObjectOwned::from(ErrorCode::ParseError)).await;
         };
-        if batch.clone().count() > limit {
+        let count = batch.clone().count();
+        if count > limit {
             return refused_batch(request, error::reject_too_big_batch_request(limit)).await;
         }
-        if batch.clone().next().is_none() {
+        if count == 0 {
             return refused_batch(request, ErrorObjectOwned::from(ErrorCode::InvalidRequest)).await;
         }
         let mut answers: Option<Writer<[Extensions; 0]>> = None;
@@ -1496,15 +1481,12 @@ impl Calls {
             },
             None => false,
         };
-        let mut answer = match method {
+        let answer = match method {
             Some(method) => self.dispatch(request, id, params, method, input).await,
             None => {
                 refuse(request, &id.value, ErrorObjectOwned::from(ErrorCode::MethodNotFound)).await
             }
         };
-        if let Ok(Reply::Call(answer)) = &mut answer {
-            drop(answer.extensions_mut().remove::<Arc<Charge>>());
-        }
         let limit = if limited { Limit::Refused } else { Limit::Passed };
         finished(started, answer.as_ref().map(Reply::outcome).unwrap_or(Outcome::Error), limit);
         answer
@@ -1755,9 +1737,7 @@ fn finished(started: Option<metrics::Call<'_>>, outcome: Outcome, limit: Limit) 
 async fn refused_batch(request: &Request, error: ErrorObjectOwned) -> Option<Reply> {
     Some(match refuse(request, &Id::Null, error).await {
         Ok(reply) => reply,
-        Err(fallback) => {
-            Reply::Call(MethodResponse::error(Id::Null, ErrorObjectOwned::from(fallback)))
-        }
+        Err(fallback) => error_refusal(ErrorObjectOwned::from(fallback)),
     })
 }
 
@@ -1859,7 +1839,6 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::rpc::answer::Rendering;
-    use crate::rpc::memo::{Key, Memo};
     use crate::rpc::server::connection::Output;
 
     pub(crate) const fn notification_chunk_metadata() -> usize {
@@ -1884,7 +1863,6 @@ pub(crate) mod tests {
         Entry::CachedPoint(Arc::new(crate::rpc::point::Point::Render(Arc::new(render))))
     }
 
-    const VALUE_BYTES: usize = 4 << 20;
     const RESPONSE_BYTES: usize = 16 << 20;
     const SMALL_MAXIMUM: usize = 4096;
     const MEDIUM_MAXIMUM: usize = 8192;
@@ -2040,9 +2018,6 @@ pub(crate) mod tests {
         );
         drop(answer);
         assert_eq!(root.remaining(), root.limit());
-        eprintln!(
-            "unknown method, inline={inline}: {length} bytes, charged {charged}, all returned"
-        );
     }
 
     #[tokio::test]
@@ -2164,10 +2139,6 @@ pub(crate) mod tests {
                 assert_eq!(root.remaining(), crate::rpc::answer::SMALL_BYTES + spare);
                 drop(held);
                 assert_eq!(root.remaining(), root.limit());
-                eprintln!(
-                    "SDK return: inline={inline}, size={size}, fits={fits}, charged={charged}, initial credit={}",
-                    crate::rpc::answer::SMALL_BYTES
-                );
             }
         }
     }
@@ -2936,10 +2907,6 @@ pub(crate) mod tests {
             drop(reply);
         }
         assert_eq!(root.remaining(), root.limit());
-        eprintln!(
-            "queued answer: charged {queued}; peak {peak} <= root {}; cancel={cancel}",
-            root.limit()
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3014,11 +2981,6 @@ pub(crate) mod tests {
         assert_eq!(completed, REQUESTS);
         assert!(peak.load(Ordering::Relaxed) <= root.limit());
         assert_eq!(root.remaining(), root.limit());
-        eprintln!(
-            "unfinished answers: {REQUESTS} completed; peak {} <= root {}",
-            peak.load(Ordering::Relaxed),
-            root.limit()
-        );
     }
 
     #[tokio::test]
@@ -3345,13 +3307,10 @@ pub(crate) mod tests {
         }
         let charged = charged.load(Ordering::Relaxed);
         assert_ne!(charged, usize::MAX, "the SDK callback must run");
-        let peak = peak.unwrap();
+        assert!(peak.unwrap() > 0);
         assert_eq!(charged, 0, "the SDK builds its string before return-time admission");
         let retained = calls.answers.limit() - calls.answers.remaining();
         assert!(retained >= bytes.len(), "SDK output is charged before copying or sending");
-        eprintln!(
-            "SDK serialization: W={MAX_RESPONSE_BYTES}, exceeded={exceeded}, longest_id={longest_id}, peak={peak}, returned={retained}"
-        );
         drop(bytes);
         assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
@@ -3369,120 +3328,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn sdk_serialization_with_the_longest_request_id_is_charged_on_return() {
         sdk_serialization_at_the_limit(true, true);
-    }
-
-    #[derive(Clone)]
-    struct Observed {
-        answer: bytes::Bytes,
-        response: Response,
-        charged: Arc<AtomicUsize>,
-    }
-
-    impl serde::Serialize for Observed {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let before = allocations::thread().unwrap();
-            let result = crate::rpc::memo::serialize_hex(&self.answer, serializer);
-            let allocated = allocations::thread().unwrap().since(before).bytes;
-            if allocated >= (2 * VALUE_BYTES) as u64 {
-                let budget = self.response.budget();
-                let _ =
-                    self.charged.fetch_min(budget.bytes() - budget.remaining(), Ordering::Relaxed);
-            }
-            result
-        }
-    }
-
-    #[tokio::test]
-    async fn serialized_answers_are_charged_through_the_output_queue() {
-        let pool = Arc::new(Semaphore::new(1));
-        let memo = Arc::new(Memo::new(
-            64 << 20,
-            Arc::clone(&pool),
-            Arc::new(Semaphore::new(7)),
-            shukuzo_store::SeedableRandomState::fixed(),
-        ));
-        let key = || Key {
-            block: sp_core::H256::repeat_byte(1),
-            method: "large".to_owned(),
-            arguments: Vec::new(),
-        };
-        drop(
-            memo.call(key(), crate::rpc::memo::Output::Direct, |_| Ok(vec![7; VALUE_BYTES].into()))
-                .await
-                .unwrap(),
-        );
-        assert!(memo.resident_bytes() >= VALUE_BYTES);
-        assert!(memo.resident_bytes() <= crate::rpc::memo::tests::CALL_MEMO_BYTES);
-        let charged = Arc::new(AtomicUsize::new(usize::MAX));
-        let observed = Arc::clone(&charged);
-        let (sent, mut received) = mpsc::channel(1);
-        let mut module = jsonrpsee::RpcModule::new(memo);
-        let _ = module
-            .register_async_method("large", move |_, memo, extensions| {
-                let sent = sent.clone();
-                let charged = Arc::clone(&observed);
-                async move {
-                    let response = extensions.get::<Response>().unwrap().clone();
-                    sent.send(Arc::clone(response.budget())).await.unwrap();
-                    let answer = memo
-                        .call(key(), crate::rpc::memo::Output::Json(&response), |_| {
-                            panic!("a kept answer executed")
-                        })
-                        .await
-                        .map_err(RpcError::Call)?;
-                    Ok::<_, RpcError>(Observed { answer, response, charged })
-                }
-            })
-            .unwrap();
-        let calls = Calls {
-            methods: Arc::new(Methods::from(module)),
-            entries: Arc::new(Vec::new()),
-            extensions: RefCell::new(Extensions::new()),
-            connection: concurrency::Connection::new(pool, 1),
-            answers: crate::rpc::server::input().unwrap(),
-            pool_exempt: Arc::default(),
-            id: ConnectionId(0),
-            max_response: RESPONSE_BYTES,
-            batch: RpcBatchRequestConfig::Unlimited,
-            subscriptions: None,
-            node: tokio::runtime::Handle::current(),
-            metrics: None,
-            transport: metrics::Transport::Http,
-        };
-        let expected = MethodResponse::response(
-            Id::Number(1),
-            ResponsePayload::success(sp_core::Bytes(vec![7; VALUE_BYTES])),
-            RESPONSE_BYTES,
-        );
-        let reply = calls
-            .answer(
-                Shape::Single,
-                br#"{"jsonrpc":"2.0","id":1,"method":"large","params":[]}"#,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let budget = received.recv().await.unwrap();
-        let bytes = reply.into_bytes();
-        assert_eq!(bytes.as_ref(), expected.as_result().as_bytes());
-        let capacity = bytes.len();
-        assert!(
-            budget.bytes() - budget.remaining() >= capacity,
-            "SDK output is charged before it reaches the output queue"
-        );
-        let mut output = Output::default();
-        output.push(Chunk::Owned(bytes));
-        let queued = budget.bytes() - budget.remaining();
-        drop(output);
-        assert_eq!(budget.remaining(), budget.bytes());
-        let charged = charged.load(Ordering::Relaxed);
-        assert_ne!(charged, usize::MAX, "serialization must allocate its output");
-        assert_eq!(charged, 0, "the SDK's construction precedes return-time charging");
-        assert!(
-            queued >= capacity,
-            "queued output retained {capacity} allocated bytes but charged {queued} bytes"
-        );
     }
 
     #[tokio::test]
@@ -3872,11 +3717,13 @@ pub(crate) mod tests {
         let mut cx = Context::from_waker(waker);
 
         // 1. Success path: deferred when grower spare is exceeded, then admitted asynchronously.
-        let Inline::Deferred(deferred @ Shape::Returned { name: _, started: Some(_), answer: _ }) =
+        let Inline::Deferred(Shape::Returned(returned)) =
             calls.inline(Shape::Single, request, None)
         else {
             panic!("large inline answer should defer when grower spare is exceeded");
         };
+        assert!(returned.started.is_some());
+        let deferred = Shape::Returned(returned);
         assert_eq!(invocations.load(Ordering::Acquire), 1);
         assert_eq!(metric_values("substrate_rpc_calls_started", None), [1.0]);
         assert_eq!(metric_values("substrate_rpc_calls_finished", None), Vec::<f64>::new());
@@ -3893,12 +3740,14 @@ pub(crate) mod tests {
         assert_eq!(metric_values("substrate_rpc_calls_finished", Some("true")), Vec::<f64>::new());
 
         // 2. Refusal path: grower rejects, reply becomes Busy error, finished counts once as error.
-        let Inline::Deferred(deferred @ Shape::Returned { name: _, started: Some(_), answer: _ }) =
+        let Inline::Deferred(Shape::Returned(second_returned)) =
             calls.inline(Shape::Single, request, None)
         else {
             panic!("large inline answer should defer on second call");
         };
-        let mut answering = core::pin::pin!(calls.answer(deferred, request, None, None));
+        assert!(second_returned.started.is_some());
+        let second_deferred = Shape::Returned(second_returned);
+        let mut answering = core::pin::pin!(calls.answer(second_deferred, request, None, None));
         assert!(answering.as_mut().poll(&mut cx).is_pending());
         assert!(root.step_grower(|_target| false).is_some(), "grower received target");
         let reply = answering.await.unwrap();

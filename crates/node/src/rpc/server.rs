@@ -26,6 +26,7 @@ use substrate_prometheus_endpoint::Registry;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 
+use crate::cast;
 use crate::listener::{self, Presence};
 
 pub(crate) mod call;
@@ -51,7 +52,7 @@ const ID_LENGTH: usize = size_of::<u128>();
 pub(crate) const SUBSCRIPTION_ID_BYTES: usize = 2 + 2 * ID_LENGTH;
 const ACCEPT_BACKLOG: usize = 1024;
 /// Default query memory used to size standalone test/fallback budgets when no pool-backed root is injected.
-const DEFAULT_QUERY_MEMORY: usize = 1 << 30;
+pub(crate) const DEFAULT_QUERY_MEMORY: usize = 1 << 30;
 /// Reference response allowance ceiling used solely to derive the fixed 56 MiB response limit.
 const RESPONSE_CEILING_BYTES: usize = 1 << 30;
 /// Threshold for small requests and answers that may draw from `SMALL_RESERVE_BYTES` (covers
@@ -221,7 +222,7 @@ impl Endpoint {
             max_response: max_body_bytes(config.max_response_size),
             batch: config.batch_config,
             max_subscriptions: config.max_subs_per_conn,
-            message_buffer: widen(config.message_buffer_capacity),
+            message_buffer: cast::widen_u32_to_usize(config.message_buffer_capacity),
             rate_limit: config.rate_limit,
             trust_proxy_headers: config.rate_limit_trust_proxy_headers,
             whitelist: config.rate_limit_whitelisted_ips.clone(),
@@ -690,7 +691,7 @@ impl core::fmt::Display for InputBudgetError {
 impl core::error::Error for InputBudgetError {}
 
 fn max_body_bytes(megabytes: u32) -> usize {
-    widen(megabytes.saturating_mul(MEGABYTE))
+    cast::widen_u32_to_usize(megabytes.saturating_mul(MEGABYTE))
 }
 
 fn check_websocket_completion(config: &RpcConfiguration, budget: &Budget) -> Result<(), BoxError> {
@@ -736,7 +737,7 @@ pub fn prepare_serving(
         Some(provider) => Arc::<dyn SubscriptionIdProvider>::from(provider),
         None => Arc::new(EthereumIds),
     };
-    let maximum_connections = widen(config.max_connections);
+    let maximum_connections = cast::widen_u32_to_usize(config.max_connections);
     let sockets = match sockets {
         Some(shared) => shared,
         None => crate::sockets::Sockets::shared_seeded(maximum_connections, first_request, hasher),
@@ -791,7 +792,7 @@ pub fn start_serving(
 /// fits within a third of `RESPONSE_CEILING_BYTES` (`1 GiB`), giving the fixed per-answer response
 /// limit (`56 MiB` at `15 MiB` requests), the same on every machine.
 pub(crate) fn answer_megabytes(request: u32) -> u32 {
-    let largest = RESPONSE_CEILING_BYTES / widen(MEGABYTE);
+    let largest = RESPONSE_CEILING_BYTES / cast::widen_u32_to_usize(MEGABYTE);
     (request..=u32::try_from(largest).expect("the allowance in MiB fits u32"))
         .rev()
         .find(|&megabytes| fits(megabytes, request))
@@ -802,8 +803,8 @@ pub(crate) fn answer_megabytes(request: u32) -> u32 {
 /// MiB fits within a third of `RESPONSE_CEILING_BYTES`.
 fn fits(megabytes: u32, request: u32) -> bool {
     crate::rpc::answer::Request::allowance(
-        widen(megabytes) * widen(MEGABYTE),
-        widen(request) * widen(MEGABYTE),
+        cast::widen_u32_to_usize(megabytes) * cast::widen_u32_to_usize(MEGABYTE),
+        cast::widen_u32_to_usize(request) * cast::widen_u32_to_usize(MEGABYTE),
         crate::rpc::answer::Rendering::Sdk,
     ) <= RESPONSE_CEILING_BYTES / 3
 }
@@ -874,20 +875,15 @@ fn serve_endpoint(
     }));
 }
 
-fn widen(value: u32) -> usize {
-    usize::try_from(value).expect("a usize holds thirty-two bits")
-}
-
 /// Frontier's identifier format for every subscription on the server.
 #[derive(Debug)]
 struct EthereumIds;
 
 impl IdProvider for EthereumIds {
     fn next_id(&self) -> jsonrpsee::types::SubscriptionId<'static> {
-        let bytes = rand::random::<u128>().to_le_bytes();
         jsonrpsee::types::SubscriptionId::from(format!(
             "0x{:0width$x}",
-            u128::from_be_bytes(bytes),
+            rand::random::<u128>(),
             width = 2 * ID_LENGTH,
         ))
     }

@@ -7,7 +7,7 @@
 use crate::rpc::concurrency;
 use crate::rpc::server::call::{self, Calls};
 use crate::rpc::server::framing::{
-    self, Body, HostFilter, Method, Path, Pending, Refusal, Version,
+    self, Body, BodyRefusal, HeadRefusal, HostFilter, Method, Path, Pending, Version,
 };
 use crate::rpc::server::input::{self, Buffer};
 use crate::rpc::server::metrics::Limiter;
@@ -96,12 +96,6 @@ pub(crate) struct ChargedChunk {
     bytes: Vec<u8>,
     #[expect(dead_code, reason = "dropping the charge returns queued bytes to the root budget")]
     charge: Charge,
-}
-
-impl ChargedChunk {
-    pub(crate) const fn len(&self) -> usize {
-        self.bytes.len()
-    }
 }
 
 /// One piece of queued output: a WebSocket frame header kept inline, or owned bytes moved in
@@ -367,7 +361,7 @@ enum Next {
     /// Stalled, aborted, or peer-dropped request: close immediately without `clean_close` (`RST`).
     Abort,
     /// The handshake succeeded: the connection is a WebSocket, holding its rate limiter.
-    Upgrade(Box<Option<Limiter>>),
+    Upgrade(Option<Box<Limiter>>),
 }
 
 /// A JSON-RPC answer: a response, or an invalid body.
@@ -415,8 +409,7 @@ impl Connection {
         let _ = extensions.insert(self.endpoint.deny_unsafe);
         let _ = extensions.insert(id);
         let _ = extensions.insert(crate::rpc::eth::filters::Owner {
-            maximum: usize::try_from(self.endpoint.max_subscriptions)
-                .expect("the connection subscription limit fits usize"),
+            maximum: crate::cast::widen_u32_to_usize(self.endpoint.max_subscriptions),
             budget: Arc::clone(&self.shared.eth_filters),
         });
         let _ = extensions.insert(connection.clone());
@@ -520,7 +513,7 @@ impl Connection {
                     // reason: the session is a task of its own, so an idle WebSocket holds no
                     // HTTP connection's task beside its own.
                     drop(tokio::task::spawn_local(crate::rpc::server::websocket::serve(
-                        self, id, *limiter,
+                        self, id, limiter,
                     )));
                     return;
                 }
@@ -621,13 +614,11 @@ impl Connection {
     }
 
     /// The answer to a head hyper refuses, after which the connection closes.
-    fn refuse(&mut self, refusal: Refusal) {
+    fn refuse(&mut self, refusal: HeadRefusal) {
         let status = match refusal {
-            Refusal::Head => http::StatusCode::BAD_REQUEST,
-            Refusal::HeadTooLarge => http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            Refusal::TargetTooLong => http::StatusCode::URI_TOO_LONG,
-            // reason: the body refusals follow a head, answered in `request`.
-            Refusal::TooLarge | Refusal::Body => unreachable!("a head refusal"),
+            HeadRefusal::Head => http::StatusCode::BAD_REQUEST,
+            HeadRefusal::HeadTooLarge => http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            HeadRefusal::TargetTooLong => http::StatusCode::URI_TOO_LONG,
         };
         let output = self.output.bytes();
         framing::status(output, status, Version::Http11);
@@ -649,16 +640,16 @@ impl Connection {
         if pending.head.method == Some(Method::Options) {
             let next = self.skip(&mut pending);
             let output = self.output.bytes();
-            framing::status(output, http::StatusCode::OK, pending.head.version());
+            framing::status(output, http::StatusCode::OK, pending.head.version);
             endpoint.cors(&pending.head, output, CorsHeaders::Preflight);
             framing::end(output, connection(&pending.head, &next), Some(0));
             return next;
         }
-        if pending.upgrade.is_some() {
+        if let Some(upgrade) = pending.upgrade.take() {
             if !endpoint.upgrades(&pending.head) {
                 return self.origin_refusal(&mut pending);
             }
-            return self.upgrade(pending, limiter);
+            return self.upgrade(&mut pending, &upgrade, limiter);
         }
         if let Some(next) = self.unsupported(&mut pending) {
             return next;
@@ -708,11 +699,11 @@ impl Connection {
         let next = self.skip(pending);
         let connection = if upgrade { None } else { connection(&pending.head, &next) };
         let output = self.output.bytes();
-        framing::status(output, status, pending.head.version());
+        framing::status(output, status, pending.head.version);
         framing::header(output, "content-type", content_type);
         framing::end(output, connection, Some(body.len()));
         self.send(pending, Chunk::from(body));
-        Some(if matches!(next, Next::Close) { Next::Close } else { Next::Request })
+        Some(next)
     }
 
     /// The answer to an upgrade request whose Origin the endpoint refuses.
@@ -720,11 +711,11 @@ impl Connection {
         let next = self.skip(pending);
         let body = b"Provided Origin is not allowed.\n";
         let output = self.output.bytes();
-        framing::status(output, http::StatusCode::FORBIDDEN, pending.head.version());
+        framing::status(output, http::StatusCode::FORBIDDEN, pending.head.version);
         framing::header(output, "content-type", TEXT);
         framing::end(output, None, Some(body.len()));
         self.send(pending, Chunk::from(Vec::from(body)));
-        if matches!(next, Next::Close) { Next::Close } else { Next::Request }
+        next
     }
 
     /// The answer to a request that is not a JSON POST; `None` for one.
@@ -753,7 +744,7 @@ impl Connection {
         match self.body(pending).await {
             Ok(Some(body)) => Ok(body),
             Ok(None) => Err(Next::Abort),
-            Err(Refusal::TooLarge) => {
+            Err(BodyRefusal::TooLarge) => {
                 let max =
                     u32::try_from(self.endpoint.max_body).expect("the request bound is a u32");
                 let answer = MethodResponse::error(
@@ -767,7 +758,7 @@ impl Connection {
                     Next::Close,
                 ))
             }
-            Err(_) => {
+            Err(BodyRefusal::Body) => {
                 let answer =
                     MethodResponse::error(Id::Null, ErrorObject::from(ErrorCode::InternalError));
                 Err(self.json(
@@ -901,7 +892,7 @@ impl Connection {
             }
         };
         let output = self.output.bytes();
-        framing::status(output, status, pending.head.version());
+        framing::status(output, status, pending.head.version);
         framing::header(output, "content-type", JSON);
         framing::end(output, connection(&pending.head, &next), Some(body.len()));
         self.send(&pending, Chunk::from(body));
@@ -910,29 +901,32 @@ impl Connection {
 
     /// The WebSocket handshake by soketto, answered through CORS: 101 and the switch, or
     /// jsonrpsee's 200 refusal text on a connection that stays HTTP (`server.rs:1128-1131`).
-    fn upgrade(&mut self, mut pending: Pending, limiter: Option<Limiter>) -> Next {
-        let next = self.skip(&mut pending);
-        // reason: `upgrade` is kept exactly where soketto recognises the request.
-        let request = pending.upgrade.as_ref().expect("an upgrade head carries its request");
+    fn upgrade(
+        &mut self,
+        pending: &mut Pending,
+        request: &http::Request<()>,
+        limiter: Option<Limiter>,
+    ) -> Next {
+        let next = self.skip(pending);
         let mut handshake = soketto::handshake::http::Server::new();
         match handshake.receive_request(request) {
             Ok(response) => {
                 let output = self.output.bytes();
-                framing::status(output, response.status(), pending.head.version());
+                framing::status(output, response.status(), pending.head.version);
                 for (name, value) in response.headers() {
                     framing::header(output, name.as_str(), value.as_bytes());
                 }
                 self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
                 framing::end(output, None, None);
-                Next::Upgrade(Box::new(limiter))
+                Next::Upgrade(limiter.map(Box::new))
             }
             Err(error) => {
                 let body = format!("Could not upgrade connection: {error}").into_bytes();
                 let output = self.output.bytes();
-                framing::status(output, http::StatusCode::OK, pending.head.version());
+                framing::status(output, http::StatusCode::OK, pending.head.version);
                 self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
                 framing::end(output, connection(&pending.head, &next), Some(body.len()));
-                self.send(&pending, Chunk::from(body));
+                self.send(pending, Chunk::from(body));
                 next
             }
         }
@@ -962,7 +956,7 @@ impl Connection {
         next: Next,
     ) -> Next {
         let output = self.output.bytes();
-        framing::status(output, status, pending.head.version());
+        framing::status(output, status, pending.head.version);
         framing::header(output, "content-type", TEXT);
         self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
         framing::end(output, connection(&pending.head, &next), Some(body.len()));
@@ -979,7 +973,7 @@ impl Connection {
         next: Next,
     ) -> Next {
         let output = self.output.bytes();
-        framing::status(output, status, pending.head.version());
+        framing::status(output, status, pending.head.version);
         framing::header(output, "content-type", JSON);
         self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
         framing::end(output, connection(&pending.head, &next), Some(body.as_slice().len()));
@@ -988,7 +982,7 @@ impl Connection {
     }
 
     /// The request's whole body; `None` when the client ended first.
-    async fn body(&mut self, pending: &mut Pending) -> Result<Option<Body>, Refusal> {
+    async fn body(&mut self, pending: &mut Pending) -> Result<Option<Body>, BodyRefusal> {
         let mut unlocked: Option<Charge> = None;
         let result = self.body_loop(pending, &mut unlocked).await;
         pin_recv(&self.stream, &mut unlocked);
@@ -999,7 +993,7 @@ impl Connection {
         &mut self,
         pending: &mut Pending,
         unlocked: &mut Option<Charge>,
-    ) -> Result<Option<Body>, Refusal> {
+    ) -> Result<Option<Body>, BodyRefusal> {
         let started = tokio::time::Instant::now();
         let mut received = self.read.bytes().len();
         // Bound: each read adds input until the body ends, refusal, stop or EOF.
@@ -1015,7 +1009,7 @@ impl Connection {
                     length > crate::cast::widen_usize_to_u64(crate::listener::SOCKET_BUFFER_BYTES)
                         && length <= crate::cast::widen_usize_to_u64(self.endpoint.max_body),
                 ),
-                framing::Length::Chunked => (
+                framing::Length::Chunked(_) => (
                     self.read.next_capacity(limit),
                     self.read.bytes().len() > crate::listener::SOCKET_BUFFER_BYTES,
                 ),
@@ -1170,10 +1164,10 @@ fn health_result(answer: call::Reply) -> Option<Health> {
 /// hyper's `connection` header: `close` ending an HTTP/1.1 exchange, `keep-alive` keeping an
 /// HTTP/1.0 one.
 fn connection(head: &framing::Head, next: &Next) -> Option<&'static str> {
-    match (head.http11, matches!(next, Next::Close)) {
-        (true, true) => Some("close"),
-        (false, false) => Some("keep-alive"),
-        (true, false) | (false, true) => None,
+    match (head.version, matches!(next, Next::Close)) {
+        (Version::Http11, true) => Some("close"),
+        (Version::Http10, false) => Some("keep-alive"),
+        (Version::Http11, false) | (Version::Http10, true) => None,
     }
 }
 

@@ -41,7 +41,7 @@ const UNMASKED_HEADER_BYTES: usize = 10;
 const LENGTH_16: u8 = 126;
 /// The seven-bit length that announces a sixty-four-bit length.
 const LENGTH_64: u8 = 127;
-const CONTROL_INPUT_BYTES: usize = HEADER_BYTES + CONTROL_BYTES;
+pub(crate) const CONTROL_INPUT_BYTES: usize = HEADER_BYTES + CONTROL_BYTES;
 /// The close code of a server that ends a connection normally.
 const NORMAL: u16 = 1000;
 /// RFC 6455's close code of a message too big to process.
@@ -79,13 +79,13 @@ fn observed(input: &Observed) {
 }
 
 /// A call that waits or runs beside the connection: its answer and its message's bytes.
-pub(crate) type Running<'calls> = Pin<Box<dyn Future<Output = (Option<Reply>, usize)> + 'calls>>;
+type Running<'calls> = Pin<Box<dyn Future<Output = (Option<Reply>, usize)> + 'calls>>;
 
 /// The calls that wait or run beside the connection, made by the first.
-pub(crate) type Waiting<'calls> = Option<FuturesUnordered<Running<'calls>>>;
+type Waiting<'calls> = Option<FuturesUnordered<Running<'calls>>>;
 
 /// How the connection ends.
-pub(crate) enum End {
+enum End {
     /// The server sends a close frame of this code.
     Close(u16),
     /// The client's close is answered, already queued.
@@ -98,7 +98,11 @@ pub(crate) enum End {
 
 /// Serves the WebSocket until either side closes it or the server stops; at the stop its running
 /// and waiting calls are dropped and it closes 1000.
-pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter: Option<Limiter>) {
+pub(crate) async fn serve(
+    mut connection: Connection,
+    id: ConnectionId,
+    limiter: Option<Box<Limiter>>,
+) {
     // reason: the handshake's answer leaves whole before any frame, so a stop never sends
     // frames to a client still reading HTTP.
     // reason: boxed, as the flush at the end is, so the session's own state holds neither.
@@ -108,7 +112,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
     let opened = connection.shared.metrics.as_ref().map(|metrics| metrics.opened());
     let (output_full, paused) = tokio::sync::watch::channel(false);
     let calls = calls(&connection, id, paused);
-    let end = drive(&mut connection, &calls, limiter.as_ref(), &output_full).await;
+    let end = drive(&mut connection, &calls, limiter.as_deref(), &output_full).await;
     // reason: the closed receiver ends the connection's subscriptions now, not after the flush.
     drop(calls);
     finish(&mut connection, end, opened).await;
@@ -455,8 +459,7 @@ fn prepare<'calls>(
         pacing.heard = tokio::time::Instant::now();
         pacing.was_paused = false;
     }
-    let between_frames =
-        session.fragmented.is_none() && session.discard == 0 && session.probed == 0;
+    let between_frames = !session.fragmented && session.discard == 0 && session.probed == 0;
     if between_frames && connection.read.bytes().is_empty() {
         crate::rpc::server::connection::pin_recv(&connection.stream, &mut session.recv_unlocked);
         session.upload_started = None;
@@ -477,7 +480,7 @@ fn prepare<'calls>(
         connection.socket.requested();
     }
     // reason: an idle connection holds no read buffer, as an idle HTTP connection holds none.
-    if connection.read.bytes().is_empty() && session.fragmented.is_none() {
+    if connection.read.bytes().is_empty() && !session.fragmented {
         connection.read = Buffer::default();
     }
     if !connection.output.full()
@@ -521,9 +524,9 @@ async fn finish(connection: &mut Connection, end: End, opened: Option<std::time:
 }
 
 /// The receiving state between reads.
-pub(crate) struct Session {
-    /// The opcode of the message whose fragments are arriving.
-    fragmented: Option<u8>,
+struct Session {
+    /// Whether fragments of a message are arriving.
+    fragmented: bool,
     /// Its unmasked fragments.
     message: usize,
     /// Payload bytes still to drop of a frame over the message bound.
@@ -565,7 +568,7 @@ impl Session {
 
     fn new(credit: Charge) -> Self {
         Self {
-            fragmented: None,
+            fragmented: false,
             message: 0,
             discard: 0,
             waiting: 0,
@@ -741,7 +744,7 @@ impl Session {
 }
 
 /// Handles every complete frame in `read`, then drops the bytes it used.
-pub(crate) fn frames<'calls>(
+fn frames<'calls>(
     read: &mut Buffer,
     writer: &mut crate::rpc::server::connection::Output,
     calls: &'calls Calls,
@@ -754,8 +757,7 @@ pub(crate) fn frames<'calls>(
     loop {
         // reason: at the bound the next message stays unread until a waiting call ends, as the
         // SDK's server stops reading while its calls fill the connection's buffer.
-        let between_messages =
-            session.message == 0 && session.fragmented.is_none() && session.discard == 0;
+        let between_messages = session.message == 0 && !session.fragmented && session.discard == 0;
         if between_messages && session.holding(max_message) {
             return Ok(());
         }
@@ -777,7 +779,7 @@ pub(crate) fn frames<'calls>(
             let consumed = session.message + header.size;
             remove(read.bytes_mut(), 0..consumed);
             session.message = 0;
-            session.fragmented = None;
+            session.fragmented = false;
             session.discard = length;
             let max = u32::try_from(max_message).expect("the request bound is a u32");
             let error = MethodResponse::error(
@@ -798,7 +800,7 @@ pub(crate) fn frames<'calls>(
             (_, PING, _) => frame(writer, PONG, Chunk::from(Vec::from(&*payload))),
             (_, PONG, _) => {}
             (_, CLOSE, _) => return Err(closing(writer, payload)),
-            (fin, CONTINUE, Some(_)) | (fin, TEXT | BINARY, None) => {
+            (fin, CONTINUE, true) | (fin, TEXT | BINARY, false) => {
                 // Compact frame headers in place. A fragmented message has one allocation,
                 // which the JSON parser borrows and a deferred call takes unchanged.
                 let at = session.message;
@@ -811,8 +813,8 @@ pub(crate) fn frames<'calls>(
                 remove(read.bytes_mut(), session.message..end);
                 if fin {
                     dispatch(read, writer, calls, running, session, limiter);
-                } else if header.opcode != CONTINUE {
-                    session.fragmented = Some(header.opcode);
+                } else {
+                    session.fragmented = true;
                 }
                 continue;
             }
@@ -845,7 +847,7 @@ fn dispatch<'calls>(
     session: &mut Session,
     limiter: Option<&'calls Limiter>,
 ) {
-    session.fragmented = None;
+    session.fragmented = false;
     let length = session.message;
     session.message = 0;
     let message = read.bytes().get(..length).expect("a complete message lies in the read buffer");
@@ -875,7 +877,7 @@ fn dispatch<'calls>(
 }
 
 /// XORs `payload` with `mask` from its first byte, eight bytes at a time.
-pub(crate) fn unmask(payload: &mut [u8], mask: [u8; MASK_BYTES]) {
+fn unmask(payload: &mut [u8], mask: [u8; MASK_BYTES]) {
     let [one, two, three, four] = mask;
     let word = u64::from_le_bytes([one, two, three, four, one, two, three, four]);
     let (words, rest) = payload.as_chunks_mut::<8>();
@@ -917,7 +919,7 @@ fn wait<'calls>(
     limiter: Option<&'calls Limiter>,
 ) {
     let extra = match &shape {
-        Shape::Returned { name: _, started: _, answer } => answer.bytes_capacity(),
+        Shape::Returned(returned) => returned.bytes_capacity(),
         Shape::Single | Shape::Batch | Shape::Pending { id: _, point: _ } => 0,
     };
     let length = message.body.bytes().len().saturating_add(extra);
@@ -985,8 +987,7 @@ fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls, Make: FnOnce() ->
 /// Queues a call's answer as a text frame and then honours its completion sender
 /// (`ws.rs:166-184`); a subscription's answer is already in its sink.
 fn queue(writer: &mut crate::rpc::server::connection::Output, answer: Option<Reply>) {
-    let answer = match answer {
-        Some(Reply::Call(answer)) => answer,
+    match answer {
         Some(Reply::Native(answer)) => {
             let success = answer.is_success();
             let (bytes, notify) = answer.into_parts();
@@ -994,31 +995,16 @@ fn queue(writer: &mut crate::rpc::server::connection::Output, answer: Option<Rep
             if let Some(notify) = notify {
                 notify.notify(success);
             }
-            return;
         }
-        Some(Reply::Batch(answers)) => return frame(writer, TEXT, Chunk::from(answers)),
-        Some(Reply::Refusal(chunk)) => return frame(writer, TEXT, chunk),
-        Some(Reply::Subscription { bytes: _, success: _ }) | None => return,
-    };
-    if answer.is_subscription() {
-        return;
-    }
-    let success = answer.is_success();
-    let (text, notify) = answer.into_parts();
-    frame(writer, TEXT, Chunk::from(text.into_bytes()));
-    if let Some(notify) = notify {
-        notify.notify(success);
+        Some(Reply::Batch(answers)) => frame(writer, TEXT, Chunk::from(answers)),
+        Some(Reply::Refusal(chunk)) => frame(writer, TEXT, chunk),
+        Some(Reply::Subscription { bytes: _, success: _ }) | None => {}
     }
 }
 
 /// One unmasked final frame.
 fn frame(writer: &mut crate::rpc::server::connection::Output, opcode: u8, payload: Chunk) {
-    let length = match &payload {
-        Chunk::Bytes(bytes) => bytes.len(),
-        Chunk::Owned(bytes) => bytes.len(),
-        Chunk::Charged(chunk) => chunk.len(),
-        Chunk::Header { bytes: _, length: _ } => unreachable!("a payload is not a header"),
-    };
+    let length = payload.as_slice().len();
     let (bytes, size) = header(opcode, length);
     // reason: control frames stay in one chunk; an owned answer stays with its allocation charge.
     if let Chunk::Bytes(payload) = &payload
@@ -1060,7 +1046,7 @@ fn parse_error() -> MethodResponse {
 }
 
 /// A frame's header.
-pub(crate) struct Header {
+struct Header {
     fin: bool,
     reserved: bool,
     opcode: u8,
@@ -1072,7 +1058,7 @@ pub(crate) struct Header {
 
 impl Header {
     /// The header at the start of `bytes`, `None` until it has arrived.
-    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+    fn parse(bytes: &[u8]) -> Option<Self> {
         let (&first, &second) = (bytes.first()?, bytes.get(1)?);
         let (length, mut size) = match second & 0x7F {
             LENGTH_16 => {
@@ -1272,7 +1258,7 @@ mod tests {
                 assert!(*success);
                 bytes.to_vec()
             }
-            Reply::Call(_) | Reply::Native(_) | Reply::Batch(_) | Reply::Refusal(_) => {
+            Reply::Native(_) | Reply::Batch(_) | Reply::Refusal(_) => {
                 panic!("an SDK subscription response")
             }
         };

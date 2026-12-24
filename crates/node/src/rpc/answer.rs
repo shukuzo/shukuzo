@@ -253,7 +253,7 @@ fn error_byte_len(error: &ErrorObjectOwned, id: &Id<'_>) -> usize {
     ))
     .expect("an error object always serializes to JSON")
         - b"null".len()
-        + length(id).expect("a request id always serializes to JSON")
+        + id_len(id).expect("a request id always serializes to JSON")
 }
 
 // reason: five copies of an SDK answer of W bytes are measured in jsonrpsee-core 0.24.11
@@ -293,27 +293,20 @@ struct Credit {
 #[clippy::has_significant_drop]
 struct Growing<'account> {
     account: &'account Account,
-    charge: Option<Charge>,
+    charge: Charge,
     granted: bool,
-}
-
-impl Growing<'_> {
-    fn charge_mut(&mut self) -> &mut Charge {
-        self.charge.as_mut().expect("the growing charge lives until drop")
-    }
 }
 
 impl Drop for Growing<'_> {
     fn drop(&mut self) {
-        if let Some(held) = self.charge.take() {
-            let mut credit = self.account.credit.lock();
-            credit.charge.absorb(held);
-            credit.growing = false;
-            if credit.finished {
-                Account::trim(&mut credit, Account::metadata());
-            } else if !self.granted && credit.returned {
-                Account::trim(&mut credit, SMALL_BYTES);
-            }
+        let held = self.charge.split(self.charge.bytes());
+        let mut credit = self.account.credit.lock();
+        credit.charge.absorb(held);
+        credit.growing = false;
+        if credit.finished {
+            Account::trim(&mut credit, Account::metadata());
+        } else if !self.granted && credit.returned {
+            Account::trim(&mut credit, SMALL_BYTES);
         }
     }
 }
@@ -377,12 +370,12 @@ impl Account {
             }
             credit.growing = true;
             let own = credit.charge.bytes();
-            Growing { account: self, charge: Some(credit.charge.split(own)), granted: false }
+            Growing { account: self, charge: credit.charge.split(own), granted: false }
         };
         let result = tokio::select! {
             biased;
             () = &mut cancellation => Err(cancelled()),
-            grown = growing.charge_mut().grow_wait(extra) => {
+            grown = growing.charge.grow_wait(extra) => {
                 grown.map_err(StoreError::from).map_err(io::Error::other)
             }
         };
@@ -584,7 +577,6 @@ impl Rendering {
 /// A finished SDK answer whose body awaits async grant admission before being charged.
 #[clippy::has_significant_drop]
 pub(crate) struct PendingAnswer {
-    request: Option<Request>,
     bytes: Vec<u8>,
     error: Option<i32>,
     notify: Option<server::MethodResponseNotifyTx>,
@@ -595,18 +587,10 @@ impl PendingAnswer {
         self.bytes.capacity()
     }
 
-    pub(crate) fn take_request(&mut self) -> Option<Request> {
-        self.request.take()
-    }
-
-    pub(crate) fn attach_request(&mut self, request: Request) {
-        self.request = Some(request);
-    }
-
     fn from_response(answer: MethodResponse) -> Self {
         let error = answer.as_error_code();
         let (text, notify) = answer.into_parts();
-        Self { request: None, bytes: text.into_bytes(), error, notify }
+        Self { bytes: text.into_bytes(), error, notify }
     }
 }
 
@@ -661,7 +645,7 @@ impl Request {
     }
 
     pub(crate) fn response(&self, id: &Id<'_>) -> Result<Response, RpcError> {
-        let envelope = ENVELOPE + length(id)?;
+        let envelope = ENVELOPE + id_len(id)?;
         Ok(Response {
             maximum: self.maximum,
             envelope,
@@ -706,14 +690,11 @@ impl Request {
 
     /// Charges a finished SDK answer immediately, returning it intact on refusal so an inline
     /// caller can defer async admission without re-running the callback.
-    pub(crate) fn try_returned(
-        &self,
-        answer: MethodResponse,
-    ) -> Result<Answer, Box<PendingAnswer>> {
+    pub(crate) fn try_returned(&self, answer: MethodResponse) -> Result<Answer, PendingAnswer> {
         let pending = PendingAnswer::from_response(answer);
         match self.budget.returned(pending.bytes.capacity() + Writer::metadata()) {
             Ok(charge) => Ok(self.finish_answer(pending, charge)),
-            Err(_) => Err(Box::new(pending)),
+            Err(_) => Err(pending),
         }
     }
 
@@ -759,10 +740,7 @@ impl Request {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(total).map_err(|_error| RpcError::Busy)?;
         write(&mut bytes);
-        Ok(self.finish_answer(
-            PendingAnswer { request: None, bytes, error: None, notify: None },
-            charge,
-        ))
+        Ok(self.finish_answer(PendingAnswer { bytes, error: None, notify: None }, charge))
     }
 
     /// Admits `total` bytes asynchronously and writes the pre-sized answer in one allocation.
@@ -794,8 +772,7 @@ impl Request {
         let notify = pending.notify.take();
         let maximum = self.maximum.max(bytes.len());
         Answer {
-            bytes: Writer { bytes, charge: Arc::new(Mutex::new(charge)), maximum, work: [] }
-                .into_bytes(),
+            bytes: Writer { bytes, charge, maximum, work: [] }.into_bytes(),
             error: pending.error,
             notify,
         }
@@ -913,7 +890,7 @@ impl Response {
         id: &Id<'_>,
         entry: usize,
     ) -> Result<Serialization, RpcError> {
-        let reply = ENVELOPE + 2 + crate::rpc::server::SUBSCRIPTION_ID_BYTES + length(id)?;
+        let reply = ENVELOPE + 2 + crate::rpc::server::SUBSCRIPTION_ID_BYTES + id_len(id)?;
         let bytes = reply
             .checked_add(Writer::metadata())
             .and_then(|one| one.checked_mul(2))
@@ -951,25 +928,27 @@ impl Serialization {
     }
 
     pub(crate) fn queued(&self, bytes: usize, context: usize) -> Result<Self, RpcError> {
+        let charge = self.take_allocation(bytes, context)?;
+        Ok(Self { charge: Arc::new(Mutex::new(charge)), maximum: self.maximum })
+    }
+
+    fn take_allocation(&self, bytes: usize, context: usize) -> Result<Allocation, RpcError> {
         let needed = bytes
             .checked_add(context)
             .and_then(|sum| sum.checked_add(Writer::metadata()))
             .ok_or(RpcError::Busy)?;
-        let charge = {
-            let mut workspace = self.charge.lock();
-            let taken = if needed <= workspace.bytes {
-                workspace.bytes -= needed;
-                needed
-            } else {
-                let shortfall = needed - workspace.bytes;
-                let account = Arc::clone(&workspace.account);
-                let mut extra = account.returned(shortfall).map_err(|_error| RpcError::Busy)?;
-                let added = core::mem::take(&mut extra.bytes);
-                core::mem::take(&mut workspace.bytes) + added
-            };
-            Allocation { account: Arc::clone(&workspace.account), bytes: taken }
+        let mut workspace = self.charge.lock();
+        let taken = if needed <= workspace.bytes {
+            workspace.bytes -= needed;
+            needed
+        } else {
+            let shortfall = needed - workspace.bytes;
+            let account = Arc::clone(&workspace.account);
+            let mut extra = account.returned(shortfall).map_err(|_error| RpcError::Busy)?;
+            let added = core::mem::take(&mut extra.bytes);
+            core::mem::take(&mut workspace.bytes) + added
         };
-        Ok(Self { charge: Arc::new(Mutex::new(charge)), maximum: self.maximum })
+        Ok(Allocation { account: Arc::clone(&workspace.account), bytes: taken })
     }
 }
 
@@ -980,12 +959,12 @@ pub(crate) fn encoded(
     match reservation {
         Some(reservation) => {
             let maximum = reservation.maximum.max(bytes.len());
-            let retained = reservation.queued(bytes.capacity(), 0)?;
+            let charge = reservation.take_allocation(bytes.capacity(), 0)?;
             let mut workspace = reservation.charge.lock();
             let unused = workspace.bytes();
             workspace.shrink(unused);
             drop(workspace);
-            Ok(Writer { bytes, charge: retained.charge, maximum, work: [] }.into_bytes())
+            Ok(Writer { bytes, charge, maximum, work: [] }.into_bytes())
         }
         None => Ok(bytes::Bytes::from(bytes)),
     }
@@ -1001,7 +980,7 @@ fn workspace_error(kind: io::ErrorKind, maximum: usize) -> RpcError {
 
 pub(crate) struct Writer<W> {
     bytes: Vec<u8>,
-    charge: Arc<Mutex<Allocation>>,
+    charge: Allocation,
     maximum: usize,
     work: W,
 }
@@ -1041,7 +1020,7 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
             return Err(RpcError::ExceededBatch { maximum: self.maximum });
         };
         if let Some(capacity) = capacity {
-            let account = Arc::clone(&self.charge.lock().account);
+            let account = Arc::clone(&self.charge.account);
             let Ok(()) = account.admit(capacity).await else { return Err(RpcError::Busy) };
             let Ok(()) = self.grow(capacity) else { return Err(RpcError::Busy) };
         }
@@ -1062,7 +1041,7 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
         let Ok(charge) = budget.charge(Writer::metadata()) else {
             return Err(RpcError::Exceeded { maximum });
         };
-        Ok(Self { bytes: Vec::new(), charge: Arc::new(Mutex::new(charge)), maximum, work })
+        Ok(Self { bytes: Vec::new(), charge, maximum, work })
     }
 
     fn capacity(&self, additional: usize) -> io::Result<Option<usize>> {
@@ -1091,7 +1070,7 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
     #[cold]
     #[inline(never)]
     fn grow_blocking(&mut self, capacity: usize) -> io::Result<()> {
-        let account = Arc::clone(&self.charge.lock().account);
+        let account = Arc::clone(&self.charge.account);
         match self.work.as_ref().first() {
             Some(extensions) => futures::executor::block_on(
                 account.admit_with(capacity, || extensions.get::<Permits>().is_some()),
@@ -1102,15 +1081,14 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
     }
 
     fn grow(&mut self, capacity: usize) -> io::Result<()> {
-        let mut charge = self.charge.lock();
-        charge.grow(capacity)?;
+        self.charge.grow(capacity)?;
         if let Err(error) = self.bytes.try_reserve_exact(capacity - self.bytes.len()) {
-            charge.shrink(capacity);
+            self.charge.shrink(capacity);
             // plainstyle-allow(io-error-constructor): another wrapper would change the reservation error source.
             return Err(io::Error::other(error));
         }
-        let released = charge.bytes() - capacity - Writer::metadata();
-        charge.shrink(released);
+        let released = self.charge.bytes() - capacity - Writer::metadata();
+        self.charge.shrink(released);
         Ok(())
     }
 
@@ -1125,8 +1103,8 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
 
 impl Writer<[Extensions; 0]> {
     const fn metadata() -> usize {
-        // reason: bytes::Bytes::from_owner adds one reference count; Arc adds two.
-        size_of::<Self>() + size_of::<Mutex<Allocation>>() + 3 * size_of::<usize>()
+        // reason: bytes::Bytes::from_owner adds one reference count beside the writer.
+        size_of::<Self>() + size_of::<usize>()
     }
 }
 
@@ -1248,13 +1226,6 @@ pub(crate) mod tests {
 
         pub(crate) fn budget(&self) -> &Arc<Account> {
             &self.budget
-        }
-
-        fn admit(&self, bytes: usize) -> Result<(), RpcError> {
-            if !self.fits(bytes) {
-                return Err(RpcError::Exceeded { maximum: self.maximum });
-            }
-            Ok(())
         }
     }
 
@@ -1499,20 +1470,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn response_views_share_the_request_account() {
-        let first = response(4096, &Id::Number(1));
-        let request = Request::new(4096, 256, first.connection.clone());
-        let first = request.response(&Id::Number(1)).unwrap();
-        let second = request.response(&Id::Str("two".into())).unwrap();
-        assert!(Arc::ptr_eq(first.budget(), second.budget()));
-        assert!(Arc::ptr_eq(first.budget(), second.nested(32).budget()));
-        let charge = first.budget().charge(128).unwrap();
-        assert_eq!(second.budget().remaining(), second.budget().bytes() - 128);
-        drop(charge);
-        assert_eq!(second.budget().remaining(), second.budget().bytes());
-    }
-
-    #[test]
     fn writer_growth_and_last_owner_hold_the_request_charge() {
         let id = Id::Str("quote\" newline\n \u{d55c}".into());
         let payload = "x".repeat(1 << 20);
@@ -1649,13 +1606,11 @@ pub(crate) mod tests {
             ))
             .unwrap();
             let full = response(expected.len(), &id);
-            full.admit(size).unwrap();
-            assert_eq!(
-                ErrorObjectOwned::from(full.admit(size + 1).unwrap_err()).code(),
-                jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
-            );
+            assert!(full.fits(size));
+            assert!(!full.fits(size + 1));
             let short = response(expected.len() - 1, &id);
-            let error = ErrorObjectOwned::from(short.admit(size).unwrap_err());
+            assert!(!short.fits(size));
+            let error = ErrorObjectOwned::from(RpcError::Exceeded { maximum: short.maximum });
             assert_eq!(error.code(), jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE);
             let expected = MethodResponse::response(
                 id.clone(),
@@ -1679,20 +1634,18 @@ pub(crate) mod tests {
             success: true,
             value: crate::rpc::Hex(bytes::Bytes::new()),
         };
-        let extra = length(&empty).unwrap() - b"\"0x\"".len();
+        assert_eq!(crate::rpc::ARCHIVE_CALL_ENVELOPE, length(&empty).unwrap() - b"\"0x\"".len());
         let id = Id::Str("archive\"\n".into());
         let expected = serde_json::to_vec(&jsonrpsee::types::Response::new(
             ResponsePayload::success(success),
             id.clone(),
         ))
         .unwrap();
-        let full = response(expected.len(), &id).nested(extra);
-        full.admit(length(&value).unwrap()).unwrap();
-        let short = response(expected.len() - 1, &id).nested(extra);
-        assert_eq!(
-            ErrorObjectOwned::from(short.admit(length(&value).unwrap()).unwrap_err()).code(),
-            jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
-        );
+        let full = response(expected.len(), &id).nested(crate::rpc::ARCHIVE_CALL_ENVELOPE);
+        assert!(full.fits(length(&value).unwrap()));
+        assert!(!full.fits(length(&value).unwrap() + 1));
+        let short = response(expected.len() - 1, &id).nested(crate::rpc::ARCHIVE_CALL_ENVELOPE);
+        assert!(!short.fits(length(&value).unwrap()));
     }
 
     #[tokio::test]

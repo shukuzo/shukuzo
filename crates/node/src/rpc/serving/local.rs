@@ -146,15 +146,13 @@ fn connect(
     Ok(Connected { services, client_boundary, wakeup, boundary_pool, boundary_server })
 }
 
-const DEFAULT_QUERY_MEMORY: usize = 1 << 30;
-
 fn serving_config(
     config: &sc_service::Configuration,
     run: &cli::Run,
     store: &shukuzo_store::Store,
 ) -> Result<rpc::server::ServingConfiguration, BoxError> {
     let log = cli::Log { directives: Vec::new(), colored: false };
-    let query_memory = run.query_memory.unwrap_or(DEFAULT_QUERY_MEMORY);
+    let query_memory = run.query_memory.unwrap_or(rpc::server::DEFAULT_QUERY_MEMORY);
     rpc::server::ServingConfiguration::try_from_node(
         config,
         run,
@@ -212,25 +210,26 @@ pub fn start(
         Some(registry) => Some(registry),
         None => node_registry.as_ref(),
     };
-    let Started { server, failed: _, captured: mut rpc_module } = services.start(
-        Endpoint {
-            bound,
-            registry,
-            runtime: &runtime,
-            tasks: &started.task_manager,
-            methods: &boundary.static_service_methods(),
-            control_permits: count,
-            serving: Arc::clone(&serving),
-            runtime_slots: Arc::clone(&runtime_slots),
-            chain_spec,
-            config: serving_config,
-            id_provider,
-        },
-        Clone::clone,
-    )?;
+    let endpoint = Endpoint {
+        bound,
+        registry,
+        runtime: &runtime,
+        tasks: &started.task_manager,
+        methods: &boundary.static_service_methods(),
+        control_permits: count,
+        serving: Arc::clone(&serving),
+        runtime_slots: Arc::clone(&runtime_slots),
+        chain_spec,
+        config: serving_config,
+        id_provider,
+    };
+    let Started { server, failed: _, captured: mut rpc_module } =
+        services.prepare(endpoint, Clone::clone)?.start();
     let _ = rpc_module.extensions_mut().insert(DenyUnsafe::No);
-    let prometheus = prom_listener
-        .map(|listener| runtime.spawn(scrape(listener, client_boundary, Arc::clone(&serving))));
+    let scraped = serving_registry.cloned();
+    let prometheus = prom_listener.map(|listener| {
+        runtime.spawn(scrape(listener, scraped, client_boundary, Arc::clone(&serving)))
+    });
     let listen_addrs = server.listen_addrs().iter().map(socket_multiaddr).collect();
     let inner = ServingRpcInner {
         rpc: RpcHandlers::new(Arc::new(rpc_module), listen_addrs),
@@ -258,12 +257,17 @@ fn wakeup(services: &Services, on_fatal: crate::boundary::OnFatal) -> Result<Wak
 
 async fn scrape(
     listener: std::net::TcpListener,
+    registry: Option<Registry>,
     boundary: crate::boundary::BoundaryClient,
     serving: Arc<tokio::sync::Semaphore>,
 ) {
+    let registry = match registry {
+        Some(registry) => registry,
+        None => Registry::new(),
+    };
     rpc::server::prometheus::serve_remote(
         listener,
-        Registry::new(),
+        registry,
         boundary,
         crate::sockets::FIRST_REQUEST,
         serving,

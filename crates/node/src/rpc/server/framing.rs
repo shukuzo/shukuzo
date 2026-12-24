@@ -36,29 +36,23 @@ pub(crate) enum Path {
     Readiness,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Length {
     Fixed(u64),
-    Chunked,
+    Chunked(Chunked),
 }
 
 /// The facts of one request head the answer reads; every other header is dropped with the head.
 #[derive(Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "four independent facts of the head, each read by name where the answer is chosen"
-)]
 pub(crate) struct Head {
     /// `None` for a method outside the four, which is refused as GET is and whose text is not kept.
     pub method: Option<Method>,
     pub path: Path,
-    /// HTTP/1.1; otherwise HTTP/1.0.
-    pub http11: bool,
+    pub version: Version,
     /// The connection stays open after the answer, by the version's default and `Connection`.
     pub keep_alive: bool,
     /// jsonrpsee's accepted JSON content types (`jsonrpsee-server` `transport/http.rs:20-28`).
     pub json: bool,
-    pub expect_continue: bool,
     /// The single `Host` value, absent when repeated or not text, read only for the Host filter.
     pub host: Option<String>,
     /// The authority of an absolute-form target.
@@ -70,18 +64,23 @@ pub(crate) struct Head {
     pub real_ip: Option<http::HeaderValue>,
 }
 
-/// Why a request is refused before its body reaches JSON-RPC; each closes the connection.
+/// Why a request head is refused before a request is framed; each closes the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub(crate) enum HeadRefusal {
     /// A malformed or ambiguous head: hyper's 400.
     Head,
     /// hyper's 431: too many header lines or a head over `HEAD_BYTES`.
     HeadTooLarge,
     /// hyper's 414.
     TargetTooLong,
+}
+
+/// Why a request body is refused before it reaches JSON-RPC; each closes the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyRefusal {
     /// A declared length over the request bound: jsonrpsee's 413 before the body is read.
     TooLarge,
-    /// A malformed or oversized chunked body, or failed allocation: jsonrpsee's 500 for a body error.
+    /// A malformed or oversized chunked body: jsonrpsee's 500 for a body error.
     Body,
 }
 
@@ -117,7 +116,6 @@ pub(crate) struct Pending {
     /// The whole head, kept only for a WebSocket upgrade request (soketto's `is_upgrade_request`).
     pub upgrade: Option<http::Request<()>>,
     pub length: Length,
-    pub chunked: Chunked,
     /// `100 Continue` is owed: the client waits for it before it sends the body.
     pub continue_owed: bool,
     pub input: Option<std::sync::Arc<Charge>>,
@@ -133,12 +131,6 @@ impl Body {
     }
     pub(crate) fn buffered(&self) -> usize {
         self.0
-    }
-}
-
-impl Head {
-    pub(crate) const fn version(&self) -> Version {
-        if self.http11 { Version::Http11 } else { Version::Http10 }
     }
 }
 
@@ -167,7 +159,10 @@ pub(crate) enum HostFilter {
 /// Reads the head of the request at the start of `buffer`, drains it and returns the request
 /// whose body follows, or `None` when the head is incomplete; its Host is kept where `filter`
 /// is on, as the Host filter reads it. Request header allocations end with the request.
-pub(crate) fn head(buffer: &mut Vec<u8>, filter: HostFilter) -> Result<Option<Pending>, Refusal> {
+pub(crate) fn head(
+    buffer: &mut Vec<u8>,
+    filter: HostFilter,
+) -> Result<Option<Pending>, HeadRefusal> {
     let Some((consumed, mut pending)) = parse(buffer, filter)? else { return Ok(None) };
     pending.header_bytes = consumed;
     assert!(consumed <= buffer.len());
@@ -181,20 +176,20 @@ pub(crate) fn head(buffer: &mut Vec<u8>, filter: HostFilter) -> Result<Option<Pe
 
 /// The request whose head starts `buffer`, and the head's length in bytes; `None` when the head
 /// is incomplete.
-fn parse(buffer: &[u8], filter: HostFilter) -> Result<Option<(usize, Pending)>, Refusal> {
+fn parse(buffer: &[u8], filter: HostFilter) -> Result<Option<(usize, Pending)>, HeadRefusal> {
     let mut headers = [httparse::EMPTY_HEADER; HEADERS];
     let mut request = httparse::Request::new(&mut headers);
     let consumed = match request.parse(buffer) {
         Ok(httparse::Status::Complete(consumed)) => consumed,
         Ok(httparse::Status::Partial) if buffer.len() > HEAD_BYTES => {
-            return Err(Refusal::HeadTooLarge);
+            return Err(HeadRefusal::HeadTooLarge);
         }
         Ok(httparse::Status::Partial) => return Ok(None),
-        Err(httparse::Error::TooManyHeaders) => return Err(Refusal::HeadTooLarge),
-        Err(_) => return Err(Refusal::Head),
+        Err(httparse::Error::TooManyHeaders) => return Err(HeadRefusal::HeadTooLarge),
+        Err(_) => return Err(HeadRefusal::Head),
     };
     if consumed > HEAD_BYTES {
-        return Err(Refusal::HeadTooLarge);
+        return Err(HeadRefusal::HeadTooLarge);
     }
     // reason: a complete parse sets the method, the target and the version.
     let (Some(method), Some(target), Some(version)) =
@@ -203,9 +198,9 @@ fn parse(buffer: &[u8], filter: HostFilter) -> Result<Option<(usize, Pending)>, 
         unreachable!("httparse completed")
     };
     if target.len() > TARGET_BYTES {
-        return Err(Refusal::TargetTooLong);
+        return Err(HeadRefusal::TargetTooLong);
     }
-    let http11 = version == 1;
+    let version = Version::from_minor(Some(version));
     let mut head = Head {
         method: match method {
             "POST" => Some(Method::Post),
@@ -215,10 +210,9 @@ fn parse(buffer: &[u8], filter: HostFilter) -> Result<Option<(usize, Pending)>, 
             _ => None,
         },
         path: Path::Rpc,
-        http11,
-        keep_alive: http11,
+        version,
+        keep_alive: version == Version::Http11,
         json: false,
-        expect_continue: false,
         host: None,
         authority: None,
         origin: None,
@@ -228,7 +222,7 @@ fn parse(buffer: &[u8], filter: HostFilter) -> Result<Option<(usize, Pending)>, 
     };
     let uri: http::Uri = match target.parse() {
         Ok(uri) => uri,
-        Err(_) => return Err(Refusal::Head),
+        Err(_) => return Err(HeadRefusal::Head),
     };
     head.path = match uri.path() {
         "/health" => Path::Health,
@@ -236,23 +230,27 @@ fn parse(buffer: &[u8], filter: HostFilter) -> Result<Option<(usize, Pending)>, 
         _ => Path::Rpc,
     };
     head.authority = uri.authority().map(|authority| String::from(authority.as_str()));
-    let length = Length::parse(request.headers, head.version())?;
-    let upgrading = read_headers(request.headers, filter, &mut head)?;
+    let length = Length::parse(request.headers, head.version)?;
+    let (upgrading, expect_continue) = read_headers(request.headers, filter, &mut head)?;
     let upgrade =
         if upgrading { upgrade_request(request.headers, method, uri, &head)? } else { None };
-    Ok(Some((consumed, Pending::new(head, upgrade, length))))
+    let continue_owed =
+        expect_continue && head.version == Version::Http11 && !matches!(length, Length::Fixed(0));
+    let pending = Pending { head, header_bytes: 0, upgrade, length, continue_owed, input: None };
+    Ok(Some((consumed, pending)))
 }
 
-/// Reads the fields of `headers` the answer depends on into `head`; whether a `Connection`
-/// field names an upgrade.
+/// Reads the fields of `headers` the answer depends on into `head`; returns whether a `Connection`
+/// field names an upgrade and whether `Expect: 100-continue` was requested.
 fn read_headers(
     headers: &[httparse::Header<'_>],
     filter: HostFilter,
     head: &mut Head,
-) -> Result<bool, Refusal> {
+) -> Result<(bool, bool), HeadRefusal> {
     let mut host_fields: usize = 0;
     let mut content_type = None;
     let mut upgrading = false;
+    let mut expect_continue = false;
     for header in headers {
         let name = header.name;
         let value = header.value;
@@ -270,7 +268,9 @@ fn read_headers(
             host_fields += 1;
             // reason: jsonrpsee reads a Host that `HeaderValue::to_str` refuses as absent
             // (`read_header_value`): visible ASCII and tab only.
-            head.host = if value.iter().all(|byte| *byte == b'\t' || (b' '..=b'~').contains(byte)) {
+            head.host = if host_fields == 1
+                && value.iter().all(|byte| *byte == b'\t' || (b' '..=b'~').contains(byte))
+            {
                 Some(String::from(
                     core::str::from_utf8(value).expect("visible ASCII and tab are UTF-8"),
                 ))
@@ -282,7 +282,7 @@ fn read_headers(
             // value; so for each field below.
             let _ = content_type.get_or_insert(value);
         } else if name.eq_ignore_ascii_case("expect") {
-            head.expect_continue = value.eq_ignore_ascii_case(b"100-continue");
+            expect_continue = value.eq_ignore_ascii_case(b"100-continue");
         } else if name.eq_ignore_ascii_case("origin") {
             first(&mut head.origin, value)?;
         } else if name.eq_ignore_ascii_case("forwarded") {
@@ -292,9 +292,6 @@ fn read_headers(
         } else if name.eq_ignore_ascii_case("x-real-ip") {
             first(&mut head.real_ip, value)?;
         }
-    }
-    if host_fields > 1 {
-        head.host = None;
     }
     head.json = content_type.is_some_and(|value| {
         [
@@ -308,7 +305,7 @@ fn read_headers(
         .iter()
         .any(|accepted| value.eq_ignore_ascii_case(accepted.as_bytes()))
     });
-    Ok(upgrading)
+    Ok((upgrading, expect_continue))
 }
 
 /// The whole request head, kept when it is a WebSocket upgrade request.
@@ -317,7 +314,7 @@ fn upgrade_request(
     method: &str,
     uri: http::Uri,
     head: &Head,
-) -> Result<Option<http::Request<()>>, Refusal> {
+) -> Result<Option<http::Request<()>>, HeadRefusal> {
     if !headers.iter().any(|header| header.name.eq_ignore_ascii_case("upgrade")) {
         return Ok(None);
     }
@@ -340,7 +337,7 @@ fn upgrade_request(
         };
         whole = whole.header(header.name, value);
     }
-    let Ok(whole) = whole.body(()) else { return Err(Refusal::Head) };
+    let Ok(whole) = whole.body(()) else { return Err(HeadRefusal::Head) };
     Ok(if soketto::handshake::http::is_upgrade_request(&whole) { Some(whole) } else { None })
 }
 
@@ -348,7 +345,7 @@ impl Pending {
     pub(crate) fn read_limit(&self, maximum: usize) -> usize {
         match self.length {
             Length::Fixed(length) => usize::try_from(length).expect("an admitted body length"),
-            Length::Chunked => maximum,
+            Length::Chunked(_) => maximum,
         }
     }
 
@@ -359,75 +356,61 @@ impl Pending {
         &mut self,
         buffer: &mut Vec<u8>,
         max_body: usize,
-    ) -> Result<Option<Body>, Refusal> {
-        match self.length {
-            Length::Fixed(length) => match usize::try_from(length) {
-                Ok(length) if length > max_body => Err(Refusal::TooLarge),
+    ) -> Result<Option<Body>, BodyRefusal> {
+        match &mut self.length {
+            Length::Fixed(length) => match usize::try_from(*length) {
+                Ok(length) if length > max_body => Err(BodyRefusal::TooLarge),
                 Ok(length) if buffer.len() >= length => Ok(Some(Body(length))),
                 Ok(_) => Ok(None),
-                Err(_) => Err(Refusal::TooLarge),
+                Err(_) => Err(BodyRefusal::TooLarge),
             },
-            Length::Chunked => {
-                let start = self.chunked.decoded;
-                let (consumed, done) =
-                    self.chunked.scan(ChunkBytes::Decode(buffer), start, max_body)?;
-                assert!(self.chunked.decoded <= consumed && consumed <= buffer.len());
+            Length::Chunked(chunked) => {
+                let start = chunked.decoded;
+                let (consumed, done) = chunked.scan(ChunkBytes::Decode(buffer), start, max_body)?;
+                assert!(chunked.decoded <= consumed && consumed <= buffer.len());
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the assertion above keeps the drained range within the buffer"
                 )]
-                let _ = buffer.drain(self.chunked.decoded..consumed);
-                Ok(if done { Some(Body(self.chunked.decoded)) } else { None })
+                let _ = buffer.drain(chunked.decoded..consumed);
+                Ok(if done { Some(Body(chunked.decoded)) } else { None })
             }
-        }
-    }
-
-    fn new(head: Head, upgrade: Option<http::Request<()>>, length: Length) -> Self {
-        let continue_owed = head.expect_continue && head.http11 && length != Length::Fixed(0);
-        Self {
-            head,
-            header_bytes: 0,
-            upgrade,
-            length,
-            chunked: Chunked::DEFAULT,
-            continue_owed,
-            input: None,
         }
     }
 }
 
 /// The same framing rules find a queued request's end without decoding or owning its body.
 impl Length {
-    fn parse(headers: &[httparse::Header<'_>], version: Version) -> Result<Self, Refusal> {
+    fn parse(headers: &[httparse::Header<'_>], version: Version) -> Result<Self, HeadRefusal> {
         let mut declared = None;
         let mut chunked = false;
         for header in headers {
             if header.name.eq_ignore_ascii_case("content-length") {
                 if declared.is_some() {
-                    return Err(Refusal::Head);
+                    return Err(HeadRefusal::Head);
                 }
                 let Ok(digits) = core::str::from_utf8(header.value) else {
-                    return Err(Refusal::Head);
+                    return Err(HeadRefusal::Head);
                 };
                 if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(Refusal::Head);
+                    return Err(HeadRefusal::Head);
                 }
-                let Ok(length) = digits.parse::<u64>() else { return Err(Refusal::Head) };
+                let Ok(length) = digits.parse::<u64>() else { return Err(HeadRefusal::Head) };
                 declared = Some(length);
             } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
                 if chunked
                     || version == Version::Http10
                     || !header.value.eq_ignore_ascii_case(b"chunked")
                 {
-                    return Err(Refusal::Head);
+                    return Err(HeadRefusal::Head);
                 }
                 chunked = true;
             }
         }
         match (declared, chunked) {
-            (Some(_), true) => Err(Refusal::Head),
+            (Some(_), true) => Err(HeadRefusal::Head),
             (Some(length), false) => Ok(Self::Fixed(length)),
-            (None, true) => Ok(Self::Chunked),
+            (None, true) => Ok(Self::Chunked(Chunked::DEFAULT)),
             (None, false) => Ok(Self::Fixed(0)),
         }
     }
@@ -470,9 +453,7 @@ impl Queued {
                             },
                             Err(_) => Phase::Invalid,
                         },
-                        Ok(Length::Chunked) => {
-                            Phase::Chunked { head, cursor: 0, decoder: Chunked::DEFAULT }
-                        }
+                        Ok(Length::Chunked(decoder)) => Phase::Chunked { head, cursor: 0, decoder },
                         Err(_) => Phase::Invalid,
                     };
                 }
@@ -545,7 +526,7 @@ impl Chunked {
         mut raw: ChunkBytes<'_>,
         mut at: usize,
         max_body: usize,
-    ) -> Result<(usize, bool), Refusal> {
+    ) -> Result<(usize, bool), BodyRefusal> {
         // Bound: consume framing bytes or chunk data until the body or input ends.
         while let Some(byte) = raw.bytes().get(at).copied() {
             self.chunk = match self.chunk {
@@ -553,25 +534,25 @@ impl Chunked {
                     Some(digit) if digits < MAX_SIZE_DIGITS => {
                         Chunk::Size { size: (size << 4_u32) | u64::from(digit), digits: digits + 1 }
                     }
-                    Some(_) => return Err(Refusal::Body),
-                    None if digits == 0 => return Err(Refusal::Body),
+                    Some(_) => return Err(BodyRefusal::Body),
+                    None if digits == 0 => return Err(BodyRefusal::Body),
                     None => match byte {
                         b'\t' | b' ' => Chunk::SizeLws { size },
                         b';' => Chunk::Extension { size },
                         b'\r' => Chunk::SizeLf { size },
-                        _ => return Err(Refusal::Body),
+                        _ => return Err(BodyRefusal::Body),
                     },
                 },
                 Chunk::SizeLws { size } => match byte {
                     b'\t' | b' ' => Chunk::SizeLws { size },
                     b';' => Chunk::Extension { size },
                     b'\r' => Chunk::SizeLf { size },
-                    _ => return Err(Refusal::Body),
+                    _ => return Err(BodyRefusal::Body),
                 },
                 Chunk::Extension { size } => match byte {
                     b'\r' => Chunk::SizeLf { size },
-                    b'\n' => return Err(Refusal::Body),
-                    _ if self.extensions >= EXTENSION_BYTES => return Err(Refusal::Body),
+                    b'\n' => return Err(BodyRefusal::Body),
+                    _ if self.extensions >= EXTENSION_BYTES => return Err(BodyRefusal::Body),
                     _ => {
                         self.extensions += 1;
                         Chunk::Extension { size }
@@ -580,7 +561,7 @@ impl Chunked {
                 Chunk::SizeLf { size } => match (byte, size) {
                     (b'\n', 0) => Chunk::EndCr,
                     (b'\n', size) => Chunk::Data(size),
-                    _ => return Err(Refusal::Body),
+                    _ => return Err(BodyRefusal::Body),
                 },
                 Chunk::Data(left) => {
                     let available = raw.bytes().len() - at;
@@ -589,7 +570,7 @@ impl Chunked {
                         Err(_) => available,
                     };
                     if self.decoded + taken > max_body {
-                        return Err(Refusal::Body);
+                        return Err(BodyRefusal::Body);
                     }
                     raw.copy(at, taken, self.decoded);
                     self.decoded += taken;
@@ -604,7 +585,7 @@ impl Chunked {
                 Chunk::EndCr if byte == b'\r' => Chunk::EndLf,
                 Chunk::EndLf if byte == b'\n' => return Ok((at + 1, true)),
                 Chunk::DataCr | Chunk::DataLf | Chunk::EndCr | Chunk::EndLf => {
-                    return Err(Refusal::Body);
+                    return Err(BodyRefusal::Body);
                 }
             };
             at += 1;
@@ -614,18 +595,17 @@ impl Chunked {
 }
 
 /// A field's first value, as `HeaderMap::get` gives it.
-fn first(field: &mut Option<http::HeaderValue>, value: &[u8]) -> Result<(), Refusal> {
-    let value = value_of(value)?;
+fn first(field: &mut Option<http::HeaderValue>, value: &[u8]) -> Result<(), HeadRefusal> {
     if field.is_none() {
-        *field = Some(value);
+        *field = Some(value_of(value)?);
     }
     Ok(())
 }
 
 /// A header value `httparse` accepted, which `http` accepts too: both refuse control bytes but
 /// tab and allow obs-text.
-fn value_of(value: &[u8]) -> Result<http::HeaderValue, Refusal> {
-    let Ok(value) = http::HeaderValue::from_bytes(value) else { return Err(Refusal::Head) };
+fn value_of(value: &[u8]) -> Result<http::HeaderValue, HeadRefusal> {
+    let Ok(value) = http::HeaderValue::from_bytes(value) else { return Err(HeadRefusal::Head) };
     Ok(value)
 }
 

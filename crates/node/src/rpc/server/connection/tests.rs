@@ -727,7 +727,7 @@ async fn request_target_length_refuses_only_beyond_the_limit_with_http_414() {
         let target = format!("/{}", "x".repeat(length - 1));
         let mut buffer = format!("GET {target} HTTP/1.1\r\n\r\n").into_bytes();
         let refusal = framing::head(&mut buffer, framing::HostFilter::On).unwrap_err();
-        assert_eq!(refusal, framing::Refusal::TargetTooLong);
+        assert_eq!(refusal, framing::HeadRefusal::TargetTooLong);
         connection.refuse(refusal);
         assert_eq!(
             connection.output.bytes().as_slice(),

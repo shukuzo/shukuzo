@@ -364,18 +364,19 @@ mod tests {
 
     #[tokio::test]
     async fn upgrade_read_ahead_obtains_websocket_credit_before_continuing() {
-        assert!(completion(framing::HEAD_BYTES) >= 4 * READ_BYTES + OWNED_BYTES + 139);
+        let control_bytes = crate::rpc::server::websocket::CONTROL_INPUT_BYTES;
+        assert!(completion(framing::HEAD_BYTES) >= 4 * READ_BYTES + OWNED_BYTES + control_bytes);
         let maximum = (15 << 20) + framing::HEAD_BYTES;
         assert_eq!(completion(maximum), 33_161_216);
         let allowance = websocket_completion(maximum);
         assert_eq!(allowance, 65_454_080);
-        let root = Arc::new(Budget::try_new(allowance + 139).unwrap());
+        let root = Arc::new(Budget::try_new(allowance + control_bytes).unwrap());
         let mut input = Buffer {
             bytes: Vec::new(),
             credit: Some(Credit::Complete(Arc::new(root.charge(completion(maximum)).unwrap()))),
         };
         input.append(&[0; READ_BYTES], maximum).unwrap();
-        let control = input.control(139);
+        let control = input.control(control_bytes);
         assert!(
             !input.admitted(allowance),
             "HTTP credit cannot authorize a continued WebSocket body"
@@ -389,7 +390,7 @@ mod tests {
         drop(input);
         drop(work);
         drop(control);
-        assert_eq!(root.remaining(), allowance + 139);
+        assert_eq!(root.remaining(), allowance + control_bytes);
     }
 
     #[tokio::test]
@@ -446,10 +447,5 @@ mod tests {
         drop(input);
         assert_eq!(measured.live(), 0);
         assert_eq!(root.remaining(), allowance);
-        eprintln!(
-            "completion credit: peak {} bytes, allowance {allowance}, receive/SDK allocations {}",
-            measured.bytes(),
-            calls.allocations
-        );
     }
 }

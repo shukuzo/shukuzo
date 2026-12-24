@@ -5,11 +5,9 @@
 //! it asked for, which grows a series for each name a client invents; here every name no method
 //! registers shares the one label `UNKNOWN`.
 
-use core::hash::BuildHasherDefault;
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::HashMap;
-use std::hash::DefaultHasher;
 #[expect(
     clippy::disallowed_types,
     reason = "a method's series is resolved on its first observation, from any connection task"
@@ -17,6 +15,7 @@ use std::hash::DefaultHasher;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use foldhash::fast::FixedState;
 use substrate_prometheus_endpoint::{
     Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, Opts, PrometheusError, Registry,
     U64,
@@ -86,8 +85,10 @@ pub(crate) struct Metrics {
         reason = "the series is resolved when the first session closes, from any connection task"
     )]
     session_time: OnceLock<Histogram>,
-    /// Each registered method's series and `UNKNOWN`'s, HTTP's then WebSocket's.
-    methods: HashMap<&'static str, [Series; 2], BuildHasherDefault<DefaultHasher>>,
+    /// Each registered method's series, HTTP's then WebSocket's.
+    methods: HashMap<&'static str, [Series; 2], FixedState>,
+    /// Series shared by every unregistered method name, HTTP's then WebSocket's.
+    unknown: [Series; 2],
 }
 
 /// One call's metrics, from its start to its answer.
@@ -95,7 +96,7 @@ pub(crate) struct Call<'metrics> {
     metrics: &'metrics Metrics,
     transport: Transport,
     method: &'static str,
-    series: Option<&'metrics Series>,
+    series: &'metrics Series,
     started: Instant,
 }
 
@@ -232,7 +233,8 @@ impl Metrics {
             )?,
             #[expect(clippy::disallowed_types, reason = "the cell that `session_time` declares")]
             session_time: OnceLock::new(),
-            methods: methods.chain([UNKNOWN]).map(|method| (method, Default::default())).collect(),
+            methods: methods.map(|method| (method, Default::default())).collect(),
+            unknown: Default::default(),
         })
     }
 
@@ -256,15 +258,10 @@ impl Metrics {
 
     /// A call labelled `method`, a name of the method table or `UNKNOWN`, starts.
     pub(crate) fn started(&self, transport: Transport, method: &'static str) -> Call<'_> {
-        let series = self.series(transport, method);
-        let labels = [transport.label(), method];
-        match series {
-            Some(series) => {
-                series.started.get_or_init(|| self.calls_started.with_label_values(&labels)).inc()
-            }
-            None => self.calls_started.with_label_values(&labels).inc(),
-        }
-        Call { metrics: self, transport, method, series, started: now() }
+        let (label, series) = self.series(transport, method);
+        let labels = [transport.label(), label];
+        series.started.get_or_init(|| self.calls_started.with_label_values(&labels)).inc();
+        Call { metrics: self, transport, method: label, series, started: now() }
     }
 
     /// Resumes an already-started call from its original `started` timestamp without incrementing
@@ -275,20 +272,20 @@ impl Metrics {
         method: &'static str,
         started: Instant,
     ) -> Call<'_> {
-        let series = self.series(transport, method);
-        Call { metrics: self, transport, method, series, started }
+        let (label, series) = self.series(transport, method);
+        Call { metrics: self, transport, method: label, series, started }
     }
 
-    fn series(&self, transport: Transport, method: &'static str) -> Option<&Series> {
-        self.methods.get(method).map(|series| {
-            choose(
-                match transport {
-                    Transport::Http => Side::First,
-                    Transport::Ws => Side::Second,
-                },
-                series,
-            )
-        })
+    fn series(&self, transport: Transport, method: &'static str) -> (&'static str, &Series) {
+        let (label, pair) = match self.methods.get(method) {
+            Some(series) => (method, series),
+            None => (UNKNOWN, &self.unknown),
+        };
+        let side = match transport {
+            Transport::Http => Side::First,
+            Transport::Ws => Side::Second,
+        };
+        (label, choose(side, pair))
     }
 }
 
@@ -304,20 +301,12 @@ impl Call<'_> {
         let time = [transport.label(), method, limit.label()];
         let finished = [transport.label(), method, outcome.label(), limit.label()];
         let micros = crate::cast::round_u128_to_f64(elapsed(started).as_micros());
-        match series {
-            Some(series) => {
-                choose(limit.side(), &series.time)
-                    .get_or_init(|| metrics.calls_time.with_label_values(&time))
-                    .observe(micros);
-                choose(limit.side(), choose(outcome.side(), &series.finished))
-                    .get_or_init(|| metrics.calls_finished.with_label_values(&finished))
-                    .inc();
-            }
-            None => {
-                metrics.calls_time.with_label_values(&time).observe(micros);
-                metrics.calls_finished.with_label_values(&finished).inc();
-            }
-        }
+        choose(limit.side(), &series.time)
+            .get_or_init(|| metrics.calls_time.with_label_values(&time))
+            .observe(micros);
+        choose(limit.side(), choose(outcome.side(), &series.finished))
+            .get_or_init(|| metrics.calls_finished.with_label_values(&finished))
+            .inc();
     }
 }
 
