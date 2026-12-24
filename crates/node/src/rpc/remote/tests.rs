@@ -53,7 +53,7 @@ use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
 #[cfg(target_os = "linux")]
 use crate::rpc::remote::client::{ChainTracker, WatcherPoll};
 use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
-use crate::rpc::remote::executor::{self, RemoteCallExecutor};
+use crate::rpc::remote::executor::RemoteCallExecutor;
 #[cfg(target_os = "linux")]
 use crate::rpc::remote::services::RemoteSystem;
 use crate::rpc::remote::services::{self, RemotePool};
@@ -865,7 +865,7 @@ fn build_client_bundle(
     transport: Arc<dyn BoundaryTransport>,
     reader: Arc<SharedPageReader>,
     worker: Arc<shukuzo_executor::Worker>,
-    receive_form: executor::FormReceiver,
+    receive_form: shukuzo_workers::serve::FormReceiver,
 ) -> (Arc<RemoteBackend>, Arc<RemoteClient>, Arc<RemotePool>) {
     let boundary = BoundaryClient::new(transport);
     let backend = Arc::new(RemoteBackend::new(boundary.clone(), Arc::clone(&reader)));

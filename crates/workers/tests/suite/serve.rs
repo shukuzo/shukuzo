@@ -534,7 +534,7 @@ fn burst_64_threads_and_preempt_youngest_sql() {
                 Some(Arc::clone(&shared_page)),
                 config,
                 stop_rx,
-                Some(gen_tx),
+                gen_tx,
                 attach,
                 &mut serve_output,
             ),
@@ -642,7 +642,7 @@ fn respawn_on_exit_75_same_listeners() {
                 Some(Arc::clone(&shared_page)),
                 config,
                 stop_rx,
-                Some(gen_tx),
+                gen_tx,
                 |_| Ok(core::future::ready(())),
                 &mut output,
             ),
@@ -686,7 +686,7 @@ fn startup_failure_ends_supervise_without_respawning() {
                 None,
                 config,
                 stop_rx,
-                Some(gen_tx),
+                gen_tx,
                 |_| {
                     attached += 1;
                     Ok(core::future::ready(()))
@@ -766,7 +766,7 @@ fn ready_then_immediate_exit_respawns_second_generation() {
                     None,
                     config,
                     stop_rx,
-                    Some(gen_tx),
+                    gen_tx,
                     |_| Ok(core::future::ready(())),
                     &mut output,
                 ),
@@ -833,7 +833,7 @@ fn spawn_blocking_burst_under_tight_rlimit_no_eagain_or_base_inflation() {
                 None,
                 config,
                 stop_rx,
-                Some(gen_tx),
+                gen_tx,
                 |_| Ok(core::future::ready(())),
                 &mut output
             ),
@@ -1052,7 +1052,7 @@ fn gen2_startup_failure_retries_with_backoff_and_joins_old_lanes() {
                 None,
                 config,
                 stop_rx,
-                Some(gen_tx),
+                gen_tx,
                 attach,
                 &mut output,
             ),

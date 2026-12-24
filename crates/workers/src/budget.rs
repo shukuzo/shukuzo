@@ -61,7 +61,7 @@ const SOCKET_SHARE: usize = 3;
 const IMAGE_BYTES: usize = 16 << 20;
 
 /// The serving process's heap at rest, measured at 10 MiB, with its slabs and allocator metadata.
-pub const SERVING_HEAP_BYTES: usize = 32 << 20;
+const SERVING_HEAP_BYTES: usize = 32 << 20;
 
 /// Memory one statement costs the pool at least (`QUERY_BYTES + STACK_BYTES + CALL_BYTES`), which
 /// bounds how many run at once.
@@ -390,7 +390,7 @@ impl Serving {
             .next_multiple_of(shukuzo_allocator::GRANT_BYTES);
         let others = [
             Term { name: "zygote images", bytes: 2 * IMAGE_BYTES },
-            Term { name: "page tables", bytes: query_memory / 512 },
+            Term { name: "page tables", bytes: query_memory / pool::PAGE_ENTRIES },
             Term { name: "grant headroom", bytes: headroom },
             Term { name: "serving heap", bytes: SERVING_HEAP_BYTES },
             Term { name: "caches", bytes: shukuzo_allocator::mapped_bytes(call_memo + read_cache) },

@@ -837,7 +837,7 @@ fn build_serving_child(
     remote: (
         shukuzo_node::boundary::BoundaryClient,
         &Arc<shukuzo_workers::shared_page::SharedPageReader>,
-        shukuzo_node::rpc::remote::executor::FormReceiver,
+        shukuzo_workers::serve::FormReceiver,
     ),
     config: &shukuzo_node::rpc::server::ServingConfiguration,
 ) -> Result<ServingChild, ServingError> {
@@ -894,7 +894,7 @@ fn prepare_granted_serving(
     serving_config: shukuzo_node::rpc::server::ServingConfiguration,
     chain_spec: Box<dyn sc_service::ChainSpec>,
     shared_page: &Arc<shukuzo_workers::shared_page::SharedPageReader>,
-    receive_form: shukuzo_node::rpc::remote::executor::FormReceiver,
+    receive_form: shukuzo_workers::serve::FormReceiver,
     on_fatal: &shukuzo_node::boundary::OnFatal,
 ) -> Result<PreparedServing, ServingError> {
     let cpus = core::num::NonZero::new(inherited.fast.len()).ok_or(ServingError::Allocation)?;
@@ -965,7 +965,7 @@ fn prepare_granted_serving(
 #[cfg(target_os = "linux")]
 fn serve_inherited<F: FnOnce() -> io::Result<()>>(
     mut inherited: shukuzo_workers::serve::Inherited,
-    receive_form: shukuzo_node::rpc::remote::executor::FormReceiver,
+    receive_form: shukuzo_workers::serve::FormReceiver,
     signal_ready: F,
 ) -> Result<(), ServingError> {
     let shared_page = open_shared_page(inherited.shared_page.take())?;
@@ -1536,7 +1536,7 @@ async fn run_serving_supervisor(
         shared_page,
         serve_config,
         stop_rx,
-        Some(gen_tx),
+        gen_tx,
         |ends| {
             let server = boundary.serve_lanes(ends.fast, ends.control, ends.flight)?;
             let _ = startup_err.take();
@@ -2814,7 +2814,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn unused_form_receiver() -> shukuzo_node::rpc::remote::executor::FormReceiver {
+    fn unused_form_receiver() -> shukuzo_workers::serve::FormReceiver {
         std::sync::Arc::new(|_, _| unreachable!("test does not execute wasm forms"))
     }
 

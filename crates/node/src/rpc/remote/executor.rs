@@ -20,7 +20,7 @@ use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
 use shukuzo_executor::{Failure, Linked, Worker};
 use shukuzo_store::runtime::{self, RecordedVersion};
-use shukuzo_wasm_form::FormFile;
+use shukuzo_workers::serve::FormReceiver;
 use sp_api::ProofRecorder;
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, FetchRuntimeCode, ReadRuntimeVersion, RuntimeCode,
@@ -47,9 +47,6 @@ const SERIALIZED_SHARE: usize = 8;
 /// Estimated bytes of decoded metadata for each byte of its encoding: a type registry of many
 /// small vectors and strings.
 const DECODED_FACTOR: usize = 16;
-
-/// Trusted converter wrapping a read-only `SCM_RIGHTS` form file descriptor into a `FormFile`.
-pub type FormReceiver = Arc<dyn Fn(&[u8; wire::CODE_HASH_BYTES], File) -> FormFile + Send + Sync>;
 
 /// Resolved linked runtime form, code hash, version, and state root for a block.
 pub struct ResolvedCode {

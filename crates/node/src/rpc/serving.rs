@@ -11,6 +11,7 @@ use sc_rpc_server::SubscriptionIdProvider;
 use sc_service::{ChainSpec, TaskManager};
 use shukuzo_core::memory::Budget;
 use shukuzo_store::SeedableRandomState;
+use shukuzo_workers::serve::FormReceiver;
 use shukuzo_workers::shared_page::SharedPageReader;
 use substrate_prometheus_endpoint::Registry;
 use tokio::runtime::Handle;
@@ -19,7 +20,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::boundary::BoundaryClient;
 use crate::rpc::remote::backend::RemoteBackend;
 use crate::rpc::remote::client::RemoteClient;
-use crate::rpc::remote::executor::{FormReceiver, RemoteCallExecutor};
+use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::rpc::{self, RemoteRpcParams, server};
 

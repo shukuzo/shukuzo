@@ -396,7 +396,7 @@ impl RemoteFixture {
             Arc::<crate::boundary::BoundaryPool>::clone(&boundary_pool);
         let boundary = crate::boundary::BoundaryClient::new(transport);
         let form_store = Arc::clone(&store);
-        let receive_form: crate::rpc::remote::executor::FormReceiver =
+        let receive_form: shukuzo_workers::serve::FormReceiver =
             Arc::new(move |code_hash, _file| {
                 form_store.worker_form(code_hash).unwrap().wait(None).unwrap()
             });

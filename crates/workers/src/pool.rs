@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 
-use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::net;
 use tokio::process::{Child, Command};
@@ -74,7 +73,7 @@ pub const fn minimum_budget(limits: &Limits, image: usize) -> Option<usize> {
     Some(minimum)
 }
 
-const PAGE_ENTRIES: usize = 512;
+pub(crate) const PAGE_ENTRIES: usize = 512;
 
 /// Charge `bytes` with its kernel page tables (one part in 512).
 #[must_use]
@@ -902,7 +901,8 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
     Ok((Pool { requests, key, memory }, supervisor))
 }
 
-pub(crate) const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
+#[cfg(target_os = "linux")]
+const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 
 enum Phase {
     Warm,
@@ -1073,19 +1073,6 @@ async fn action(workers: &mut [Option<Worker>], cursor: &mut usize) -> Action {
     .await
 }
 
-async fn closed(socket: &UnixStream) -> io::Result<()> {
-    // SAFETY: the borrowed descriptor stays open and unchanged until deregistration.
-    let pipe = unsafe { AsyncFd::register_with_interest(socket.as_fd(), Interest::READABLE) }?;
-    // Bound: wait for the worker's end even if data became readable first.
-    loop {
-        let mut ready = pipe.readable().await?;
-        if ready.ready().is_read_closed() {
-            return Ok(());
-        }
-        ready.clear_ready();
-    }
-}
-
 async fn closed_sender(pending: &mut Option<oneshot::Sender<Call>>) {
     match pending {
         Some(sender) => sender.closed().await,
@@ -1225,19 +1212,23 @@ fn handle_worker_down(memory: &Memory, worker: &Worker, target: usize) -> Option
     request.slot.down(worker.warm_hold.held(), base, target).ok()
 }
 
-fn spawn_zygote_with(
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_child(
     executable: &Path,
-    memory: &Memory,
+    query: usize,
+    stack: usize,
+    budget: usize,
+    role_env: &str,
     inherited: UnixStream,
 ) -> io::Result<Child> {
     let mut command = Command::new(executable);
     let _ = command
         .kill_on_drop(true)
-        .env(zygote::QUERY, format!("{}", memory.query))
-        .env(zygote::STACK, format!("{}", memory.stack))
-        .env(zygote::BUDGET, format!("{}", memory.budget))
+        .env(zygote::QUERY, format!("{query}"))
+        .env(zygote::STACK, format!("{stack}"))
+        .env(zygote::BUDGET, format!("{budget}"))
         .env("MALLOC_CONF", MALLOC_CONF);
-    command.env(zygote::SOCKET, "0").stdin(Stdio::from(OwnedFd::from(inherited))).spawn()
+    command.env(role_env, "0").stdin(Stdio::from(OwnedFd::from(inherited))).spawn()
 }
 
 fn spawn_zygote(
@@ -1246,24 +1237,20 @@ fn spawn_zygote(
     inherited: UnixStream,
 ) -> io::Result<Child> {
     cfg_select! {
-        target_os = "linux" => spawn_zygote_with(
+        target_os = "linux" => spawn_child(
             match binary {
                 Some(path) => path,
                 None => Path::new("/proc/self/exe"),
             },
-            memory,
+            memory.query,
+            memory.stack,
+            memory.budget,
+            zygote::SOCKET,
             inherited,
         ),
         _ => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the zygote is the running executable on non-Linux hosts"
-            )]
-            let executable = match binary {
-                Some(path) => path.to_path_buf(),
-                None => std::env::current_exe()?,
-            };
-            spawn_zygote_with(&executable, memory, inherited)
+            let _ = (binary, memory, inherited);
+            Err(Error::new(ErrorKind::Unsupported, "query workers require Linux"))
         }
     }
 }
@@ -1670,12 +1657,17 @@ impl Parent {
     async fn finish(mut self) -> io::Result<ExitStatus> {
         drop(self.pipe);
         let status = self.child.wait().await?;
-        for worker in self.workers.into_iter().flatten() {
+        for mut worker in self.workers.into_iter().flatten() {
             if let Some(active) = &worker.request {
                 drop(active.socket.shutdown(Shutdown::Write));
             }
             // Only the grant socket stays open across calls until the orphan exits.
-            closed(&worker.grants.into_std()?).await?;
+            match tokio::io::copy(&mut worker.grants, &mut tokio::io::sink()).await {
+                Ok(_) => {}
+                // reason: the worker exited with a grant answer unread.
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                Err(error) => return Err(error),
+            }
             if let Some(active) = worker.request {
                 active.release_all();
             }
@@ -1802,11 +1794,15 @@ impl Started {
     }
 }
 
+pub(crate) async fn wait_stop_signal(stop: &mut watch::Receiver<bool>) {
+    match stop.wait_for(|stopped| *stopped).await {
+        Ok(_) | Err(_) => {}
+    }
+}
+
 async fn wait_stopped(stop: &mut Option<watch::Receiver<bool>>) {
     match stop {
-        Some(stop) => match stop.wait_for(|stopped| *stopped).await {
-            Ok(_) | Err(_) => {}
-        },
+        Some(stop) => wait_stop_signal(stop).await,
         None => future::pending().await,
     }
 }

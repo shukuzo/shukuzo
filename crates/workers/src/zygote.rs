@@ -24,9 +24,9 @@ use rustix::io::Errno;
 #[cfg(target_os = "linux")]
 use rustix::mm::{self, MapFlags, ProtFlags};
 #[cfg(target_os = "linux")]
-use rustix::process::{self, Pid, Resource, Rlimit, Signal, WaitOptions};
+use rustix::process::{self, DumpableBehavior, Pid, Resource, Rlimit, Signal, WaitOptions};
 #[cfg(target_os = "linux")]
-use rustix::stdio;
+use rustix::{stdio, thread};
 #[cfg(target_os = "linux")]
 use signal_hook::low_level;
 
@@ -204,17 +204,12 @@ fn install_stack_handler() -> io::Result<Box<[u8]>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn name_process(name: &core::ffi::CStr) -> io::Result<()> {
-    // SAFETY: `PR_SET_NAME` takes a NUL-terminated string pointer and copies up to 16 bytes.
-    let status = unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0) };
-    if status != 0_i32 {
-        return Err(Error::last_os_error());
-    }
-    Ok(())
+fn name_process(name: &core::ffi::CStr) -> io::Result<()> {
+    Ok(thread::set_name(name)?)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn ignore_stop_signals() -> io::Result<()> {
+fn ignore_stop_signals() -> io::Result<()> {
     for signum in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: `SIG_IGN` is a valid signal disposition requiring no handler pointer.
         if unsafe { libc::signal(signum, libc::SIG_IGN) } == libc::SIG_ERR {
@@ -225,21 +220,21 @@ pub(crate) fn ignore_stop_signals() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn apply_rlimit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
+fn apply_rlimit(resource: Resource, soft: usize, hard: usize) -> io::Result<()> {
     let current = Some(u64::try_from(soft).map_err(Error::other)?);
     let maximum = Some(u64::try_from(hard).map_err(Error::other)?);
     Ok(process::setrlimit(resource, Rlimit { current, maximum })?)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn read_env_usize(name: &str) -> io::Result<usize> {
+fn read_env_usize(name: &str) -> io::Result<usize> {
     #[expect(clippy::disallowed_methods, reason = "the node passes its limits before startup")]
     let text = std::env::var(name).map_err(|error| Error::other(format!("{name}: {error}")))?;
     text.parse().map_err(|error| Error::other(format!("{name}: {error}")))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn close_inherited() -> io::Result<()> {
+fn close_inherited() -> io::Result<()> {
     let mut descriptors = Dir::new(File::open("/proc/self/fd")?)?;
     let directory = descriptors.fd()?.as_raw_fd();
     for entry in &mut descriptors {
@@ -258,7 +253,7 @@ pub(crate) fn close_inherited() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn map_probe(query_bytes: usize) -> io::Result<()> {
+fn map_probe(query_bytes: usize) -> io::Result<()> {
     let size = query_bytes + rustix::param::page_size();
     let protection = ProtFlags::READ | ProtFlags::WRITE;
     // SAFETY: the kernel chooses an unused address for a private anonymous mapping.
@@ -274,7 +269,7 @@ pub(crate) fn map_probe(query_bytes: usize) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn apply_scheduling_and_oom() -> io::Result<()> {
+fn apply_scheduling_and_oom() -> io::Result<()> {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: pid 0 targets the calling process; param is a valid sched_param for SCHED_IDLE.
     let status = unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) };
@@ -295,16 +290,35 @@ fn redirect_output() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn harden_child(parent: Pid) -> io::Result<()> {
-    // SAFETY: PR_SET_DUMPABLE takes an integer flag and sets only the calling process.
-    let status = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
-    if status != 0_i32 {
-        return Err(Error::last_os_error());
-    }
+    process::set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     process::set_parent_process_death_signal(Some(Signal::KILL))?;
     if process::getppid() != Some(parent) {
         return Err(Error::from(ErrorKind::BrokenPipe));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn enter_child(name: &core::ffi::CStr) -> io::Result<UnixStream> {
+    ignore_stop_signals()?;
+    name_process(name)?;
+    close_inherited()?;
+    let socket = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
+    stdio::dup2_stdin(File::open("/dev/null")?)?;
+    Ok(socket)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn install_isolation(grants: UnixStream) -> io::Result<usize> {
+    let query = read_env_usize(QUERY)?;
+    let stack = read_env_usize(STACK)?;
+    apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
+    apply_rlimit(Resource::Stack, stack, stack)?;
+    // `oom_score_adj` must be written before `NotDumpable` reassigns `/proc/self/*` to root.
+    apply_scheduling_and_oom()?;
+    map_probe(query)?;
+    shukuzo_allocator::install(grants, query)?;
+    Ok(stack)
 }
 
 #[cfg(target_os = "linux")]
@@ -326,13 +340,7 @@ fn declare<T, E: core::fmt::Display>(
     socket: UnixStream,
     grants: UnixStream,
 ) -> io::Result<(T, Box<[u8]>)> {
-    let query = read_env_usize(QUERY)?;
-    let stack = read_env_usize(STACK)?;
-    apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
-    apply_rlimit(Resource::Stack, stack, stack)?;
-    apply_scheduling_and_oom()?;
-    map_probe(query)?;
-    shukuzo_allocator::install(grants, query)?;
+    let stack = install_isolation(grants)?;
     let altstack = install_stack_handler()?;
     let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
     let warm_bytes = WARM_STACK_BYTES.min(stack / 4);
@@ -502,11 +510,7 @@ pub fn run<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
     serve: fn(T, UnixStream) -> Result<(), E>,
 ) -> io::Result<()> {
-    ignore_stop_signals()?;
-    name_process(c"shukuzo-zygote")?;
-    close_inherited()?;
-    let mut node = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
-    stdio::dup2_stdin(File::open("/dev/null")?)?;
+    let mut node = enter_child(c"shukuzo-zygote")?;
     let (count, declaration_socket, grants) = match control::receive(&node) {
         Ok((count, Command::Pair { calls, grants })) => (count, calls, grants),
         Ok((_, Command::Kill | Command::Single(_))) => {

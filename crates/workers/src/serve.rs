@@ -23,20 +23,20 @@ use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
 #[cfg(target_os = "linux")]
-use std::process::{ExitStatus, Stdio};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::process::ExitStatus;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
 #[cfg(target_os = "linux")]
-use rustix::process::{self, Pid, Resource};
-#[cfg(target_os = "linux")]
-use rustix::stdio;
+use rustix::process::{self, Pid};
 use shukuzo_wasm_form::FormFile;
 #[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 #[cfg(target_os = "linux")]
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 
@@ -139,10 +139,9 @@ pub struct Inherited {
     pub payload: Vec<u8>,
 }
 
-const CODE_HASH_BYTES: usize = 32;
-
 /// Trusted callback wrapping a sealed compiled runtime form file descriptor received from the node.
-pub type FormReceiver = Arc<dyn Fn(&[u8; CODE_HASH_BYTES], File) -> FormFile + Send + Sync>;
+pub type FormReceiver =
+    Arc<dyn Fn(&[u8; crate::shared_page::HASH_BYTES], File) -> FormFile + Send + Sync>;
 
 /// One-shot readiness handle signaled by the serving child once its setup succeeds.
 ///
@@ -333,21 +332,6 @@ fn take_as<T: From<OwnedFd>>(
     Ok(taken)
 }
 
-#[cfg(target_os = "linux")]
-fn isolate_and_arm(parent: Pid, grants: UnixStream) -> io::Result<()> {
-    let query = zygote::read_env_usize(zygote::QUERY)?;
-    let stack = zygote::read_env_usize(zygote::STACK)?;
-    let budget = zygote::read_env_usize(zygote::BUDGET)?;
-    zygote::apply_rlimit(Resource::Data, query, budget)?;
-    zygote::apply_rlimit(Resource::Stack, stack, stack)?;
-    // `oom_score_adj` must be written before `PR_SET_DUMPABLE = 0` reassigns `/proc/self/*`
-    // ownership to root.
-    zygote::apply_scheduling_and_oom()?;
-    zygote::map_probe(query)?;
-    shukuzo_allocator::install(grants, query)?;
-    zygote::harden_child(parent)
-}
-
 /// Enter the serving child process before argument parsing or spawning any threads.
 ///
 /// Closes any leaked descriptors, receives inherited listeners, three-lane boundary sockets,
@@ -355,11 +339,7 @@ fn isolate_and_arm(parent: Pid, grants: UnixStream) -> io::Result<()> {
 /// allocator hooks, and invokes `serve` with a [`Ready`] handle to signal once setup succeeds.
 #[cfg(target_os = "linux")]
 pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
-    zygote::ignore_stop_signals()?;
-    zygote::name_process(c"shukuzo-serve")?;
-    zygote::close_inherited()?;
-    let mut bootstrap = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
-    stdio::dup2_stdin(File::open("/dev/null")?)?;
+    let mut bootstrap = zygote::enter_child(c"shukuzo-serve")?;
 
     let mut header_bytes = [0_u8; HEADER_BYTES];
     bootstrap.read_exact(&mut header_bytes)?;
@@ -395,7 +375,8 @@ pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
         None
     };
 
-    isolate_and_arm(header.parent, grants)?;
+    let _ = zygote::install_isolation(grants)?;
+    zygote::harden_child(header.parent)?;
     let form_receiver: FormReceiver = Arc::new(|_code_hash, file| {
         // SAFETY: `Ready` is only constructed inside `serve::run` for a serving child whose
         // boundary sockets connect exclusively to the trusted node process, and the node sends
@@ -471,13 +452,6 @@ async fn read_ready(startup: &mut Readiness) -> io::Result<Option<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
-    match stop.wait_for(|stopped| *stopped).await {
-        Ok(_) | Err(_) => {}
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn monotonic_now() -> std::time::Instant {
     #[expect(
         clippy::disallowed_methods,
@@ -510,7 +484,7 @@ async fn handle_grant_message(
         shukuzo_allocator::OP_UP => {
             let granted = tokio::select! {
                 biased;
-                () = wait_stopped(stop) => {
+                () = pool::wait_stop_signal(stop) => {
                     stop_child(child).await;
                     return Ok(GrantStep::Done(DriveOutcome::Stopped));
                 }
@@ -555,7 +529,7 @@ fn finish_exit(status: ExitStatus, startup: &Readiness) -> io::Result<DriveOutco
 async fn handle_ready_event<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<Output = ()>>(
     spawned: &mut Spawned,
     generation: u64,
-    generations: Option<&watch::Sender<Option<Generation>>>,
+    generations: &watch::Sender<Option<Generation>>,
     attach: &mut F,
     event: io::Result<Option<u8>>,
 ) -> io::Result<Option<Fut>> {
@@ -574,10 +548,8 @@ async fn handle_ready_event<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Futu
                     return Err(error);
                 }
             };
-            if let Some(sender) = generations {
-                let _ =
-                    sender.send_replace(Some(Generation { number: generation, pid: spawned.pid }));
-            }
+            let _ =
+                generations.send_replace(Some(Generation { number: generation, pid: spawned.pid }));
             Ok(Some(join))
         }
         Ok(None) => {
@@ -603,7 +575,7 @@ impl Spawned {
         last_refused: &mut Option<usize>,
         stop: &mut watch::Receiver<bool>,
         generation: u64,
-        generations: Option<&watch::Sender<Option<Generation>>>,
+        generations: &watch::Sender<Option<Generation>>,
         attach: &mut F,
     ) -> (io::Result<DriveOutcome>, Option<Fut>) {
         let mut grant_buf = [0_u8; shukuzo_allocator::MESSAGE_BYTES];
@@ -618,7 +590,7 @@ impl Spawned {
             let waiting_ready = matches!(self.startup, Readiness::Waiting(_));
             tokio::select! {
                 biased;
-                () = wait_stopped(stop) => {
+                () = pool::wait_stop_signal(stop) => {
                     stop_child(&mut self.child).await;
                     return (Ok(DriveOutcome::Stopped), active_join);
                 }
@@ -769,16 +741,14 @@ async fn spawn_generation(
     grants_node.set_nonblocking(true)?;
     let grants = tokio::net::UnixStream::from_std(grants_node)?;
 
-    let mut command = Command::new("/proc/self/exe");
-    let _ = command
-        .kill_on_drop(true)
-        .env(zygote::QUERY, format!("{}", pool.query_bytes()))
-        .env(zygote::STACK, format!("{}", pool.stack_bytes()))
-        .env(zygote::BUDGET, format!("{}", pool.budget_bytes()))
-        .env("MALLOC_CONF", pool::MALLOC_CONF);
-    let mut child =
-        command.env(SOCKET, "0").stdin(Stdio::from(OwnedFd::from(bootstrap_child))).spawn()?;
-    drop(command);
+    let mut child = pool::spawn_child(
+        Path::new("/proc/self/exe"),
+        pool.query_bytes(),
+        pool.stack_bytes(),
+        pool.budget_bytes(),
+        SOCKET,
+        bootstrap_child,
+    )?;
     let Some(pid) = child.id() else {
         stop_child(&mut child).await;
         return Err(Error::from(ErrorKind::UnexpectedEof));
@@ -821,12 +791,12 @@ async fn run_generation<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Future<O
     config: &Config,
     stop: &mut watch::Receiver<bool>,
     generation: u64,
-    generations: Option<&watch::Sender<Option<Generation>>>,
+    generations: &watch::Sender<Option<Generation>>,
     attach: &mut F,
 ) -> Option<GenerationEnd> {
     let hold = tokio::select! {
         biased;
-        () = wait_stopped(stop) => return None,
+        () = pool::wait_stop_signal(stop) => return None,
         reserved = pool.reserve_initial() => match reserved {
             Ok(hold) => hold,
             Err(error) => {
@@ -892,7 +862,7 @@ pub async fn supervise<
     shared_page: Option<Arc<SharedPageWriter>>,
     config: Config,
     mut stop: watch::Receiver<bool>,
-    generations: Option<watch::Sender<Option<Generation>>>,
+    generations: watch::Sender<Option<Generation>>,
     mut attach: F,
     output: &mut W,
 ) -> io::Result<()> {
@@ -922,7 +892,7 @@ pub async fn supervise<
             &config,
             &mut stop,
             generation,
-            generations.as_ref(),
+            &generations,
             &mut attach,
         )
         .await
@@ -960,7 +930,7 @@ pub async fn supervise<
         .unwrap_or(());
         tokio::select! {
             biased;
-            () = wait_stopped(&mut stop) => return Ok(()),
+            () = pool::wait_stop_signal(&mut stop) => return Ok(()),
             () = tokio::time::sleep(backoff) => {}
         }
         backoff = pool::next_backoff(backoff);
