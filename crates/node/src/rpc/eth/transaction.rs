@@ -38,7 +38,7 @@ pub(crate) async fn by_number(
 ) -> Result<Option<Value>, RpcError> {
     let target = *selector;
     let (block_hash, complete) = calls
-        .read(move |calls| {
+        .read(extensions, move |calls| {
             let at = block::hash(&calls, &target)?;
             Ok((at, block::included(&calls, &at)?))
         })
@@ -54,7 +54,7 @@ pub(crate) async fn by_hash(
 ) -> Result<Option<Value>, RpcError> {
     let tx_hash = *hash;
     let found = calls
-        .read(move |calls| {
+        .read(extensions, move |calls| {
             let Some((native, index)) = occurrence(&calls, &tx_hash)? else { return Ok(None) };
             let included = block::included(&calls, &native)?;
             Ok(Some((native, index, included)))
@@ -83,7 +83,7 @@ pub(crate) async fn at(
         Some(price) => price,
         None => crate::rpc::eth::fee::at(calls, extensions, block_hash).await?.charged(transaction),
     };
-    let statuses = calls.read(move |calls| stored::statuses(&calls, &target)).await?;
+    let statuses = calls.read(extensions, move |calls| stored::statuses(&calls, &target)).await?;
     let status = statuses
         .get(index)
         .ok_or(EthError::Internal("Ethereum transaction status is unavailable"))?;

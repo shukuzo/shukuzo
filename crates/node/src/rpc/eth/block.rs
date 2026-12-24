@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use ethereum::{BlockV3, EnvelopedEncodable as _};
 use jsonrpsee::Extensions;
 use rlp::Encodable;
@@ -11,7 +9,6 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H256, U256};
 
 use crate::boundary::wire::EthLookupRequest;
-use crate::rpc::concurrency::{Connection, Subscription};
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, stored};
 use crate::rpc::{RpcError, RuntimeCalls};
@@ -177,14 +174,9 @@ pub(crate) async fn ethereum_hash(
     extensions: &Extensions,
     native: &H256,
 ) -> Result<H256, RpcError> {
-    let permits = match extensions.get::<Arc<Subscription>>() {
-        Some(subscription) => subscription.admit().await,
-        None => Connection::of(extensions).acquire().await,
-    };
     let target = *native;
     calls
-        .read(move |calls| {
-            let _guard = permits;
+        .read(extensions, move |calls| {
             let Some(header) = calls.client.header(target).map_err(|source| EthError::Read {
                 message: "Fetch native header failed",
                 source: Box::new(source),
@@ -211,7 +203,7 @@ pub(crate) async fn header(
 ) -> Result<Value, RpcError> {
     let calls = calls.clone();
     let target = *native;
-    crate::rpc::concurrency::subscription_read(extensions, move || {
+    crate::rpc::concurrency::read(extensions, move || {
         let header = header_at(&calls, &target)?
             .ok_or(EthError::Internal("Ethereum block is unavailable"))?;
         let encoded = rlp::encode(&header);

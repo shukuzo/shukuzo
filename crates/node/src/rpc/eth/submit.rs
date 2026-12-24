@@ -83,8 +83,9 @@ async fn transactions(
     ext: &Extensions,
 ) -> Result<Vec<TransactionV3>, RpcError> {
     let pool = Arc::clone(pool);
-    let Some(inventory) =
-        calls.read(move |_calls| pool.inventory().map_err(crate::rpc::eth::runtime::error)).await?
+    let Some(inventory) = calls
+        .read(ext, move |_calls| pool.inventory().map_err(crate::rpc::eth::runtime::error))
+        .await?
     else {
         return Ok(Vec::new());
     };
@@ -103,7 +104,8 @@ pub(crate) async fn filtered(
     let method = "EthereumRuntimeRPCApi_extrinsic_filter";
     let message = "Runtime call failed";
     let target = *at;
-    let version = calls.read(move |calls| crate::rpc::eth::stored::api(&calls, &target)).await?;
+    let version =
+        calls.read(extensions, move |calls| crate::rpc::eth::stored::api(&calls, &target)).await?;
     match Abi::try_from(version)? {
         Abi::Legacy => {
             let legacy: Vec<LegacyTransaction> =
@@ -129,7 +131,9 @@ async fn convert(
 ) -> Result<OpaqueExtrinsic, RpcError> {
     let target = *at;
     let version = calls
-        .read(move |calls| crate::rpc::eth::stored::api_version(&calls, &target, CONVERT, message))
+        .read(ext, move |calls| {
+            crate::rpc::eth::stored::api_version(&calls, &target, CONVERT, message)
+        })
         .await?;
     let arguments = match version {
         Some(2) => Encode::encode(&transaction),

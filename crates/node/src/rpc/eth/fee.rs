@@ -68,7 +68,7 @@ pub(crate) async fn at(
 ) -> Result<Prices, RpcError> {
     let target = *native;
     let header = calls
-        .read(move |calls| {
+        .read(ext, move |calls| {
             let Some(header) = calls.client.header(target).map_err(error)? else {
                 return Err(RpcError::from(EthError::MissingHeader));
             };
@@ -86,7 +86,7 @@ pub(crate) async fn producing(
 ) -> Result<Prices, RpcError> {
     let parent = if header.number == 0 { header.hash() } else { header.parent_hash };
     let spec_version = calls
-        .read(move |calls| {
+        .read(ext, move |calls| {
             let version = calls
                 .client
                 .executor()

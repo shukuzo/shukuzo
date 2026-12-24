@@ -37,7 +37,7 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
             })
         })?;
         let selector = BlockNumberOrHash::Hash { hash: request.hash, canonical: true };
-        let found = calls.read(move |calls| block::selected(&calls, &selector)).await?;
+        let found = calls.read(&ext, move |calls| block::selected(&calls, &selector)).await?;
         let Some((native, included)) = found else { return Ok(None) };
         format::included(&calls, &ext, &native, included, request.full).await
     })?;
@@ -50,7 +50,7 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
         }
         let selector = request.number_or_hash;
         let Some(native) =
-            calls.read(move |calls| block::known(block::optional(&calls, &selector))).await?
+            calls.read(&ext, move |calls| block::known(block::optional(&calls, &selector))).await?
         else {
             return Ok(None);
         };
@@ -63,7 +63,7 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
             })?;
             let hash = request.hash;
             let Some((native, index)) = calls
-                .read(move |calls| crate::rpc::eth::transaction::occurrence(&calls, &hash))
+                .read(&ext, move |calls| crate::rpc::eth::transaction::occurrence(&calls, &hash))
                 .await?
             else {
                 return Ok::<_, RpcError>(None);
@@ -92,7 +92,8 @@ pub(crate) fn by_number(
                 return format::speculative(&context, &ext, request.full).await;
             }
             let selector = request.number_or_hash;
-            let found = context.calls.read(move |calls| block::selected(&calls, &selector)).await?;
+            let found =
+                context.calls.read(&ext, move |calls| block::selected(&calls, &selector)).await?;
             let Some((native, included)) = found else { return Ok(None) };
             format::included(&context.calls, &ext, &native, included, request.full).await
         })?;

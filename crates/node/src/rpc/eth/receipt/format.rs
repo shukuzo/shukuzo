@@ -37,7 +37,7 @@ pub(crate) async fn at(
     only: Option<(usize, &H256)>,
 ) -> Result<Option<Vec<Value>>, RpcError> {
     let native_hash = *native;
-    let loaded = calls.read(move |calls| load_receipts(&calls, &native_hash)).await?;
+    let loaded = calls.read(extensions, move |calls| load_receipts(&calls, &native_hash)).await?;
     let Some(LoadedReceipts { block, receipts, statuses }) = loaded else { return Ok(None) };
     if let Some((index, hash)) = only
         && statuses.get(index).is_none_or(|status| status.hash != *hash)

@@ -1153,16 +1153,18 @@ fn checkpoint_error<E: core::fmt::Display>(error: E) -> RpcError {
 }
 
 impl RuntimeCalls {
-    /// Offloads a blocking boundary read onto Tokio's blocking pool so async workers never block.
+    /// Offloads an admitted blocking boundary read onto Tokio's blocking pool so async workers
+    /// never block.
     pub(crate) async fn read<
         T: Send + 'static,
         F: FnOnce(Self) -> Result<T, RpcError> + Send + 'static,
     >(
         &self,
+        ext: &Extensions,
         work: F,
     ) -> Result<T, RpcError> {
         let calls = self.clone();
-        crate::blocking::run(move || work(calls)).await.map_err(RpcError::Task)?
+        concurrency::read(ext, move || work(calls)).await
     }
 
     /// Like [`RuntimeCalls::read`], for work that executes the runtime.

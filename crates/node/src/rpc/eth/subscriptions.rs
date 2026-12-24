@@ -880,7 +880,7 @@ impl Subscriptions {
         }
         let bounds_calls = self.calls.clone();
         let filter_bounds = Arc::clone(log_filter);
-        concurrency::subscription_read(ext, move || {
+        concurrency::read(ext, move || {
             let info = bounds_calls.client.info();
             let first = if let Some(from) = filter_bounds.lower_bound() {
                 logs::bound(&bounds_calls, &info, Some(from))?.0

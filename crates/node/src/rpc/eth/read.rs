@@ -149,7 +149,7 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
                 })
             })?;
             let found = calls
-                .read(move |calls| {
+                .read(&ext, move |calls| {
                     let Some(native) = block::by_hash(&calls, &named.hash)? else {
                         return Ok(None);
                     };
@@ -360,7 +360,7 @@ async fn query<R: DecodeAll>(
 ) -> Result<R, RpcError> {
     let selector = selector.copied();
     let found = calls
-        .read(move |calls| {
+        .read(extensions, move |calls| {
             block::resolve(&calls, selector.as_ref(), |source| {
                 RpcError::from(EthError::Read {
                     message: "Fetch block hash failed",

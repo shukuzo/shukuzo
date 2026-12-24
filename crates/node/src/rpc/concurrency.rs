@@ -221,22 +221,27 @@ pub(crate) async fn admit_runtime(
     }
 }
 
-/// Admits and offloads the blocking boundary reads a subscription performs between waiting for
-/// events and executing a separately admitted runtime call.
-pub(crate) async fn subscription_read<
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, RpcError> + Send + 'static,
->(
+/// Admits and offloads a blocking boundary read onto Tokio's blocking pool for an active
+/// subscription or a pool-exempt RPC call.
+pub(crate) async fn read<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> + Send + 'static>(
     extensions: &Extensions,
-    read: F,
+    work: F,
 ) -> Result<T, RpcError> {
-    let _guard = match extensions.get::<Arc<Subscription>>() {
-        Some(subscription) => Some(subscription.admit().await),
-        None => None,
+    let permit = if let Some(subscription) = extensions.get::<Arc<Subscription>>() {
+        Some(subscription.admit().await)
+    } else if extensions.get::<Permits>().is_none()
+        && let Some(connection) = extensions.get::<Connection>()
+    {
+        Some(connection.acquire().await)
+    } else {
+        None
     };
-    crate::blocking::run(read)
-        .await
-        .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))))?
+    crate::blocking::run(move || {
+        let _permit_guard = permit;
+        work()
+    })
+    .await
+    .map_err(RpcError::Task)?
 }
 
 #[cfg(test)]
@@ -650,5 +655,40 @@ mod tests {
         drop((third, fourth));
         assert_eq!(runtime.available_permits(), 2);
         assert_eq!(pool.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn read_admits_pool_exempt_connection_without_double_acquiring_held_permits() {
+        let pool = Arc::new(Semaphore::new(1));
+        let connection = Connection::new(Arc::clone(&pool), 1);
+
+        // Pool-exempt call: `Connection` without `Permits` must wait for the serving pool.
+        let mut exempt = jsonrpsee::Extensions::new();
+        let _ = exempt.insert(connection.clone());
+        let held = Arc::clone(&pool).acquire_owned().await.unwrap();
+        let mut waiting = Box::pin(concurrency::read(&exempt, || Ok(7_u8)));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(held);
+        assert_eq!(
+            shukuzo_test_utils::wait::completed("admitted blocking read", waiting).await.unwrap(),
+            7
+        );
+        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(connection.calls.available_permits(), 1);
+
+        // Non-exempt call: existing `Permits` must not acquire a second slot or pool permit.
+        let permits = connection.acquire().await;
+        let mut admitted = jsonrpsee::Extensions::new();
+        let _ = admitted.insert(connection);
+        let _ = admitted.insert(permits);
+        assert_eq!(
+            shukuzo_test_utils::wait::completed(
+                "already-admitted blocking read",
+                concurrency::read(&admitted, || Ok(9_u8)),
+            )
+            .await
+            .unwrap(),
+            9
+        );
     }
 }

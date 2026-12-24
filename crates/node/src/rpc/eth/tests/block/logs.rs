@@ -918,6 +918,46 @@ async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_sub
         tokio::time::timeout(Duration::from_millis(30), subs[0].next::<Value>()).await.unwrap_err();
 }
 
+#[tokio::test]
+async fn pool_exempt_reads_wait_for_serving_pool_permits() {
+    let mut node = tests::native(false);
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let filters = crate::rpc::eth::filters::module(
+        node.calls(),
+        Arc::clone(&node.remote.pool),
+        Arc::new(tasks.spawn_handle()),
+        crate::rpc::eth::filters::Owner {
+            maximum: 4,
+            budget: crate::rpc::server::input().unwrap(),
+        },
+        crate::rpc::tests::clock,
+        [7, 19],
+    )
+    .unwrap();
+    crate::rpc::replace(&mut node.module, filters).unwrap();
+    let _ = tests::read::import_storage(&node, tests::block::code(10, None));
+
+    // `eth_getBlockReceipts` on a block with no Ethereum block runs only `RuntimeCalls::read`.
+    let held = node.pool.try_acquire().unwrap();
+    let mut receipts_call =
+        Box::pin(tests::result(&node.module, "eth_getBlockReceipts", json!(["latest"])));
+    let _ = tokio::time::timeout(Duration::from_millis(50), &mut receipts_call).await.unwrap_err();
+    drop(held);
+    assert_eq!(receipts_call.await, Value::Null);
+    assert_eq!(node.pool.available_permits(), 1);
+
+    // `eth_getFilterChanges` on a log filter runs both `RuntimeCalls::read` and `concurrency::read`.
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let id = tests::result(&node.module, "eth_newFilter", json!([{}])).await;
+    let held = node.pool.try_acquire().unwrap();
+    let mut filter_call =
+        Box::pin(tests::result(&node.module, "eth_getFilterChanges", json!([id])));
+    let _ = tokio::time::timeout(Duration::from_millis(50), &mut filter_call).await.unwrap_err();
+    drop(held);
+    assert_eq!(filter_call.await.as_array().unwrap().len(), 4);
+    assert_eq!(node.pool.available_permits(), 1);
+}
+
 async fn next_json(label: &str, sub: &mut jsonrpsee::Subscription) -> Value {
     shukuzo_test_utils::wait::completed(label, sub.next::<Value>()).await.unwrap().unwrap().0
 }

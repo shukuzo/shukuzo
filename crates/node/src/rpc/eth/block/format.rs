@@ -43,7 +43,7 @@ pub(crate) async fn included(
     let mut answer = fields(&block, &block_hash);
     let prices = fee::at(calls, extensions, native).await?;
     let statuses = if matches!(detail, Transactions::Full) && !block.transactions.is_empty() {
-        Some(calls.read(move |calls| stored::statuses(&calls, &native_hash)).await?)
+        Some(calls.read(extensions, move |calls| stored::statuses(&calls, &native_hash)).await?)
     } else {
         None
     };

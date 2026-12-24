@@ -199,7 +199,7 @@ async fn changes(
             let last_head = *previous;
             let floor = if last_head.is_none() { *created } else { 0 };
             let route = calls
-                .read(move |calls| {
+                .read(ext, move |calls| {
                     route::to(&calls, last_head.as_ref(), &best, floor, maximum, clock)
                 })
                 .await?;
@@ -305,7 +305,7 @@ async fn log_changes(
     let last_head = *previous;
     let filter_for_route = Arc::clone(filter);
     let (upper, exact, route) = calls
-        .read(move |calls| {
+        .read(ext, move |calls| {
             let tip = calls.client.info();
             let floor = match filter_for_route.lower_bound() {
                 None | Some(BlockNumberOrHash::Earliest) => 0,

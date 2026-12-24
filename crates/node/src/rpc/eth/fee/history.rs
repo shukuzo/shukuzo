@@ -166,7 +166,7 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
         }
         let newest = request.newest_block;
         let native = calls
-            .read(move |calls| {
+            .read(&ext, move |calls| {
                 let Some(native) = crate::rpc::eth::block::optional(&calls, &newest)? else {
                     return Err(RpcError::from(EthError::MissingHeader));
                 };
@@ -183,18 +183,19 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
 
 async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Result<U256, RpcError> {
     let target = *native;
-    let (_, count) = calls.read(move |calls| interval(&calls, &target, PRIORITY_BLOCKS)).await?;
+    let (_, count) =
+        calls.read(ext, move |calls| interval(&calls, &target, PRIORITY_BLOCKS)).await?;
     let mut at = *native;
     let mut minimum = U256::MAX;
     for _ in 0..count {
         let block_hash = at;
-        let header = calls.read(move |calls| header(&calls, &block_hash)).await?;
+        let header = calls.read(ext, move |calls| header(&calls, &block_hash)).await?;
         let prices = fee::producing(calls, ext, &header).await?;
         if !prices.charges_tip {
             return Ok(U256::zero());
         }
         let rewards = calls
-            .read(move |calls| {
+            .read(ext, move |calls| {
                 let block = current_block(&calls, &block_hash)?;
                 weights(&calls, &block_hash, &block, &prices)
             })
@@ -238,7 +239,7 @@ async fn history(
     points: Option<Vec<f64>>,
 ) -> Result<History, RpcError> {
     let target = *native;
-    let (first, count) = calls.read(move |calls| interval(&calls, &target, count)).await?;
+    let (first, count) = calls.read(ext, move |calls| interval(&calls, &target, count)).await?;
     let count = usize::try_from(count).expect("the bounded history count fits usize");
     let maximum = crate::rpc::eth::logs::limit(ext).maximum();
     let percentiles = points.as_ref().map(Vec::len).unwrap_or(0);
@@ -256,12 +257,12 @@ async fn history(
     let mut at = *native;
     for index in (0..count).rev() {
         let block_hash = at;
-        let header = calls.read(move |calls| header(&calls, &block_hash)).await?;
+        let header = calls.read(ext, move |calls| header(&calls, &block_hash)).await?;
         let prices = fee::producing(calls, ext, &header).await?;
         let want_weights = reward.is_some() && prices.charges_tip;
         let base_fee = prices.base;
         let (used, limit, block_weights) = calls
-            .read(move |calls| {
+            .read(ext, move |calls| {
                 let block =
                     if want_weights { Some(current_block(&calls, &block_hash)?) } else { None };
                 let (used, limit) = match &block {

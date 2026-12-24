@@ -144,14 +144,14 @@ impl Simulation {
         selector: Option<&BlockNumberOrHash>,
         action: F,
     ) -> Result<T, RpcError> {
-        let connection = Connection::of(ext);
-        let slot = connection.slot().await;
         let is_pending = matches!(selector, Some(BlockNumberOrHash::Pending));
         let hash = if is_pending {
             self.calls.client.info().best_hash
         } else {
-            self.resolve_block_hash(selector).await?
+            self.resolve_block_hash(ext, selector).await?
         };
+        let connection = Connection::of(ext);
+        let slot = connection.slot().await;
         let (ready, key) = if is_pending {
             let Some(ready) =
                 self.pool.ready_for_block(&hash, None).await.map_err(runtime::error)?
@@ -202,11 +202,12 @@ impl Simulation {
 
     async fn resolve_block_hash(
         &self,
+        ext: &Extensions,
         selector: Option<&BlockNumberOrHash>,
     ) -> Result<sp_core::H256, RpcError> {
         let selector = selector.copied();
         self.calls
-            .read(move |calls| {
+            .read(ext, move |calls| {
                 Ok(crate::rpc::eth::block::resolve(&calls, selector.as_ref(), runtime::error)?
                     .ok_or(crate::rpc::eth::EthError::MissingHeader)?)
             })

@@ -200,7 +200,7 @@ impl Output {
         let subscription = extensions.get::<Arc<Subscription>>().cloned();
         let placeholder = Self::started(self.clock);
         let mut output = core::mem::replace(self, placeholder);
-        let (updated, parent) = crate::rpc::concurrency::subscription_read(extensions, move || {
+        let (updated, parent) = crate::rpc::concurrency::read(extensions, move || {
             let parent = output.block(
                 &calls,
                 response,
