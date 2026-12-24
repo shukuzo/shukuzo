@@ -1286,16 +1286,20 @@ pub(crate) fn paused<T>(store: &Arc<Store>, during: impl FnOnce() -> T) -> (Opti
     (pruner.join().unwrap().unwrap(), during)
 }
 
+fn storage_of_a() -> file::Storage {
+    file::Storage::Changes(Entry::Main(Entry::of(b"a").into_owned()))
+}
+
 fn changes_of_a() -> Kind {
-    Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"a").into_owned())))
+    Kind::Storage(storage_of_a())
 }
 
 /// A cursor over `blocks` of the changes of `a`, leased at its first block.
 fn cursor(store: &Store, blocks: RangeInclusive<u32>) -> crate::import::cursor::Rows {
     crate::import::cursor::Rows::try_new(
-        Arc::clone(store.core()),
+        store.core().published.load_full(),
         &store.chain().genesis_hash(),
-        changes_of_a(),
+        storage_of_a(),
         blocks.clone(),
         crate::store::Hold::Work(store.core().lease(*blocks.start())),
     )
@@ -1350,27 +1354,38 @@ where
 fn a_client_cursor_the_window_passed_between_calls_refuses() {
     let directory = tempfile::tempdir().unwrap();
     let store = forgetting(directory.path());
-    let mut rows = crate::import::cursor::Rows::try_new(
-        Arc::clone(store.core()),
-        &store.chain().genesis_hash(),
-        changes_of_a(),
-        4000..=4095,
-        client(&store, 4000),
-    )
-    .unwrap();
+    let open = || {
+        crate::import::cursor::Rows::try_new(
+            store.core().published.load_full(),
+            &store.chain().genesis_hash(),
+            storage_of_a(),
+            4000..=4095,
+            client(&store, 4000),
+        )
+        .unwrap()
+    };
+    let mut rows = open();
+    assert!(
+        rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+            .is_some(),
+        "the publication holds its rows"
+    );
+    let position = rows.into_position();
+    removed_below(&store, 8096);
+    let mut rows = open();
+    rows.resume(position).unwrap();
     let mut read =
         || rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None);
-    assert!(read().unwrap().is_some(), "the publication holds its rows");
-    removed_below(&store, 8096);
     refused_before_first_kept(read().unwrap_err(), 4000);
     refused_before_first_kept(read().unwrap_err(), 4000);
     let directory = tempfile::tempdir().unwrap();
     let store = forgetting(directory.path());
     assert_eq!(store.prune().unwrap(), Some(8096));
     let mut rows = crate::import::cursor::Rows::try_new(
-        Arc::clone(store.core()),
+        store.core().published.load_full(),
         &store.chain().genesis_hash(),
-        changes_of_a(),
+        storage_of_a(),
         4000..=8100,
         client(&store, 4000),
     )
@@ -1383,9 +1398,9 @@ fn a_client_cursor_the_window_passed_between_calls_refuses() {
     );
     let snapshot = |point: u32| {
         crate::import::cursor::Rows::try_new(
-            Arc::clone(store.core()),
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()))),
+            file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned())),
             point..=point,
             crate::store::Hold::Read(store.core().lease(point)),
         )
@@ -1506,9 +1521,9 @@ fn rows_from(store: &Store, block: u32) -> Result<Vec<Read>, StoreError> {
 fn client_rows(store: &Store, blocks: RangeInclusive<u32>) -> Result<Vec<Read>, StoreError> {
     cursor_rows(
         crate::import::cursor::Rows::try_new(
-            Arc::clone(store.core()),
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            changes_of_a(),
+            storage_of_a(),
             blocks.clone(),
             client(store, *blocks.start()),
         )
@@ -1601,9 +1616,9 @@ fn a_client_cursor_inside_the_window_reads_through_a_pass() {
     let _ = file(&store, &changes_of_a(), 8000..=8150);
     let rows = || {
         crate::import::cursor::Rows::try_new(
-            Arc::clone(store.core()),
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            changes_of_a(),
+            storage_of_a(),
             8096..=8150,
             client(&store, 8096),
         )

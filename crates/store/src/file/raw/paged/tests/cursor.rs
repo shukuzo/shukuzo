@@ -506,28 +506,17 @@ fn reverse_single_block_reads_decode_each_page_once() {
     let pages = descriptor.counts.pages;
     assert!(pages > 1);
     let expected: Vec<Row> = source.iter().rev().cloned().collect();
-    let reversed = || block_ordered(&file, &descriptor, None, Direction::Reverse);
-    for handed in [false, true] {
-        let mut rows = reversed();
-        let mut found = Vec::new();
-        let mut decodes = 0;
-        let mut reads = 0;
-        while let Some(next) = rows.next_bytes(&|| false).unwrap() {
-            let required = rows.block_scan_bytes().unwrap() + next;
-            found.extend(rows.read(required + 256).unwrap().unwrap());
-            reads += 1;
-            if handed {
-                decodes += rows.reads().unit_decodes;
-                let (scan, _) = rows.take_block_scan().unwrap();
-                rows = reversed();
-                rows.restore_block_scan(scan);
-            }
-        }
-        decodes += rows.reads().unit_decodes;
-        assert_eq!(found, expected, "handed scans: {handed}");
-        assert!(reads > 1);
-        assert_eq!(decodes, pages, "handed scans: {handed}");
+    let mut rows = block_ordered(&file, &descriptor, None, Direction::Reverse);
+    let mut found = Vec::new();
+    let mut reads = 0;
+    while let Some(next) = rows.next_bytes(&|| false).unwrap() {
+        let required = rows.block_scan_bytes().unwrap() + next;
+        found.extend(rows.read(required + 256).unwrap().unwrap());
+        reads += 1;
     }
+    assert_eq!(found, expected);
+    assert!(reads > 1);
+    assert_eq!(rows.reads().unit_decodes, pages);
 }
 
 /// A block-order read resumed after each row it delivered, by a new cursor seeking after that

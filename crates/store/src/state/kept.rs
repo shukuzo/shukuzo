@@ -2112,9 +2112,9 @@ pub(crate) mod tests {
             panic!("borrowed live values and generation cursors need no payload workspace")
         });
         let mut rows = crate::import::cursor::Rows::try_new(
-            Arc::clone(store.core()),
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"changed").into_owned()))),
+            file::Storage::Changes(Entry::Main(Entry::of(b"changed").into_owned())),
             1..=1,
             crate::store::Hold::Work(store.core().lease(*(1..=1).start())),
         )
@@ -2365,9 +2365,9 @@ pub(crate) mod tests {
             .map(|(number, kept)| next(&store, *number, kept, Bound::Unbounded))
             .collect();
         let mut changes = crate::import::cursor::Rows::try_new(
-            Arc::clone(store.core()),
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"raw").into_owned()))),
+            file::Storage::Changes(Entry::Main(Entry::of(b"raw").into_owned())),
             4092..=4095,
             crate::store::Hold::Work(store.core().lease(*(4092..=4095).start())),
         )

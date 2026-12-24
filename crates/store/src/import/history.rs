@@ -393,20 +393,19 @@ impl History {
         kind: &Kind,
         blocks: RangeInclusive<u32>,
     ) -> Result<cursor::Rows, StoreError> {
-        let Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) = kind else {
+        let Kind::Storage(storage) = kind else {
             availability::requested(&blocks, &self.head)?;
             return Err(StoreError::InvalidSource);
         };
+        let (Storage::Changes(entry) | Storage::Snapshot(entry)) = storage;
         self.kept_at(entry, &blocks, self.budget.as_ref())?;
-        let mut rows = cursor::Rows::try_new(
-            Arc::clone(&self.core),
+        cursor::Rows::try_new(
+            Arc::clone(&self.sources),
             &self.core.chain.genesis_hash(),
-            kind.clone(),
+            storage.clone(),
             blocks.clone(),
             self.body_source.hold(*blocks.start()),
-        )?;
-        rows.capture_through(Arc::clone(&self.sources));
-        Ok(rows)
+        )
     }
 
     /// Refuses missing history and index prerequisites before emitting sources, returning

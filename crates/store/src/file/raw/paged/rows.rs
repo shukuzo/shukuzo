@@ -69,7 +69,7 @@ fn key_at(arena: &[u8], at: u32) -> &[u8] {
 /// Block-order progress: the last delivered or sought (block, key), and the current pass's rows
 /// with how many were delivered. It owns no file or pruning identity.
 #[derive(Default)]
-pub(crate) struct BlockScan {
+struct BlockScan {
     started: bool,
     after: Option<(u32, Vec<u8>)>,
     /// The pass's rows in the order the walk met them.
@@ -927,15 +927,6 @@ impl<'file> BlockRows<'file> {
 
     pub(crate) fn take_scanned(&mut self) -> Option<(u32, Vec<u8>)> {
         self.scanned.take()
-    }
-
-    pub(crate) fn take_block_scan(&mut self) -> Result<(BlockScan, usize), StoreError> {
-        let bytes = self.pass_bytes()?;
-        Ok((mem::take(&mut self.chrono), bytes))
-    }
-
-    pub(crate) fn restore_block_scan(&mut self, scan: BlockScan) {
-        self.chrono = scan;
     }
 
     /// Bytes the next row and its slot take beside its pass, or `None` when cancelled or

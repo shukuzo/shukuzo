@@ -78,23 +78,6 @@ struct FileOpen {
     charge: Charge,
 }
 
-/// The current reader in a fixed capture, or the position of a reader that follows commits.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the moving reader keeps its bounded position inline without allocating again after each page"
-)]
-enum FileProgress {
-    Open(Box<FileCursor<'static>>),
-    Position(Resume),
-}
-
-struct Resume {
-    revision: u64,
-    file: crate::File,
-    scan: crate::file::raw::BlockScan,
-    bytes: usize,
-}
-
 /// Stateless logical position of a [`Rows`] cursor across pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position(CursorMark);
@@ -120,22 +103,19 @@ impl Position {
     }
 }
 
-/// Chronological changes read through a captured or moving publication.
+/// Chronological changes read through a captured publication.
 pub struct Rows {
-    core: Arc<crate::store::Core>,
     chain: sp_core::H256,
-    kind: (Kind, u32),
+    storage: Storage,
     prefix: Option<Vec<u8>>,
     reads: Vec<FileReads>,
-    file: Option<FileProgress>,
+    file: Option<Box<FileCursor<'static>>>,
     blocks: RangeInclusive<u32>,
     first: u32,
     direction: Direction,
     after: Option<(u32, Vec<u8>)>,
     done: bool,
-    /// The one publication every call reads through, when the reader holds its own; otherwise
-    /// each call reads the current one.
-    captured: Option<Arc<crate::store::Committed>>,
+    published: Arc<crate::store::Committed>,
     hold: crate::store::Hold,
 }
 
@@ -161,7 +141,7 @@ pub(crate) enum Source<'published> {
 
 /// What one source did.
 enum Turn {
-    /// It has no more rows, or was replaced.
+    /// It has no more rows.
     Again,
     /// It answered the visit.
     Visited,
@@ -233,24 +213,19 @@ impl Call<'_> {
 
 impl Rows {
     pub(crate) fn try_new(
-        core: Arc<crate::store::Core>,
+        published: Arc<crate::store::Committed>,
         chain: &sp_core::H256,
-        kind: Kind,
+        storage: Storage,
         blocks: RangeInclusive<u32>,
         hold: crate::store::Hold,
     ) -> Result<Self, StoreError> {
-        if matches!(kind, Kind::Chain(crate::file::Chain::Block)) {
-            return Err(StoreError::InvalidSource);
-        }
-        if matches!(kind, Kind::Storage(Storage::Snapshot(_))) && blocks.start() != blocks.end() {
+        if matches!(storage, Storage::Snapshot(_)) && blocks.start() != blocks.end() {
             return Err(StoreError::InvalidRange);
         }
         let first = *blocks.start();
-        let from = if matches!(kind, Kind::Storage(Storage::Snapshot(_))) { first } else { 0 };
         Ok(Self {
-            core,
             chain: *chain,
-            kind: (kind, from),
+            storage,
             prefix: None,
             reads: Vec::new(),
             file: None,
@@ -259,26 +234,14 @@ impl Rows {
             direction: Direction::Forward,
             after: None,
             done: false,
-            captured: None,
+            published,
             hold,
         })
-    }
-
-    /// Per file read: the bytes, payloads, metadata and cache hits read so far.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn reads(&self) -> core::iter::Copied<core::slice::Iter<'_, FileReads>> {
-        self.counters().iter().copied()
     }
 
     /// The counters in file order, borrowed for the duration of a delivery.
     pub fn counters(&self) -> &[FileReads] {
         &self.reads
-    }
-
-    /// Uses the owned source version, including its lineage after it drains.
-    pub(crate) fn capture_through(&mut self, published: Arc<crate::store::Committed>) {
-        self.captured = Some(published);
-        self.file = None;
     }
 
     /// Selects block direction before the first read. Rows within one block have no public order.
@@ -350,6 +313,7 @@ impl Rows {
     /// Copies one delivery into owned rows, for a reader that keeps them past the delivery. As
     /// [`Rows::visit`], with `output` reserving the copies beside what the cursor holds. None past
     /// the last row.
+    #[cfg(any(test, feature = "testing"))]
     pub fn read_with(
         &mut self,
         workspace: &mut Charge,
@@ -368,15 +332,7 @@ impl Rows {
         active: Option<&dyn Fn() -> bool>,
         rows: NonZeroUsize,
     ) -> Result<Option<usize>, StoreError> {
-        if self.captured.is_none()
-            || !matches!(
-                self.kind.0,
-                Kind::Storage(
-                    Storage::Changes(Entry::Main(_) | Entry::Child(_))
-                        | Storage::Snapshot(Entry::Main(_) | Entry::Child(_))
-                )
-            )
-        {
+        if !matches!(self.entry(), Entry::Main(_) | Entry::Child(_)) {
             return Err(StoreError::InvalidCursor);
         }
         let mut count = 0;
@@ -403,7 +359,7 @@ impl Rows {
     }
 
     fn row_direction(&self) -> Direction {
-        if matches!(self.kind.0, Kind::Storage(Storage::Snapshot(_))) {
+        if matches!(self.storage, Storage::Snapshot(_)) {
             Direction::Forward
         } else {
             self.direction
@@ -413,8 +369,7 @@ impl Rows {
     fn retained(&self) -> usize {
         self.reads.capacity() * size_of::<FileReads>()
             + match &self.file {
-                Some(FileProgress::Open(file)) => size_of::<FileCursor<'_>>() + file.pass_bytes,
-                Some(FileProgress::Position(position)) => position.bytes,
+                Some(file) => size_of::<FileCursor<'_>>() + file.pass_bytes,
                 None => 0,
             }
     }
@@ -429,6 +384,7 @@ impl Rows {
     }
 
     /// As [`Rows::read_with`], for a delivery of at most `rows` versions.
+    #[cfg(any(test, feature = "testing"))]
     fn copied(
         &mut self,
         workspace: &mut Charge,
@@ -436,7 +392,7 @@ impl Rows {
         active: Option<&dyn Fn() -> bool>,
         rows: NonZeroUsize,
     ) -> Result<Option<Vec<crate::file::Row>>, StoreError> {
-        let entry = self.entry().cloned();
+        let entry = self.entry().clone();
         #[expect(
             clippy::disallowed_types,
             reason = "the visit's output callback is shared; it records the last reservation the copies grow from"
@@ -457,7 +413,7 @@ impl Rows {
                 for version in versions {
                     let version = version?;
                     let (slots, held_slots) = grown(&copied, 1)?;
-                    let row = crate::file::raw::owned_bytes(&version, entry.as_ref())?;
+                    let row = crate::file::raw::owned_bytes(&version, &entry)?;
                     // reason: the callbacks share only this count; it orders no other memory.
                     let total = held
                         .load(core::sync::atomic::Ordering::Relaxed)
@@ -469,7 +425,7 @@ impl Rows {
                     let Ok(()) = copied.try_reserve_exact(slots - copied.len()) else {
                         return Err(StoreError::OutOfMemory);
                     };
-                    copied.push(crate::file::raw::owned(&version, entry.as_ref(), row)?);
+                    copied.push(crate::file::raw::owned(&version, &entry, row)?);
                     bytes += row;
                 }
                 Ok(())
@@ -519,8 +475,7 @@ impl Rows {
 
     /// Whether the call answered its visit.
     fn drive(&mut self, call: &mut Call<'_>) -> Result<bool, StoreError> {
-        // Bound: a turn answers the visit, passes a source of the range, or finds its generation
-        // drained into the files of a later publication.
+        // Bound: a turn answers the visit or passes a source of the range.
         loop {
             match self.turn(call)? {
                 Turn::Again => {}
@@ -549,17 +504,10 @@ impl Rows {
         let rollback_bytes = call.original_after.as_ref().map_or(0, |(_, key)| key.len());
         call.cursor_bytes = cursor_bytes;
         call.rollback_bytes = rollback_bytes;
-        if self.captured.is_some()
-            && let Some(FileProgress::Open(file)) = self.file.take()
-        {
+        if let Some(file) = self.file.take() {
             return self.read_open(call, file);
         }
-        let core = Arc::clone(&self.core);
-        let _files_guard = if self.captured.is_some() { None } else { Some(core.files.read()) };
-        let published = match &self.captured {
-            Some(published) => Arc::clone(published),
-            None => core.published.load_full(),
-        };
+        let published = Arc::clone(&self.published);
         // reason: a reverse read still needs its range's first block; a forward one, its
         // next. Past this check every file it needs lies in `published`, so no source
         // left is the true end of its range, never a removed file.
@@ -577,11 +525,10 @@ impl Rows {
         }
         match source {
             Source::Generation(generation) => {
-                self.read_generation(call, &generation, blocks, &published)
+                let lineage = Arc::clone(published.lineage(&generation));
+                self.visit_generation(call, lineage.changes(), blocks)
             }
-            Source::File { kind, record } => {
-                self.read_file(call, &kind, record, blocks, published.published.revision)
-            }
+            Source::File { kind, record } => self.read_file(call, &kind, record, blocks),
             Source::Missing => Err(StoreError::MissingHistory { block: self.first }),
             Source::Bodies => self.read_bodies(call, &published, blocks),
         }
@@ -604,60 +551,6 @@ impl Rows {
         Turn::Again
     }
 
-    fn read_generation(
-        &mut self,
-        call: &mut Call<'_>,
-        generation: &Arc<crate::generation::Generation>,
-        blocks: RangeInclusive<u32>,
-        published: &crate::store::Committed,
-    ) -> Result<Turn, StoreError> {
-        let source = if self.captured.is_some() {
-            Arc::clone(published.lineage(generation))
-        } else if let Some(source) = generation.source() {
-            source
-        } else {
-            // A moving reader picks up the drained files on its next turn.
-            return Ok(Turn::Again);
-        };
-        if self.is_merkle() {
-            return self.visit_merkle(call, source.changes(), blocks);
-        }
-        self.visit_generation(call, source.changes(), blocks)
-    }
-
-    /// Visits a generation's next Merkle row.
-    fn visit_merkle(
-        &mut self,
-        call: &mut Call<'_>,
-        changes: &[Arc<crate::changes::Changes>],
-        blocks: RangeInclusive<u32>,
-    ) -> Result<Turn, StoreError> {
-        let after = self
-            .after
-            .as_ref()
-            .map(|(block, key)| crate::generation::Resume { block: *block, key });
-        let held = self.retained() + call.cursor_bytes + call.rollback_bytes;
-        let (output, consumer) = (call.output, &mut call.visit.consumer);
-        let next = crate::generation::lineage_next(
-            changes,
-            None,
-            None,
-            blocks.clone(),
-            after.as_ref(),
-            self.direction,
-            |key, block, value| {
-                output(held.checked_add(key.len()).ok_or(StoreError::SizeOverflow)?)?;
-                let version = crate::file::Version { key, block, value };
-                consumer.receive(&mut core::iter::once(Ok(version)), 1)?;
-                Ok((block, Vec::from(key)))
-            },
-        )?;
-        let Some(resume) = next else { return Ok(self.pass(call, &blocks)) };
-        self.keep_position(call);
-        self.after = Some(resume);
-        Ok(Turn::Visited)
-    }
-
     fn visit_generation(
         &mut self,
         call: &mut Call<'_>,
@@ -668,7 +561,7 @@ impl Rows {
             .after
             .as_ref()
             .map(|(block, key)| crate::generation::Resume { block: *block, key });
-        let entry = self.entry().ok_or(StoreError::InvalidCursor)?;
+        let entry = self.entry();
         let held = self.retained() + call.cursor_bytes + call.rollback_bytes;
         let mut last = after;
         let mut versions: Vec<crate::file::Version<'_>> = Vec::new();
@@ -724,7 +617,7 @@ impl Rows {
     }
 
     fn reserve_reads(&mut self, call: &Call<'_>, file: &crate::File) -> Result<(), StoreError> {
-        if self.reads.iter().any(|row| row.file == *file) {
+        if self.reads.iter().rev().any(|row| row.file == *file) {
             return Ok(());
         }
         let retained = self.retained() + call.rollback_bytes + call.cursor_bytes;
@@ -741,10 +634,9 @@ impl Rows {
         kind: &Kind,
         record: &crate::pin::Kept,
         blocks: RangeInclusive<u32>,
-        revision: u64,
     ) -> Result<Turn, StoreError> {
         let file = record.record().file;
-        let resume = self.file.take();
+        self.file = None;
         self.reserve_reads(call, &file)?;
         let pin = record.held(&self.chain, kind);
         let (region, opening) = pin.region()?;
@@ -752,29 +644,14 @@ impl Rows {
         let prefix_bytes = self.prefix.as_ref().map(Vec::len).unwrap_or(0);
         let workspace = region_bytes.checked_add(prefix_bytes).ok_or(StoreError::SizeOverflow)?;
         let charge = file_workspace(call, workspace)?;
-        let owner = if self.captured.is_some() { size_of::<FileCursor<'_>>() } else { 0 };
-        call.reserve(self.retained() + owner + call.rollback_bytes + call.cursor_bytes)?;
+        call.reserve(
+            self.retained() + size_of::<FileCursor<'_>>() + call.rollback_bytes + call.cursor_bytes,
+        )?;
         let scanned = FilePosition { file, first: self.first, blocks };
         let cursor = FileOpen { scanned, workspace, charge };
-        if self.captured.is_some() {
-            let pages = pin.owned().into_region(&region, opening, region_bytes)?;
-            let cursor = self.open_cursor(pages, cursor)?;
-            return self.read_open(call, Box::new(cursor));
-        }
-        let pages = pin.opened(&region, opening, region_bytes)?;
-        let mut cursor = self.open_cursor(pages, cursor)?;
-        if let Some(FileProgress::Position(resume)) = resume.filter(|resume| {
-            matches!(resume, FileProgress::Position(resume) if resume.revision == revision && resume.file == file)
-        }) {
-            cursor.rows.restore_block_scan(resume.scan);
-        }
-        let result = self.read_page(call, &mut cursor, owner);
-        let resumable = result.is_ok() || !call.chronological_read;
-        if !self.done && !matches!(result, Ok(Turn::Again)) && resumable {
-            let (scan, bytes) = cursor.rows.take_block_scan()?;
-            self.file = Some(FileProgress::Position(Resume { revision, file, scan, bytes }));
-        }
-        result
+        let pages = pin.owned().into_region(&region, opening, region_bytes)?;
+        let cursor = self.open_cursor(pages, cursor)?;
+        self.read_open(call, Box::new(cursor))
     }
 
     fn open_cursor<'file>(
@@ -811,14 +688,13 @@ impl Rows {
         if !crate::import::same(call.admit.budget(), cursor.charge.budget()) {
             cursor.charge = file_workspace(call, cursor.workspace)?;
         }
-        let result = self.read_page(call, &mut cursor, size_of::<FileCursor<'_>>());
+        let result = self.read_page(call, &mut cursor);
         let in_source =
             cursor.position.first == self.first || cursor.position.blocks.contains(&self.first);
-        let counting = matches!(call.visit.consumer, Consumer::Count(_));
-        let retained = !self.done && in_source && !counting;
+        let retained = !self.done && in_source;
         if matches!(result, Ok(Turn::Visited)) && retained {
             cursor.position.first = self.first;
-            self.file = Some(FileProgress::Open(cursor));
+            self.file = Some(cursor);
         }
         result
     }
@@ -826,8 +702,11 @@ impl Rows {
     /// The key of an entry that holds one key, else none.
     fn exact_key(&self) -> Option<&[u8]> {
         match self.entry() {
-            Some(Entry::Main(Key::Short(key))) => Some(key.as_ref()),
-            _ => None,
+            Entry::Main(Key::Short(key)) => Some(key.as_ref()),
+            Entry::Main(Key::Prefix(_) | Key::ChildRoots)
+            | Entry::Child(_)
+            | Entry::Extrinsics
+            | Entry::Index(_) => None,
         }
     }
 
@@ -835,43 +714,42 @@ impl Rows {
         &mut self,
         call: &mut Call<'_>,
         cursor: &mut FileCursor<'_>,
-        owner: usize,
     ) -> Result<Turn, StoreError> {
-        let held = self.retained() + call.rollback_bytes + call.cursor_bytes + owner;
+        let held =
+            self.retained() + call.rollback_bytes + call.cursor_bytes + size_of::<FileCursor<'_>>();
         call.reserve(held + cursor.pass_bytes)?;
-        if let Consumer::Count(count) = &mut call.visit.consumer {
-            let exact = self.exact_key();
-            call.chronological_read = true;
-            let checked = cursor.rows.count_storage(exact, call.active);
-            self.record_file_reads(cursor);
-            **count = checked?;
-            let _ = self.pass(call, &cursor.position.blocks);
-            return Ok(Turn::Visited);
+        let active = call.active;
+        let output = call.output;
+        match &mut call.visit.consumer {
+            Consumer::Count(count) => {
+                call.chronological_read = true;
+                let checked = cursor.rows.count_storage(self.exact_key(), active);
+                self.record_file_reads(cursor);
+                **count = checked?;
+                self.advance_past(call, &cursor.position.blocks);
+                Ok(Turn::Visited)
+            }
+            Consumer::Versions(receive) => {
+                let next = cursor.rows.next_bytes(&|| active.is_some_and(|active| !active()));
+                self.record_file_reads(cursor);
+                crate::import::require_active(active)?;
+                let blocks = &cursor.position.blocks;
+                let Some(next) = next? else { return Ok(self.pass(call, blocks)) };
+                let space = held + cursor.pass_bytes;
+                output(next.checked_add(space).ok_or(StoreError::CountOverflow)?)?;
+                call.chronological_read = true;
+                cursor.rows.visit(call.visit.rows.get(), self.exact_key(), *receive)?;
+                self.record_file_reads(cursor);
+                if cursor.rows.is_exhausted() {
+                    let _ = cursor.rows.take_scanned();
+                    self.advance_past(call, &cursor.position.blocks);
+                } else if let Some((block, key)) = cursor.rows.take_scanned() {
+                    self.keep_position(call);
+                    self.scanned(block, key);
+                }
+                Ok(Turn::Visited)
+            }
         }
-        let next = cursor.rows.next_bytes(&|| call.cancelled());
-        self.record_file_reads(cursor);
-        if call.cancelled() {
-            return Err(StoreError::QueryClosed);
-        }
-        let blocks = &cursor.position.blocks;
-        let Some(next) = next? else { return Ok(self.pass(call, blocks)) };
-        let space = held + cursor.pass_bytes;
-        (call.output)(next.checked_add(space).ok_or(StoreError::CountOverflow)?)?;
-        let exact = self.exact_key();
-        call.chronological_read = true;
-        let Visit { rows, consumer: Consumer::Versions(receive) } = &mut call.visit else {
-            unreachable!("the count consumes its selected region before value delivery")
-        };
-        cursor.rows.visit(rows.get(), exact, *receive)?;
-        self.record_file_reads(cursor);
-        if cursor.rows.is_exhausted() {
-            let _ = cursor.rows.take_scanned();
-            self.advance_past(call, &cursor.position.blocks);
-        } else if let Some((block, key)) = cursor.rows.take_scanned() {
-            self.keep_position(call);
-            self.scanned(block, key);
-        }
-        Ok(Turn::Visited)
     }
 
     fn record_file_reads(&mut self, file: &mut FileCursor<'_>) {
@@ -928,25 +806,27 @@ impl Rows {
             Some((block, _)) => (*block).max(self.first),
             None => self.first,
         };
-        source(&self.kind, &self.blocks, next, self.direction, published)
+        select_source(
+            &self.storage,
+            &self.blocks,
+            next,
+            self.direction,
+            &published.catalogue,
+            &published.generations,
+        )
     }
 
-    fn is_merkle(&self) -> bool {
-        matches!(self.kind.0, Kind::Chain(crate::file::Chain::Merkle))
-    }
-    fn entry(&self) -> Option<&Entry> {
-        match &self.kind.0 {
-            Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) => Some(entry),
-            Kind::Chain(_) => None,
-        }
+    const fn entry(&self) -> &Entry {
+        let (Storage::Changes(entry) | Storage::Snapshot(entry)) = &self.storage;
+        entry
     }
     fn entry_prefix(&self) -> &[u8] {
         if let Some(prefix) = &self.prefix {
             return prefix;
         }
         match self.entry() {
-            Some(Entry::Main(key)) => key.bytes(),
-            _ => &[],
+            Entry::Main(key) => key.bytes(),
+            Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
         }
     }
     fn advance(&mut self, through: u32) {
@@ -967,7 +847,7 @@ impl Rows {
         let direction = self.row_direction();
         if !key.starts_with(self.entry_prefix())
             && follows(&key[..], self.entry_prefix(), direction)
-            || matches!(self.entry(), Some(Entry::Main(Key::Short(short))) if follows(&key[..], short.as_ref(), direction))
+            || matches!(self.entry(), Entry::Main(Key::Short(short)) if follows(&key[..], short.as_ref(), direction))
         {
             self.advance(block);
         } else {
@@ -1050,8 +930,13 @@ fn bodies_next<F: FnOnce(&mut Versions<'_>, usize, usize) -> Result<(), StoreErr
 struct Candidate<'published> {
     start: u32,
     end: u32,
-    priority: u8,
     source: Source<'published>,
+}
+
+impl Candidate<'_> {
+    const fn is_closed(&self) -> bool {
+        matches!(self.source, Source::File { kind: _, record: _ })
+    }
 }
 
 struct Walk<'blocks> {
@@ -1065,13 +950,13 @@ impl Walk<'_> {
         &self,
         selected: &mut Option<Candidate<'published>>,
         catalogue: &'published crate::store::Catalogue,
-        kinds: [Option<&(Kind, u32)>; 2],
+        kinds: [Option<&Kind>; 2],
     ) {
         let range = match self.direction {
             Direction::Forward => (*self.blocks.start()).max(self.next)..=*self.blocks.end(),
             Direction::Reverse => *self.blocks.start()..=(*self.blocks.end()).min(self.next),
         };
-        for (kind, _) in kinds.into_iter().flatten() {
+        for kind in kinds.into_iter().flatten() {
             let Some(record) = catalogue.source(kind, &range, self.direction) else { continue };
             let blocks = record.record().range.blocks();
             self.consider(
@@ -1079,7 +964,6 @@ impl Walk<'_> {
                 Candidate {
                     start: *blocks.start(),
                     end: *blocks.end(),
-                    priority: 0,
                     source: Source::File { kind: kind.clone(), record },
                 },
             );
@@ -1105,22 +989,11 @@ impl Walk<'_> {
 
     fn precedes(&self, candidate: &Candidate<'_>, held: &Candidate<'_>) -> bool {
         if self.direction == Direction::Reverse {
-            candidate.end > held.end
-                || candidate.end == held.end && candidate.priority < held.priority
+            (candidate.end, candidate.is_closed()) > (held.end, held.is_closed())
         } else {
-            (candidate.start, candidate.priority) < (held.start, held.priority)
+            (candidate.start, !candidate.is_closed()) < (held.start, !held.is_closed())
         }
     }
-}
-
-pub(crate) fn source<'published>(
-    kind: &(Kind, u32),
-    blocks: &RangeInclusive<u32>,
-    next: u32,
-    direction: Direction,
-    published: &'published crate::store::Published,
-) -> Option<(Source<'published>, RangeInclusive<u32>)> {
-    select_source(kind, blocks, next, direction, &published.catalogue, &published.generations)
 }
 
 /// Selects the next body chunk from the identities the block capture owns.
@@ -1130,69 +1003,61 @@ pub(crate) fn body_source<'capture>(
     direction: Direction,
     catalogue: &'capture crate::store::Catalogue,
 ) -> Option<(Source<'capture>, RangeInclusive<u32>)> {
-    let kind = (Kind::Storage(Storage::Changes(Entry::Extrinsics)), 0);
-    select_source(&kind, blocks, next, direction, catalogue, &[])
+    select_source(&Storage::Changes(Entry::Extrinsics), blocks, next, direction, catalogue, &[])
 }
 
 fn select_source<'published>(
-    kind: &(Kind, u32),
+    storage: &Storage,
     blocks: &RangeInclusive<u32>,
     next: u32,
     direction: Direction,
     catalogue: &'published crate::store::Catalogue,
     generations: &[crate::store::LiveGeneration],
 ) -> Option<(Source<'published>, RangeInclusive<u32>)> {
-    let wanted = &kind.0;
-    let entry = match wanted {
-        Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) => Some(entry),
-        Kind::Chain(_) => None,
-    };
-    if matches!(wanted, Kind::Storage(Storage::Snapshot(_))) {
+    let (Storage::Changes(entry) | Storage::Snapshot(entry)) = storage;
+    let wanted = Kind::Storage(storage.clone());
+    if matches!(storage, Storage::Snapshot(_)) {
         let point = *blocks.start();
         return Some((
-            match catalogue.get(kind) {
-                Some(record) => Source::File { kind: wanted.clone(), record },
+            match catalogue.get(&(wanted.clone(), point)) {
+                Some(record) => Source::File { kind: wanted, record },
                 None => Source::Missing,
             },
             point..=point,
         ));
     }
-    let snapshot = if matches!(entry, Some(Entry::Extrinsics)) {
-        Some((Kind::Storage(Storage::Snapshot(Entry::Extrinsics)), 0))
+    let snapshot = if matches!(entry, Entry::Extrinsics) {
+        Some(Kind::Storage(Storage::Snapshot(Entry::Extrinsics)))
     } else {
         None
     };
-    let kinds = [Some(kind), snapshot.as_ref()];
+    let kinds = [Some(&wanted), snapshot.as_ref()];
     let walk = Walk { blocks, next, direction };
     let mut selected = None;
     walk.consider_files(&mut selected, catalogue, kinds);
     let closed = selected.as_ref().map(|file| (file.start, file.end));
-    if matches!(entry, Some(Entry::Extrinsics)) {
+    if matches!(entry, Entry::Extrinsics) {
         walk.consider(
             &mut selected,
-            Candidate {
-                start: *blocks.start(),
-                end: *blocks.end(),
-                priority: 2,
-                source: Source::Bodies,
-            },
+            Candidate { start: *blocks.start(), end: *blocks.end(), source: Source::Bodies },
         );
-    } else if !matches!(entry, Some(Entry::Index(_))) {
+    } else if !matches!(entry, Entry::Index(_)) {
         for crate::store::LiveGeneration { ordinal: _, blocks: range, generation } in generations {
             walk.consider(
                 &mut selected,
                 Candidate {
                     start: *range.start(),
                     end: *range.end(),
-                    priority: 2,
                     source: Source::Generation(Arc::clone(generation)),
                 },
             );
         }
     }
-    let Candidate { mut start, mut end, priority, source } = selected?;
+    let candidate = selected?;
+    let is_closed = candidate.is_closed();
+    let Candidate { mut start, mut end, source } = candidate;
     // A closed range wins over open writes and over a later-starting overlapping file.
-    if priority > 0 {
+    if !is_closed {
         if let Some((closed_start, closed_end)) = closed {
             if direction == Direction::Reverse {
                 start = start.max(closed_end.saturating_add(1));
@@ -1264,9 +1129,9 @@ mod tests {
         crate::close::tests::segment_rows(&store, input).unwrap();
         for direction in [Direction::Forward, Direction::Reverse] {
             let mut rows = Rows::try_new(
-                Arc::clone(store.core()),
+                store.core().published.load_full(),
                 &store.chain().genesis_hash(),
-                Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"wanted").into_owned()))),
+                Storage::Changes(Entry::Main(Entry::of(b"wanted").into_owned())),
                 1..=64,
                 crate::store::Hold::Work(store.core().lease(*(1..=64).start())),
             )
@@ -1296,7 +1161,8 @@ mod tests {
         let file = crate::File::import(&mut &b"unopened source"[..]).unwrap();
         for entry in [Entry::Main(Entry::of(b"wanted").into_owned()), Entry::Extrinsics] {
             let body = matches!(entry, Entry::Extrinsics);
-            let wanted = Kind::Storage(Storage::Changes(entry));
+            let storage = Storage::Changes(entry);
+            let wanted = Kind::Storage(storage.clone());
             let mut catalogue = store.core().facts();
             for (kind, from, to) in [(wanted.clone(), 17, 32), (wanted.clone(), 33, 48)] {
                 catalogue
@@ -1313,9 +1179,9 @@ mod tests {
                     .unwrap();
             }
             let mut rows = Rows::try_new(
-                Arc::clone(store.core()),
+                store.core().published.load_full(),
                 &store.chain().genesis_hash(),
-                wanted.clone(),
+                storage,
                 1..=64,
                 crate::store::Hold::Work(store.core().lease(*(1..=64).start())),
             )
@@ -1399,9 +1265,9 @@ mod tests {
         for direction in [Direction::Forward, Direction::Reverse] {
             let reverse = direction == Direction::Reverse;
             let mut rows = Rows::try_new(
-                Arc::clone(store.core()),
+                store.core().published.load_full(),
                 &store.chain().genesis_hash(),
-                Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"a").into_owned()))),
+                Storage::Changes(Entry::Main(Entry::of(b"a").into_owned())),
                 1..=3,
                 crate::store::Hold::Work(store.core().lease(*(1..=3).start())),
             )
@@ -1441,14 +1307,14 @@ mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let kind = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned())));
+        let storage = Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()));
+        let kind = Kind::Storage(storage.clone());
         let published = store.core().published.load_full();
-        assert!(published.published.catalogue.get(&(kind.clone(), 1)).is_none());
-        drop(published);
+        assert!(published.published.catalogue.get(&(kind, 1)).is_none());
         let mut rows = Rows::try_new(
-            Arc::clone(store.core()),
+            published,
             &store.chain().genesis_hash(),
-            kind,
+            storage,
             1..=1,
             crate::store::Hold::Work(store.core().lease(1)),
         )
@@ -1467,13 +1333,14 @@ mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"key").into_owned())));
+        let storage = Storage::Changes(Entry::Main(Entry::of(b"key").into_owned()));
+        let kind = Kind::Storage(storage.clone());
         let file = crate::File::import(&mut &b"unopened cursor source"[..]).unwrap();
         let mut published = store.core().facts();
         published
             .insert(
                 store.core(),
-                &(kind.clone(), 1),
+                &(kind, 1),
                 &crate::file::Record {
                     file,
                     range: crate::file::Range::Changes(1..=2),
@@ -1484,9 +1351,9 @@ mod tests {
             .unwrap();
         store.core().install(store.core().opened(published).unwrap());
         let mut rows = Rows::try_new(
-            Arc::clone(store.core()),
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            kind,
+            storage,
             1..=2,
             crate::store::Hold::Work(store.core().lease(*(1..=2).start())),
         )
@@ -1517,7 +1384,6 @@ mod tests {
         assert!(!rows.done);
         assert!(!store.core().shared.directory.join(file.name()).exists());
 
-        rows.capture_through(store.core().published.load_full());
         let count = rows.count_storage(
             &mut shukuzo_core::memory::Charge::default(),
             &permit_output,
@@ -1557,9 +1423,9 @@ mod tests {
         published.generations = Arc::new(rows.collect());
         store.core().install(store.core().opened(published).unwrap());
         let mut rows = Rows::try_new(
-            Arc::clone(store.core()),
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"a").into_owned()))),
+            Storage::Changes(Entry::Main(Entry::of(b"a").into_owned())),
             1..=2,
             crate::store::Hold::Work(store.core().lease(*(1..=2).start())),
         )
@@ -1612,17 +1478,16 @@ mod tests {
             .collect();
         crate::close::tests::segment_rows(&store, native).unwrap();
         let publication = store.core().published.load_full();
-        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned())));
+        let storage = Storage::Changes(Entry::Main(Entry::of(&key).into_owned()));
         for direction in [Direction::Forward, Direction::Reverse] {
             let mut rows = Rows::try_new(
-                Arc::clone(store.core()),
+                Arc::clone(&publication),
                 &store.chain().genesis_hash(),
-                kind.clone(),
+                storage.clone(),
                 values.clone(),
                 crate::store::Hold::Captured(1),
             )
             .unwrap();
-            rows.capture_through(Arc::clone(&publication));
             rows.select_reverse(direction).unwrap();
             let target = core::num::NonZeroUsize::new(16).unwrap();
             let limit = 64 << 20;
@@ -1643,14 +1508,13 @@ mod tests {
 
             let clipped = 3..=62;
             let mut counter = Rows::try_new(
-                Arc::clone(store.core()),
+                Arc::clone(&publication),
                 &store.chain().genesis_hash(),
-                kind.clone(),
+                storage.clone(),
                 clipped.clone(),
                 crate::store::Hold::Captured(1),
             )
             .unwrap();
-            counter.capture_through(Arc::clone(&publication));
             counter.select_reverse(direction).unwrap();
             checked_count(&mut counter, clipped.count(), &mut workspace, &budget, target);
         }
@@ -1663,8 +1527,9 @@ mod tests {
     #[test]
     fn a_file_readers_workspace_is_charged_once() {
         let key = [23_u8; 32];
-        let (_directory, store, kind) = closed_changes(&key, &small_values());
-        let mut rows = captured(&store, &kind, 64);
+        let (_directory, store, storage) = closed_changes(&key, &small_values());
+        let mut rows = captured(&store, &storage, 64);
+        let kind = Kind::Storage(storage);
         let publication = store.core().published.load_full();
         let catalogue = &publication.published.catalogue;
         let (_, kept) = catalogue.iter().find(|((held, _), _)| *held == kind).unwrap();
@@ -1679,7 +1544,7 @@ mod tests {
             Ok(())
         };
         let page = rows.read_with(&mut workspace, &output, None).unwrap().unwrap();
-        let Some(crate::import::cursor::FileProgress::Open(file)) = &rows.file else {
+        let Some(file) = &rows.file else {
             panic!("a captured file stays open between reads");
         };
         let pass = file.rows.block_scan_bytes().unwrap() - reader;
@@ -1750,7 +1615,7 @@ mod tests {
     fn closed_changes(
         key: &[u8; 32],
         values: &[Vec<u8>],
-    ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, Kind) {
+    ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, Storage) {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open_with_blocks_per_file(
             directory.path(),
@@ -1770,22 +1635,20 @@ mod tests {
             })
             .collect();
         crate::close::tests::segment_rows(&store, native).unwrap();
-        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(key).into_owned())));
-        (directory, store, kind)
+        let storage = Storage::Changes(Entry::Main(Entry::of(key).into_owned()));
+        (directory, store, storage)
     }
 
     /// A cursor over the changes of blocks 1 to `last`, through the current publication.
-    fn captured(store: &Arc<crate::Store>, kind: &Kind, last: u32) -> Rows {
-        let mut rows = Rows::try_new(
-            Arc::clone(store.core()),
+    fn captured(store: &Arc<crate::Store>, storage: &Storage, last: u32) -> Rows {
+        Rows::try_new(
+            store.core().published.load_full(),
             &store.chain().genesis_hash(),
-            kind.clone(),
+            storage.clone(),
             1..=last,
             crate::store::Hold::Captured(1),
         )
-        .unwrap();
-        rows.capture_through(store.core().published.load_full());
-        rows
+        .unwrap()
     }
 
     /// As many rows as the limit are one delivery.
@@ -1854,14 +1717,13 @@ mod tests {
             let expected: Vec<u32> =
                 crate::import::cursor::ordered(blocks.clone(), direction).collect();
             let mut rows = Rows::try_new(
-                Arc::clone(store.core()),
+                Arc::clone(&publication),
                 &store.chain().genesis_hash(),
-                Kind::Storage(Storage::Changes(Entry::Extrinsics)),
+                Storage::Changes(Entry::Extrinsics),
                 blocks.clone(),
                 crate::store::Hold::Captured(1),
             )
             .unwrap();
-            rows.capture_through(Arc::clone(&publication));
             rows.select_reverse(direction).unwrap();
             let mut workspace = shukuzo_core::memory::Charge::default();
             let mut read = |limit: usize, admitted: usize| {
@@ -1928,329 +1790,6 @@ mod tests {
     }
 
     #[test]
-    fn chronological_slice_reads_every_block() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open_with_blocks_per_file(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-            512,
-        );
-        let key = [71_u8; 32];
-        let value = vec![6_u8; 16 << 10];
-        let native = (1..=256_u32)
-            .map(|block| {
-                crate::close::tests::change(
-                    crate::generation::KeyRef::Storage { child: None, key: &key },
-                    block,
-                    Some(StorageBytes::inline(&value)),
-                )
-                .unwrap()
-            })
-            .collect();
-        crate::close::tests::segment_rows(&store, native).unwrap();
-        let mut rows = Rows::try_new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
-            Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
-            1..=256,
-            crate::store::Hold::Work(store.core().lease(*(1..=256).start())),
-        )
-        .unwrap();
-        let reserved = AtomicUsize::new(0);
-        let output = |bytes| {
-            let _ = reserved.fetch_max(bytes, Ordering::Relaxed);
-            Ok(())
-        };
-        let mut found = rows
-            .read_with(&mut shukuzo_core::memory::Charge::default(), &output, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.len(), 1);
-        assert!(reserved.load(Ordering::Relaxed) >= value.len());
-        while let Some(page) =
-            rows.read_with(&mut shukuzo_core::memory::Charge::default(), &output, None).unwrap()
-        {
-            found.extend(page);
-        }
-        assert_eq!(found.len(), 256);
-        for (index, row) in found.iter().enumerate() {
-            assert_eq!(row.block, index as u32 + 1);
-            assert_eq!(row.key(), key);
-            assert_eq!(
-                crate::file::storage(row.payload()).unwrap(),
-                Some(StorageBytes::inline(value.as_slice()))
-            );
-        }
-    }
-
-    #[test]
-    fn chronological_merkle_progress_past_a_storage_block_keeps_the_block_start() {
-        for later_merkle in [false, true] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = crate::store::tests::open(
-                directory.path(),
-                &[shukuzo_test_support::spec::small_genesis()],
-            );
-            let mut native = vec![
-                crate::close::tests::change(
-                    crate::generation::KeyRef::Merkle(b""),
-                    1,
-                    Some(StorageBytes::inline(b"one")),
-                )
-                .unwrap(),
-            ];
-            native.push(
-                crate::close::tests::change(
-                    crate::generation::KeyRef::Storage { child: None, key: b"other" },
-                    2,
-                    Some(StorageBytes::inline(b"unrelated")),
-                )
-                .unwrap(),
-            );
-            let mut expected = vec![
-                crate::file::raw::storage(
-                    b"",
-                    1,
-                    Some(StorageBytes::inline(b"one")),
-                    crate::file::READ_BYTES,
-                )
-                .unwrap(),
-            ];
-            if later_merkle {
-                native.push(
-                    crate::close::tests::change(
-                        crate::generation::KeyRef::Merkle(b""),
-                        2,
-                        Some(StorageBytes::inline(b"two")),
-                    )
-                    .unwrap(),
-                );
-                expected.push(
-                    crate::file::raw::storage(
-                        b"",
-                        2,
-                        Some(StorageBytes::inline(b"two")),
-                        crate::file::READ_BYTES,
-                    )
-                    .unwrap(),
-                );
-            }
-            crate::close::tests::segment_rows(&store, native).unwrap();
-            let mut rows = Rows::try_new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                Kind::Chain(crate::file::Chain::Merkle),
-                1..=2,
-                crate::store::Hold::Work(store.core().lease(*(1..=2).start())),
-            )
-            .unwrap();
-            let mut found = Vec::new();
-            while let Some(page) = rows
-                .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
-                .unwrap()
-            {
-                found.extend(page);
-            }
-            assert_eq!(found, expected, "later merkle {later_merkle}");
-        }
-    }
-
-    /// A range merge replaces a cursor's segment between its pages; the next page re-seeks the
-    /// replacement after the block the cursor reached.
-    #[test]
-    fn chronological_pages_reseek_after_a_range_merge_replaces_segments() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
-        let prefix = [72_u8; 32];
-        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned())));
-        let mut changes = Vec::new();
-        let mut expected = Vec::new();
-        for block in 1_u32..=31 {
-            let key = [prefix.as_slice(), &block.to_le_bytes()].concat();
-            let value = [block as u8];
-            changes.push(
-                crate::close::tests::change(
-                    crate::generation::KeyRef::Storage { child: None, key: &key },
-                    block,
-                    Some(StorageBytes::inline(&value)),
-                )
-                .unwrap(),
-            );
-            expected.push(
-                crate::file::raw::storage(
-                    &key,
-                    block,
-                    Some(StorageBytes::inline(&value)),
-                    crate::file::READ_BYTES,
-                )
-                .unwrap(),
-            );
-        }
-        crate::close::tests::segment_rows(&store, changes).unwrap();
-        assert!(crate::close::tests::segment(&store, &kind, 1));
-        let mut rows = Rows::try_new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
-            kind.clone(),
-            1..=31,
-            crate::store::Hold::Work(store.core().lease(*(1..=31).start())),
-        )
-        .unwrap();
-        let mut found = rows
-            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(found, expected[..1]);
-        assert!(crate::store::tests::only_published(&store));
-        // reason: the merge's Changes row takes the segment's catalogue key.
-        crate::close::tests::snapshot(
-            &store,
-            kind.clone(),
-            crate::file::Range::Changes(1..=31),
-            expected.clone(),
-        );
-        assert!(!crate::close::tests::segment(&store, &kind, 1));
-        while let Some(page) =
-            rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None).unwrap()
-        {
-            found.extend(page);
-            assert!(crate::store::tests::only_published(&store));
-        }
-        assert_eq!(found, expected);
-    }
-
-    #[test]
-    fn chronological_pages_do_not_repeat_block_searches() {
-        for (split, closed) in [(false, false), (true, false), (false, true), (true, true)] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = crate::store::tests::open_with_blocks_per_file(
-                directory.path(),
-                &[shukuzo_test_support::spec::small_genesis()],
-                64,
-            );
-            let prefix = [71_u8; 32];
-            let mut expected = Vec::new();
-            let mut native = Vec::new();
-            for block in 1_u32..=63 {
-                let key = [prefix.as_slice(), &block.to_le_bytes()].concat();
-                let value = [block as u8];
-                native.push(
-                    crate::close::tests::change(
-                        crate::generation::KeyRef::Storage { child: None, key: &key },
-                        block,
-                        Some(StorageBytes::inline(&value)),
-                    )
-                    .unwrap(),
-                );
-                expected.push(
-                    crate::file::raw::storage(
-                        &key,
-                        block,
-                        Some(StorageBytes::inline(&value)),
-                        crate::file::READ_BYTES,
-                    )
-                    .unwrap(),
-                );
-            }
-            if closed {
-                let kind =
-                    Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned())));
-                for part in expected.chunks(if split { 32 } else { 64 }) {
-                    let first = part.first().unwrap().block;
-                    let last = part.last().unwrap().block;
-                    let range = crate::file::Range::Changes(first..=last);
-                    let mut output = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
-                    let claim = crate::tests::write_file(
-                        output.as_file_mut(),
-                        (&store, &kind, &range),
-                        part,
-                        256 << 20,
-                    )
-                    .unwrap();
-                    let _ = std::fs::copy(
-                        output.path(),
-                        store.core().shared.directory.join(claim.file.name()),
-                    )
-                    .unwrap();
-                    let _files = store.core().files.write();
-                    let write = store.core().db.begin_write().unwrap();
-                    let mut publication = store.core().facts();
-                    let record = crate::file::Record {
-                        file: claim.file,
-                        range,
-                        crc: claim.footer_crc,
-                        writes: crate::file::LogicalWrites::try_new(vec![(
-                            Entry::Main(Entry::of(&prefix).into_owned()),
-                            part.len() as u64,
-                        )])
-                        .unwrap(),
-                    };
-                    let _ = crate::store::tests::advance(&write, crate::store::FILES)
-                        .unwrap()
-                        .insert((kind.clone(), first), record.clone())
-                        .unwrap();
-                    publication.insert(store.core(), &(kind.clone(), first), &record).unwrap();
-                    store.commit_flushed(write, publication).unwrap();
-                }
-            } else if split {
-                for part in native.chunks(32) {
-                    crate::close::tests::segment_rows(&store, part.to_vec()).unwrap();
-                }
-            } else {
-                crate::close::tests::segment_rows(&store, native).unwrap();
-            }
-            let mut rows = Rows::try_new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned()))),
-                1..=63,
-                crate::store::Hold::Work(store.core().lease(*(1..=63).start())),
-            )
-            .unwrap();
-            let mut found = Vec::new();
-            let mut pages = 0;
-            let mut refused = 0;
-            loop {
-                let reservations = AtomicUsize::new(0);
-                let output = |_| {
-                    if pages == 1 && reservations.fetch_add(1, Ordering::Relaxed) == refused {
-                        Err(crate::StoreError::InsufficientMemory)
-                    } else {
-                        Ok(())
-                    }
-                };
-                let page = match rows.read_with(
-                    &mut shukuzo_core::memory::Charge::default(),
-                    &output,
-                    None,
-                ) {
-                    Ok(Some(page)) => page,
-                    Ok(None) => break,
-                    Err(error) => {
-                        assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-                        refused += 1;
-                        continue;
-                    }
-                };
-                found.extend(page);
-                pages += 1;
-                assert!(crate::store::tests::only_published(&store));
-            }
-            assert!(pages > 4, "the test must require repeated chronological pages");
-            assert!(refused > 1, "a page is refused at each of its reservations");
-            assert_eq!(found, expected);
-            assert_eq!(
-                rows.counters().iter().map(|read| read.payloads).sum::<u64>(),
-                if split { 2 } else { 1 },
-                "each located native unit is decoded once across resumed store calls"
-            );
-        }
-    }
-
-    #[test]
     fn stateless_position_resumes_across_pages_and_drops_views_between_pages() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
@@ -2258,7 +1797,7 @@ mod tests {
             &[shukuzo_test_support::spec::small_genesis()],
         );
         let prefix = [83_u8; 32];
-        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned())));
+        let storage = Storage::Changes(Entry::Main(Entry::of(&prefix).into_owned()));
         let mut changes = Vec::new();
         let mut expected = Vec::new();
         for block in 1_u32..=24 {
@@ -2289,14 +1828,13 @@ mod tests {
             loop {
                 let published = store.core().published.load_full();
                 let mut rows = Rows::try_new(
-                    Arc::clone(store.core()),
+                    published,
                     &store.chain().genesis_hash(),
-                    kind.clone(),
+                    storage.clone(),
                     1..=24,
                     crate::store::Hold::Captured(1),
                 )
                 .unwrap();
-                rows.capture_through(published);
                 rows.select_reverse(direction).unwrap();
                 if let Some(resume) = position.take() {
                     rows.resume(resume).unwrap();

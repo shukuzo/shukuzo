@@ -943,7 +943,7 @@ mod tests {
         actual.extend(collect(&mut rows));
         assert_eq!(actual, expected);
         assert!(rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap().is_none());
-        assert!(rows.reads().next().is_none(), "the cursor retains its originally open rows");
+        assert!(rows.counters().is_empty(), "the cursor retains its originally open rows");
         assert_eq!(
             history.scan(&kind, *blocks.end()..=*blocks.start()).err().unwrap().kind(),
             ErrorKind::Request

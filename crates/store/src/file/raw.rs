@@ -1,14 +1,14 @@
 //! Kept history files' rows, frames and read accounting (SHUKUZO 3.11). Every row region of a
 //! kept file is paged.
 
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::StorageBytes;
 pub mod paged;
 
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
-pub(crate) use paged::{BlockScan, Pages};
+pub(crate) use paged::Pages;
 use parity_scale_codec::{Compact, CompactLen, Decode as _, Encode};
 use zstd::zstd_safe::CParameter;
 
@@ -671,11 +671,12 @@ pub(crate) fn storage(
 }
 
 /// The bytes [`owned`] allocates for `version` of `entry`.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn owned_bytes(
     version: &crate::file::Version<'_>,
-    entry: Option<&Entry>,
+    entry: &shukuzo_core::merkle::Entry,
 ) -> Result<usize, StoreError> {
-    if !matches!(entry, Some(Entry::Extrinsics)) {
+    if !matches!(entry, shukuzo_core::merkle::Entry::Extrinsics) {
         return row_bytes(version.key.len(), Row::payload_bytes(version.value));
     }
     let Some(StorageBytes { hashed: _, bytes }) = version.value else {
@@ -686,12 +687,13 @@ pub(crate) fn owned_bytes(
 
 /// The owned row of `version` of `entry`, a body for extrinsics, refused when it exceeds
 /// `allowance` bytes.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn owned(
     version: &crate::file::Version<'_>,
-    entry: Option<&Entry>,
+    entry: &shukuzo_core::merkle::Entry,
     allowance: usize,
 ) -> Result<Row, StoreError> {
-    if !matches!(entry, Some(Entry::Extrinsics)) {
+    if !matches!(entry, shukuzo_core::merkle::Entry::Extrinsics) {
         return storage(version.key, version.block, version.value, allowance);
     }
     let Some(StorageBytes { hashed, bytes }) = version.value else {

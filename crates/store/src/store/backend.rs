@@ -4683,11 +4683,9 @@ pub(crate) mod tests {
             |number: u32| (number, Some(StorageBytes::hashed(number.to_le_bytes().repeat(10))));
 
         let mut input = crate::import::cursor::Rows::try_new(
-            store.core.clone(),
+            store.core.published.load_full(),
             &store.chain().genesis_hash(),
-            crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Main(
-                Entry::of(&key).into_owned(),
-            ))),
+            crate::file::Storage::Changes(Entry::Main(Entry::of(&key).into_owned())),
             32..=34,
             crate::store::Hold::Work(store.core.lease(*(32..=34).start())),
         )

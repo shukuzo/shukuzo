@@ -251,7 +251,7 @@ fn first_range_reads_the_first_history_point() {
         assert_eq!(replayed.len(), 1);
         assert_eq!(replayed[0].block, 4094);
         assert_eq!(file::storage(replayed[0].payload()).unwrap().unwrap().bytes, new);
-        assert_eq!(rows.reads().next().is_some(), closed);
+        assert_eq!(!rows.counters().is_empty(), closed);
         // The first history point's body is available, open or closed.
         for shukuzo_store::availability::Row { available, at: _, absent: _ } in
             &history.rows(&extrinsics, 4094..=4094, None).unwrap()

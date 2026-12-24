@@ -22,7 +22,6 @@ use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode};
-pub(crate) use rows::BlockScan;
 pub(crate) use write::{Compression, Copying, Merging, Sample, Sink, Source, write};
 
 use crate::cache::{Cache, Frame, Role};
