@@ -493,16 +493,16 @@ pub(crate) fn tcp_send_queue_unacked(_stream: &TcpStream) -> bool {
 /// (`peer_addr() == ENOTCONN`) so `SO_LINGER { 1, 0 }` never truncates an honest peer's reply.
 #[derive(Default)]
 pub(crate) struct CleanCloseState {
+    shutdown: bool,
     peer_eof: bool,
     drained: usize,
-    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     drain_wait: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl std::fmt::Debug for CleanCloseState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CleanCloseState")
-            .field("shutdown", &self.deadline.is_some())
+            .field("shutdown", &self.shutdown)
             .field("peer_eof", &self.peer_eof)
             .field("drained", &self.drained)
             .finish()
@@ -516,15 +516,11 @@ impl CleanCloseState {
         send_queue_unacked: impl Fn(&S) -> bool,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let deadline = match self.deadline.as_mut() {
-            Some(deadline) => deadline,
-            None => {
-                futures::ready!(Pin::new(&mut *stream).poll_shutdown(cx))?;
-                self.deadline.insert(Box::pin(tokio::time::sleep(CLEAN_SHUTDOWN_TIMEOUT)))
+        if !self.shutdown {
+            if futures::ready!(Pin::new(&mut *stream).poll_shutdown(cx)).is_err() {
+                return Poll::Ready(Ok(()));
             }
-        };
-        if deadline.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Ok(()));
+            self.shutdown = true;
         }
 
         let mut scratch = [0_u8; CLEAN_CLOSE_SCRATCH_BYTES];
@@ -551,28 +547,26 @@ impl CleanCloseState {
                 .drain_wait
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep(CLEAN_CLOSE_DRAIN_POLL)));
             futures::ready!(wait.as_mut().poll(cx));
-            self.drain_wait = None;
-            if deadline.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Ok(()));
-            }
+            wait.as_mut().reset(tokio::time::Instant::now() + CLEAN_CLOSE_DRAIN_POLL);
         }
 
         Poll::Ready(Ok(()))
     }
 }
 
-/// `Compat<TcpStream>` wrapper whose `AsyncWrite::poll_close` drives [`CleanCloseState`] before
-/// returning so clean disconnects never trigger a `SO_LINGER { 1, 0 }` RST while data is in flight.
+/// `Compat<TcpStream>` wrapper whose `AsyncWrite::poll_close` drives [`CleanCloseState`] on
+/// accepted sockets so clean disconnects never trigger `SO_LINGER { 1, 0 }` RST while data is in
+/// flight.
 pub(crate) struct CleanCloseTcp {
     io: tokio_util::compat::Compat<TcpStream>,
-    close: CleanCloseState,
+    close: Option<CleanCloseState>,
 }
 
 impl CleanCloseTcp {
-    pub(crate) fn new(io: tokio_util::compat::Compat<TcpStream>) -> Self {
+    pub(crate) fn new(io: tokio_util::compat::Compat<TcpStream>, inbound: bool) -> Self {
         Self {
             io,
-            close: CleanCloseState::default(),
+            close: inbound.then(CleanCloseState::default),
         }
     }
 }
@@ -602,7 +596,10 @@ impl futures::AsyncWrite for CleanCloseTcp {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.close.poll(this.io.get_mut(), tcp_send_queue_unacked, cx)
+        match this.close.as_mut() {
+            Some(close) => close.poll(this.io.get_mut(), tcp_send_queue_unacked, cx),
+            None => Pin::new(&mut this.io).poll_close(cx),
+        }
     }
 }
 
@@ -1018,5 +1015,41 @@ mod tests {
         );
         assert!(is_descriptor_exhaustion(&io::Error::from_raw_os_error(libc::EMFILE)));
         assert!(is_descriptor_exhaustion(&io::Error::from_raw_os_error(libc::ENFILE)));
+    }
+
+    #[test]
+    fn clean_close_ignores_shutdown_error() {
+        struct AlreadyClosed;
+
+        impl tokio::io::AsyncRead for AlreadyClosed {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl tokio::io::AsyncWrite for AlreadyClosed {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::from_raw_os_error(libc::ENOTCONN)))
+            }
+        }
+
+        let mut state = CleanCloseState::default();
+        let mut io = AlreadyClosed;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(matches!(state.poll(&mut io, |_| false, &mut cx), Poll::Ready(Ok(()))));
     }
 }

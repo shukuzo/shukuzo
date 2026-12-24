@@ -29,7 +29,7 @@ use crate::{
     protocol::{Direction, Permit, ProtocolCommand, ProtocolSet},
     substream,
     transport::{
-        common::listener::CLEAN_SHUTDOWN_TIMEOUT,
+        common::listener::{tcp_send_queue_unacked, CLEAN_SHUTDOWN_TIMEOUT},
         websocket::{stream::BufferedStream, substream::Substream},
         Endpoint,
     },
@@ -305,7 +305,13 @@ impl WebSocketConnection {
             ?dialed_peer,
             "negotiate connection"
         );
-        let stream = BufferedStream::new(stream);
+        let stream = match role {
+            Role::Listener => BufferedStream::with_clean_close(stream, |io| match io {
+                MaybeTlsStream::Plain(tcp) => tcp_send_queue_unacked(tcp),
+                _ => false,
+            }),
+            Role::Dialer => BufferedStream::new(stream),
+        };
 
         // negotiate `noise`
         let (stream, _) =

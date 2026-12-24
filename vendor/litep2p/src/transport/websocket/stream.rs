@@ -21,14 +21,11 @@
 //! Stream implementation for `tokio_tungstenite::WebSocketStream` that implements
 //! `AsyncRead + AsyncWrite`
 
-use crate::transport::common::listener::{tcp_send_queue_unacked, CleanCloseState};
+use crate::transport::common::listener::CleanCloseState;
 use bytes::{Buf, Bytes};
 use futures::{SinkExt, StreamExt};
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
-use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 use std::{
     pin::Pin,
@@ -36,33 +33,6 @@ use std::{
 };
 
 const LOG_TARGET: &str = "litep2p::transport::websocket::stream";
-
-pub(super) trait CleanCloseTarget {
-    fn send_queue_unacked(&self) -> bool;
-}
-
-impl CleanCloseTarget for MaybeTlsStream<TcpStream> {
-    fn send_queue_unacked(&self) -> bool {
-        match self {
-            MaybeTlsStream::Plain(tcp) => tcp_send_queue_unacked(tcp),
-            MaybeTlsStream::Rustls(tls) => tcp_send_queue_unacked(tls.get_ref().0),
-            _ => false,
-        }
-    }
-}
-
-impl CleanCloseTarget for TcpStream {
-    fn send_queue_unacked(&self) -> bool {
-        tcp_send_queue_unacked(self)
-    }
-}
-
-#[cfg(test)]
-impl CleanCloseTarget for tokio::io::DuplexStream {
-    fn send_queue_unacked(&self) -> bool {
-        false
-    }
-}
 
 /// Buffered stream which implements `AsyncRead + AsyncWrite`
 #[derive(Debug)]
@@ -78,8 +48,8 @@ pub(super) struct BufferedStream<S: AsyncRead + AsyncWrite + Unpin> {
     /// Whether the WebSocket close frame has already been flushed.
     ws_closed: bool,
 
-    /// Clean TCP half-close + EOF/ACK drain state used after the WebSocket close frame.
-    close: CleanCloseState,
+    /// Clean TCP half-close + EOF/ACK drain state used for accepted sockets.
+    close: Option<(CleanCloseState, fn(&S) -> bool)>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> BufferedStream<S> {
@@ -89,14 +59,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> BufferedStream<S> {
             read_buffer: Bytes::new(),
             stream,
             ws_closed: false,
-            close: CleanCloseState::default(),
+            close: None,
+        }
+    }
+
+    /// Create new [`BufferedStream`] that drains half-close on `poll_close`.
+    pub(super) fn with_clean_close(
+        stream: WebSocketStream<S>,
+        send_queue_unacked: fn(&S) -> bool,
+    ) -> Self {
+        Self {
+            read_buffer: Bytes::new(),
+            stream,
+            ws_closed: false,
+            close: Some((CleanCloseState::default(), send_queue_unacked)),
         }
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + CleanCloseTarget + Unpin> futures::AsyncWrite
-    for BufferedStream<S>
-{
+impl<S: AsyncRead + AsyncWrite + Unpin> futures::AsyncWrite for BufferedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -136,7 +117,10 @@ impl<S: AsyncRead + AsyncWrite + CleanCloseTarget + Unpin> futures::AsyncWrite
             })?;
             this.ws_closed = true;
         }
-        this.close.poll(this.stream.get_mut(), CleanCloseTarget::send_queue_unacked, cx)
+        if let Some((close, send_queue_unacked)) = this.close.as_mut() {
+            return close.poll(this.stream.get_mut(), *send_queue_unacked, cx);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 

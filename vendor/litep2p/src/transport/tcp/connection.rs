@@ -419,7 +419,10 @@ impl TcpConnection {
         );
 
         let stream = TokioAsyncReadCompatExt::compat(stream).into_inner();
-        let stream = CleanCloseTcp::new(TokioAsyncWriteCompatExt::compat_write(stream));
+        let stream = CleanCloseTcp::new(
+            TokioAsyncWriteCompatExt::compat_write(stream),
+            matches!(role, Role::Listener),
+        );
 
         // negotiate `noise`
         let (stream, _) =
