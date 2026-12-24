@@ -5,7 +5,7 @@ use core::num::NonZeroU32;
 use std::borrow::Cow;
 
 use parity_scale_codec::Encode as _;
-use sc_executor::{HeapAllocStrategy, RuntimeVersionOf, WasmExecutor};
+use sc_executor::RuntimeVersionOf;
 use shukuzo_executor::Executor;
 use sp_core::traits::{FetchRuntimeCode, RuntimeCode};
 use sp_externalities::Externalities;
@@ -13,7 +13,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 
-use crate::HostFunctions;
+use crate::runtime;
 
 const CALLS: u32 = 1024;
 
@@ -89,14 +89,9 @@ pub(crate) fn run() {
                 })
                 .collect();
             let codes: Vec<_> = fetchers.iter().map(Code::runtime).collect();
-            let executor = Executor::try_new(
-                crate::HEAP_PAGES,
-                crate::LIVE,
-                NonZeroU32::new(kept as u32).unwrap(),
-                None,
-            )
-            .unwrap();
-            let sdk = sdk(kept);
+            let slots = NonZeroU32::new(kept as u32).unwrap();
+            let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, slots, None).unwrap();
+            let sdk = runtime::sdk(crate::HEAP_PAGES, slots, None);
             let mut ext = BasicExternalities::new_empty();
             for (code, expected) in codes.iter().zip(&versions) {
                 assert_eq!(executor.runtime_version(&mut ext, code).unwrap(), *expected);
@@ -173,16 +168,6 @@ fn point<Sdk: RuntimeVersionOf>(
     });
 }
 
-pub(crate) fn sdk(kept: usize) -> WasmExecutor<HostFunctions> {
-    let heap = HeapAllocStrategy::Static { extra_pages: crate::HEAP_PAGES };
-    WasmExecutor::builder()
-        .with_onchain_heap_alloc_strategy(heap)
-        .with_offchain_heap_alloc_strategy(heap)
-        .with_max_runtime_instances(crate::LIVE.get() as usize)
-        .with_runtime_cache_size(kept as u8)
-        .build()
-}
-
 pub(crate) fn module(version: &RuntimeVersion, padding: usize) -> Vec<u8> {
     let answer = version.encode();
     let encoded: String = answer.iter().map(|byte| format!("\\{byte:02x}")).collect();
@@ -193,8 +178,7 @@ pub(crate) fn module(version: &RuntimeVersion, padding: usize) -> Vec<u8> {
         (global (export "__heap_base") i32 (i32.const {}))
         (data (i32.const 0) "{encoded}")
         (data (i32.const 8192) "{padding_bytes}")
-        (func (export "Core_version") (param i32 i32) (result i64) (i64.const {}))
-        (func (export "empty") (param i32 i32) (result i64) (i64.const 0)))"#,
+        (func (export "Core_version") (param i32 i32) (result i64) (i64.const {})))"#,
         (8192 + padding) / 65536 + 1,
         8192 + padding,
         (answer.len() as u64) << 32,

@@ -6,15 +6,13 @@ use shukuzo_executor::Executor;
 use sp_core::traits::ReadRuntimeVersion as _;
 use sp_state_machine::BasicExternalities;
 
-use crate::versions;
+use crate::{runtime, versions};
 
 const CALLS: u32 = 16;
-// reason: the SDK distinguishes compressed code from Wasm by this prefix before reading Zstd.
-const ZSTD_PREFIX: [u8; 8] = [82, 188, 83, 118, 70, 219, 142, 5];
 
 pub(crate) fn run() {
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = versions::sdk(crate::KEPT.get() as usize);
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     for (name_bytes, apis, padding) in versions::CASES {
         let version = versions::version(name_bytes, apis, 2468, 11);
         let expected = version.encode();
@@ -27,9 +25,7 @@ pub(crate) fn run() {
             };
             for compressed in [false, true] {
                 let input = if compressed {
-                    let mut bytes = ZSTD_PREFIX.to_vec();
-                    bytes.extend(zstd::encode_all(plain.as_slice(), 3).unwrap());
-                    bytes
+                    sp_maybe_compressed_blob::compress(&plain, 1 << 20).unwrap()
                 } else {
                     plain.clone()
                 };

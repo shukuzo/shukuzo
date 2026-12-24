@@ -9,7 +9,7 @@ use sp_core::traits::{RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
 
-use crate::versions;
+use crate::{runtime, versions};
 
 const CALLS: u32 = 1;
 
@@ -48,7 +48,7 @@ pub(crate) fn run() {
                 assert_eq!(ours(), expected);
                 shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
                 let sdk = || {
-                    versions::sdk(crate::KEPT.get() as usize)
+                    runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None)
                         .runtime_version(&mut ext, &code)
                         .unwrap()
                 };

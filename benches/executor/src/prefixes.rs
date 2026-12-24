@@ -12,7 +12,7 @@ use sp_externalities::{Externalities as _, MultiRemovalResults};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Ext, InMemoryBackend, OverlayedChanges};
 
-use crate::{host, runtime, transactions};
+use crate::{runtime, transactions};
 
 const WORK: usize = 256;
 
@@ -52,7 +52,7 @@ pub(crate) fn run() {
                 (call $clear_{version} {arguments}) {returned})"#
         ));
     }
-    let wasm = host::runtime(&format!(
+    let wasm = runtime::embedded(&format!(
         r#"(module {imports}
         (memory (export "memory") 1)
         (global (export "__heap_base") i32 (i32.const 1024)) {exports})"#
@@ -60,7 +60,7 @@ pub(crate) fn run() {
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     for (count, width, bytes) in
         [(0, 4, 32), (1, 4, 32), (16, 4, 32), (256, 4, 32), (16, 4, 0), (16, 4, 4096), (16, 32, 32)]
     {

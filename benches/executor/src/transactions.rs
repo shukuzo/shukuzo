@@ -11,7 +11,7 @@ use sp_externalities::Externalities;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Ext, InMemoryBackend, OverlayedChanges};
 
-use crate::{host, runtime};
+use crate::runtime;
 
 const WORK: usize = 256;
 const MARKER: [u8; 32] = [0xFE; 32];
@@ -54,7 +54,7 @@ pub(crate) fn run() {
             r#"(func (export "{name}") (param i32 i32) (result i64) (call ${name}) (i64.const 0))"#
         ));
     }
-    let wasm = host::runtime(&format!(
+    let wasm = runtime::embedded(&format!(
         r#"(module {imports}
         (memory (export "memory") 1)
         (global (export "__heap_base") i32 (i32.const 1024)) {exports})"#
@@ -62,7 +62,7 @@ pub(crate) fn run() {
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     for (count, bytes) in [(0, 32), (1, 32), (16, 32), (256, 32), (16, 0), (16, 4096)] {
         let keys: Vec<_> = (0..count)
             .map(|index| {

@@ -9,7 +9,7 @@ use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_core::{Pair, ecdsa, ed25519, sr25519};
 use sp_state_machine::BasicExternalities;
 
-use crate::{host, runtime};
+use crate::runtime;
 
 const WORK: u32 = 256;
 
@@ -54,7 +54,7 @@ pub(crate) fn run() {
         "#
         ));
     }
-    let wasm = host::runtime(&format!(
+    let wasm = runtime::embedded(&format!(
         r#"(module {imports}
         (memory (export "memory") 1)
         (global (export "__heap_base") i32 (i32.const 1024))
@@ -63,7 +63,7 @@ pub(crate) fn run() {
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     measure::<ed25519::Pair>(
         &Verifier { method: "ed25519", scheme: "Ed25519" },
         &[0, 32, 4096],

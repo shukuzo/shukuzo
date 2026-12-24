@@ -18,7 +18,7 @@ pub(crate) fn run() {
         let code = source.runtime();
         let executor =
             Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-        let sdk = versions::sdk(crate::KEPT.get() as usize);
+        let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
         let mut ext = BasicExternalities::new_empty();
         let version = sdk.runtime_version(&mut ext, &code).unwrap();
         assert_eq!(executor.runtime_version(&mut ext, &code).unwrap(), version);

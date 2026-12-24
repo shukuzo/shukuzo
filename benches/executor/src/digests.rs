@@ -1,5 +1,5 @@
 //! Generated hashing host functions over the same guest bytes, beside identical SDK calls
-//! and each native digest primitive. One prepared module contains all seven exports.
+//! and each native digest primitive. One prepared module contains all eight exports.
 
 use std::borrow::Cow;
 
@@ -7,7 +7,7 @@ use shukuzo_executor::Executor;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
 
-use crate::{host, runtime};
+use crate::runtime;
 
 const WORK: u32 = 4096;
 
@@ -15,6 +15,7 @@ pub(crate) fn run() {
     let mut imports = String::new();
     let mut exports = String::new();
     for (name, bytes) in [
+        ("twox_128", 16),
         ("keccak_256", 32),
         ("keccak_512", 64),
         ("sha2_256", 32),
@@ -43,7 +44,7 @@ pub(crate) fn run() {
                     (i64.extend_i32_u (local.get $digest))))"#
         ));
     }
-    let wasm = host::runtime(&format!(
+    let wasm = runtime::embedded(&format!(
         r#"(module {imports}
             (memory (export "memory") 1)
             (global (export "__heap_base") i32 (i32.const 1024))
@@ -52,7 +53,8 @@ pub(crate) fn run() {
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
+    measure("twox_128", sp_crypto_hashing::twox_128, &code, &executor, &sdk);
     measure("keccak_256", sp_crypto_hashing::keccak_256, &code, &executor, &sdk);
     measure("keccak_512", sp_crypto_hashing::keccak_512, &code, &executor, &sdk);
     measure("sha2_256", sp_crypto_hashing::sha2_256, &code, &executor, &sdk);

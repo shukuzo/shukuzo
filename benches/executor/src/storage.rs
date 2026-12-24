@@ -9,7 +9,7 @@ use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_externalities::Externalities as _;
 use sp_state_machine::BasicExternalities;
 
-use crate::{host, runtime};
+use crate::runtime;
 
 const MODULE: &str = r#"(module
     (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
@@ -50,11 +50,11 @@ const COUNT: u32 = 256;
 const WORK: u32 = 4096;
 
 pub(crate) fn run() {
-    let wasm = host::runtime(MODULE);
+    let wasm = runtime::embedded(MODULE);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     for (width, bytes) in [
         (4, Some(32)),
         (32, Some(0)),

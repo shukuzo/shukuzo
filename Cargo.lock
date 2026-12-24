@@ -9605,6 +9605,7 @@ dependencies = [
  "sp-crypto-hashing",
  "sp-externalities",
  "sp-io",
+ "sp-maybe-compressed-blob",
  "sp-runtime",
  "sp-runtime-interface",
  "sp-state-machine",

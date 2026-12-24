@@ -9,7 +9,7 @@ use sp_core::traits::WrappedRuntimeCode;
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::Pointer;
 
-use crate::{host, runtime};
+use crate::runtime;
 
 const MODULE: &str = r#"(module
     (import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))
@@ -40,13 +40,13 @@ const COUNT: usize = 256;
 const WORK: u32 = 4096;
 
 pub(crate) fn run() {
-    let wasm = host::runtime(MODULE);
+    let wasm = runtime::embedded(MODULE);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     let mut ext = BasicExternalities::new_empty();
-    let mut memory = host::Plain(vec![0; 32 * 65536]);
+    let mut memory = vec![0; 32 * 65536];
     let mut pointers = vec![Pointer::new(0); COUNT];
     for live in [false, true] {
         let pattern = if live { "held together" } else { "reused immediately" };
@@ -55,8 +55,9 @@ pub(crate) fn run() {
                 let mut input = count.to_le_bytes().to_vec();
                 input.extend_from_slice(&bytes.to_le_bytes());
                 input.extend_from_slice(&u32::from(live).to_le_bytes());
-                let mut direct =
-                    || allocate(&mut memory, &mut pointers, &input, count, bytes, live);
+                let mut direct = || {
+                    allocate(&mut Linear(&mut memory), &mut pointers, &input, count, bytes, live)
+                };
                 let expected = direct();
                 assert_eq!(runtime::call(&executor, &mut ext, &code, "allocate", &input), expected);
                 let operation =
@@ -83,7 +84,7 @@ pub(crate) fn run() {
 }
 
 fn allocate(
-    memory: &mut host::Plain,
+    memory: &mut Linear<'_>,
     pointers: &mut [Pointer<u8>],
     input: &[u8],
     count: u32,
@@ -109,4 +110,29 @@ fn allocate(
         }
     }
     sum.to_le_bytes().to_vec()
+}
+
+/// A runtime's linear memory as the SDK's allocator takes it.
+pub(crate) struct Linear<'a>(pub &'a mut [u8]);
+
+impl sc_allocator::Memory for Linear<'_> {
+    fn with_access_mut<R>(&mut self, run: impl FnOnce(&mut [u8]) -> R) -> R {
+        run(self.0)
+    }
+
+    fn with_access<R>(&self, run: impl FnOnce(&[u8]) -> R) -> R {
+        run(self.0)
+    }
+
+    fn grow(&mut self, _: u32) -> Result<(), ()> {
+        Err(())
+    }
+
+    fn pages(&self) -> u32 {
+        (self.0.len() / 65536) as u32
+    }
+
+    fn max_pages(&self) -> Option<u32> {
+        Some(self.pages())
+    }
 }

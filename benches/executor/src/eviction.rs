@@ -9,6 +9,7 @@ use sp_externalities::Externalities;
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 
+use crate::runtime;
 use crate::versions::{self, Code};
 
 const WORK: usize = 16;
@@ -42,14 +43,10 @@ pub(crate) fn run() {
                     })
                     .collect();
                 let codes: Vec<_> = fetchers.iter().map(Code::runtime).collect();
-                let executor = Executor::try_new(
-                    crate::HEAP_PAGES,
-                    crate::LIVE,
-                    NonZeroU32::new(kept as u32).unwrap(),
-                    None,
-                )
-                .unwrap();
-                let sdk = versions::sdk(kept);
+                let slots = NonZeroU32::new(kept as u32).unwrap();
+                let executor =
+                    Executor::try_new(crate::HEAP_PAGES, crate::LIVE, slots, None).unwrap();
+                let sdk = runtime::sdk(crate::HEAP_PAGES, slots, None);
                 let mut ext = BasicExternalities::new_empty();
                 let misses = if working > kept { working } else { 0 };
                 let name = format!(
@@ -91,7 +88,7 @@ fn measure(
     let mut cycle = || {
         codes
             .iter()
-            .map(|code| crate::runtime::call(executor, ext, code, "Core_version", &[]))
+            .map(|code| runtime::call(executor, ext, code, "Core_version", &[]))
             .collect::<Vec<_>>()
     };
     assert_eq!(cycle(), expected);

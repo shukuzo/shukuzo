@@ -15,7 +15,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, Ext, OverlayedChanges, StateMachine, TrieBackend};
 use sp_trie::{MemoryDB, StorageProof};
 
-use crate::{Header, versions};
+use crate::{Header, runtime};
 
 const CALLS: u32 = 4;
 type Recorded = (u32, String, Vec<u8>, StorageProof);
@@ -32,7 +32,7 @@ pub(crate) fn run() {
         Vec::<Recorded>::decode_all(&mut vectors::protected("state-calls/calls.scale").as_slice())
             .unwrap();
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = versions::sdk(crate::KEPT.get() as usize);
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     for (number, method, params, proof) in recorded {
         let header = headers.iter().find(|header| header.number == number).unwrap();
         let nodes = proof.iter_nodes().count();
@@ -71,6 +71,7 @@ pub(crate) fn run() {
                     CallContext::Offchain,
                 )
             };
+            assert_eq!(ours().0, expected);
             let reference =
                 || call(&sdk, &backend, &runtime, &method, &params, machine, CallContext::Offchain);
             shukuzo_test_utils::bench::bench(

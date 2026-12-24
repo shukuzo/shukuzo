@@ -12,7 +12,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 
-use crate::versions;
+use crate::{runtime, versions};
 
 const CALLS: u32 = 1;
 
@@ -70,19 +70,15 @@ pub(crate) fn run() {
                 let name = format!(
                     "prepare {identities} runtime identities for {count} callers using {placement}, {apis} APIs and {padding} padding bytes"
                 );
-                let states: Vec<_> = (0..CALLS + 2)
+                let slots = NonZeroU32::new(identities as u32).unwrap();
+                let states = (0..CALLS + 2)
                     .map(|_| {
-                        Executor::try_new(
-                            crate::HEAP_PAGES,
-                            crate::LIVE,
-                            NonZeroU32::new(identities as u32).unwrap(),
-                            None,
-                        )
-                        .unwrap()
+                        Executor::try_new(crate::HEAP_PAGES, crate::LIVE, slots, None).unwrap()
                     })
                     .collect();
                 measure(states, &sources, count, shared, &format!("{name} in the executor"));
-                let states = (0..CALLS + 2).map(|_| versions::sdk(identities)).collect();
+                let states =
+                    (0..CALLS + 2).map(|_| runtime::sdk(crate::HEAP_PAGES, slots, None)).collect();
                 measure(states, &sources, count, shared, &format!("{name} with the SDK executor"));
             }
         }

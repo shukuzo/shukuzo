@@ -11,7 +11,7 @@ use sp_core::{Pair as _, ecdsa};
 use sp_io::EcdsaVerifyError;
 use sp_state_machine::BasicExternalities;
 
-use crate::{host, runtime};
+use crate::runtime;
 
 const WORK: u32 = 256;
 
@@ -42,7 +42,7 @@ pub(crate) fn run() {
         "#
         ));
     }
-    let wasm = host::runtime(&format!(
+    let wasm = runtime::embedded(&format!(
         r#"(module {imports}
         (memory (export "memory") 1)
         (global (export "__heap_base") i32 (i32.const 1024))
@@ -51,7 +51,7 @@ pub(crate) fn run() {
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     measure::<64>("uncompressed", sp_io::crypto::secp256k1_ecdsa_recover, &code, &executor, &sdk);
     measure::<33>(
         "compressed",

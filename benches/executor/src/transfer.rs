@@ -11,15 +11,15 @@ use sp_core::traits::WrappedRuntimeCode;
 use sp_state_machine::BasicExternalities;
 use wasmtime::{Engine, InstancePre, Store};
 
-use crate::{compiled, host, runtime};
+use crate::{allocation, runtime};
 
 const PAGE: usize = 65536;
 const CALLS: u32 = 1024;
 
 pub(crate) fn run() {
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = runtime::sdk();
-    let engine = compiled::engine();
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
+    let engine = executor.engine();
     let mut ext = BasicExternalities::new_empty();
     for pages in [0, 1, 16] {
         let initialized = "Z".repeat(pages * PAGE);
@@ -47,7 +47,7 @@ pub(crate) fn run() {
             pages + 2,
             (pages + 1) * PAGE + 1024,
         );
-        let wasm = host::runtime(&module);
+        let wasm = runtime::embedded(&module);
         let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
         let code = runtime::runtime(&fetcher);
         let mut blob = RuntimeBlob::new(&wasm).unwrap();
@@ -56,8 +56,8 @@ pub(crate) fn run() {
             extra_pages: crate::HEAP_PAGES,
         })
         .unwrap();
-        let module = wasmtime::Module::new(&engine, blob.serialize()).unwrap();
-        let pre = wasmtime::Linker::<()>::new(&engine).instantiate_pre(&module).unwrap();
+        let module = wasmtime::Module::new(engine, blob.serialize()).unwrap();
+        let pre = wasmtime::Linker::<()>::new(engine).instantiate_pre(&module).unwrap();
         let mut measure = |method: &str, input: &[u8], expected: &[u8], name: &str| {
             assert_eq!(runtime::call(&executor, &mut ext, &code, method, input), expected);
             shukuzo_test_utils::bench::bench(&format!("{name} in a runtime"), CALLS, || {
@@ -69,7 +69,7 @@ pub(crate) fn run() {
                 || runtime::call(&sdk, &mut ext, &code, method, input),
             );
             shukuzo_test_utils::bench::bench(&format!("{name} with Wasmtime"), CALLS, || {
-                direct(&engine, &pre, method, input)
+                direct(engine, &pre, method, input)
             });
         };
         measure("empty", &[], &[], &format!("call an empty export with {pages} initialized pages"));
@@ -107,34 +107,11 @@ fn direct(engine: &Engine, pre: &InstancePre<()>, method: &str, input: &[u8]) ->
             as u32;
     let entry = instance.get_typed_func::<(u32, u32), u64>(&mut store, method).unwrap();
     let mut heap = FreeingBumpHeapAllocator::new(heap_base);
-    let pointer =
-        heap.allocate(&mut Linear(memory.data_mut(&mut store)), input.len() as u32).unwrap();
+    let pointer = heap
+        .allocate(&mut allocation::Linear(memory.data_mut(&mut store)), input.len() as u32)
+        .unwrap();
     memory.write(&mut store, usize::from(pointer), input).unwrap();
     let result = entry.call(&mut store, (pointer.into(), input.len() as u32)).unwrap();
     let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(result);
     memory.data(&store)[pointer as usize..pointer as usize + length as usize].to_vec()
-}
-
-struct Linear<'a>(&'a mut [u8]);
-
-impl sc_allocator::Memory for Linear<'_> {
-    fn with_access_mut<R>(&mut self, run: impl FnOnce(&mut [u8]) -> R) -> R {
-        run(self.0)
-    }
-
-    fn with_access<R>(&self, run: impl FnOnce(&[u8]) -> R) -> R {
-        run(self.0)
-    }
-
-    fn grow(&mut self, _: u32) -> Result<(), ()> {
-        Err(())
-    }
-
-    fn pages(&self) -> u32 {
-        (self.0.len() / PAGE) as u32
-    }
-
-    fn max_pages(&self) -> Option<u32> {
-        Some(self.pages())
-    }
 }

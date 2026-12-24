@@ -9,13 +9,11 @@ mod blockwork;
 mod cacheinit;
 #[path = "../../command.rs"]
 mod command;
-mod compiled;
 mod concurrent;
 mod corecalls;
 mod digests;
 mod diskload;
 mod eviction;
-mod hashing;
 mod historical;
 mod host;
 mod inspection;
@@ -50,9 +48,7 @@ fn main() -> std::process::ExitCode {
     tracing::subscriber::set_global_default(Information).expect("the benchmark's only subscriber");
     let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[
-            ("runtime", runtime::run),
             ("host", host::run),
-            ("hashing", hashing::run),
             ("historical", historical::run),
             ("storage", storage::run),
             ("stateapi", stateapi::run),

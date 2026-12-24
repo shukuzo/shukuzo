@@ -1,12 +1,10 @@
 //! Preparation from compiled runtime files beside the SDK's cache.
 
-use std::path::Path;
-
-use sc_executor::{HeapAllocStrategy, RuntimeVersionOf as _, WasmExecutor};
+use sc_executor::RuntimeVersionOf as _;
 use shukuzo_executor::Executor;
 use sp_state_machine::BasicExternalities;
 
-use crate::{HostFunctions, historical, versions};
+use crate::{historical, runtime, versions};
 
 const CALLS: u32 = 2;
 
@@ -21,7 +19,7 @@ pub(crate) fn run() {
         let source = versions::Code::new(recorded.bytes);
         let code = source.runtime();
         let mut ext = BasicExternalities::new_empty();
-        let warm_sdk = sdk(cache);
+        let warm_sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, Some(cache));
         let expected = warm_sdk.runtime_version(&mut ext, &code).unwrap();
         let warm =
             Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, Some(cache)).unwrap();
@@ -32,7 +30,9 @@ pub(crate) fn run() {
             recorded.form,
             crate::HEAP_PAGES
         );
-        let mut owners: Vec<_> = (0..CALLS + 1).map(|_| sdk(cache)).collect();
+        let mut owners: Vec<_> = (0..CALLS + 1)
+            .map(|_| runtime::sdk(crate::HEAP_PAGES, crate::KEPT, Some(cache)))
+            .collect();
         let prepare_sdk = || {
             let executor = owners.pop().unwrap();
             let mut ext = BasicExternalities::new_empty();
@@ -62,15 +62,4 @@ pub(crate) fn run() {
             prepare,
         );
     }
-}
-
-fn sdk(cache: &Path) -> WasmExecutor<HostFunctions> {
-    let heap = HeapAllocStrategy::Static { extra_pages: crate::HEAP_PAGES };
-    WasmExecutor::builder()
-        .with_onchain_heap_alloc_strategy(heap)
-        .with_offchain_heap_alloc_strategy(heap)
-        .with_max_runtime_instances(crate::LIVE.get() as usize)
-        .with_runtime_cache_size(crate::KEPT.get() as u8)
-        .with_cache_path(cache)
-        .build()
 }

@@ -7,7 +7,7 @@ use shukuzo_executor::Executor;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, BasicExternalities};
 
-use crate::{compiled, recordings, versions};
+use crate::{recordings, runtime, versions};
 
 const CALLS: u32 = 1;
 
@@ -42,6 +42,7 @@ pub(crate) fn codes() -> Vec<RecordedCode> {
 }
 
 pub(crate) fn run() {
+    let compiler = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     for recorded in codes() {
         let blob = RuntimeBlob::uncompress_if_needed(&recorded.bytes).unwrap();
         let embedded = sc_executor::read_embedded_version(&blob).unwrap();
@@ -64,7 +65,7 @@ pub(crate) fn run() {
             HEAP_PAGES = crate::HEAP_PAGES
         );
         let mut owners: Vec<_> =
-            (0..CALLS + 2).map(|_| versions::sdk(crate::KEPT.get() as usize)).collect();
+            (0..CALLS + 2).map(|_| runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None)).collect();
         let mut sdk_prepare = || {
             let executor = owners.pop().unwrap();
             let mut ext = BasicExternalities::new_empty();
@@ -92,12 +93,7 @@ pub(crate) fn run() {
         assert_eq!(version, expected);
         shukuzo_test_utils::bench::bench(&format!("{name} with a fresh executor"), CALLS, prepare);
 
-        let mut engines: Vec<_> = (0..=CALLS).map(|_| compiled::engine()).collect();
-        let compile = || {
-            let engine = engines.pop().unwrap();
-            let module = wasmtime::Module::new(&engine, &wasm).unwrap();
-            (engine, module)
-        };
+        let compile = || wasmtime::Module::new(compiler.engine(), &wasm).unwrap();
         shukuzo_test_utils::bench::bench(
             &format!(
                 "compile the Wasmtime module component for Finney spec {} {} in {} serialized bytes",

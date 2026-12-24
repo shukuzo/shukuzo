@@ -11,7 +11,7 @@ use sp_state_machine::backend::BackendRuntimeCode;
 use sp_state_machine::{Ext, OverlayedChanges, TrieBackend};
 use sp_trie::MemoryDB;
 
-use crate::{recordings, stateapi, versions};
+use crate::{recordings, runtime, stateapi};
 
 const CALLS: u32 = 1;
 
@@ -19,7 +19,7 @@ pub(crate) fn run() {
     let recorded = recordings::recordings();
     let substitutes = recordings::substitutes();
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
-    let sdk = versions::sdk(crate::KEPT.get() as usize);
+    let sdk = runtime::sdk(crate::HEAP_PAGES, crate::KEPT, None);
     for recorded in recorded {
         let nodes = recorded.proof.iter_nodes().count();
         let proof_bytes = recorded.proof.iter_nodes().map(Vec::len).sum::<usize>();

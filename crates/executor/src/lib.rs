@@ -636,6 +636,12 @@ impl Executor {
         Ok(version)
     }
 
+    /// The engine every runtime is compiled and instantiated in.
+    #[cfg(feature = "testing")]
+    pub fn engine(&self) -> &Engine {
+        self.shared.linker.engine()
+    }
+
     /// Holds an off-chain instance while an import test advances the chain.
     #[cfg(any(test, feature = "testing"))]
     pub fn occupy_offchain(&self) -> Slot<'_> {
