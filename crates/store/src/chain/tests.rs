@@ -142,10 +142,8 @@ fn ss58_format_is_imported_once() {
 #[test]
 fn sdk_chain_spec_starts_at_genesis_set() {
     let declared = generated::document(&[(generated::genesis().hash(), 0)]);
-    let mut document: serde_json::Value = serde_json::from_slice(&declared).unwrap();
-    let _ = document.as_object_mut().unwrap().remove("shukuzo").unwrap();
     let (chain, _) = Request::try_new(
-        &serde_json::to_vec(&document).unwrap(),
+        &undeclared(&[]),
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
         None,
@@ -208,23 +206,17 @@ fn chain_inputs_keep_their_identity_bytes() {
     assert_eq!(hex::encode(parity_scale_codec::Encode::encode(&extension.inputs(99))), "00");
 }
 
-/// A store's first startup derives the same genesis hard forks as a declared specification.
-#[test]
-fn first_startup_derives_genesis_hard_forks() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain = first_startup(&directory.path().join("store"), &undeclared(&[]));
-    let declared = generated::document(&[(generated::genesis().hash(), 0)]);
-    let declared = Request::try_new(&declared, &runtime::executor(), None, None).unwrap().0;
-    assert_eq!(chain.hard_forks(), declared.hard_forks());
-}
-
-/// An existing store reopens its chain with the same hard forks and refuses another genesis.
+/// A store's first startup derives the declared genesis hard forks, reopens with them, and refuses
+/// another genesis.
 #[test]
 fn existing_store_reopens_its_chain_and_refuses_another_genesis() {
     let directory = shukuzo_test_utils::directory::scratch();
     let path = directory.path().join("store");
     let document = undeclared(&[]);
     let created = first_startup(&path, &document);
+    let declared = generated::document(&[(generated::genesis().hash(), 0)]);
+    let declared = Request::try_new(&declared, &runtime::executor(), None, None).unwrap().0;
+    assert_eq!(created.hard_forks(), declared.hard_forks());
     let admission = crate::Store::admit_directory(&path, 64 << 20_u32).unwrap();
     let (chain, _) =
         Request::try_new(&document, &runtime::executor(), None, admission.chain()).unwrap();

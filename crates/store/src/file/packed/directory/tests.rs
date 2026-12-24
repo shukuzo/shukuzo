@@ -55,34 +55,6 @@ impl Directory {
         Ok(directory)
     }
 
-    pub(crate) fn check(
-        file: &File,
-        identity: crate::File,
-        footer_crc: u32,
-        binding: &[u8],
-        budget: usize,
-        checked: &parking_lot::Mutex<crate::pin::Checked>,
-    ) -> Result<(), StoreError> {
-        let footer = checked
-            .lock()
-            .rows()
-            .get(&identity.hash())
-            .filter(|row| !row.damaged())
-            .and_then(|row| row.directory().map(|(footer, _)| footer.clone()));
-        let footer = match footer {
-            Some(footer) => footer,
-            None => {
-                Self::open(file, identity, footer_crc, binding, budget)
-                    .map_err(|error| {
-                        crate::file::raw::local_error(&identity, Some(checked), error)
-                    })?
-                    .footer
-            }
-        };
-        checked.lock().record_directory(&identity.hash(), footer, Arc::from(binding));
-        Ok(())
-    }
-
     pub(crate) fn len(&self) -> u64 {
         self.footer.count
     }

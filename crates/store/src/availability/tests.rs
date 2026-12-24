@@ -29,7 +29,7 @@ pub(crate) fn same(error: &StoreError, expected: &StoreError) -> bool {
 }
 
 /// The first error of type `T` in the cause chain of `error`, held as itself or in a box.
-pub(crate) fn cause_of<T: core::error::Error + 'static>(error: &StoreError) -> Option<&T> {
+fn cause_of<T: core::error::Error + 'static>(error: &StoreError) -> Option<&T> {
     let mut cause = core::error::Error::source(error);
     while let Some(source) = cause {
         if let Some(found) = source.downcast_ref::<T>() {
@@ -423,11 +423,7 @@ fn availability_is_computed_across_missing_ranges() {
         &Kind::Storage(Storage::Changes(Entry::Extrinsics)),
         base + 1..=base + 2,
     );
-    let index = Entry::Index(scale_info::Path::from_segments_unchecked([
-        "sp_core".into(),
-        "crypto".into(),
-        "AccountId32".into(),
-    ]));
+    let index = crate::close::tests::kept_account_index();
     let published = store.core().published.load_full();
     let closed = read(
         &store,
@@ -727,11 +723,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
         ErrorKind::Exhausted
     );
     assert_eq!(tiny.remaining(), tiny.limit());
-    let index = Entry::Index(scale_info::Path::from_segments_unchecked([
-        "sp_core".into(),
-        "crypto".into(),
-        "AccountId32".into(),
-    ]));
+    let index = crate::close::tests::kept_account_index();
     let requested = BTreeSet::from([Entry::Extrinsics, index.clone()]);
     assert_eq!(
         read_budget(&store, &published, 1..=1, 1, &requested, Some(&tiny)).unwrap_err().kind(),
@@ -868,7 +860,7 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
     let first = crate::metrics::Status::capture(&store).first_state.unwrap();
     let published = store.core().published.load();
     let states = published.published.states(head.header().number);
-    assert_eq!(f64::from(first), f64::from(*states.as_ref().unwrap().start()));
+    assert_eq!(first, *states.as_ref().unwrap().start());
     let missing_block = crate::availability::unkept_in(states.as_slice(), &(3..=3)).unwrap();
     assert_eq!(missing_block, 3);
     let error = store.require_point(&head, &code, missing_block).err().unwrap();
@@ -1043,7 +1035,7 @@ pub(crate) fn assert_intervals(store: &Store) {
     if let Some(span) = published.published.states(head) {
         for number in span {
             if published.published.complete.is_some_and(|first| first <= number) {
-                let _ = values_forming_root(store, number);
+                values_forming_root(store, number);
             }
             if let Some(proof) = proven_or_refused(
                 crate::proof::produce::interval(store, number..=number, &entries, None),
@@ -1065,7 +1057,7 @@ pub(crate) fn transition_into(store: &Store, number: u32) -> bool {
 /// The value of `result`, which is either a value or the availability error of whichever step
 /// lacks what it needs: a proof never fails with another error kind. A request ending past
 /// `unclosed`, the last block the closed files hold, is refused as the open range's.
-pub(crate) fn proven_or_refused<T>(
+fn proven_or_refused<T>(
     result: Result<T, StoreError>,
     unclosed: Option<u32>,
     request: impl FnOnce() -> String,
@@ -1091,7 +1083,7 @@ type TrieRoot = fn(Vec<(Vec<u8>, Vec<u8>)>) -> sp_core::H256;
 /// The main-trie values `store` reads at finalized block `number`, asserted to form the block's
 /// state root under one state version, child tries included: where the first complete block admits
 /// a block, no timeline vouches for its state.
-fn values_forming_root(store: &Store, number: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn values_forming_root(store: &Store, number: u32) {
     let hash = store.hash(number).unwrap().unwrap();
     let header = store.header(hash).unwrap().unwrap();
     let state = store.state_at(hash, TrieCacheContext::Trusted).unwrap();
@@ -1128,7 +1120,26 @@ fn values_forming_root(store: &Store, number: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
             .contains(&header.state_root),
         "the values read at block {number}, which the first complete block admits, do not form its state root"
     );
-    main
+}
+
+#[test]
+fn require_kept_reports_first_missing_block() {
+    assert!(matches!(
+        crate::availability::require_kept(&[], &(0..=0)),
+        Err(StoreError::MissingHistory { block: 0 })
+    ));
+    let held = [2..=5, 8..=10];
+    crate::availability::require_kept(&held, &(2..=5)).unwrap();
+    crate::availability::require_kept(&held, &(8..=10)).unwrap();
+    for (range, missing) in [(0..=3, 0), (5..=8, 6), (9..=12, 11), (6..=7, 6)] {
+        assert!(
+            matches!(
+                crate::availability::require_kept(&held, &range),
+                Err(StoreError::MissingHistory { block }) if block == missing
+            ),
+            "{range:?}"
+        );
+    }
 }
 /// An entry that no file writes across blocks whose merkle values are not kept is available again
 /// where its commitment is next known and equal, as its kept files hold that state; one whose

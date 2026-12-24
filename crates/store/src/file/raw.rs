@@ -940,8 +940,7 @@ pub(crate) mod tests {
         let expected = BYTEWISE.checksum(&input);
         assert_eq!(checksum(&input), expected);
         for chunk in [1, 7, 17, 257] {
-            let appended =
-                input.chunks(chunk).fold(0, |acc, part| crc32c::crc32c_append(acc, part));
+            let appended = input.chunks(chunk).fold(0, crc32c::crc32c_append);
             assert_eq!(appended, expected, "chunk {chunk}");
         }
     }

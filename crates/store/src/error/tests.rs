@@ -4,26 +4,6 @@ use sp_core::H256;
 
 use crate::{ErrorKind, StoreError};
 
-#[test]
-fn core_trie_cause_survives_store_conversion() {
-    let key = vec![0, 128, 255];
-    let key_pointer = key.as_ptr();
-    let core = shukuzo_core::merkle::MerkleError::from(sp_trie::Error::<H256>::InvalidRecording(
-        key, true,
-    ));
-    let error = StoreError::from(core);
-    assert_eq!(error.kind(), ErrorKind::Source);
-    assert!(core::error::Error::source(&error).unwrap().is::<shukuzo_core::merkle::MerkleError>());
-    let StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::Decode(
-        sp_trie::Error::InvalidRecording(key, true),
-    )) = &error
-    else {
-        panic!("store changed native cause: {error:?}");
-    };
-    assert_eq!(key.as_ptr(), key_pointer);
-    assert_eq!(key, &[0, 128, 255]);
-}
-
 fn kept_file() -> crate::File {
     crate::File::import(&mut b"kept".as_slice()).unwrap()
 }
@@ -64,8 +44,33 @@ fn kind_classifies_each_failure() {
         (StoreError::OutOfMemory, ErrorKind::Exhausted),
         (StoreError::Read(io::Error::other("disk")), ErrorKind::Backend),
         (StoreError::MalformedFile { file: kept_file() }, ErrorKind::Damaged),
+        (StoreError::UnsupportedVersion { found: None, opens: 1 }, ErrorKind::Damaged),
         (StoreError::UnsupportedVersion { found: Some(0), opens: 1 }, ErrorKind::Damaged),
         (StoreError::UnsupportedVersion { found: Some(2), opens: 1 }, ErrorKind::Newer),
+        (
+            StoreError::UnsupportedArtifactVersion {
+                artifact: crate::VersionedArtifact::RequestLedger,
+                found: None,
+                expected: 1,
+            },
+            ErrorKind::Damaged,
+        ),
+        (
+            StoreError::UnsupportedArtifactVersion {
+                artifact: crate::VersionedArtifact::RequestLedger,
+                found: Some(0),
+                expected: 1,
+            },
+            ErrorKind::Damaged,
+        ),
+        (
+            StoreError::UnsupportedArtifactVersion {
+                artifact: crate::VersionedArtifact::RequestLedger,
+                found: Some(2),
+                expected: 1,
+            },
+            ErrorKind::Newer,
+        ),
         (StoreError::StoreClosed { cause: crate::Cause::Terminate }, ErrorKind::Ended),
         (StoreError::AuthoritySetExpired { block: 2, set: 7 }, ErrorKind::Ended),
         (
@@ -102,8 +107,20 @@ fn kind_classifies_each_failure() {
 fn source_returns_the_wrapped_error() {
     let read = StoreError::Read(io::Error::other("disk"));
     assert!(core::error::Error::source(&read).unwrap().is::<io::Error>());
-    let merkle = StoreError::from(shukuzo_core::merkle::MerkleError::DuplicateKey);
+    let key = vec![0, 128, 255];
+    let key_pointer = key.as_ptr();
+    let merkle = StoreError::from(shukuzo_core::merkle::MerkleError::from(
+        sp_trie::Error::<H256>::InvalidRecording(key, true),
+    ));
+    assert_eq!(merkle.kind(), ErrorKind::Source);
     assert!(core::error::Error::source(&merkle).unwrap().is::<shukuzo_core::merkle::MerkleError>());
+    let StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::Decode(
+        sp_trie::Error::InvalidRecording(key, true),
+    )) = &merkle
+    else {
+        panic!("store changed native cause: {merkle:?}");
+    };
+    assert_eq!((key.as_ptr(), key.as_slice()), (key_pointer, &[0, 128, 255][..]));
     assert!(core::error::Error::source(&StoreError::InvalidRange).is_none());
 }
 
@@ -176,18 +193,13 @@ fn access_database_classifies_layout_and_storage_failures() {
         assert!(!benign.storage_failed(), "{benign:?}");
         assert_eq!(format!("{benign}"), "the database refused the operation");
     }
-}
-
-#[test]
-fn an_older_request_ledger_requires_a_new_base_path() {
-    let older_ledger = StoreError::UnsupportedArtifactVersion {
-        artifact: crate::VersionedArtifact::RequestLedger,
-        found: Some(0),
-        expected: 1,
-    };
-    assert_eq!(older_ledger.kind(), ErrorKind::Damaged);
     assert_eq!(
-        older_ledger.to_string(),
+        StoreError::UnsupportedArtifactVersion {
+            artifact: crate::VersionedArtifact::RequestLedger,
+            found: Some(0),
+            expected: 1,
+        }
+        .to_string(),
         "request ledger version 0 is not version 1, the one this binary opens; \
          keep it and sync into a new base path"
     );

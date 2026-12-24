@@ -261,6 +261,7 @@ fn snapshot_preserves_point_state_and_empty_entries() {
             vec![(b"key".to_vec(), 0, Some(StorageBytes::inline(Vec::new())))],
         ),
         (Entry::Main(Entry::of(b"absent").into_owned()), Vec::new()),
+        (Entry::Child(b"absent".as_slice().into()), Vec::new()),
     ] {
         let output =
             tests::written(&current, &Kind::Storage(file::Storage::Snapshot(entry)), 0..=0)

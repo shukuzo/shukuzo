@@ -53,30 +53,33 @@ fn raw_justifications_select_kept_proofs_and_preserve_scale_errors() {
 }
 
 #[test]
-fn body_writes_persist_and_previous_layout_is_refused() {
+fn body_rows_persist_follow_forks_and_refuse_previous_layout() {
     let directory = tempfile::tempdir().unwrap();
     let db = Database::create(directory.path().join("db")).unwrap();
-    let header = Header {
+    let headers = [1, 2].map(|byte| Header {
         number: 1,
         parent_hash: sp_core::H256::zero(),
-        state_root: sp_core::H256::zero(),
+        state_root: sp_core::H256::repeat_byte(byte),
         extrinsics_root: sp_core::H256::zero(),
         digest: Default::default(),
-    };
-    let extrinsics = [OpaqueExtrinsic::from_bytes(&vec![7_u8; 128].encode()).unwrap()];
-    let encoded = (StateVersion::V1, extrinsics.as_slice()).encode();
+    });
+    let extrinsics = [vec![3_u8; 32], vec![7_u8; 300]]
+        .map(|payload| OpaqueExtrinsic::from_bytes(&payload.encode()).unwrap());
+    let encoded = extrinsics.to_vec().encode();
     let write = db.begin_write().unwrap();
     for _ in 0..2 {
-        block::insert(
-            &mut write.open_table(block::BLOCKS).unwrap(),
-            &mut write.open_table(block::BODIES).unwrap(),
-            &header.hash(),
-            &header,
-            Some(&(StateVersion::V1, extrinsics.as_slice().encode().as_slice())),
-            [],
-            0,
-        )
-        .unwrap();
+        for (header, body) in headers.iter().zip([&extrinsics[..], &[]]) {
+            block::insert(
+                &mut write.open_table(block::BLOCKS).unwrap(),
+                &mut write.open_table(block::BODIES).unwrap(),
+                &header.hash(),
+                header,
+                Some(&(StateVersion::V1, body.encode().as_slice())),
+                [],
+                0,
+            )
+            .unwrap();
+        }
     }
     write.commit().unwrap();
     drop(db);
@@ -93,13 +96,30 @@ fn body_writes_persist_and_previous_layout_is_refused() {
         read.open_table(rows),
         Err(redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })
     ));
-    let row = read
-        .open_table(block::BLOCKS)
-        .unwrap()
-        .get(block::Key { number: 1, hash: header.hash().0 })
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.value().body, Some(true));
+    let key0 = block::Key { number: 1, hash: headers[0].hash().0 };
+    let key1 = block::Key { number: 1, hash: headers[1].hash().0 };
+    assert_eq!(
+        read.open_table(block::BLOCKS).unwrap().get(key0).unwrap().unwrap().value().body,
+        Some(true)
+    );
+    let bodies = read.open_table(block::BODIES).unwrap();
+    assert_eq!(bodies.len().unwrap(), 2);
+    assert_eq!(bodies.get(key0).unwrap().unwrap().value(), encoded.as_slice());
+    assert_eq!(bodies.get(key1).unwrap().unwrap().value(), [0]);
+    assert_eq!(body(&bodies, &key0).unwrap().unwrap(), extrinsics);
+    drop((bodies, read));
+    let write = db.begin_write().unwrap();
+    block::remove(
+        &mut write.open_table(block::BLOCKS).unwrap(),
+        &mut write.open_table(block::BODIES).unwrap(),
+        &key0,
+    )
+    .unwrap();
+    write.commit().unwrap();
+    let read = db.begin_read().unwrap();
+    assert!(read.open_table(block::BLOCKS).unwrap().get(key0).unwrap().is_none());
+    assert!(read.open_table(block::BODIES).unwrap().get(key0).unwrap().is_none());
+    assert_eq!(body(&read.open_table(block::BODIES).unwrap(), &key1).unwrap().unwrap(), []);
     let previous = Database::create(directory.path().join("previous")).unwrap();
     let write = previous.begin_write().unwrap();
     let _ = write.open_table(old).unwrap();
@@ -110,14 +130,6 @@ fn body_writes_persist_and_previous_layout_is_refused() {
         previous.begin_read().unwrap().open_table(block::BLOCKS),
         Err(redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })
     ));
-
-    let restored = body(
-        &read.open_table(block::BODIES).unwrap(),
-        &block::Key { number: 1, hash: header.hash().0 },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!((StateVersion::V1, restored).encode(), encoded);
 }
 
 #[test]
@@ -397,91 +409,6 @@ fn body_reads_allocate_only_the_returned_extrinsics() {
 }
 
 #[test]
-fn body_rows_follow_forks_and_transaction_lifetimes() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::create(directory.path().join("db")).unwrap();
-    let headers = [1, 2].map(|byte| Header {
-        number: 1,
-        parent_hash: sp_core::H256::zero(),
-        state_root: sp_core::H256::repeat_byte(byte),
-        extrinsics_root: sp_core::H256::zero(),
-        digest: Default::default(),
-    });
-    let payloads = [vec![3_u8; 32], vec![7_u8; 64]];
-    let extrinsics = payloads
-        .iter()
-        .map(|bytes| OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap())
-        .collect::<Vec<_>>();
-    let write = db.begin_write().unwrap();
-    {
-        let mut blocks = write.open_table(block::BLOCKS).unwrap();
-        let mut bodies = write.open_table(block::BODIES).unwrap();
-        for header in &headers {
-            block::insert(
-                &mut blocks,
-                &mut bodies,
-                &header.hash(),
-                header,
-                Some(&(StateVersion::V1, extrinsics.as_slice().encode().as_slice())),
-                [],
-                0,
-            )
-            .unwrap();
-        }
-    }
-    write.commit().unwrap();
-    let captured = db.begin_read().unwrap();
-    let write = db.begin_write().unwrap();
-    block::remove(
-        &mut write.open_table(block::BLOCKS).unwrap(),
-        &mut write.open_table(block::BODIES).unwrap(),
-        &block::Key { number: 1, hash: headers[0].hash().0 },
-    )
-    .unwrap();
-    write.commit().unwrap();
-    let read = db.begin_read().unwrap();
-    assert!(
-        read.open_table(block::BLOCKS)
-            .unwrap()
-            .get(block::Key { number: 1, hash: headers[0].hash().0 })
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        read.open_table(block::BODIES)
-            .unwrap()
-            .get(block::Key { number: 1, hash: headers[0].hash().0 })
-            .unwrap()
-            .is_none()
-    );
-    for (read, header) in [(&captured, &headers[0]), (&read, &headers[1])] {
-        let restored = body(
-            &read.open_table(block::BODIES).unwrap(),
-            &block::Key { number: 1, hash: header.hash().0 },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(restored, extrinsics);
-    }
-    let write = db.begin_write().unwrap();
-    block::remove(
-        &mut write.open_table(block::BLOCKS).unwrap(),
-        &mut write.open_table(block::BODIES).unwrap(),
-        &block::Key { number: 1, hash: headers[1].hash().0 },
-    )
-    .unwrap();
-    drop(write);
-    let read = db.begin_read().unwrap();
-    let restored = body(
-        &read.open_table(block::BODIES).unwrap(),
-        &block::Key { number: 1, hash: headers[1].hash().0 },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(restored, extrinsics);
-}
-
-#[test]
 fn finalized_ranges_do_not_choose_unfinalized_forks() {
     let directory = tempfile::tempdir().unwrap();
     let db = Database::create(directory.path().join("db")).unwrap();
@@ -525,47 +452,6 @@ fn finalized_ranges_do_not_choose_unfinalized_forks() {
         .is_none()
     );
     assert!(block::rows(&read, 2..=2, 1).unwrap().next().is_none());
-}
-
-/// A block's open body is one row holding the network encoding of its extrinsics, as
-/// `sc-client-db` keeps one BODY value per block; an empty body is the zero-count row.
-#[test]
-fn a_body_is_one_row_holding_its_encoded_extrinsics() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::create(directory.path().join("db")).unwrap();
-    let headers = [1, 2].map(|byte| Header {
-        number: 1,
-        parent_hash: sp_core::H256::zero(),
-        state_root: sp_core::H256::repeat_byte(byte),
-        extrinsics_root: sp_core::H256::zero(),
-        digest: Default::default(),
-    });
-    let body = [vec![3_u8; 32], vec![7_u8; 300]]
-        .map(|payload| OpaqueExtrinsic::from_bytes(&payload.encode()).unwrap());
-    let write = db.begin_write().unwrap();
-    for (header, body) in headers.iter().zip([&body[..], &[]]) {
-        block::insert(
-            &mut write.open_table(block::BLOCKS).unwrap(),
-            &mut write.open_table(block::BODIES).unwrap(),
-            &header.hash(),
-            header,
-            Some(&(StateVersion::V1, body.encode().as_slice())),
-            [],
-            0,
-        )
-        .unwrap();
-    }
-    write.commit().unwrap();
-    let read = db.begin_read().unwrap();
-    let rows: redb::TableDefinition<'_, block::Key, &'static [u8]> =
-        redb::TableDefinition::new("bodies");
-    let rows = read.open_table(rows).unwrap();
-    let row = |header: &Header| {
-        rows.get(block::Key { number: 1, hash: header.hash().0 }).unwrap().unwrap().value().to_vec()
-    };
-    assert_eq!(row(&headers[0]), body.to_vec().encode());
-    assert_eq!(row(&headers[1]), [0]);
-    assert_eq!(rows.len().unwrap(), 2);
 }
 
 /// A body row's walk yields each extrinsic's encoding and payload, and refuses a row its count

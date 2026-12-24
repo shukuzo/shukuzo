@@ -204,6 +204,7 @@ fn file_kinds_decode_their_bytes_and_refuse_trailing_or_short_inputs() {
         assert_eq!(kind.size_hint(), 1);
         assert_eq!(Kind::decode_all(&mut kind.encode().as_slice()).unwrap(), kind);
     }
+    let _ = Kind::decode_all(&mut [255_u8].as_slice()).unwrap_err();
 }
 
 #[test]

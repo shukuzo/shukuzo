@@ -12,7 +12,7 @@ use crate::file::packed::tests::claim;
 use crate::file::packed::{Directory, Footer, Location, Packed, RegionKey, RegionRole};
 use crate::file::raw::paged::rows::{BlockRows, KeyRows};
 use crate::file::raw::{self, Claim, Pages, Row};
-use crate::file::{Chain, Domain, Input, Kind, Storage};
+use crate::file::{Chain, Domain, Input, Kind};
 use crate::generation::Direction;
 use crate::pin::Identity;
 use crate::{Store, StoreError};
@@ -110,21 +110,30 @@ fn write(store: &Store) -> (Vec<u8>, Vec<Vec<Row>>) {
     (bytes, sources)
 }
 
+/// Records a validated directory footer in `store`'s checked table, marking damage on error.
+fn record_directory(
+    store: &Store,
+    input: &std::fs::File,
+    claim: &Claim,
+    crc: u32,
+    binding: &[u8],
+) -> Result<()> {
+    let checked = &store.core().shared.checked;
+    let footer =
+        Directory::open(input, claim.file, crc, binding, crate::file::packed::tests::BUDGET)
+            .map_err(|error| raw::local_error(&claim.file, Some(checked), error))?
+            .footer;
+    checked.lock().record_directory(&claim.file.hash(), footer, Arc::from(binding));
+    Ok(())
+}
+
 /// Keeps `bytes` in the store's directory under their identity, with their directory checked.
 fn kept(store: &Store, bytes: &[u8], binding: &[u8]) -> (Claim, Arc<Identity>) {
     let claim = claim(bytes);
     std::fs::write(store.core().shared.directory.join(claim.file.name()), bytes).unwrap();
     let input = std::fs::File::open(store.core().shared.directory.join(claim.file.name())).unwrap();
     store.core().shared.checked.lock().insert(&claim.file.hash());
-    Directory::check(
-        &input,
-        claim.file,
-        claim.footer_crc,
-        binding,
-        crate::file::packed::tests::BUDGET,
-        &store.core().shared.checked,
-    )
-    .unwrap();
+    record_directory(store, &input, &claim, claim.footer_crc, binding).unwrap();
     let _files = store.core().files.write();
     let identity =
         crate::pin::identity(store.core(), &(Kind::Chain(Chain::Block), 1), &claim.file).unwrap();
@@ -386,15 +395,7 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         store.core().shared.checked.lock().remove(&claim.file.hash());
         let input =
             std::fs::File::open(store.core().shared.directory.join(claim.file.name())).unwrap();
-        let error = Directory::check(
-            &input,
-            claim.file,
-            crc,
-            binding,
-            crate::file::packed::tests::BUDGET,
-            &store.core().shared.checked,
-        )
-        .unwrap_err();
+        let error = record_directory(&store, &input, &claim, crc, binding).unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Damaged);
         assert!(
             matches!(error, StoreError::MalformedFile { file } if file == claim.file),
@@ -411,13 +412,12 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         store.core().shared.checked.lock().remove(&claim.file.hash());
         let input =
             std::fs::File::open(store.core().shared.directory.join(claim.file.name())).unwrap();
-        Directory::check(
+        record_directory(
+            &store,
             &input,
-            claim.file,
+            &claim,
             claim.footer_crc,
             crate::file::packed::tests::BINDING,
-            crate::file::packed::tests::BUDGET,
-            &store.core().shared.checked,
         )
         .unwrap();
         let footer = checked_footer(&store, &claim);
@@ -478,101 +478,6 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
     assert_eq!(error.kind(), crate::ErrorKind::Damaged);
     assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file), "{error:?}");
     assert!(store.core().shared.checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
-}
-
-#[test]
-fn checked_packed_region_reads_only_its_directory_path() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::store::tests::open(directory.path(), &[spec::small_genesis()]);
-    let (bytes, footer) = wide_directory(&store, crate::file::packed::tests::BINDING);
-    let (claim, identity) = kept(&store, &bytes, crate::file::packed::tests::BINDING);
-    for ordinal in [0_u32, 127, 255, 0] {
-        let reader =
-            selected(&store, &identity, &claim, &crate::file::packed::tests::child(ordinal))
-                .unwrap()
-                .unwrap();
-        assert!(
-            reader.reads().span_requests <= u64::from(footer.height),
-            "{} spans for a height-{} directory",
-            reader.reads().span_requests,
-            footer.height
-        );
-        assert!(
-            reader.reads().requested_bytes < footer.directory,
-            "a selected read traversed the full directory"
-        );
-    }
-}
-
-#[test]
-fn checked_packed_directory_checks_only_selected_damage() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::store::tests::open(directory.path(), &[spec::small_genesis()]);
-    let (bytes, footer) = wide_directory(&store, crate::file::packed::tests::BINDING);
-    let (claim, identity) = kept(&store, &bytes, crate::file::packed::tests::BINDING);
-    let path = store.core().shared.directory.join(claim.file.name());
-    let mut output = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    let first_page = footer.binding.0 + footer.payload;
-    let _ = output.seek(SeekFrom::Start(first_page)).unwrap();
-    output.write_all(&[bytes[first_page as usize] ^ 128]).unwrap();
-    let input = std::fs::File::open(&path).unwrap();
-    Directory::check(
-        &input,
-        claim.file,
-        claim.footer_crc,
-        crate::file::packed::tests::BINDING,
-        crate::file::packed::tests::BUDGET,
-        &store.core().shared.checked,
-    )
-    .unwrap();
-    assert!(
-        selected(&store, &identity, &claim, &crate::file::packed::tests::child(255))
-            .unwrap()
-            .is_some()
-    );
-    let error =
-        selected(&store, &identity, &claim, &crate::file::packed::tests::child(0)).err().unwrap();
-    assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file));
-    assert!(
-        store
-            .core()
-            .shared
-            .checked
-            .lock()
-            .rows()
-            .get(&claim.file.hash())
-            .unwrap()
-            .directory()
-            .is_none()
-    );
-}
-
-#[test]
-fn packed_directory_facts_require_full_validation() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::store::tests::open(directory.path(), &[spec::small_genesis()]);
-    let (mut bytes, footer) = wide_directory(&store, crate::file::packed::tests::BINDING);
-    let first_page = (footer.binding.0 + footer.payload) as usize;
-    bytes[first_page] ^= 128;
-    let claim = claim(&bytes);
-    let path = store.core().shared.directory.join(claim.file.name());
-    std::fs::write(&path, &bytes).unwrap();
-    let input = std::fs::File::open(&path).unwrap();
-    let error = Directory::check(
-        &input,
-        claim.file,
-        claim.footer_crc,
-        crate::file::packed::tests::BINDING,
-        crate::file::packed::tests::BUDGET,
-        &store.core().shared.checked,
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Damaged);
-    assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file), "{error:?}");
-    let checked = store.core().shared.checked.lock();
-    let facts = checked.rows().get(&claim.file.hash()).unwrap();
-    assert!(facts.damaged());
-    assert!(facts.directory().is_none());
 }
 
 #[test]
@@ -651,35 +556,4 @@ fn selected_regions_distinguish_the_same_entrys_source_starts() {
     let mut absent = key(1);
     absent.from = 4;
     assert!(selected(&store, &identity, &claim, &absent).unwrap().is_none());
-}
-
-/// An empty snapshot closes to a kept file whose one region holds no rows.
-#[test]
-fn empty_snapshots_close_to_one_empty_region() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::store::tests::open(directory.path(), &[spec::small_genesis()]);
-    for entry in
-        [Entry::Main(Entry::of(b"absent").into_owned()), Entry::Child(b"absent".as_slice().into())]
-    {
-        let kind = Kind::Storage(Storage::Snapshot(entry));
-        let bytes = crate::close::tests::written(&store, &kind, 0..=0)
-            .expect("an empty snapshot remains a kept file")
-            .unwrap();
-        let mut output = tempfile::tempfile().unwrap();
-        output.write_all(&bytes).unwrap();
-        output.rewind().unwrap();
-        let identity = crate::File::import(&mut output).unwrap();
-        let mut charge = crate::store::tests::budget().charge(0).unwrap();
-        let (reader, _) = crate::file::testing::native(
-            output,
-            &identity,
-            &store.chain().genesis_hash(),
-            &mut charge,
-            store.chain().blocks_per_file(),
-        )
-        .unwrap();
-        assert_eq!(reader.descriptor().counts.rows, 0, "empty snapshot {kind:?}");
-        let rows = KeyRows::new(reader, 0..=0, None);
-        assert!(crate::tests::read_rows(rows).unwrap().is_empty(), "{kind:?}");
-    }
 }

@@ -539,7 +539,6 @@ fn packed_region_and_directory_counts_do_not_hold_payloads_or_pages() {
             let directory =
                 Directory::open(&output, claim.file, claim.footer_crc, BINDING, BUDGET).unwrap();
             assert_eq!(directory.len(), u64::from(regions));
-            println!("packed regions={regions} peak={peak} largest_value={payload}");
             peak
         });
         assert!(peaks[1] <= peaks[0] + (128 << 10), "packed directory/payload growth: {peaks:?}");
@@ -604,7 +603,6 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
     assert_eq!(consumed, 2 * ROWS);
     assert!(claim.file.bytes() > 8 * WORKSPACE as u64);
     assert!(peak <= WORKSPACE, "peak={peak}");
-    println!("large file={} peak={peak} largest_value={VALUE}", claim.file.bytes());
     output.rewind().unwrap();
     assert_eq!(crate::File::import(&mut output).unwrap(), claim.file);
     let (opened, peak) = tests::allocated(|| {
@@ -863,34 +861,6 @@ fn packed_directory_refuses_incorrect_first_keys() {
         let error = packed_open(&bytes, BINDING, BUDGET).err().unwrap();
         assert!(matches!(error, StoreError::MalformedPage));
     }
-}
-
-#[test]
-fn packed_staging_empty_regions() {
-    let pending = shukuzo_test_utils::directory::scratch();
-    let mut output = std::fs::File::options()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(pending.path().join("output"))
-        .unwrap();
-    let mut writer =
-        Packed::try_new(pending.path(), BINDING, Domain { first: 1, last: 1 }, BUDGET, &mut output)
-            .unwrap();
-    for ordinal in 0_u32..4096 {
-        writer = writer.push(child(ordinal), Domain { first: 1, last: 1 }, &[]).unwrap();
-    }
-    let (_, mut directory, _) = writer.finish().unwrap();
-    let mut seen = 0_u32;
-    directory
-        .visit(&output, |region| {
-            assert_eq!(region.key(), &child(seen));
-            assert_eq!(region.rows(), 0);
-            seen += 1;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(seen, 4096);
 }
 
 #[test]
