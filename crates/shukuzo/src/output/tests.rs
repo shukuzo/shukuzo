@@ -118,6 +118,28 @@ async fn query_output_renders_as_designed() {
     assert_eq!(output::footer(1, 1_500), "\n1 row in 1.5 s\n");
 }
 
+#[tokio::test]
+async fn leading_empty_batch_does_not_lock_table_widths() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("block", DataType::UInt32, false),
+        Field::new("pallet", DataType::Utf8, false),
+    ]));
+    let empty = RecordBatch::new_empty(Arc::clone(&schema));
+    let data = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(UInt32Array::from(vec![9_285_402, 7])),
+            Arc::new(StringArray::from(vec!["System", "Aura"])),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        table(&schema, vec![empty.clone(), data.clone()]).await,
+        table(&schema, vec![data]).await
+    );
+    assert_eq!(table(&schema, vec![empty]).await, (String::from("block    pallet\n"), 0));
+}
+
 struct Destination {
     write_fails: bool,
     bytes: Arc<Mutex<Vec<u8>>>,

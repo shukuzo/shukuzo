@@ -108,6 +108,9 @@ fn write_batch<W: Write + Send>(
     let rows = batch.num_rows();
     match writer {
         Sink::Table { output, text, widths } => {
+            if rows == 0 {
+                return Ok(());
+            }
             let values = values(text, batch)?;
             let table = match widths {
                 Some(widths) => lines(schema, &values, widths, rows),
