@@ -1987,8 +1987,8 @@ fn chain_sync_peers_join_at_the_warp_target() {
         assert_eq!(requested(strategy.actions(&handle).unwrap(), &downloader), []);
     }
     assert!(strategy.is_major_syncing());
-    let (initial, mut transitions) = strategy.sync_transitions().subscribe();
-    assert!(initial);
+    let mut transitions = strategy.sync_transitions();
+    assert!(*transitions.borrow_and_update());
     assert_eq!(strategy.num_peers(), 2);
     let status = strategy.status();
     assert_eq!((status.state, status.num_peers), (SyncState::Downloading { target: 0 }, 2));
@@ -2002,12 +2002,10 @@ fn chain_sync_peers_join_at_the_warp_target() {
     );
     assert_eq!(strategy.num_peers(), 2);
     assert!(!strategy.is_major_syncing());
-    assert!(!transitions.try_recv().unwrap());
+    assert!(transitions.has_changed().unwrap());
+    assert!(!*transitions.borrow_and_update());
     assert!(!strategy.is_major_syncing());
-    assert!(matches!(
-        transitions.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-    ));
+    assert!(!transitions.has_changed().unwrap());
 
     let late = PeerId::random();
     strategy.add_peer(late, next.hash(), 101);

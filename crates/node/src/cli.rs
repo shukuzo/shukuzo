@@ -96,6 +96,11 @@ pub(crate) const RPC_PORT: u16 = 9944;
 const PROMETHEUS_PORT: u16 = 9615;
 pub const FLIGHT_PORT: u16 = 8815;
 
+/// A local HTTP URI for `port` on `127.0.0.1`.
+pub(crate) fn localhost_uri(port: u16) -> url::Url {
+    url::Url::parse(&format!("http://127.0.0.1:{port}")).expect("a localhost port URI parses")
+}
+
 /// The SDK's peer slots (`network_params.rs:97-120`): outgoing, incoming full and incoming light
 /// peers, and the peers asked for an announced block.
 const OUT_PEERS: u32 = 8;

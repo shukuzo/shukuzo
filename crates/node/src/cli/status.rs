@@ -42,12 +42,6 @@ pub struct Status {
     pub uri: url::Url,
 }
 
-/// The local node's JSON-RPC URI, at its default port.
-pub fn default_uri() -> url::Url {
-    url::Url::parse(&format!("http://127.0.0.1:{}", crate::cli::RPC_PORT))
-        .expect("the default JSON-RPC URI parses")
-}
-
 impl Status {
     /// Reads the node once, independently of its storage path and metrics endpoint.
     pub async fn run(&self) -> Result<String, StatusError> {

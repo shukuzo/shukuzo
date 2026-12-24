@@ -111,7 +111,7 @@ pub struct Prove {
 }
 
 /// What a proof covers.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Scope {
     Point { at: BlockId<Block>, keys: Vec<StorageKey>, trie: Option<ChildInfo> },
     Interval { from: u32, to: u32, entries: Vec<Entry> },
@@ -154,13 +154,13 @@ impl Arguments {
                 reader.once(&mut self.at, option, at)?;
             }
             "key" => {
-                let Ok(key) = key(text) else {
+                let Ok(key) = cli::bytes(text).map(StorageKey) else {
                     return Err(reader.invalid(option, value, expected));
                 };
                 self.keys.push(key);
             }
             "trie" => {
-                let Ok(child) = trie(text) else {
+                let Ok(child) = cli::bytes(text).map(|key| ChildInfo::new_default(&key)) else {
                     return Err(reader.invalid(option, value, expected));
                 };
                 reader.once(&mut self.trie, option, child)?;
@@ -217,48 +217,30 @@ const KEY: &str = "0x-prefixed hex bytes";
 const NUMBER: &str = "a block number";
 const ENTRY: &str = "Pallet.Entry, a 0x-prefixed child key or a complete type path";
 
-pub(crate) fn key(input: &str) -> Result<StorageKey, cli::ArgumentError> {
-    cli::bytes(input).map(StorageKey)
-}
-
-pub(crate) fn trie(input: &str) -> Result<ChildInfo, cli::ArgumentError> {
-    cli::bytes(input).map(|key| ChildInfo::new_default(&key))
-}
-
 impl Prove {
     /// Reads the proof on Tokio's blocking pool; an interrupted command leaves that read running
     /// until it ends.
     /// Writes the proof only when `verify` verifies it within `budget`, `VERIFY_BYTES` for the
     /// command.
     pub async fn run(&self, store: Arc<Store>, budget: usize) -> Result<(), ProofError> {
-        let proof = match &self.scope {
-            Scope::Point { at, keys, trie } => {
-                let (at, trie) = (*at, trie.clone());
-                let keys = keys.iter().map(|key| key.0.clone()).collect();
-                let store = Arc::clone(&store);
-                crate::blocking::run(move || {
-                    let block = number(&store, &at)?;
-                    produce::point(&store, block, trie, &keys, None)
-                        .map_err(|error| refused(proof::VERIFY_BYTES, ProofError::from(error)))
-                })
-                .await??
-            }
-            Scope::Interval { from, to, entries } => {
-                let (from, to) = (*from, *to);
-                let entries = entries.iter().cloned().collect();
-                let store = Arc::clone(&store);
-                crate::blocking::run(move || {
-                    produce::interval(&store, from..=to, &entries, None)
-                        .map_err(|error| refused(proof::VERIFY_BYTES, ProofError::from(error)))
-                })
-                .await??
-            }
-        };
-        let bytes = proof.encode();
-        drop(proof);
-        // reason: `verify` holds a proof's merkle values for every block it proves, which no
-        // whole-file read bounds, so a proof is written only once it verifies as `verify` reads it.
+        let scope = self.scope.clone();
         let bytes = crate::blocking::run(move || {
+            let proof = match scope {
+                Scope::Point { at, keys, trie } => {
+                    let block = number(&store, &at)?;
+                    let keys = keys.into_iter().map(|key| key.0).collect();
+                    produce::point(&store, block, trie, &keys, None)
+                }
+                Scope::Interval { from, to, entries } => {
+                    let entries = entries.into_iter().collect();
+                    produce::interval(&store, from..=to, &entries, None)
+                }
+            }
+            .map_err(|error| refused(proof::VERIFY_BYTES, ProofError::from(error)))?;
+            let bytes = proof.encode();
+            drop(proof);
+            // reason: `verify` holds a proof's merkle values for every block it proves, which no
+            // whole-file read bounds, so a proof is written only once it verifies as `verify` reads it.
             checked(&bytes[..], store.chain(), budget)
                 .map(drop)
                 .map_err(|error| refused(budget, error))?;

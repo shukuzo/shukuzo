@@ -11,7 +11,6 @@ use sc_consensus::{
 };
 use sc_consensus_aura::{BuildVerifierParams, CheckForEquivocation, CompatibilityMode, PqAuraPair};
 use sc_consensus_babe::{BabeBlockImport, BabeVerifier};
-use sc_executor::error::WasmError;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
@@ -20,13 +19,13 @@ use shukuzo_store::Store;
 use shukuzo_store::prepare::Target;
 use sp_api::{ApiExt as _, ProvideRuntimeApi as _};
 use sp_consensus_babe::{BabeApi, BabeConfiguration};
-use sp_core::H256;
 use sp_runtime::DigestItem;
 use sp_runtime::traits::Header as _;
 use sp_state_machine::Backend as _;
 
+use crate::prepared::Import;
 use crate::service::consensus::ConsensusMode;
-use crate::service::{Client, Import, TransactionPool};
+use crate::service::{Client, TransactionPool};
 
 /// The Aura and BABE verifiers and block imports of Subtensor's import queue.
 ///
@@ -70,101 +69,22 @@ type Built = std::collections::HashMap<
     core::hash::BuildHasherDefault<std::hash::DefaultHasher>,
 >;
 
-/// Reasons a consensus engine is not built or restored.
-#[derive(Debug)]
-pub(crate) enum EngineError {
-    /// A blockchain call of the SDK client failed.
-    CallClient(Box<sp_blockchain::Error>),
-    /// `BabeApi_configuration` failed in the received state's runtime.
-    CallRuntime(Box<sc_executor::error::Error>),
-    /// A runtime API call failed.
-    CallRuntimeApi(Box<sp_api::ApiError>),
-    /// The received state's `:code` does not decompress to a runtime.
-    DecompressCode(WasmError),
-    /// The runtime authors no BABE blocks under the configuration it answered.
-    InvalidBabeConfiguration {
-        /// The slot duration, in milliseconds.
-        slot_duration: u64,
-        /// The epoch length, in slots.
-        epoch_length: u64,
-        /// The number of authorities.
-        authorities: usize,
-    },
-    /// The BABE configuration the received state's runtime answered does not decode.
-    MalformedConfiguration(parity_scale_codec::Error),
-    /// The received state has no `:code`.
-    MissingCode,
-    /// The state import of `hash` carries no received state.
-    MissingReceivedState {
-        /// The imported block.
-        hash: H256,
-    },
-    /// The received state refused to read its `:code`; its message is attached, the only form
-    /// the state's backend gives it in.
-    ReadCode(String),
-    /// The client holds no header of the consensus head `hash`.
-    UnknownHead {
-        /// The head's hash.
-        hash: H256,
-    },
-}
-
-impl From<Box<sp_blockchain::Error>> for EngineError {
-    fn from(source: Box<sp_blockchain::Error>) -> Self {
-        Self::CallClient(source)
-    }
-}
-
-impl From<Box<sp_api::ApiError>> for EngineError {
-    fn from(source: Box<sp_api::ApiError>) -> Self {
-        Self::CallRuntimeApi(source)
-    }
-}
-
-/// The SDK client's error for `failure`, as the SDK's own engines and executor report it: the
-/// block import and the verifiers read this form.
-pub(crate) fn client_error(failure: EngineError) -> sp_blockchain::Error {
-    match failure {
-        EngineError::CallClient(source) => *source,
-        EngineError::CallRuntime(source) => sp_blockchain::Error::Application(source),
-        EngineError::CallRuntimeApi(source) => sp_blockchain::Error::RuntimeApiError(*source),
-        EngineError::DecompressCode(source) => sp_blockchain::Error::Application(Box::new(source)),
-        EngineError::InvalidBabeConfiguration { slot_duration, epoch_length, authorities } => {
-            sp_blockchain::Error::Consensus(sp_consensus::Error::Other(Box::<
-                dyn core::error::Error + Send + Sync,
-            >::from(
-                format!(
-                "the runtime authors no BABE blocks: slot duration {slot_duration} ms, epoch \
-                     length {epoch_length} slots, {authorities} authorities"
-            )
-            )))
-        }
-        EngineError::MalformedConfiguration(source) => {
-            sp_blockchain::Error::CallResultDecode("failed to decode BABE configuration", source)
-        }
-        EngineError::MissingCode => sp_blockchain::Error::Backend(String::from(
-            "BabeApi_configuration over a state without :code",
-        )),
-        EngineError::MissingReceivedState { hash } => sp_blockchain::Error::Backend(format!(
-            "the state import of {hash:#x} carries no received state"
-        )),
-        EngineError::ReadCode(message) => sp_blockchain::Error::Storage(message),
-        EngineError::UnknownHead { hash } => {
-            sp_blockchain::Error::UnknownBlock(format!("consensus head {hash:#x}"))
-        }
-    }
-}
-
 /// `config` if the runtime that answered it authors BABE blocks: a slot and an epoch that last,
 /// and authorities to author them. Subtensor's runtime answers BABE's configuration with zero
 /// durations and no authorities before it does, and a header naming BABE there is no BABE block.
-fn authoring(config: BabeConfiguration) -> Result<BabeConfiguration, EngineError> {
+fn authoring(config: BabeConfiguration) -> Result<BabeConfiguration, Box<sp_blockchain::Error>> {
     if config.slot_duration == 0 || config.epoch_length == 0 || config.authorities.is_empty() {
-        return Err(EngineError::InvalidBabeConfiguration {
-            slot_duration: config.slot_duration,
-            epoch_length: config.epoch_length,
-            authorities: config.authorities.len(),
-        });
+        return Err(Box::new(sp_blockchain::Error::Consensus(sp_consensus::Error::Other(Box::<
+            dyn core::error::Error + Send + Sync,
+        >::from(
+            format!(
+                "the runtime authors no BABE blocks: slot duration {} ms, epoch \
+                 length {} slots, {} authorities",
+                config.slot_duration,
+                config.epoch_length,
+                config.authorities.len(),
+            ),
+        )))));
     }
     Ok(config)
 }
@@ -194,7 +114,10 @@ impl Engines {
 
     /// Resets the live chain's BABE engine to the one the best block's verified state selects,
     /// and returns that block's mode. `BabeApi_configuration` runs only here.
-    pub(crate) fn restore(&self, store: &Store) -> Result<Arc<ConsensusMode>, EngineError> {
+    pub(crate) fn restore(
+        &self,
+        store: &Store,
+    ) -> Result<Arc<ConsensusMode>, Box<sp_blockchain::Error>> {
         let _import_guard = store.import_lock().read();
         let chain = self.babe_configuration()?.map(|config| self.build(config)).transpose()?;
         let selected = match &chain {
@@ -214,10 +137,12 @@ impl Engines {
     pub(crate) fn selected(
         &self,
         previous: &Arc<ConsensusMode>,
-    ) -> Result<Arc<ConsensusMode>, EngineError> {
+    ) -> Result<Arc<ConsensusMode>, Box<sp_blockchain::Error>> {
         let best = self.client.info().best_hash;
-        let Some(header) = self.client.header(best).map_err(Box::new)? else {
-            return Err(EngineError::UnknownHead { hash: best });
+        let Some(header) = self.client.header(best)? else {
+            return Err(Box::new(sp_blockchain::Error::UnknownBlock(format!(
+                "consensus head {best:#x}"
+            ))));
         };
         if is_babe_digest(&header) {
             let chain = self.babe.chain.lock().clone();
@@ -245,26 +170,28 @@ impl Engines {
         }
     }
 
-    fn babe_configuration(&self) -> Result<Option<BabeConfiguration>, EngineError> {
+    fn babe_configuration(&self) -> Result<Option<BabeConfiguration>, Box<sp_blockchain::Error>> {
         let info = self.client.info();
         if info.finalized_state.is_none() {
             return Ok(None);
         }
-        let head = self.client.header(info.best_hash).map_err(Box::new)?;
-        let Some(header) = head else {
-            return Err(EngineError::UnknownHead { hash: info.best_hash });
+        let Some(header) = self.client.header(info.best_hash)? else {
+            return Err(Box::new(sp_blockchain::Error::UnknownBlock(format!(
+                "consensus head {:#x}",
+                info.best_hash
+            ))));
         };
         if !is_babe_digest(&header)
             || self
                 .client
                 .runtime_api()
                 .api_version::<dyn BabeApi<Block>>(info.best_hash)
-                .map_err(Box::new)?
+                .map_err(sp_blockchain::Error::RuntimeApiError)?
                 .is_none()
         {
             return Ok(None);
         }
-        let config = sc_consensus_babe::configuration(&*self.client).map_err(Box::new)?;
+        let config = sc_consensus_babe::configuration(&*self.client)?;
         if config.slot_duration == 0 && config.epoch_length == 0 && config.authorities.is_empty() {
             return Ok(None);
         }
@@ -279,7 +206,10 @@ impl Engines {
     /// state's, and BABE's own state import reads its epochs from it; they are kept once the
     /// client has checked that state against the header. The configuration supplies only BABE's first `Epoch`; later ones come
     /// from headers and BABE's own auxiliary data.
-    fn babe(&self, block: &BlockImportParams<Block>) -> Result<Arc<Babe>, EngineError> {
+    fn babe(
+        &self,
+        block: &BlockImportParams<Block>,
+    ) -> Result<Arc<Babe>, Box<sp_blockchain::Error>> {
         let chain = self.babe.chain.lock().clone();
         if let Some(babe) = chain {
             return Ok(babe);
@@ -291,7 +221,7 @@ impl Engines {
                 self.client
                     .runtime_api()
                     .configuration(*block.header.parent_hash())
-                    .map_err(Box::new)?
+                    .map_err(sp_blockchain::Error::RuntimeApiError)?
             };
         let config = authoring(config)?;
         let key = config.encode();
@@ -316,13 +246,12 @@ impl Engines {
     }
 
     /// BABE's verifier and block import under `config`, over these engines' GRANDPA import.
-    fn build(&self, config: BabeConfiguration) -> Result<Arc<Babe>, EngineError> {
+    fn build(&self, config: BabeConfiguration) -> Result<Arc<Babe>, Box<sp_blockchain::Error>> {
         let (block_import, link) = sc_consensus_babe::block_import(
             config.clone(),
             self.grandpa.clone(),
             Arc::clone(&self.client),
-        )
-        .map_err(Box::new)?;
+        )?;
         Ok(Arc::new(Babe {
             verifier: self.babe_verifier(config, &link),
             block_import,
@@ -359,27 +288,35 @@ impl Engines {
     fn configuration(
         &self,
         block: &BlockImportParams<Block>,
-    ) -> Result<BabeConfiguration, EngineError> {
+    ) -> Result<BabeConfiguration, Box<sp_blockchain::Error>> {
         let hash = block.post_hash();
-        let state: &shukuzo_store::execution::Completed = match self
-            .received
-            .as_ref()
-            .filter(|target| target.header().hash() == hash)
-        {
-            Some(Target::Received(completed)) => completed,
-            Some(Target::Committed { block: _, body: _ }) => {
-                let parent = *block.header.parent_hash();
-                return Ok(self.client.runtime_api().configuration(parent).map_err(Box::new)?);
-            }
-            None => return Err(EngineError::MissingReceivedState { hash }),
-        };
+        let state: &shukuzo_store::execution::Completed =
+            match self.received.as_ref().filter(|target| target.header().hash() == hash) {
+                Some(Target::Received(completed)) => completed,
+                Some(Target::Committed { block: _, body: _ }) => {
+                    let parent = *block.header.parent_hash();
+                    return self
+                        .client
+                        .runtime_api()
+                        .configuration(parent)
+                        .map_err(|source| Box::new(sp_blockchain::Error::RuntimeApiError(source)));
+                }
+                None => {
+                    return Err(Box::new(sp_blockchain::Error::Backend(format!(
+                        "the state import of {hash:#x} carries no received state"
+                    ))));
+                }
+            };
         let Some(code) =
             sp_state_machine::Backend::storage(state, sp_storage::well_known_keys::CODE)
-                .map_err(EngineError::ReadCode)?
+                .map_err(sp_blockchain::Error::Storage)?
         else {
-            return Err(EngineError::MissingCode);
+            return Err(Box::new(sp_blockchain::Error::Backend(String::from(
+                "BabeApi_configuration over a state without :code",
+            ))));
         };
-        let blob = RuntimeBlob::uncompress_if_needed(&code).map_err(EngineError::DecompressCode)?;
+        let blob = RuntimeBlob::uncompress_if_needed(&code)
+            .map_err(|source| sp_blockchain::Error::Application(Box::new(source)))?;
         let mut overlay =
             sp_state_machine::OverlayedChanges::<sp_runtime::traits::BlakeTwo256>::default();
         let configuration = self
@@ -391,9 +328,13 @@ impl Engines {
                 "BabeApi_configuration",
                 &[],
             )
-            .map_err(EngineError::CallRuntime)?;
-        BabeConfiguration::decode_all(&mut configuration.as_slice())
-            .map_err(EngineError::MalformedConfiguration)
+            .map_err(|source| sp_blockchain::Error::Application(source))?;
+        BabeConfiguration::decode_all(&mut configuration.as_slice()).map_err(|source| {
+            Box::new(sp_blockchain::Error::CallResultDecode(
+                "failed to decode BABE configuration",
+                source,
+            ))
+        })
     }
 }
 
@@ -465,7 +406,7 @@ impl Verifier<Block> for Engines {
         } else if is_babe_digest(&block.header) {
             match self.babe(&block) {
                 Ok(babe) => babe.verifier.verify(block).await,
-                Err(failure) => Err(shukuzo_core::error::report(&client_error(failure))),
+                Err(failure) => Err(shukuzo_core::error::report(&*failure)),
             }
         } else {
             self.aura.verify(block).await
@@ -491,9 +432,9 @@ impl BlockImport<Block> for Engines {
         // reason: BABE's import of a block without execution only defers to GRANDPA's
         // (`babe/src/lib.rs:1463-1473`).
         if is_babe_digest(&block.header) && !block.state_action.skip_execution_checks() {
-            let babe = self.babe(&block).map_err(|failure| {
-                sp_consensus::Error::ClientImport(format!("{}", client_error(failure)))
-            })?;
+            let babe = self
+                .babe(&block)
+                .map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))?;
             let imported = babe.block_import.import_block(block).await?;
             if matches!(imported, ImportResult::Imported(_)) {
                 // reason: only an imported block selects an engine for subsequent live imports.

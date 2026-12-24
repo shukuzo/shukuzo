@@ -16,7 +16,7 @@ use sp_core::H256;
 use sp_core::traits::SpawnEssentialNamed;
 
 use crate::service::GrandpaBlockImport;
-use crate::service::engines::{EngineError, Engines};
+use crate::service::engines::Engines;
 
 /// Transfers task ownership to the voter, which drains the proposer before stopping the network.
 ///
@@ -62,7 +62,7 @@ impl Consensus {
         engines: Engines,
         grandpa: GrandpaBlockImport,
         pinning: Arc<crate::service::StartupTasks>,
-    ) -> Result<Self, EngineError> {
+    ) -> Result<Self, Box<sp_blockchain::Error>> {
         let (published, _) = tokio::sync::watch::channel(engines.restore(&store)?);
         Ok(Self { store, engines, grandpa, published, received: None, pinning })
     }
@@ -117,12 +117,8 @@ impl Consensus {
             } else {
                 self.engines.selected(&previous)
             };
-            let selected = selected.map_err(|failure| {
-                sp_consensus::Error::ClientImport(format!(
-                    "{}",
-                    crate::service::engines::client_error(failure)
-                ))
-            })?;
+            let selected = selected
+                .map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))?;
             if !Arc::ptr_eq(&selected, &previous) {
                 let _ = self.published.send_replace(selected);
             }

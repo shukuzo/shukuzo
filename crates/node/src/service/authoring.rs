@@ -69,15 +69,11 @@ impl Authoring<'_> {
         &self,
         sync: Arc<sc_network_sync::SyncingService<Block>>,
         keystore: sp_keystore::KeystorePtr,
-    ) -> Result<Trigger, sc_service::Error> {
+    ) -> Result<(Trigger, sp_consensus_aura::SlotDuration), sc_service::Error> {
         let shield: ShieldKeystorePtr = Arc::new(stc_shield::MemoryShieldKeystore::new());
         let slot_duration = if self.client.info().finalized_state.is_none() {
             // A fresh warp sync has the chain's code but no committed state.
-            self.store
-                .chain()
-                .code()
-                .aura_slot_duration()
-                .map_err(|error| sc_service::Error::Application(Box::new(error)))?
+            self.store.chain().code().aura_slot_duration().map_err(crate::rpc::application)?
         } else {
             sc_consensus_aura::slot_duration(&**self.client)?
         };
@@ -116,7 +112,7 @@ impl Authoring<'_> {
             Arc::clone(self.client),
             rotation,
         );
-        Ok(Trigger { run: run.boxed(), handoff })
+        Ok((Trigger { run: run.boxed(), handoff }, slot_duration))
     }
 }
 

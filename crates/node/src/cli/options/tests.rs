@@ -415,7 +415,7 @@ fn query_reads_the_running_node() {
     };
     let prompt = query(&["query"]);
     assert!(prompt.sql.is_none());
-    assert_eq!(prompt.uri, crate::cli::query::default_uri());
+    assert_eq!(prompt.uri, crate::cli::localhost_uri(crate::cli::FLIGHT_PORT));
     let once = query(&["query", "SELECT 1", "--format", "csv"]);
     assert_eq!(once.sql.as_deref(), Some("SELECT 1"));
     assert_eq!(
@@ -440,17 +440,19 @@ fn query_reads_the_running_node() {
 }
 
 #[track_caller]
-fn assert_connect_value_absent(value: OsString) {
+fn assert_connect_value_absent(value: OsString, check_inline: bool) {
     let mut inline = OsString::from("--connect=");
     inline.push(&value);
     for command in ["query", "status"] {
         let separate =
             options::parse(&["shukuzo".into(), command.into(), "--connect".into(), value.clone()])
                 .unwrap_err();
-        let attached =
-            options::parse(&["shukuzo".into(), command.into(), inline.clone()]).unwrap_err();
-        let refusals =
-            format!("{separate}\n{:?}\n{attached}\n{:?}", separate.misuse, attached.misuse);
+        let mut refusals = format!("{separate}\n{:?}", separate.misuse);
+        if check_inline {
+            let attached =
+                options::parse(&["shukuzo".into(), command.into(), inline.clone()]).unwrap_err();
+            refusals.push_str(&format!("\n{attached}\n{:?}", attached.misuse));
+        }
         for part in ["name72", "secret83", "host94", "48261", "broken15", "\u{FFFD}", r"\xFF"] {
             assert!(!refusals.contains(part), "{refusals}");
         }
@@ -464,23 +466,17 @@ fn connect_refusals_never_repeat_the_value() {
         "http://name72:secret83@host94:48261",
         "ws://host94:48261",
     ] {
-        assert_connect_value_absent(OsString::from(value));
+        assert_connect_value_absent(OsString::from(value), true);
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn non_text_options_are_unexpected_and_connect_values_stay_out_of_errors() {
-    let raw = OsString::from_vec(b"http://name72:secret83@host94:48261/\xFF".to_vec());
-    for command in ["query", "status"] {
-        let separate =
-            options::parse(&["shukuzo".into(), command.into(), "--connect".into(), raw.clone()])
-                .unwrap_err();
-        let refusal = format!("{separate}\n{:?}", separate.misuse);
-        for part in ["name72", "secret83", "host94", "48261", "\u{FFFD}", r"\xFF"] {
-            assert!(!refusal.contains(part), "{refusal}");
-        }
-    }
+    assert_connect_value_absent(
+        OsString::from_vec(b"http://name72:secret83@host94:48261/\xFF".to_vec()),
+        false,
+    );
     for bytes in [&b"--connect=\xFF"[..], &b"--format=\xFF"[..]] {
         let argument = OsString::from_vec(bytes.to_vec());
         let error =

@@ -7,8 +7,6 @@
 //! sync knows no peer until then, so it requests nothing while the warp runs: its peers join at
 //! the target, as SDK sync starts chain sync once its own warp completes.
 
-pub(crate) mod syncing;
-
 use core::convert::Infallible;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -256,7 +254,7 @@ pub(crate) enum Mode {
 /// (`strategy/polkadot.rs:106-152`, `strategy/warp.rs:305-320`); the warp asks the engine's peers
 /// itself.
 pub struct Strategy {
-    transitions: Arc<syncing::Syncing>,
+    transitions: tokio::sync::watch::Sender<bool>,
     sdk: Box<dyn SyncingStrategy<Block>>,
     store: Arc<Store>,
     blocks: Arc<crate::request::Downloader>,
@@ -279,11 +277,7 @@ impl Strategy {
     ) -> Self {
         let major = matches!(mode, Mode::Warp) || sdk.is_major_syncing();
         Self {
-            transitions: Arc::new(syncing::Syncing::new(if major {
-                syncing::Phase::Major
-            } else {
-                syncing::Phase::Live
-            })),
+            transitions: tokio::sync::watch::channel(major).0,
             sdk,
             store,
             blocks,
@@ -297,8 +291,8 @@ impl Strategy {
     }
 
     /// Changes to the major-sync state reported by the network engine.
-    pub(crate) fn sync_transitions(&self) -> Arc<syncing::Syncing> {
-        Arc::clone(&self.transitions)
+    pub(crate) fn sync_transitions(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.transitions.subscribe()
     }
 
     /// Counts forwarded SDK requests for local reputation disconnection, never physical
@@ -381,7 +375,7 @@ impl SyncingStrategy<Block> for Strategy {
     /// its request while the target stays unknown.
     // plainstyle-allow(accessor-prefix): the SDK's `SyncingStrategy` trait fixes this method name
     fn set_sync_fork_request(&mut self, peers: Vec<PeerId>, hash: &H256, number: u32) {
-        if !self.transitions.is_major() {
+        if !*self.transitions.borrow() {
             self.sdk.set_sync_fork_request(peers, hash, number);
         }
     }
@@ -474,7 +468,9 @@ impl SyncingStrategy<Block> for Strategy {
 
     fn is_major_syncing(&self) -> bool {
         let major = self.warping || self.sdk.is_major_syncing();
-        self.transitions.publish(if major { syncing::Phase::Major } else { syncing::Phase::Live });
+        let _ = self
+            .transitions
+            .send_if_modified(|current| core::mem::replace(current, major) != major);
         major
     }
 
@@ -675,8 +671,7 @@ pub struct Proving {
 }
 
 /// A warp proof request's answer, or its cancellation by the network.
-pub(crate) type ProofAnswer =
-    Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>;
+type ProofAnswer = Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>;
 
 /// The warp proof `peer` answered, as `provider` verifies it from set `set_id` of
 /// `authorities`; `None` where the proof does not verify, which names the peer and the cause.
@@ -815,7 +810,7 @@ async fn proofs(
 }
 
 /// Asks `peer` for a warp proof from `begin` on `protocol`, once the returned future is polled.
-pub(crate) fn ask_proof(
+fn ask_proof(
     handle: &NetworkServiceHandle,
     peer: &PeerId,
     protocol: ProtocolName,

@@ -76,10 +76,12 @@ pub(crate) mod keystore;
 mod proof;
 mod sealing;
 
-pub type ClientOf<B, E> =
-    sc_service::client::Client<B, LocalCallExecutor<Block, B, E>, Block, runtime_apis::RuntimeApi>;
-
-pub type Client = ClientOf<Store, Executor>;
+pub type Client = sc_service::client::Client<
+    Store,
+    LocalCallExecutor<Block, Store, Executor>,
+    Block,
+    runtime_apis::RuntimeApi,
+>;
 
 /// Runs `task`, one of the node's own tasks, as an ordinary task that ends `store` with its failure.
 ///
@@ -512,6 +514,7 @@ pub fn inputs(config: &Configuration) -> Result<Inputs, std::io::Error> {
 /// An archive warp-syncs as a window does: the SDK refuses warp sync only for a client that
 /// `requires_full_sync` (`builder.rs:1418-1424`), which the store never does, since it executes
 /// every block it backfills behind the warp target.
+#[cfg(any(test, feature = "testing"))]
 pub fn open(
     config: &Configuration,
     chain: Request,
@@ -585,6 +588,7 @@ pub fn identify(
 
 const KEY_BYTES: usize = 32;
 const HEX_BYTES: usize = 2 * KEY_BYTES;
+const MAX_KEY_FILE_BYTES: u64 = crate::cast::widen_usize_to_u64(HEX_BYTES + 1);
 /// Read an existing SDK node key without creating one where the path is absent.
 ///
 /// # Errors
@@ -607,8 +611,7 @@ pub fn existing_node_key(config: &NodeKeyConfig) -> Result<Option<NodeKeyConfig>
         Err(error) => return Err(error),
     };
     let mut bytes = Vec::with_capacity(HEX_BYTES + 1);
-    let limit = u64::try_from(HEX_BYTES + 1).expect("the key file bound fits in u64");
-    let _ = file.take(limit).read_to_end(&mut bytes)?;
+    let _ = file.take(MAX_KEY_FILE_BYTES).read_to_end(&mut bytes)?;
     let mut raw = [0; KEY_BYTES];
     let key = if bytes.len() == HEX_BYTES && hex::decode_to_slice(&bytes, &mut raw).is_ok() {
         raw.as_mut_slice()
@@ -649,24 +652,20 @@ impl BuildGenesisBlock<Block> for Genesis {
 }
 
 #[expect(clippy::result_large_err, reason = "The service uses the SDK error type.")]
-fn client<
-    B: sc_client_api::Backend<Block> + 'static,
-    G: BuildGenesisBlock<Block, BlockImportOperation = B::BlockImportOperation>,
->(
+fn client(
     config: &Configuration,
-    store: &Store,
-    backend: Arc<B>,
-    genesis: G,
+    store: &Arc<Store>,
+    genesis: Genesis,
     spawn: Box<dyn SpawnNamed>,
-) -> Result<Arc<ClientOf<B, Executor>>, sc_service::Error> {
+) -> Result<Arc<Client>, sc_service::Error> {
     let chain = store.chain();
     let wasm = chain.executor().clone();
     let client_config = client_config(config, chain);
     let extensions = ExecutionExtensions::new(None, Arc::new(wasm.clone()));
     let call_executor =
-        LocalCallExecutor::new(Arc::clone(&backend), wasm, client_config.clone(), extensions)?;
+        LocalCallExecutor::new(Arc::clone(store), wasm, client_config.clone(), extensions)?;
     Ok(Arc::new(sc_service::client::Client::new(
-        backend,
+        Arc::clone(store),
         call_executor,
         spawn,
         genesis,
@@ -726,19 +725,17 @@ pub fn new_partial(
             .cross()
             .map_err(|error| sc_service::Error::Other(shukuzo_core::error::report(&error)))?;
     }
-    let keystore_container = keystore::prepare(config)
-        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+    let keystore_container = keystore::prepare(config).map_err(crate::rpc::application)?;
     let mut task_manager =
         TaskManager::new(config.tokio_handle.clone(), config.prometheus_registry())?;
     // Keep the pin receiver with the importers, separate from the queue that owns them.
     let pinning = Arc::default();
     let client_tasks = Startup::new(&mut task_manager, Arc::clone(&pinning));
     let start = crate::history::start(config.network.sync_mode, &store, &config.data_path)
-        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+        .map_err(crate::rpc::application)?;
     let client = client(
         config,
         &store,
-        Arc::clone(&store),
         Genesis { store: Arc::clone(&store), storage: genesis, commit: start.genesis() },
         Box::new(client_tasks),
     )?;
@@ -763,7 +760,7 @@ pub fn new_partial(
     )?;
     let engines = engines::live(&client, &store, select_chain, prepared, &transaction_pool);
     let consensus = Consensus::try_new(Arc::clone(&store), engines, grandpa, pinning)
-        .map_err(engines::client_error)?;
+        .map_err(|error| *error)?;
     let import_queue = BasicQueue::new(
         consensus.clone(),
         Box::new(consensus.clone()),
@@ -811,7 +808,7 @@ fn build_pool(
         limits,
         config.role,
     )
-    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+    .map_err(crate::rpc::application)?;
     let transaction_pool = Arc::new(handle);
     startup.spawn(
         "transaction-pool",
@@ -944,10 +941,9 @@ fn new_full(
     // engine.rs:995-1036), without reconstructing its private name.
     let provider = NetworkServiceProvider::new();
     let peers = &config.network.default_peers_set;
-    let peer_places = usize::try_from(peers.in_peers).expect("a u32 fits in usize")
-        + usize::try_from(peers.out_peers).expect("a u32 fits in usize");
-    let parallel =
-        usize::try_from(config.network.max_parallel_downloads).expect("a u32 fits in usize");
+    let peer_places = crate::cast::widen_u32_to_usize(peers.in_peers)
+        + crate::cast::widen_u32_to_usize(peers.out_peers);
+    let parallel = crate::cast::widen_u32_to_usize(config.network.max_parallel_downloads);
     let relay = BlockRequestHandler::<Block, Client>::new::<Litep2pNetworkBackend>(
         provider.handle(),
         &config.protocol_id(),
@@ -959,7 +955,7 @@ fn new_full(
     // state reception and backfill request.
     let requests = Arc::new(
         shukuzo_store::execution::Requests::open(Arc::clone(&store), STATE_REQUEST_CACHE_BYTES)
-            .map_err(|error| sc_service::Error::Application(Box::new(error)))?,
+            .map_err(crate::rpc::application)?,
     );
     let downloader = crate::request::Downloader::new(
         Arc::clone(&relay.downloader),
@@ -1083,7 +1079,7 @@ fn new_full(
         }
         None => (None, None),
     };
-    let trigger = if config.role.is_authority() {
+    let (trigger, aura_slot) = if config.role.is_authority() {
         let authoring = authoring::Authoring {
             config: &config,
             client: &client,
@@ -1095,9 +1091,8 @@ fn new_full(
         if config.offchain_worker.enabled {
             let key = sp_core::crypto::KeyTypeId(*b"drnd");
             if keystore.sr25519_public_keys(key).is_empty() {
-                let _ = keystore
-                    .sr25519_generate_new(key, None)
-                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+                let _ =
+                    keystore.sr25519_generate_new(key, None).map_err(crate::rpc::application)?;
             }
             let workers = sc_offchain::OffchainWorkers::new(sc_offchain::OffchainWorkerOptions {
                 runtime_api_provider: Arc::clone(&client),
@@ -1117,19 +1112,28 @@ fn new_full(
                 workers.run(Arc::clone(&client), task_manager.spawn_handle()).boxed(),
             );
         }
-        Some(match seal_commands {
-            Some((choice, receiver)) => {
-                sealing::seal(&authoring, choice, receiver, sp_timestamp::Timestamp::current())?
+        match seal_commands {
+            Some((choice, receiver)) => (
+                Some(sealing::seal(
+                    &authoring,
+                    choice,
+                    receiver,
+                    sp_timestamp::Timestamp::current(),
+                )?),
+                None,
+            ),
+            None => {
+                let (trigger, slot_duration) =
+                    authoring.aura(Arc::clone(&sync_service), Arc::clone(&keystore))?;
+                (Some(trigger), Some(slot_duration))
             }
-            None => authoring.aura(Arc::clone(&sync_service), Arc::clone(&keystore))?,
-        })
+        }
     } else {
-        None
+        (None, None)
     };
     // reason: a warping store holds no history from genesis when it starts.
     if !warping {
-        crate::history::provide(&store, &*network, &history)
-            .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+        crate::history::provide(&store, &*network, &history).map_err(crate::rpc::application)?;
     }
     // reason: the client notifies no import of initial sync (SDK `client.rs:589-593`), so the SDK
     // network future (`lib.rs:223-228`) leaves sync's handshake at its first best block; sync
@@ -1283,27 +1287,12 @@ fn new_full(
         Some(crate::cli::Sealing::Interval(period)) => {
             crate::informant::Trigger::Timed(Duration::from_millis(period.get()))
         }
-        None if config.force_authoring && role.is_authority() => {
-            let info = client.info();
-            let selected;
-            let code = if info.finalized_state.is_none() {
-                store.chain().code().as_ref()
-            } else {
-                selected = client
-                    .state_at(info.best_hash)?
-                    .execution_code(sp_core::traits::CallContext::Offchain)
-                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
-                selected.code()
-            };
-            if code.version().api_version(&sp_core::hashing::blake2_64(b"AuraApi")).is_some() {
-                let duration = code
-                    .aura_slot_duration()
-                    .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+        None if config.force_authoring => match aura_slot {
+            Some(duration) => {
                 crate::informant::Trigger::Timed(Duration::from_millis(duration.as_millis()))
-            } else {
-                crate::informant::Trigger::Peers
             }
-        }
+            None => crate::informant::Trigger::Peers,
+        },
         None => crate::informant::Trigger::Peers,
     };
     let initial_status =
@@ -1358,7 +1347,7 @@ fn new_full(
     spawn_shared_page_sync(
         spawn,
         &store,
-        &sync_transitions,
+        sync_transitions,
         &sync_service,
         &network,
         Arc::clone(&shared_page),
@@ -1708,8 +1697,8 @@ fn spawn_shared_page_chain(
     chain_events: Arc<crate::boundary::server::ChainEventLog>,
     writer: Arc<SharedPageWriter>,
 ) {
-    let mut imports = client.import_notification_stream().fuse();
-    let mut finality = client.finality_notification_stream().fuse();
+    let mut imports = client.import_notification_stream();
+    let mut finality = client.finality_notification_stream();
     let sync_service = Arc::clone(sync_service);
     let mut consensus = consensus.clone();
     spawn.spawn(
@@ -1768,19 +1757,19 @@ fn network_sync(network: &dyn NetworkService) -> (bool, u64) {
 fn spawn_shared_page_sync(
     spawn: &dyn SpawnNamed,
     store: &Arc<Store>,
-    sync_transitions: &Arc<crate::warp::syncing::Syncing>,
+    mut sync_transitions: tokio::sync::watch::Receiver<bool>,
     sync_service: &Arc<sc_network_sync::SyncingService<Block>>,
     network: &Arc<dyn NetworkService>,
     writer: Arc<SharedPageWriter>,
 ) {
-    let (initial_major, mut transitions) = sync_transitions.subscribe();
+    let initial_major = *sync_transitions.borrow_and_update();
     let (initial_listening, initial_peers) = network_sync(&**network);
     let mut current = SyncUpdate {
         is_major_syncing: initial_major,
         is_listening: initial_listening,
         connected_peers: initial_peers,
     };
-    let mut events = sync_service.event_stream("shared-page-sync").fuse();
+    let mut events = sync_service.event_stream("shared-page-sync");
     let sync_service = Arc::clone(sync_service);
     let network = Arc::clone(network);
     spawn.spawn(
@@ -1791,34 +1780,25 @@ fn spawn_shared_page_sync(
             // Bound: publishes one sync update whenever major-sync, peer count, or listen status
             // changes until sync streams close.
             loop {
-                tokio::select! {
-                    transition = transitions.recv() => {
-                        let is_major_syncing = match transition {
-                            Ok(next) => next,
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                sync_service.is_major_syncing()
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        };
-                        let (is_listening, connected_peers) = network_sync(&*network);
-                        current = SyncUpdate { is_major_syncing, is_listening, connected_peers };
-                        writer.publish_sync(current);
+                let is_major_syncing = tokio::select! {
+                    transition = sync_transitions.changed() => {
+                        if transition.is_err() {
+                            break;
+                        }
+                        *sync_transitions.borrow_and_update()
                     }
                     event = events.next() => {
                         if event.is_none() {
                             break;
                         }
-                        let (is_listening, connected_peers) = network_sync(&*network);
-                        let next = SyncUpdate {
-                            is_major_syncing: sync_service.is_major_syncing(),
-                            is_listening,
-                            connected_peers,
-                        };
-                        if next != current {
-                            current = next;
-                            writer.publish_sync(current);
-                        }
+                        sync_service.is_major_syncing()
                     }
+                };
+                let (is_listening, connected_peers) = network_sync(&*network);
+                let next = SyncUpdate { is_major_syncing, is_listening, connected_peers };
+                if next != current {
+                    current = next;
+                    writer.publish_sync(current);
                 }
             }
             Ok::<(), core::convert::Infallible>(())

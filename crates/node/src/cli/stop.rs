@@ -197,7 +197,7 @@ async fn first_end(store: &shukuzo_store::Store) -> End {
 /// Tasks still running after `GRACE` are named, with closing's range when closing is among them.
 /// `shutdown` drops the voter before cancelling the network; its running registry is kept in
 /// `tasks`.
-pub async fn wait<Shutdown: Future<Output = std::io::Result<TaskRegistry>>>(
+pub(crate) async fn wait<Shutdown: Future<Output = std::io::Result<TaskRegistry>>>(
     shutdown: Shutdown,
     closing: Option<RangeInclusive<u32>>,
     deadline: tokio::time::Instant,
@@ -380,7 +380,7 @@ pub fn failed(
 /// store, and keeps waiting only for the close. Returns whether a second signal has been
 /// delivered, reading signals throughout, `wait` saying whether one was before; a failed read is
 /// returned after the close.
-pub fn teardown<Holders: FnOnce() -> Vec<&'static str>>(
+fn teardown<Holders: FnOnce() -> Vec<&'static str>>(
     runtime: tokio::runtime::Runtime,
     held: Held,
     holders: Holders,

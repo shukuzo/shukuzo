@@ -472,10 +472,6 @@ impl Keystore for Keys {
     }
 }
 
-fn api_error(error: sp_api::ApiError) -> sc_service::Error {
-    sc_service::Error::Application(Box::new(error))
-}
-
 /// Session keys come from the runtime. Only named local authorities install additional PQ keys.
 #[expect(clippy::result_large_err, reason = "the service propagates the SDK error to new_full")]
 pub(crate) fn authorities(
@@ -491,7 +487,7 @@ pub(crate) fn authorities(
             vec![seed.clone()],
             Arc::<Keys>::clone(&keys),
         )
-        .map_err(api_error)?;
+        .map_err(crate::rpc::application)?;
     }
     if !config.role.is_authority() || config.chain_spec.chain_type() != ChainType::Local {
         return Ok(keys);
@@ -507,9 +503,9 @@ pub(crate) fn authorities(
         .has_api_with::<dyn sp_consensus_aura::PqConsensusApi<Block>, _>(at, |version| {
             version >= ROSTER_VERSION
         })
-        .map_err(api_error)?
+        .map_err(crate::rpc::application)?
     {
-        let encoded = api.aura_authorities(at).map_err(api_error)?;
+        let encoded = api.aura_authorities(at).map_err(crate::rpc::application)?;
         let authors: Result<Vec<_>, _> =
             encoded.iter().map(|bytes| PqAuthorityId::decode_all(&mut bytes.as_slice())).collect();
         let authors = authors
@@ -522,9 +518,9 @@ pub(crate) fn authorities(
         .has_api_with::<dyn sp_consensus_grandpa::PqGrandpaConsensusApi<Block>, _>(at, |version| {
             version >= ROSTER_VERSION
         })
-        .map_err(api_error)?
+        .map_err(crate::rpc::application)?
     {
-        let voters = api.pq_grandpa_authorities(at).map_err(api_error)?;
+        let voters = api.pq_grandpa_authorities(at).map_err(crate::rpc::application)?;
         let roster: Vec<_> = voters.into_iter().map(|(id, _)| id).collect();
         keys.provision(name, Role::Grandpa, &roster).map_err(|error| {
             sc_service::Error::Other(format!("Provision local GRANDPA key: {error}"))

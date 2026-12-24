@@ -97,7 +97,7 @@ pub(crate) fn seal(
     let slot = sc_consensus_aura::slot_duration(&**author.client)?;
     let best = author.client.info().best_hash;
     let parent = crate::service::engines::timestamp(&author.client.state_at(best)?)
-        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+        .map_err(crate::rpc::application)?;
     let clock = Mutex::new(wall.as_millis().max(parent));
     let aura = AuraConsensusDataProvider::new(Arc::clone(author.client));
     let run = sc_consensus_manual_seal::run_manual_seal(ManualSealParams {

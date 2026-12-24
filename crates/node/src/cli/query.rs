@@ -14,9 +14,3 @@ pub struct Query {
     /// The file the rows are written to; standard output otherwise.
     pub output: Option<PathBuf>,
 }
-
-/// The local node's Flight SQL URI, at its default port.
-pub fn default_uri() -> url::Url {
-    url::Url::parse(&format!("http://127.0.0.1:{}", crate::cli::FLIGHT_PORT))
-        .expect("the default Flight SQL URI parses")
-}

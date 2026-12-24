@@ -539,7 +539,7 @@ impl<'arguments> Reader<'arguments> {
             return Ok(OsStr::new(value));
         }
         match self.arguments.get(self.next) {
-            Some(next) if self.ended || !Self::option(next) => {
+            Some(next) if !Self::option(next) => {
                 self.next += 1;
                 Ok(next)
             }
@@ -559,7 +559,7 @@ impl<'arguments> Reader<'arguments> {
         let mut values = vec![self.value(option, None)?];
         // Bound: Each pass takes one argument until the next option or the end of the list.
         while let Some(next) = self.arguments.get(self.next)
-            && (self.ended || !Self::option(next))
+            && !Self::option(next)
         {
             values.push(next);
             self.next += 1;
@@ -822,8 +822,24 @@ impl Root {
             Token::Short { letter: _, value: _ } | Token::Positional(_) => return Ok(false),
         };
         match name {
-            "dev" | "validator" | "no-grandpa" | "force-authoring" | "discover-local"
-            | "no-mdns" => {
+            "dev"
+            | "validator"
+            | "no-grandpa"
+            | "force-authoring"
+            | "discover-local"
+            | "no-mdns"
+            | "tmp"
+            | "rpc-external"
+            | "unsafe-rpc-external"
+            | "enable-warp-sync-checkpoint-rpc"
+            | "rpc-rate-limit-trust-proxy-headers"
+            | "prometheus-external"
+            | "no-prometheus"
+            | "reserved-only"
+            | "allow-private-ip"
+            | "allow-private-ipv4"
+            | "no-private-ip"
+            | "no-private-ipv4" => {
                 reader.flag(&option, inline)?;
                 let slot = match name {
                     "dev" => &mut self.dev,
@@ -831,7 +847,18 @@ impl Root {
                     "no-grandpa" => &mut self.no_grandpa,
                     "force-authoring" => &mut self.force,
                     "discover-local" => &mut self.discover,
-                    _ => &mut self.no_mdns,
+                    "no-mdns" => &mut self.no_mdns,
+                    "tmp" => &mut self.tmp,
+                    "rpc-external" | "unsafe-rpc-external" => &mut self.rpc_external,
+                    "enable-warp-sync-checkpoint-rpc" => &mut self.warp_sync_checkpoint_rpc,
+                    "rpc-rate-limit-trust-proxy-headers" => {
+                        &mut self.rate_limit_trust_proxy_headers
+                    }
+                    "prometheus-external" => &mut self.prometheus_external,
+                    "no-prometheus" => &mut self.no_prometheus,
+                    "reserved-only" => &mut self.reserved_only,
+                    "allow-private-ip" | "allow-private-ipv4" => &mut self.allow_private_ip,
+                    _ => &mut self.no_private_ip,
                 };
                 reader.once(slot, &option, ())?;
             }
@@ -883,10 +910,6 @@ impl Root {
                 let path = PathBuf::from(reader.value(&option, inline)?);
                 reader.once(&mut self.base, &option, path)?;
             }
-            "tmp" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.tmp, &option, ())?;
-            }
             "state-pruning" | "pruning" => {
                 let mode = mode(reader, &option, inline)?;
                 reader.once(&mut self.states, &option, mode)?;
@@ -894,14 +917,6 @@ impl Root {
             "blocks-pruning" | "keep-blocks" => {
                 let mode = mode(reader, &option, inline)?;
                 reader.once(&mut self.blocks, &option, mode)?;
-            }
-            "rpc-external" | "unsafe-rpc-external" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.rpc_external, &option, ())?;
-            }
-            "enable-warp-sync-checkpoint-rpc" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.warp_sync_checkpoint_rpc, &option, ())?;
             }
             "rpc-methods" => {
                 let value = reader.value(&option, inline)?;
@@ -939,50 +954,22 @@ impl Root {
                     self.rate_limit_whitelisted_ips.push(reader.parsed(&option, value, CIDR)?);
                 }
             }
-            "rpc-rate-limit-trust-proxy-headers" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.rate_limit_trust_proxy_headers, &option, ())?;
-            }
-            "prometheus-external" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.prometheus_external, &option, ())?;
-            }
-            "no-prometheus" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.no_prometheus, &option, ())?;
-            }
-            "reserved-only" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.reserved_only, &option, ())?;
-            }
-            "allow-private-ip" | "allow-private-ipv4" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.allow_private_ip, &option, ())?;
-            }
-            "no-private-ip" | "no-private-ipv4" => {
-                reader.flag(&option, inline)?;
-                reader.once(&mut self.no_private_ip, &option, ())?;
-            }
             "port" => reader.port(&option, inline, &mut self.port)?,
             "rpc-port" => reader.port(&option, inline, &mut self.rpc_port)?,
             "flight-port" => reader.port(&option, inline, &mut self.flight_port)?,
             "prometheus-port" => reader.port(&option, inline, &mut self.prometheus_port)?,
             "listen-addr" | "public-addr" => {
-                let mut addresses = Vec::new();
-                for value in reader.values(&option, inline)? {
-                    addresses.push(reader.parsed::<Multiaddr>(&option, value, ADDRESS)?);
-                }
                 let list = if name == "listen-addr" { &mut self.listen } else { &mut self.public };
-                list.extend(addresses);
+                for value in reader.values(&option, inline)? {
+                    list.push(reader.parsed::<Multiaddr>(&option, value, ADDRESS)?);
+                }
             }
             "bootnodes" | "reserved-nodes" => {
-                let mut peers = Vec::new();
-                for value in reader.values(&option, inline)? {
-                    peers.push(reader.parsed::<MultiaddrWithPeerId>(&option, value, PEER)?);
-                }
                 let list =
                     if name == "bootnodes" { &mut self.bootnodes } else { &mut self.reserved };
-                list.extend(peers);
+                for value in reader.values(&option, inline)? {
+                    list.push(reader.parsed::<MultiaddrWithPeerId>(&option, value, PEER)?);
+                }
             }
             "node-key-file" => {
                 let path = PathBuf::from(reader.value(&option, inline)?);
@@ -1243,45 +1230,6 @@ fn mode<'arguments>(
     Ok(mode)
 }
 
-/// The store `-d` and `--chain` name for a subcommand.
-#[derive(Default)]
-struct Store {
-    chain: Option<Chain>,
-    base: Option<PathBuf>,
-}
-
-impl Store {
-    /// Reads `-d` or `--chain`, or returns `false` where `token` is neither.
-    fn read<'arguments>(
-        &mut self,
-        reader: &mut Reader<'arguments>,
-        token: &Token<'arguments>,
-    ) -> Result<bool, UsageError> {
-        match *token {
-            Token::Long { name: "chain", value } => {
-                let chain = chain(reader.value("--chain", value)?);
-                reader.once(&mut self.chain, "--chain", chain)?;
-            }
-            Token::Long { name: "base-path", value } => {
-                let path = PathBuf::from(reader.value("--base-path", value)?);
-                reader.once(&mut self.base, "--base-path", path)?;
-            }
-            Token::Short { letter: 'd', value } => {
-                let path = PathBuf::from(reader.value("-d", value)?);
-                reader.once(&mut self.base, "-d", path)?;
-            }
-            Token::Long { name: _, value: _ }
-            | Token::Short { letter: _, value: _ }
-            | Token::Positional(_) => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    fn location(self) -> Location {
-        Location { chain: self.chain.unwrap_or(Run::DEFAULT.chain), base: self.base }
-    }
-}
-
 /// The subcommands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -1366,7 +1314,6 @@ struct Subcommand {
     kind: Kind,
     root: Root,
     maintenance: crate::cli::maintenance::Arguments,
-    store: Store,
     positional: Vec<OsString>,
     connect: Option<url::Url>,
     format: Option<Format>,
@@ -1380,13 +1327,33 @@ impl Subcommand {
             kind,
             root: Root::default(),
             maintenance: crate::cli::maintenance::Arguments::default(),
-            store: Store::default(),
             positional: Vec::new(),
             connect: None,
             format: None,
             output: None,
             scope: crate::cli::proof::Arguments::default(),
         }
+    }
+
+    fn takes_root_option(&self, token: &Token<'_>) -> bool {
+        let shared = matches!(
+            (self.kind, token),
+            (Kind::Build | Kind::Key | Kind::Purge, Token::Long { name: "dev", value: _ })
+                | (
+                    Kind::Build | Kind::Key | Kind::Purge | Kind::Prove | Kind::CheckStore,
+                    Token::Long { name: "chain" | "base-path", value: _ }
+                        | Token::Short { letter: 'd', value: _ },
+                )
+                | (Kind::Verify, Token::Long { name: "chain", value: _ })
+                | (Kind::Build, Token::Long { name: "node-key" | "node-key-file", value: _ })
+        );
+        let insert_keystore = matches!(self.kind, Kind::Build | Kind::Key | Kind::Purge)
+            && self.maintenance.insert()
+            && matches!(
+                token,
+                Token::Long { name: "keystore-path" | "password" | "password-filename", value: _ }
+            );
+        shared || insert_keystore
     }
 
     /// Reads the option `token` names where this subcommand takes it.
@@ -1396,29 +1363,11 @@ impl Subcommand {
         token: &Token<'arguments>,
     ) -> Result<bool, UsageError> {
         let kind = self.kind;
-        if matches!(kind, Kind::Build | Kind::Key | Kind::Purge) {
-            let shared = match *token {
-                Token::Long { name: "chain" | "base-path" | "dev", value: _ }
-                | Token::Short { letter: 'd', value: _ } => true,
-                Token::Long { name: "node-key" | "node-key-file", value: _ } => kind == Kind::Build,
-                Token::Long {
-                    name: "keystore-path" | "password" | "password-filename",
-                    value: _,
-                } => self.maintenance.insert(),
-                Token::Long { name: _, value: _ }
-                | Token::Short { letter: _, value: _ }
-                | Token::Positional(_) => false,
-            };
-            return if shared {
-                self.root.read(reader, token)
-            } else {
-                self.maintenance.read(reader, token, kind)
-            };
+        if self.takes_root_option(token) {
+            return self.root.read(reader, token);
         }
-        let store = matches!(kind, Kind::Prove | Kind::CheckStore)
-            || (kind == Kind::Verify && matches!(token, Token::Long { name: "chain", value: _ }));
-        if store && self.store.read(reader, token)? {
-            return Ok(true);
+        if matches!(kind, Kind::Build | Kind::Key | Kind::Purge) {
+            return self.maintenance.read(reader, token, kind);
         }
         let (name, inline) = match *token {
             Token::Positional(argument) => {
@@ -1432,10 +1381,13 @@ impl Subcommand {
         match (kind, name) {
             (Kind::Query | Kind::Status, "connect") => {
                 let value = reader.value(&option, inline)?;
-                let uri = value.to_str().and_then(|text| url::Url::parse(text).ok());
-                let Some(uri) = uri.filter(|uri| {
-                    uri.scheme() == "http" && uri.username().is_empty() && uri.password().is_none()
-                }) else {
+                let Some(uri) =
+                    value.to_str().and_then(|text| url::Url::parse(text).ok()).filter(|uri| {
+                        uri.scheme() == "http"
+                            && uri.username().is_empty()
+                            && uri.password().is_none()
+                    })
+                else {
                     let answer = if kind == Kind::Query {
                         "expected an HTTP Flight SQL URI without user information"
                     } else {
@@ -1487,30 +1439,33 @@ impl Subcommand {
                     return Err(reader.misuse(Misuse::Missing("--output")));
                 };
                 let scope = self.scope.scope().map_err(|misuse| reader.misuse(misuse))?;
-                Command::Prove(crate::cli::proof::Prove {
-                    location: self.store.location(),
-                    scope,
-                    output,
-                })
+                let location = Location {
+                    chain: self.root.chain.unwrap_or(Run::DEFAULT.chain),
+                    base: self.root.base,
+                };
+                Command::Prove(crate::cli::proof::Prove { location, scope, output })
             }
             Kind::Verify => {
                 let Some(proof) = self.positional.pop() else {
                     return Err(reader.misuse(Misuse::Missing("<PROOF>")));
                 };
                 Command::Verify(crate::cli::proof::Verify {
-                    chain: self.store.chain.unwrap_or(Run::DEFAULT.chain),
+                    chain: self.root.chain.unwrap_or(Run::DEFAULT.chain),
                     proof: PathBuf::from(proof),
                 })
             }
             Kind::Status => {
                 let uri = match self.connect {
                     Some(uri) => uri,
-                    None => status::default_uri(),
+                    None => crate::cli::localhost_uri(crate::cli::RPC_PORT),
                 };
                 Command::Status(status::Status { uri })
             }
             Kind::Query => Command::Query(self.query(reader)?),
-            Kind::CheckStore => Command::CheckStore(self.store.location()),
+            Kind::CheckStore => Command::CheckStore(Location {
+                chain: self.root.chain.unwrap_or(Run::DEFAULT.chain),
+                base: self.root.base,
+            }),
         })
     }
 
@@ -1538,7 +1493,7 @@ impl Subcommand {
         }
         let uri = match self.connect {
             Some(uri) => uri,
-            None => query::default_uri(),
+            None => crate::cli::localhost_uri(crate::cli::FLIGHT_PORT),
         };
         Ok(query::Query { uri, sql, format, output: self.output })
     }
