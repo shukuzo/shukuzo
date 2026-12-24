@@ -13,12 +13,16 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
-      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@v6
+
+      - name: Check that the tag names the workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
       - name: Free runner disk space
         run: sudo rm -rf /usr/local/lib/android
@@ -27,7 +31,7 @@ jobs:
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential clang libclang-dev mold protobuf-compiler
+            build-essential clang mold protobuf-compiler
           mkdir -p "${HOME}/.cargo"
           cat >> "${HOME}/.cargo/config.toml" <<'EOF'
           [target.x86_64-unknown-linux-gnu]
@@ -64,17 +68,6 @@ jobs:
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "archive=${ARCHIVE}" >> "${GITHUB_OUTPUT}"
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${{ steps.package.outputs.tag }}" \
-            --title "${{ steps.package.outputs.tag }}" \
-            --generate-notes \
-            "${{ steps.package.outputs.archive }}" \
-            SHA256SUMS
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -106,3 +99,14 @@ jobs:
             VERSION=${{ steps.package.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.package.outputs.tag }}" \
+            --title "${{ steps.package.outputs.tag }}" \
+            --generate-notes \
+            "${{ steps.package.outputs.archive }}" \
+            SHA256SUMS

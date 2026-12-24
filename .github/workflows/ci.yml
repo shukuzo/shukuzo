@@ -15,10 +15,6 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  NEXTEST_VERSION: 0.9.154
-  NEXTEST_SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
-
 jobs:
   changes:
     runs-on: ubuntu-24.04
@@ -56,9 +52,12 @@ jobs:
                 fmt=true
                 test=true
                 ;;
-              Cargo.toml|Cargo.lock|*/Cargo.toml|deny.toml)
+              Cargo.toml|Cargo.lock|*/Cargo.toml)
                 deny=true
                 test=true
+                ;;
+              deny.toml)
+                deny=true
                 ;;
               website/src/content/docs/*)
                 test=true
@@ -68,10 +67,12 @@ jobs:
                 website=true
                 ;;
               .github/workflows/ci.yml)
+                fmt=true
+                deny=true
                 test=true
                 website=true
                 ;;
-              crates/*|benches/*|vendor/*|vectors/*|clippy.toml|README.md)
+              crates/*|benches/*|vendor/*|vectors/*|README.md)
                 test=true
                 ;;
             esac
@@ -96,8 +97,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check advisories licenses sources
 
   website:
     needs: changes
@@ -126,10 +125,6 @@ jobs:
     if: needs.changes.outputs.test == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v6
 
@@ -144,7 +139,7 @@ jobs:
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential clang libclang-dev mold protobuf-compiler
+            build-essential clang mold protobuf-compiler
           mkdir -p "${HOME}/.cargo"
           cat >> "${HOME}/.cargo/config.toml" <<'EOF'
           [target.x86_64-unknown-linux-gnu]
@@ -152,14 +147,14 @@ jobs:
           rustflags = ["-C", "link-arg=-fuse-ld=mold"]
           EOF
 
-      - name: Install cargo-nextest
+      - name: Fetch cargo-nextest
+        env:
+          VERSION: 0.9.154
+          SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
         run: |
-          url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          curl -fsSL "${url}" -o "${RUNNER_TEMP}/nextest.tar.gz"
-          printf '%s  %s\n' "${NEXTEST_SHA256}" "${RUNNER_TEMP}/nextest.tar.gz" | sha256sum -c -
-          mkdir -p "${HOME}/.cargo/bin"
-          tar -xzf "${RUNNER_TEMP}/nextest.tar.gz" -C "${HOME}/.cargo/bin" cargo-nextest
-          rm -f "${RUNNER_TEMP}/nextest.tar.gz"
+          curl -fsSL -o nextest.tar.gz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${VERSION}/cargo-nextest-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${SHA256}  nextest.tar.gz" | sha256sum -c -
+          tar -xzf nextest.tar.gz cargo-nextest
 
       - name: Ensure pinned Rust toolchain
         run: rustc --version && cargo --version
@@ -171,18 +166,20 @@ jobs:
 
       - name: Build test archive
         run: |
-          cargo nextest archive --locked --archive-file tests.tar.zst --workspace \
+          ./cargo-nextest nextest archive --locked --archive-file tests.tar.zst --workspace \
             --exclude shukuzo-core_bench \
             --exclude shukuzo-executor_bench \
             --exclude shukuzo-store_bench \
             --exclude shukuzo-sql_bench \
             --exclude shukuzo-node_bench
 
-      - name: Upload test archive
+      - name: Upload nextest and the test archive
         uses: actions/upload-artifact@v6
         with:
-          name: nextest-archive
-          path: tests.tar.zst
+          name: nextest
+          path: |
+            cargo-nextest
+            tests.tar.zst
           compression-level: 0
           retention-days: 1
 
@@ -206,31 +203,25 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download test archive
+      - name: Download nextest and the test archive
         uses: actions/download-artifact@v7
         with:
-          name: nextest-archive
+          name: nextest
 
-      - name: Install cargo-nextest
+      - name: Extract test archive
         run: |
-          url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          curl -fsSL "${url}" -o "${RUNNER_TEMP}/nextest.tar.gz"
-          printf '%s  %s\n' "${NEXTEST_SHA256}" "${RUNNER_TEMP}/nextest.tar.gz" | sha256sum -c -
-          mkdir -p "${HOME}/.local/bin"
-          tar -xzf "${RUNNER_TEMP}/nextest.tar.gz" -C "${HOME}/.local/bin" cargo-nextest
-          rm -f "${RUNNER_TEMP}/nextest.tar.gz"
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-
-      - name: Run custom harness tests
-        if: matrix.shard == 1
-        run: |
-          cargo-nextest nextest list \
+          chmod +x cargo-nextest
+          ./cargo-nextest nextest list \
             --archive-file tests.tar.zst \
             --extract-to . \
             --extract-overwrite \
             --workspace-remap . \
             --list-type binaries-only \
             --message-format json > binaries.json
+
+      - name: Run custom harness tests
+        if: matrix.shard == 1
+        run: |
           for id in shukuzo-executor::worker shukuzo-flight::flight shukuzo-sql::worker shukuzo-workers::suite; do
             bin="$(jq -er --arg id "${id}" '.["rust-binaries"][$id]["binary-path"]' binaries.json)"
             echo "==> ${id} (${bin})"
@@ -239,11 +230,11 @@ jobs:
 
       - name: Run test shard ${{ matrix.shard }}/6
         run: |
-          cargo-nextest nextest run \
-            --archive-file tests.tar.zst \
-            --extract-to . \
-            --extract-overwrite \
+          ./cargo-nextest nextest run \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --cargo-metadata target/nextest/cargo-metadata.json \
             --workspace-remap . \
+            --target-dir-remap target \
             -E 'not (binary_id(=shukuzo-executor::worker) | binary_id(=shukuzo-flight::flight) | binary_id(=shukuzo-sql::worker) | binary_id(=shukuzo-workers::suite))' \
             --partition "count:${{ matrix.shard }}/6" \
             --no-fail-fast
