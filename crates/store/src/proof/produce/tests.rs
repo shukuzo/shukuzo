@@ -820,3 +820,23 @@ fn a_proof_of_an_unjustified_head_refuses() {
         .verify(store.chain(), &crate::store::tests::budget())
         .unwrap();
 }
+
+#[test]
+fn latest_justified_refunds_budget_for_dropped_unjustified_headers() {
+    let mut history = History::new(128, Vec::new());
+    let signer = history.chain.key.clone();
+    let path: Vec<_> = (0..32).map(|_| (Vec::new(), Vec::new())).collect();
+    history.finalize(path, &signer, 0);
+    history.store.close_all().unwrap();
+    let target = history.store.info().finalized_number;
+    let published = history.store.core().published.load_full();
+    let mut direct = crate::proof::produce::allowance().unwrap();
+    let direct_rows =
+        crate::proof::produce::path(&history.store, &published, 0..=target, &mut direct).unwrap();
+    let mut jumped = crate::proof::produce::allowance().unwrap();
+    let jumped_rows =
+        crate::proof::produce::path(&history.store, &published, target..=target, &mut jumped)
+            .unwrap();
+    assert_eq!(jumped_rows.len(), direct_rows.len());
+    assert_eq!(jumped.bytes(), direct.bytes());
+}

@@ -465,8 +465,10 @@ fn latest_justified(
     below: u32,
 ) -> Result<Option<finality::Row>, StoreError> {
     for number in (after + 1..below).rev() {
-        let Some(row) = walk.row(number, admit, None)? else { return Ok(None) };
+        let mut read = admit.split(0);
+        let Some(row) = walk.row(number, &mut read, None)? else { return Ok(None) };
         if row.proof.is_some() {
+            admit.absorb(read);
             let unsignalled = signalled(signals, after + 1..=number)?.is_empty();
             return Ok(if unsignalled { Some(row) } else { None });
         }
