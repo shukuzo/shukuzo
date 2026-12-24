@@ -278,7 +278,7 @@ fn insert(
     let file = Path::new(uri.expose_secret());
     let source;
     let secret = if file.is_file() {
-        source = crate::cli::read_password(file).map_err(application)?;
+        source = crate::cli::read_secret(file).map_err(application)?;
         source.expose_secret().trim_end_matches(['\r', '\n'])
     } else {
         uri.expose_secret().as_str()

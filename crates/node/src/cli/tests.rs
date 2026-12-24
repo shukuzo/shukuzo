@@ -722,3 +722,49 @@ async fn development_flags_select_keys_discovery_and_workers() {
         let _ = cli::options::parse(&line).unwrap_err();
     }
 }
+
+#[tokio::test]
+async fn data_path_runtime_and_suri_errors_report_their_own_role() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let missing = directory.path().join("missing.wasm");
+    let runtime_error = cli::Chain::Dev.document(Some(missing.as_os_str())).unwrap_err();
+    assert!(matches!(runtime_error, cli::ConfigurationError::ReadRuntime { .. }));
+    assert!(runtime_error.to_string().contains("read runtime"), "{runtime_error}");
+    assert!(!runtime_error.to_string().contains("--chain"), "{runtime_error}");
+
+    let file = directory.path().join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let location = cli::Location { chain: cli::Chain::Dev, base: Some(file) };
+    let data_error = location.data_path().unwrap_err();
+    assert!(matches!(data_error, cli::ConfigurationError::DataPath { .. }));
+    assert!(data_error.to_string().contains("data path"), "{data_error}");
+    assert!(!data_error.to_string().contains("read chain"), "{data_error}");
+
+    let over_limit = directory.path().join("suri.txt");
+    let max_password = usize::try_from(cli::MAX_PASSWORD_BYTES).unwrap();
+    std::fs::write(&over_limit, "x".repeat(max_password + 1)).unwrap();
+    let action = cli::maintenance::Action::Insert {
+        scheme: cli::maintenance::Scheme::Sr25519,
+        uri: sp_core::crypto::SecretString::new(over_limit.display().to_string()),
+        key: sp_core::crypto::key_types::AURA,
+        keystore: cli::Keystore {
+            path: Some(directory.path().join("keystore")),
+            password: cli::Password::None,
+        },
+    };
+    let mut input: &[u8] = b"";
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let insert_error = action
+        .run(
+            &cli::Location { chain: cli::Chain::Dev, base: Some(directory.path().to_path_buf()) },
+            tokio::runtime::Handle::current(),
+            None,
+            &mut input,
+            &mut errors,
+            &mut output,
+        )
+        .unwrap_err();
+    assert!(insert_error.to_string().contains("read secret"), "{insert_error}");
+    assert!(!insert_error.to_string().contains("read password"), "{insert_error}");
+}

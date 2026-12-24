@@ -425,7 +425,7 @@ impl Location {
         let base = base_path(self.base.as_ref());
         let data = base.config_dir(&id);
         crate::service::data_path(base.path(), &data)
-            .map_err(|source| ConfigurationError::ReadChain { path: data.clone(), source })?;
+            .map_err(|source| ConfigurationError::DataPath { path: data.clone(), source })?;
         Ok(data)
     }
 
@@ -503,6 +503,13 @@ pub fn version() -> &'static str {
 pub enum ConfigurationError {
     /// The chain spec does not parse.
     ChainSpec(String),
+    /// The data directory was rejected.
+    DataPath {
+        /// The data directory.
+        path: PathBuf,
+        /// What the operating system returned.
+        source: std::io::Error,
+    },
     /// Invalid genesis or client data.
     Input(Box<shukuzo_store::StoreError>),
     /// `--node-key` is not a 32-byte hex ed25519 secret.
@@ -521,6 +528,20 @@ pub enum ConfigurationError {
         /// What the operating system returned.
         source: std::io::Error,
     },
+    /// The supplied runtime file was not read.
+    ReadRuntime {
+        /// The runtime file.
+        path: PathBuf,
+        /// What the operating system returned.
+        source: std::io::Error,
+    },
+    /// The secret URI file was not read.
+    ReadSecret {
+        /// The secret file.
+        path: PathBuf,
+        /// What the operating system returned.
+        source: std::io::Error,
+    },
     /// The supplied runtime exceeds the code blob bound.
     RuntimeTooLong(PathBuf),
     /// The temporary base path was not made.
@@ -533,6 +554,7 @@ impl fmt::Display for ConfigurationError {
             Self::RuntimeTooLong(path) => {
                 write!(f, "runtime {} exceeds {MAX_RUNTIME_BYTES} bytes", path.display())
             }
+            Self::DataPath { path, source: _ } => write!(f, "data path {}", path.display()),
             Self::Input(error) => fmt::Display::fmt(error, f),
             Self::ChainSpec(reason) => write!(f, "chain spec: {reason}"),
             Self::NodeKey(reason) => write!(f, "--node-key: {reason}"),
@@ -541,6 +563,8 @@ impl fmt::Display for ConfigurationError {
             }
             Self::ReadChain { path, source: _ } => write!(f, "read chain {}", path.display()),
             Self::ReadPassword { path, source: _ } => write!(f, "read password {}", path.display()),
+            Self::ReadRuntime { path, source: _ } => write!(f, "read runtime {}", path.display()),
+            Self::ReadSecret { path, source: _ } => write!(f, "read secret {}", path.display()),
             Self::Temporary(_) => f.write_str("create the temporary base path"),
         }
     }
@@ -549,8 +573,11 @@ impl fmt::Display for ConfigurationError {
 impl error::Error for ConfigurationError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::ReadChain { path: _, source }
+            Self::DataPath { path: _, source }
+            | Self::ReadChain { path: _, source }
             | Self::ReadPassword { path: _, source }
+            | Self::ReadRuntime { path: _, source }
+            | Self::ReadSecret { path: _, source }
             | Self::Temporary(source) => Some(source),
             Self::Input(error) => error::Error::source(&**error),
             Self::ChainSpec(_) | Self::NodeKey(_) | Self::RuntimeTooLong(_) => None,
@@ -604,7 +631,7 @@ fn read_runtime(path: &std::path::Path) -> Result<Vec<u8>, ConfigurationError> {
     let mut wasm = Vec::new();
     let _ = std::fs::File::open(path)
         .and_then(|file| file.take(MAX_RUNTIME_BYTES + 1).read_to_end(&mut wasm))
-        .map_err(|source| ConfigurationError::ReadChain { path: PathBuf::from(path), source })?;
+        .map_err(|source| ConfigurationError::ReadRuntime { path: PathBuf::from(path), source })?;
     if wasm.len() > usize::try_from(MAX_RUNTIME_BYTES).expect("the code bound fits in usize") {
         return Err(ConfigurationError::RuntimeTooLong(PathBuf::from(path)));
     }
@@ -808,22 +835,39 @@ fn keystore<F: FnOnce() -> Result<PathBuf, ConfigurationError>>(
 
 /// Reads a keystore password file whole, untrimmed, within `MAX_PASSWORD_BYTES`.
 fn read_password(path: &std::path::Path) -> Result<SecretString, ConfigurationError> {
+    read_secret_file(path, "password file", |path, source| ConfigurationError::ReadPassword {
+        path,
+        source,
+    })
+}
+
+/// Reads a secret URI file whole, untrimmed, within `MAX_PASSWORD_BYTES`.
+pub(crate) fn read_secret(path: &std::path::Path) -> Result<SecretString, ConfigurationError> {
+    read_secret_file(path, "secret file", |path, source| ConfigurationError::ReadSecret {
+        path,
+        source,
+    })
+}
+
+fn read_secret_file(
+    path: &std::path::Path,
+    label: &str,
+    wrap: fn(PathBuf, std::io::Error) -> ConfigurationError,
+) -> Result<SecretString, ConfigurationError> {
     let mut text = String::new();
     let mut file = std::fs::File::open(path)
-        .map_err(|source| ConfigurationError::ReadPassword { path: PathBuf::from(path), source })?
+        .map_err(|source| wrap(PathBuf::from(path), source))?
         .take(MAX_PASSWORD_BYTES + 1);
-    let _ = file
-        .read_to_string(&mut text)
-        .map_err(|source| ConfigurationError::ReadPassword { path: PathBuf::from(path), source })?;
+    let _ = file.read_to_string(&mut text).map_err(|source| wrap(PathBuf::from(path), source))?;
     if file.limit() == 0 {
-        return Err(ConfigurationError::ReadPassword {
-            path: PathBuf::from(path),
-            // plainstyle-allow(io-error-constructor): `ConfigurationError::ReadPassword` requires an `io::Error` and changing it alters the public error enum
-            source: std::io::Error::new(
+        return Err(wrap(
+            PathBuf::from(path),
+            // plainstyle-allow(io-error-constructor): `ConfigurationError` carries an `io::Error` source on these variants
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("password file is longer than {MAX_PASSWORD_BYTES} bytes"),
+                format!("{label} is longer than {MAX_PASSWORD_BYTES} bytes"),
             ),
-        });
+        ));
     }
     Ok(SecretString::new(text))
 }
