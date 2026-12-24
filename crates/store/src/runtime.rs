@@ -619,7 +619,7 @@ impl Store {
 
     /// Queues the worker form of an authenticated code without retaining its bytes.
     pub fn worker_form(&self, hash: &[u8; DIGEST_BYTES]) -> Result<PendingForm, WasmError> {
-        self.runtimes().worker_form(hash, None)
+        self.runtimes().worker_form(hash)
     }
 
     /// The version named by an authenticated code hash, from its facts or its kept storage value.
@@ -940,8 +940,8 @@ impl Cache {
     }
 
     /// Import depends only on the execution form.
-    pub(crate) fn warm(&self, hash: &H256, written: Option<&Arc<crate::changes::Changes>>) {
-        if let Err(error) = self.worker_form(&hash.0, written) {
+    pub(crate) fn warm(&self, hash: &H256, bytes: Arc<[u8]>) {
+        if let Err(error) = self.executor.worker_form(&hash.0, move || Ok(Arc::clone(&bytes))) {
             log::warn!("Cannot queue runtime {hash:#x}: {error}");
         }
     }
@@ -978,25 +978,14 @@ impl Cache {
         facts
     }
 
-    /// A block under import still owns its write. After it drains, history supplies the bytes.
     #[expect(
         clippy::disallowed_types,
-        reason = "queued reads keep neither a block nor its store alive"
+        reason = "a queued read by hash does not keep its store alive"
     )]
-    fn worker_form(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-        written: Option<&Arc<crate::changes::Changes>>,
-    ) -> Result<PendingForm, WasmError> {
+    fn worker_form(&self, hash: &[u8; DIGEST_BYTES]) -> Result<PendingForm, WasmError> {
         let store = Weak::clone(&self.store);
-        let changes = written.map(Arc::downgrade);
         let identity = *hash;
         self.executor.worker_form(hash, move || {
-            if let Some(changes) = changes.and_then(|value| value.upgrade()) {
-                return crate::code::history::written_code(&changes)
-                    .map(Arc::from)
-                    .ok_or(WasmError::CodeNotFound);
-            }
             let store = store.upgrade().ok_or(WasmError::CodeNotFound)?;
             match crate::code::history::content(&store, &identity) {
                 Ok(Content::Code(code)) => Ok(Arc::clone(&code.blob)),

@@ -597,9 +597,11 @@ pub(crate) fn prepare_blob(
         let Some(code) = replacement else { return runtimes.prepare(identity, blob, pages) };
         let hash = H256(code.hash());
         let version = runtimes.prepare(&hash, code.blob(), pages)?;
-        runtimes.warm(&hash, None);
+        runtimes.warm(&hash, Arc::from(code.blob()));
         Ok(version)
-    })
+    })?;
+    runtimes.warm(identity, Arc::from(blob));
+    Ok(())
 }
 
 /// Prepares the code a block writes under its new heap setting.
@@ -621,9 +623,7 @@ pub(crate) fn prepare_written(
                 .map(|value| value.bytes.as_slice()),
         ),
     };
-    prepare_blob(chain, runtimes, (changes.number(), identity), bytes, pages)?;
-    runtimes.warm(identity, Some(changes));
-    Ok(())
+    prepare_blob(chain, runtimes, (changes.number(), identity), bytes, pages)
 }
 
 /// Prepares the code held by the head, if any.
@@ -638,9 +638,7 @@ pub(crate) fn prepare_held(
     let pages = heap_pages(
         state.get(None, well_known_keys::HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()),
     );
-    prepare_blob(chain, runtimes, (number, &identity), &bytes, pages)?;
-    runtimes.warm(&identity, None);
-    Ok(())
+    prepare_blob(chain, runtimes, (number, &identity), &bytes, pages)
 }
 
 /// A state's `:heappages` value as the SDK's `BackendRuntimeCode` reads it
