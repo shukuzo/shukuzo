@@ -958,6 +958,36 @@ async fn pool_exempt_reads_wait_for_serving_pool_permits() {
     assert_eq!(node.pool.available_permits(), 1);
 }
 
+#[tokio::test]
+async fn log_subscription_with_symbolic_from_block_keeps_burst_blocks() {
+    let mut node = tests::native(false);
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let _tasks = subscriptions(&mut node);
+    let mut sub = node
+        .module
+        .subscribe("eth_subscribe", [json!("logs"), json!({"fromBlock": "latest"})], 16)
+        .await
+        .unwrap();
+
+    // Hold the serving permit while importing blocks 12 and 13 so best_number is already 13
+    // before the subscriber processes block 12.
+    let held = node.pool.try_acquire().unwrap();
+    let _ = installed(&node, 12, Some(receipts(12)));
+    let _ = installed(&node, 13, Some(receipts(13)));
+    drop(held);
+
+    for (expected_number, expected_hash) in
+        [("0xc", mined(12).header.hash()), ("0xd", mined(13).header.hash())]
+    {
+        for _ in 0..4 {
+            let log = next_json("burst block log", &mut sub).await;
+            assert_eq!(log["blockNumber"], expected_number);
+            assert_eq!(log["blockHash"], json!(expected_hash));
+            assert_eq!(log["removed"], false);
+        }
+    }
+}
+
 async fn next_json(label: &str, sub: &mut jsonrpsee::Subscription) -> Value {
     shukuzo_test_utils::wait::completed(label, sub.next::<Value>()).await.unwrap().unwrap().0
 }

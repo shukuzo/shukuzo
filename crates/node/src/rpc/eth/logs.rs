@@ -84,6 +84,25 @@ pub(crate) fn bound(
     }
 }
 
+/// Resolves a live filter or subscription lower bound, pinning symbolic tags to `created`.
+pub(crate) fn lower_bound(
+    calls: &RuntimeCalls,
+    tip: &Info<Block>,
+    selector: Option<&BlockNumberOrHash>,
+    created: u32,
+) -> Result<u32, RpcError> {
+    match selector {
+        None | Some(BlockNumberOrHash::Earliest) => Ok(0),
+        Some(
+            BlockNumberOrHash::Latest
+            | BlockNumberOrHash::Pending
+            | BlockNumberOrHash::Finalized
+            | BlockNumberOrHash::Safe,
+        ) => Ok(created),
+        Some(selector) => Ok(bound(calls, tip, Some(selector))?.0),
+    }
+}
+
 /// Only numeric upper bounds clamp to the captured head. An explicit hash can name a fork.
 pub(crate) fn upper(
     calls: &RuntimeCalls,

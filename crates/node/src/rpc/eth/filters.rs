@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 
 use crate::rpc::eth::logs::{self, Filter};
 use crate::rpc::eth::receipt::LogInclusion;
-use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
+use crate::rpc::eth::wire::Index;
 use crate::rpc::eth::{EthError, block, submit};
 use crate::rpc::remote::services::{ReadyEvent, RemotePool};
 use crate::rpc::{RpcError, RuntimeCalls};
@@ -307,16 +307,7 @@ async fn log_changes(
     let (upper, exact, route) = calls
         .read(ext, move |calls| {
             let tip = calls.client.info();
-            let floor = match filter_for_route.lower_bound() {
-                None | Some(BlockNumberOrHash::Earliest) => 0,
-                Some(
-                    BlockNumberOrHash::Latest
-                    | BlockNumberOrHash::Pending
-                    | BlockNumberOrHash::Finalized
-                    | BlockNumberOrHash::Safe,
-                ) => created,
-                Some(bound) => logs::bound(&calls, &tip, Some(bound))?.0,
-            };
+            let floor = logs::lower_bound(&calls, &tip, filter_for_route.lower_bound(), created)?;
             let floor = if last_head.is_none() { floor.max(created) } else { floor };
             let (number, selected) = logs::upper(&calls, &tip, &filter_for_route)?;
             let hash = match selected {

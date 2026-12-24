@@ -24,6 +24,7 @@ use crate::rpc::concurrency::{self, Connection, Subscription};
 use crate::rpc::eth::filters::route::{self, Head, Route};
 use crate::rpc::eth::logs::{self, Filter};
 use crate::rpc::eth::receipt::{self, BlockMeta, LogInclusion};
+use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, block, submit};
 use crate::rpc::remote::services::{ReadyEvent, RemotePool, RemoteSystem};
 use crate::rpc::server::{NotificationGate, call};
@@ -414,7 +415,7 @@ struct Subscriptions {
 }
 
 enum Feed {
-    Blocks { previous: Head, updates: broadcast::Receiver<(u32, H256)> },
+    Blocks { created: u32, previous: Head, updates: broadcast::Receiver<(u32, H256)> },
     Pending(broadcast::Receiver<ReadyEvent>),
     Sync(watch::Receiver<bool>),
 }
@@ -613,7 +614,7 @@ impl Subscriptions {
                     Kind::Logs => Some(request.params.unwrap_or(Filter::ALL)),
                     Kind::NewHeads | Kind::NewPendingTransactions | Kind::Syncing => None,
                 };
-                Ok((Feed::Blocks { previous, updates }, filter))
+                Ok((Feed::Blocks { created: previous.number, previous, updates }, filter))
             }
             Kind::Syncing => Ok((Feed::Sync(self.system.subscribe_syncing()), None)),
         }
@@ -652,13 +653,22 @@ impl Subscriptions {
                     self.send_sync(ext, sink, SyncStatus::from(major)).await?;
                 }
             }
-            Feed::Blocks { mut previous, mut updates } => {
+            Feed::Blocks { created, mut previous, mut updates } => {
                 let mut delivered = None;
                 // Bound: One head per pass until a gap, closure or cancellation.
                 loop {
                     let (number, hash) = updates.recv().await.map_err(|error| gap(&error))?;
                     let next = Head { number, hash };
-                    delivered = self.blocks(&previous, &next, delivered, filter, ext, sink).await?;
+                    delivered = self
+                        .blocks(
+                            &previous,
+                            &next,
+                            delivered,
+                            filter.map(|filter| (filter, created)),
+                            ext,
+                            sink,
+                        )
+                        .await?;
                     previous = next;
                 }
             }
@@ -670,16 +680,16 @@ impl Subscriptions {
         previous: &Head,
         next: &Head,
         delivered: Option<u32>,
-        filter: Option<&Arc<Filter>>,
+        filter: Option<(&Arc<Filter>, u32)>,
         ext: &Extensions,
         sink: &SubscriptionSink,
     ) -> Result<Option<u32>, RpcError> {
         let subscription =
             ext.get::<Arc<Subscription>>().expect("acceptance installs the subscription admission");
         let rows = match filter {
-            Some(filter) => {
+            Some((filter, created)) => {
                 subscription.start_update();
-                Some((filter, LogCollector::started(self.clock)))
+                Some((filter, created, LogCollector::started(self.clock)))
             }
             None => None,
         };
@@ -693,7 +703,7 @@ impl Subscriptions {
             )));
         }
         let next_floor = path.delivered(delivered);
-        let Some((log_filter, mut rows)) = rows else {
+        let Some((log_filter, created, mut rows)) = rows else {
             for head in &path.enacted {
                 let raw = self.shared_header(subscription, &head.hash).await?;
                 if !response.fits(raw.get().len()) {
@@ -703,7 +713,7 @@ impl Subscriptions {
             }
             return Ok(next_floor);
         };
-        let (first, last) = self.log_bounds(ext, log_filter).await?;
+        let (first, last) = self.log_bounds(ext, log_filter, created).await?;
         for (presence, heads) in
             [(LogInclusion::Removed, &path.retracted), (LogInclusion::Included, &path.enacted)]
         {
@@ -874,19 +884,29 @@ impl Subscriptions {
         &self,
         ext: &Extensions,
         log_filter: &Arc<Filter>,
+        created: u32,
     ) -> Result<(u32, Option<u32>), RpcError> {
-        if log_filter.lower_bound().is_none() && log_filter.upper_bound().is_none() {
-            return Ok((0, None));
+        let fixed_first = match log_filter.lower_bound() {
+            None | Some(BlockNumberOrHash::Earliest) => Some(0),
+            Some(
+                BlockNumberOrHash::Latest
+                | BlockNumberOrHash::Pending
+                | BlockNumberOrHash::Finalized
+                | BlockNumberOrHash::Safe,
+            ) => Some(created),
+            Some(
+                BlockNumberOrHash::Number(_) | BlockNumberOrHash::Hash { hash: _, canonical: _ },
+            ) => None,
+        };
+        if let (Some(first), None) = (fixed_first, log_filter.upper_bound()) {
+            return Ok((first, None));
         }
         let bounds_calls = self.calls.clone();
         let filter_bounds = Arc::clone(log_filter);
         concurrency::read(ext, move || {
             let info = bounds_calls.client.info();
-            let first = if let Some(from) = filter_bounds.lower_bound() {
-                logs::bound(&bounds_calls, &info, Some(from))?.0
-            } else {
-                0
-            };
+            let first =
+                logs::lower_bound(&bounds_calls, &info, filter_bounds.lower_bound(), created)?;
             let last = if let Some(to) = filter_bounds.upper_bound() {
                 let (height, hash) = logs::bound(&bounds_calls, &info, Some(to))?;
                 if hash.is_some() { Some(height) } else { Some(height.min(info.best_number)) }
