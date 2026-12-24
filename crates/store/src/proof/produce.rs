@@ -54,8 +54,8 @@ pub fn point(
     };
     let state = store.state_with_hash(
         &published,
-        &row.header,
-        &row.header.hash(),
+        &crate::block::Key { number: block, hash: row.header.hash().0 },
+        &row.header.state_root,
         hold,
         |metrics| &metrics.historical,
         &mut shukuzo_core::memory::Charge::default(),

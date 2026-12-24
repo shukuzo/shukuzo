@@ -598,7 +598,7 @@ impl BlockTrie {
         key: &[u8],
         mut read: F,
     ) -> Result<T, StoreError> {
-        self.flat().resolve(child, key, &mut |value| {
+        self.flat().with_storage(child, key, &mut |value| {
             Ok(read(value.as_ref().map(|value| value.bytes.as_ref())))
         })
     }

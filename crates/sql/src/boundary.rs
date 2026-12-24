@@ -28,7 +28,7 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::frame::{self, FrameError, Frames, Pass, ReplyKind, Wire};
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::runtime::RecordedVersion;
-use shukuzo_store::{Clock, HeadRuntime, ReadView, Store, StoreError};
+use shukuzo_store::{BlockTrie, Clock, HeadRuntime, ReadView, StateBlock, Store, StoreError};
 use sp_core::H256;
 use sp_runtime::generic::BlockId;
 use sp_storage::ChildInfo;
@@ -578,7 +578,7 @@ struct Node {
     latest: (u32, H256),
     forms: Arc<Forms>,
     reads: ReadGate,
-    state: Option<(Handle, u32)>,
+    state: Option<(Handle, StateBlock)>,
     budget: Arc<Budget>,
     next: u32,
     captures: BTreeMap<Handle, (Capture, Charge)>,
@@ -1400,19 +1400,18 @@ impl Node {
         Ok(self.view().lookup_encoding_run(&self.head, &entry, occurrence, block, charge)?)
     }
 
-    fn state_block(&self, handle: Handle) -> Result<u32, Failure> {
-        let Some((id, block)) = self.state else { return Err(Failure::InvalidHandle) };
-        if id != handle {
+    fn state(&self, handle: Handle, charge: &mut Charge) -> Result<BlockTrie, Failure> {
+        let Some((id, block)) = &self.state else { return Err(Failure::InvalidHandle) };
+        if *id != handle {
             return Err(Failure::InvalidHandle);
         }
-        Ok(block)
+        Ok(self.view().call_state(&self.head, block, charge)?)
     }
+
     fn state_get(&self, request: StateGet, charge: &mut Charge) -> Answer<StateGet> {
         let StateGet { handle, child, key } = request;
-        let block = self.state_block(handle)?;
         let child = child.map(ChildInfo::new_default_from_vec);
-        let view = self.view();
-        let trie = view.call_state(&self.head, block, charge)?;
+        let trie = self.state(handle, charge)?;
         let mut owned = None;
         trie.read_value(child.as_ref(), &key, |value| {
             if let Some(bytes) = value {
@@ -1428,10 +1427,8 @@ impl Node {
 
     fn state_page(&self, request: StatePage, charge: &mut Charge) -> Answer<StatePage> {
         let StatePage { handle, child, prefix, start, bytes: limit } = request;
-        let block = self.state_block(handle)?;
         let child = child.map(ChildInfo::new_default_from_vec);
-        let view = self.view();
-        let trie = view.call_state(&self.head, block, charge)?;
+        let trie = self.state(handle, charge)?;
         // The frame's prefix, the length of the rows and the last flag.
         let mut left = FRAME_BYTES - 2 * size_of::<u32>() - 1;
         let mut wanted = usize::try_from(limit).expect("a page size fits usize").min(FRAME_BYTES);
@@ -1473,10 +1470,8 @@ impl Node {
         if odd.is_some_and(|byte| byte & 15 != 0) {
             return Err(Failure::Malformed);
         }
-        let block = self.state_block(handle)?;
         let child = child.map(ChildInfo::new_default_from_vec);
-        let view = self.view();
-        let trie = view.call_state(&self.head, block, charge)?;
+        let trie = self.state(handle, charge)?;
         let value = trie.read_node(child.as_ref(), &hash, &(&bytes, odd), charge)?;
         Ok(value)
     }
@@ -1491,7 +1486,8 @@ impl Node {
         let handle = self.handle()?;
         let mut held = charge.split(0);
         let view = self.view();
-        let trie = view.call_state(&self.head, block, &mut held)?;
+        let block = view.state_block(&self.head, block, charge)?;
+        let trie = view.call_state(&self.head, &block, &mut held)?;
         let root = *trie.root();
         let selected = trie.code()?;
         let code = selected.code();

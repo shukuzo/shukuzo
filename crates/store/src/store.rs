@@ -6,7 +6,7 @@ pub(crate) mod unsupported;
 pub use admission::Admission;
 pub use block_times::Clock;
 pub(crate) use catalogue::Catalogue;
-pub use read_view::{HeadRuntime, ReadView};
+pub use read_view::{HeadRuntime, ReadView, StateBlock};
 pub use unsupported::Unsupported;
 pub(crate) mod counts;
 pub(crate) mod drain;
@@ -3751,25 +3751,26 @@ impl Store {
     pub(crate) fn state_with_hash(
         &self,
         published: &Arc<Committed>,
-        header: &Header,
-        hash: &H256,
+        at: &crate::block::Key,
+        root: &H256,
         hold: Hold,
         reads: fn(&Metrics) -> &Histogram,
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<BlockTrie, StoreError> {
-        let merkle =
-            if published.published.committed == Some(CommittedHead::new(header.number, hash)) {
-                Some(published.published.merkle.clone())
-            } else {
-                None
-            };
+        let merkle = if published.published.committed
+            == Some(CommittedHead::new(at.number, &H256(at.hash)))
+        {
+            Some(published.published.merkle.clone())
+        } else {
+            None
+        };
         self.trie(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
                 published: Arc::clone(published),
                 hold: Some(hold),
-                at: Some(crate::block::Key { number: header.number, hash: hash.0 }),
-                root: header.state_root,
+                at: Some(*at),
+                root: *root,
                 merkle,
                 code: None,
             },

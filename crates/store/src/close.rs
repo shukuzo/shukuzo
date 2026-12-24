@@ -407,8 +407,8 @@ fn applied_state(
     let view = Arc::clone(&viewed.published.view);
     let state = store.state_with_hash(
         &viewed,
-        &header,
-        &hash,
+        &crate::block::Key { number: header.number, hash: hash.0 },
+        &header.state_root,
         crate::store::Hold::Work(store.core().lease(end)),
         |metrics| &metrics.head,
         &mut shukuzo_core::memory::Charge::default(),

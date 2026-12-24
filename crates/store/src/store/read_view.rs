@@ -16,6 +16,13 @@ use crate::{StoreError, availability, import};
 
 type Outer = Option<Stored>;
 
+/// A finalized block and its state root, resolved once for every state opened there.
+#[derive(Debug, Clone, Copy)]
+pub struct StateBlock {
+    at: crate::block::Key,
+    root: H256,
+}
+
 /// The code that executed a finalized block, where its state is held, and its declaration key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadRuntime {
@@ -488,15 +495,14 @@ impl ReadView {
         self.published.published.require_states(blocks, head)
     }
 
-    /// Holds one finalized runtime state through this publication and charges its readers to the call.
-    pub fn call_state(
+    /// Resolves a block whose state this publication holds through `head`.
+    pub fn state_block(
         &self,
         head: &Finalized,
         block: u32,
         charge: &mut Charge,
-    ) -> Result<crate::BlockTrie, StoreError> {
+    ) -> Result<StateBlock, StoreError> {
         self.require_state_range(head, &(block..=block))?;
-        let hold = Hold::Read(self.store.core.lease(block));
         let mut working = charge.split(0);
         let row;
         let (header, hash) = if block == head.header().number {
@@ -508,10 +514,24 @@ impl ReadView {
             row = source.row(block, None, charge.budget(), &mut working)?;
             (&row.header, H256::from(sp_core::hashing::blake2_256(&row.encoded)))
         };
+        let at = crate::block::Key { number: block, hash: hash.0 };
+        Ok(StateBlock { at, root: header.state_root })
+    }
+
+    /// Holds one finalized runtime state through this publication and charges its readers to the call.
+    pub fn call_state(
+        &self,
+        head: &Finalized,
+        block: &StateBlock,
+        charge: &mut Charge,
+    ) -> Result<crate::BlockTrie, StoreError> {
+        let number = block.at.number;
+        self.require_state_range(head, &(number..=number))?;
+        let hold = Hold::Read(self.store.core.lease(number));
         self.store.state_with_hash(
             &self.published,
-            header,
-            &hash,
+            &block.at,
+            &block.root,
             hold,
             |metrics| &metrics.historical,
             charge,
