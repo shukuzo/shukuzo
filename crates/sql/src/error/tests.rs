@@ -13,9 +13,7 @@ use crate::error::{self, SqlError};
 
 #[test]
 fn a_store_refusal_reads_in_the_stores_words() {
-    let refused = error::external("blocks timestamp")(SqlError::from(StoreError::MissingHistory {
-        block: 1,
-    }));
+    let refused = error::external("blocks timestamp")(StoreError::MissingHistory { block: 1 });
     assert_eq!(
         error::wording(&refused).to_string(),
         "blocks timestamp: no history is kept at block 1"

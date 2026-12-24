@@ -10,10 +10,10 @@ use shukuzo_core::decode::program::{self, ErrorResolver, Program, ResolvedError,
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::Tree;
+use shukuzo_store::code;
 use shukuzo_store::code::declared::{
     Definition, ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, UnreadError,
 };
-use shukuzo_store::{StoreError, code};
 
 use crate::boundary::{Client, Failure};
 
@@ -221,8 +221,12 @@ fn compile_arm(
         [(None, single)] => single.clone(),
         fields => Tree::Record(Vec::from(fields)),
     };
-    let binding =
-        arm.resolved.bind(&tree, &wire.definitions).map_err(|error| store_refusal(block, error))?;
+    let binding = arm.resolved.bind(&tree, &wire.definitions).map_err(|error| {
+        DecodeError::InvalidModule {
+            block,
+            reason: crate::error::store_fact(&error).into_boxed_str(),
+        }
+    })?;
     let (selection, owner) = Shape::bound("value", &tree, charge)
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
@@ -236,16 +240,6 @@ fn invalid_module(block: u32, failure: &DataFusionError) -> DecodeError {
         block,
         reason: format!("{}", crate::error::wording(failure)).into_boxed_str(),
     }
-}
-
-fn store_refusal(block: u32, error: StoreError) -> DecodeError {
-    if matches!(error, StoreError::InsufficientMemory) {
-        return DecodeError::Memory(MemoryError::Exhausted);
-    }
-    if let StoreError::MemoryAdmission(source) = error {
-        return DecodeError::Memory(MemoryError::Reservation(source));
-    }
-    DecodeError::InvalidModule { block, reason: crate::error::store_fact(&error).into_boxed_str() }
 }
 
 fn alignment_refusal(block: u32, pallet: &str, name: &str, error: AlignmentError) -> DecodeError {

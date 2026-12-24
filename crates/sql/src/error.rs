@@ -20,8 +20,6 @@ pub(crate) mod declared;
 pub(crate) enum SqlError {
     /// A scan of `blocks` reaches below the lowest block this node keeps.
     BlockNotKept(Box<str>),
-    /// A batch of the answer does not build.
-    BuildBatch(ArrowError),
     /// A selected column is unavailable over part of the scan.
     ColumnBound(Box<str>),
     /// An invariant failure of this crate, mapped to `Code::Internal` without upstream wording.
@@ -38,8 +36,6 @@ pub(crate) enum SqlError {
         /// The session's block.
         head: u32,
     },
-    /// The store failed; the inner error says why.
-    Read(StoreError),
     /// The requested time lies outside the timed blocks of this session.
     TimeRange {
         /// What the statement wrote.
@@ -64,16 +60,8 @@ pub(crate) enum SqlError {
 
 impl SqlError {
     /// The class the Flight server answers this failure with.
-    pub(crate) fn kind(&self) -> ErrorKind {
+    pub(crate) const fn kind(&self) -> ErrorKind {
         match self {
-            Self::BuildBatch(source) => {
-                if matches!(source, ArrowError::MemoryError(_) | ArrowError::OffsetOverflowError(_))
-                {
-                    ErrorKind::Exhausted
-                } else {
-                    ErrorKind::Source
-                }
-            }
             Self::BlockNotKept(_) => ErrorKind::Unavailable,
             Self::Defect(_) => ErrorKind::Backend,
             Self::MalformedTime { written: _ }
@@ -82,7 +70,6 @@ impl SqlError {
             | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
-            Self::Read(source) => source.kind(),
         }
     }
 }
@@ -90,7 +77,6 @@ impl SqlError {
 impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
             Self::MalformedTime { written } => {
                 write!(
                     f,
@@ -113,7 +99,6 @@ impl fmt::Display for SqlError {
                     "{written}: this node holds no timed block through the session block {head}."
                 ),
             },
-            Self::Read(source) => source.fmt_fact(f),
             Self::Undeclared { written, first, last, spec, outcome } => {
                 write!(
                     f,
@@ -128,34 +113,7 @@ impl fmt::Display for SqlError {
     }
 }
 
-impl error::Error for SqlError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        match self {
-            Self::BuildBatch(source) => Some(source),
-            Self::Read(source) => Some(source),
-            Self::BlockNotKept(_)
-            | Self::Defect(_)
-            | Self::MalformedTime { written: _ }
-            | Self::MalformedVersion { written: _, head: _ }
-            | Self::TimeRange { written: _, span: _, head: _ }
-            | Self::ColumnBound(_)
-            | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
-            | Self::VersionTooLarge { relation: _, block: _, head: _ } => None,
-        }
-    }
-}
-
-impl From<ArrowError> for SqlError {
-    fn from(source: ArrowError) -> Self {
-        Self::BuildBatch(source)
-    }
-}
-
-impl From<StoreError> for SqlError {
-    fn from(source: StoreError) -> Self {
-        Self::Read(source)
-    }
-}
+impl error::Error for SqlError {}
 
 /// A statement's failure as its author reads it, and the class the transport answers it with.
 #[derive(Debug)]
