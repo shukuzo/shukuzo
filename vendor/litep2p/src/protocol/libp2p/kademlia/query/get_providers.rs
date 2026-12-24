@@ -31,7 +31,7 @@ use crate::{
     PeerId,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "litep2p::ipfs::kademlia::query::get_providers";
@@ -41,6 +41,9 @@ const LOG_TARGET: &str = "litep2p::ipfs::kademlia::query::get_providers";
 pub struct GetProvidersConfig {
     /// Local peer ID.
     pub local_peer_id: PeerId,
+
+    /// Replication factor.
+    pub replication_factor: usize,
 
     /// Parallelism factor.
     pub parallelism_factor: usize,
@@ -72,7 +75,11 @@ pub struct GetProvidersContext {
     /// and who have either returned their closest peers or failed to answer.
     pub queried: HashSet<PeerId>,
 
-    /// Candidates.
+    /// Distances of the closest peers that answered, at most the replication factor of them.
+    pub closest: BTreeSet<Distance>,
+
+    /// Candidates, each closer than the last of `closest` once those are as many as the
+    /// replication factor.
     pub candidates: BTreeMap<Distance, KademliaPeer>,
 
     /// Found providers.
@@ -98,6 +105,7 @@ impl GetProvidersContext {
             candidates,
             pending: HashMap::new(),
             queried: HashSet::new(),
+            closest: BTreeSet::new(),
             found_providers: Vec::new(),
         }
     }
@@ -205,6 +213,22 @@ impl GetProvidersContext {
             let distance = self.config.target.distance(&candidate.key);
             self.candidates.insert(distance, candidate);
         }
+
+        self.closest.insert(self.config.target.distance(&peer.key));
+        if self.closest.len() > self.config.replication_factor {
+            self.closest.pop_last();
+        }
+        if let Some(furthest) = self.furthest() {
+            self.candidates.split_off(&furthest);
+        }
+    }
+
+    /// The distance a peer must be closer than to be asked: the furthest of the closest peers that
+    /// answered, once they are as many as store a record.
+    fn furthest(&self) -> Option<Distance> {
+        (self.closest.len() == self.config.replication_factor)
+            .then(|| self.closest.last().copied())
+            .flatten()
     }
 
     /// Get next action for `peer`.
@@ -245,9 +269,15 @@ impl GetProvidersContext {
 
     /// Check if the query cannot make any progress.
     ///
-    /// Returns true when there are no pending responses and no candidates to query.
+    /// Returns true when there are no candidates to query and no pending response of a peer closer
+    /// than the furthest of the closest that answered.
     fn is_done(&self) -> bool {
-        self.pending.is_empty() && self.candidates.is_empty()
+        self.candidates.is_empty()
+            && self.furthest().map_or(self.pending.is_empty(), |furthest| {
+                self.pending
+                    .values()
+                    .all(|peer| self.config.target.distance(&peer.key) > furthest)
+            })
     }
 
     /// Get next action for a `GET_PROVIDERS` query.
@@ -283,6 +313,7 @@ mod tests {
     fn default_config() -> GetProvidersConfig {
         GetProvidersConfig {
             local_peer_id: PeerId::random(),
+            replication_factor: 20,
             parallelism_factor: 3,
             query: QueryId(0),
             target: Key::new(vec![1, 2, 3].into()),
@@ -457,6 +488,53 @@ mod tests {
         assert!(found_providers.contains(&provider2));
         assert!(found_providers.contains(&provider3));
         assert!(found_providers.contains(&provider4));
+    }
+
+    #[test]
+    fn completes_when_the_closest_peers_answered() {
+        let config = GetProvidersConfig {
+            replication_factor: 2,
+            parallelism_factor: 5,
+            ..default_config()
+        };
+        let mut peers = (0..7).map(|_| peer_to_kad(PeerId::random())).collect::<Vec<_>>();
+        peers.sort_by_key(|peer| config.target.distance(&peer.key));
+        let [first, second, third, fourth, fifth, sixth, seventh] = peers.try_into().unwrap();
+
+        let candidates = [&second, &third, &fourth, &fifth, &sixth];
+        let mut context =
+            GetProvidersContext::new(config, candidates.into_iter().cloned().collect());
+        for candidate in candidates {
+            match context.next_action().unwrap() {
+                QueryAction::SendMessage { peer, .. } => assert_eq!(peer, candidate.peer),
+                _ => panic!("Unexpected event"),
+            }
+        }
+
+        // One answer is fewer than the replication factor: every candidate counts.
+        context.register_response(sixth.peer, vec![], vec![seventh]);
+        assert_eq!(context.candidates.len(), 1);
+
+        // Two answers drop the candidate further than both, not the closer one they name.
+        context.register_response(fourth.peer, vec![third.clone()], vec![first.clone()]);
+        assert_eq!(context.candidates.len(), 1);
+        match context.next_action().unwrap() {
+            QueryAction::SendMessage { peer, .. } => assert_eq!(peer, first.peer),
+            _ => panic!("Unexpected event"),
+        }
+
+        // The query waits for the peers closer than the second closest that answered, not for the
+        // one further.
+        context.register_response(first.peer, vec![], vec![]);
+        assert!(context.next_action().is_none());
+        context.register_response_failure(second.peer);
+        assert!(context.next_action().is_none());
+        context.register_response_failure(third.peer);
+        assert!(context.pending.contains_key(&fifth.peer));
+        assert!(matches!(
+            context.next_action(),
+            Some(QueryAction::QuerySucceeded { .. })
+        ));
     }
 
     #[test]

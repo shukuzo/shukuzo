@@ -412,6 +412,7 @@ impl QueryEngine {
         let target = Key::new(key);
         let config = GetProvidersConfig {
             local_peer_id: self.local_peer_id,
+            replication_factor: self.replication_factor,
             // Most peers do not answer and each costs a ten second dial.
             parallelism_factor: self.replication_factor,
             query: query_id,
