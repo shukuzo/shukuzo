@@ -6,8 +6,8 @@ use core::num::NonZeroU32;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use shukuzo_core::block::Header;
-use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
+use shukuzo_store::testing;
 use shukuzo_test_support::slice;
 use sp_consensus_grandpa::GrandpaJustification;
 
@@ -18,19 +18,7 @@ pub(crate) fn run() {
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
         Request::try_new(&slice::document(), &executor, NonZeroU32::new(32), None).unwrap();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
-        },
-        None,
-        &shukuzo_store::testing::RANDOMNESS,
-    )
-    .unwrap();
+    let store = testing::open(directory.path(), chain, None, shukuzo_store::sync::issue);
     let slice = slice::slice();
     let last = slice.blocks.last().unwrap();
     let fragments = [

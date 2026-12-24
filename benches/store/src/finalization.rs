@@ -16,9 +16,8 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, prepare};
+use shukuzo_store::{Row, Store, prepare, testing};
 use shukuzo_test_support::{history, runtime, spec};
-use shukuzo_test_utils::bench::Scope;
 use shukuzo_test_utils::directory::Scratch;
 use sp_consensus_grandpa::AuthorityPair;
 use sp_core::{H256, Pair as _};
@@ -41,26 +40,30 @@ pub(crate) struct Inputs {
     pub changes: Vec<StorageCollection>,
 }
 
+impl Inputs {
+    /// The initial state as the store's bootstrap reads it.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Row> {
+        self.state.iter().map(|(key, value)| Row {
+            child: None,
+            key: key.clone(),
+            value: StorageBytes {
+                hashed: value.len() >= sp_storage::TRIE_VALUE_NODE_THRESHOLD as usize,
+                bytes: value.clone(),
+            },
+        })
+    }
+}
+
 pub(crate) struct Held {
     pub store: Arc<Store>,
     pub directory: Scratch,
 }
 
 pub(crate) fn run() {
-    let inputs = prepare_inputs("prepare the shared finality inputs", || inputs(16, 1, 256, true));
+    let inputs = inputs(16, 1, 256, true);
     for blocks in [1, 16, 256] {
-        let mut prepared = Vec::with_capacity(2);
-        shukuzo_test_utils::bench::bench(
-            &format!("prepare finality over {blocks} held blocks"),
-            1,
-            || {
-                let followed: Vec<_> = (0..=CALLS).map(|_| held(&inputs, blocks)).collect();
-                let sdk: Vec<_> = (0..=CALLS).map(|_| sdk(&inputs, blocks)).collect();
-                prepared.push((followed, sdk));
-            },
-        );
-        let (followed, sdk) = prepared.pop().unwrap();
-        drop(prepared);
+        let followed: Vec<_> = (0..=CALLS).map(|_| held(&inputs, blocks)).collect();
+        let sdk: Vec<_> = (0..=CALLS).map(|_| sdk(&inputs, blocks)).collect();
         let headers: Vec<_> = inputs.finalized[1..=blocks]
             .iter()
             .map(|finalized| finalized.header().clone())
@@ -87,13 +90,6 @@ pub(crate) fn run() {
             assert_eq!(held.store.head(), Some((last.number, last.hash())));
         }
     }
-}
-
-/// Loading the input runtime can schedule the Wasmtime cache statistics worker.
-pub(crate) fn prepare_inputs<F: FnMut() -> Inputs>(name: &str, mut prepare: F) -> Inputs {
-    let mut prepared = Vec::with_capacity(2);
-    Scope::SharedProcess.measure(name, 1, || prepared.push(prepare()));
-    prepared.pop().unwrap()
 }
 
 pub(crate) fn inputs(keys: u32, changed: u32, blocks: u32, rotating: bool) -> Inputs {
@@ -141,19 +137,12 @@ pub(crate) fn inputs_at(
         Request::try_new(&document, &executor, Some(NonZeroU32::new(width).unwrap()), None)
             .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = testing::open(
         directory.path(),
         chain.clone(),
         Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
-        },
-        None,
-        &shukuzo_store::testing::RANDOMNESS,
-    )
-    .unwrap();
+        shukuzo_store::sync::issue,
+    );
     let mut authorities = store.authority_set();
     let first = authorities.advance(&headers[..1], None).unwrap().unwrap();
     let proof =
@@ -174,30 +163,13 @@ pub(crate) fn bootstrapped(inputs: &Inputs) -> Held {
 
 pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = testing::open(
         directory.path(),
         inputs.chain.clone(),
         Some(pruning),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::issue,
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::slice::CACHE_BYTES },
-        },
-        None,
-        &shukuzo_store::testing::RANDOMNESS,
-    )
-    .unwrap();
-    {
-        let _import = store.import_lock().write();
-        let rows = inputs.state.iter().map(|(key, value)| {
-            Ok(shukuzo_store::Row {
-                child: None,
-                key: key.clone(),
-                value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-            })
-        });
-        let _ = store.bootstrap(rows, inputs.finalized[0].header(), None).unwrap();
-    }
+        shukuzo_store::sync::issue,
+    );
+    testing::bootstrap(&store, inputs.rows(), &inputs.finalized[0]);
     Held { store, directory }
 }
 
@@ -297,7 +269,7 @@ pub(crate) fn sdk(inputs: &Inputs, blocks: usize) -> sc_client_db::Backend<Block
     backend
 }
 
-fn finalize(backend: &impl sc_client_api::backend::Backend<Block>, hashes: &[H256]) {
+pub(crate) fn finalize(backend: &impl sc_client_api::backend::Backend<Block>, hashes: &[H256]) {
     let mut operation = backend.begin_operation().unwrap();
     for hash in hashes {
         operation.mark_finalized(*hash, None).unwrap();

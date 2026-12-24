@@ -12,21 +12,11 @@ const CALLS: u32 = 1;
 
 pub(crate) fn run() {
     for keys in [1, 16, 256] {
-        let inputs = finalization::prepare_inputs(
-            &format!("prepare snapshot inputs with {keys} keys"),
-            || finalization::inputs_at(keys, 1, 1, false, 30, 4096),
-        );
+        let inputs = finalization::inputs_at(keys, 1, 1, false, 30, 4096);
         for (place, first_history) in
             [("at the bootstrap block", false), ("at the first history point", true)]
         {
-            let mut prepared = Vec::with_capacity(2);
-            bench::bench(&format!("prepare a snapshot of {keys} keys {place}"), 1, || {
-                prepared.push(
-                    (0..=CALLS).map(|_| awaiting(&inputs, first_history)).collect::<Vec<_>>(),
-                );
-            });
-            let stores = prepared.pop().unwrap();
-            drop(prepared);
+            let stores: Vec<_> = (0..=CALLS).map(|_| awaiting(&inputs, first_history)).collect();
             let before = persisted::names(stores[1].directory.path());
             let mut awaiting = stores.iter();
             bench::bench(&format!("close a snapshot of {keys} keys {place}"), CALLS, || {

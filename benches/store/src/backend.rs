@@ -32,7 +32,7 @@ fn reads<T>(
     per_call: usize,
     read: impl Fn(&BlockTrie, &[u8]) -> T,
 ) {
-    let beside = state(store, place.beside);
+    let beside = state(store, place.beside.1);
     for key in keys {
         let _ = core::hint::black_box(read(&beside, key));
     }
@@ -125,9 +125,8 @@ pub(crate) fn run() {
         });
     }
     // System.Account, which the deeper state fills with 4,096 keys.
-    let prefix =
-        [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(b"Account")].concat();
-    let later = places.deep.state[&None].range(prefix.clone()..).nth(1_000).unwrap().0.clone();
+    let prefix = places::account();
+    let later = places.deep.state[&None].range(prefix.to_vec()..).nth(1_000).unwrap().0.clone();
     for name in ["at the head", "in the open range", "in the newest closed range"] {
         let place = places.place(name);
         shukuzo_test_utils::bench::bench(

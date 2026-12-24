@@ -9,6 +9,7 @@ use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
 use shukuzo_core::block::{Block, Header};
+use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Materialized, prepare};
 use shukuzo_test_support::history;
 use sp_blockchain::HeaderBackend as _;
@@ -17,15 +18,13 @@ use sp_state_machine::{InMemoryBackend, StorageChanges, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::finalization::{self, Held, Inputs};
+use crate::slice;
 
 const CALLS: u32 = 1;
 
 pub(crate) fn run() {
     for changed in [1, 16, 256] {
-        let inputs = finalization::prepare_inputs(
-            &format!("prepare import inputs changing {changed} keys"),
-            || finalization::inputs(256, changed, 32, false),
-        );
+        let inputs = finalization::inputs(256, changed, 32, false);
         for (place, parent, drained) in [
             ("above the flat head", 0, false),
             ("above 16 held blocks", 16, false),
@@ -80,30 +79,18 @@ fn parent(inputs: &Inputs, blocks: usize, drained: bool) -> Held {
     held
 }
 
+fn sdk_parent(inputs: &Inputs, blocks: usize, finalized: bool) -> sc_client_db::Backend<Block> {
+    let backend = finalization::sdk(inputs, blocks);
+    if finalized {
+        let hashes: Vec<_> = inputs.finalized[1..=blocks].iter().map(Finalized::hash).collect();
+        finalization::finalize(&backend, &hashes);
+    }
+    backend
+}
+
 fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
-    let mut prepared = Vec::with_capacity(2);
-    shukuzo_test_utils::bench::bench(
-        &format!("prepare imports of {changed} keys {place}"),
-        1,
-        || {
-            let followed: Vec<_> = (0..=CALLS).map(|_| parent(inputs, at, drained)).collect();
-            let sdk_parent = || {
-                let backend = finalization::sdk(inputs, at);
-                if drained {
-                    let mut operation = backend.begin_operation().unwrap();
-                    for finalized in &inputs.finalized[1..=at] {
-                        operation.mark_finalized(finalized.hash(), None).unwrap();
-                    }
-                    backend.commit_operation(operation).unwrap();
-                }
-                backend
-            };
-            let sdk: Vec<_> = (0..=CALLS).map(|_| sdk_parent()).collect();
-            prepared.push((followed, sdk));
-        },
-    );
-    let (followed, sdk) = prepared.pop().unwrap();
-    drop(prepared);
+    let followed: Vec<_> = (0..=CALLS).map(|_| parent(inputs, at, drained)).collect();
+    let sdk: Vec<_> = (0..=CALLS).map(|_| sdk_parent(inputs, at, drained)).collect();
     let finalized = &inputs.finalized[at + 1];
     let header = finalized.header();
     let changes = &inputs.changes[at];
@@ -173,42 +160,20 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
 }
 
 fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
-    let mut prepared = Vec::with_capacity(2);
-    shukuzo_test_utils::bench::bench(
-        &format!("prepare direct finalized import of {changed} keys {place}"),
-        1,
-        || {
-            let native: Vec<_> = (0..=CALLS)
-                .map(|_| {
-                    let held = finalization::held(inputs, at);
-                    finalization::finalize_held(&held, inputs, 1..=at);
-                    if drained {
-                        held.store.close_all().unwrap();
-                    }
-                    held
-                })
-                .collect();
-            let sdk: Vec<_> = (0..=CALLS)
-                .map(|_| {
-                    let backend = finalization::sdk(inputs, at);
-                    if at != 0 {
-                        let mut operation = backend.begin_operation().unwrap();
-                        for finalized in &inputs.finalized[1..=at] {
-                            operation.mark_finalized(finalized.hash(), None).unwrap();
-                        }
-                        backend.commit_operation(operation).unwrap();
-                    }
-                    backend
-                })
-                .collect();
-            let changes: Vec<_> = (0..=CALLS).map(|_| inputs.changes[at].clone()).collect();
-            prepared.push((native, sdk, changes.clone(), changes));
-        },
-    );
-    let (native, sdk, blocks, changes) = prepared.pop().unwrap();
-    drop(prepared);
+    let native: Vec<_> = (0..=CALLS)
+        .map(|_| {
+            let held = finalization::held(inputs, at);
+            finalization::finalize_held(&held, inputs, 1..=at);
+            if drained {
+                held.store.close_all().unwrap();
+            }
+            held
+        })
+        .collect();
+    let sdk: Vec<_> = (0..=CALLS).map(|_| sdk_parent(inputs, at, at != 0)).collect();
+    let changes: Vec<_> = (0..=CALLS).map(|_| inputs.changes[at].clone()).collect();
     let finalized = &inputs.finalized[at + 1];
-    let mut awaiting = native.iter().zip(blocks);
+    let mut awaiting = native.iter().zip(changes.clone());
     shukuzo_test_utils::bench::bench(
         &format!("commit a finalized archive block changing {changed} keys {place}"),
         CALLS,
@@ -245,18 +210,14 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
     );
 }
 
-fn borrowed(changes: &StorageCollection) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
-    changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref()))
-}
-
 fn root(
     backend: &impl sp_state_machine::Backend<BlakeTwo256>,
     changes: &StorageCollection,
 ) -> (sp_core::H256, sp_state_machine::BackendTransaction<BlakeTwo256>) {
     let children: [(ChildInfo, StorageCollection); 0] = [];
     backend.full_storage_root(
-        borrowed(changes),
-        children.iter().map(|(child, changes)| (child, borrowed(changes))),
+        slice::borrowed(changes),
+        children.iter().map(|(child, changes)| (child, slice::borrowed(changes))),
         StateVersion::V1,
     )
 }

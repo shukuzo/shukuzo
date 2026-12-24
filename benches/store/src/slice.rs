@@ -24,7 +24,6 @@ use sp_state_machine::{Backend as _, ChildStorageCollection, StorageChanges, Sto
 use sp_storage::{ChildInfo, StateVersion};
 
 pub(crate) const CACHE_BYTES: u64 = 256 << 20;
-pub(crate) const DATABASE_CACHE_BYTES: usize = CACHE_BYTES as usize * 15 / 32 / 2;
 
 /// A store holding the slice's first state, and the state version of the slice's runtime.
 pub(crate) struct Bootstrapped {
@@ -248,6 +247,6 @@ impl Bootstrapped {
 }
 
 /// Each of `rows` as the SDK's storage root reads a change.
-fn borrowed(rows: &StorageCollection) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+pub(crate) fn borrowed(rows: &StorageCollection) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
     rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref()))
 }

@@ -24,8 +24,9 @@ const FINALIZED: usize = 124;
 /// database and file pages warm and only its own block's values unread.
 pub(crate) struct Place {
     pub name: &'static str,
+    pub number: u32,
     pub hash: H256,
-    pub beside: H256,
+    pub beside: (u32, H256),
 }
 
 /// The store, the slice it holds, and its places, the head first.
@@ -66,7 +67,12 @@ pub(crate) fn with_cache(cache_bytes: u64) -> Places {
         ("at the first kept block", 8_870_575, 8_870_576),
     ]
     .into_iter()
-    .map(|(name, number, beside)| Place { name, hash: hash(number), beside: hash(beside) })
+    .map(|(name, number, beside)| Place {
+        name,
+        number,
+        hash: hash(number),
+        beside: (beside, hash(beside)),
+    })
     .collect();
     Places { slice, deep, places }
 }
@@ -144,10 +150,27 @@ impl Places {
             .collect()
     }
 
+    /// The System.Account key the slice's blocks rewrite most often.
+    pub(crate) fn hottest_account(&self) -> &[u8] {
+        let mut counts = BTreeMap::new();
+        for (key, _) in self.writes().filter(|(key, _)| key.starts_with(&account())) {
+            *counts.entry(key.as_slice()).or_insert(0_u32) += 1;
+        }
+        counts.into_iter().max_by_key(|(_, count)| *count).unwrap().0
+    }
+
     /// The main-trie keys a block writes.
     fn writes(&self) -> impl Iterator<Item = &(Vec<u8>, Option<Vec<u8>>)> {
         self.deep.changes.iter().filter_map(|changes| changes.get(&None)).flatten()
     }
+}
+
+/// The storage prefix of System.Account.
+pub(crate) fn account() -> [u8; 32] {
+    [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(b"Account")]
+        .concat()
+        .try_into()
+        .unwrap()
 }
 
 /// `keys` in the order of their BLAKE2-256 hashes, which spreads any run of them over the key

@@ -11,16 +11,8 @@ const CALLS: u32 = 1;
 
 pub(crate) fn run() {
     for changed in [1, 16, 256] {
-        let inputs = finalization::prepare_inputs(
-            &format!("prepare closing inputs changing {changed} keys per block"),
-            || finalization::inputs_at(256, changed, 33, false, 30, 32),
-        );
-        let mut prepared = Vec::with_capacity(2);
-        bench::bench(&format!("prepare a range changing {changed} keys per block"), 1, || {
-            prepared.push((0..=CALLS).map(|_| awaiting(&inputs)).collect::<Vec<_>>());
-        });
-        let stores = prepared.pop().unwrap();
-        drop(prepared);
+        let inputs = finalization::inputs_at(256, changed, 33, false, 30, 32);
+        let stores: Vec<_> = (0..=CALLS).map(|_| awaiting(&inputs)).collect();
         let before = persisted::names(stores[1].directory.path());
         let mut pending = stores.iter();
         bench::bench(

@@ -19,7 +19,7 @@ const KEYS: usize = 400;
 /// them.
 fn values(store: &Store, line: &str, place: &Place, keys: &[&[u8]], per_call: usize) {
     for key in keys {
-        let _ = store.value(&place.beside, key).unwrap();
+        let _ = store.value(&place.beside.1, key).unwrap();
     }
     let mut calls = keys.chunks_exact(per_call);
     let iterations = u32::try_from(keys.len() / per_call - 1).unwrap();
@@ -58,10 +58,10 @@ pub(crate) fn run() {
         values(store, "values of 256 written keys", place, &many[..256 * 6], 256);
     }
 
-    // The state database's share of the store's cache.
     let directory = shukuzo_test_utils::directory::scratch();
     let mut builder = redb::Database::builder();
-    let _ = builder.set_cache_size(crate::slice::DATABASE_CACHE_BYTES);
+    // The state database's share of the store's cache.
+    let _ = builder.set_cache_size(crate::slice::CACHE_BYTES as usize * 15 / 32 / 2);
     let database = builder.create(directory.path().join("state.redb")).unwrap();
     let table = redb::TableDefinition::<&[u8], &[u8]>::new("state");
     let write = database.begin_write().unwrap();

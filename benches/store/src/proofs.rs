@@ -12,28 +12,28 @@ use shukuzo_core::memory::Budget;
 use shukuzo_store::verify;
 use sp_runtime::traits::BlakeTwo256;
 
-use crate::places;
+use crate::{places, slice};
 
 pub(crate) fn run() {
-    for cache_mib in [64, 256] {
-        with_cache(cache_mib);
+    for cache_bytes in [64 << 20, slice::CACHE_BYTES] {
+        reads(cache_bytes);
     }
 }
 
-fn with_cache(cache_mib: u64) {
-    let places = places::with_cache(cache_mib << 20);
+fn reads(cache_bytes: u64) {
+    let cache_mib = cache_bytes >> 20;
+    let places = places::with_cache(cache_bytes);
     let store = &places.slice.store;
     let written = places.written();
     let budget = std::sync::Arc::new(Budget::try_new(64 << 20).unwrap());
-    let numbers = [
-        ("at the head", 8_870_699),
-        ("in the open range", 8_870_671),
-        ("in the newest closed range", 8_870_623),
-        ("in the oldest closed range", 8_870_583),
-    ];
     let mut unread = written.iter().copied();
-    for (name, number) in numbers {
-        let at = sp_runtime::generic::BlockId::Number(number);
+    for name in [
+        "at the head",
+        "in the open range",
+        "in the newest closed range",
+        "in the oldest closed range",
+    ] {
+        let at = sp_runtime::generic::BlockId::Number(places.place(name).number);
         let finalized = store.finalized(Some(&at)).unwrap().unwrap();
         let hash = finalized.hash();
         for count in [1, 16] {

@@ -4,9 +4,8 @@
 //! stay outside these operations; their writes are counted separately from instructions.
 
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Row, Store, StoreError};
+use shukuzo_store::{ErrorKind, Row, StoreError, testing};
 use sp_storage::{StateVersion, Storage};
 
 use crate::finalization;
@@ -15,78 +14,34 @@ const CALLS: u32 = 1;
 
 pub(crate) fn run() {
     for rows in [1, 16, 256] {
-        let mut prepared = Vec::with_capacity(2);
-        shukuzo_test_utils::bench::bench(
-            &format!("prepare bootstrap inputs containing {rows} state rows"),
-            1,
-            || {
-                prepared.push(finalization::inputs(rows - 1, 1, 1, false));
-            },
-        );
-        let inputs = prepared.pop().unwrap();
-        drop(prepared);
+        let inputs = finalization::inputs(rows - 1, 1, 1, false);
         assert_eq!(inputs.state.len(), rows as usize);
-        let mut prepared = Vec::with_capacity(2);
-        shukuzo_test_utils::bench::bench(
-            &format!("prepare bootstrap of {rows} rows into empty databases"),
-            1,
-            || {
-                let native: Vec<_> = (0..2 * (CALLS + 1))
-                    .map(|index| {
-                        let directory = shukuzo_test_utils::directory::scratch();
-                        let store = Store::open(
-                            directory.path(),
-                            inputs.chain.clone(),
-                            Some(Pruning::default()),
-                            shukuzo_store::Resources {
-                                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                                effects: shukuzo_store::sync::issue,
-                                budgets: shukuzo_store::Budgets {
-                                    cache_bytes: crate::slice::CACHE_BYTES,
-                                },
-                            },
-                            None,
-                            &shukuzo_store::testing::RANDOMNESS,
-                        )
+        let mut native: Vec<_> = (0..2 * (CALLS + 1))
+            .map(|index| {
+                let directory = shukuzo_test_utils::directory::scratch();
+                let store = testing::open(
+                    directory.path(),
+                    inputs.chain.clone(),
+                    Some(Pruning::default()),
+                    shukuzo_store::sync::issue,
+                );
+                let mut rows: Vec<Row> = inputs.rows().collect();
+                if index > CALLS {
+                    let code = rows
+                        .iter_mut()
+                        .find(|row| row.key.as_slice() == sp_storage::well_known_keys::CODE)
                         .unwrap();
-                        let mut rows: Vec<Row> = inputs
-                            .state
-                            .iter()
-                            .map(|(key, value)| Row {
-                                child: None,
-                                key: key.clone(),
-                                value: StorageBytes {
-                                    hashed: value.len() >= 33,
-                                    bytes: value.clone(),
-                                },
-                            })
-                            .collect();
-                        if index > CALLS {
-                            let code = rows
-                                .iter_mut()
-                                .find(|row| row.key.as_slice() == sp_storage::well_known_keys::CODE)
-                                .unwrap();
-                            *code.value.bytes.last_mut().unwrap() ^= 1;
-                        }
-                        (store, rows, directory)
-                    })
-                    .collect();
-                let sdk: Vec<_> = (0..=CALLS)
-                    .map(|_| {
-                        (
-                            finalization::sdk_empty(),
-                            Storage {
-                                top: inputs.state.clone(),
-                                children_default: Default::default(),
-                            },
-                        )
-                    })
-                    .collect();
-                prepared.push((native, sdk));
-            },
-        );
-        let (mut native, mut sdk) = prepared.pop().unwrap();
-        drop(prepared);
+                    *code.value.bytes.last_mut().unwrap() ^= 1;
+                }
+                (store, rows, directory)
+            })
+            .collect();
+        let mut sdk: Vec<_> = (0..=CALLS)
+            .map(|_| {
+                let children_default = Default::default();
+                (finalization::sdk_empty(), Storage { top: inputs.state.clone(), children_default })
+            })
+            .collect();
         let (native, rejected) = native.split_at_mut((CALLS + 1) as usize);
         let finalized = &inputs.finalized[0];
         let mut awaiting = native.iter_mut();

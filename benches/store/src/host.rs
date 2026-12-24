@@ -22,7 +22,7 @@ pub(crate) fn run() {
     let steps = &written[KEYS..2 * KEYS];
     let calls = u32::try_from(KEYS - 1).unwrap();
     for place in ["at the head", "in the newest closed range"].map(|name| places.place(name)) {
-        let beside = store.state_at(place.beside, TrieCacheContext::Untrusted).unwrap();
+        let beside = store.state_at(place.beside.1, TrieCacheContext::Untrusted).unwrap();
         for key in reads {
             let _ = core::hint::black_box(beside.storage(key).unwrap());
         }

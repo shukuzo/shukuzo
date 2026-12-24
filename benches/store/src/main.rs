@@ -5,7 +5,6 @@
 mod allocator;
 mod backend;
 mod block;
-mod body;
 mod bootstrap;
 mod closing;
 #[path = "../../command.rs"]
@@ -24,7 +23,6 @@ mod removal;
 mod runtime;
 mod slice;
 mod snapshot;
-mod state_proof;
 mod storage_diff;
 mod value;
 mod warp;
@@ -32,11 +30,9 @@ mod warp;
 fn main() -> std::process::ExitCode {
     let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[
-            ("body", body::run),
             ("drain", drain::run),
             ("storage_diff", storage_diff::run),
             ("warp", warp::run),
-            ("state_proof", state_proof::run),
             ("runtime", runtime::run),
             ("value", value::run),
             ("backend", backend::run),
