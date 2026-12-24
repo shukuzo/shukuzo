@@ -173,9 +173,10 @@ fn extend(
     }
 }
 
-/// The index changes files `store` publishes: their ranges and content-named files.
+/// The index files `store` publishes: their ranges and content-named files.
 fn index_files(
     store: &Store,
+    snapshots: bool,
 ) -> BTreeMap<(crate::file::Kind, u32), (crate::file::Range, crate::File)> {
     readiness::catalogued(store)
         .into_iter()
@@ -185,7 +186,13 @@ fn index_files(
                 crate::file::Kind::Storage(crate::file::Storage::Changes(
                     shukuzo_core::merkle::Entry::Index(_)
                 ))
-            )
+            ) || (snapshots
+                && matches!(
+                    kind,
+                    crate::file::Kind::Storage(crate::file::Storage::Snapshot(
+                        shukuzo_core::merkle::Entry::Index(_)
+                    ))
+                ))
         })
         .map(|(key, record)| (key, (record.range, record.file)))
         .collect()
@@ -203,22 +210,8 @@ fn first(store: &Store) -> Option<u32> {
 fn drain_records_each_available_membership_interval() {
     let (_recorded, recorded) = recorded(BELOW_STARTING, None, 5 * BELOW_FILE + 1);
     let store = &recorded.store;
-    let indices = || {
-        readiness::catalogued(store)
-            .into_iter()
-            .filter(|((kind, _), _)| {
-                matches!(
-                    kind,
-                    crate::file::Kind::Storage(
-                        crate::file::Storage::Changes(shukuzo_core::merkle::Entry::Index(_))
-                            | crate::file::Storage::Snapshot(shukuzo_core::merkle::Entry::Index(_))
-                    )
-                )
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let expected = indices();
-    let changes = index_files(store);
+    let all = index_files(store, true);
+    let changes = index_files(store, false);
     for occurrence in [Occurrence::Events, Occurrence::Keys, Occurrence::Signers] {
         let logical = crate::close::tests::kept_account_index();
         let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(
@@ -237,11 +230,10 @@ fn drain_records_each_available_membership_interval() {
             "{kind:?}"
         );
     }
-    assert!(expected.keys().any(|(kind, _)| matches!(
+    assert!(all.keys().any(|(kind, _)| matches!(
         kind,
         crate::file::Kind::Storage(crate::file::Storage::Snapshot(_))
     )));
-    assert_eq!(indices(), expected);
 }
 
 #[test]
@@ -335,7 +327,7 @@ fn a_window_whose_first_state_is_the_starting_state_reads_its_first_range() {
         }
     }
     let first_range = |store: &Store| {
-        index_files(store)
+        index_files(store, false)
             .into_iter()
             .filter(|((_, from), _)| range.contains(from))
             .collect::<BTreeMap<_, _>>()

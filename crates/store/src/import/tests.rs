@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Encode, Output};
+use scale_info::TypeInfo;
 use shukuzo_core::memory::Budget;
 
 use crate::file::{Kind, Storage};
@@ -9,6 +10,33 @@ use crate::{ErrorKind, Store, StoreError};
 pub(crate) mod kept;
 mod native_batches;
 pub(crate) mod points;
+
+/// A runtime's dummy call enum: one pallet's calls at index 0.
+#[derive(TypeInfo)]
+pub(crate) enum Call {
+    Pallet(PalletCall),
+}
+
+impl Encode for Call {
+    fn encode_to<W: Output + ?Sized>(&self, dest: &mut W) {
+        let Self::Pallet(call) = self;
+        dest.push_byte(0);
+        call.encode_to(dest);
+    }
+}
+
+#[derive(TypeInfo)]
+pub(crate) enum PalletCall {
+    Read(u32),
+}
+
+impl Encode for PalletCall {
+    fn encode_to<W: Output + ?Sized>(&self, dest: &mut W) {
+        let Self::Read(value) = self;
+        dest.push_byte(0);
+        value.encode_to(dest);
+    }
+}
 
 fn budget() -> Arc<Budget> {
     Arc::new(Budget::try_new(1 << 30).unwrap())

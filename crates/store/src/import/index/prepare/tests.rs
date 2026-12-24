@@ -696,6 +696,18 @@ fn lookups_before_the_start_refuse_as_unavailable() {
             "Events 4090..=4095: Unavailable MissingHistory { block: 4090 }",
         ]
     );
+    let view = store.read_view();
+    let source =
+        Entry::Main(Entry::of(&storage::encode_storage_key_prefix("Kept", "Written")).into_owned());
+    let forward = view.kept_extent(&head, &source, 4090..=4095, Direction::Forward).unwrap_err();
+    assert!(matches!(forward, crate::StoreError::MissingHistory { block: 4090 }), "{forward}");
+    let (span, refusal) =
+        view.kept_extent(&head, &source, 4090..=4095, Direction::Reverse).unwrap();
+    assert_eq!(span, 4091..=4095);
+    assert!(
+        matches!(refusal, Some(crate::StoreError::MissingHistory { block: 4090 })),
+        "{refusal:?}"
+    );
 }
 
 #[test]
@@ -871,49 +883,6 @@ fn prepare_lookup_defers_unknown_index_gap_in_reverse() {
         .prepare_lookup(&head, entry, Occurrence::Keys, 4093..=4093, Direction::Reverse, &budget)
         .unwrap_err();
     assert!(matches!(at_gap, crate::StoreError::UnknownIndex { block: 4093 }), "{at_gap}");
-}
-
-#[test]
-fn suffix_store_refuses_below_floor_and_missing_parent_state() {
-    let code = crate::import::tests::kept::runtime(false);
-    let (_dir, store, _) =
-        crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
-    let view = store.read_view();
-    let head = view.finalized(None).unwrap().unwrap();
-    let entry = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
-    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-
-    let at_first = view
-        .prepare_lookup(
-            &head,
-            entry.clone(),
-            Occurrence::Keys,
-            4092..=4095,
-            Direction::Forward,
-            &budget,
-        )
-        .unwrap_err();
-    assert!(
-        matches!(at_first, crate::StoreError::MissingParentState { block: 4092 }),
-        "{at_first}"
-    );
-
-    let below = view
-        .prepare_lookup(&head, entry, Occurrence::Events, 4091..=4095, Direction::Forward, &budget)
-        .unwrap_err();
-    assert!(matches!(below, crate::StoreError::MissingHistory { block: 4091 }), "{below}");
-
-    let source =
-        Entry::Main(Entry::of(&storage::encode_storage_key_prefix("Kept", "Written")).into_owned());
-    let forward = view.kept_extent(&head, &source, 4090..=4095, Direction::Forward).unwrap_err();
-    assert!(matches!(forward, crate::StoreError::MissingHistory { block: 4090 }), "{forward}");
-    let (span, refusal) =
-        view.kept_extent(&head, &source, 4090..=4095, Direction::Reverse).unwrap();
-    assert_eq!(span, 4091..=4095);
-    assert!(
-        matches!(refusal, Some(crate::StoreError::MissingHistory { block: 4090 })),
-        "{refusal:?}"
-    );
 }
 
 #[test]

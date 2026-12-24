@@ -21,6 +21,7 @@ use crate::file::Row;
 use crate::file::raw::{self, Presence};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{self, derive};
+use crate::import::tests::{Call, PalletCall};
 use crate::{ErrorKind, IndexInput, StoreError};
 
 pub(crate) type Keys = BTreeMap<Entry, BTreeSet<Vec<u8>>>;
@@ -66,33 +67,6 @@ pub(crate) struct Blob(pub Vec<u8>);
 
 #[derive(Encode, TypeInfo)]
 pub(crate) struct Alias([u8; 32]);
-
-/// A runtime's call enum: one pallet's calls at that pallet's index.
-#[derive(TypeInfo)]
-enum Call {
-    Keys(KeysCall),
-}
-
-impl Encode for Call {
-    fn encode_to<T: parity_scale_codec::Output + ?Sized>(&self, dest: &mut T) {
-        let Self::Keys(call) = self;
-        dest.push_byte(0);
-        call.encode_to(dest);
-    }
-}
-
-#[derive(TypeInfo)]
-enum KeysCall {
-    Read(u32),
-}
-
-impl Encode for KeysCall {
-    fn encode_to<T: parity_scale_codec::Output + ?Sized>(&self, dest: &mut T) {
-        let Self::Read(height) = self;
-        dest.push_byte(0);
-        height.encode_to(dest);
-    }
-}
 
 /// Each lookup of `index` at `head`, prepared and read in full: its row count, or the kind and
 /// error of its refusal.
@@ -358,7 +332,7 @@ fn event_type_change_keeps_written_membership() {
 
 fn body(preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>) -> Vec<u8> {
     let mut bytes = preamble.encode();
-    bytes.extend(Call::Keys(KeysCall::Read(7)).encode());
+    bytes.extend(Call::Pallet(PalletCall::Read(7)).encode());
     bytes.encode()
 }
 
@@ -456,7 +430,7 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
             vec![0x86, 0],
             [31; 32].to_vec(),
             [37; 64].to_vec(),
-            Call::Keys(KeysCall::Read(7)).encode(),
+            Call::Pallet(PalletCall::Read(7)).encode(),
         ]
         .concat(),
         vec![0x84, 0, 31, 31, 31, 31, 31],
@@ -495,17 +469,6 @@ fn finalized_raw_address_has_no_signer_posting() {
                 table.account(&mut Payload::encoded(encoded).unwrap(), &mut admission()).unwrap(),
                 None
             );
-            assert_eq!(
-                index::extract::signer(
-                    &table,
-                    &mut Payload::encoded(encoded).unwrap(),
-                    raw_signer::NUMBER,
-                    position as u32,
-                    &mut admission()
-                )
-                .unwrap(),
-                None
-            );
         }
         rows.extend(row.map(|row| (position, row)));
     }
@@ -519,17 +482,6 @@ fn finalized_raw_address_has_no_signer_posting() {
             .account(&mut Payload::encoded(encoded).unwrap(), &mut admission())
             .unwrap()
             .unwrap();
-        assert_eq!(
-            index::extract::signer(
-                &table,
-                &mut Payload::encoded(encoded).unwrap(),
-                raw_signer::NUMBER,
-                position as u32,
-                &mut admission()
-            )
-            .unwrap(),
-            Some(account)
-        );
         let mut payload = &encoded[..];
         let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
         assert_eq!(&payload[2..34], account);

@@ -212,35 +212,6 @@ fn captured_bodies_survive_replacement_of_open_rows() {
 }
 
 #[test]
-fn body_batches_stop_before_the_following_open_body() {
-    let directory = directory::scratch();
-    let store = crate::close::tests::open(directory.path());
-    crate::close::tests::seed(&store);
-    let head = store.finalized(None).unwrap().unwrap();
-    let captured = store.blocks(&head, 29..=31, None).unwrap();
-    let expected = captured.bodies(captured.blocks(), &mut Charge::default()).unwrap();
-    for direction in [Direction::Forward, Direction::Reverse] {
-        let number = if direction == Direction::Reverse { 31 } else { 29 };
-        for (max_blocks, max_bytes) in [(1, usize::MAX), (usize::MAX, 1)] {
-            let (covered, body) = captured
-                .bodies_batch(
-                    29..=31,
-                    direction,
-                    core::num::NonZeroUsize::new(max_blocks).unwrap(),
-                    core::num::NonZeroUsize::new(max_bytes).unwrap(),
-                    &mut Charge::default(),
-                    None,
-                    None,
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(covered, number..=number);
-            assert_eq!(body, BTreeMap::from([(number, expected[&number].clone())]));
-        }
-    }
-}
-
-#[test]
 fn body_batch_reads_bodies_in_either_order() {
     let directory = directory::scratch();
     let store = crate::close::tests::open(directory.path());

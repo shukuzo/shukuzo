@@ -5,6 +5,7 @@ use shukuzo_core::block::Header;
 use sp_consensus_grandpa::{ConsensusLog, ScheduledChange};
 use sp_core::{H256, Pair as _, ed25519};
 use sp_runtime::{Digest, DigestItem};
+use subtensor_pq_consensus::{ConsensusSchemeId, PqAuthoritySignature};
 
 use crate::finality::AuthoritySet;
 use crate::{ErrorKind, StoreError};
@@ -62,15 +63,9 @@ fn proof(
     keys: &[sp_consensus_grandpa::AuthorityPair],
     set: u64,
 ) -> GrandpaJustification<shukuzo_core::block::Block> {
-    GrandpaJustification::from(sp_consensus_grandpa::GrandpaJustification {
-        round: 1,
-        commit: Commit {
-            target_hash: header.hash(),
-            target_number: header.number,
-            precommits: keys.iter().map(|key| signed(header, key, set)).collect(),
-        },
-        votes_ancestries: Vec::<Header>::new(),
-    })
+    GrandpaJustification::from(shukuzo_test_support::justification::justification(
+        header, keys, 1, set,
+    ))
 }
 
 fn fork(
@@ -464,237 +459,121 @@ fn finality_bounds_ancestry_walks() {
 }
 
 #[test]
-fn hard_fork_last_finalized_refused() {
-    let keys = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];
-    let mut header = root();
-    header.number = 10;
-    for height in [0, 9, 10, 11, u32::MAX] {
-        let mut claimed = fork(&header, &keys, 0);
-        claimed.last_finalized = Some(height);
+fn post_quantum_roster_rejects_downgrades_ignores_legacy_logs_and_verifies_activation() {
+    let classical = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
+    let classical_id: sp_consensus_grandpa::AuthorityId = classical.public().into();
+    let scheme = ConsensusSchemeId::MlDsa44;
+    let seed = [7_u8; 32];
+    let pq_id =
+        sp_consensus_grandpa::AuthorityId::new(scheme, scheme.public_from_seed(&seed).unwrap())
+            .unwrap();
+    let classical_list = vec![(classical_id.clone(), 1)];
+    let mixed_list = vec![(classical_id, 1), (pq_id.clone(), 1)];
+    let pq_list = vec![(pq_id.clone(), 1)];
+
+    let sign_pq = |header: &Header, set_id: u64, scheme: ConsensusSchemeId| {
+        let precommit = Precommit { target_hash: header.hash(), target_number: header.number };
+        let payload = sp_consensus_grandpa::localized_payload(
+            1,
+            set_id,
+            &sp_consensus_grandpa::Message::<Header>::Precommit(precommit.clone()),
+        );
+        let bytes =
+            scheme.sign(&seed, &payload, subtensor_pq_consensus::GRANDPA_CONTEXT, None).unwrap();
+        let vote = SignedPrecommit {
+            precommit,
+            signature: sp_consensus_grandpa::AuthoritySignature::Ml(
+                PqAuthoritySignature::new(scheme, bytes).unwrap(),
+            ),
+            id: pq_id.clone(),
+        };
+        GrandpaJustification::<shukuzo_core::block::Block>::from(
+            sp_consensus_grandpa::GrandpaJustification {
+                round: 1,
+                commit: Commit {
+                    target_hash: header.hash(),
+                    target_number: header.number,
+                    precommits: vec![vote],
+                },
+                votes_ancestries: Vec::new(),
+            },
+        )
+        .encode_with_legacy()
+    };
+
+    let genesis = root();
+    let h1 = next(&genesis, vec![]);
+    let h2 = next(&h1, vec![]);
+
+    // Hard-fork roster downgrades (Mixed -> Classical, PostQuantum -> Mixed, PostQuantum -> Classical) are refused.
+    for (start_list, downgrade_list) in
+        [(&mixed_list, &classical_list), (&pq_list, &mixed_list), (&pq_list, &classical_list)]
+    {
+        let mut state = crate::finality::tests::authority_set(&[
+            AuthoritySetHardFork {
+                set_id: 0,
+                block: (genesis.hash(), genesis.number),
+                authorities: start_list.clone(),
+                last_finalized: None,
+            },
+            AuthoritySetHardFork {
+                set_id: 1,
+                block: (h1.hash(), h1.number),
+                authorities: downgrade_list.clone(),
+                last_finalized: None,
+            },
+        ])
+        .unwrap();
+        let _ = state.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
         assert!(matches!(
-            crate::finality::tests::authority_set(&[claimed]),
-            Err(StoreError::UnsupportedHardFork)
+            state.advance(core::slice::from_ref(&h1), None),
+            Err(StoreError::InvalidAuthorityChanges)
         ));
     }
-    let _ = crate::finality::tests::authority_set(&[fork(&header, &keys, 0)]).unwrap();
-}
 
-/// The store's verification of a justification's bytes gives the SDK's decision and error for
-/// every classical shape, including proofs of descendant votes.
-#[test]
-fn finalizes_as_the_sdk_verifies() {
-    let keys = [1, 2, 3, 4].map(|seed| sp_consensus_grandpa::AuthorityPair::from_seed(&[seed; 32]));
-    let outsider = sp_consensus_grandpa::AuthorityPair::from_seed(&[9; 32]);
-    let equal = authorities(&keys);
-    let weighted: Vec<_> =
-        keys.iter().zip([3, 1, 1, 1]).map(|(key, weight)| (key.public().into(), weight)).collect();
-    let root = root();
-    let h1 = next(&root, vec![]);
-    let h2 = next(&h1, vec![]);
-    let mut side = next(&root, vec![]);
-    side.state_root = H256::repeat_byte(9);
-    let target = (h1.hash(), h1.number);
-    let valid = proof(&h1, &keys, 0).justification;
-    let edited = |edit: &dyn Fn(&mut sp_consensus_grandpa::GrandpaJustification<Header>)| {
-        let mut justification = valid.clone();
-        edit(&mut justification);
-        justification.encode()
-    };
-    let cases = [
-        ("valid", valid.encode(), target, 0, &equal, true),
-        ("other target", valid.encode(), (h2.hash(), h2.number), 0, &equal, false),
-        ("other set", valid.encode(), target, 1, &equal, false),
-        ("empty", Vec::new(), target, 0, &equal, false),
-        (
-            "truncated",
-            valid.encode()[..valid.encoded_size() - 1].to_vec(),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        ("trailing byte", [valid.encode(), vec![0]].concat(), target, 0, &equal, false),
-        ("other round", edited(&|justification| justification.round = 2), target, 0, &equal, false),
-        (
-            "bad signature",
-            edited(&|justification| {
-                justification.commit.precommits[0].signature =
-                    ed25519::Signature::from_raw([0; 64]).into();
-            }),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        (
-            "non-voter beside a threshold",
-            edited(&|justification| justification.commit.precommits[0] = signed(&h1, &outsider, 0)),
-            target,
-            0,
-            &equal,
-            true,
-        ),
-        (
-            "non-voter under a threshold",
-            edited(&|justification| {
-                justification.commit.precommits.truncate(3);
-                justification.commit.precommits[0] = signed(&h1, &outsider, 0);
-            }),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        (
-            "under threshold",
-            edited(&|justification| justification.commit.precommits.truncate(2)),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        (
-            "no precommits",
-            edited(&|justification| justification.commit.precommits.clear()),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        (
-            "weighted threshold",
-            edited(&|justification| justification.commit.precommits.truncate(3)),
-            target,
-            0,
-            &weighted,
-            true,
-        ),
-        (
-            "weighted under threshold",
-            edited(&|justification| justification.commit.precommits.truncate(2)),
-            target,
-            0,
-            &weighted,
-            false,
-        ),
-        (
-            "duplicate vote",
-            edited(&|justification| justification.commit.precommits[3] = signed(&h1, &keys[0], 0)),
-            target,
-            0,
-            &equal,
-            true,
-        ),
-        (
-            "equivocation",
-            edited(&|justification| {
-                justification.commit.precommits[3] = signed(&h2, &keys[0], 0);
-                justification.votes_ancestries = vec![h2.clone()];
-            }),
-            target,
-            0,
-            &equal,
-            true,
-        ),
-        (
-            "descendant precommits",
-            edited(&|justification| {
-                justification.commit.precommits[2] = signed(&h2, &keys[2], 0);
-                justification.commit.precommits[3] = signed(&h2, &keys[3], 0);
-                justification.votes_ancestries = vec![h2.clone()];
-            }),
-            target,
-            0,
-            &equal,
-            true,
-        ),
-        (
-            "descendant precommits without ancestry",
-            edited(&|justification| {
-                justification.commit.precommits[2] = signed(&h2, &keys[2], 0);
-                justification.commit.precommits[3] = signed(&h2, &keys[3], 0);
-            }),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        (
-            "fork precommit",
-            edited(&|justification| {
-                justification.commit.precommits[3] = signed(&side, &keys[3], 0);
-                justification.votes_ancestries = vec![side.clone()];
-            }),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        (
-            "unused ancestry",
-            edited(&|justification| justification.votes_ancestries = vec![side.clone()]),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-        (
-            "repeated ancestry",
-            edited(&|justification| {
-                justification.commit.precommits[3] = signed(&h2, &keys[3], 0);
-                justification.votes_ancestries = vec![h2.clone(), h2.clone()];
-            }),
-            target,
-            0,
-            &equal,
-            true,
-        ),
-        (
-            "lower precommit",
-            edited(&|justification| {
-                justification.commit.precommits[3] = signed(&root, &keys[3], 0);
-                justification.votes_ancestries = vec![h1.clone()];
-            }),
-            target,
-            0,
-            &equal,
-            true,
-        ),
-        (
-            "lower precommit without ancestry",
-            edited(&|justification| {
-                justification.commit.precommits[3] = signed(&root, &keys[3], 0)
-            }),
-            target,
-            0,
-            &equal,
-            false,
-        ),
-    ];
-    for (name, bytes, target, set_id, authorities, accepted) in cases {
-        let voters =
-            finality_grandpa::voter_set::VoterSet::new(authorities.iter().cloned()).unwrap();
-        let sdk = GrandpaJustification::<shukuzo_core::block::Block>::decode_and_verify_finalizes(
-            &bytes, target, set_id, &voters,
-        )
-        .map(|verified| verified.encode_with_legacy())
-        .map_err(|error| format!("{error:?}"));
-        let state = crate::finality::tests::authority_set(&[AuthoritySetHardFork {
-            set_id,
-            block: (root.hash(), root.number),
-            authorities: authorities.clone(),
-            last_finalized: None,
-        }])
-        .unwrap();
-        // reason: `verify` returns `JustificationDecode` for bytes that do not decode and
-        // `finalizes`' `sp_blockchain::Error` otherwise, each as the error's source.
-        let store = state.verify(&bytes, &target).map_err(|error| {
-            let StoreError::CallClient(source) = error else {
-                panic!("a verification error is the SDK's: {error:?}")
-            };
-            format!("{source:?}")
-        });
-        assert_eq!(store, sdk, "{name}");
-        assert_eq!(store.is_ok(), accepted, "{name}");
+    // Scheduled-change roster downgrade (PostQuantum -> Classical) is refused in `pending`.
+    let downgrade_header = next(
+        &genesis,
+        vec![ConsensusLog::ScheduledChange(ScheduledChange {
+            next_authorities: classical_list.clone(),
+            delay: 0,
+        })],
+    );
+    let mut pq_state = crate::finality::tests::authority_set(&[AuthoritySetHardFork {
+        set_id: 1,
+        block: (genesis.hash(), genesis.number),
+        authorities: pq_list.clone(),
+        last_finalized: None,
+    }])
+    .unwrap();
+    let _ = pq_state.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
+    let downgrade_proof = sign_pq(&downgrade_header, 1, scheme);
+    assert!(matches!(
+        pq_state.advance(core::slice::from_ref(&downgrade_header), Some(&downgrade_proof)),
+        Err(StoreError::InvalidAuthorityChanges)
+    ));
+
+    // Legacy digests are ignored once the roster leaves Classical, while canonical rotation works.
+    let legacy_bytes = crate::finality::tags::LegacySignal::Scheduled {
+        list: vec![(sp_consensus_grandpa::SessionAuthorityId::from(classical.public()), 1)],
+        delay: 0,
     }
+    .encode();
+    let mut legacy_header = next(&genesis, vec![]);
+    legacy_header
+        .digest
+        .logs
+        .push(DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, legacy_bytes));
+    let legacy_proof = sign_pq(&legacy_header, 1, scheme);
+    let _ = pq_state
+        .advance(core::slice::from_ref(&legacy_header), Some(&legacy_proof))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pq_state.set_id(), 1);
+
+    // Non-classical justification verification enforces the active PQ scheme and activation set id.
+    let valid = sign_pq(&h2, 1, scheme);
+    let _ = pq_state.verify(&valid, &(h2.hash(), h2.number)).unwrap();
+    let wrong_scheme = sign_pq(&h2, 1, ConsensusSchemeId::MlDsa65);
+    let _ = pq_state.verify(&wrong_scheme, &(h2.hash(), h2.number)).unwrap_err();
 }

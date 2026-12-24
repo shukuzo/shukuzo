@@ -226,13 +226,13 @@ fn block(
     writes: &[(Vec<u8>, Option<Vec<u8>>)],
     version: StateVersion,
 ) -> Option<Trie> {
-    let expected_old = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .spawn_scoped(scope, || sdk(db, root, writes, version))
-            .unwrap()
-            .join()
-            .ok()
-    })?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test catches trie-db's known removal panic in-process"
+    )]
+    let expected_old =
+        std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| sdk(db, root, writes, version)))
+            .ok()?;
     let ours: Vec<_> = writes
         .iter()
         .map(|(key, value)| Write {

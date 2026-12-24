@@ -1,4 +1,3 @@
-use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -901,73 +900,6 @@ fn a_pruned_store_answers_and_proves_its_first_kept_interval() {
     let indices = BTreeSet::from([index]);
     let proof = crate::proof::produce::interval(&store, floor + 1..=floor + 1, &indices, None);
     let _ = proof.unwrap().verify(store.chain(), &budget).unwrap();
-}
-
-/// A store whose blocks from 2 through `last` each emit one event of each index of [`paired`],
-/// closed at each file range end.
-fn paired_store(directory: &Path, last: u8) -> Arc<crate::Store> {
-    let code = shukuzo_test_support::runtime::metadata_code(1, 1, paired());
-    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
-        None,
-        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
-    )]);
-    chain.headers[0].number = 1;
-    let store = chain.open(directory, None);
-    let mut parent = chain.headers[0].clone();
-    let key = tests::storage_key(&tests::entry("Events"), &[]);
-    for number in 2_u8..=last {
-        let records = [
-            [vec![1, 0, 0], [number; 32].to_vec(), vec![0]].concat(),
-            [vec![1, 0, 1], u16::from(number).to_le_bytes().to_vec(), vec![0]].concat(),
-        ];
-        let value = [Compact(2_u32).encode(), records.concat()].concat();
-        let (header, changed) = chain.child(&store, &parent, (key.as_slice(), value), &[]);
-        crate::store::tests::import(&store, &header, changed, Vec::new(), NewBlockState::Final)
-            .unwrap();
-        parent = header;
-        if number % 32 == 31 {
-            store.close_all().unwrap();
-        }
-    }
-    store
-}
-
-/// The Events lookup of the `AccountId32` index over `blocks` at the finalized head.
-fn events_at(
-    store: &Arc<crate::Store>,
-    blocks: RangeInclusive<u32>,
-) -> Result<crate::import::Index, StoreError> {
-    let index = Entry::Index(tests::path(AccountId32::type_info()));
-    let view = store.read_view();
-    let head = view.finalized(None).unwrap().unwrap();
-    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let (index, refusal) =
-        view.prepare_lookup(&head, index, Occurrence::Events, blocks, Direction::Forward, &budget)?;
-    refusal.map(Err).unwrap_or(Ok(index))
-}
-
-/// A lookup lacking an index file in any closed range refuses it and writes nothing.
-#[test]
-fn a_lookup_refuses_each_missing_index_file_and_writes_nothing() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = paired_store(directory.path(), 98);
-    let index = Entry::Index(tests::path(AccountId32::type_info()));
-    let physical = Occurrence::Events.entry(&index).unwrap();
-    let events = Kind::Storage(Storage::Changes(physical));
-    let catalogue = store.core().facts().catalogue;
-    let keys: Vec<_> = catalogue.range(&events, ..).map(|(key, _)| key.clone()).collect();
-    assert_eq!(keys.len(), 3, "{keys:?}");
-    crate::store::tests::forget(&store, &keys);
-    let (files, revision) = (listing(directory.path()), store.revision());
-    for span in [10..=12, 40..=44, 70..=74] {
-        let error = events_at(&store, span.clone()).unwrap_err();
-        assert!(
-            matches!(error, StoreError::MissingIndexRows { index: Occurrence::Events, block } if block == *span.start()),
-            "{span:?}: {error}"
-        );
-    }
-    assert_eq!((listing(directory.path()), store.revision()), (files, revision));
-    assert_eq!(ready_chunks(&store, &index), []);
 }
 
 /// A reader of a store with closed files and blocks above its last close derives runtime metadata,

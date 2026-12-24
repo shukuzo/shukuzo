@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use frame_metadata::{v14, v15};
-use parity_scale_codec::{Encode, Output};
+use parity_scale_codec::Encode;
 use redb::TableHandle as _;
 use sc_client_api::backend::Backend as _;
-use scale_info::{MetaType, TypeInfo};
+use scale_info::MetaType;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
@@ -23,35 +23,9 @@ use sp_trie::{LayoutV1, TrieConfiguration as _};
 use crate::availability::Provenance;
 use crate::chain::Request;
 use crate::file::{File, Kind, Storage};
+use crate::import::tests::{Call, PalletCall};
 use crate::pruning::Pruning;
 use crate::{ErrorKind, Store, StoreError};
-
-/// A runtime's call enum: one pallet's calls at that pallet's index.
-#[derive(TypeInfo)]
-enum Call {
-    Kept(KeptCall),
-}
-
-impl Encode for Call {
-    fn encode_to<W: Output + ?Sized>(&self, dest: &mut W) {
-        let Self::Kept(call) = self;
-        dest.push_byte(0);
-        call.encode_to(dest);
-    }
-}
-
-#[derive(TypeInfo)]
-enum KeptCall {
-    Read(u32),
-}
-
-impl Encode for KeptCall {
-    fn encode_to<W: Output + ?Sized>(&self, dest: &mut W) {
-        let Self::Read(count) = self;
-        dest.push_byte(0);
-        count.encode_to(dest);
-    }
-}
 
 fn entry(name: &str) -> Entry {
     Entry::Main(
@@ -201,7 +175,7 @@ pub(crate) fn history_with_child_values<const N: usize>(
                 )
             };
             let mut bytes = preamble.encode();
-            bytes.extend(Call::Kept(KeptCall::Read(index)).encode());
+            bytes.extend(Call::Pallet(PalletCall::Read(index)).encode());
             vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()]
         })
         .collect();

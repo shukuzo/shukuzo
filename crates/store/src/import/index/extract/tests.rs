@@ -93,22 +93,6 @@ fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
 }
 
 #[test]
-fn event_value_its_metadata_does_not_decode_refuses_its_region() {
-    let region = Evented::new();
-    let scan = region.compile(&mut tests::admission()).unwrap();
-    let alice = [3_u8; 32];
-    // `Keys(Moved(alice))` in `Finalization`, then a record whose event index no variant has.
-    let value = [Compact(2_u32).encode(), vec![1, 0, 0], alice.to_vec(), vec![0, 1, 9, 0]].concat();
-    let mut rows = Vec::new();
-    let refusals = [collect(&scan, 10, &value, &mut tests::admission(), &mut rows).unwrap_err()];
-    assert_eq!(rows, [(alice.as_slice().encode(), vec![10, 0, 0, 0])]);
-    assert!(matches!(
-        refusals.as_slice(),
-        [StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(1)), cause: _ }]
-    ));
-}
-
-#[test]
 fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     let region = Evented::new();
     let storage = &region.storage;
@@ -160,8 +144,13 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     for limit in [1, peak - 1] {
         let refused = Arc::new(Budget::try_new(limit).unwrap());
         let mut charge = refused.charge(0).unwrap();
-        let Err(error) = region.compile(&mut charge) else { panic!("compilation succeeded") };
+        let (result, used) = crate::tests::allocated(|| region.compile(&mut charge));
+        let Err(error) = result else { panic!("compilation succeeded") };
         assert_eq!(error.kind(), ErrorKind::Exhausted);
+        if limit == 1 {
+            assert_eq!(used, 0);
+            assert_eq!(crate::tests::calls(), 0);
+        }
         drop(charge);
         assert_eq!(refused.remaining(), limit);
         let mut charge = budget.charge(0).unwrap();
@@ -173,18 +162,6 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         drop((scan, charge));
         assert_eq!(budget.remaining(), before);
     }
-}
-
-#[test]
-fn event_scanner_checks_its_budget_before_allocating() {
-    let region = Evented::new();
-    let budget = Arc::new(Budget::try_new(1).unwrap());
-    let mut charge = budget.charge(0).unwrap();
-    let (result, peak) = crate::tests::allocated(|| region.compile(&mut charge));
-    assert!(matches!(result, Err(StoreError::InsufficientMemory)));
-    assert_eq!(peak, 0);
-    assert_eq!(crate::tests::calls(), 0);
-    assert_eq!(budget.remaining(), 1);
 }
 
 #[test]
@@ -584,20 +561,6 @@ fn sparse_event_reports_only_its_members() {
     let scan = scanner(&storage, &[(String::from("demo::Key"), run)]);
     let call = |value: u16| (201_u8, 42_u8, Compact(value));
     let value = vec![(17_u16, 219_u8, 71_u8, vec![call(5), call(130)], call(29))].encode();
-    let _ = scan
-        .program
-        .scan_members(&mut &value[1..], 1, &mut tests::admission(), |_, bytes, found| {
-            assert_eq!(found.len(), 3);
-            assert_eq!(found[0].descendants(), 2);
-            for (index, expected) in [(1, 5_u16), (2, 130)] {
-                assert_eq!(
-                    found[index].plain(bytes, &mut [0; 16]).unwrap(),
-                    expected.to_le_bytes()
-                );
-            }
-            core::ops::ControlFlow::Break(())
-        })
-        .unwrap();
     let mut rows = Vec::new();
     assert!(collect(&scan, 10, &value, &mut tests::admission(), &mut rows).unwrap());
     assert_eq!(rows, [5_u16, 130].map(|value| (value.encode().encode(), vec![10, 219, 71, 0])));

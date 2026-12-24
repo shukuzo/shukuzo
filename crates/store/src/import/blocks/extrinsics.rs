@@ -137,6 +137,43 @@ mod tests {
 
     const COUNT: u32 = 8192;
     const BYTES: usize = 8 << 20;
+
+    fn write_bodies(last: u32, rows: &[file::Row]) -> (std::fs::File, file::packed::Region) {
+        let kind =
+            file::Kind::Storage(file::Storage::Changes(shukuzo_core::merkle::Entry::Extrinsics));
+        let range = file::Range::Changes(1..=last);
+        let binding = file::tests::binding(sp_core::H256::zero(), &kind, &range).unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        let (_, region) = crate::tests::write_rows(
+            &mut output,
+            &binding,
+            file::packed::RegionKey::of(&kind, &range),
+            file::Domain { first: 1, last },
+            rows,
+            BYTES,
+        )
+        .unwrap();
+        (output, region)
+    }
+
+    fn open_bodies(
+        file: std::fs::File,
+        region: &file::packed::Region,
+        blocks: core::ops::RangeInclusive<u32>,
+        direction: Direction,
+    ) -> file::raw::paged::rows::BlockRows<'static> {
+        let reader = file::raw::Pages::open(
+            file::Input::Shared(std::sync::Arc::new(file)),
+            region.base(),
+            region.descriptor().unwrap().clone(),
+            None,
+            file::READ_BYTES,
+            None,
+        )
+        .unwrap();
+        file::raw::paged::rows::BlockRows::new(reader, blocks, None, direction)
+    }
+
     #[test]
     fn body_output_does_not_retain_decode_workspace() {
         let payload = |index: u32| {
@@ -154,20 +191,7 @@ mod tests {
                 file::raw::body(block, sp_storage::StateVersion::V0, &[&body], BYTES).unwrap()
             })
             .collect();
-        let kind =
-            file::Kind::Storage(file::Storage::Changes(shukuzo_core::merkle::Entry::Extrinsics));
-        let range = file::Range::Changes(1..=2);
-        let binding = file::tests::binding(sp_core::H256::zero(), &kind, &range).unwrap();
-        let mut output = tempfile::tempfile().unwrap();
-        let (_, region) = crate::tests::write_rows(
-            &mut output,
-            &binding,
-            file::packed::RegionKey::of(&kind, &range),
-            file::Domain { first: 1, last: 2 },
-            &rows,
-            BYTES,
-        )
-        .unwrap();
+        let (output, region) = write_bodies(2, &rows);
         let budget = std::sync::Arc::new(Budget::try_new(BYTES).unwrap());
         let mut charge = budget.charge(8 * size_of::<Vec<Vec<u8>>>()).unwrap();
 
@@ -177,16 +201,7 @@ mod tests {
                 if iteration % 2 != 0 { Direction::Reverse } else { Direction::Forward };
             let block = if direction == Direction::Reverse { 2 } else { 1 };
             let _reader = budget.charge(file::READ_BYTES).unwrap();
-            let reader = file::raw::Pages::open(
-                file::Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
-                region.base(),
-                region.descriptor().unwrap().clone(),
-                None,
-                file::READ_BYTES,
-                None,
-            )
-            .unwrap();
-            let mut input = file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, direction);
+            let mut input = open_bodies(output.try_clone().unwrap(), &region, 1..=2, direction);
             let (max_blocks, max_bytes) =
                 if iteration % 4 < 2 { (1, usize::MAX) } else { (usize::MAX, 1) };
             let mut decoded = BTreeMap::new();
@@ -241,20 +256,7 @@ mod tests {
         let rows = [1, 2].map(|block| {
             file::raw::body(block, sp_storage::StateVersion::V0, &[&body], BYTES).unwrap()
         });
-        let kind =
-            file::Kind::Storage(file::Storage::Changes(shukuzo_core::merkle::Entry::Extrinsics));
-        let range = file::Range::Changes(1..=2);
-        let binding = file::tests::binding(sp_core::H256::zero(), &kind, &range).unwrap();
-        let mut output = tempfile::tempfile().unwrap();
-        let (_, region) = crate::tests::write_rows(
-            &mut output,
-            &binding,
-            file::packed::RegionKey::of(&kind, &range),
-            file::Domain { first: 1, last: 2 },
-            &rows,
-            BYTES,
-        )
-        .unwrap();
+        let (output, region) = write_bodies(2, &rows);
         let reader = file::raw::Pages::open(
             file::Input::Shared(std::sync::Arc::new(output)),
             region.base(),
@@ -310,37 +312,9 @@ mod tests {
         };
         let budget = std::sync::Arc::new(Budget::try_new(BYTES).unwrap());
         for (rows, blocks) in [(vec![row(1), row(2)], 1..=2), (vec![row(1), row(3)], 1..=3)] {
-            let kind = file::Kind::Storage(file::Storage::Changes(
-                shukuzo_core::merkle::Entry::Extrinsics,
-            ));
-            let range = file::Range::Changes(1..=3);
-            let binding = file::tests::binding(sp_core::H256::zero(), &kind, &range).unwrap();
-            let mut output = tempfile::tempfile().unwrap();
-            let (_, region) = crate::tests::write_rows(
-                &mut output,
-                &binding,
-                file::packed::RegionKey::of(&kind, &range),
-                file::Domain { first: 1, last: 3 },
-                &rows,
-                BYTES,
-            )
-            .unwrap();
+            let (output, region) = write_bodies(3, &rows);
             let _reader = budget.charge(file::READ_BYTES).unwrap();
-            let reader = file::raw::Pages::open(
-                file::Input::Shared(std::sync::Arc::new(output)),
-                region.base(),
-                region.descriptor().unwrap().clone(),
-                None,
-                file::READ_BYTES,
-                None,
-            )
-            .unwrap();
-            let mut input = file::raw::paged::rows::BlockRows::new(
-                reader,
-                blocks.clone(),
-                None,
-                Direction::Forward,
-            );
+            let mut input = open_bodies(output, &region, blocks.clone(), Direction::Forward);
             let mut decoded = BTreeMap::new();
             let walk = crate::import::blocks::BodyWalk {
                 blocks: &blocks,
