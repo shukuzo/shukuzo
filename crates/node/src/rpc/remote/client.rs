@@ -436,6 +436,7 @@ impl SharedFeeds {
         self.new_heads.clear_delivered();
         self.finalized_heads.clear_delivered();
         self.runtime_version.clear_delivered();
+        self.runtime_version.cached = None;
         self.storage_filtered.clear_delivered();
     }
 }
@@ -1048,9 +1049,12 @@ impl RemoteClient {
     fn check_runtime_version_update(&self, hash: &H256) -> Result<(), BoundaryError> {
         {
             let mut feeds = self.feeds.lock();
-            if !feeds.runtime_version.has_subscribers()
-                || feeds.runtime_version.cached.as_ref().is_some_and(|entry| entry.block == *hash)
-            {
+            if !feeds.runtime_version.has_subscribers() {
+                feeds.runtime_version.last_delivered = Some(*hash);
+                feeds.runtime_version.cached = None;
+                return Ok(());
+            }
+            if feeds.runtime_version.cached.as_ref().is_some_and(|entry| entry.block == *hash) {
                 feeds.runtime_version.last_delivered = Some(*hash);
                 return Ok(());
             }
@@ -1929,10 +1933,17 @@ impl BlockchainEvents<Block> for RemoteClient {
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use parity_scale_codec::Encode as _;
+    use shukuzo_store::runtime::RecordedVersion;
     use sp_core::storage::StorageChangeSet;
     use sp_runtime::Digest;
 
     use super::*;
+    use crate::boundary::BoundaryClient;
+    use crate::boundary::wire::Request;
+    use crate::rpc::remote::tests;
 
     fn test_header(number: u32) -> Header {
         Header {
@@ -2028,5 +2039,72 @@ mod tests {
         assert!(matches!(filtered.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
         assert_eq!(client.storage_snapshot_head(), last);
         assert_eq!(memory.remaining(), batch);
+    }
+
+    #[tokio::test]
+    async fn runtime_version_cache_refreshes_after_unsubscribed_upgrade() {
+        let first = test_header(1);
+        let first_hash = first.hash();
+        let second = test_header(2);
+        let second_hash = second.hash();
+        let state_code_calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&state_code_calls);
+        let transport = tests::scripted(move |request, _| match request {
+            Request::StateCode(params) => {
+                let _ = counted.fetch_add(1, Ordering::SeqCst);
+                let (spec_version, code_hash) =
+                    if params.block == first_hash { (1, [1; 32]) } else { (2, [2; 32]) };
+                Ok(StateCodeReply {
+                    root: H256::zero(),
+                    code_hash,
+                    version: RecordedVersion(RuntimeVersion { spec_version, ..Default::default() }),
+                }
+                .encode())
+            }
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let mut snap = Snapshot::initial(&first_hash.0, 0);
+        snap.best_hash = first_hash.0;
+        snap.best_number = 1;
+        let reader = tests::make_reader(&snap);
+        let backend =
+            Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+        let executor =
+            RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
+                .unwrap();
+        let client = Arc::new(RemoteClient::new(backend, executor, reader));
+
+        // First subscriber populates the cached runtime version at block 1, then drops.
+        let (first_head, first_initial, sub1) = client.subscribe_runtime_version();
+        assert_eq!(first_head, first_hash);
+        assert!(first_initial.is_none());
+        let v1 = client.load_initial_runtime_version(&first_head).await.unwrap();
+        assert_eq!(v1.code_hash, [1; 32]);
+        assert_eq!(state_code_calls.load(Ordering::SeqCst), 1);
+        drop(sub1);
+
+        // Block 2 imports with a runtime upgrade while no runtime-version subscriber is attached.
+        client
+            .notify_block_import(
+                second,
+                BlockOrigin::NetworkBroadcast,
+                HeadRole::NewBest,
+                None,
+                ImportSync::Live,
+            )
+            .unwrap();
+
+        // A new subscriber fetches block 2 and refreshes the cache so subsequent subscribers hit.
+        let (second_head, second_initial, _sub2) = client.subscribe_runtime_version();
+        assert_eq!(second_head, second_hash);
+        assert!(second_initial.is_none());
+        let v2 = client.load_initial_runtime_version(&second_head).await.unwrap();
+        assert_eq!(v2.code_hash, [2; 32]);
+        assert_eq!(state_code_calls.load(Ordering::SeqCst), 2);
+
+        let (third_head, third_initial, _sub3) = client.subscribe_runtime_version();
+        assert_eq!(third_head, second_hash);
+        assert_eq!(third_initial.unwrap().code_hash, [2; 32]);
+        assert_eq!(state_code_calls.load(Ordering::SeqCst), 2);
     }
 }
