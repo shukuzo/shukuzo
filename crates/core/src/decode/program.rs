@@ -1591,7 +1591,7 @@ fn fits(width: Width, value: u32) -> bool {
 }
 
 fn option_index(input: &mut &[u8]) -> Result<usize, DecodeError> {
-    let (&index, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
+    let Some((&index, rest)) = input.split_first() else { return Err(DecodeError::UnexpectedEnd) };
     if index > 1 {
         return Err(DecodeError::UnknownVariant { index });
     }
@@ -1633,7 +1633,7 @@ pub(crate) fn find_tag<T, F: Fn(&T) -> u8>(
 
 /// A variant's SCALE index and its position in declaration order.
 fn index(input: &mut &[u8], tags: &[u8]) -> Result<usize, DecodeError> {
-    let (&tag, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
+    let Some((&tag, rest)) = input.split_first() else { return Err(DecodeError::UnexpectedEnd) };
     let position = find_tag(tags, tag, |value| *value)?;
     *input = rest;
     Ok(position)

@@ -214,6 +214,10 @@ impl<'input> Records<'input> {
             &mut self.source,
             |index, bytes, found| {
                 next = index + 1;
+                let posted = self.witnesses.and_then(|list| list.first());
+                if posted.is_some_and(|posting| posting.index != index) {
+                    return ControlFlow::Continue(());
+                }
                 match visit_record(
                     self.run,
                     self.block,
