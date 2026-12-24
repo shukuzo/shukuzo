@@ -175,9 +175,7 @@ fn open_runtime_version(
         Ok(found) => target(client, found.as_ref()),
         Err(error) => return PointStart::Done(Err(error)),
     };
-    let snap = client.shared_page().snapshot();
-    let Some(version_json) = client.backend().read_cache().runtime_version_json(&hash, &snap)
-    else {
+    let Some(version_json) = client.backend().try_cached_runtime_version_json(&hash) else {
         return PointStart::Pending(Prepared::RuntimeVersion { client: Arc::clone(client), hash });
     };
     let result = try_write_envelope(id, version_json.len(), limit, request, |output| {
@@ -323,18 +321,12 @@ async fn resolve_runtime_version(
         .state_code_async(permits, hash)
         .await
         .map_err(|error| crate::rpc::client_error(*error))?;
-    let snap = client.shared_page().snapshot();
-    if let Some(version_json) = client.backend().read_cache().runtime_version_json(hash, &snap) {
-        return write_envelope_async(id, version_json.len(), limit, request, |output| {
-            output.extend_from_slice(&version_json);
-        })
-        .await;
-    }
-    let encoded = serde_json::to_vec(&code.version.0).map_err(|error| {
-        crate::rpc::client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(&error)))
-    })?;
-    write_envelope_async(id, encoded.len(), limit, request, |output| {
-        output.extend_from_slice(&encoded);
+    let version_json = match client.backend().try_cached_runtime_version_json(hash) {
+        Some(cached) => cached,
+        None => crate::rpc::remote::cache::runtime_version_json(&code.version.0),
+    };
+    write_envelope_async(id, version_json.len(), limit, request, |output| {
+        output.extend_from_slice(&version_json);
     })
     .await
 }
@@ -635,7 +627,7 @@ impl Output for Hex<'_> {
 }
 
 /// Exact serialized JSON byte length of `header`, matching `header_json` without allocating.
-fn header_json_len(header: &Header) -> usize {
+pub(crate) fn header_json_len(header: &Header) -> usize {
     let number_hex_digits = if header.number == 0 {
         1
     } else {

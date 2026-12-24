@@ -19,13 +19,13 @@ use serde_json::value::RawValue;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
 use shukuzo_executor::{Failure, Linked, Worker};
-use shukuzo_store::runtime::{self, RecordedVersion};
+use shukuzo_store::runtime;
 use shukuzo_workers::serve::FormReceiver;
 use sp_api::ProofRecorder;
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, FetchRuntimeCode, ReadRuntimeVersion, RuntimeCode,
 };
-use sp_core::{Bytes, H256, OpaqueMetadata};
+use sp_core::{Bytes, H256};
 use sp_externalities::Extensions;
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::BlakeTwo256;
@@ -33,7 +33,7 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{OverlayedChanges, StateMachine, StorageProof, TrieBackendBuilder};
 
 use crate::boundary::BoundaryError;
-use crate::boundary::wire::{self, WireError};
+use crate::boundary::wire::{self, StateCodeReply, WireError};
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::metadata::{Form, Metadata};
 
@@ -48,23 +48,19 @@ const SERIALIZED_SHARE: usize = 8;
 /// small vectors and strings.
 const DECODED_FACTOR: usize = 16;
 
-/// Resolved linked runtime form, code hash, version, and state root for a block.
+/// Resolved linked runtime form and state-code reply for a block.
 pub struct ResolvedCode {
     /// Linked compiler-less runtime form ready to invoke.
     pub linked: Arc<Linked>,
-    /// BLAKE2-256 content hash of the runtime code blob.
-    pub code_hash: [u8; wire::CODE_HASH_BYTES],
-    /// Recorded runtime version at the block.
-    pub version: RecordedVersion,
-    /// Committed state root of the block.
-    pub root: H256,
+    /// Shared state-code reply holding the code hash, recorded runtime version, and state root.
+    pub code: Arc<StateCodeReply>,
 }
 
 impl fmt::Debug for ResolvedCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedCode")
-            .field("root", &self.root)
-            .field("version", &self.version)
+            .field("root", &self.code.root)
+            .field("version", &self.code.version)
             .finish_non_exhaustive()
     }
 }
@@ -312,21 +308,11 @@ impl RemoteCallExecutor {
         if let Some((head_hash, linked)) = self.worker.head()
             && code.code_hash == *head_hash
         {
-            return Ok(ResolvedCode {
-                linked: Arc::clone(linked),
-                code_hash: code.code_hash,
-                version: code.version.clone(),
-                root: code.root,
-            });
+            return Ok(ResolvedCode { linked: Arc::clone(linked), code });
         }
 
         let linked = self.load_form(&code.code_hash)?;
-        Ok(ResolvedCode {
-            linked,
-            code_hash: code.code_hash,
-            version: code.version.clone(),
-            root: code.root,
-        })
+        Ok(ResolvedCode { linked, code })
     }
 
     /// Returns the JSON-serialized `state_getMetadata` payload for `at_hash`, cached per `code_hash`.
@@ -335,7 +321,7 @@ impl RemoteCallExecutor {
         at_hash: &H256,
     ) -> Result<Arc<RawValue>, Box<sp_blockchain::Error>> {
         let resolved = self.resolve_code(at_hash)?;
-        self.serialized.shared(&H256(resolved.code_hash), || {
+        self.serialized.shared(&H256(resolved.code.code_hash), || {
             let opaque = self.opaque_metadata(at_hash, &resolved)?;
             let value = serde_json::value::to_raw_value(&Bytes(opaque))
                 .map(Arc::<RawValue>::from)
@@ -357,7 +343,7 @@ impl RemoteCallExecutor {
         at_hash: &H256,
         resolved: &ResolvedCode,
     ) -> Result<Arc<RuntimeMetadataPrefixed>, Box<sp_blockchain::Error>> {
-        self.decoded.shared(&H256(resolved.code_hash), || {
+        self.decoded.shared(&H256(resolved.code.code_hash), || {
             let opaque = self.opaque_metadata(at_hash, resolved)?;
             let value = RuntimeMetadataPrefixed::decode(&mut opaque.as_slice())
                 .map(Arc::new)
@@ -394,7 +380,7 @@ impl RemoteCallExecutor {
         at_hash: &H256,
         resolved: &ResolvedCode,
     ) -> Result<Vec<u8>, Box<sp_blockchain::Error>> {
-        let state = self.backend.trie(at_hash, &resolved.root);
+        let state = self.backend.trie(at_hash, &resolved.code.root);
         let exec = LinkedExecutor {
             worker: Arc::clone(&self.worker),
             linked: Arc::clone(&resolved.linked),
@@ -408,8 +394,7 @@ impl RemoteCallExecutor {
             context: CallContext::Offchain,
         };
         let raw = execute_on(&state, &exec, &call, &mut changes, &mut extensions)?;
-        OpaqueMetadata::decode(&mut raw.as_slice())
-            .map(|opaque| Vec::clone(&opaque))
+        Vec::<u8>::decode(&mut raw.as_slice())
             .map_err(|error| Box::new(sp_blockchain::Error::Backend(format!("{error}"))))
     }
 
@@ -494,7 +479,7 @@ impl RemoteCallExecutor {
         at_hash: &H256,
     ) -> Result<(RemoteTrie, LinkedExecutor), Box<sp_blockchain::Error>> {
         let resolved = self.resolve_code(at_hash)?;
-        let state = self.backend.trie(at_hash, &resolved.root);
+        let state = self.backend.trie(at_hash, &resolved.code.root);
         let exec = LinkedExecutor { worker: Arc::clone(&self.worker), linked: resolved.linked };
         Ok((state, exec))
     }

@@ -34,7 +34,7 @@ impl<'calls> Execution<'calls> {
     pub(crate) fn try_new(calls: &'calls RuntimeCalls, block: &H256) -> Result<Self, RpcError> {
         let resolved =
             calls.client.executor().resolve_code(block).map_err(|source| error(*source))?;
-        let state = calls.client.backend().trie(block, &resolved.root);
+        let state = calls.client.backend().trie(block, &resolved.code.root);
         Ok(Self {
             calls,
             block: *block,
@@ -54,7 +54,7 @@ impl<'calls> Execution<'calls> {
     }
 
     pub(crate) fn api(&self, id: sp_version::ApiId) -> Option<u32> {
-        self.resolved.version.0.api_version(&id)
+        self.resolved.code.version.0.api_version(&id)
     }
 
     pub(crate) fn metadata(&self) -> Result<Arc<RuntimeMetadataPrefixed>, RpcError> {

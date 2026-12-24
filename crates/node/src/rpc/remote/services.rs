@@ -151,7 +151,7 @@ struct CachedSnapshot {
     ready_revision: u64,
     at: Option<H256>,
     ready: Vec<Arc<RemoteTransaction>>,
-    future: Vec<RemoteTransaction>,
+    future: Vec<Arc<RemoteTransaction>>,
 }
 
 impl CachedSnapshot {
@@ -161,8 +161,11 @@ impl CachedSnapshot {
             .into_iter()
             .map(|entry| RemoteTransaction::decode(entry).map(Arc::new))
             .collect();
-        let future: Result<Vec<_>, _> =
-            reply.future.into_iter().map(RemoteTransaction::decode).collect();
+        let future: Result<Vec<_>, _> = reply
+            .future
+            .into_iter()
+            .map(|entry| RemoteTransaction::decode(entry).map(Arc::new))
+            .collect();
         Ok(Self {
             ready_revision: reply.ready_revision,
             at: reply.at,
@@ -279,7 +282,7 @@ impl RemotePool {
         let Some(at) = snapshot.at else { return Ok(None) };
         let mut transactions = Vec::with_capacity(snapshot.ready.len() + snapshot.future.len());
         transactions.extend(snapshot.ready.iter().cloned());
-        transactions.extend(snapshot.future.iter().cloned().map(Arc::new));
+        transactions.extend(snapshot.future.iter().cloned());
         Ok(Some(PoolInventory { at, ready_revision: snapshot.ready_revision, transactions }))
     }
 
@@ -482,12 +485,12 @@ fn ready_iterator_from(
 }
 
 fn requested_watch_index(watches: &[(H256, u64)], target: &H256) -> Result<u64, BoundaryError> {
-    for &(hash, next_index) in watches {
-        if hash == *target {
-            return Ok(next_index);
-        }
-    }
-    Err(BoundaryError::Frame(FrameError::Malformed))
+    watches
+        .binary_search_by_key(target, |&(hash, _)| hash)
+        .ok()
+        .and_then(|index| watches.get(index))
+        .map(|&(_, next_index)| next_index)
+        .ok_or(BoundaryError::Frame(FrameError::Malformed))
 }
 
 fn advance_watch(watchers: &BTreeMap<H256, Vec<Watcher>>, watch: &mut (H256, u64)) -> bool {
@@ -741,7 +744,7 @@ impl TransactionPool for RemotePool {
         let snapshot = self
             .try_cached_snapshot()
             .expect("boundary pool snapshot call succeeds on live connection");
-        snapshot.future.clone()
+        snapshot.future.iter().map(|tx| (**tx).clone()).collect()
     }
 
     fn status(&self) -> PoolStatus {

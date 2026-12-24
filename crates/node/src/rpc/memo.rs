@@ -591,7 +591,6 @@ pub(crate) enum Failure {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use core::time::Duration;
     use std::sync::Arc;
 
     use futures::FutureExt as _;
@@ -931,7 +930,7 @@ pub(crate) mod tests {
 
     /// The JSON a runtime call's answer writes to its response.
     pub(crate) fn rendered(answer: &bytes::Bytes) -> String {
-        serde_json::to_string(&crate::rpc::Answered::Bytes(answer.clone())).unwrap()
+        serde_json::to_string(&crate::rpc::Hex(answer.clone())).unwrap()
     }
 
     pub(crate) fn memo(bytes: usize) -> Arc<Memo> {
@@ -1219,13 +1218,13 @@ pub(crate) mod tests {
                 .await
             })
         };
-        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        wait::completed("the sized runtime call starts", ready).await.unwrap();
         let mut second = Box::pin(memo.call(key("sized"), Output::Json(&large), |_| {
             panic!("a waiter must share the running call")
         }));
         assert!(futures::poll!(second.as_mut()).is_pending());
         release.send(()).unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(3), first).await.unwrap().unwrap();
+        let first = wait::completed("the small memo caller returns", first).await.unwrap();
         let Err(failure @ Failure::Exceeded { maximum: _ }) = first else {
             panic!("the small response allowance must refuse its answer")
         };
@@ -1233,7 +1232,7 @@ pub(crate) mod tests {
             ErrorObjectOwned::from(crate::rpc::RpcError::Call(failure)).code(),
             jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
         );
-        let answer = tokio::time::timeout(Duration::from_secs(3), second).await.unwrap().unwrap();
+        let answer = wait::completed("the large memo caller returns", second).await.unwrap();
         assert_eq!(
             rendered(&answer),
             serde_json::to_string(&sp_core::Bytes(vec![7; 4096])).unwrap()

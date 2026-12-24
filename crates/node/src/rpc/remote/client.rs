@@ -44,8 +44,7 @@ use crate::boundary::BoundaryError;
 #[cfg(target_os = "linux")]
 use crate::boundary::OnFatal;
 use crate::boundary::wire::{
-    self, BlockChangesCursor, BlockChangesRequest, StateAvailability, StateCodeReply,
-    StateGetRequest, StateHashRequest,
+    self, BlockChangesCursor, BlockChangesRequest, StateAvailability, StateHashRequest,
 };
 #[cfg(target_os = "linux")]
 use crate::boundary::wire::{
@@ -54,6 +53,7 @@ use crate::boundary::wire::{
 };
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
+use crate::rpc::remote::cache::FlightError;
 use crate::rpc::remote::executor::RemoteCallExecutor;
 #[cfg(target_os = "linux")]
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
@@ -96,11 +96,8 @@ const STORAGE_FEED_CAPACITY: usize = 16;
 /// Maximum storage keys batched in a single `StateGetBatchRequest` initial snapshot.
 pub(crate) const STORAGE_BATCH_CHUNK: usize = 256;
 
-/// Initial buffer capacity for encoding a Substrate block header into JSON.
-const HEADER_JSON_CAPACITY: usize = 256;
-
-/// Initial buffer capacity for encoding a `StorageChangeSet` JSON prefix.
-const STORAGE_PREFIX_CAPACITY: usize = 96;
+/// Exact buffer capacity for encoding a `StorageChangeSet` JSON prefix (`{"block":"0x<64>","changes":[`).
+const STORAGE_PREFIX_CAPACITY: usize = 89;
 
 /// Which Substrate header feed a subscriber attaches to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,20 +159,23 @@ pub(crate) struct BlockTopChanges {
 }
 
 impl BlockTopChanges {
-    /// Builds a JSON `StorageChangeSet` containing only keys present in sorted `watched`,
-    /// or `None` when none of `watched` mutated in this block.
-    pub(crate) fn encode_filtered(&self, watched: &[Vec<u8>]) -> Option<Box<RawValue>> {
+    /// Visits every entry whose key appears in sorted `watched`; returns `false` if `visit` stops early.
+    pub(crate) fn for_each_matched<'batch, F: FnMut(&'batch EncodedStorageEntry) -> bool>(
+        &'batch self,
+        watched: &[Vec<u8>],
+        mut visit: F,
+    ) -> bool {
         if self.entries.is_empty() || watched.is_empty() {
-            return None;
+            return true;
         }
-        let mut matched: Vec<&str> = Vec::new();
         if watched.len().saturating_mul(8) < self.entries.len() {
             for key in watched {
                 if let Ok(index) =
                     self.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key.as_slice()))
                     && let Some(entry) = self.entries.get(index)
+                    && !visit(entry)
                 {
-                    matched.push(entry.pair_json.as_ref());
+                    return false;
                 }
             }
         } else {
@@ -183,17 +183,25 @@ impl BlockTopChanges {
             let mut right = 0;
             // Bound: advances at least one index toward `self.entries.len()` or `watched.len()`.
             while let (Some(entry), Some(key)) = (self.entries.get(left), watched.get(right)) {
-                match entry.key.as_slice().cmp(key.as_slice()) {
-                    core::cmp::Ordering::Less => left += 1,
-                    core::cmp::Ordering::Greater => right += 1,
-                    core::cmp::Ordering::Equal => {
-                        matched.push(entry.pair_json.as_ref());
-                        left += 1;
-                        right += 1;
-                    }
+                let order = entry.key.as_slice().cmp(key.as_slice());
+                if order.is_eq() && !visit(entry) {
+                    return false;
                 }
+                left += usize::from(order.is_le());
+                right += usize::from(order.is_ge());
             }
         }
+        true
+    }
+
+    /// Builds a JSON `StorageChangeSet` containing only keys present in sorted `watched`,
+    /// or `None` when none of `watched` mutated in this block.
+    pub(crate) fn encode_filtered(&self, watched: &[Vec<u8>]) -> Option<Box<RawValue>> {
+        let mut matched: Vec<&str> = Vec::new();
+        let _ = self.for_each_matched(watched, |entry| {
+            matched.push(entry.pair_json.as_ref());
+            true
+        });
         if matched.is_empty() {
             return None;
         }
@@ -448,7 +456,7 @@ fn broadcast_send<T>(tx: &broadcast::Sender<T>, value: T) {
 
 /// Encodes `header` once via `point::header_json` into a shared raw JSON value.
 pub(crate) fn encode_header(header: &Header) -> Arc<RawValue> {
-    let mut bytes = Vec::with_capacity(HEADER_JSON_CAPACITY);
+    let mut bytes = Vec::with_capacity(crate::rpc::point::header_json_len(header));
     crate::rpc::point::header_json(header, &mut bytes);
     let json = String::from_utf8(bytes).expect("header_json writes valid ASCII JSON");
     let raw = RawValue::from_string(json).expect("header_json writes valid JSON");
@@ -486,7 +494,7 @@ fn write_storage_pair(key: &[u8], value: Option<&[u8]>, output: &mut Vec<u8>) {
 
 fn encode_storage_pair(key: &[u8], value: Option<&[u8]>) -> String {
     let value_len = value.map(|bytes| bytes.len().saturating_mul(2).saturating_add(4)).unwrap_or(4);
-    let mut output = Vec::with_capacity(key.len().saturating_mul(2).saturating_add(value_len) + 8);
+    let mut output = Vec::with_capacity(key.len().saturating_mul(2).saturating_add(value_len) + 7);
     write_storage_pair(key, value, &mut output);
     String::from_utf8(output).expect("storage pair is ASCII")
 }
@@ -787,7 +795,7 @@ impl RemoteClient {
                 .backend
                 .storage_batch_sync(block, None, &batch_keys, &|| false)?
                 .expect("uncancellable storage batch always returns values");
-            collector.append_chunk(chunk, counts, batch)?;
+            collector.append_chunk(batch_keys, counts, batch)?;
         }
         Ok(StorageSnapshot {
             block: *block,
@@ -984,15 +992,11 @@ impl RemoteClient {
         Ok(Some(encoded))
     }
 
-    fn fetch_state_code(&self, hash: &H256) -> Result<Arc<StateCodeReply>, BoundaryError> {
-        self.backend.state_code_boundary(hash)
-    }
-
     fn fetch_and_cache_runtime_version(
         &self,
         hash: &H256,
     ) -> Result<RuntimeVersionUpdate, BoundaryError> {
-        let reply = self.fetch_state_code(hash)?;
+        let reply = self.backend.state_code_boundary(hash)?;
         let mut feeds = self.feeds.lock();
         let json = match feeds.runtime_version.cached.as_ref() {
             Some(existing) if existing.update.code_hash == reply.code_hash => {
@@ -1059,7 +1063,7 @@ impl RemoteClient {
                 return Ok(());
             }
         }
-        let reply = match self.fetch_state_code(hash) {
+        let reply = match self.backend.state_code_boundary(hash) {
             Ok(reply) => reply,
             Err(error @ BoundaryError::Frame(_)) => return Err(error),
             Err(_) => return Ok(()),
@@ -1372,6 +1376,21 @@ impl RemoteClient {
             }
         }
     }
+
+    fn prove<E: fmt::Display, F: FnOnce(RemoteTrie) -> Result<StorageProof, E>>(
+        &self,
+        hash: &H256,
+        read: F,
+    ) -> Result<StorageProof, Box<sp_blockchain::Error>> {
+        let state = self.backend.state_at(*hash, TrieCacheContext::Untrusted)?;
+        let db = state.as_trie_backend().backend_storage().clone();
+        read(state).map_err(|error| {
+            Box::new(match db.take_blockchain_error() {
+                Some(cause) => cause,
+                None => sp_blockchain::Error::Execution(Box::new(format!("{error}"))),
+            })
+        })
+    }
 }
 
 fn append_child_mutations(
@@ -1404,7 +1423,7 @@ struct SnapshotCollector {
 impl SnapshotCollector {
     fn append_chunk(
         &mut self,
-        chunk: &[&[u8]],
+        chunk: Vec<StorageKey>,
         counts: &[usize],
         batch: Vec<Option<bytes::Bytes>>,
     ) -> Result<(), StorageSnapshotError> {
@@ -1414,7 +1433,7 @@ impl SnapshotCollector {
             )));
         }
         // reason: `chunk`, `counts`, and `batch` are all verified to have identical length above.
-        for ((key, count), value) in chunk.iter().zip(counts.iter().copied()).zip(batch) {
+        for ((key, count), value) in chunk.into_iter().zip(counts.iter().copied()).zip(batch) {
             if let Some(bytes) = value.as_deref() {
                 let extra = bytes.len().saturating_mul(2).saturating_mul(count);
                 self.projected = self.projected.saturating_add(extra);
@@ -1423,9 +1442,9 @@ impl SnapshotCollector {
                 }
             }
             let raw_bytes =
-                key.len().saturating_add(value.as_ref().map(bytes::Bytes::len).unwrap_or(0));
+                key.0.len().saturating_add(value.as_ref().map(bytes::Bytes::len).unwrap_or(0));
             self.held.grow(raw_bytes).map_err(|_error| StorageSnapshotError::Busy)?;
-            self.unique.push((Vec::from(*key), value));
+            self.unique.push((key.0, value));
         }
         Ok(())
     }
@@ -1728,10 +1747,9 @@ impl BlockBackend<Block> for RemoteClient {
 impl StorageProvider<Block, RemoteBackend> for RemoteClient {
     fn storage(&self, hash: H256, key: &StorageKey) -> sp_blockchain::Result<Option<StorageData>> {
         self.backend
-            .boundary()
-            .call(StateGetRequest { block: hash, child: None, key: key.0.clone() })
-            .map(|value| value.map(StorageData))
-            .map_err(BoundaryError::into_blockchain_error)
+            .storage_sync(&hash, None, &key.0)
+            .map(|value| value.map(|bytes| StorageData(Vec::from(bytes))))
+            .map_err(FlightError::into_blockchain_error)
     }
 
     fn storage_hash(&self, hash: H256, key: &StorageKey) -> sp_blockchain::Result<Option<H256>> {
@@ -1768,14 +1786,9 @@ impl StorageProvider<Block, RemoteBackend> for RemoteClient {
         key: &StorageKey,
     ) -> sp_blockchain::Result<Option<StorageData>> {
         self.backend
-            .boundary()
-            .call(StateGetRequest {
-                block: hash,
-                child: Some(Vec::from(child_info.storage_key())),
-                key: key.0.clone(),
-            })
-            .map(|value| value.map(StorageData))
-            .map_err(BoundaryError::into_blockchain_error)
+            .storage_sync(&hash, Some(child_info.storage_key()), &key.0)
+            .map(|value| value.map(|bytes| StorageData(Vec::from(bytes))))
+            .map_err(FlightError::into_blockchain_error)
     }
 
     fn child_storage_keys(
@@ -1831,15 +1844,7 @@ impl ProofProvider<Block> for RemoteClient {
         hash: H256,
         keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        let state = self.backend.state_at(hash, TrieCacheContext::Untrusted)?;
-        let db = state.as_trie_backend().backend_storage().clone();
-        match sp_state_machine::prove_read(state, keys) {
-            Ok(proof) => Ok(proof),
-            Err(error) => match db.take_blockchain_error() {
-                Some(blockchain_error) => Err(blockchain_error),
-                None => Err(sp_blockchain::Error::Execution(Box::new(format!("{error}")))),
-            },
-        }
+        self.prove(&hash, |state| sp_state_machine::prove_read(state, keys)).map_err(|error| *error)
     }
 
     fn read_child_proof(
@@ -1848,15 +1853,8 @@ impl ProofProvider<Block> for RemoteClient {
         child_info: &ChildInfo,
         keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        let state = self.backend.state_at(hash, TrieCacheContext::Untrusted)?;
-        let db = state.as_trie_backend().backend_storage().clone();
-        match sp_state_machine::prove_child_read(state, child_info, keys) {
-            Ok(proof) => Ok(proof),
-            Err(error) => match db.take_blockchain_error() {
-                Some(blockchain_error) => Err(blockchain_error),
-                None => Err(sp_blockchain::Error::Execution(Box::new(format!("{error}")))),
-            },
-        }
+        self.prove(&hash, |state| sp_state_machine::prove_child_read(state, child_info, keys))
+            .map_err(|error| *error)
     }
 
     fn execution_proof(
@@ -1942,7 +1940,7 @@ mod tests {
 
     use super::*;
     use crate::boundary::BoundaryClient;
-    use crate::boundary::wire::Request;
+    use crate::boundary::wire::{Request, StateCodeReply};
     use crate::rpc::remote::tests;
 
     fn test_header(number: u32) -> Header {

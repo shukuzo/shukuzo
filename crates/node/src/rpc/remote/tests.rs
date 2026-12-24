@@ -538,7 +538,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     let first_pending_sent = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let pending_signal = Arc::clone(&first_pending_sent);
 
-    let cache_dir = tempfile::tempdir().unwrap();
+    let cache_dir = shukuzo_test_utils::directory::scratch();
     let one = core::num::NonZeroU32::new(1).unwrap();
     let compiler =
         shukuzo_executor::Executor::try_new(1, one, one, Some(cache_dir.path())).unwrap();
@@ -697,14 +697,14 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
 
     // Head code reuses Worker::head() directly with zero StateForm IPC.
     let head_resolved = executor.resolve_code(&head_block).unwrap();
-    assert_eq!(head_resolved.version.0.spec_version, 7);
+    assert_eq!(head_resolved.code.version.0.spec_version, 7);
     assert_eq!(state_form_calls.load(Ordering::SeqCst), 0);
 
     // Concurrent historical resolve_code deduplicates StateForm and wakes on notify_forms_ready.
     let exec_a = Arc::clone(&executor);
     let exec_b = Arc::clone(&executor);
     let thread_a = thread::spawn(move || {
-        exec_a.resolve_code(&historical_block).unwrap().version.0.spec_version
+        exec_a.resolve_code(&historical_block).unwrap().code.version.0.spec_version
     });
     {
         let mut sent = first_pending_sent.0.lock();
@@ -713,7 +713,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         }
     }
     let thread_b = thread::spawn(move || {
-        exec_b.resolve_code(&historical_block).unwrap().version.0.spec_version
+        exec_b.resolve_code(&historical_block).unwrap().code.version.0.spec_version
     });
     // Bound: exits once thread_b finishes StateCode and enters load_form.
     while state_code_calls.load(Ordering::SeqCst) < 3 {
@@ -724,7 +724,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     assert_eq!(thread_b.join().unwrap(), 7);
     // 1 FormPending + 1 Ok = 2 total StateForm calls across both threads; cached thereafter.
     assert_eq!(state_form_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(executor.resolve_code(&historical_block).unwrap().version.0.spec_version, 7);
+    assert_eq!(executor.resolve_code(&historical_block).unwrap().code.version.0.spec_version, 7);
     assert_eq!(state_form_calls.load(Ordering::SeqCst), 2);
 
     // FormCompileFailed propagates cleanly without looping.
@@ -1541,6 +1541,7 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
         sc_client_api::ExecutorProvider::executor(&*client_for_call)
             .resolve_code(&upgraded_block)
             .unwrap()
+            .code
             .version
             .0
             .spec_version

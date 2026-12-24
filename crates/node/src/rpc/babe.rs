@@ -112,10 +112,10 @@ impl Babe {
             ConsensusMode::Aura => return Err(BabeError::UnsupportedConsensus),
             ConsensusMode::Babe(link) => {
                 sc_rpc_api::check_if_safe(ext).map_err(BabeError::Unsafe)?;
-                link.clone()
+                link
             }
         };
-        let epoch = self.current_epoch(&link)?;
+        let epoch = self.current_epoch(link)?;
         let local: Vec<(AuthorityId, usize)> = epoch
             .authorities
             .iter()

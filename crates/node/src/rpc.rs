@@ -189,18 +189,6 @@ impl From<MemoryError> for RpcError {
     }
 }
 
-impl From<memo::Failure> for RpcError {
-    fn from(source: memo::Failure) -> Self {
-        Self::Call(source)
-    }
-}
-
-impl From<chain::error::Error> for RpcError {
-    fn from(source: chain::error::Error) -> Self {
-        Self::Chain(source)
-    }
-}
-
 impl From<eth::EthError> for RpcError {
     fn from(source: eth::EthError) -> Self {
         Self::Eth(source)
@@ -225,21 +213,9 @@ impl From<sc_rpc_api::UnsafeRpcError> for RpcError {
     }
 }
 
-impl From<tokio::task::JoinError> for RpcError {
-    fn from(source: tokio::task::JoinError) -> Self {
-        Self::Task(source)
-    }
-}
-
 impl From<Box<ErrorObjectOwned>> for RpcError {
     fn from(source: Box<ErrorObjectOwned>) -> Self {
         Self::Refuse(source)
-    }
-}
-
-impl From<Box<Error>> for RpcError {
-    fn from(source: Box<Error>) -> Self {
-        Self::State(source)
     }
 }
 
@@ -269,11 +245,6 @@ pub struct ChildListeners {
 }
 
 impl Serving {
-    /// Bound JSON-RPC socket addresses, including assigned ephemeral ports.
-    pub fn rpc_addresses(&self) -> &[core::net::SocketAddr] {
-        self.rpc.addresses()
-    }
-
     /// Consumes the bound listeners, yielding raw TCP listeners for the serving child and the
     /// Prometheus registry that stays inside the node.
     pub fn into_child_listeners(self) -> ChildListeners {
@@ -612,43 +583,24 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
     Ok(RemoteRpc::new(module, entries, hasher))
 }
 
-struct ForwardError(Box<ErrorObjectOwned>);
-
-impl ForwardError {
-    fn rpc(error: RpcError) -> Self {
-        Self(Box::new(ErrorObjectOwned::from(error)))
-    }
-}
-
-impl From<ForwardError> for ErrorObjectOwned {
-    fn from(error: ForwardError) -> Self {
-        *error.0
-    }
-}
-
 async fn forward_service_call(
     client: BoundaryClient,
     permits: Arc<tokio::sync::Semaphore>,
     request: ServiceCallRequest,
-) -> Result<Box<RawValue>, ForwardError> {
+) -> Result<Box<RawValue>, RpcError> {
     let permit = concurrency::owned_permit(&permits).await;
     let reply = crate::blocking::run(move || {
         let _permit_guard = permit;
         client.call(request)
     })
     .await
-    .map_err(|error| ForwardError::rpc(RpcError::Task(error)))?
-    .map_err(|error| ForwardError::rpc(RpcError::Boundary(Box::new(error))))?;
+    .map_err(RpcError::Task)?
+    .map_err(|error| RpcError::Boundary(Box::new(error)))?;
     match reply {
-        ServiceCallReply::Result(raw) => {
-            RawValue::from_string(raw).map_err(|error| ForwardError::rpc(RpcError::Encode(error)))
-        }
+        ServiceCallReply::Result(raw) => RawValue::from_string(raw).map_err(RpcError::Encode),
         ServiceCallReply::Error { code, message, data } => {
-            let data = data
-                .map(RawValue::from_string)
-                .transpose()
-                .map_err(|error| ForwardError::rpc(RpcError::Encode(error)))?;
-            Err(ForwardError(Box::new(ErrorObjectOwned::owned(code, message, data))))
+            let data = data.map(RawValue::from_string).transpose().map_err(RpcError::Encode)?;
+            Err(RpcError::Refuse(Box::new(ErrorObjectOwned::owned(code, message, data))))
         }
     }
 }
@@ -1131,17 +1083,12 @@ fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMet
     Ok(module.remove_context())
 }
 
+pub(crate) const ARCHIVE_CALL_ENVELOPE: usize = br#"{"success":true,"value":}"#.len();
+
 #[derive(Clone, Serialize)]
 pub(crate) struct ArchiveCallSuccess {
     success: bool,
-    value: Answered,
-}
-
-/// A `state_call` answer: SCALE bytes written as the `0x` hex string `sp_core::Bytes` serializes.
-#[derive(Clone, Serialize)]
-#[serde(untagged)]
-pub(crate) enum Answered {
-    Bytes(#[serde(serialize_with = "memo::serialize_hex")] bytes::Bytes),
+    value: Hex<bytes::Bytes>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1308,20 +1255,12 @@ impl RuntimeCalls {
         named: ArchiveCallParams,
     ) -> Result<ArchiveCallResult, RpcError> {
         let ArchiveCallParams { hash, function, call_parameters } = named;
-        let input = if call_parameters.is_empty() {
-            sp_core::Bytes(Vec::new())
-        } else {
-            let Ok(decoded) = array_bytes::hex2bytes(&call_parameters) else {
-                return Err(RpcError::Refuse(Box::new(ErrorObjectOwned::from(
-                    archive::error::Error::InvalidParam(call_parameters),
-                ))));
-            };
-            sp_core::Bytes(decoded)
-        };
+        let input = sp_core::Bytes(
+            parse_hex_param(&call_parameters)
+                .map_err(|error| RpcError::Refuse(Box::new(ErrorObjectOwned::from(error))))?,
+        );
         if let Some(response) = ext.get::<answer::Response>() {
-            let empty =
-                ArchiveCallSuccess { success: true, value: Answered::Bytes(bytes::Bytes::new()) };
-            let response = response.nested(answer::length(&empty)? - b"\"0x\"".len());
+            let response = response.nested(ARCHIVE_CALL_ENVELOPE);
             let _ = ext.insert(response);
         }
         match self.respond(ext.get::<answer::Response>(), function, input, &hash).await {
@@ -1372,9 +1311,9 @@ impl RuntimeCalls {
         method: String,
         input: sp_core::Bytes,
         at: &H256,
-    ) -> Result<Answered, memo::Failure> {
+    ) -> Result<Hex<bytes::Bytes>, memo::Failure> {
         let output = response.map(memo::Output::Json).unwrap_or(memo::Output::Direct);
-        self.execute_bytes(output, method, input, at).await.map(Answered::Bytes)
+        self.execute_bytes(output, method, input, at).await.map(Hex)
     }
 
     /// Executes `method` at `at` through the bounded call memo; misses resolve state once inside

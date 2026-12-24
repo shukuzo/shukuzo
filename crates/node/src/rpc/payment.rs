@@ -152,15 +152,13 @@ struct Named {
     at: Option<H256>,
 }
 
-fn arguments(params: &Params<'_>) -> Result<(Bytes, Option<H256>), RpcError> {
-    if params.as_str().is_some_and(|text| text.trim_ascii_start().starts_with('{')) {
-        let named: Named = params.parse().map_err(Box::new)?;
-        return Ok((named.encoded_xt, named.at));
-    }
-    let mut sequence = params.sequence();
-    let encoded_xt = sequence.next().map_err(Box::new)?;
-    let at = sequence.optional_next().map_err(Box::new)?;
-    Ok((encoded_xt, at))
+fn arguments(params: &Params<'_>) -> Result<Named, RpcError> {
+    Ok(crate::rpc::parameters(params, |sequence| {
+        Ok(Named {
+            encoded_xt: sequence.next().map_err(Box::new)?,
+            at: sequence.optional_next().map_err(Box::new)?,
+        })
+    })?)
 }
 
 async fn query_info(
@@ -168,7 +166,7 @@ async fn query_info(
     calls: Arc<RuntimeCalls>,
     extensions: Extensions,
 ) -> Result<DispatchFee, RpcError> {
-    let (encoded_xt, at) = arguments(&params)?;
+    let Named { encoded_xt, at } = arguments(&params)?;
     query(
         &calls,
         &extensions,
@@ -185,7 +183,7 @@ async fn query_fee_details(
     calls: Arc<RuntimeCalls>,
     extensions: Extensions,
 ) -> Result<FeeDetails, RpcError> {
-    let (encoded_xt, at) = arguments(&params)?;
+    let Named { encoded_xt, at } = arguments(&params)?;
     query(
         &calls,
         &extensions,

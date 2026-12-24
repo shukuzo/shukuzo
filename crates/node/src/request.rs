@@ -108,7 +108,7 @@ impl<K> Default for Backoff<K> {
     }
 }
 
-impl<K: Ord + Clone> Backoff<K> {
+impl<K: Ord> Backoff<K> {
     pub(crate) fn held(&self) -> impl Iterator<Item = &K> {
         self.until.keys()
     }
@@ -132,16 +132,7 @@ impl<K: Ord + Clone> Backoff<K> {
 
     pub(crate) fn expired(&mut self) -> Vec<K> {
         let now = tokio::time::Instant::now();
-        let expired: Vec<K> = self
-            .until
-            .iter()
-            .filter(|(_, until)| **until <= now)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in &expired {
-            let _ = self.until.remove(key);
-        }
-        expired
+        self.until.extract_if(.., |_, until| *until <= now).map(|(key, _)| key).collect()
     }
 
     pub(crate) fn retain<F: FnMut(&K) -> bool>(&mut self, mut keep: F) {

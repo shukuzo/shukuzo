@@ -45,9 +45,6 @@ use crate::rpc::remote::cache::{
     FlightError, ReadCache, Reads, StateProvenance, StorageBytes, StorageRead,
 };
 
-/// The budget of a backend whose process gave it none of its own.
-const STANDALONE_BYTES: usize = 1 << 30;
-
 /// The values that all requests together keep of the state they read hold at most this part of the
 /// process's budget.
 const TRIE_SHARE: usize = 8;
@@ -355,19 +352,13 @@ pub struct RemoteTrie {
 }
 
 impl RemoteTrie {
-    /// Creates a state backend at `block` with committed `state_root` and caches of its own.
-    pub fn new(client: BoundaryClient, block: &H256, state_root: &H256) -> Self {
-        Self::sharing(
-            client,
-            block,
-            state_root,
-            StateCaches::new(&standalone(), STANDALONE_BYTES / 32),
-        )
-    }
-
     /// Takes the first boundary error observed during state or trie lookups, if any.
     pub(crate) fn take_blockchain_error(&self) -> Option<sp_blockchain::Error> {
         self.trie.backend_storage().take_blockchain_error()
+    }
+
+    fn trie_error(&self, error: String) -> sp_blockchain::Error {
+        self.take_blockchain_error().unwrap_or(sp_blockchain::Error::Backend(error))
     }
 
     fn sharing(
@@ -534,13 +525,7 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
     }
 
     fn closest_merkle_value(&self, key: &[u8]) -> Result<Option<MerkleValue<H256>>, Self::Error> {
-        match self.trie.closest_merkle_value(key) {
-            Ok(value) => Ok(value),
-            Err(error) => match self.take_blockchain_error() {
-                Some(blockchain_error) => Err(blockchain_error),
-                None => Err(sp_blockchain::Error::Backend(error)),
-            },
-        }
+        self.trie.closest_merkle_value(key).map_err(|error| self.trie_error(error))
     }
 
     fn child_closest_merkle_value(
@@ -548,13 +533,9 @@ impl sp_state_machine::Backend<BlakeTwo256> for RemoteTrie {
         child_info: &ChildInfo,
         key: &[u8],
     ) -> Result<Option<MerkleValue<H256>>, Self::Error> {
-        match self.trie.child_closest_merkle_value(child_info, key) {
-            Ok(value) => Ok(value),
-            Err(error) => match self.take_blockchain_error() {
-                Some(blockchain_error) => Err(blockchain_error),
-                None => Err(sp_blockchain::Error::Backend(error)),
-            },
-        }
+        self.trie
+            .child_closest_merkle_value(child_info, key)
+            .map_err(|error| self.trie_error(error))
     }
 }
 
@@ -894,6 +875,9 @@ impl HeaderBackend<Block> for RemoteBlockchain {
 
     fn number(&self, hash: H256) -> sp_blockchain::Result<Option<u32>> {
         let snap = self.snapshot();
+        if !hash.is_zero() && hash == H256(snap.best_hash) {
+            return Ok(Some(snap.best_number));
+        }
         if let Some(number) = self.source.cache.known_finalized_canonical(&hash, &snap) {
             return Ok(Some(number));
         }
@@ -1002,10 +986,6 @@ pub struct RemoteBackend {
     metadata_bytes: usize,
 }
 
-fn standalone() -> Arc<Budget> {
-    Arc::new(Budget::try_new(STANDALONE_BYTES).expect("the standalone budget is positive"))
-}
-
 impl RemoteBackend {
     /// Creates a read-only backend bounded by `memory`. Runtime heaps charge `memory` as other
     /// requests do; store reads, trie nodes and runtime metadata share `read_cache_bytes` from
@@ -1093,6 +1073,12 @@ impl RemoteBackend {
     pub(crate) fn try_cached_state_code(&self, block: &H256) -> Option<Arc<StateCodeReply>> {
         let snap = self.blockchain.snapshot();
         self.blockchain.source.cache.state_code(block, &snap)
+    }
+
+    /// Pure in-memory pre-encoded `RuntimeVersion` JSON lookup validated against `SharedPage`.
+    pub(crate) fn try_cached_runtime_version_json(&self, block: &H256) -> Option<Arc<[u8]>> {
+        let snap = self.blockchain.snapshot();
+        self.blockchain.source.cache.runtime_version_json(block, &snap)
     }
 
     pub(crate) async fn header_async(
@@ -1276,6 +1262,16 @@ impl RemoteBackend {
         }
         Ok(Some(results))
     }
+
+    fn state_root(&self, hash: &H256) -> Result<H256, BoundaryError> {
+        Err(BoundaryError::Remote(match self.try_state_availability(hash)? {
+            StateAvailability::Available(state_root) => return Ok(state_root),
+            StateAvailability::Discarded => WireError::StateDiscarded { hash: *hash },
+            StateAvailability::Missing => WireError::Blockchain(WireBlockchainError::UnknownBlock(
+                format!("Header was not found in the database: {hash:?}"),
+            )),
+        }))
+    }
 }
 
 impl fmt::Debug for RemoteBackend {
@@ -1361,18 +1357,9 @@ impl backend::Backend<Block> for RemoteBackend {
     }
 
     fn pin_block(&self, hash: H256) -> sp_blockchain::Result<()> {
-        match self.try_state_availability(&hash).map_err(BoundaryError::into_blockchain_error)? {
-            StateAvailability::Available(_) => Ok(()),
-            StateAvailability::Discarded => {
-                Err(BoundaryError::Remote(WireError::StateDiscarded { hash })
-                    .into_blockchain_error())
-            }
-            StateAvailability::Missing => Err(BoundaryError::Remote(WireError::Blockchain(
-                WireBlockchainError::UnknownBlock(format!(
-                    "Header was not found in the database: {hash:?}"
-                )),
-            ))
-            .into_blockchain_error()),
+        match self.state_root(&hash) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.into_blockchain_error()),
         }
     }
 
@@ -1388,21 +1375,8 @@ impl backend::Backend<Block> for RemoteBackend {
         hash: H256,
         _trie_cache_context: TrieCacheContext,
     ) -> sp_blockchain::Result<Self::State> {
-        let availability =
-            self.try_state_availability(&hash).map_err(BoundaryError::into_blockchain_error)?;
-        match availability {
-            StateAvailability::Available(state_root) => Ok(self.trie(&hash, &state_root)),
-            StateAvailability::Discarded => {
-                Err(BoundaryError::Remote(WireError::StateDiscarded { hash })
-                    .into_blockchain_error())
-            }
-            StateAvailability::Missing => Err(BoundaryError::Remote(WireError::Blockchain(
-                WireBlockchainError::UnknownBlock(format!(
-                    "Header was not found in the database: {hash:?}"
-                )),
-            ))
-            .into_blockchain_error()),
-        }
+        let state_root = self.state_root(&hash).map_err(BoundaryError::into_blockchain_error)?;
+        Ok(self.trie(&hash, &state_root))
     }
 
     fn revert(
@@ -1436,6 +1410,23 @@ mod tests {
     use super::*;
     use crate::boundary::wire::Request;
     use crate::rpc::remote::tests;
+
+    const STANDALONE_BYTES: usize = 1 << 30;
+
+    fn standalone() -> Arc<Budget> {
+        Arc::new(Budget::try_new(STANDALONE_BYTES).expect("the standalone budget is positive"))
+    }
+
+    impl RemoteTrie {
+        pub(crate) fn new(client: BoundaryClient, block: &H256, state_root: &H256) -> Self {
+            Self::sharing(
+                client,
+                block,
+                state_root,
+                StateCaches::new(&standalone(), STANDALONE_BYTES / 32),
+            )
+        }
+    }
 
     impl RemoteBackend {
         pub(crate) fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {

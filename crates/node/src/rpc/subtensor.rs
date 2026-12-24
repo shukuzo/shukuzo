@@ -11,7 +11,7 @@ use serde::ser::SerializeSeq as _;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
 
-use crate::rpc::{RpcError, RuntimeCalls, answer, memo};
+use crate::rpc::{RpcError, RuntimeCalls, answer};
 
 #[cfg(test)]
 mod tests;
@@ -479,8 +479,7 @@ impl Method {
             && let Some(response) = extensions.get::<answer::Response>()
             && !response.fits(decimal_array_length(&answer))
         {
-            let exceeded = memo::Failure::Exceeded { maximum: response.maximum() };
-            return Err(RpcError::Call(exceeded));
+            return Err(RpcError::Exceeded { maximum: response.maximum() });
         }
         self.result(answer)
     }

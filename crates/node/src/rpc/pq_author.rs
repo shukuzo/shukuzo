@@ -10,6 +10,7 @@ use serde::Deserialize;
 use sp_core::Bytes;
 use sp_core::crypto::{AccountId32, ExposeSecret as _, SecretString, Ss58Codec as _};
 
+use crate::rpc::RpcError;
 use crate::service::keystore::{Keys, Role};
 
 #[derive(Deserialize)]
@@ -26,14 +27,6 @@ struct GeneratedKeys<Public, Proof> {
     grandpa: Public,
     aura_proof: Proof,
     grandpa_proof: Proof,
-}
-
-struct PqError(Box<ErrorObjectOwned>);
-
-impl From<PqError> for ErrorObjectOwned {
-    fn from(error: PqError) -> Self {
-        *error.0
-    }
 }
 
 pub(crate) fn register<Context: Send + Sync + 'static>(
@@ -53,11 +46,11 @@ fn secret_uri<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<String>::deserialize(input)?.map(SecretString::new))
 }
 
-fn error<Message: core::fmt::Display>(message: Message) -> PqError {
-    PqError(Box::new(ErrorObjectOwned::owned(-32000, format!("{message}"), None::<()>)))
+fn error<Message: core::fmt::Display>(message: Message) -> RpcError {
+    RpcError::Refuse(Box::new(ErrorObjectOwned::owned(-32000, format!("{message}"), None::<()>)))
 }
 
-fn payout(account: &str) -> Result<AccountId32, PqError> {
+fn payout(account: &str) -> Result<AccountId32, RpcError> {
     #[expect(
         clippy::disallowed_methods,
         reason = "Subtensor trims Unicode whitespace around human-entered accounts"
@@ -75,17 +68,15 @@ fn payout(account: &str) -> Result<AccountId32, PqError> {
     AccountId32::from_ss58check(account).map_err(|_error| error("invalid SS58 payout account"))
 }
 
-fn generate(keys: &Keys, params: &Params<'_>, extensions: &Extensions) -> Result<Bytes, PqError> {
+fn generate(keys: &Keys, params: &Params<'_>, extensions: &Extensions) -> Result<Bytes, RpcError> {
     let args = crate::rpc::parameters(params, |sequence| {
         Ok(Arguments {
             suri: sequence.optional_next()?.map(SecretString::new),
             scheme: sequence.optional_next()?,
             account: sequence.next()?,
         })
-    })
-    .map_err(PqError)?;
-    sc_rpc_api::check_if_safe(extensions)
-        .map_err(|source| PqError(Box::new(ErrorObjectOwned::from(source))))?;
+    })?;
+    sc_rpc_api::check_if_safe(extensions)?;
     let suri = args.suri.as_ref().map(|value| value.expose_secret().as_str());
     let name = args.scheme.as_deref().unwrap_or("ml-dsa-44");
     let Some(algorithm) =

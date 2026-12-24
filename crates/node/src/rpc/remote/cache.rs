@@ -179,6 +179,11 @@ enum CachedEntry {
     StateCode { provenance: StateProvenance, reply: Arc<StateCodeReply>, version_json: Arc<[u8]> },
 }
 
+/// The JSON of `version` that `state_getRuntimeVersion` answers.
+pub(crate) fn runtime_version_json(version: &RuntimeVersion) -> Arc<[u8]> {
+    Arc::from(serde_json::to_vec(version).expect("RuntimeVersion serializes to JSON"))
+}
+
 impl Resident for CachedEntry {
     fn bytes(&self) -> usize {
         match self {
@@ -628,9 +633,7 @@ impl ReadCache {
         reply: Arc<StateCodeReply>,
         provenance: StateProvenance,
     ) {
-        let version_json = Arc::<[u8]>::from(
-            serde_json::to_vec(&reply.version.0).expect("RuntimeVersion serializes to JSON"),
-        );
+        let version_json = runtime_version_json(&reply.version.0);
         self.insert(
             &CacheKey::StateCode(*block),
             &CachedEntry::StateCode { provenance, reply, version_json },

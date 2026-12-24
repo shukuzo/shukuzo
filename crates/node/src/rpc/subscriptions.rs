@@ -14,7 +14,7 @@ use jsonrpsee::core::server::{
     SendTimeoutError, SubscriptionCloseResponse, SubscriptionMessage, SubscriptionSink,
 };
 use jsonrpsee::types::ErrorObjectOwned;
-use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule};
+use jsonrpsee::{PendingSubscriptionSink, RpcModule};
 use sc_rpc_api::{DenyUnsafe, state};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -172,7 +172,7 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
         "state_unsubscribeStorage",
         async |params, pending, client, ext| {
             let deny_unsafe = ext.get::<DenyUnsafe>().copied().unwrap_or(DenyUnsafe::Yes);
-            let limit = response_limit(&ext);
+            let limit = ResponseLimit::find(&ext);
             let admission = ext.get::<Connection>().cloned().map(Connection::subscription);
             let gate = ext.get::<Arc<NotificationGate>>().cloned();
             let root = match ext.get::<Response>() {
@@ -240,13 +240,6 @@ async fn serve_storage_wildcard(
 
 fn state_client_error(error: Box<sp_blockchain::Error>) -> ErrorObjectOwned {
     ErrorObjectOwned::from(state::Error::Client(error))
-}
-
-fn response_limit(extensions: &Extensions) -> Option<ResponseLimit> {
-    match extensions.get::<Response>() {
-        Some(response) => Some(response.limit()),
-        None => extensions.get::<ResponseLimit>().copied(),
-    }
 }
 
 async fn serve_heads(
@@ -551,46 +544,6 @@ enum FilteredSize {
     Close,
 }
 
-fn add_matched_entry(
-    total: &mut usize,
-    matched: &mut usize,
-    pair_len: usize,
-    limit: ResponseLimit,
-) -> bool {
-    *total = total.saturating_add(usize::from(*matched > 0)).saturating_add(pair_len);
-    if !limit.fits(*total) {
-        return false;
-    }
-    *matched += 1;
-    true
-}
-
-fn scan_sorted_entries(
-    batch: &BlockTopChanges,
-    watched: &[Vec<u8>],
-    limit: ResponseLimit,
-    total: &mut usize,
-    matched: &mut usize,
-) -> bool {
-    let mut left: usize = 0;
-    let mut right: usize = 0;
-    // Bound: advances at least one index toward `batch.entries.len()` or `watched.len()`.
-    while let (Some(entry), Some(key)) = (batch.entries.get(left), watched.get(right)) {
-        match entry.key.as_slice().cmp(key.as_slice()) {
-            core::cmp::Ordering::Less => left += 1,
-            core::cmp::Ordering::Greater => right += 1,
-            core::cmp::Ordering::Equal => {
-                if !add_matched_entry(total, matched, entry.pair_json.len(), limit) {
-                    return false;
-                }
-                left += 1;
-                right += 1;
-            }
-        }
-    }
-    true
-}
-
 /// Checks whether a filtered JSON `StorageChangeSet` fits `limit` and returns its exact byte
 /// length before allocating or encoding it.
 fn filtered_encoded_len(
@@ -598,24 +551,18 @@ fn filtered_encoded_len(
     watched: &[Vec<u8>],
     limit: ResponseLimit,
 ) -> FilteredSize {
-    if batch.entries.is_empty() || watched.is_empty() {
-        return FilteredSize::Skip;
-    }
     let mut matched: usize = 0;
     let mut total = batch.prefix_json.len().saturating_add(2);
-    if watched.len().saturating_mul(8) < batch.entries.len() {
-        for key in watched {
-            let Ok(index) =
-                batch.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key.as_slice()))
-            else {
-                continue;
-            };
-            let Some(entry) = batch.entries.get(index) else { continue };
-            if !add_matched_entry(&mut total, &mut matched, entry.pair_json.len(), limit) {
-                return FilteredSize::Close;
-            }
+    let fits = batch.for_each_matched(watched, |entry| {
+        total =
+            total.saturating_add(usize::from(matched > 0)).saturating_add(entry.pair_json.len());
+        if !limit.fits(total) {
+            return false;
         }
-    } else if !scan_sorted_entries(batch, watched, limit, &mut total, &mut matched) {
+        matched += 1;
+        true
+    });
+    if !fits {
         return FilteredSize::Close;
     }
     if matched == 0 {

@@ -39,7 +39,7 @@ pub(crate) struct Metadata<T: ?Sized> {
 
 impl<T: ?Sized> Metadata<T> {
     pub(crate) fn within(memory: &Arc<Budget>, bytes: usize) -> Self {
-        let bytes = u64::try_from(bytes).expect("usize fits inside u64");
+        let bytes = crate::cast::widen_usize_to_u64(bytes);
         Self {
             kept: SharedPool::within(memory, bytes, 1, None, BuildHasherDefault::new()),
             making: core::array::from_fn(|_| Mutex::new(())),
