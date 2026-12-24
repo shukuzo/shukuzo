@@ -322,19 +322,57 @@ async fn match_runtime_answers() {
             }
         }
     }
+    let hotkey = AccountId32::new([7; 32]);
+    let coldkey = AccountId32::new([9; 32]);
+    for (method, alternate) in [
+        ("delegateInfo_getDelegate", json!({"delegateAccountVec": hotkey.encode()})),
+        ("delegateInfo_getDelegated", json!({"delegatee_account_vec": coldkey.encode()})),
+        (
+            "subnetInfo_getSelectiveMetagraph",
+            json!({"netuid": u16::MAX, "metagraphIndex": [0, 1, u16::MAX]}),
+        ),
+        (
+            "subnetInfo_getSelectiveMechagraph",
+            json!({"netuid": u16::MAX, "mecid": 1, "metagraph_index": []}),
+        ),
+    ] {
+        let case = cases.iter().find(|case| case.method == method).unwrap();
+        let expected = answer(&node, case, best);
+        subtensor::assert_answer(&node, method, alternate, &expected).await;
+    }
     node.shutdown().await;
 
     let directory = shukuzo_test_utils::directory::scratch();
-    let edge: [Vec<u8>; CASES] = core::array::from_fn(|index| match index % 3 {
-        0 => Vec::new(),
-        1 => vec![255; 17],
+    let edge: [Vec<u8>; CASES] = core::array::from_fn(|index| match index {
+        // 300,000 bytes of 255 encode as 1,200,001 bytes in JSON decimal array form, exceeding the
+        // 1 MiB response limit even though the raw SCALE payload fits.
+        0 => vec![255; 300_000],
+        index if index % 3 == 0 => Vec::new(),
+        index if index % 3 == 1 => vec![255; 17],
         _ => vec![index as u8, 7, 8, 9],
     });
-    let node = system::start_code(
+    let document = system::code_document(generated::runtime_calls(
+        &subtensor::APIS,
+        &calls(&cases, edge.clone()),
+    ));
+    let (mut config, command) = crate::node::configuration(
+        &document,
         directory.path(),
-        generated::runtime_calls(&subtensor::APIS, &calls(&cases, edge.clone())),
+        &["--sync=full", "--rpc-methods=unsafe"],
+        32,
     );
-    for (case, bytes) in cases.iter().zip(edge) {
+    config.rpc.max_response_size = 1;
+    for endpoint in config.rpc.addr.iter_mut().flatten() {
+        endpoint.max_payload_out_mb = 1;
+    }
+    let node = crate::rpc::configured(config, command, &document);
+    let oversized = node.call(cases[0].method, subtensor::parameters(&cases[0], None, false)).await;
+    assert_eq!(
+        oversized["error"]["code"],
+        jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE,
+        "{oversized}"
+    );
+    for (case, bytes) in cases.iter().zip(edge).skip(1) {
         subtensor::assert_answer(
             &node,
             case.method,

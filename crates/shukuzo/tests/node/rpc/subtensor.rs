@@ -268,6 +268,15 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
         let refused = node.call(case.method, json!(invalid)).await;
         assert_eq!(refused["error"]["code"], -32602);
     }
+    for (method, params) in [
+        ("subnetInfo_getMechagraph", json!([1, 256])),
+        ("subnetInfo_getMechagraph", json!([1, "x"])),
+        ("subnetInfo_getSelectiveMetagraph", json!([1, [70_000]])),
+        ("subnetInfo_getSelectiveMetagraph", json!([1, "x"])),
+    ] {
+        let refused = node.call(method, params.clone()).await;
+        assert_eq!(refused["error"]["code"], -32602, "{method} {params}: {refused}");
+    }
     let check = async |node: &Node, case: &Case, at: H256, selector: Option<Value>| {
         let error = node
             .rpc

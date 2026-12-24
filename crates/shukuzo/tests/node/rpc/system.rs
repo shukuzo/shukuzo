@@ -46,7 +46,7 @@ fn start(directory: &std::path::Path) -> Node {
     start_code(directory, code)
 }
 
-pub(crate) fn start_code(directory: &std::path::Path, code: Vec<u8>) -> Node {
+pub(crate) fn code_document(code: Vec<u8>) -> Vec<u8> {
     let root = BlakeTwo256::trie_root(
         vec![(sp_storage::well_known_keys::CODE.to_vec(), code.clone())],
         StateVersion::V1,
@@ -55,12 +55,16 @@ pub(crate) fn start_code(directory: &std::path::Path, code: Vec<u8>) -> Node {
     let mut fork = spec::fork(0, (genesis.hash(), 0));
     fork.authorities =
         vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(), 1)];
-    let document = serde_json::to_vec(&spec::document(
+    serde_json::to_vec(&spec::document(
         "generated",
         [(sp_storage::well_known_keys::CODE.to_vec(), code)],
         &[fork],
     ))
-    .unwrap();
+    .unwrap()
+}
+
+pub(crate) fn start_code(directory: &std::path::Path, code: Vec<u8>) -> Node {
+    let document = code_document(code);
     let (config, command) =
         node::configuration(&document, directory, &["--sync=full", "--rpc-methods=unsafe"], 32);
     crate::rpc::configured(config, command, &document)

@@ -1095,15 +1095,20 @@ fn try_rpc(
         .to_string();
     let address: core::net::SocketAddr = address.parse().unwrap();
     let deadline = wait::Deadline::new(limit);
-    let mut stream = TcpStream::connect_timeout(&address, deadline.remaining()).map_err(|error| {
-        format!("{method} at {address} within {limit:?}: {error}; request {body}")
-    })?;
+    let mut stream =
+        TcpStream::connect_timeout(&address, deadline.remaining()).map_err(|error| {
+            format!("{method} at {address} within {limit:?}: {error}; request {body}")
+        })?;
     let request = format!(
         "POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     deadline
-        .write(&format!("{method} at {address} request is written"), &mut stream, request.as_bytes())
+        .write(
+            &format!("{method} at {address} request is written"),
+            &mut stream,
+            request.as_bytes(),
+        )
         .map_err(|error| format!("{method} at {address}: {error}"))?;
     let mut received = Vec::new();
     loop {
@@ -1584,6 +1589,39 @@ fn check_store_refuses_an_open_store() {
     );
     assert!(!stderr.contains("--connect"), "{stderr}");
     drop(store);
+}
+
+#[test]
+fn check_store_refuses_corrupt_main_databases() {
+    for database in ["store.redb", "state.redb"] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let document = spec::small(&[spec::small_genesis()]);
+        let chain = directory.path().join("chain.json");
+        fs::write(&chain, &document).unwrap();
+        let base = directory.path().join("base");
+        let path = setup::store_directory(&base, &document);
+        let store = setup::store(&path, &document, 32);
+        let closed = store.closed();
+        drop(store);
+        assert!(closed.wait(wait::START));
+        fs::write(path.join(database), b"corrupt database bytes").unwrap();
+
+        let output = collected(
+            &mut command(&[
+                "check-store",
+                "--chain",
+                chain.to_str().unwrap(),
+                "--base-path",
+                base.to_str().unwrap(),
+            ]),
+            None,
+            wait::START,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{database}: {stderr}");
+        assert!(output.stdout.is_empty(), "{database}: {stderr}");
+        assert!(!stderr.trim().is_empty(), "{database}");
+    }
 }
 
 #[test]

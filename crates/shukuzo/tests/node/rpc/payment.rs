@@ -173,11 +173,13 @@ async fn payment_queries_preserve_decode_and_runtime_errors() {
     }
     node.shutdown().await;
     let directory = shukuzo_test_utils::directory::scratch();
+    let (info_rpc, info_api, info_message) = METHODS[0];
     let (rpc, api, message) = METHODS[1];
     let raw = None::<(u64, u64, u64)>.encode();
+    let invalid_class = (Compact(1_u64), Compact(2_u64), 3_u8, 4_u64).encode();
     let code = generated::runtime_calls(
         &[("TransactionPaymentApi", 4)],
-        &[(api, arguments(encoded), raw.clone())],
+        &[(info_api, arguments(encoded), invalid_class), (api, arguments(encoded), raw.clone())],
     );
     let node = system::start_code(directory.path(), code);
     let error = sp_api::ApiError::FailedToDecodeReturnValue {
@@ -186,6 +188,15 @@ async fn payment_queries_preserve_decode_and_runtime_errors() {
         raw,
     };
     let answer = node.call(rpc, json!([hex])).await;
+    let bad_class = node.call(info_rpc, json!([hex])).await;
     node.shutdown().await;
     assert_eq!(answer["error"], json!({"code":1, "message":message, "data":error.to_string()}),);
+    assert_eq!(bad_class["error"]["code"], 1, "{bad_class}");
+    assert_eq!(bad_class["error"]["message"], info_message, "{bad_class}");
+    assert!(
+        bad_class["error"]["data"].as_str().is_some_and(
+            |data| data.contains("Could not decode `DispatchClass`, variant doesn't exist")
+        ),
+        "{bad_class}"
+    );
 }
