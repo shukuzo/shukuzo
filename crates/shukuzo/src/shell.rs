@@ -9,19 +9,32 @@ use sp_runtime::generic::BlockId;
 /// The commands available at the SQL prompt.
 pub(crate) const COMMANDS: &str = "\\help, \\tables, \\schema NAME, \\at BLOCK, \\head, \\quit";
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Statement<'input> {
+    Ready { text: &'input str, rest: &'input str },
+    Incomplete(Option<TokenizerError>),
+    Malformed(TokenizerError),
+}
+
 enum Scan<'input> {
-    Found(Option<(&'input str, &'input str)>),
+    Found(Statement<'input>),
     Again(&'input str),
 }
 
-pub(crate) fn statement(mut input: &str) -> Result<Option<(&str, &str)>, TokenizerError> {
+pub(crate) fn statement(mut input: &str) -> Statement<'_> {
     // Bound: each rescan consumes comments or whitespace before a command.
     loop {
-        match scan(input)? {
-            Scan::Found(found) => return Ok(found),
+        match scan(input) {
+            Scan::Found(found) => return found,
             Scan::Again(rest) => input = rest,
         }
     }
+}
+
+fn is_incomplete(error: &TokenizerError) -> bool {
+    error.message.starts_with("Unterminated ")
+        || error.message.starts_with("Unexpected EOF ")
+        || error.message.ends_with(" before EOF.")
 }
 
 fn split(input: &str, at: usize) -> (&str, &str) {
@@ -29,11 +42,12 @@ fn split(input: &str, at: usize) -> (&str, &str) {
 }
 
 #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-fn scan(input: &str) -> Result<Scan<'_>, TokenizerError> {
+fn scan(input: &str) -> Scan<'_> {
     let input = input.trim_ascii_start();
     if input.starts_with('\\') {
         let end = input.find('\n').unwrap_or(input.len());
-        return Ok(Scan::Found(Some(split(input, end))));
+        let (text, rest) = split(input, end);
+        return Scan::Found(Statement::Ready { text, rest });
     }
     let mut tokens = Vec::new();
     let tokenized =
@@ -43,15 +57,15 @@ fn scan(input: &str) -> Result<Scan<'_>, TokenizerError> {
         let end = match token.token {
             Token::SemiColon => byte(input, token.span.end),
             Token::Backslash => {
-                let Some((before, after)) = backslash(input, byte(input, token.span.start)) else {
+                let Some((text, rest)) = backslash(input, byte(input, token.span.start)) else {
                     content = true;
                     continue;
                 };
-                return Ok(if content {
-                    Scan::Found(Some((before, after)))
+                return if content {
+                    Scan::Found(Statement::Ready { text, rest })
                 } else {
-                    Scan::Again(after)
-                });
+                    Scan::Again(rest)
+                };
             }
             Token::Whitespace(_) => continue,
             // reason: the remaining native tokens contribute SQL text, not statement boundaries.
@@ -61,10 +75,20 @@ fn scan(input: &str) -> Result<Scan<'_>, TokenizerError> {
             }
         };
         let (head, rest) = split(input, end);
-        return Ok(Scan::Found(Some((if content { head } else { "" }, rest))));
+        return Scan::Found(Statement::Ready { text: if content { head } else { "" }, rest });
     }
-    tokenized?;
-    Ok(Scan::Found(if !content { Some(("", "")) } else { None }))
+    if let Err(error) = tokenized {
+        return Scan::Found(if is_incomplete(&error) {
+            Statement::Incomplete(Some(error))
+        } else {
+            Statement::Malformed(error)
+        });
+    }
+    Scan::Found(if !content {
+        Statement::Ready { text: "", rest: "" }
+    } else {
+        Statement::Incomplete(None)
+    })
 }
 
 fn backslash(input: &str, begin: usize) -> Option<(&str, &str)> {

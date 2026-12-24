@@ -2321,11 +2321,19 @@ async fn shell_run(
         // Bound: each pass consumes a statement or command, or stops to await more input.
         while !remainder.trim_ascii().is_empty() {
             let (text, rest) = match shell::statement(remainder) {
-                Ok(Some(split)) => split,
-                Ok(None) if eof => (remainder, ""),
-                Err(error) if eof => return Err(CommandError::from(error)),
+                shell::Statement::Ready { text, rest } => (text, rest),
+                shell::Statement::Incomplete(None) if eof => (remainder, ""),
+                shell::Statement::Incomplete(Some(error)) if eof => {
+                    return Err(CommandError::from(error));
+                }
                 // reason: an unterminated literal or comment awaits the lines that close it.
-                Ok(None) | Err(_) => break,
+                shell::Statement::Incomplete(_) => break,
+                shell::Statement::Malformed(error) => {
+                    // reason: standard error is the last channel; a failed write has nowhere to be reported.
+                    writeln!(stderr, "{error}").unwrap_or(());
+                    remainder = "";
+                    break;
+                }
             };
             remainder = rest;
             let ended = Box::pin(shell_statement(

@@ -390,7 +390,9 @@ fn shell_commands_preserve_names_and_sdk_block_ids() {
     ] {
         let mut rest = input;
         let mut statements = Vec::new();
-        while let Ok(Some((statement, remaining))) = shell::statement(rest) {
+        while let shell::Statement::Ready { text: statement, rest: remaining } =
+            shell::statement(rest)
+        {
             if !statement.trim().is_empty() {
                 statements.push(statement.trim());
             }
@@ -402,15 +404,23 @@ fn shell_commands_preserve_names_and_sdk_block_ids() {
         assert_eq!(statements, expected, "{input}");
         assert_eq!(rest.trim(), trailing, "{input}");
     }
-    assert!(matches!(shell::statement("SELECT 1"), Ok(None)));
-    assert_matches!(
-        shell::statement("SELECT 'unfinished"),
-        Err(TokenizerError { message: _, location: _ })
-    );
-    assert_matches!(
-        shell::statement("/* unfinished"),
-        Err(TokenizerError { message: _, location: _ })
-    );
+    assert!(matches!(shell::statement("SELECT 1"), shell::Statement::Incomplete(None)));
+    for incomplete in
+        ["SELECT 'unfinished", "/* unfinished", "SELECT \"unfinished", "SELECT $$unfinished"]
+    {
+        assert_matches!(
+            shell::statement(incomplete),
+            shell::Statement::Incomplete(Some(TokenizerError { message: _, location: _ })),
+            "{incomplete}"
+        );
+    }
+    for malformed in ["SELECT ._a;", "SELECT ._a;\nSELECT 1;", "SELECT U&'\\zzzz';"] {
+        assert_matches!(
+            shell::statement(malformed),
+            shell::Statement::Malformed(TokenizerError { message: _, location: _ }),
+            "{malformed}"
+        );
+    }
 }
 
 #[test]
