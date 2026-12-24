@@ -23,6 +23,7 @@
 
 pub mod block;
 pub mod decode;
+pub mod digits;
 mod encode;
 pub mod error;
 pub mod extrinsic;

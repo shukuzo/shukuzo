@@ -6,6 +6,7 @@ use jsonrpsee::RpcModule;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Serialize};
+use shukuzo_core::digits;
 use sp_core::H256;
 use tokio::sync::watch;
 
@@ -97,11 +98,11 @@ impl Response {
             self.version.escape_debug(),
             logging::duration(self.uptime_ms),
             logging::duration(self.age_ms),
-            logging::grouped(self.best),
-            logging::grouped(self.finalized),
+            digits::grouped(self.best),
+            digits::grouped(self.finalized),
             logging::counted(u64::from(self.peers), "peer"),
-            logging::grouped(self.drained),
-            logging::grouped(self.applied),
+            digits::grouped(self.drained),
+            digits::grouped(self.applied),
             self.history(),
             self.progress(),
             self.activity(),
@@ -149,12 +150,12 @@ impl Response {
             write!(
                 lines,
                 "History   states #{} to #{}, ",
-                logging::grouped(from),
-                logging::grouped(to)
+                digits::grouped(from),
+                digits::grouped(to)
             )
             .expect("a String accepts every write");
             match gap {
-                Some(gap) => writeln!(lines, "gap from #{}", logging::grouped(gap)),
+                Some(gap) => writeln!(lines, "gap from #{}", digits::grouped(gap)),
                 None => writeln!(lines, "complete"),
             }
             .expect("a String accepts every write");
@@ -168,7 +169,7 @@ impl Response {
             Some(Executing { block, elapsed_ms }) => {
                 format!(
                     "Active    executing #{} ({})\n",
-                    logging::grouped(block),
+                    digits::grouped(block),
                     logging::duration(elapsed_ms)
                 )
             }
@@ -190,7 +191,7 @@ impl Response {
         if let Some(warp) = &self.warp {
             write!(progress, "  {}", warp.step.as_str()).expect("a String accepts every write");
             if let Some(target) = warp.target {
-                write!(progress, " #{}", logging::grouped(target))
+                write!(progress, " #{}", digits::grouped(target))
                     .expect("a String accepts every write");
             }
             if let Some(received) = warp.bytes {
@@ -202,7 +203,7 @@ impl Response {
             write!(
                 progress,
                 "  target #{}  {} remaining",
-                logging::grouped(target),
+                digits::grouped(target),
                 logging::counted(u64::from(target.saturating_sub(self.best)), "block")
             )
             .expect("a String accepts every write");

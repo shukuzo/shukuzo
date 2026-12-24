@@ -6086,7 +6086,7 @@ pub(crate) mod tests {
             let store = chain.open(directory.path(), None);
             let mut header = chain.headers[0].clone();
             header.digest.push(sp_runtime::DigestItem::PreRuntime(
-                crate::finality::record::BABE_ENGINE,
+                sp_consensus_babe::BABE_ENGINE_ID,
                 Vec::new(),
             ));
             let writes = store.produced(&header, || store.state());
@@ -6117,7 +6117,7 @@ pub(crate) mod tests {
             let store = chain.open(directory.path(), None);
             let mut header = chain.headers[0].clone();
             header.digest.push(sp_runtime::DigestItem::PreRuntime(
-                crate::finality::record::BABE_ENGINE,
+                sp_consensus_babe::BABE_ENGINE_ID,
                 Vec::new(),
             ));
             store.produced(&header, || store.state())

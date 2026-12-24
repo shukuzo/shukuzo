@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +45,40 @@ pub fn scratch() -> Scratch {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn fifo(path: &Path) {
     nix::unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).expect("make FIFO");
+}
+
+/// The relative names of every directory and file of a tree, with the contents of each file.
+pub struct Image(BTreeMap<PathBuf, Option<Vec<u8>>>);
+
+impl Image {
+    pub fn of(root: &Path) -> Self {
+        let mut image = BTreeMap::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory).expect("read imaged directory") {
+                let path = entry.expect("imaged entry").path();
+                let relative = path.strip_prefix(root).expect("entry of the tree").to_path_buf();
+                let contents = if path.is_dir() {
+                    directories.push(path);
+                    None
+                } else {
+                    Some(fs::read(path).expect("read imaged file"))
+                };
+                let _ = image.insert(relative, contents);
+            }
+        }
+        Self(image)
+    }
+
+    /// The tree at `root` has the same names and contents.
+    #[track_caller]
+    pub fn assert_unchanged(&self, root: &Path) {
+        let Self(after) = Self::of(root);
+        assert_eq!(after.keys().collect::<Vec<_>>(), self.0.keys().collect::<Vec<_>>());
+        for (path, contents) in &self.0 {
+            assert!(&after[path] == contents, "{}", path.display());
+        }
+    }
 }
 
 /// Copies the directory tree `from` to the new directory `to`, as a test's image of a small store

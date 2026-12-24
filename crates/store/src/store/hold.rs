@@ -22,9 +22,9 @@ impl fmt::Display for BelowCommitted {
         write!(
             f,
             "#{} branches at #{} below committed #{}; if the network finalized that chain, sync into a new base path",
-            crate::store::unsupported::grouped(self.block),
-            crate::store::unsupported::grouped(self.branch),
-            crate::store::unsupported::grouped(self.committed)
+            shukuzo_core::digits::grouped(self.block),
+            shukuzo_core::digits::grouped(self.branch),
+            shukuzo_core::digits::grouped(self.committed)
         )
     }
 }

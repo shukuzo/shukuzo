@@ -1,3 +1,4 @@
+use shukuzo_core::digits;
 use shukuzo_workers::budget::{MemoryPlan, Term};
 
 use crate::cli::logging;
@@ -8,7 +9,7 @@ pub(crate) fn peers(count: usize) -> String {
 
 pub(crate) fn rate(blocks: f64) -> String {
     if blocks >= logging::WHOLE_FROM {
-        logging::grouped(format_args!("{blocks:.0}"))
+        digits::grouped(format_args!("{blocks:.0}"))
     } else {
         format!("{blocks:.2}")
     }

@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::io::IsTerminal as _;
 
 use chrono::{DateTime, Utc};
+use shukuzo_core::digits;
 use tracing::Level;
 use tracing_log::{AsLog as _, NormalizeEvent as _};
 use tracing_subscriber::filter::ParseError;
@@ -234,28 +235,11 @@ const WHOLE_FROM: f64 = 100.0;
 /// A duration below this many milliseconds is shown in milliseconds.
 const MILLISECONDS_BELOW: u64 = 100;
 
-/// `number` with thousands separators, its sign kept.
-pub(crate) fn grouped<Number: fmt::Display>(number: Number) -> String {
-    let text = format!("{number}");
-    let (sign, digits) = match text.strip_prefix('-') {
-        Some(digits) => ("-", digits),
-        None => ("", text.as_str()),
-    };
-    let mut grouped = String::from(sign);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
 /// `count` of `noun`, plural but for one.
 pub(crate) fn counted(count: u64, noun: &str) -> String {
     match count {
         1 => format!("1 {noun}"),
-        _ => format!("{} {noun}s", grouped(count)),
+        _ => format!("{} {noun}s", digits::grouped(count)),
     }
 }
 

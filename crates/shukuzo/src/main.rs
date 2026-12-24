@@ -2457,39 +2457,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    type DataImage = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
-
-    #[cfg(target_os = "linux")]
-    fn data_image(root: &std::path::Path) -> DataImage {
-        let mut image = std::collections::BTreeMap::new();
-        let mut directories = vec![root.to_path_buf()];
-        while let Some(directory) = directories.pop() {
-            for entry in fs::read_dir(directory).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                let relative = path.strip_prefix(root).unwrap().to_path_buf();
-                if entry.file_type().unwrap().is_dir() {
-                    directories.push(path);
-                    let _ = image.insert(relative, None);
-                } else {
-                    let _ = image.insert(relative, Some(fs::read(path).unwrap()));
-                }
-            }
-        }
-        image
-    }
-
-    #[cfg(target_os = "linux")]
-    #[track_caller]
-    fn assert_image(root: &std::path::Path, before: &DataImage) {
-        let after = data_image(root);
-        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
-        for (path, bytes) in before {
-            assert!(&after[path] == bytes, "{}", path.display());
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     fn startup_service(
         chain: &std::path::Path,
         base: &std::path::Path,
@@ -2561,7 +2528,7 @@ mod tests {
         let _ = write.open_table(version).unwrap().insert((), 255).unwrap();
         write.commit().unwrap();
         drop(db);
-        let before = data_image(&data);
+        let before = shukuzo_test_utils::directory::Image::of(&data);
         for key in [external_key, path.join("node-key")] {
             let (run, config) = startup_service(&chain_path, directory.path(), &key);
             assert!(!key.exists());
@@ -2582,7 +2549,7 @@ mod tests {
                 "{diagnostic}"
             );
             assert!(opened.is_none() && tasks.is_none());
-            assert_image(&data, &before);
+            before.assert_unchanged(&data);
             assert!(!key.exists());
         }
     }
@@ -2611,7 +2578,7 @@ mod tests {
                 let data = config.data_path.clone();
                 let path = create_test_store(&config, &run, &document);
                 change_consensus_tag(&path, version_key, record_key, tag);
-                let before = data_image(&data);
+                let before = shukuzo_test_utils::directory::Image::of(&data);
                 let expected = match tag {
                     None => format!(
                         "{artifact} records no readable version, expected 3; keep it and sync into a new base path"
@@ -2634,7 +2601,7 @@ mod tests {
                 assert_eq!(shukuzo_core::error::report(&serve_error), expected);
                 assert!(opened.is_none() && tasks.is_none());
                 assert!(!key.exists());
-                assert_image(&data, &before);
+                before.assert_unchanged(&data);
             }
         }
     }

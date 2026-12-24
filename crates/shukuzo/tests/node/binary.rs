@@ -1348,27 +1348,6 @@ fn windowed(base: &Path, document: &[u8]) -> Arc<shukuzo_store::Store> {
     )
 }
 
-/// Relative names of every directory and file, with the contents of each file.
-fn data_image(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut image = BTreeMap::new();
-    let mut directories = vec![root.to_path_buf()];
-    while let Some(directory) = directories.pop() {
-        for entry in fs::read_dir(directory).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let relative = path.strip_prefix(root).unwrap().to_path_buf();
-            let contents = if entry.file_type().unwrap().is_dir() {
-                directories.push(path);
-                None
-            } else {
-                Some(fs::read(path).unwrap())
-            };
-            let _ = image.insert(relative, contents);
-        }
-    }
-    image
-}
-
 #[test]
 fn check_store_refuses_a_dirty_foreign_request_ledger_without_writing() {
     for check in [false, true] {
@@ -1406,7 +1385,7 @@ fn check_store_refuses_a_dirty_foreign_request_ledger_without_writing() {
             Err(redb::DatabaseError::RepairAborted)
         ));
 
-        let before = data_image(&base);
+        let before = shukuzo_test_utils::directory::Image::of(&base);
         let key = path.join("configured-key");
         let expected = format!(
             "{name} version {newer} is not version {opened}, the one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
@@ -1442,11 +1421,7 @@ fn check_store_refuses_a_dirty_foreign_request_ledger_without_writing() {
         };
         assert_eq!(path, database);
         assert_eq!(cause.to_string(), expected);
-        let after = data_image(&base);
-        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
-        for (path, bytes) in &before {
-            assert!(&after[path] == bytes, "{}", path.display());
-        }
+        before.assert_unchanged(&base);
         assert!(!path.parent().unwrap().join("executor").exists());
         assert!(!key.exists());
     }

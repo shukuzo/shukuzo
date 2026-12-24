@@ -275,9 +275,6 @@ pub fn grandpa(set_id: u64, authorities: AuthorityList, history: Vec<(u64, u32)>
     .stored()
 }
 
-/// BABE's pre-runtime digest engine, `sp_consensus_babe::BABE_ENGINE_ID`.
-pub(crate) const BABE_ENGINE: [u8; 4] = *b"BABE";
-
 /// The key of BABE's weight of the chain ending at `hash` (`babe/src/aux_schema.rs:39-41`).
 pub fn babe_block_weight_key(hash: &H256) -> Vec<u8> {
     (b"block_weight", hash).encode()

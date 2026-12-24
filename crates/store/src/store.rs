@@ -5072,7 +5072,7 @@ impl Store {
         state: State,
     ) -> Result<Writes, StoreError> {
         let babe = header.digest.logs().iter().any(|item| {
-            matches!(item, sp_runtime::DigestItem::PreRuntime(engine, _) if *engine == finality::record::BABE_ENGINE)
+            matches!(item, sp_runtime::DigestItem::PreRuntime(engine, _) if *engine == sp_consensus_babe::BABE_ENGINE_ID)
         });
         if !babe {
             return Ok(Vec::new());

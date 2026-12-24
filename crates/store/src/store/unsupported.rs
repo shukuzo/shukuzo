@@ -37,7 +37,7 @@ pub(crate) fn refusal(number: u32, error: StoreError) -> StoreError {
 
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "block #{} runs ", grouped(self.block))?;
+        write!(f, "block #{} runs ", shukuzo_core::digits::grouped(self.block))?;
         lacking(f, &self.code)
     }
 }
@@ -51,19 +51,6 @@ pub(crate) fn lacking(formatter: &mut fmt::Formatter<'_>, code: &Unpreparable) -
         "code that needs host {functions} {}, which this Shukuzo lacks; a newer Shukuzo runs it",
         imports.join(", ")
     )
-}
-
-/// `number` with a comma between each group of three digits.
-pub(crate) fn grouped(number: u32) -> String {
-    let digits = format!("{number}");
-    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
 }
 
 #[expect(

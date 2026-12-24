@@ -1132,7 +1132,7 @@ impl StoreError {
             Self::MissingHardFork { block } => write!(
                 output,
                 "#{} forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it",
-                crate::store::unsupported::grouped(*block)
+                shukuzo_core::digits::grouped(*block)
             ),
             Self::MissingHead => output.write_str("store holds no head"),
             Self::MissingDuration { block, hash, conflict } => {
