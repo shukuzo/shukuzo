@@ -17,7 +17,6 @@ struct Projection {
     context: Arc<TaskContext>,
     scan: Scan,
     counters: Counters,
-    output: Charge,
     batch_size: NonZeroUsize,
     next_input: usize,
     postings: Option<crate::lookup::Prepared>,
@@ -49,7 +48,6 @@ impl Projection {
         decode::Decoding {
             scan: &self.scan,
             active: &mut self.active,
-            decoded: self.output.split(0),
             batch_size: bound,
             errors: self.errors.as_mut(),
             point_block: None,
@@ -110,7 +108,7 @@ impl Projection {
                 history::Declared::Bodies { source: body, calls: _ } => Some(body),
                 history::Declared::Storage(_) => None,
             };
-            aligned.require(&source.client, block, body, &mut self.output)?;
+            aligned.require(&source.client, block, body, &mut Charge::default())?;
         }
         if !matches!(
             input.read,
@@ -125,7 +123,7 @@ impl Projection {
             self.postings = Some(postings.prepare(blocks.clone(), self.scan.reverse));
         }
         if let Some(runs) = input.calls()
-            && let Some(passed) = runs.skip(block, &mut self.output)?
+            && let Some(passed) = runs.skip(block, &mut Charge::default())?
         {
             let prepared = self.postings.as_mut().expect("typed calls seek their name");
             prepared.skip(passed, Entry::Extrinsics)?;
@@ -246,8 +244,7 @@ impl Projection {
             let count = rows.count(bound)?;
             return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
         }
-        let mut raw = decoding.decoded.split(0);
-        let Some(batch) = rows.bodies(step(input, scan, bound), &mut raw)? else { return Ok(None) };
+        let Some(batch) = rows.bodies(step(input, scan, bound))? else { return Ok(None) };
         decode::bodies(&batch, typed, &mut decoding).map(Some)
     }
 
@@ -307,7 +304,6 @@ pub(crate) fn batches(
     scan: Scan,
     counters: Counters,
 ) -> impl Iterator<Item = Result<RecordBatch>> + Send {
-    let mut output = Charge::default();
     let batch_size = crate::table::batch_size(&context);
     let source = &scan.source;
     let uses_errors = source
@@ -318,7 +314,7 @@ pub(crate) fn batches(
         Some(crate::errors::Errors::new(
             &source.client,
             crate::errors::ResolutionPoint::Execution,
-            output.split(0),
+            Charge::default(),
         ))
     } else {
         None
@@ -327,7 +323,6 @@ pub(crate) fn batches(
         context,
         scan,
         counters,
-        output,
         batch_size,
         next_input: 0,
         postings: None,

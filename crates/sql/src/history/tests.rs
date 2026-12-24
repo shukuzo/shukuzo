@@ -1978,7 +1978,6 @@ fn recipe(
     let mut decoding = history::decode::Decoding {
         scan,
         active,
-        decoded: shukuzo_core::memory::Charge::default(),
         batch_size: core::num::NonZeroUsize::MIN,
         errors: None,
         point_block: None,

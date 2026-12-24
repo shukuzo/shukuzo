@@ -26,7 +26,7 @@ use crate::session::control::StatementControl;
 use crate::{error, lookup};
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
-pub(crate) const READ_COUNTERS: usize = 4;
+const READ_COUNTERS: usize = 4;
 
 pub(crate) enum Source {
     Owned(Box<PointRows>),
@@ -46,20 +46,26 @@ pub(crate) struct Counters {
 
 pub(crate) type Reads = Vec<cursor::FileReads>;
 
-pub(crate) fn exhausted(message: &str) -> DataFusionError {
+fn exhausted(message: &str) -> DataFusionError {
     DataFusionError::ResourcesExhausted(String::from(message))
 }
 
-pub(crate) fn add_reads(
-    counters: &[Count; READ_COUNTERS],
-    totals: &[u64; READ_COUNTERS],
-) -> Result<()> {
-    // reason: the counters and the totals hold four values each.
-    for (counter, total) in counters.iter().zip(totals) {
-        let Ok(total) = usize::try_from(*total) else { return Err(exhausted("read counter")) };
-        counter.add(total);
+impl Counters {
+    fn count(&self, reads: Reads, control: Option<&StatementControl>) -> Result<()> {
+        for cursor::FileReads { file: _, bytes, payloads, metadata, cached } in reads {
+            if let Some(control) = control {
+                control.add_bytes_fetched(bytes);
+            }
+            // reason: the counters and the totals hold four values each.
+            for (counter, total) in self.reads.iter().zip([bytes, payloads, metadata, cached]) {
+                let Ok(total) = usize::try_from(total) else {
+                    return Err(exhausted("read counter"));
+                };
+                counter.add(total);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(crate) struct FileRows {
@@ -134,13 +140,7 @@ impl FileRows {
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
-        for cursor::FileReads { file: _, bytes, payloads, metadata, cached } in reads {
-            if let Some(control) = &self.delivery.control {
-                control.add_bytes_fetched(bytes);
-            }
-            add_reads(&self.delivery.counters.reads, &[bytes, payloads, metadata, cached])?;
-        }
-        Ok(())
+        self.delivery.counters.count(reads, self.delivery.control.as_deref())
     }
 }
 
@@ -234,13 +234,9 @@ impl IndexedRows {
         Ok(Some(count))
     }
 
-    /// The raw bodies of the next extrinsics, bounded by `bound` rows and `BATCH_BYTES`, held in
-    /// `charge`; none once all are read.
-    pub(crate) fn bodies(
-        &mut self,
-        bound: NonZeroUsize,
-        charge: &mut Charge,
-    ) -> Result<Option<RecordBatch>> {
+    /// The raw bodies of the next extrinsics, bounded by `bound` rows and `BATCH_BYTES`; none once
+    /// all are read.
+    pub(crate) fn bodies(&mut self, bound: NonZeroUsize) -> Result<Option<RecordBatch>> {
         let direction = self.cursor.direction();
         // Bound: consumes one block's postings per pass until the row limit is reached.
         while self.posted.len() < bound.get()
@@ -263,11 +259,9 @@ impl IndexedRows {
         };
         let (lengths, values, read) = self
             .client
-            .extrinsics(bodies.id, self.posted.iter().copied().collect(), charge)
+            .extrinsics(bodies.id, self.posted.iter().copied().collect(), &mut Charge::default())
             .map_err(|error| error.into_error().context("indexed body"))?;
         let rows = lengths.len();
-        // The batch adds a block, a position, an offset and a deletion bit to each extrinsic.
-        charge.grow(rows * 3 * size_of::<u32>() + rows.div_ceil(8)).map_err(lookup::memory)?;
         let sizes = lengths.iter().flatten();
         let offsets = OffsetBuffer::from_lengths(
             sizes.map(|size| usize::try_from(*size).expect("a reply fits memory")),
@@ -326,7 +320,6 @@ pub(crate) struct PointRows {
     /// The prefix whose rows are being read.
     prefix: Option<Capture>,
     batch_size: NonZeroUsize,
-    charge: Charge,
     blocks: Option<RangeInclusive<u32>>,
     first_write: Option<u32>,
     counters: Counters,
@@ -338,14 +331,6 @@ impl PointRows {
         // Bound: each pass consumes one point-row batch from the finite iterator until it ends.
         loop {
             let Some((mut rows, reads)) = self.read()? else { return Ok(None) };
-            let mut bytes = rows.capacity() * size_of::<Row>();
-            for row in &rows {
-                bytes += row.capacity();
-            }
-            self.charge
-                .resize(bytes)
-                .map_err(StoreError::from)
-                .map_err(error::external("point"))?;
             self.count_reads(reads)?;
             self.counters.rows.add(rows.len());
             // Authenticated winners keep tombstones until all older versions lose.
@@ -409,22 +394,19 @@ impl PointRows {
                 history::point_keys(&pairs),
                 self.provenance,
                 "storage",
-                &mut self.charge,
+                &mut Charge::default(),
             )?;
             return Ok(Some((rows.into_iter().flatten().collect(), reads)));
         }
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
-        for read in reads {
-            let cursor::FileReads { file: _, bytes, payloads, metadata, cached } = read;
-            if let Some(control) = &self.control {
+        if let Some(control) = &self.control {
+            for read in &reads {
                 control.record_point_file(&read.file);
-                control.add_bytes_fetched(bytes);
             }
-            add_reads(&self.counters.reads, &[bytes, payloads, metadata, cached])?;
         }
-        Ok(())
+        self.counters.count(reads, self.control.as_deref())
     }
 }
 
@@ -498,7 +480,6 @@ pub(crate) fn rows(
                 targets: targets.into_iter().peekable(),
                 prefix: None,
                 batch_size: reading.batch_size.min(decoded),
-                charge: Charge::default(),
                 blocks: if reported { Some(blocks.clone()) } else { None },
                 first_write,
                 counters: reading.counters,
@@ -589,52 +570,37 @@ pub(crate) fn indexed_rows(
     })))
 }
 
-/// Streams stored writes and removals of one key across D1 sub-spans in `Forward` or `Reverse`
-/// order, counting bytes and distinct blocks once into `StatementControl`.
+/// Streams stored writes and removals of `entry`'s own key across D1 sub-spans in `Forward` or
+/// `Reverse` order, counting bytes and distinct blocks once into `StatementControl`.
 pub(crate) struct KeyWrites {
     captured: Capture,
     entry: Entry,
-    key: Vec<u8>,
     direction: Direction,
     spans: Vec<RangeInclusive<u32>>,
     cursor: Option<Capture>,
     control: Option<Arc<StatementControl>>,
 }
 
-/// Target key, entry, block range and direction for a `KeyWrites` scan.
-pub(crate) struct KeyWriteSpec<'spec> {
-    pub entry: Entry,
-    pub key: &'spec [u8],
-    pub blocks: &'spec RangeInclusive<u32>,
-    pub direction: Direction,
-}
-
-/// Opens a bounded D1 write stream for `spec.key` under `spec.entry` across `spec.blocks`.
+/// Opens a bounded D1 write stream for the key of `entry` across `blocks`.
 pub(crate) fn key_writes(
     captured: Capture,
-    spec: KeyWriteSpec<'_>,
+    entry: Entry,
+    blocks: RangeInclusive<u32>,
+    direction: Direction,
     control: Option<Arc<StatementControl>>,
 ) -> Result<KeyWrites> {
-    let client = &captured.client;
-    let mut spans = if spec.blocks.is_empty() {
+    let mut spans = if blocks.is_empty() {
         Vec::new()
     } else {
-        client
-            .key_write_ranges(spec.entry.clone(), Vec::from(spec.key), spec.blocks.clone())
+        captured
+            .client
+            .key_write_ranges(entry.clone(), Vec::from(history::entry_prefix(&entry)), blocks)
             .map_err(|error| error.into_error().context("events"))?
     };
-    if spec.direction == Direction::Forward {
+    if direction == Direction::Forward {
         spans.reverse();
     }
-    Ok(KeyWrites {
-        captured,
-        entry: spec.entry,
-        key: Vec::from(spec.key),
-        direction: spec.direction,
-        spans,
-        cursor: None,
-        control,
-    })
+    Ok(KeyWrites { captured, entry, direction, spans, cursor: None, control })
 }
 
 /// One stored write of a key: its block and optional raw bytes (`None` for a deletion).
@@ -646,11 +612,8 @@ pub(crate) struct KeyWrite {
 impl KeyWrites {
     /// Returns the next bounded delivery of writes of this key, or `None` when every D1 sub-span
     /// has ended.
-    pub(crate) fn next_batch(
-        &mut self,
-        bound: NonZeroUsize,
-        admit: &mut Charge,
-    ) -> Result<Option<Vec<KeyWrite>>> {
+    pub(crate) fn next_batch(&mut self, bound: NonZeroUsize) -> Result<Option<Vec<KeyWrite>>> {
+        let key = history::entry_prefix(&self.entry);
         // Bound: each pass advances the open cursor or pops one finite D1 span until output or EOF.
         loop {
             if self.cursor.is_none() {
@@ -659,7 +622,7 @@ impl KeyWrites {
                     Storage::Changes(self.entry.clone()),
                     span,
                     self.direction,
-                    Some(self.key.clone()),
+                    Some(Vec::from(key)),
                     "events",
                 )?;
                 self.cursor = Some(cursor);
@@ -676,15 +639,10 @@ impl KeyWrites {
             }
             let mut batch = Vec::new();
             for row in rows.0 {
-                if row.key != self.key {
+                if row.key != key {
                     continue;
                 }
                 let bytes = row.value.map(|(_, bytes)| bytes);
-                let mut held = size_of::<KeyWrite>();
-                if let Some(value) = &bytes {
-                    held += value.capacity();
-                }
-                admit.grow(held).map_err(StoreError::from).map_err(error::external("events"))?;
                 batch.push(KeyWrite { block: row.block, bytes });
             }
             if let Some(control) = &self.control {

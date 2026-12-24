@@ -49,7 +49,7 @@ mod keys;
 mod native;
 mod projection;
 
-pub(crate) use native::{KeyWrite, KeyWriteSpec, KeyWrites, key_writes};
+pub(crate) use native::{KeyWrite, KeyWrites, key_writes};
 pub(crate) use projection::ValuePaths;
 
 pub(crate) fn changes(
@@ -151,13 +151,12 @@ fn change_boundaries(
 pub(crate) fn as_of_blocks<'reply, Blocks: Iterator<Item = u32>>(
     client: &Client,
     entry: &Entry,
-    key: &[u8],
     blocks: Blocks,
     provenance: shukuzo_store::availability::Provenance,
     reply: &'reply mut ReplyBuffer,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::RowRef<'reply>>>> {
-    let key = bytes::Bytes::copy_from_slice(key);
+    let key = bytes::Bytes::copy_from_slice(entry_prefix(entry));
     let pairs = blocks.map(|block| (Some(key.clone()), block)).collect();
     let (rows, reads) =
         client.borrow_pairs(entry, pairs, provenance, reply).map_err(error::remote("point"))?;
@@ -736,11 +735,8 @@ impl HistoryTable {
         self.inputs.iter().all(|input| {
             matches!(
                 input.read,
-                Read::Range {
-                    kind: file::Storage::Changes(Entry::Extrinsics)
-                        | file::Storage::Snapshot(Entry::Extrinsics),
-                    blocks: _,
-                } | Read::Indexed { postings: _, blocks: _ }
+                Read::Range { kind: file::Storage::Changes(Entry::Extrinsics), blocks: _ }
+                    | Read::Indexed { postings: _, blocks: _ }
             )
         })
     }

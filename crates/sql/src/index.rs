@@ -114,14 +114,12 @@ impl Relation {
         let control = context.session_config().get_extension::<StatementControl>();
         crate::table::stream(Arc::clone(&schema), context, move || {
             let prepared = request.prepare(blocks, direction);
-            let admit = Charge::default();
             Ok(KeyBatches {
                 prepared,
                 cursor: None,
                 control,
                 schema,
                 predicate,
-                admit,
                 batch_rows,
                 remaining: fetch.unwrap_or(usize::MAX),
             })
@@ -135,7 +133,6 @@ struct KeyBatches {
     control: Option<Arc<StatementControl>>,
     schema: SchemaRef,
     predicate: Option<Arc<Predicate>>,
-    admit: Charge,
     batch_rows: NonZeroUsize,
     remaining: usize,
 }
@@ -149,20 +146,19 @@ impl KeyBatches {
                 self.cursor = self.prepared.keys(self.control.clone())?;
             }
             let Some(cursor) = self.cursor.as_mut() else { return Ok(None) };
-            let mut scratch = self.admit.split(0);
+            let mut charge = Charge::default();
             let limit = crate::history::row_limit(self.batch_rows.min(remaining));
-            let mut rows = cursor.rows(limit, &mut scratch)?;
+            let mut rows = cursor.rows(limit, &mut charge)?;
             if rows.is_empty() {
                 self.cursor = None;
                 continue;
             }
             if let Some(predicate) = &self.predicate {
-                let mut window = scratch.split(0);
-                let batch = batch(cursor, &rows, &predicate.schema, &mut window)?;
-                predicate.retain(&batch, &mut rows, &mut window)?;
+                let batch = batch(cursor, &rows, &predicate.schema, &mut charge)?;
+                predicate.retain(&batch, &mut rows, &mut charge)?;
             }
             self.remaining -= rows.len();
-            return batch(cursor, &rows, &self.schema, &mut scratch).map(Some);
+            return batch(cursor, &rows, &self.schema, &mut charge).map(Some);
         }
     }
 }
@@ -171,13 +167,7 @@ impl Iterator for KeyBatches {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.advance() {
-            Ok(batch) => batch.map(Ok),
-            Err(error) => {
-                self.remaining = 0;
-                Some(Err(error))
-            }
-        }
+        self.advance().transpose()
     }
 }
 
@@ -185,7 +175,7 @@ fn batch(
     cursor: &mut lookup::PostingCursor,
     rows: &[(shukuzo_store::file::Row, bool)],
     schema: &SchemaRef,
-    admit: &mut Charge,
+    charge: &mut Charge,
 ) -> Result<RecordBatch> {
     let mut blocks = UInt32Builder::new();
     let mut pallets = StringBuilder::with_capacity(0, 0);
@@ -199,9 +189,6 @@ fn batch(
     let named = pallet_column || name_column;
     let present_column = schema.index_of("present").is_ok();
     let block_column = schema.index_of("block").is_ok();
-    admit
-        .grow(4 * (rows.len() + 1) * schema.fields().len() * size_of::<i32>())
-        .map_err(lookup::memory)?;
     for (row, _) in rows {
         if block_column {
             blocks.append_value(row.block);
@@ -225,10 +212,9 @@ fn batch(
         };
         if key_column {
             joined.clear();
-            admit.reserve(&mut joined, key.bytes().len() + suffix.len()).map_err(lookup::memory)?;
             joined.extend_from_slice(key.bytes());
             joined.extend_from_slice(suffix);
-            bytes::append(&mut keys, &joined, admit)
+            bytes::append(&mut keys, &joined, charge)
                 .map_err(crate::error::external("index key"))?;
         }
         if named {
@@ -240,11 +226,11 @@ fn batch(
                 )));
             };
             if pallet_column {
-                bytes::append(&mut pallets, pallet, admit)
+                bytes::append(&mut pallets, pallet, charge)
                     .map_err(crate::error::external("index key name"))?;
             }
             if name_column {
-                bytes::append(&mut names, name, admit)
+                bytes::append(&mut names, name, charge)
                     .map_err(crate::error::external("index key name"))?;
             }
         }

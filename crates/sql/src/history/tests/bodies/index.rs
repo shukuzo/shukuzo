@@ -627,12 +627,9 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
 
     let statement = tests::statement(&session);
     let reader = crate::events::Reader::open(&statement, 4093..=4095, &"events").unwrap();
-    let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
-    let mut charge = budget.charge(0).unwrap();
     for (block, records) in (4093..).zip(&values) {
         let mut walk = Vec::new();
-        records_with(&reader, block, None, &mut charge, |records, _| records.walk(read(&mut walk)))
-            .unwrap();
+        records_with(&reader, block, None, read(&mut walk)).unwrap();
         assert_eq!(walk.len(), records.len());
         let witness = |index: u32| {
             let walked = &walk[usize::try_from(index).unwrap()];
@@ -643,10 +640,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
         for witnesses in [vec![witness(0)], vec![witness(last / 2)], vec![witness(last)], all] {
             let watch = crate::probe::tests::Watch::new(records.encode());
             let mut at = Vec::new();
-            records_with(&reader, block, Some(&witnesses), &mut charge, |records, _| {
-                records.walk(read(&mut at))
-            })
-            .unwrap();
+            records_with(&reader, block, Some(&witnesses), read(&mut at)).unwrap();
             let wanted: Vec<_> = witnesses
                 .iter()
                 .map(|witness| walk[usize::try_from(witness.index).unwrap()].clone())
@@ -657,17 +651,12 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
         let past = Posting { index: last + 1, ..middle };
         let other = Posting { tags: [middle.tags[0], middle.tags[1] ^ 1], ..middle };
         for witness in [past, other] {
-            let refused =
-                records_with(&reader, block, Some(&[witness]), &mut charge, |records, _| {
-                    records.walk(|_| Ok(()))
-                });
+            let refused = records_with(&reader, block, Some(&[witness]), |_| Ok(()));
             damaged(refused, &format!("event {} at block {block}", witness.index));
         }
     }
     let witness = posting(4095, 0, [9, 4]);
-    let refused = records_with(&reader, 4095, Some(&[witness]), &mut charge, |records, _| {
-        records.walk(|_| Ok(()))
-    });
+    let refused = records_with(&reader, 4095, Some(&[witness]), |_| Ok(()));
     damaged(refused, "event 0 at block 4095");
 }
 
@@ -697,10 +686,8 @@ async fn a_posted_event_needs_a_stored_value() {
         let session = tests::session(&store).await;
         let statement = tests::statement(&session);
         let reader = crate::events::Reader::open(&statement, 4093..=4095, &"events").unwrap();
-        let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
-        records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(read(&mut walk)))
-            .unwrap();
+        records_with(&reader, 4094, None, read(&mut walk)).unwrap();
         let witness = posting(4094, 0, [walk[0].2[0], walk[0].2[1]]);
         let decoded = crate::probe::tests::Watch::new(stored.clone());
         for block in [4093, 4095] {
@@ -709,8 +696,7 @@ async fn a_posted_event_needs_a_stored_value() {
                 &reader,
                 block,
                 Some(&[Posting { block, ..witness }]),
-                &mut charge,
-                |records, _| records.walk(read(&mut delivered)),
+                read(&mut delivered),
             );
             damaged(refused, &format!("event 0 at block {block}"));
             assert!(delivered.is_empty(), "{default:?} at {block}");
@@ -743,18 +729,11 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
     let session = tests::session(&store).await;
     let statement = tests::statement(&session);
     let reader = crate::events::Reader::open(&statement, 4093..=4094, &"events").unwrap();
-    let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
-    records_with(&reader, 4093, None, &mut charge, |records, _| records.walk(read(&mut walk)))
-        .unwrap();
+    records_with(&reader, 4093, None, read(&mut walk)).unwrap();
     let witness = posting(4094, 0, [walk[0].2[0], walk[0].2[1]]);
-    let walked =
-        records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(|_| Ok(())))
-            .unwrap_err();
-    let posted = records_with(&reader, 4094, Some(&[witness]), &mut charge, |records, _| {
-        records.walk(|_| Ok(()))
-    })
-    .unwrap_err();
+    let walked = records_with(&reader, 4094, None, |_| Ok(())).unwrap_err();
+    let posted = records_with(&reader, 4094, Some(&[witness]), |_| Ok(())).unwrap_err();
     let report = shukuzo_core::error::report(&walked);
     assert!(report.contains("block 4094"), "{report}");
     assert_eq!(shukuzo_core::error::report(&posted), report);
@@ -768,29 +747,18 @@ fn posting(block: u32, index: u32, tags: [u8; 2]) -> Posting {
 type Read = (u32, Vec<u8>, Vec<u8>);
 
 fn records_with<
-    R,
-    F: FnOnce(
-        crate::events::Records<'_>,
-        &mut shukuzo_core::memory::Charge,
-    ) -> datafusion::common::Result<R>,
+    F: for<'record> FnMut(crate::events::Record<'record>) -> datafusion::common::Result<()>,
 >(
     reader: &crate::events::Reader,
     block: u32,
     witnesses: Option<&[Posting]>,
-    charge: &mut shukuzo_core::memory::Charge,
-    body: F,
-) -> datafusion::common::Result<R> {
+    each: F,
+) -> datafusion::common::Result<()> {
     let run = reader.enter(block, crate::error::declared::Rule::Events)?;
-    let Entry::Main(prefix) = run.source() else {
-        return Err(crate::error::external("events")(shukuzo_store::StoreError::MissingHistory {
-            block,
-        }));
-    };
-    let mut reply = crate::boundary::ReplyBuffer::new(charge.split(0));
+    let mut reply = crate::boundary::ReplyBuffer::new(Default::default());
     let mut rows = crate::history::as_of_blocks(
         reader.client(),
         &run.source(),
-        prefix.bytes(),
         core::iter::once(block),
         shukuzo_store::availability::Provenance::Applied,
         &mut reply,
@@ -798,8 +766,8 @@ fn records_with<
     )
     .map_err(|failure| failure.context(format!("events at block {block}")))?;
     let payload = rows.pop().flatten().map(|row| row.payload);
-    let scan = run.scan(reader, charge)?;
-    crate::events::records_from_row(&scan, block, payload, witnesses, charge, body)
+    let scan = run.scan(reader)?;
+    crate::events::records_from_row(&scan, block, payload, witnesses)?.walk(each)
 }
 
 /// Collects each event read into `records`.

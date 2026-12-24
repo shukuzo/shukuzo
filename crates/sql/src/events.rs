@@ -100,7 +100,6 @@ pub(crate) struct RecordScan {
     outer: Stored,
     selected: Selected,
     storage: Resolved,
-    allocation: Charge,
 }
 
 impl Reader {
@@ -109,14 +108,13 @@ impl Reader {
         blocks: RangeInclusive<u32>,
         written: &dyn fmt::Display,
     ) -> Result<Self> {
-        let mut allocation = Charge::default();
         let sources = storage::Rows::changes(
             &statement.client,
             Kind::Sources,
             "",
             "",
             &blocks,
-            &mut allocation,
+            &mut Charge::default(),
         )?;
         let written = format!("{written}");
         Ok(Self { client: Arc::clone(&statement.client), blocks, written, sources })
@@ -150,46 +148,17 @@ impl Reader {
     }
 }
 
-pub(crate) fn records_from_row<'input, R, F: FnOnce(Records<'input>, &mut Charge) -> Result<R>>(
+pub(crate) fn records_from_row<'input>(
     run: &'input RecordScan,
     block: u32,
     payload: Option<&'input [u8]>,
     witnesses: Option<&'input [Posting]>,
-    charge: &mut Charge,
-    body: F,
-) -> Result<R> {
+) -> Result<Records<'input>> {
     let stored = match payload {
         Some(payload) => shukuzo_store::file::storage(payload).map_err(at_block(block))?,
         None => None,
     };
-    let bytes = stored.map(|value| value.bytes);
-    open_records(run, block, bytes, witnesses, charge, body)
-}
-
-fn open_records<'input, R, F: FnOnce(Records<'input>, &mut Charge) -> Result<R>>(
-    run: &'input RecordScan,
-    block: u32,
-    bytes: Option<&'input [u8]>,
-    witnesses: Option<&'input [Posting]>,
-    charge: &mut Charge,
-    body: F,
-) -> Result<R> {
-    let source = charge.split(0);
-    let posted = witnesses.and_then(|list| list.first().map(|posting| posting.index));
-    let mut input = match (bytes, posted) {
-        (Some(value), _) => value,
-        (None, Some(index)) => return Err(mismatch(block, index)),
-        (None, None) => {
-            return body(
-                Records { run, block, count: 0, input: &[], witnesses: None, source },
-                charge,
-            );
-        }
-    };
-    crate::probe::count(crate::probe::Site::EventsPassed { value: &input }, 1);
-    let count =
-        Compact::<u32>::decode(&mut input).map_err(StoreError::from).map_err(at_block(block))?.0;
-    body(Records { run, block, count, input, witnesses, source }, charge)
+    Records::open(run, block, stored.map(|value| value.bytes), witnesses)
 }
 
 /// One block's validated event records borrowing the captured storage row.
@@ -199,7 +168,6 @@ pub(crate) struct Records<'input> {
     count: u32,
     input: &'input [u8],
     witnesses: Option<&'input [Posting]>,
-    source: Charge,
 }
 
 impl<'input> Records<'input> {
@@ -211,7 +179,7 @@ impl<'input> Records<'input> {
         let walked = self.run.scan.scan_members(
             &mut self.input,
             self.count,
-            &mut self.source,
+            &mut Charge::default(),
             |index, bytes, found| {
                 next = index + 1;
                 let posted = self.witnesses.and_then(|list| list.first());
@@ -247,6 +215,23 @@ impl<'input> Records<'input> {
             return Err(mismatch(self.block, witness.index));
         }
         Ok(())
+    }
+
+    fn open(
+        run: &'input RecordScan,
+        block: u32,
+        bytes: Option<&'input [u8]>,
+        witnesses: Option<&'input [Posting]>,
+    ) -> Result<Self> {
+        let posted = witnesses.and_then(|list| list.first().map(|posting| posting.index));
+        let mut input = match (bytes, posted) {
+            (Some(value), _) => value,
+            (None, Some(index)) => return Err(mismatch(block, index)),
+            (None, None) => return Ok(Self { run, block, count: 0, input: &[], witnesses: None }),
+        };
+        crate::probe::count(crate::probe::Site::EventsPassed { value: &input }, 1);
+        let count = event_count(block, &mut input)?;
+        Ok(Self { run, block, count, input, witnesses })
     }
 }
 
@@ -303,10 +288,9 @@ impl Run {
         Entry::Main(Key::Prefix(self.name.prefix))
     }
 
-    pub(crate) fn scan(&self, reader: &Reader, charge: &mut Charge) -> Result<RecordScan> {
-        let allocation = charge.split(0);
+    pub(crate) fn scan(&self, reader: &Reader) -> Result<RecordScan> {
         let storage = self.storage(reader.client())?;
-        RecordScan::try_new(storage, self.selected, allocation)
+        RecordScan::try_new(storage, self.selected)
             .map_err(|failure| run_error(*self.blocks.start(), *self.blocks.end(), failure))
     }
 
@@ -346,12 +330,7 @@ impl Run {
 }
 
 impl RecordScan {
-    fn try_new(
-        storage: Resolved,
-        selected: Selected,
-        mut allocation: Charge,
-    ) -> Result<Self, StoreError> {
-        allocation.grow(size_of::<Self>())?;
+    fn try_new(storage: Resolved, selected: Selected) -> Result<Self, StoreError> {
         let EventRecord { record, event, position: _ } = storage.event_record()?;
         let outer = storage.outer(OuterEnum::Event)?.clone();
         if !outer.has_pallets() {
@@ -362,10 +341,10 @@ impl RecordScan {
             &record,
             &Selection::new(field),
             Report::Event(event),
-            &mut allocation,
+            &mut Charge::default(),
         )
         .map_err(alignment_error)?;
-        Ok(Self { scan, outer, selected, storage, allocation })
+        Ok(Self { scan, outer, selected, storage })
     }
 }
 
@@ -406,7 +385,6 @@ pub(crate) fn fields(
     arm: Option<&calls::Arm>,
     charge: &mut Charge,
 ) -> Result<SchemaRef> {
-    let mut scratch = charge.split(0);
     let blocks = head..=head;
     let sources = client
         .timeline(Kind::Sources, String::new(), String::new(), blocks.clone())
@@ -425,7 +403,7 @@ pub(crate) fn fields(
     let Ok(EventRecord { record, event: _, position: direct }) = EventRecord::of(definition) else {
         return Ok(base_schema());
     };
-    let (selection, _owner) = Shape::bound("record", record.tree, &mut scratch)
+    let (selection, _owner) = Shape::bound("record", record.tree, charge)
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(error::external("events"))?;
     let payload = arm.map(|arm| arm.payload_field(client, Kind::Event, charge)).transpose()?;
@@ -609,13 +587,13 @@ impl Input {
         Ok(input)
     }
 
-    fn enter(&self, block: u32, first: error::declared::Rule, charge: &mut Charge) -> Result<Run> {
+    fn enter(&self, block: u32, first: error::declared::Rule) -> Result<Run> {
         let mut run = self.reader.enter(block, first)?;
         if self.first.is_some_and(|boundary| block < boundary) {
             return Err(error::external("events")(AlignmentError::Incompatible));
         }
         if let Some(typed) = &self.typed {
-            typed.check(block, charge)?;
+            typed.check(block, &mut Charge::default())?;
             run.selected = match typed.indices(block) {
                 Some(tags) => Selected::Arm(tags),
                 None => Selected::Absent,
@@ -678,7 +656,8 @@ impl Projection {
         Ok([project_side(selection, &before)?, project_side(selection, &after)?])
     }
 
-    fn compile(&self, input: &Input, run: &Run, records: &mut RecordScan) -> Result<Programs> {
+    fn compile(&self, input: &Input, run: &Run, records: &RecordScan) -> Result<Programs> {
+        let mut charge = Charge::default();
         let (sources, [before_sel, after_sel]) = self.layout(input)?;
         let sides = match (before_sel, after_sel) {
             (None, None) => [None, None],
@@ -688,15 +667,14 @@ impl Projection {
                 let Tree::Record(fields) = record.tree.body() else {
                     return Err(error::external("events")(StoreError::UnsupportedEventShape));
                 };
-                let alloc = &mut records.allocation;
                 [
-                    compile_side(fields, 0..position, before.as_ref(), &record, alloc)?,
+                    compile_side(fields, 0..position, before.as_ref(), &record, &mut charge)?,
                     compile_side(
                         fields,
                         position + 1..fields.len(),
                         after.as_ref(),
                         &record,
-                        alloc,
+                        &mut charge,
                     )?,
                 ]
             }
@@ -708,7 +686,7 @@ impl Projection {
                 Some(selection) => selection.as_ref(),
                 None => runs.aligned(),
             };
-            runs.payload(*run.blocks.start(), selection, &mut records.allocation)?
+            runs.payload(*run.blocks.start(), selection, &mut charge)?
         } else {
             None
         };
@@ -729,7 +707,7 @@ fn compile_side(
     range: Range<usize>,
     selection: Option<&Selection>,
     record: &Binding<'_>,
-    allocation: &mut Charge,
+    charge: &mut Charge,
 ) -> Result<Option<Program>> {
     let Some(selection) = selection else { return Ok(None) };
     let slice = fields.get(range.clone()).expect("event field position lies in record");
@@ -743,7 +721,7 @@ fn compile_side(
     }
     let tree = Tree::Record(members);
     let binding = Binding { tree: &tree, definitions: record.definitions, outer: record.outer };
-    Ok(Some(Program::declared(&binding, selection, allocation).map_err(error::external("events"))?))
+    Ok(Some(Program::declared(&binding, selection, charge).map_err(error::external("events"))?))
 }
 
 struct Projection {
@@ -1057,20 +1035,15 @@ impl EventsScan {
         let batch_rows =
             schema::batch_rows(&self.output.schema).min(table::batch_size(&context).get());
         table::stream(Arc::clone(&self.output.schema), context, move || {
-            let mut admit = Charge::default();
-            let first = match scan.direction {
-                Direction::Forward => *scan.blocks.start(),
-                Direction::Reverse => *scan.blocks.end(),
-            };
+            let first = history::first(&scan.blocks, scan.direction);
             let mut prepared = indexed.prepare(scan.blocks.clone(), scan.direction);
-            let active = scan.indexed_run(first, &prepared, &mut admit)?;
+            let active = scan.indexed_run(first, &prepared)?;
             let cursor = active.cursor(&mut prepared, control.clone())?;
             let mut state = IndexedCursor {
                 prepared,
                 cursor,
                 batch_rows,
-                reply: ReplyBuffer::new(admit.split(0)),
-                admit,
+                reply: ReplyBuffer::new(Charge::default()),
                 active,
                 compiled: None,
             };
@@ -1088,14 +1061,8 @@ impl EventsScan {
         }
     }
 
-    fn indexed_run(
-        &self,
-        block: u32,
-        prepared: &lookup::Prepared,
-        admit: &mut Charge,
-    ) -> Result<Run> {
-        let mut scratch = admit.split(0);
-        let mut run = self.input.enter(block, self.indexed_rule(), &mut scratch)?;
+    fn indexed_run(&self, block: u32, prepared: &lookup::Prepared) -> Result<Run> {
+        let mut run = self.input.enter(block, self.indexed_rule())?;
         if let Some(name) = &self.name {
             let storage = run.storage(&self.input.reader.client)?;
             let outer = storage.outer(OuterEnum::Event).map_err(at_block(block))?;
@@ -1151,38 +1118,35 @@ impl EventsScan {
         blocks
     }
 
-    fn repeat(&self, block: u32, batch: &RecordBatch, admit: &mut Charge) -> Result<RecordBatch> {
+    fn repeat(&self, block: u32, batch: &RecordBatch) -> Result<RecordBatch> {
+        let rows = batch.num_rows();
         let mut columns = Vec::from(batch.columns());
-        for (position, field) in self.output.schema.fields().iter().enumerate() {
-            let mut window = admit.split(0);
-            let column: ArrayRef = match field.name().as_str() {
-                "block" => {
-                    window.grow(batch.num_rows() * size_of::<u32>()).map_err(memory)?;
-                    Arc::new(UInt32Array::from(vec![block; batch.num_rows()]))
-                }
-                "timestamp" => timestamps(
+        // reason: the batch holds one column per output field.
+        for (column, field) in columns.iter_mut().zip(self.output.schema.fields()) {
+            *column = match field.name().as_str() {
+                "block" => Arc::new(UInt32Array::from_value(block, rows)),
+                "timestamp" => block::time::gather(
                     &self.input.reader.client,
-                    core::iter::repeat_n(Some(block), batch.num_rows()),
-                    &mut window,
+                    rows,
+                    core::iter::repeat_n(Some(block), rows),
+                    &mut Charge::default(),
                 )?,
                 _ => continue,
             };
-            *columns.get_mut(position).expect("one output per projected source") =
-                schema::output::array(&column, window).map_err(error::external("events"))?;
         }
         Ok(RecordBatch::try_new_with_options(
             batch.schema(),
             columns,
-            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
     }
 
-    fn compile(&self, run: Run, charge: &mut Charge) -> Result<Compiled> {
-        let mut records = run.scan(&self.input.reader, charge)?;
+    fn compile(&self, run: Run) -> Result<Compiled> {
+        let mut records = run.scan(&self.input.reader)?;
         if let Some(name) = &self.name {
             records.selected = name.select(&records.outer);
         }
-        let output = self.output.compile(&self.input, &run, &mut records)?;
+        let output = self.output.compile(&self.input, &run, &records)?;
         let predicate = if let Some(predicate) = &self.predicate {
             let value = if let (Some(paths), Some(runs)) = (&predicate.paths, &self.input.typed) {
                 let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
@@ -1193,7 +1157,7 @@ impl EventsScan {
                 None
             };
             let columns = Projection { schema: Arc::clone(&predicate.schema), value };
-            let programs = columns.compile(&self.input, &run, &mut records)?;
+            let programs = columns.compile(&self.input, &run, &records)?;
             Some((Arc::clone(predicate), programs))
         } else {
             None
@@ -1202,7 +1166,7 @@ impl EventsScan {
         let errors = crate::errors::Errors::new(
             &reader.client,
             crate::errors::ResolutionPoint::Execution,
-            charge.split(0),
+            Charge::default(),
         );
         let decoding = Decoding { outer: records.outer.clone(), output, predicate, errors };
         Ok(Compiled { run, records, decoding })
@@ -1225,13 +1189,11 @@ fn poll_indexed_batch(
 struct ValueSpan {
     span: RangeInclusive<u32>,
     value: Option<Vec<u8>>,
-    hold: Charge,
 }
 
 /// One stored value covers the remaining blocks of the span.
 struct PendingRepeat {
     bytes: Vec<u8>,
-    hold: Charge,
     decoded: Option<RecordBatch>,
     blocks: RangeInclusive<u32>,
 }
@@ -1241,9 +1203,8 @@ struct ActiveRun {
     span: RangeInclusive<u32>,
     writes: history::KeyWrites,
     write_buffer: VecDeque<history::KeyWrite>,
-    buffer_charge: Charge,
-    /// For `Forward`: `(start_block, stored_bytes, charge)` currently in force.
-    forward_active: Option<(u32, Option<Vec<u8>>, Charge)>,
+    /// For `Forward`: `(start_block, stored_bytes)` currently in force.
+    forward_active: Option<(u32, Option<Vec<u8>>)>,
     /// For `Reverse`: last block not yet covered by a write.
     reverse_end: Option<u32>,
     finished: bool,
@@ -1253,12 +1214,10 @@ struct EventsStream {
     scan: EventsScan,
     control: Option<Arc<StatementControl>>,
     batch_rows: NonZeroUsize,
-    admit: Charge,
     remaining: Option<RangeInclusive<u32>>,
     compiled: Option<Compiled>,
     active_run: Option<ActiveRun>,
     singles: Vec<(u32, Vec<u8>)>,
-    singles_charge: Charge,
     singles_bytes: usize,
     singles_events: usize,
     repeat: Option<PendingRepeat>,
@@ -1270,22 +1229,18 @@ impl EventsStream {
         control: Option<Arc<StatementControl>>,
         batch_size: NonZeroUsize,
     ) -> Self {
-        let mut admit = Charge::default();
         let remaining = Some(scan.blocks.clone());
         let row_limit = schema::batch_rows(&scan.output.schema).min(batch_size.get());
         let rows = row_limit.min(scan.limit.unwrap_or(row_limit));
         let batch_rows = NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN);
-        let singles_charge = admit.split(0);
         Self {
             scan,
             control,
             batch_rows,
-            admit,
             remaining,
             compiled: None,
             active_run: None,
             singles: Vec::new(),
-            singles_charge,
             singles_bytes: 0,
             singles_events: 0,
             repeat: None,
@@ -1366,10 +1321,13 @@ impl EventsStream {
             {
                 *batch = batch.slice(0, left);
             }
-            return self.scan.repeat(block, batch, &mut self.admit).map(Some);
+            return self.scan.repeat(block, batch).map(Some);
         }
         let compiled = self.compiled.as_mut().expect("the pending span has an active run");
-        let batch = compiled.single(&self.scan, block, &repeat.bytes, &mut repeat.hold)?;
+        let mut rows = Candidates::default();
+        let records = Records::open(&compiled.records, block, Some(&repeat.bytes), None)?;
+        rows.append(records, self.scan.direction)?;
+        let batch = compiled.decoding.batch(&self.scan, rows)?;
         // Only a predicate can distinguish blocks covered by the same value.
         if self.scan.predicate.is_none() {
             if let Some(decoded) = &batch {
@@ -1382,12 +1340,9 @@ impl EventsStream {
     }
 
     fn consume_value_span(&mut self, value_span: ValueSpan) -> Result<Option<RecordBatch>> {
-        let ValueSpan { span, value, hold } = value_span;
+        let ValueSpan { span, value } = value_span;
         let previous = self.repeat.take();
-        let Some(bytes) = value else {
-            drop(hold);
-            return Ok(None);
-        };
+        let Some(bytes) = value else { return Ok(None) };
         let first = *span.start();
         let last = *span.end();
         // The same write can still be in force when the next file starts.
@@ -1400,9 +1355,7 @@ impl EventsStream {
         }
         let file = self.active_run.as_ref().expect("the span belongs to the current file");
         if first == last && !(file.finished && self.continues_run()) {
-            let count = peek_event_count(first, &bytes)?;
-            drop(hold);
-            self.singles_charge.grow(size_of::<(u32, Vec<u8>)>() + bytes.len()).map_err(memory)?;
+            let count = event_count(first, &mut bytes.as_slice())?;
             self.singles_bytes = self.singles_bytes.saturating_add(bytes.len());
             self.singles_events = self.singles_events.saturating_add(
                 usize::try_from(count).expect("a u32 event count fits the address space"),
@@ -1411,7 +1364,7 @@ impl EventsStream {
             return Ok(None);
         }
         let flushed = self.flush_singles()?;
-        self.repeat = Some(PendingRepeat { bytes, hold, decoded: None, blocks: span });
+        self.repeat = Some(PendingRepeat { bytes, decoded: None, blocks: span });
         Ok(flushed)
     }
 
@@ -1421,24 +1374,14 @@ impl EventsStream {
         }
         let compiled = self.compiled.as_mut().expect("pending singles belong to the active run");
         let items = core::mem::take(&mut self.singles);
-        let held = core::mem::replace(&mut self.singles_charge, self.admit.split(0));
         self.singles_bytes = 0;
         self.singles_events = 0;
-        let mut rows = Candidates::new(&mut self.admit);
+        let mut rows = Candidates::default();
         for (block, bytes) in &items {
-            open_records(
-                &compiled.records,
-                *block,
-                Some(bytes),
-                None,
-                &mut self.admit,
-                |records, _| rows.append(records, self.scan.direction),
-            )?;
+            let records = Records::open(&compiled.records, *block, Some(bytes), None)?;
+            rows.append(records, self.scan.direction)?;
         }
-        let batch = compiled.decoding.batch(&self.scan, rows, &mut self.admit)?;
-        drop(items);
-        drop(held);
-        Ok(batch)
+        compiled.decoding.batch(&self.scan, rows)
     }
 
     fn next_value_span(&mut self) -> Result<Option<ValueSpan>> {
@@ -1450,12 +1393,12 @@ impl EventsStream {
             if active.finished {
                 return Ok(None);
             }
-            let next_write = pop_next_write(active, write_bound, &mut self.admit)?;
+            let next_write = pop_next_write(active, write_bound)?;
             let finished = active.finished;
             let first = *active.span.start();
             let last = *active.span.end();
             let emitted = match self.scan.direction {
-                Direction::Forward => self.step_forward_span(last, next_write)?,
+                Direction::Forward => self.step_forward_span(last, next_write),
                 Direction::Reverse => self.step_reverse_span(first, next_write)?,
             };
             if finished || emitted.is_some() {
@@ -1468,37 +1411,18 @@ impl EventsStream {
         &mut self,
         last: u32,
         next_write: Option<history::KeyWrite>,
-    ) -> Result<Option<ValueSpan>> {
+    ) -> Option<ValueSpan> {
         let active = self.active_run.as_mut().expect("the next run is open");
-        match next_write {
-            Some(history::KeyWrite { block: write_block, bytes: new_bytes }) => {
-                let new_hold = charge_optional_bytes(&mut self.admit, new_bytes.as_deref())?;
-                let Some((start, prev_bytes, prev_hold)) = active.forward_active.take() else {
-                    active.forward_active = Some((write_block, new_bytes, new_hold));
-                    return Ok(None);
-                };
-                if prev_bytes.as_deref() == new_bytes.as_deref() {
-                    drop(new_hold);
-                    active.forward_active = Some((start, prev_bytes, prev_hold));
-                    return Ok(None);
-                }
-                active.forward_active = Some((write_block, new_bytes, new_hold));
-                if write_block > start {
-                    return Ok(Some(ValueSpan {
-                        span: start..=(write_block - 1),
-                        value: prev_bytes,
-                        hold: prev_hold,
-                    }));
-                }
-                Ok(None)
-            }
-            None => {
-                let final_span = active.forward_active.take();
-                Ok(final_span.filter(|(start, _, _)| *start <= last).map(|(start, bytes, hold)| {
-                    ValueSpan { span: start..=last, value: bytes, hold }
-                }))
-            }
+        let (start, value) = active.forward_active.take()?;
+        let Some(history::KeyWrite { block, bytes }) = next_write else {
+            return Some(ValueSpan { span: start..=last, value });
+        };
+        if value == bytes {
+            active.forward_active = Some((start, value));
+            return None;
         }
+        active.forward_active = Some((block, bytes));
+        Some(ValueSpan { span: start..=(block - 1), value })
     }
 
     fn step_reverse_span(
@@ -1507,36 +1431,20 @@ impl EventsStream {
         next_write: Option<history::KeyWrite>,
     ) -> Result<Option<ValueSpan>> {
         let active = self.active_run.as_mut().expect("the next run is open");
-        match next_write {
-            Some(history::KeyWrite { block: write_block, bytes }) => {
-                let Some(end) = active.reverse_end else { return Ok(None) };
-                active.reverse_end =
-                    write_block.checked_sub(1).filter(|&previous| previous >= first);
-                if write_block <= end {
-                    let hold = charge_optional_bytes(&mut self.admit, bytes.as_deref())?;
-                    return Ok(Some(ValueSpan { span: write_block..=end, value: bytes, hold }));
-                }
-            }
-            None => {
-                let remaining_end = active.reverse_end.take();
-                if let Some(end) = remaining_end
-                    && first <= end
-                {
-                    let (seed, hold) = self.seed_at(first)?;
-                    return Ok(Some(ValueSpan { span: first..=end, value: seed, hold }));
-                }
-            }
-        }
-        Ok(None)
+        let Some(end) = active.reverse_end.take() else { return Ok(None) };
+        let Some(history::KeyWrite { block, bytes }) = next_write else {
+            return Ok(Some(ValueSpan { span: first..=end, value: self.seed_at(first)? }));
+        };
+        active.reverse_end = Some(block - 1);
+        Ok(Some(ValueSpan { span: block..=end, value: bytes }))
     }
 
     fn open_run(&mut self) -> Result<ActiveRun> {
         let range = self.remaining.take().expect("the scan has another block");
         let block = history::first(&range, self.scan.direction);
         if self.compiled.is_none() {
-            let mut scratch = self.admit.split(0);
-            let run = self.scan.input.enter(block, error::declared::Rule::Events, &mut scratch)?;
-            self.compiled = Some(self.scan.compile(run, &mut self.admit)?);
+            let run = self.scan.input.enter(block, error::declared::Rule::Events)?;
+            self.compiled = Some(self.scan.compile(run)?);
         }
         let reader = &self.scan.input.reader;
         let current = self.compiled.as_ref().expect("the run is bound");
@@ -1564,73 +1472,51 @@ impl EventsStream {
         let after_first = if first < last { (first + 1)..=last } else { RangeInclusive::new(1, 0) };
         let writes = history::key_writes(
             captured,
-            history::KeyWriteSpec {
-                entry,
-                key: &current.run.name.prefix,
-                blocks: &after_first,
-                direction: self.scan.direction,
-            },
+            entry,
+            after_first,
+            self.scan.direction,
             self.control.clone(),
         )?;
         let (forward_active, reverse_end) = match self.scan.direction {
-            Direction::Forward => {
-                let (seed, hold) = self.seed_at(first)?;
-                (Some((first, seed, hold)), None)
-            }
+            Direction::Forward => (Some((first, self.seed_at(first)?)), None),
             Direction::Reverse => (None, Some(last)),
         };
         Ok(ActiveRun {
             span,
             writes,
             write_buffer: VecDeque::new(),
-            buffer_charge: self.admit.split(0),
             forward_active,
             reverse_end,
             finished: false,
         })
     }
 
-    fn seed_at(&mut self, block: u32) -> Result<(Option<Vec<u8>>, Charge)> {
+    fn seed_at(&self, block: u32) -> Result<Option<Vec<u8>>> {
         let current = self.compiled.as_ref().expect("a seed belongs to the current run");
-        let mut reply = ReplyBuffer::new(self.admit.split(0));
+        let mut reply = ReplyBuffer::new(Charge::default());
         let mut rows = history::as_of_blocks(
             &self.scan.input.reader.client,
             &current.run.source(),
-            &current.run.name.prefix,
             core::iter::once(block),
             Provenance::Applied,
             &mut reply,
             self.control.as_deref(),
         )
         .map_err(|failure| failure.context(format!("events at block {block}")))?;
-        let Some(Some(row)) = rows.pop() else { return Ok((None, self.admit.split(0))) };
-        let Some(value) = shukuzo_store::file::storage(row.payload).map_err(at_block(block))?
-        else {
-            return Ok((None, self.admit.split(0)));
-        };
-        let hold = charge_optional_bytes(&mut self.admit, Some(value.bytes))?;
-        Ok((Some(Vec::from(value.bytes)), hold))
+        let Some(Some(row)) = rows.pop() else { return Ok(None) };
+        let value = shukuzo_store::file::storage(row.payload).map_err(at_block(block))?;
+        Ok(value.map(|value| Vec::from(value.bytes)))
     }
-}
-
-fn charge_optional_bytes(admit: &mut Charge, bytes: Option<&[u8]>) -> Result<Charge> {
-    let mut hold = admit.split(0);
-    if let Some(value) = bytes {
-        hold.grow(value.len()).map_err(memory)?;
-    }
-    Ok(hold)
 }
 
 fn pop_next_write(
     active: &mut ActiveRun,
     bound: NonZeroUsize,
-    admit: &mut Charge,
 ) -> Result<Option<history::KeyWrite>> {
     if let Some(next) = active.write_buffer.pop_front() {
         return Ok(Some(next));
     }
-    active.buffer_charge = admit.split(0);
-    match active.writes.next_batch(bound, &mut active.buffer_charge)? {
+    match active.writes.next_batch(bound)? {
         Some(batch) => {
             active.write_buffer.extend(batch);
             Ok(active.write_buffer.pop_front())
@@ -1642,10 +1528,12 @@ fn pop_next_write(
     }
 }
 
-fn peek_event_count(block: u32, mut bytes: &[u8]) -> Result<u32> {
-    Ok(Compact::<u32>::decode(&mut bytes).map_err(StoreError::from).map_err(at_block(block))?.0)
+/// Reads the event count at the head of a stored value.
+fn event_count(block: u32, bytes: &mut &[u8]) -> Result<u32> {
+    Ok(Compact::<u32>::decode(bytes).map_err(StoreError::from).map_err(at_block(block))?.0)
 }
 
+#[derive(Default)]
 struct Candidates<'input> {
     rows: Vec<(u32, Record<'input>)>,
     charge: Charge,
@@ -1657,10 +1545,6 @@ const _: () = assert!(
 );
 
 impl<'input> Candidates<'input> {
-    fn new(admit: &mut Charge) -> Self {
-        Self { rows: Vec::new(), charge: admit.split(0) }
-    }
-
     fn append(&mut self, records: Records<'input>, direction: Direction) -> Result<()> {
         let start = self.rows.len();
         let block = records.block;
@@ -1703,37 +1587,17 @@ impl<'input> Candidates<'input> {
     }
 }
 
-fn timestamps<I: ExactSizeIterator<Item = Option<u32>>>(
-    client: &Client,
-    blocks: I,
-    charge: &mut Charge,
-) -> Result<ArrayRef> {
-    block::time::gather(client, blocks.len(), blocks, charge)
-}
-
 impl Decoding {
-    fn block(
-        &mut self,
-        scan: &EventsScan,
-        records: Records<'_>,
-        window: &mut Charge,
-    ) -> Result<Option<RecordBatch>> {
-        let mut rows = Candidates::new(window);
-        rows.append(records, scan.direction)?;
-        self.batch(scan, rows, window)
-    }
-
     fn batch(
         &mut self,
         scan: &EventsScan,
         mut candidates: Candidates<'_>,
-        admit: &mut Charge,
     ) -> Result<Option<RecordBatch>> {
         if candidates.rows.is_empty() {
             return Ok(None);
         }
         if let Some((predicate, programs)) = &self.predicate {
-            let mut scratch = admit.split(0);
+            let mut scratch = Charge::default();
             let batch = programs.decode(
                 &scan.input.reader.client,
                 &self.outer,
@@ -1747,7 +1611,6 @@ impl Decoding {
                 return Ok(None);
             }
         }
-        let mut window = admit.split(0);
         if let Some(limit) = scan.limit {
             candidates.rows.truncate(limit);
         }
@@ -1757,9 +1620,9 @@ impl Decoding {
             &scan.output.schema,
             &candidates.rows,
             &mut self.errors,
-            &mut window,
+            &mut Charge::default(),
         )?;
-        schema::output::owned(batch, window).map_err(error::external("events")).map(Some)
+        Ok(Some(batch))
     }
 }
 
@@ -1805,14 +1668,13 @@ impl Programs {
         for source in &self.sources {
             let column: ArrayRef = match *source {
                 Source::Block => {
-                    window.grow(rows.len() * size_of::<u32>()).map_err(memory)?;
                     Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.0)))
                 }
                 Source::Timestamp => {
-                    timestamps(client, rows.iter().map(|row| Some(row.0)), window)?
+                    let blocks = rows.iter().map(|row| Some(row.0));
+                    block::time::gather(client, rows.len(), blocks, window)?
                 }
                 Source::Index => {
-                    window.grow(rows.len() * size_of::<u32>()).map_err(memory)?;
                     Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.1.index)))
                 }
                 Source::Value => {
@@ -1856,23 +1718,8 @@ struct IndexedCursor {
     cursor: Option<lookup::GroupedCursor>,
     batch_rows: usize,
     reply: ReplyBuffer,
-    admit: Charge,
     active: Run,
     compiled: Option<Compiled>,
-}
-
-impl Compiled {
-    fn single(
-        &mut self,
-        scan: &EventsScan,
-        block: u32,
-        bytes: &[u8],
-        admit: &mut Charge,
-    ) -> Result<Option<RecordBatch>> {
-        open_records(&self.records, block, Some(bytes), None, admit, |records, window| {
-            self.decoding.block(scan, records, window)
-        })
-    }
 }
 
 fn next_indexed_batch(
@@ -1890,7 +1737,7 @@ fn next_indexed_batch(
     loop {
         let Some(cursor) = &mut state.cursor else {
             let Some(block) = state.prepared.block()? else { return Ok(None) };
-            state.active = scan.indexed_run(block, &state.prepared, &mut state.admit)?;
+            state.active = scan.indexed_run(block, &state.prepared)?;
             state.cursor = state.active.cursor(&mut state.prepared, control.cloned())?;
             continue;
         };
@@ -1900,8 +1747,8 @@ fn next_indexed_batch(
         };
         if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&first)) {
             state.compiled = None;
-            let run = scan.input.enter(first, scan.indexed_rule(), &mut state.admit.split(0))?;
-            state.compiled = Some(scan.compile(run, &mut state.admit)?);
+            let run = scan.input.enter(first, scan.indexed_rule())?;
+            state.compiled = Some(scan.compile(run)?);
         }
         let compiled = state.compiled.as_mut().expect("compiled for matched block");
         let mut items: Vec<(u32, Vec<Posting>)> = Vec::new();
@@ -1916,7 +1763,7 @@ fn next_indexed_batch(
             items.push((group.block, Vec::from(group.rows)));
         }
         let stored;
-        let mut rows = Candidates::new(&mut state.admit);
+        let mut rows = Candidates::default();
         if index_only {
             for (block, postings) in &items {
                 rows.append_posted(&compiled.records.outer, *block, postings, scan.direction)?;
@@ -1925,7 +1772,6 @@ fn next_indexed_batch(
             stored = history::as_of_blocks(
                 &scan.input.reader.client,
                 &state.active.source(),
-                &state.active.name.prefix,
                 items.iter().map(|(block, _)| *block),
                 Provenance::Reported,
                 &mut state.reply,
@@ -1934,23 +1780,18 @@ fn next_indexed_batch(
             .map_err(|failure| failure.context(format!("events at block {first}")))?;
             // reason: `as_of_blocks` returns one slot per submitted block in order.
             for ((block, postings), row) in items.iter().zip(&stored) {
-                records_from_row(
-                    &compiled.records,
-                    *block,
-                    row.map(|found| found.payload),
-                    Some(postings),
-                    &mut state.admit,
-                    |records, _| rows.append(records, scan.direction),
-                )?;
+                let payload = row.map(|found| found.payload);
+                let records = records_from_row(&compiled.records, *block, payload, Some(postings))?;
+                rows.append(records, scan.direction)?;
             }
         }
-        if let Some(batch) = compiled.decoding.batch(scan, rows, &mut state.admit)? {
+        if let Some(batch) = compiled.decoding.batch(scan, rows)? {
             return Ok(Some(batch));
         }
     }
 }
 
-pub(crate) fn event_bytes(
+fn event_bytes(
     outer: &Stored,
     bytes: &[u8],
     found: &[ScannedMember],
@@ -1988,14 +1829,10 @@ fn mismatch(block: u32, index: u32) -> DataFusionError {
     at_record(block, index)(StoreError::RecordMismatch)
 }
 
-pub(crate) fn at_block(block: u32) -> impl FnOnce(StoreError) -> DataFusionError {
+fn at_block(block: u32) -> impl FnOnce(StoreError) -> DataFusionError {
     move |error| error::contextual(error, format!("events at block {block}"))
 }
 
-pub(crate) fn at_record(block: u32, index: u32) -> impl FnOnce(StoreError) -> DataFusionError {
+fn at_record(block: u32, index: u32) -> impl FnOnce(StoreError) -> DataFusionError {
     move |error| error::contextual(error, format!("event {index} at block {block}"))
-}
-
-fn memory(error: shukuzo_core::memory::MemoryError) -> DataFusionError {
-    error::external("event rows")(StoreError::from(error))
 }
