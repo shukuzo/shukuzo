@@ -524,6 +524,27 @@ async fn integral_decimal_keys_match_the_table() {
     assert!(error.contains("argument cannot convert"), "{error}");
 }
 
+#[tokio::test]
+async fn keys_compare_with_values_of_other_types() {
+    let (_directory, store) = maps();
+    let mut session = tests::session(&store).await;
+    let changes = "changes.Visible.Vector WHERE block BETWEEN 4094 AND 4095";
+    for (relation, written) in [("Visible.Map WHERE key_1 = 2", 1), (changes, 2)] {
+        let rows = |filter| format!("SELECT value FROM {relation} AND {filter}");
+        let read = tests::rows(&mut session, &rows("key_0 = 1")).await;
+        assert_eq!(read.num_rows(), written);
+        for filter in [
+            "key_0 = 1.0",
+            "key_0 = CAST(1 AS DOUBLE)",
+            "CAST(key_0 AS TEXT) = '1'",
+            "CAST(CAST(key_0 AS DOUBLE) AS BIGINT) = 1",
+        ] {
+            assert_eq!(tests::rows(&mut session, &rows(filter)).await, read, "{filter}");
+        }
+        assert_eq!(tests::rows(&mut session, &rows("key_0 = 1.5")).await.num_rows(), 0);
+    }
+}
+
 fn default_map(
     key: scale_info::MetaType,
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {

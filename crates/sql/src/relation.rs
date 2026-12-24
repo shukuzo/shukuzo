@@ -3,7 +3,7 @@ use core::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, Field, Fields, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::logical_expr::expr::BinaryExpr;
@@ -666,58 +666,48 @@ fn same_names(sources: &Fields, targets: &Fields) -> bool {
         && sources.iter().zip(targets).all(|(source, target)| source.name() == target.name())
 }
 
-/// Extracts `key_<n> = <constant>` equalities from pushed-down `filters`.
-pub(crate) fn key_equalities(filters: &[Expr]) -> Vec<(usize, ScalarValue)> {
+/// Extracts `key_<n> = <constant>` equalities from pushed-down `filters` on a table of `schema`.
+pub(crate) fn key_equalities(filters: &[Expr], schema: &Schema) -> Vec<(usize, ScalarValue)> {
     let mut keys = Vec::new();
-    for filter in filters {
-        collect_key_equalities(filter, &mut keys);
+    for expr in filters.iter().flat_map(equalities) {
+        let found = match key_literal(&expr.left, &expr.right, schema) {
+            Some(pair) => Some(pair),
+            None => key_literal(&expr.right, &expr.left, schema),
+        };
+        let Some((index, value)) = found else { continue };
+        if !keys.iter().any(|(existing, _)| *existing == index) {
+            keys.push((index, value));
+        }
     }
     keys
 }
 
-fn collect_key_equalities(filter: &Expr, output: &mut Vec<(usize, ScalarValue)>) {
-    for expr in equalities(filter) {
-        let found = match key_column_literal(&expr.left, &expr.right) {
-            Some(pair) => Some(pair),
-            None => key_column_literal(&expr.right, &expr.left),
-        };
-        let Some((index, value)) = found else { continue };
-        if !output.iter().any(|(existing, _)| *existing == index) {
-            output.push((index, value));
-        }
-    }
-}
-
-fn key_column_literal(column: &Expr, other: &Expr) -> Option<(usize, ScalarValue)> {
-    let Expr::Column(column) = unwrap_cast(column) else { return None };
+/// The key a literal of the key's own family names. A cast within the family keeps distinct keys
+/// distinct; a cast to another family is left to `DataFusion` to compare.
+fn key_literal(column: &Expr, value: &Expr, schema: &Schema) -> Option<(usize, ScalarValue)> {
+    let column = if let Expr::Cast(cast) = column { cast.expr.as_ref() } else { column };
+    let Expr::Column(column) = column else { return None };
+    let value = operand(value)?;
     let index = column.name.strip_prefix("key_")?.parse::<usize>().ok()?;
-    let value = literal_constant(other)?;
-    Some((index, value))
+    let key = schema.field_with_name(&column.name).ok()?.data_type();
+    // reason: raw bytes and digest keys are the lookup's to refuse by name.
+    let named = is_binary(&value.data_type())
+        || matches!(key, DataType::FixedSizeBinary(_))
+        || coercion(&value.data_type(), key).is_ok();
+    if named { Some((index, value.clone())) } else { None }
 }
 
-fn literal_constant(expr: &Expr) -> Option<ScalarValue> {
-    if let Expr::Literal(value, _) = unwrap_cast(expr) { Some(value.clone()) } else { None }
-}
-
-fn unwrap_cast(mut expr: &Expr) -> &Expr {
-    // Bound: unwraps one cast or fixed-binary operand wrapper per pass until reaching an inner expression.
-    loop {
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "only cast and fixed-binary operand wrappers unwrap to their inner expression"
-        )]
-        match expr {
-            Expr::Cast(cast) => expr = &cast.expr,
-            Expr::ScalarFunction(function) if function.name() == "fixed_binary_hex_operand" => {
-                if let [inner] = function.args.as_slice() {
-                    expr = inner;
-                } else {
-                    return expr;
-                }
-            }
-            _ => return expr,
-        }
-    }
+/// The literal a column is compared with. One that has no form in the column's fixed width stays
+/// under its conversion, for the lookup to refuse.
+fn operand(expr: &Expr) -> Option<&ScalarValue> {
+    let expr = if let Expr::ScalarFunction(function) = expr
+        && function.name() == "fixed_binary_hex_operand"
+    {
+        function.args.first()?
+    } else {
+        expr
+    };
+    if let Expr::Literal(value, _) = expr { Some(value) } else { None }
 }
 
 /// Extracts an `address = <text>` or `address.<member> = <text>` equality from pushed-down
@@ -748,7 +738,7 @@ fn address_side(target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
     if path.first().map(String::as_str) != Some("address") {
         return None;
     }
-    let value = literal_constant(other)?;
+    let value = operand(other)?.clone();
     Some((path.join("."), value))
 }
 

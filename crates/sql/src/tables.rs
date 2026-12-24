@@ -1292,10 +1292,10 @@ fn plan_scan(
             plan_extrinsics_scan(statement, catalog_scan, name, *upper, &filters, projection)
         }
         ScanKind::Point { source, constraints: _ } => {
-            plan_point_scan(statement, name, source.as_ref(), &filters)
+            plan_point_scan(statement, &catalog_scan.schema, name, source.as_ref(), &filters)
         }
         ScanKind::Changes { upper } => {
-            plan_changes_scan(statement, name, *upper, &filters, projection)
+            plan_changes_scan(statement, &catalog_scan.schema, name, *upper, &filters, projection)
         }
         ScanKind::Lookup { function, value, blocks } => {
             let events = *function == "events";
@@ -1465,6 +1465,7 @@ fn plan_extrinsics_scan(
 
 fn plan_point_scan(
     statement: &Statement,
+    schema: &SchemaRef,
     name: &TableReference,
     source: Option<&Point>,
     filters: &ScanFilters<'_>,
@@ -1481,7 +1482,7 @@ fn plan_point_scan(
         }
     };
     let at = block.unwrap_or(last);
-    let keys = relation::key_equalities(filters.filters);
+    let keys = relation::key_equalities(filters.filters, schema);
     // reason: a key the map cannot hold is refused before the statement runs.
     let _ = storage::lookup(statement, &own, &keys, storage::KeyScope::Exact)?;
     let writes = if filters.projected_time == TimeProjection::Included || filters.times.is_some() {
@@ -1504,6 +1505,7 @@ fn plan_point_scan(
 
 fn plan_changes_scan(
     statement: &Statement,
+    schema: &SchemaRef,
     name: &TableReference,
     upper: Option<u32>,
     filters: &ScanFilters<'_>,
@@ -1526,7 +1528,7 @@ fn plan_changes_scan(
     for part in &kept {
         runs.extend(declared.runs(name, part, &mut charge)?);
     }
-    let keys = relation::key_equalities(filters.filters);
+    let keys = relation::key_equalities(filters.filters, schema);
     Ok(PlannedScan::Changes(Box::new(PlannedChanges {
         name: name.clone(),
         chain,
