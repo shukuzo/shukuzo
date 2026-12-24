@@ -136,6 +136,15 @@ fn round_trip_and_flags() {
     writer.publish_store_state(&closed_gap);
     assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap_err(), Errno::AGAIN);
 
+    // A duplicate publish_sync must not bump sync_seq or emit a spurious wakeup.
+    writer.publish_sync(shared_page::SyncUpdate {
+        is_major_syncing: true,
+        is_listening: true,
+        connected_peers: 12,
+    });
+    assert_eq!(reader.snapshot().sync_seq, 1);
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap_err(), Errno::AGAIN);
+
     writer.publish_chain_event(shared_page::ChainEventUpdate { seq: 2, is_babe: false });
     let synced = reader.snapshot();
     assert_eq!(synced.chain_seq, 2);

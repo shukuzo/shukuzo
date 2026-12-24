@@ -517,10 +517,10 @@ impl SharedPageWriter {
         });
     }
 
-    /// Publishes major-sync, listener, and connected-peer status and bumps `sync_seq`.
+    /// Publishes major-sync, listener, and connected-peer status and bumps `sync_seq` on change.
     pub fn publish_sync(&self, update: SyncUpdate) {
         self.publish(|snapshot| {
-            snapshot.sync_seq = snapshot.sync_seq.wrapping_add(1);
+            let previous = *snapshot;
             let mut active = 0;
             if update.is_major_syncing {
                 active |= IS_MAJOR_SYNCING;
@@ -530,6 +530,9 @@ impl SharedPageWriter {
             }
             update_flags(&mut snapshot.flags, IS_MAJOR_SYNCING | IS_LISTENING, active);
             snapshot.connected_peers = update.connected_peers;
+            if *snapshot != previous {
+                snapshot.sync_seq = snapshot.sync_seq.wrapping_add(1);
+            }
         });
     }
 
@@ -616,7 +619,7 @@ impl SharedPageWriter {
         match self.0 {}
     }
 
-    /// Publishes major-sync, listener, and connected-peer status and bumps `sync_seq`.
+    /// Publishes major-sync, listener, and connected-peer status, bumping `sync_seq` on change.
     pub const fn publish_sync(&self, _update: SyncUpdate) {
         match self.0 {}
     }
