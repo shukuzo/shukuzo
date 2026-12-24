@@ -34,6 +34,9 @@ const THREAD_STACK_BYTES: usize = 512 << 10;
 
 fn assert_serving_isolation() {
     linux::assert_child_policy();
+    assert_eq!(linux::proc_sched_policy(), u32::try_from(libc::SCHED_OTHER).unwrap());
+    let node = process::getpriority_process(process::getppid()).unwrap();
+    assert_eq!(process::getpriority_process(None).unwrap(), (node + 10).min(19));
     for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
         let entry = entry.unwrap();
         let Ok(link) = std::fs::read_link(entry.path()) else { continue };

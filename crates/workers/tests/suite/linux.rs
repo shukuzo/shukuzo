@@ -34,7 +34,7 @@ pub(crate) fn proc_soft_data_limit(pid: Pid) -> usize {
     rest.split_ascii_whitespace().next().unwrap().parse().unwrap()
 }
 
-fn proc_sched_policy() -> u32 {
+pub(crate) fn proc_sched_policy() -> u32 {
     let stat = fs::read_to_string("/proc/self/stat").unwrap();
     let after = stat.rsplit_once(')').unwrap().1;
     // Field 3 is index 0 after ')'; field 41 is scheduling policy (index 38).
@@ -60,7 +60,6 @@ pub(crate) fn assert_child_policy() {
     let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
     assert_eq!(dumpable, 0, "child must not be dumpable");
     assert_eq!(process::parent_process_death_signal().unwrap(), Some(Signal::KILL));
-    assert_eq!(proc_sched_policy(), u32::try_from(libc::SCHED_IDLE).unwrap());
     assert_eq!(fs::read_to_string("/proc/self/oom_score_adj").unwrap().trim_ascii(), "1000");
     let data = process::getrlimit(Resource::Data);
     assert!(data.current.unwrap() >= (2 << 20));
@@ -472,6 +471,7 @@ pub(crate) fn reuse_after_growth(mut socket: UnixStream) {
 pub(crate) fn inherited() {
     assert_single_thread();
     assert_child_policy();
+    assert_eq!(proc_sched_policy(), u32::try_from(libc::SCHED_IDLE).unwrap());
     let pid = process::getpid().as_raw_pid();
     let expected_statm = format!("/proc/{pid}/statm");
     let expected_fd_dir = format!("/proc/{pid}/fd");

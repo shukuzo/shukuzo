@@ -269,14 +269,13 @@ fn map_probe(query_bytes: usize) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_scheduling_and_oom() -> io::Result<()> {
+fn enter_idle_class() -> io::Result<()> {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: pid 0 targets the calling process; param is a valid sched_param for SCHED_IDLE.
     let status = unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) };
     if status != 0_i32 {
         return Err(Error::last_os_error());
     }
-    File::options().write(true).open("/proc/self/oom_score_adj")?.write_all(b"1000")?;
     Ok(())
 }
 
@@ -315,7 +314,7 @@ pub(crate) fn install_isolation(grants: UnixStream) -> io::Result<usize> {
     apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
     apply_rlimit(Resource::Stack, stack, stack)?;
     // `oom_score_adj` must be written before `NotDumpable` reassigns `/proc/self/*` to root.
-    apply_scheduling_and_oom()?;
+    File::options().write(true).open("/proc/self/oom_score_adj")?.write_all(b"1000")?;
     map_probe(query)?;
     shukuzo_allocator::install(grants, query)?;
     Ok(stack)
@@ -340,6 +339,7 @@ fn declare<T, E: core::fmt::Display>(
     socket: UnixStream,
     grants: UnixStream,
 ) -> io::Result<(T, Box<[u8]>)> {
+    enter_idle_class()?;
     let stack = install_isolation(grants)?;
     let altstack = install_stack_handler()?;
     let declaration = load(socket).map_err(|error| Error::other(format!("{error}")))?;
