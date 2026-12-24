@@ -391,11 +391,16 @@ impl Drop for Compiler {
 }
 
 fn compile(queue: &Queue, engine: &Engine, pages: u32, background: Background) {
-    let priority = shukuzo_wasm_form::background(background);
+    if let Err(error) = shukuzo_wasm_form::background(background) {
+        tracing::warn!(
+            target: "shukuzo::executor",
+            %error,
+            "Cannot lower runtime compiler priority; compiling at default priority"
+        );
+    }
     // Bound: each pass takes one queued code until the executor closes the queue.
     while let Some(Job { announce, form, load }) = queue.next() {
-        let result = priority.as_ref().map_err(access).and_then(|()| load());
-        let state = match result {
+        let state = match load() {
             Ok(blob) => form.prepare(engine, &blob, pages),
             Err(error) => Outcome::Failed(Arc::new(error)),
         };

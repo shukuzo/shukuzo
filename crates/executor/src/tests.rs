@@ -1158,3 +1158,23 @@ fn a_failed_install_can_be_requested_again() {
     let Err(old) = first.wait(None) else { panic!("the first result changed") };
     assert!(Arc::ptr_eq(&error, &old));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_form_compiles_when_priority_change_fails() {
+    let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
+    let wasm = tagged(15);
+    let hash = sp_crypto_hashing::blake2_256(&wasm);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "isolate thread priority mutation to a child thread"
+    )]
+    std::thread::spawn(move || {
+        shukuzo_wasm_form::background(shukuzo_wasm_form::capture_background()).unwrap();
+        shukuzo_wasm_form::background(shukuzo_wasm_form::capture_background()).unwrap();
+        let form = executor.worker_form(&hash, move || Ok(Arc::from(wasm))).unwrap();
+        drop(form.wait(None).unwrap());
+    })
+    .join()
+    .unwrap();
+}
