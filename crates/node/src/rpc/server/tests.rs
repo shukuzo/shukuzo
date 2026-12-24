@@ -88,18 +88,12 @@ impl Server {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches the server startup parameters exercised by HTTP/WS transport tests"
-)]
 fn start(
-    _store: &Weak<shukuzo_store::Store>,
     bound: Bound,
     registry: Option<&Registry>,
     runtime: &tokio::runtime::Handle,
     module: RpcModule<()>,
     entries: Entries,
-    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
     serving: Arc<Semaphore>,
     first_request: Duration,
 ) -> Result<(Server, Arc<Methods>), BoxError> {
@@ -108,7 +102,7 @@ fn start(
         registry,
         runtime,
         crate::rpc::RemoteRpc::from_parts(module, entries),
-        id_provider,
+        None,
         serving,
         first_request,
     )?;
@@ -137,13 +131,11 @@ async fn input_completion_larger_than_the_root_is_refused_at_startup() {
     };
     let runtime = tokio::runtime::Handle::current();
     let result = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &runtime,
         RpcModule::new(()),
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(1)),
         sockets::FIRST_REQUEST,
     );
@@ -193,31 +185,6 @@ fn proxy_headers_validate_every_stanza_without_retaining_the_collection() {
     }
 }
 
-#[test]
-fn input_root_is_one_fixed_allowance_for_every_listener() {
-    let root = input().unwrap();
-    let expected = Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes();
-    assert_eq!(root.limit(), expected);
-    let owners = [Arc::clone(&root), Arc::clone(&root)];
-    assert!(Arc::ptr_eq(&owners[0], &owners[1]));
-    let large_pool = expected - budget::SMALL_RESERVE_BYTES;
-    let half = large_pool / 2;
-    let first = owners[0].charge(half).unwrap();
-    let second = owners[1].charge(large_pool - half).unwrap();
-    assert_eq!(root.remaining(), budget::SMALL_RESERVE_BYTES);
-    // Large charges cannot consume the small reserve, while small charges still succeed.
-    assert_eq!(
-        owners[0].charge(SMALL_CREDIT_BYTES + 1).map_err(StoreError::from).unwrap_err().kind(),
-        shukuzo_store::ErrorKind::Exhausted
-    );
-    let small = owners[0].charge(SMALL_CREDIT_BYTES).unwrap();
-    drop(small);
-    drop(first);
-    assert_eq!(owners[1].remaining(), half + budget::SMALL_RESERVE_BYTES);
-    drop(second);
-    assert_eq!(root.remaining(), expected);
-}
-
 #[tokio::test]
 async fn a_thousand_partial_requests_per_transport_share_input_without_waiting() {
     let config = RpcConfiguration {
@@ -228,13 +195,11 @@ async fn a_thousand_partial_requests_per_transport_share_input_without_waiting()
     let bound = bind(&config, NonZero::<usize>::MIN).unwrap();
     let root = Arc::clone(bound.budget());
     let (server, methods) = start(
-        &Weak::new(),
         bound,
         None,
         &tokio::runtime::Handle::current(),
         RpcModule::new(()),
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(2)),
         sockets::FIRST_REQUEST,
     )
@@ -255,7 +220,11 @@ async fn a_thousand_partial_requests_per_transport_share_input_without_waiting()
             ws.write_all(&[0x81, 0xBC, 0, 0, 0, 0, b'{']).await.unwrap();
             clients.push(ws);
         }
-        let pair = 4 * input::READ_BYTES + 139 + 6 + 60 + input::websocket_workspace(60);
+        let pair = 4 * input::READ_BYTES
+            + websocket::CONTROL_INPUT_BYTES
+            + 6
+            + 60
+            + input::websocket_workspace(60);
         let total = root.limit();
         while root.remaining() != total - 1000 * pair {
             assert_eq!(root.waiting(), 0);
@@ -295,13 +264,11 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
         (RpcModule::new(()), crate::rpc::answer::tests::native_entries()),
     ] {
         let (server, methods) = start(
-            &Weak::new(),
             bind(&config, NonZero::<usize>::MIN).unwrap(),
             None,
             &runtime,
             module,
             entries,
-            None,
             Arc::new(Semaphore::new(4)),
             sockets::FIRST_REQUEST,
         )
@@ -459,13 +426,11 @@ async fn a_request_queued_before_start_gets_its_answer() {
     let mut module = RpcModule::new(());
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
     let _server = start(
-        &Weak::new(),
         bound,
         None,
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(1)),
         sockets::FIRST_REQUEST,
     )
@@ -499,13 +464,11 @@ async fn sockets_hold_the_connection_limit_from_accept() {
         let bound = bind(&config, NonZero::<usize>::MIN).unwrap();
         let address = bound.addresses()[0];
         let served = start(
-            &Weak::new(),
             bound,
             registry,
             &tokio::runtime::Handle::current(),
             module,
             Vec::new(),
-            None,
             Arc::new(Semaphore::new(4)),
             deadline,
         )
@@ -644,13 +607,11 @@ async fn websocket_upgrades_follow_the_origin_list() {
     let mut module = RpcModule::new(());
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -703,13 +664,11 @@ async fn notifications_beyond_the_response_size_end_the_session() {
         })
         .unwrap();
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -749,13 +708,11 @@ async fn unknown_method_names_share_one_metric_label() {
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
     let registry = Registry::new();
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         Some(&registry),
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -836,13 +793,11 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     config.port = 0;
     let registry = Registry::new();
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         Some(&registry),
         &tokio::runtime::Handle::current(),
         module(),
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -970,13 +925,11 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     config.rate_limit_whitelisted_ips = vec!["192.0.2.0/24".parse().unwrap()];
     config.addr = Some(vec![optional, available]);
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module(),
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -1046,13 +999,11 @@ fn shutdown_drops_methods_before_listeners_start() {
     };
     // reason: the `Handle::block_on` call binds the socket but does not run this runtime's queued tasks.
     let owned = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         runtime.handle(),
         module,
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -1097,13 +1048,11 @@ async fn ws_calls_beyond_the_buffer_wait_for_a_slot() {
         .unwrap();
     let _ = module.register_method("fast", |_, _, _| "ran").unwrap();
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -1169,13 +1118,11 @@ async fn blocking_permit_survives_http_disconnect() {
     let _ = module.register_method("fast", |_, _, _| "ran").unwrap();
     let pool = Arc::new(Semaphore::new(1));
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::clone(&pool),
         sockets::FIRST_REQUEST,
     )
@@ -1249,13 +1196,11 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     let pool = Arc::new(Semaphore::new(POINT_PARALLELISM));
     let registry = Registry::new();
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         Some(&registry),
         &tokio::runtime::Handle::current(),
         module,
         vec![("point", point)],
-        None,
         Arc::clone(&pool),
         sockets::FIRST_REQUEST,
     )
@@ -1361,13 +1306,11 @@ async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
     let module = crate::rpc::answer::pool_exempt(module, &["system_health"]);
     let pool = Arc::new(Semaphore::new(POINT_PARALLELISM));
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&config, NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::clone(&pool),
         sockets::FIRST_REQUEST,
     )
@@ -1600,13 +1543,11 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
             .unwrap();
     }
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&configuration(), NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         crate::rpc::answer::pool_exempt(module, &["state_call"]),
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(WS_PARALLELISM)),
         sockets::FIRST_REQUEST,
     )
@@ -1690,13 +1631,11 @@ async fn head_answers_carry_no_body() {
     let mut module = RpcModule::new(());
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
     let (server, _methods) = start(
-        &Weak::new(),
         bind(&configuration(), NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
         Vec::new(),
-        None,
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
@@ -1938,6 +1877,10 @@ fn bootstrap_configuration_round_trips_operator_flags() {
 
 #[tokio::test]
 async fn root_budget_scales_with_query_memory_and_admits_stock_response_limit() {
+    assert_eq!(
+        input().unwrap().limit(),
+        Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes()
+    );
     let stock_limit = RpcConfiguration {
         max_request_size: 15,
         max_response_size: answer_megabytes(15),
@@ -2061,9 +2004,9 @@ async fn large_answers_do_not_starve_system_health_and_health_endpoint() {
 
 #[tokio::test]
 async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
-    let filter_budget =
-        Arc::new(Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap());
     let root = root_budget(256 << 20).unwrap();
+    let held_filter = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&held_filter);
     let mut module = RpcModule::new(());
     let _ = module
         .register_method("system_health", |_, _, _| {
@@ -2075,11 +2018,11 @@ async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
         })
         .unwrap();
     let _ = module
-        .register_method("eth_drainFilters", |_, _, ext| {
+        .register_method("eth_drainFilters", move |_, _, ext| {
             let owner = ext.get::<crate::rpc::eth::filters::Owner>().unwrap();
             let full = owner.budget.charge(owner.budget.limit()).unwrap();
             let _ = owner.budget.charge(1).unwrap_err();
-            drop(full);
+            *slot.lock() = Some(full);
             owner.budget.limit()
         })
         .unwrap();
@@ -2099,24 +2042,35 @@ async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
     )
     .unwrap();
     let address = server.listen_addrs()[0];
-    let _saturated = filter_budget.charge(filter_budget.limit()).unwrap();
-    let mut client = TcpStream::connect(address).await.unwrap();
-    let body = br#"{"jsonrpc":"2.0","id":1,"method":"eth_drainFilters","params":[]}"#;
-    let request = format!(
-        "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
-    );
-    client.write_all(request.as_bytes()).await.unwrap();
-    client.write_all(body).await.unwrap();
-    let mut reply = Vec::new();
-    let _ = client.read_to_end(&mut reply).await.unwrap();
-    let text = String::from_utf8_lossy(&reply);
+    let drain = http(
+        address,
+        http::Method::POST,
+        "/",
+        "localhost",
+        Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"eth_drainFilters","params":[]}"#),
+    )
+    .await;
+    assert_eq!(drain.status(), http::StatusCode::OK);
     assert!(
-        text.contains(&crate::rpc::eth::filters::FILTER_BUDGET_BYTES.to_string()),
-        "expected dedicated 32 MiB Eth filter budget, got {text}"
+        String::from_utf8_lossy(drain.body())
+            .contains(&crate::rpc::eth::filters::FILTER_BUDGET_BYTES.to_string())
     );
-    assert_eq!(root.remaining(), root.limit());
+    assert!(root.remaining() <= root.limit() - crate::rpc::eth::filters::FILTER_BUDGET_BYTES);
+    let health = http(address, http::Method::GET, "/health", "localhost", Bytes::new()).await;
+    assert_eq!(health.status(), http::StatusCode::OK);
+    let rpc_health = http(
+        address,
+        http::Method::POST,
+        "/",
+        "localhost",
+        Bytes::from_static(br#"{"jsonrpc":"2.0","id":2,"method":"system_health","params":[]}"#),
+    )
+    .await;
+    assert_eq!(rpc_health.status(), http::StatusCode::OK);
+    assert!(String::from_utf8_lossy(rpc_health.body()).contains("\"peers\":1"));
+    drop(held_filter.lock().take());
     drop(server);
+    assert_eq!(root.remaining(), root.limit());
 }
 
 #[tokio::test]
@@ -2170,18 +2124,25 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
         serde_json::json!({"jsonrpc":"2.0","id":1,"result":"ok"})
     );
     assert_eq!(sockets.available(), 0);
-    // Let both keep-alive tasks finish flushing and park in the shared `Idle` table.
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Connecting a 3rd client on listener B must evict an idle connection across the shared pool
-    // while keeping total admitted sockets strictly <= 2.
+    // Connecting a 3rd client on listener B must evict an idle connection across the shared pool.
     let mut client_c = TcpStream::connect(*second_address).await.unwrap();
     client_c.write_all(request.as_bytes()).await.unwrap();
     assert_eq!(
         connection::tests::answer(&mut client_c, &mut Vec::new()).await,
         serde_json::json!({"jsonrpc":"2.0","id":1,"result":"ok"})
     );
-    assert!(sockets.available() <= 2);
+    assert_eq!(sockets.available(), 0);
+    let evicted = wait::completed("one idle client sees EOF after eviction", async {
+        let mut buf_a = [0_u8; 1];
+        let mut buf_b = [0_u8; 1];
+        tokio::select! {
+            res = client_a.read(&mut buf_a) => res,
+            res = client_b.read(&mut buf_b) => res,
+        }
+    })
+    .await;
+    assert!(matches!(evicted, Ok(0) | Err(_)), "expected evicted client EOF, got {evicted:?}");
 
     drop((client_a, client_b, client_c));
     wait::completed("shared sockets return every permit", async {

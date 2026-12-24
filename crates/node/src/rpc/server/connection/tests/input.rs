@@ -679,7 +679,10 @@ async fn idle_websocket_keepalive_uses_its_charged_control_storage_when_input_is
             let _ = client.read_exact(&mut ping).await.unwrap();
             assert_eq!(ping, [0x89, 0]);
             acknowledge_and_probe(&mut client).await;
-            assert_eq!(root.remaining(), INPUT_BYTES - 139);
+            assert_eq!(
+                root.remaining(),
+                INPUT_BYTES - crate::rpc::server::websocket::CONTROL_INPUT_BYTES
+            );
             let occupied = root.charge(root.remaining()).unwrap();
             tokio::time::pause();
             tokio::time::advance(crate::sockets::KEEPALIVE).await;

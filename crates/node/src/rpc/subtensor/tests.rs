@@ -375,3 +375,27 @@ fn decimal_array_length_matches_the_rendered_answer() {
         assert_eq!(crate::rpc::subtensor::decimal_array_length(answer), rendered.len());
     }
 }
+
+#[test]
+fn u8_u16_list_account_bytes_and_alias_duplicates() {
+    let selective = crate::rpc::subtensor::METHODS
+        .iter()
+        .find(|method| method.name == "subnetInfo_getSelectiveMechagraph")
+        .unwrap();
+    let (args, at) = selective
+        .parameters(&Params::new(Some(r#"{"netuid":1,"mecid":2,"metagraph_index":[3,4]}"#)))
+        .unwrap();
+    assert_eq!(selective.input(&args).unwrap(), (1_u16, 2_u8, vec![3_u16, 4_u16]).encode());
+    assert_eq!(at, None);
+    let twice = r#"{"netuid":1,"mecid":2,"metagraph_index":[3],"metagraphIndex":[4]}"#;
+    assert!(selective.parameters(&Params::new(Some(twice))).is_err());
+    let delegate = crate::rpc::subtensor::METHODS
+        .iter()
+        .find(|method| method.name == "delegateInfo_getDelegate")
+        .unwrap();
+    let raw = [5_u8; 32];
+    let params = format!("[{raw:?}]");
+    let (args, at) = delegate.parameters(&Params::new(Some(&params))).unwrap();
+    assert_eq!(delegate.input(&args).unwrap(), raw);
+    assert_eq!(at, None);
+}

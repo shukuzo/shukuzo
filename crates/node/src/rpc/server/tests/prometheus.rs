@@ -5,8 +5,6 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use futures::FutureExt as _;
 use http_body_util::BodyExt as _;
-use sc_service::config::PrometheusConfig;
-use shukuzo_test_utils::directory::Scratch;
 use shukuzo_test_utils::wait;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Histogram, HistogramOpts, IntCounter};
@@ -85,20 +83,14 @@ fn same_headers(
     }
 }
 
-/// The SDK's exporter at `reference` and the node's at `address`, with the scratch directory
-/// and the tasks serving them.
+/// The SDK's exporter at `reference` and the node's at `address`, with the tasks serving them.
 struct Endpoints {
-    directory: Scratch,
     reference: SocketAddr,
     address: SocketAddr,
     tasks: JoinSet<()>,
 }
 
-async fn endpoints() -> Endpoints {
-    endpoints_with_timeout(crate::sockets::FIRST_REQUEST).await
-}
-
-async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
+fn sample_registry() -> Registry {
     let registry = Registry::new_custom(
         Some(String::from("shukuzo")),
         Some(HashMap::from([(String::from("chain"), String::from("generated\n\"chain\\"))])),
@@ -113,42 +105,16 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
             .unwrap();
     histogram.observe(1.5);
     registry.register(Box::new(histogram)).unwrap();
+    registry
+}
 
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let reference = reserved.local_addr().unwrap();
-    drop(reserved);
-    let mut endpoint =
-        Box::pin(substrate_prometheus_endpoint::init_prometheus(reference, registry.clone()));
-    assert!(endpoint.as_mut().now_or_never().is_none());
-    let mut tasks = JoinSet::new();
-    let _ = tasks.spawn(async move { endpoint.await.unwrap() });
-
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain = directory.path().join("chain.json");
-    let document = shukuzo_test_support::generated::document(&[]);
-    std::fs::write(&chain, &document).unwrap();
-    let (run, mut config) = crate::tests::configured(
-        &document,
-        &[
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            directory.path().to_str().unwrap(),
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--rpc-port=0",
-            "--no-prometheus",
-        ],
-    );
-    let port = SocketAddr::from(([127, 0, 0, 1], 0));
-    config.prometheus_config = Some(PrometheusConfig { port, registry });
-    let (serving, _) =
-        crate::rpc::reserve(&config, &run, core::num::NonZero::<usize>::MIN).unwrap().release();
-    let crate::rpc::ChildListeners { rpc: rpc_listeners, prometheus: listener, registry } =
-        serving.into_child_listeners();
-    let listener = listener.unwrap();
-    let registry = registry.unwrap();
+async fn local_endpoint(first_request: Duration) -> (SocketAddr, JoinSet<()>) {
+    let registry = sample_registry();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let boundary = boundary(&[]);
+    let mut tasks = JoinSet::new();
     let _ = tasks.spawn(async move {
         crate::rpc::server::prometheus::serve_remote(
             listener,
@@ -160,8 +126,19 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
         .await
         .unwrap();
     });
-    drop(rpc_listeners);
-    Endpoints { directory, reference, address, tasks }
+    (address, tasks)
+}
+
+async fn endpoints() -> Endpoints {
+    let (address, mut tasks) = local_endpoint(crate::sockets::FIRST_REQUEST).await;
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reference = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut endpoint =
+        Box::pin(substrate_prometheus_endpoint::init_prometheus(reference, sample_registry()));
+    assert!(endpoint.as_mut().now_or_never().is_none());
+    let _ = tasks.spawn(async move { endpoint.await.unwrap() });
+    Endpoints { reference, address, tasks }
 }
 
 fn request(address: &SocketAddr) -> http::Request<http_body_util::Full<Bytes>> {
@@ -214,7 +191,7 @@ fn scrape() -> http::Request<http_body_util::Full<Bytes>> {
 
 #[tokio::test]
 async fn socket_capacity_is_held_until_close() {
-    let Endpoints { directory: _directory, address, mut tasks, reference: _ } = endpoints().await;
+    let (address, mut tasks) = local_endpoint(crate::sockets::FIRST_REQUEST).await;
     let mut clients = JoinSet::new();
     let mut held = Vec::new();
     // reason: the exporter admits 64 sockets, including scrapers between requests.
@@ -250,7 +227,7 @@ async fn socket_capacity_is_held_until_close() {
 
 #[tokio::test]
 async fn listener_drop_ends_its_connections() {
-    let Endpoints { directory: _directory, address, mut tasks, reference: _ } = endpoints().await;
+    let (address, mut tasks) = local_endpoint(crate::sockets::FIRST_REQUEST).await;
     let mut clients = JoinSet::new();
     let mut sender = persistent(&address, &mut clients).await;
     let response = tokio::time::timeout(Duration::from_secs(3), sender.send_request(scrape()))
@@ -279,7 +256,7 @@ async fn listener_drop_ends_its_connections() {
 
 #[tokio::test]
 async fn listener_drop_ends_its_http2_connections() {
-    let Endpoints { directory: _directory, address, mut tasks, reference: _ } = endpoints().await;
+    let (address, mut tasks) = local_endpoint(crate::sockets::FIRST_REQUEST).await;
     let socket = TcpStream::connect(address).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http2::handshake(
         hyper_util::rt::TokioExecutor::new(),
@@ -317,7 +294,7 @@ async fn listener_drop_ends_its_http2_connections() {
 
 #[tokio::test]
 async fn http2_flow_control_keeps_the_output_deadline() {
-    let Endpoints { directory: _directory, address, mut tasks, reference: _ } = endpoints().await;
+    let (address, mut tasks) = local_endpoint(crate::sockets::FIRST_REQUEST).await;
     let socket = TcpStream::connect(address).await.unwrap();
     let mut builder =
         hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
@@ -371,7 +348,7 @@ async fn http2_flow_control_keeps_the_output_deadline() {
 
 #[tokio::test]
 async fn small_http2_window_preserves_every_response_byte() {
-    let Endpoints { directory: _directory, reference, address, mut tasks } = endpoints().await;
+    let Endpoints { reference, address, mut tasks } = endpoints().await;
     let expected = tokio::time::timeout(
         Duration::from_secs(3),
         answer(&reference, http::Method::GET, "/metrics", Protocol::Http2),
@@ -396,8 +373,7 @@ async fn small_http2_window_preserves_every_response_byte() {
 async fn incomplete_input_and_idle_keep_alive_expire() {
     // reason: unlike the SDK exporter, incomplete input and idle HTTP/1 keep-alive cannot hold
     // a socket indefinitely.
-    let Endpoints { directory: _directory, address, mut tasks, reference: _ } =
-        endpoints_with_timeout(Duration::from_millis(500)).await;
+    let (address, mut tasks) = local_endpoint(Duration::from_millis(500)).await;
     let mut quiet = TcpStream::connect(address).await.unwrap();
     let mut partial = TcpStream::connect(address).await.unwrap();
     partial.write_all(b"GET /metrics HTTP/1.1\r\nHost:").await.unwrap();
@@ -441,7 +417,7 @@ async fn incomplete_input_and_idle_keep_alive_expire() {
 
 #[tokio::test]
 async fn answers_as_the_sdk_endpoint() {
-    let Endpoints { directory: _directory, reference, address, mut tasks } = endpoints().await;
+    let Endpoints { reference, address, mut tasks } = endpoints().await;
     for (protocol, http2) in [(Protocol::Http1, "false"), (Protocol::Http2, "true")] {
         for method in
             ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "REPORT"]
@@ -484,7 +460,7 @@ async fn answers_as_the_sdk_endpoint() {
 
 #[tokio::test]
 async fn http2_head_completes_without_the_sdk_protocol_error() {
-    let Endpoints { directory: _directory, reference, address, mut tasks } = endpoints().await;
+    let Endpoints { reference, address, mut tasks } = endpoints().await;
     let mut answers = Vec::new();
     for path in PATHS {
         let expected = wait::completed(
