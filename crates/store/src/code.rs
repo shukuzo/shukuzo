@@ -25,22 +25,16 @@ pub(crate) mod history;
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[derive(Clone)]
-enum Kind {
-    Storage(Arc<Code>),
-    Substitute { from: u32, code: Arc<Code> },
-}
-
 /// A runtime selected from one authenticated source state and its chain input.
-///
 #[derive(Clone)]
 pub struct Selection {
-    kind: Kind,
+    code: Arc<Code>,
+    substitute: Option<u32>,
 }
 
 impl fmt::Debug for Selection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Selection").field("substitute", &self.substitute()).finish_non_exhaustive()
+        f.debug_struct("Selection").field("substitute", &self.substitute).finish_non_exhaustive()
     }
 }
 
@@ -152,7 +146,7 @@ fn merge(next: &Run, kept: &mut Run) -> bool {
     }
     let same = match (&kept.selection, &next.selection) {
         (None, None) => true,
-        (Some(left), Some(right)) => left.kind.same(&right.kind),
+        (Some(left), Some(right)) => left.same(right),
         _ => false,
     };
     if same {
@@ -431,54 +425,26 @@ impl Selection {
         number: u32,
         code: Arc<Code>,
     ) -> Self {
-        Self { kind: Kind::new(chain, runtimes, number, code) }
+        match replaced(chain, number, code.version().spec_version) {
+            None => Self { code, substitute: None },
+            Some((from, replacement)) => {
+                Self { code: runtimes.attach(replacement), substitute: Some(from) }
+            }
+        }
     }
 
     /// The code to run: the state's own or the chain input's substitute.
     pub fn code(&self) -> &Code {
-        self.kind.code()
+        &self.code
     }
 
     /// The block from which the chain input's substitute replaces the state's code, where one does.
     pub fn substitute(&self) -> Option<u32> {
-        match self.kind {
-            Kind::Storage(_) => None,
-            Kind::Substitute { from, code: _ } => Some(from),
-        }
-    }
-}
-
-impl Kind {
-    pub(crate) fn new(
-        chain: &Chain,
-        runtimes: &runtime::Cache,
-        number: u32,
-        code: Arc<Code>,
-    ) -> Self {
-        match replaced(chain, number, code.version().spec_version) {
-            None => Self::Storage(code),
-            Some((from, replacement)) => {
-                Self::Substitute { from, code: runtimes.attach(replacement) }
-            }
-        }
-    }
-
-    fn code(&self) -> &Code {
-        match self {
-            Self::Storage(code) | Self::Substitute { code, from: _ } => code,
-        }
+        self.substitute
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.code().hash() == other.code().hash()
-            && match (self, other) {
-                (Self::Storage(_), Self::Storage(_)) => true,
-                (
-                    Self::Substitute { from: left, code: _ },
-                    Self::Substitute { from: right, code: _ },
-                ) => left == right,
-                _ => false,
-            }
+        self.code.hash() == other.code.hash() && self.substitute == other.substitute
     }
 }
 
@@ -589,7 +555,7 @@ pub(crate) fn before_ethereum(
     if crate::ethereum::api_version(&code).is_some() {
         return false;
     }
-    crate::ethereum::api_version(Kind::new(chain, runtimes, number, code).code()).is_none()
+    crate::ethereum::api_version(Selection::new(chain, runtimes, number, code).code()).is_none()
 }
 
 fn source(state: &FlatStorage) -> Result<(crate::block::Key, H256), StoreError> {

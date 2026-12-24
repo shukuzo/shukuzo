@@ -471,7 +471,9 @@ impl History {
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
         if matches!(entry, Entry::Extrinsics) {
-            return self.body_rows(blocks.clone(), budget).map(drop);
+            self.sources.published.kept_from(*blocks.start())?;
+            let rows = self.windowed(blocks.clone(), budget)?;
+            return availability::require(&rows, &BTreeSet::from([Entry::Extrinsics]));
         }
         availability::requested(blocks, &self.head)?;
         let beyond = *blocks.start() < *self.blocks.start() || *blocks.end() > *self.blocks.end();
@@ -481,17 +483,6 @@ impl History {
         }
         let first = self.held(entry, blocks).next().transpose()?;
         availability::selection::require(first, blocks)
-    }
-
-    fn body_rows(
-        &self,
-        blocks: RangeInclusive<u32>,
-        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<Rows, StoreError> {
-        self.sources.published.kept_from(*blocks.start())?;
-        let rows = self.windowed(blocks, budget)?;
-        availability::require(&rows, &BTreeSet::from([Entry::Extrinsics]))?;
-        Ok(rows)
     }
 
     /// Availability rows of the captured bodies over `blocks`, from the body floor.
