@@ -18,7 +18,7 @@ use crate::rpc::eth::simulation::Abi;
 use crate::rpc::eth::wire::{Bytes, HashParams};
 use crate::rpc::eth::{EthError, read, transaction};
 use crate::rpc::remote::services::RemotePool;
-use crate::rpc::{RpcError, RuntimeCalls};
+use crate::rpc::{RpcError, RuntimeCalls, concurrency};
 
 #[derive(Deserialize)]
 struct RawTransaction {
@@ -41,6 +41,7 @@ pub(crate) fn module(
             let best = calls.client.info().best_hash;
             let message = "cannot access `ConvertTransactionRuntimeApi`";
             let native = convert(calls, &ext, &best, transaction, message).await?;
+            let _permit_guard = concurrency::admit(&ext).await;
             let _ = pool
                 .submit_one(best, TransactionSource::Local, native)
                 .await

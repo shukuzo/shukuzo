@@ -212,13 +212,10 @@ pub(crate) async fn admit_runtime(
     }
 }
 
-/// Admits and offloads a blocking boundary read onto Tokio's blocking pool for an active
-/// subscription or a pool-exempt RPC call.
-pub(crate) async fn read<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> + Send + 'static>(
-    extensions: &Extensions,
-    work: F,
-) -> Result<T, RpcError> {
-    let permit = if let Some(subscription) = extensions.get::<Arc<Subscription>>() {
+/// Admits one boundary call of an active subscription or a pool-exempt RPC call. A call admitted at
+/// dispatch holds its permits already.
+pub(crate) async fn admit(extensions: &Extensions) -> Option<Permits> {
+    if let Some(subscription) = extensions.get::<Arc<Subscription>>() {
         Some(subscription.admit().await)
     } else if extensions.get::<Permits>().is_none()
         && let Some(connection) = extensions.get::<Connection>()
@@ -226,7 +223,15 @@ pub(crate) async fn read<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> +
         Some(connection.acquire().await)
     } else {
         None
-    };
+    }
+}
+
+/// Admits and offloads a blocking boundary read onto Tokio's blocking pool.
+pub(crate) async fn read<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> + Send + 'static>(
+    extensions: &Extensions,
+    work: F,
+) -> Result<T, RpcError> {
+    let permit = admit(extensions).await;
     crate::blocking::run(move || {
         let _permit_guard = permit;
         work()
