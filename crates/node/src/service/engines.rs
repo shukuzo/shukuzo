@@ -501,6 +501,7 @@ impl BlockImport<Block> for Engines {
                 if chain.is_none() {
                     self.count(crate::probe::Site::BabeChained, 1);
                     *chain = Some(babe);
+                    self.babe.built.lock().clear();
                 }
             }
             Ok(imported)
@@ -564,5 +565,9 @@ pub(crate) mod tests {
             engines.counts.counted(crate::probe::Site::BabeBuilt),
             engines.counts.counted(crate::probe::Site::BabeChained) > 0,
         )
+    }
+
+    pub(crate) fn cached(engines: &crate::service::engines::Engines) -> usize {
+        engines.babe.built.lock().len()
     }
 }

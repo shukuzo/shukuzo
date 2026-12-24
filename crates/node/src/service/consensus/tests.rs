@@ -470,6 +470,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     ));
     let selected = Arc::clone(&*publication.borrow());
     assert!(matches!(selected.as_ref(), ConsensusMode::Babe(_)));
+    assert_eq!(crate::service::engines::tests::cached(&engines.engines), 0);
 
     let before_import = babe_rpc::unchanged(&rpc, engines).await;
     assert_eq!(before_import["error"]["code"], serde_json::json!(9002));
