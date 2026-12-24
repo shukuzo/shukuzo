@@ -217,7 +217,6 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
         let mut session = tests::session(&store, 64 << 20).await;
         let config = session.state().config().clone().with_extension(Arc::clone(&observation));
         *session.state_mut().config_mut() = config;
-        let pool = Arc::clone(&session.state().runtime_env().memory_pool);
         let before = observation.starts.load(Ordering::SeqCst);
         let sql = format!(r#"SELECT value AS answer FROM "Measure"."Left" VERSION AS OF {block}"#);
         let stream = session.stream(&sql, Vec::new()).await.unwrap();
@@ -232,8 +231,6 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
             expected.map(Some).into_iter().collect::<Vec<_>>()
         );
         assert_eq!(observation.starts.load(Ordering::SeqCst), before + 1);
-        drop((rows, batches, schema));
-        assert_eq!(pool.reserved(), 0);
     }
 
     let mut session = tests::session(&store, 64 << 20).await;

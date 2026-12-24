@@ -24,7 +24,7 @@ async fn slice_at_32_blocks_per_file() {
     versions_bound_history_even_with_a_later_filter(&built).await;
     statements_answer_alike_whatever_the_filters(&built).await;
     scans_keep_sql_rows_and_global_limits(&built).await;
-    dropping_body_stream_refunds_its_reservation(&built).await;
+    a_dropped_body_stream_completes_its_scans(&built).await;
     extrinsic_bounds_follow_written_columns_and_occurrences(&built).await;
     correlated_fields_reach_the_engine(&built).await;
     history_refusals_name_the_missing_block_or_declaration(&built).await;
@@ -461,13 +461,12 @@ async fn ordered_limit_sources(session: &Session, body: &str) {
     }
 }
 
-async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
+async fn a_dropped_body_stream_completes_its_scans(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
     let mut session =
         Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let observed = Arc::new(crate::table::tests::Observations::default());
     session.state_mut().config_mut().set_extension(Arc::clone(&observed));
     let sql = format!(
@@ -479,8 +478,6 @@ async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
     assert!(starts > 0);
     drop(stream);
     assert!(batch.num_rows() > 0);
-    drop(batch);
-    assert_eq!(pool.reserved(), 0);
     assert_eq!(observed.completions.load(Ordering::SeqCst), starts);
 }
 

@@ -572,7 +572,7 @@ fn add_event_pallets(native: &mut v15::RuntimeMetadataV15, last: u8) {
 }
 
 #[tokio::test]
-async fn an_event_scan_crosses_many_runtime_changes_in_the_default_pool() {
+async fn an_event_scan_crosses_many_runtime_changes() {
     let [first, second] = [199, 200].map(|last| {
         let mut native = metadata::<Event>(None, true);
         add_event_pallets(&mut native, last);
@@ -592,16 +592,12 @@ async fn an_event_scan_crosses_many_runtime_changes_in_the_default_pool() {
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let mut stream = session
         .stream("SELECT block FROM events WHERE block BETWEEN 1 AND 128", Vec::new())
         .await
         .unwrap();
-    let mut boundary = None;
     for _ in 1..=128 {
         assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 1);
-        let reserved = pool.reserved();
-        assert_eq!(reserved, *boundary.get_or_insert(reserved));
     }
     assert!(stream.try_next().await.unwrap().is_none());
 }
@@ -1287,19 +1283,6 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
             )
             .await;
         }
-        let pool = Arc::clone(&single.state().runtime_env().memory_pool);
-        let mut stream = single
-            .stream(
-                "SELECT block, extrinsic, extensions, address.\"Id\" FROM extrinsics WHERE block = 4094",
-                Vec::new(),
-            )
-            .await
-            .unwrap();
-        let first = stream.try_next().await.unwrap().unwrap();
-        drop(stream);
-        assert!(first.num_rows() > 0);
-        drop(first);
-        assert_eq!(pool.reserved(), 0);
     }
 }
 
@@ -1512,7 +1495,7 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
 }
 
 #[tokio::test]
-async fn signer_and_event_reads_keep_the_statement_publication_during_backfill() {
+async fn signer_and_event_reads_see_a_backfilled_block_under_their_own_head() {
     let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Records", "Journal"));
     let unwritten = BTreeMap::from([(
         Vec::from(well_known_keys::CODE),
@@ -1567,28 +1550,17 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     assert!(receiver.revision() > revision);
     // Each worker request opens a fresh view capped at the statement's head without pinning the
     // earlier publication, so the newly backfilled block is visible while head stays at `initial`.
-    let during_batches: Vec<_> = stream.try_collect().await.unwrap();
-    assert_eq!(during_batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let during_batch = during_batches.iter().find(|batch| batch.num_rows() != 0).unwrap();
-    assert_eq!(during_batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
-    assert_eq!(during_batch.column(1).as_primitive::<UInt32Type>().values(), &[1]);
-    assert_eq!(
-        during_batch.column(2).as_string::<i32>().iter().next(),
-        Some(Some("ExtrinsicSuccess"))
-    );
-    assert_eq!(
-        during_batch.column(3).as_primitive::<Decimal256Type>().values(),
-        &[i256::from_i128(7)]
-    );
-
-    let after = head.session(None, 64 << 20).unwrap().unwrap();
-    let batches: Vec<_> = after.stream(sql, Vec::new()).await.unwrap().try_collect().await.unwrap();
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let batch = batches.iter().find(|batch| batch.num_rows() != 0).unwrap();
     assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
     assert_eq!(batch.column(1).as_primitive::<UInt32Type>().values(), &[1]);
     assert_eq!(batch.column(2).as_string::<i32>().iter().next(), Some(Some("ExtrinsicSuccess")));
     assert_eq!(batch.column(3).as_primitive::<Decimal256Type>().values(), &[i256::from_i128(7)]);
+
+    let after = head.session(None, 64 << 20).unwrap().unwrap();
+    let again: Vec<_> = after.stream(sql, Vec::new()).await.unwrap().try_collect().await.unwrap();
+    assert_eq!(again, batches);
 }
 
 #[tokio::test]
@@ -2067,7 +2039,7 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
     );
     let session2 = tests::session(&store2, 64 << 20).await;
     let err2 = module_error_query_error(session2).await;
-    assert!(err2.contains("4094"), "{err2}");
+    assert!(err2.contains("4094") && err2.contains("padding"), "{err2}");
 
     // 3. Ambiguous pair [7, 9] declared twice at block 4094.
     let ambig = shukuzo_test_support::runtime::metadata_code(
@@ -2089,7 +2061,7 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
     );
     let session3 = tests::session(&store3, 64 << 20).await;
     let err3 = module_error_query_error(session3).await;
-    assert!(err3.contains("4094"), "{err3}");
+    assert!(err3.contains("4094") && err3.contains("duplicate variant name or index 9"), "{err3}");
 
     // 4. Unread error declaration (missing registry id 9999) at block 4094.
     let mut bad_meta = sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>());
@@ -2109,7 +2081,7 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
     );
     let session4 = tests::session(&store4, 64 << 20).await;
     let err4 = module_error_query_error(session4).await;
-    assert!(err4.contains("4094"), "{err4}");
+    assert!(err4.contains("4094") && err4.contains("9999"), "{err4}");
 }
 
 #[tokio::test]

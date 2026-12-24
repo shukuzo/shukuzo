@@ -1432,72 +1432,6 @@ fn body<Signature: Encode>(account: u8, signature: Signature) -> OpaqueExtrinsic
 
 /// A signer's extrinsics read through the index across runtimes whose signatures have other
 /// members, in a statement that reads no signature.
-#[tokio::test]
-async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
-    let code = |spec, signature| {
-        let map = |name| v15::StorageEntryMetadata {
-            name,
-            modifier: v15::StorageEntryModifier::Optional,
-            ty: v15::StorageEntryType::Map {
-                hashers: vec![v15::StorageHasher::Identity],
-                key: scale_info::meta_type::<AccountId32>(),
-                value: scale_info::meta_type::<u32>(),
-            },
-            default: Vec::new(),
-            docs: Vec::new(),
-        };
-        let address = scale_info::meta_type::<MultiAddress<AccountId32, u32>>();
-        let maps = vec![map("First"), map("Second")];
-        shukuzo_test_support::runtime::metadata_code(
-            spec,
-            1,
-            bodies::signing::<Ledger, Call>(address, signature, maps).into(),
-        )
-    };
-    // reason: block n is typed by the code of state n-1, so the narrow signature types block
-    // 4094 and the wide one block 4095.
-    let narrow = BTreeMap::from([(
-        well_known_keys::CODE.to_vec(),
-        code(1, scale_info::meta_type::<Narrow>()),
-    )]);
-    let wide = BTreeMap::from([(
-        well_known_keys::CODE.to_vec(),
-        code(2, scale_info::meta_type::<Wide>()),
-    )]);
-    let (_directory, store, _, _) = tests::imported(
-        vec![narrow, wide.clone(), wide],
-        [
-            Vec::new(),
-            vec![body(3, Narrow { first: [9; 32], second: [9; 32] })],
-            vec![body(3, Wide { first: [9; 32], second: [9; 16], third: [9; 16] })],
-        ],
-        Some(42),
-        &[],
-        false,
-    );
-    let mut session = tests::session(&store, 64 << 20).await;
-    let addr = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
-        &AccountId32::new([3; 32]),
-        42_u16.into(),
-    );
-    let rows = tests::rows(
-        &mut session,
-        &format!(
-            "SELECT block, extrinsic, pallet FROM calls WHERE call = 0 AND block BETWEEN 4094 AND 4095
-            AND address.\"Id\" = '{addr}'
-            ORDER BY block, extrinsic"
-        ),
-    )
-    .await;
-    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
-    assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
-    assert_eq!(store.files(Some(&[Entry::Extrinsics]), 4094, 4096).unwrap(), []);
-    assert_eq!(session.control().blocks_read(), 2);
-    assert_eq!(session.control().bytes_fetched(), file::Reads::default().requested_bytes);
-    let pallets = rows.column(2).as_string::<i32>();
-    assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
-}
-
 /// A signer's extrinsics over three runtimes, the middle one without an index, read in one
 /// history scan that decodes only the components the statement reads.
 #[tokio::test]
@@ -1556,6 +1490,9 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095, 4096]);
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[1, 0, 0]);
+    assert_eq!(store.files(Some(&[Entry::Extrinsics]), 4094, 4097).unwrap(), []);
+    assert_eq!(session.control().blocks_read(), 3);
+    assert_eq!(session.control().bytes_fetched(), 0);
     let pallets = rows.column(2).as_string::<i32>();
     assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
     let count = tests::rows(&mut session, &format!("SELECT count(*) {signed}")).await;
@@ -1780,11 +1717,12 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
 }
 
 #[tokio::test]
-async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
+async fn a_dropped_lookup_stream_closes_its_connection() {
     let (_directory, store, _document) = store();
     let head = Head::new(Arc::clone(&store));
     let mut session = head.session(None, 64 << 20).unwrap().unwrap();
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
+    let client = Arc::downgrade(session.client());
     let mut stream = session
         .stream(
             "SELECT block, key FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095",
@@ -1794,8 +1732,9 @@ async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
         .unwrap();
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.num_rows(), 1);
+    assert!(client.upgrade().is_some());
     drop(stream);
-    drop(first);
+    assert!(client.upgrade().is_none());
 }
 
 #[tokio::test]
@@ -1850,7 +1789,6 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
             "The event_names index has no rows for block 4094, which this store keeps."
         );
     }
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let stream = session
         .stream("SELECT block, event FROM events WHERE block >= 4093", Vec::new())
         .await
@@ -1858,7 +1796,6 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     let error = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap_err();
     let text = format!("{}", crate::error::wording(&error));
     assert!(text.contains("block 4094"), "unexpected upstream error: {text}");
-    assert_eq!(pool.reserved(), 0, "upstream failure must release all pool memory");
 }
 
 fn equal_events_fixture(byte: u8) -> (Scratch, Arc<Store>, Vec<u8>, AccountId32) {

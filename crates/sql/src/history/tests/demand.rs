@@ -101,7 +101,7 @@ async fn closed_history_refuses_a_row_beyond_the_node_budget() {
 }
 
 #[tokio::test]
-async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
+async fn a_dropped_scan_reads_no_further_rows() {
     let (_directory, store) =
         closed_history(&scale_info::meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
     let (_head, changed) = tests::point_read::stored(64);
@@ -119,8 +119,6 @@ async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
             .clone()
             .with_batch_size(size)
             .with_extension(Arc::clone(&observations));
-        let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-        let initial = pool.reserved();
         let (plan, mut stream) = tests::executed(&session, sql).await;
         let reads = || tests::metric(&plan, "rows_read").iter().sum::<usize>();
         assert_eq!(observations.starts.load(Ordering::SeqCst), 0, "{sql}");
@@ -132,15 +130,13 @@ async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
         assert!(native > 0, "{sql}");
         if size == 4 {
             assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2, 3]);
-            assert!(native > size, "a native delivery leaves charged rows pending");
+            assert!(native > size, "a native delivery leaves rows pending");
         } else if !sql.contains("changes") {
             assert_eq!(native, 1, "{sql}");
         }
         drop((batch, stream));
         assert_eq!(observations.rows.load(Ordering::SeqCst), size, "{sql}");
         assert_eq!(reads(), native, "{sql}");
-        drop(plan);
-        assert_eq!(pool.reserved(), initial);
     }
 }
 

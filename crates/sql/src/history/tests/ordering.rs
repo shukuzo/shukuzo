@@ -106,9 +106,8 @@ async fn block_join_fits_without_holding_the_build_side() {
     assert_eq!(rows.column(0).as_primitive::<Int64Type>().values(), &[512]);
 
     let sql = "SELECT count(*) FROM blocks a JOIN blocks b ON a.block = b.block";
-    let stream = session.stream(sql, Vec::new()).await.unwrap();
-    let rows = datafusion::physical_plan::common::collect(stream).await.unwrap();
-    assert_eq!(rows[0].column(0).as_primitive::<Int64Type>().values(), &[512]);
+    let rows = merged(&session, sql).await;
+    assert_eq!(rows.column(0).as_primitive::<Int64Type>().values(), &[512]);
 }
 
 #[tokio::test]

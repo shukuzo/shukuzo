@@ -465,7 +465,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     let mut session = tests::session(&store, MAX_QUERY_BYTES).await;
     let config = session.state().config().clone().with_batch_size(1);
     *session.state_mut().config_mut() = config;
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let peak = shukuzo_test_utils::allocations::peak(0);
     let mut stream = session.stream("SELECT code_hash FROM runtimes", Vec::new()).await.unwrap();
     let mut hashes = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
@@ -478,12 +478,11 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
         .map(|state| BlakeTwo256::hash(&state[well_known_keys::CODE]))
         .collect();
     assert_eq!(hashes, expected);
+    assert!(peak.bytes() < PAYLOAD, "{}", peak.bytes());
     assert!(
         states.iter().map(|state| state[well_known_keys::CODE].len()).sum::<usize>()
             > MAX_QUERY_BYTES
     );
-    drop(stream);
-    assert_eq!(pool.reserved(), 0);
     let mut session = tests::session(&store, MAX_QUERY_BYTES).await;
     let config = session.state().config().clone().with_batch_size(1);
     *session.state_mut().config_mut() = config;

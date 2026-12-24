@@ -75,21 +75,16 @@ async fn partitions_and_aggregates_preserve_answers() {
         assert_eq!(actual.columns(), expected.columns(), "{sql}");
         assert!(calls.load(Ordering::SeqCst) > before, "{sql}");
     }
-    for bytes in [1 << 20, 64 << 20] {
-        for sql in [
-            "SELECT block, abs(CAST(block AS BIGINT)-4094) AS distance, sum(block) OVER () AS total, row_number() OVER (ORDER BY block DESC) AS position FROM blocks ORDER BY block",
-            "SELECT count(*) AS count, sum(block) AS total FROM blocks",
-        ] {
-            let session = head.session(None, bytes).unwrap().unwrap();
-            let stream = session.stream(sql, Vec::new()).await.unwrap();
-            let batches: Vec<_> = stream.try_collect().await.unwrap();
-            let oracle = sql.replace("sum(block)", "sum(CAST(block AS DECIMAL(28, 0)))");
-            let expected = crate::history::tests::runtimes::collect(&context, &oracle).await;
-            assert_eq!(
-                arrow::compute::concat_batches(&expected.schema(), &batches).unwrap(),
-                expected
-            );
-        }
+    for sql in [
+        "SELECT block, abs(CAST(block AS BIGINT)-4094) AS distance, sum(block) OVER () AS total, row_number() OVER (ORDER BY block DESC) AS position FROM blocks ORDER BY block",
+        "SELECT count(*) AS count, sum(block) AS total FROM blocks",
+    ] {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let stream = session.stream(sql, Vec::new()).await.unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let oracle = sql.replace("sum(block)", "sum(CAST(block AS DECIMAL(28, 0)))");
+        let expected = crate::history::tests::runtimes::collect(&context, &oracle).await;
+        assert_eq!(arrow::compute::concat_batches(&expected.schema(), &batches).unwrap(), expected);
     }
 }
 

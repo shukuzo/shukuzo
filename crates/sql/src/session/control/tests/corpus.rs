@@ -255,11 +255,10 @@ async fn answered(head: &Head, corpus: &[(&Head, String)]) -> Outcome {
     }
     assert_eq!(answer(head, "SELECT 1").await.unwrap(), 1);
     let mut outcome = Outcome::default();
-    for (index, (source, sql)) in corpus.iter().enumerate() {
+    for (source, sql) in corpus {
         match answer(source, sql).await {
             Ok(_) => outcome.answered += 1,
             Err(error) if error.contains("the statement panicked") => {
-                assert!(index < corpus.len() - QUESTIONS.len(), "{sql}: {error}");
                 outcome.panicked.push(format!("{sql}\n  {error}"));
             }
             Err(error) if error == CANCELLED => outcome.cancelled += 1,
@@ -281,9 +280,9 @@ fn spawned_panics_unwind(runtime: &tokio::runtime::Runtime) {
 }
 
 /// Under the node's panic hook, installed as the node installs it, a panic in spawned work, in a
-/// statement's planning or in its rows ends the statement with an error, the questions end without
-/// one, and every case of the corpus is answered with rows or an error. The test runs in its own
-/// process, which the hook ends on a panic that escapes.
+/// statement's planning or in its rows ends the statement with an error, and every case of the
+/// corpus is answered with rows or an error, none by a panic. The test runs in its own process,
+/// which the hook ends on a panic that escapes.
 ///
 /// Handed a directory (`SHUKUZO_TEST_DIRECTORY`), it writes the corpus there as `corpus.sql0`,
 /// statements ended by NUL, and the outcome as `outcome.txt`, the panics last.
@@ -332,5 +331,7 @@ fn panics_end_their_statements_under_the_node_hook() {
             std::fs::write(directory.join("outcome.txt"), report).unwrap();
         }
         assert!(outcome.answered > 0);
+        assert_eq!(outcome.cancelled, 0);
+        assert_eq!(outcome.panicked, Vec::<String>::new());
     });
 }

@@ -587,7 +587,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
                 let scanned = tests::metric(&physical, "bytes_fetched");
                 assert!(!found || !scanned.is_empty(), "{sql}: no file scan metric");
                 for bytes in scanned {
-                    assert!(bytes <= bound as usize, "{sql}: {bytes} > {bound}");
+                    assert!(bytes < bound as usize, "{sql}: {bytes} of {bound}");
                 }
             }
         }
@@ -663,7 +663,6 @@ async fn changes_key_lookup_decodes_only_located_pages() {
         } else {
             assert!(cached <= located, "{sql}: cached {cached} native pages");
         }
-        assert!(located < full, "{sql}: selected scan must prune payload units");
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(
             rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),

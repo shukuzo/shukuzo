@@ -26,7 +26,7 @@ fn key(name: &str) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn open_index_batches_refuse_and_release_query_memory() {
+async fn open_index_batches_keep_the_batch_size_and_restart_after_a_drop() {
     let runtime = tests::code(vec![tests::pallet(
         ("Ledger", 7),
         "Storage",

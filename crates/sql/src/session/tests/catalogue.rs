@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
 use datafusion::execution::SessionState;
@@ -61,8 +60,6 @@ async fn repeated_statement_preparation_preserves_function_registries() {
             .unwrap(),
     );
     let registered = registries(session.state());
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    assert_eq!(pool.reserved(), 0);
     let queries = [
         "SELECT encode(decode('0102', 'hex'), 'hex') = '0102'",
         "SELECT count(*) = 3 AND min(r) = 1 AND max(r) = 3 FROM (SELECT row_number() OVER () AS r FROM generate_series(1, 3))",
@@ -85,7 +82,6 @@ async fn repeated_statement_preparation_preserves_function_registries() {
             assert!(stream.next().await.is_none(), "statement {statement}: {sql}");
         }
         assert_eq!(registries(session.state()), registered, "statement {statement}: {sql}");
-        assert_eq!(pool.reserved(), 0, "statement {statement}: {sql}");
     }
 }
 

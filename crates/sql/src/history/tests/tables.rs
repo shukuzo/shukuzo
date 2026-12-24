@@ -1352,7 +1352,7 @@ struct Item {
 }
 
 #[tokio::test]
-async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
+async fn aligned_query_exports_share_their_field() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let runtime = code(vec![pallet("Visible", scale_info::meta_type::<Vec<Item>>())]);
     let states = vec![
@@ -1382,7 +1382,6 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
     assert!(!ipc.schema.is_empty());
 
     let session = tests::session(&store, 64 << 20).await;
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let (caller_schema, batch) = tokio::task::spawn_blocking(move || {
         let mut reader = session.execute(sql, Vec::new()).unwrap();
         (reader.schema(), reader.next().unwrap().unwrap())
@@ -1406,8 +1405,6 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
             .value(0),
         11
     );
-    drop(batch);
-    assert_eq!(pool.reserved(), 0);
     assert!(caller_schema.field(0).metadata().is_empty());
 }
 

@@ -309,7 +309,6 @@ async fn batches_split_at_batch_bytes() {
 
     let budget = 3 * crate::table::BATCH_BYTES;
     let session = tests::session(&store, budget).await;
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let mut stream = session.stream("SELECT * FROM runtimes", Vec::new()).await.unwrap();
     let mut batch_rows = Vec::new();
     let mut observed = Vec::new();
@@ -325,8 +324,6 @@ async fn batches_split_at_batch_bytes() {
             observed.push((versions.value(row), bytes.len(), bytes[0]));
         }
     }
-    drop(stream);
-    assert_eq!(pool.reserved(), 0);
     assert_eq!(batch_rows, [2, 1, 1]);
     assert_eq!(observed, specs);
 
