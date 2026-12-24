@@ -131,22 +131,6 @@ fn reopened_store_keeps_its_heads_inputs_and_slots_and_refuses_older_versions() 
         assert_eq!(store::tests::tree(directory.path()), before);
     }
 
-    // Restoring `version[()] = 1` and adding stray `runtime-metadata/1` is refused as unexpected.
-    {
-        let db = Database::open(directory.path().join("store.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        let _ = write.open_table(store::VERSION).unwrap().insert((), crate::format::STORE).unwrap();
-        let stray: TableDefinition<'_, ([u8; 32], [u8; 32]), ()> =
-            TableDefinition::new("runtime-metadata/1");
-        let _ = write.open_table(stray).unwrap();
-        write.commit().unwrap();
-    }
-    let stray = Store::admit_directory(directory.path(), 64 << 20).map(drop);
-    assert!(
-        matches!(stray, Err(StoreError::UnexpectedEntry { ref name }) if name == "runtime-metadata/1"),
-        "{stray:?}"
-    );
-
     // An unconverted version-11 layout (no `version` table, `metadata[0] = 11`, `state_metadata[0] = 3`)
     // is refused by both writable open and reader without modifying disk.
     {

@@ -3,11 +3,10 @@
 use core::ops::{Bound, RangeInclusive};
 use core::{fmt, slice};
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _, TableHandle as _};
+use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
@@ -17,48 +16,6 @@ use crate::finality::{self, Finalized};
 pub use crate::pin::testing::Reader;
 use crate::store::{Catalogue, Committed, Core, Published, Store};
 use crate::{StoreError, availability, close, code, import, pin, runtime};
-
-/// Compares every version-10 runtime's recorded event discovery with fresh admission.
-pub fn compare_events(
-    directory: &Path,
-    mut difference: impl FnMut(String),
-) -> Result<usize, StoreError> {
-    let database = redb::ReadOnlyDatabase::open(crate::store::database(directory))?;
-    let read = database.begin_read()?;
-    let found = read
-        .open_table(crate::store::METADATA)
-        .map_err(|error| crate::store::required(crate::store::METADATA.name(), error))?
-        .get(0)?
-        .map(|row| row.value());
-    if found != Some(10) {
-        return Err(StoreError::UnsupportedVersion { found, opens: 10 });
-    }
-    let mut compared = 0;
-    let responses = read.open_table(runtime::RESPONSES)?;
-    for row in read.open_table(runtime::PREPARED)?.iter()? {
-        let (hash, row) = row?;
-        let facts: runtime::RuntimeRow<code::declared::Resolution> =
-            shukuzo_core::scale::decode_all(row.value())?;
-        let result = match facts.selected {
-            Some(Ok((recorded, version))) => {
-                let fresh =
-                    runtime::recorded_metadata(&responses, &hash.value(), version, None, None)?;
-                let held = recorded.as_ref().map(|outcome| &outcome.events);
-                let new = fresh.resolution().as_ref().map(|outcome| &outcome.events);
-                compared += 1;
-                if held == new {
-                    continue;
-                }
-                format!("recorded {held:?}, fresh {new:?}")
-            }
-            Some(Err(reason)) => format!("unread metadata: {reason}"),
-            None => String::from("no selected metadata"),
-        };
-        let spec = facts.version.spec_version;
-        difference(format!("{} spec {spec} {result}", hex::encode(hash.value())));
-    }
-    Ok(compared)
-}
 
 /// A call's capture of the store, as `Store::capture` takes it.
 pub struct Snapshot {
@@ -121,11 +78,6 @@ impl Snapshot {
     /// file's native identity and range, without serving limits.
     pub fn records(&self) -> SnapshotRecords<'_> {
         SnapshotRecords { rows: self.published.published.catalogue.iter() }
-    }
-
-    /// The revision of the publication this capture holds.
-    pub fn revision(&self) -> u64 {
-        self.published.published.revision
     }
 }
 
@@ -202,11 +154,6 @@ pub fn archive_history_complete(store: &Store) -> Result<bool, StoreError> {
     reason = "the methods shared by tests live beside their support types"
 )]
 impl Store {
-    /// Whether the live preparation still owns the import lock, observed by overlap tests.
-    pub fn preparation_locked(&self) -> bool {
-        self.core.preparing.is_locked()
-    }
-
     /// The runtime of `:code` bytes `blob`, derived once per code hash.
     pub fn runtime(&self, blob: &[u8]) -> Result<Arc<runtime::Code>, StoreError> {
         self.runtimes.code(&code::history::hash(blob).0, || Ok(blob))
@@ -293,7 +240,6 @@ impl Store {
 
     /// Drops the checked footer, binding and region descriptors this process keeps for `file`,
     /// as a store opened again starts without them, so its next open checks the file again.
-    #[cfg(feature = "testing")]
     pub fn uncheck_test(&self, file: &file::File) {
         self.core.shared.checked.lock().remove(&file.hash());
     }

@@ -413,20 +413,6 @@ impl History {
         Self { store, states, chain, sdk, authorities, directory }
     }
 
-    /// The Merkle values at the committed drained block.
-    pub(crate) fn merkle(&self) -> BTreeMap<Vec<u8>, StorageBytes<Vec<u8>>> {
-        self.store
-            .core
-            .published
-            .load()
-            .published
-            .drained_merkle
-            .elements()
-            .iter()
-            .map(|element| (element.key().to_vec(), element.value().into_owned()))
-            .collect()
-    }
-
     /// Reads every committed block's `main` keys and `children` keys as the SDK state holds
     /// them.
     pub(crate) fn verify(&self, main: &[Vec<u8>], children: &[(ChildInfo, Vec<u8>)]) {
@@ -590,7 +576,7 @@ fn small_close_writes_kept_segments() {
         .commit(vec![(second.clone(), Some(vec![2; 40])), (first.clone(), None)], Vec::new());
     let _ =
         history.commit(Vec::new(), vec![(child.clone(), vec![(b"k".to_vec(), Some(vec![3; 40]))])]);
-    let parent = history.merkle();
+    let parent = merkle::inventory(&history.store);
     assert!(!parent.is_empty());
     crate::store::tests::drain(&history.store);
     let store = &history.store;
@@ -856,7 +842,6 @@ fn segment_writing_scratch_does_not_grow_with_rows() {
     let workspace = crate::file::raw::paged::write::tests::WORKSPACE;
     for keys in [1_000, 80_000] {
         let scratch = segment_scratch(keys);
-        println!("segment scratch keys={keys} scratch={scratch} workspace={workspace}");
         assert!(scratch <= workspace, "{keys} keys: {scratch} > {workspace}");
     }
 }
@@ -1165,15 +1150,19 @@ fn captured_states_read_their_versions_across_index_changes() {
     history.verify(&[key], &[]);
 }
 
-/// The Array pages and `ArrayIndex` of each held Changes file of `key`'s entry from block
-/// `from`, with its range.
-fn array_sections(store: &crate::Store, key: &[u8], from: u32) -> Vec<(Range, Vec<u8>, Vec<u8>)> {
+/// The range, domain, Array pages and `ArrayIndex` of each held Changes file of `key`'s entry in
+/// `blocks`.
+fn array_sections(
+    store: &crate::Store,
+    key: &[u8],
+    blocks: impl core::ops::RangeBounds<u32>,
+) -> Vec<(Range, crate::file::Domain, Vec<u8>, Vec<u8>)> {
     let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(key).into_owned())));
     let published = store.core.published.load_full();
     published
         .published
         .catalogue
-        .range(&kind, from..)
+        .range(&kind, blocks)
         .map(|(_, kept)| {
             let pin = kept.held(&store.chain().genesis_hash(), &kind);
             let reader = pin.sized().unwrap();
@@ -1181,7 +1170,7 @@ fn array_sections(store: &crate::Store, key: &[u8], from: u32) -> Vec<(Range, Ve
             let bytes = std::fs::read(store.core.shared.directory.join(pin.file().name())).unwrap();
             let section =
                 |at: usize| bytes[sections[at].start as usize..sections[at].end as usize].to_vec();
-            (kept.record().range.clone(), section(2), section(3))
+            (kept.record().range.clone(), reader.domain(), section(2), section(3))
         })
         .collect()
 }
@@ -1218,22 +1207,22 @@ fn oversized_eligible_runs_stay_inline_with_1_mib_values() {
         (blocks_per_file + 32, blocks_per_file + 48, 2 * blocks_per_file - 1)
     );
     assert!(place.array.is_none(), "the run stays inline");
-    let held = array_sections(store, &key, blocks_per_file);
+    let held = array_sections(store, &key, blocks_per_file..);
     assert!(
         held.len() == 1
             && matches!(held[0].0, Range::Segment(_))
-            && held[0].1.is_empty()
-            && held[0].2.is_empty(),
+            && held[0].2.is_empty()
+            && held[0].3.is_empty(),
         "one segment holds the key, with no array"
     );
     history.verify(core::slice::from_ref(&key), &[]);
     history.store.close_all().unwrap();
-    let held = array_sections(&history.store, &key, blocks_per_file);
+    let held = array_sections(&history.store, &key, blocks_per_file..);
     assert!(
         held.len() == 1
             && held[0].0 == Range::Changes(blocks_per_file..=2 * blocks_per_file - 1)
-            && held[0].1.is_empty()
-            && held[0].2.is_empty(),
+            && held[0].2.is_empty()
+            && held[0].3.is_empty(),
         "the range file holds the key with no array"
     );
     assert_eq!(
@@ -1330,29 +1319,7 @@ fn range_file_copies_segment_array_pages() {
         drain_frozen(&history.store);
     }
     let store = &history.store;
-    let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&hot).into_owned())));
-    // Each held file of the entry from the first block of the range: its range, domain, Array
-    // pages and ArrayIndex rows.
-    let arrays = || {
-        let published = store.core.published.load_full();
-        published
-            .published
-            .catalogue
-            .range(&kind, blocks_per_file..=2 * blocks_per_file - 1)
-            .map(|(_, kept)| {
-                let pin = kept.held(&store.chain().genesis_hash(), &kind);
-                let reader = pin.sized().unwrap();
-                let sections = reader.sections();
-                let bytes =
-                    std::fs::read(store.core.shared.directory.join(pin.file().name())).unwrap();
-                let section = |at: usize| {
-                    bytes[sections[at].start as usize..sections[at].end as usize].to_vec()
-                };
-                (kept.record().range.clone(), reader.domain(), section(2), section(3))
-            })
-            .collect::<Vec<_>>()
-    };
-    let segments = arrays();
+    let segments = array_sections(store, &hot, blocks_per_file..=2 * blocks_per_file - 1);
     assert_eq!(segments.len(), 4);
     assert!(
         segments.iter().all(|(range, _, pages, rows)| matches!(range, Range::Segment(_))
@@ -1361,7 +1328,9 @@ fn range_file_copies_segment_array_pages() {
         "every kept segment holds the hot key's array"
     );
     store.close_all().unwrap();
-    let [(range, domain, pages, rows)] = <[_; 1]>::try_from(arrays()).unwrap();
+    let [(range, domain, pages, rows)] =
+        <[_; 1]>::try_from(array_sections(store, &hot, blocks_per_file..=2 * blocks_per_file - 1))
+            .unwrap();
     assert_eq!(range, Range::Changes(blocks_per_file..=2 * blocks_per_file - 1));
     assert_eq!(
         pages,
@@ -1381,7 +1350,7 @@ fn range_file_copies_segment_array_pages() {
     assert_eq!(rows, expected, "only each ArrayIndex row's segment moves");
 }
 
-/// W42: a file range's files are a function of its blocks. Two stores commit the same
+/// A file range's files are a function of its blocks. Two stores commit the same
 /// blocks; one drains each generation as it freezes, the other only once its next commit
 /// would wait, with a reopen within the range. Their files of every kind are equal.
 #[test]
@@ -1491,9 +1460,6 @@ fn closing_twice_writes_equal_identities() {
         bytes.keys().copied().collect::<Vec<_>>(),
         ["block", "bodies", "changes", "index", "merkle", "snapshots"],
         "the range closed a file of every kind: {written:?}"
-    );
-    eprintln!(
-        "file bytes by kind over the {blocks_per_file} blocks from {blocks_per_file}: {bytes:?}"
     );
 }
 

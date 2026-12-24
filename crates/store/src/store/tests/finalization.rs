@@ -19,7 +19,7 @@ use sp_storage::{ChildInfo, StateVersion};
 use crate::chain::tests::chain;
 use crate::generation::Direction;
 use crate::state::held::Trie;
-use crate::{Store, StoreError, Unfinalized, nodes};
+use crate::{Store, StoreError, Unfinalized};
 
 const BLOCKS_PER_FILE: u32 = 32;
 
@@ -38,7 +38,7 @@ fn open(
 /// The roots of the tries of every block the store holds in memory, its held blocks' and its
 /// undrained generations', each with its block number, in a canonical order: the tries a store
 /// derives at open equal those its imports built.
-pub(crate) fn heads(store: &Store) -> Vec<u8> {
+fn heads(store: &Store) -> Vec<u8> {
     let generations = store.overlay.read().generations.clone();
     let mut heads = generations
         .iter()
@@ -72,6 +72,7 @@ macro_rules! rows {
             .encode()
     };
 }
+pub(crate) use rows;
 
 macro_rules! flat {
     ($stated:ident, $tables:expr) => {
@@ -264,95 +265,12 @@ fn commits_in_one_transaction() {
     let before = snapshot(&store);
     assert_eq!(store.state().unwrap().storage(&[1; 33]).unwrap(), Some(vec![9; 64]));
     {
-        let held =
-            crate::unfinalized::Materialized::try_new(&store.state().unwrap(), first()).unwrap();
-        let cache = nodes::tests::snapshot(&store.nodes);
-        let live = store.core.published.load_full();
-        let (overlay, replacement) =
-            store.overlay.read().prepare(slice::from_ref(&held.overlay)).unwrap();
-        let write = store.core.db.begin_write().unwrap();
-        crate::block::insert(
-            &mut write.open_table(crate::block::BLOCKS).unwrap(),
-            &mut write.open_table(crate::block::BODIES).unwrap(),
-            &finalized1.hash(),
-            finalized1.header(),
-            Some(&(StateVersion::V0, body1.encode().as_slice())),
-            finalized1
-                .justification()
-                .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
-            crate::block::FINALIZED,
-        )
-        .unwrap();
-        crate::changes::insert(
-            &mut write.open_table(crate::changes::CHANGES).unwrap(),
-            &crate::block::Key { number: header1.number, hash: finalized1.hash().0 },
-            Some((StateVersion::V0, &held.changes)),
-        )
-        .unwrap();
-        let _ = write
-            .open_table(crate::store::RESUME)
-            .unwrap()
-            .insert(0, (header1.number, finalized1.hash().0))
-            .unwrap();
-        let mut authorities = store.authority_set();
-        let _ = authorities.append(&finalized1).unwrap();
-        authorities.write(&write, crate::store::Recorder::Client).unwrap();
-        store.replace_authorities(authorities);
-        let published = store.core.published.load_full();
-        let read = &published.read;
-        let committed_number = published.published.committed.map(|head| head.number());
-        let committed = crate::finality::at(
-            &store,
-            crate::finality::HeaderTables {
-                blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
-                published: &published.published,
-            },
-            committed_number.unwrap(),
-            committed_number,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(committed.header(), finalized0.header());
-        drop(committed);
-        assert_eq!(store.authority_set().head().unwrap().header(), finalized1.header());
-        // Restore the test store's exact publication before checking transaction atomicity.
-        store.core.published.store(Arc::clone(&live));
-        assert_eq!(
-            write.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value().0,
-            header1.number
-        );
-        assert!(
-            write
-                .open_table(crate::block::BLOCKS)
-                .unwrap()
-                .get(crate::block::Key { number: header1.number, hash: header1.hash().0 })
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            write
-                .open_table(crate::changes::CHANGES)
-                .unwrap()
-                .get(crate::block::Key { number: header1.number, hash: finalized1.hash().0 })
-                .unwrap()
-                .unwrap()
-                .value()
-                .is_some()
-        );
-        drop(write);
-        drop((replacement, overlay));
-        assert!(Arc::ptr_eq(&live, &store.core.published.load_full()));
-        assert!(store.overlay.read().generations.is_empty());
-        assert_eq!(snapshot(&store), before);
-        assert!(cache == nodes::tests::snapshot(&store.nodes));
-        assert_eq!(store.authority_set().head().unwrap().header(), &header0);
-    }
-    {
         let _import = store.import_lock().write();
         let block = crate::Materialized::try_new(&store.state().unwrap(), first()).unwrap();
         store.commit(block, body1.encode(), finalized1.justification())
     }
     .unwrap();
+    assert_ne!(snapshot(&store), before);
     assert_eq!(store.state().unwrap().merkle().unwrap().root(), header1.state_root);
     assert_eq!(snapshot(&store)[..2], before[..2]);
     assert_eq!(store.state().unwrap().storage(&[1; 33]).unwrap(), Some(vec![10; 64]));

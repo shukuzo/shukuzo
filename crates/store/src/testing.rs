@@ -24,7 +24,7 @@ pub mod persisted;
 pub use crate::store::gap::testing::finality_validated;
 pub use crate::store::testing::{
     KeptFile, Reader, RecordEntry, Snapshot, SnapshotRecords, archive_history_complete,
-    close_gap_blocks, compare_events, record_ancestry,
+    close_gap_blocks, record_ancestry,
 };
 
 /// The caller-drawn values of every store a test creates.

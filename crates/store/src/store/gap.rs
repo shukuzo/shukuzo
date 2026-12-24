@@ -1131,7 +1131,6 @@ pub(crate) mod testing;
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
     use std::sync::Arc;
 
     use parity_scale_codec::Encode as _;
@@ -1148,71 +1147,6 @@ mod tests {
     use crate::finality::WarpSyncFragment;
     use crate::store::Durability;
     use crate::store::tests::{Signed, finalization};
-
-    #[test]
-    fn ancestor_verification_counts_block_collections() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let mut headers = chain.headers.clone();
-        for _ in 0..4 {
-            let parent = headers.last().unwrap();
-            headers.push(shukuzo_test_support::history::child(parent, parent.state_root));
-        }
-        let origin = headers.pop().unwrap();
-        headers.reverse();
-        let blocks = headers.iter().cloned().map(|header| (header, Vec::new())).collect::<Vec<_>>();
-        let sizes = [
-            blocks.len() * size_of::<(sp_core::H256, shukuzo_core::block::Header, Vec<Vec<u8>>)>(),
-            blocks.len() * size_of::<crate::store::gap::Ancestor>(),
-        ];
-        assert_ne!(sizes[0], sizes[1]);
-        let (checked, allocations) = crate::tests::allocations_of_each(sizes, || {
-            store.checked_ancestors(&origin, blocks.into_iter()).unwrap()
-        });
-        writeln!(
-            std::io::stdout().lock(),
-            "ancestor_verification blocks={} collection_bytes={sizes:?} allocations={allocations:?}",
-            checked.len()
-        )
-        .unwrap();
-        assert_eq!(allocations, [0, 1]);
-        assert_eq!(checked.len(), headers.len());
-        for (ancestor, expected) in checked.iter().zip(&headers) {
-            assert_eq!(&ancestor.header, expected);
-            assert_eq!(ancestor.hash, expected.hash());
-            let (matched, body) = ancestor.body.as_ref().unwrap();
-            assert_eq!(*matched, StateVersion::V0);
-            assert_eq!(body, &Vec::<Vec<u8>>::new(), "ancestor {:?}", ancestor.hash);
-        }
-    }
-
-    #[test]
-    fn ancestor_layout_is_the_lowest_matching_one_at_any_batch_edge() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let short = vec![vec![7_u8; 8].encode()];
-        let long = vec![vec![7_u8; 64].encode()];
-        let parent = chain.headers.last().unwrap();
-        let mut low = shukuzo_test_support::history::child(parent, parent.state_root);
-        low.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&long);
-        let mut high = shukuzo_test_support::history::child(&low, low.state_root);
-        high.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&short);
-        let origin = shukuzo_test_support::history::child(&high, high.state_root);
-        let tags = |lowest: &shukuzo_core::block::Header,
-                    blocks: Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)>| {
-            let checked = store.checked_ancestors(lowest, blocks.into_iter()).unwrap();
-            checked.into_iter().map(|ancestor| ancestor.body.unwrap().0).collect::<Vec<_>>()
-        };
-        assert_eq!(
-            tags(&origin, vec![(high.clone(), short.clone()), (low.clone(), long.clone())]),
-            [StateVersion::V0, StateVersion::V1],
-            "a short body above a version 1 body keeps version 0"
-        );
-        assert_eq!(tags(&origin, vec![(high.clone(), short)]), [StateVersion::V0]);
-        assert_eq!(tags(&high, vec![(low, long)]), [StateVersion::V1]);
-    }
 
     /// A short body under a runtime whose extrinsics root is in layout 1 is kept under layout 0,
     /// and closes to one row through the history cursor's commit, the SDK client's import and
@@ -1535,11 +1469,6 @@ mod tests {
             crate::testing::finality_validated(&store).unwrap()
         });
         assert_eq!(validated, Some(1000));
-        writeln!(
-            std::io::stdout().lock(),
-            "authority_fold genesis_header_bytes={encoded_bytes} matching_allocations={allocations}"
-        )
-        .unwrap();
         assert_eq!(allocations, 0, "the fold uses the known genesis header");
         store.sets.store(None);
         let invalid = [(

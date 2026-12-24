@@ -1,6 +1,5 @@
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::io::Write as _;
 use std::sync::Arc;
 
 use redb::ReadableDatabase as _;
@@ -98,10 +97,6 @@ fn padded_write(index: u32) -> (Vec<u8>, Option<Vec<u8>>) {
     (key, Some(vec![0; 64]))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test prints its measurements for whoever reads the run"
-)]
 fn workspace_measurement(entries: u32) -> Workspace {
     let writes = core::iter::once((key(0), Some(vec![0; 64])))
         .chain((1..entries).map(padded_write))
@@ -114,20 +109,8 @@ fn workspace_measurement(entries: u32) -> Workspace {
         held.store.overlay.read().frozen().next().unwrap();
     let payloads = generation.source().unwrap().payloads();
     let expected = crate::store::drain::tests::merkle::successor(&parent, &payloads);
-    let changes = payloads
-        .iter()
-        .flat_map(|changes| changes.merkle_rows())
-        .map(|crate::changes::MerkleRow { key, value: _ }| key)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
     let closing = held.store.closing.lock();
     let (drained, peak) = crate::tests::allocated(|| held.store.drain(&closing, None).unwrap());
-    let live = crate::tests::live();
-    writeln!(
-        std::io::stdout().lock(),
-        "merkle inventory_rows={inventory_rows} changed_blocks={} changed_entries={changes} call_peak={peak} live_delta={live}",
-        limits::SEGMENT_BLOCKS,
-    ).unwrap();
     assert!(drained);
     assert_eq!(crate::store::drain::tests::merkle::inventory(&held.store), expected);
     assert_eq!(held.store.core.published.load().published.drained(), 63);
@@ -172,21 +155,15 @@ fn verify(held: &Held) {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test prints its measurements for whoever reads the run"
-)]
-fn measure(held: &Held, cache_bytes: u64) -> Vec<usize> {
+fn measure(held: &Held) -> Vec<usize> {
     let store = &held.store;
     let closing = store.closing.lock();
     let mut samples = Vec::new();
     loop {
         let frozen: Vec<_> = store.overlay.read().frozen().collect();
-        let Some(crate::store::LiveGeneration { ordinal, blocks: _, generation: _ }) =
-            frozen.first()
-        else {
+        if frozen.is_empty() {
             break;
-        };
+        }
         let payloads: Vec<_> = frozen
             .iter()
             .flat_map(|live| live.generation.blocks())
@@ -198,12 +175,6 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<usize> {
         assert!(Pin::new(&mut changed).poll(&mut context).is_pending());
         let (drained, peak) = crate::tests::allocated(|| store.drain(&closing, None).unwrap());
         assert!(drained);
-        writeln!(
-            std::io::stdout().lock(),
-            "drain blocks={} cache_bytes={cache_bytes} ordinal={ordinal} call_peak={peak}",
-            held.states.len(),
-        )
-        .unwrap();
         assert_eq!(store.core.published.load().commit, commit + 1);
         assert!(frozen.iter().all(|live| live.generation.source().is_none()));
         assert!(payloads.iter().all(|payload| payload.upgrade().is_none()));
@@ -219,13 +190,13 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<usize> {
 
 fn segment_samples(cache_bytes: u64) -> (usize, Vec<(u32, Vec<usize>)>) {
     let control = held(limits::SEGMENT_BLOCKS, limits::SEGMENT_BLOCKS - 1, 4096, cache_bytes);
-    let control = measure(&control, cache_bytes);
+    let control = measure(&control);
     assert_eq!(control.len(), 1);
     let control = control[0];
     let mut runs = Vec::new();
     for blocks in [16_u32, 64, 96] {
         let held = held(blocks, 15, 4096, cache_bytes);
-        let samples = measure(&held, cache_bytes);
+        let samples = measure(&held);
         let published = held.store.core.published.load();
         assert_eq!(
             published.published.drained(),

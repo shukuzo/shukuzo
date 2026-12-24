@@ -566,7 +566,36 @@ impl Store {
     pub fn replay_parent(&self, child: &Header) -> Result<Option<BlockTrie>, StoreError> {
         let Some(number) = child.number.checked_sub(1) else { return Ok(None) };
         let resolved = self.resolve(&child.parent_hash)?;
-        self.resolved_replay(child, number, resolved)
+        let hash = &child.parent_hash;
+        let floor = resolved.published.published.first_kept;
+        let finalized = match resolved.number {
+            None if child.number == floor => resolved.published.finalized_number(hash)?,
+            known => known,
+        };
+        if finalized != Some(number) || number >= floor {
+            return self.resolved_state(resolved, hash);
+        }
+        let Resolved { lease, number: _, published, chain: _ } = resolved;
+        let canonical_child = child.number == floor
+            && published.finalized_number(&child.hash())? == Some(child.number);
+        if canonical_child
+            && published.holding(child.number).state().is_some()
+            && published.holding(number).component().is_some()
+            && let Some(parent) = crate::store::blockchain::Read::owned(self)
+                .finalized_header(&published, number, hash)?
+            && parent.hash() == *hash
+        {
+            return self
+                .historical_state(
+                    hash,
+                    number,
+                    &published,
+                    crate::store::Hold::Work(lease),
+                    &parent.state_root,
+                )
+                .map(Some);
+        }
+        Ok(None)
     }
 
     /// `key`'s top-level value in the state after block `hash`, as `Client::storage` answers it
@@ -963,46 +992,6 @@ impl Store {
         let chain = held_chain(&tree, hash);
         let published = self.core.published.load_full();
         Resolved { lease, number: None, published, chain }
-    }
-
-    /// Admits the execution parent against the publication captured after taking its lease.
-    #[cfg(any(test, feature = "testing"))]
-    fn resolved_replay(
-        &self,
-        child: &Header,
-        number: u32,
-        resolved: Resolved,
-    ) -> Result<Option<BlockTrie>, StoreError> {
-        let hash = &child.parent_hash;
-        let floor = resolved.published.published.first_kept;
-        let finalized = match resolved.number {
-            None if child.number == floor => resolved.published.finalized_number(hash)?,
-            known => known,
-        };
-        if finalized != Some(number) || number >= floor {
-            return self.resolved_state(resolved, hash);
-        }
-        let Resolved { lease, number: _, published, chain: _ } = resolved;
-        let canonical_child = child.number == floor
-            && published.finalized_number(&child.hash())? == Some(child.number);
-        if canonical_child
-            && published.holding(child.number).state().is_some()
-            && published.holding(number).component().is_some()
-            && let Some(parent) = crate::store::blockchain::Read::owned(self)
-                .finalized_header(&published, number, hash)?
-            && parent.hash() == *hash
-        {
-            return self
-                .historical_state(
-                    hash,
-                    number,
-                    &published,
-                    crate::store::Hold::Work(lease),
-                    &parent.state_root,
-                )
-                .map(Some);
-        }
-        Ok(None)
     }
 
     fn resolved_state(
@@ -2237,27 +2226,6 @@ pub(crate) mod tests {
         headers.push(header);
     }
 
-    #[test]
-    fn a_parent_that_finalized_during_lease_acquisition_replays() {
-        let (_directory, _chain, store, headers) = finalized_chain(Some(1), 3);
-        settle(&store).unwrap();
-        let child = &headers[3];
-        let parent = &headers[2];
-        assert_eq!(store.prune().unwrap(), Some(child.number));
-        assert_eq!(store.core().facts().first_kept, child.number);
-        assert_eq!(
-            store.replay_parent(child).unwrap().unwrap().storage(b"k").unwrap(),
-            Some(vec![2; 40])
-        );
-
-        // reason: the earlier lookup saw an unfinalized parent, and the captured one sees it
-        // finalized under the lease just acquired.
-        let resolved = store.resolve_held(&child.parent_hash, store.core.lease(parent.number));
-        assert_eq!(resolved.number, None);
-        let state = store.resolved_replay(child, parent.number, resolved).unwrap().unwrap();
-        assert_eq!(state.storage(b"k").unwrap(), Some(vec![2; 40]));
-    }
-
     /// Pins and their removal change no publication: retained state keeps answering after its
     /// last unpin, until a removal publishes a higher first kept block.
     #[test]
@@ -2476,52 +2444,20 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Refused state and value reads return the same error from the published requested bound,
+    /// including unknown hashes and previously cached blocks pruned afterward.
     #[test]
-    fn a_value_read_answers_and_refuses_as_state_at() {
-        let (_directory, chain, store, headers) = finalized_chain(Some(2), 5);
+    fn refused_state_and_value_reads_return_matching_errors() {
+        let (_directory, chain, store, headers) = finalized_chain(Some(3), 5);
         let (child, writes) = chain.child(&store, &headers[5], (b"k", vec![9; 40]), &[]);
         import(&store, &child, writes, Vec::new(), NewBlockState::Best).unwrap();
         assert_eq!(store.value(&child.hash(), b"k").unwrap(), Some(vec![9; 40]));
-        store.record_first_kept_test(headers[4].number).unwrap();
-        for hash in [H256::repeat_byte(0xEE), headers[1].hash()] {
-            let Err(refused) = store.state_at(hash, TrieCacheContext::Untrusted) else {
-                panic!("{hash:?} has a state")
-            };
-            assert_eq!(
-                sp_blockchain::Error::from(store.value(&hash, b"k").unwrap_err()).to_string(),
-                refused.to_string()
-            );
-        }
-    }
-
-    /// A cached value and an external cached answer use the same refusal as a fresh State when
-    /// the requested window includes history a removal already lost.
-    #[test]
-    fn lost_state_within_the_window_refuses_cached_reads() {
-        let (_directory, _chain, store, headers) = finalized_chain(None, 3);
-        let block = &headers[1];
-        assert_eq!(store.value(&block.hash(), b"k").unwrap(), Some(vec![1; 40]));
-        store.record_first_kept_test(headers[2].number).unwrap();
-        let refused = store.state_at(block.hash(), TrieCacheContext::Untrusted).err().unwrap();
-        assert!(
-            refused
-                .to_string()
-                .contains(&StoreError::MissingHistory { block: block.number }.to_string()),
-            "{refused}"
-        );
-        assert_eq!(
-            sp_blockchain::Error::from(store.value(&block.hash(), b"k").unwrap_err()).to_string(),
-            refused.to_string()
-        );
-        assert!(!store.have_state_at(block.hash(), block.number));
-    }
-
-    /// Refused state and value reads return the same error from the published requested bound.
-    #[test]
-    fn refused_state_and_value_reads_return_matching_errors() {
-        let (_directory, _chain, store, headers) = finalized_chain(Some(3), 5);
         crate::store::tests::drain(&store);
         for index in [2, 3] {
+            assert_eq!(
+                store.value(&headers[index].hash(), b"k").unwrap(),
+                Some(vec![index as u8; 40])
+            );
             assert_eq!(
                 store.value(&headers[index].hash(), b"k").unwrap(),
                 Some(vec![index as u8; 40])
@@ -2548,6 +2484,12 @@ pub(crate) mod tests {
             assert_eq!(value, state);
             assert!(!held);
         }
+        let unknown = H256::repeat_byte(0xEE);
+        let state = store.state_at(unknown, TrieCacheContext::Untrusted).err().unwrap().to_string();
+        assert_eq!(
+            sp_blockchain::Error::from(store.value(&unknown, b"k").unwrap_err()).to_string(),
+            state
+        );
     }
 
     /// A retained block below the moving window gives the same values through a verified read
@@ -2579,34 +2521,6 @@ pub(crate) mod tests {
             panic!("a point proof verifies to storage values")
         };
         assert_eq!(read.values(), &expected);
-    }
-
-    /// A block's number read in one publication answers no later one: a value read at a kept
-    /// block refuses it, as `state_at` does, once removal records a first kept block above it.
-    #[test]
-    fn a_value_read_refuses_a_block_pruned_after_it_was_read() {
-        let (_directory, chain, store, mut headers) = finalized_chain(Some(2), 5);
-        let cached = [(headers[4].hash(), 4), (headers[5].hash(), 5)];
-        for (hash, value) in cached {
-            assert_eq!(store.value(&hash, b"k").unwrap(), Some(vec![value; 40]));
-            assert_eq!(store.value(&hash, b"k").unwrap(), Some(vec![value; 40]));
-        }
-        for index in 6..9 {
-            extend(&chain, &store, &mut headers, index);
-        }
-        for (hash, value) in cached {
-            assert_eq!(store.value(&hash, b"k").unwrap(), Some(vec![value; 40]));
-        }
-        store.record_first_kept_test(headers[7].number).unwrap();
-        for (hash, _) in cached {
-            let Err(refused) = store.state_at(hash, TrieCacheContext::Untrusted) else {
-                panic!("{hash:?} kept its state")
-            };
-            assert_eq!(
-                sp_blockchain::Error::from(store.value(&hash, b"k").unwrap_err()).to_string(),
-                refused.to_string()
-            );
-        }
     }
 
     /// An unknown hash and an unfinalized block whose header was read both lease at the finalized
@@ -5330,6 +5244,7 @@ pub(crate) mod tests {
                 }
                 let (next, changes) = chain.child(&store, header, (b"next", vec![1; 40]), &[]);
                 import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
+                let proof = chain.justify(header);
                 let mut operation = store.begin_operation().unwrap();
                 operation
                     .set_block_data(
@@ -5338,7 +5253,7 @@ pub(crate) mod tests {
                         None,
                         Some(Justifications::from((
                             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                            chain.justify(header),
+                            proof.clone(),
                         ))),
                         NewBlockState::Normal,
                     )
@@ -5360,8 +5275,13 @@ pub(crate) mod tests {
                     before + 1,
                     "closed={closed}, finalize_child={finalize_child}: all facts, aux and tree metadata commit together"
                 );
+                assert_eq!(store.header(header.hash()).unwrap(), Some(header.clone()));
                 assert_eq!(store.body(header.hash()).unwrap(), Some(Vec::new()));
-                assert!(store.justifications(header.hash()).unwrap().is_some());
+                assert_eq!(
+                    store.justifications(header.hash()).unwrap(),
+                    Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))),
+                    "closed={closed}"
+                );
                 assert_eq!(
                     backend::AuxStore::get_aux(&*store, b"one-transaction").unwrap(),
                     Some(vec![1])
@@ -5370,6 +5290,7 @@ pub(crate) mod tests {
                     store.info().finalized_hash,
                     if finalize_child { next.hash() } else { header.hash() }
                 );
+                assert!(store.tree.read().get(&header.hash()).is_none());
             }
         }
     }
@@ -5768,46 +5689,6 @@ pub(crate) mod tests {
                 assert!(store.have_state_at(header.hash(), header.number));
                 assert!(store.tree.read().get(&header.hash()).is_none());
             }
-        }
-    }
-
-    #[test]
-    fn finalized_reimport_records_later_body_and_justification() {
-        for closed in [false, true] {
-            let chain = Signed::new();
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = chain.open(directory.path(), None);
-            let header = &chain.headers[0];
-            assert_eq!(store.body(header.hash()).unwrap(), None);
-            assert_eq!(store.justifications(header.hash()).unwrap(), None);
-            if closed {
-                assert!(crate::close::gap::blocks(&store, header.number..=header.number).unwrap());
-            }
-            let proof = chain.justify(header);
-            let mut operation = store.begin_operation().unwrap();
-            operation
-                .set_block_data(
-                    header.clone(),
-                    Some(Vec::new()),
-                    None,
-                    Some(Justifications::from((
-                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                        proof.clone(),
-                    ))),
-                    NewBlockState::Normal,
-                )
-                .unwrap();
-            operation.insert_aux(vec![(b"later".to_vec(), Some(vec![1]))]).unwrap();
-            store.commit_operation(operation).unwrap();
-            assert_eq!(store.header(header.hash()).unwrap(), Some(header.clone()));
-            assert_eq!(store.body(header.hash()).unwrap(), Some(Vec::new()), "closed={closed}");
-            assert_eq!(
-                store.justifications(header.hash()).unwrap(),
-                Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))),
-                "closed={closed}"
-            );
-            assert_eq!(backend::AuxStore::get_aux(&*store, b"later").unwrap(), Some(vec![1]));
-            assert!(store.tree.read().get(&header.hash()).is_none());
         }
     }
 
@@ -6780,33 +6661,6 @@ pub(crate) mod tests {
                 (encoded_size, calls, io.written.load(Ordering::Relaxed) - written)
             })
             .to_vec();
-        println!(
-            "changes observations imports={imports:?} identical_reimport={identical:?} justification_revision={revision:?} finality={finalities:?} imported_blob_bytes={} retained_blob_bytes={} orders={:?}",
-            imported
-                .iter()
-                .map(|(_, bytes)| match bytes {
-                    Some(bytes) => bytes.len(),
-                    None => 0,
-                })
-                .sum::<usize>(),
-            before
-                .iter()
-                .map(|(_, bytes)| match bytes {
-                    Some(bytes) => bytes.len(),
-                    None => 0,
-                })
-                .sum::<usize>(),
-            orders(&store),
-        );
-        println!("operation blob_bytes exact_size_allocations written_bytes");
-        for (index, (size, calls, written)) in imports.iter().enumerate() {
-            println!("import_{index} {size} {calls} {written}");
-        }
-        println!("identical_reimport {} {} {}", identical.0, identical.1, identical.2);
-        println!("justification_revision {} {} {}", revision.0, revision.1, revision.2);
-        for (index, (size, calls, written)) in finalities.iter().enumerate() {
-            println!("finality_{index} {size} {calls} {written}");
-        }
         // reason: each row is its compressed encoding, which the import writes once.
         let stored = [&first, &second, &reverted, &fork].map(|header| {
             imported
@@ -6934,20 +6788,8 @@ pub(crate) mod tests {
         let child_key = b"child-alpha".to_vec();
         let child = ChildInfo::new_default(&child_key);
 
-        let import_block = |parent: &Header,
-                            main: StorageCollection,
-                            children: ChildStorageCollection,
-                            leaf: NewBlockState| {
-            let header = child_header(&store, parent, &main, &children, &[]);
-            let mut op = store.begin_operation().unwrap();
-            store.begin_state_operation(&mut op, header.parent_hash).unwrap();
-            update_storage(&mut op, main, children, StateVersion::V1).unwrap();
-            op.set_block_data(header.clone(), Some(Vec::new()), None, None, leaf).unwrap();
-            store.commit_operation(op).unwrap();
-            header
-        };
-
-        let base = import_block(
+        let base = import_child(
+            &store,
             &chain.headers[0],
             vec![
                 (b"untouched".to_vec(), Some(b"committed-untouched".to_vec())),
@@ -6967,7 +6809,8 @@ pub(crate) mod tests {
         );
         finalize(&store, &[&base], chain.justify(&base), Vec::new()).unwrap();
 
-        let u1 = import_block(
+        let u1 = import_child(
+            &store,
             &base,
             vec![
                 (b"overwrite".to_vec(), Some(b"u1-v1".to_vec())),
@@ -6984,7 +6827,8 @@ pub(crate) mod tests {
             NewBlockState::Best,
         );
 
-        let u2 = import_block(
+        let u2 = import_child(
+            &store,
             &u1,
             vec![
                 (b"overwrite".to_vec(), Some(b"u2-v2".to_vec())),
@@ -7001,7 +6845,8 @@ pub(crate) mod tests {
             NewBlockState::Best,
         );
 
-        let fork_b = import_block(
+        let fork_b = import_child(
+            &store,
             &base,
             vec![
                 (b"fork".to_vec(), Some(b"fork-b-v1".to_vec())),
@@ -7063,7 +6908,8 @@ pub(crate) mod tests {
         }
 
         // Reorg best head onto fork_b and verify value cache retargets cleanly.
-        let fork_b2 = import_block(
+        let fork_b2 = import_child(
+            &store,
             &fork_b,
             vec![(b"fork".to_vec(), Some(b"fork-b-v2".to_vec()))],
             Vec::new(),

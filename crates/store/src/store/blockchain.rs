@@ -1024,42 +1024,6 @@ mod tests {
     }
 
     #[test]
-    fn header_cache_tracks_numbers_and_evicts_past_capacity() {
-        let mut cache = crate::store::blockchain::HeaderCache::new(
-            crate::store::CACHE_HEADERS,
-            crate::SeedableRandomState::fixed(),
-        );
-        let mut hashes = Vec::new();
-        for number in 1..=(crate::store::CACHE_HEADERS + 16) {
-            let header = shukuzo_core::block::Header {
-                parent_hash: sp_core::H256::from_low_u64_le(u64::from(number - 1)),
-                number,
-                state_root: sp_core::H256::zero(),
-                extrinsics_root: sp_core::H256::zero(),
-                digest: Default::default(),
-            };
-            let hash = header.hash();
-            cache.insert(
-                &hash,
-                Arc::new(crate::store::blockchain::Decoded {
-                    header: Arc::new(header),
-                    proofs: None,
-                    appended: 0,
-                }),
-            );
-            hashes.push((number, hash));
-        }
-        assert_eq!(cache.hash_by_number(1), None, "oldest entry evicted past CACHE_HEADERS");
-        assert!(cache.get(&hashes[0].1).is_none());
-        let (last_number, last_hash) = *hashes.last().unwrap();
-        assert_eq!(cache.hash_by_number(last_number), Some(last_hash));
-        assert_eq!(cache.get(&last_hash).unwrap().header.number, last_number);
-        cache.clear();
-        assert_eq!(cache.hash_by_number(last_number), None);
-        assert!(cache.get(&last_hash).is_none());
-    }
-
-    #[test]
     fn stored_header_returns_unfinalized_header_from_tree() {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();

@@ -62,6 +62,20 @@ fn value_cache_identity_is_block_child_and_key() {
             }
         }
     }
+    for (header, tag) in blocks {
+        for (index, trie) in tries.iter().enumerate() {
+            let expected = [tag, tag | 0x10, tag | 0x20][index];
+            let cached = match store.core.values.get(
+                header.hash().as_fixed_bytes(),
+                trie.as_ref().map(ChildInfo::storage_key),
+                &same,
+            ) {
+                Some(Some(value)) => Some(value.bytes),
+                _ => None,
+            };
+            assert_eq!(cached, Some(vec![expected; 40]), "cached block tag {tag}, trie {index}");
+        }
+    }
 }
 
 /// The writes of a block that sets `same` to values of `tag` in the main trie and in the child
@@ -165,6 +179,19 @@ fn value_cache_keeps_outcomes_distinct() {
             );
             assert_eq!(state.flat().get(Some(&info), read).unwrap(), outcome, "{read:?}");
         }
+    }
+    for read in &keys {
+        let outcome = expected(read, &empty, &small, &large);
+        assert_eq!(
+            store.core.values.get(block.hash().as_fixed_bytes(), None, read),
+            Some(outcome.clone()),
+            "cached main {read:?}"
+        );
+        assert_eq!(
+            store.core.values.get(block.hash().as_fixed_bytes(), Some(info.storage_key()), read),
+            Some(outcome),
+            "cached child {read:?}"
+        );
     }
     let code = chain.storage().top[sp_storage::well_known_keys::CODE].clone();
     assert_eq!(

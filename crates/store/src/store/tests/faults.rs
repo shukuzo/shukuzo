@@ -985,7 +985,6 @@ fn recorded_creation_images_leave_no_store() {
     }
     let calls = observed.calls();
     assert!(calls > 0);
-    eprintln!("creation image sites: {:?}", observed.disk.lock().sites);
     for &seed in cuts.iter() {
         let image = {
             let mut disk = observed.disk.lock();

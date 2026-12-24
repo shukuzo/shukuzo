@@ -1,4 +1,3 @@
-use std::io::{self, Write as _};
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
@@ -65,12 +64,6 @@ fn changes_decode_borrows_the_buffered_row() {
                     crate::changes::Changes::read(&frame).unwrap()
                 });
             let bound = expected.len().next_power_of_two() + 4 * size_of::<u32>();
-            writeln!(
-                io::stdout().lock(),
-                "changes_decode outer={outer:?} content_size={content_size} frame_bytes={} encoded_bytes={} buffer_bytes={buffer} buffer_allocations={allocations:?} call_peak={peak} bound={bound}",
-                frame.len(), expected.len(),
-            )
-            .unwrap();
             assert_eq!(version, outer);
             assert_eq!(decoded.encoded(), &expected[outer.encoded_size()..]);
             assert_eq!(decoded.parts(), (main.clone(), Vec::new(), Vec::new()));
@@ -122,11 +115,6 @@ fn recovery_heap_stays_within_its_limit() {
                     .unwrap()
                 })
             });
-            writeln!(
-                io::stdout().lock(),
-                "recovery finalized={finalized} blocks={blocks} call_peak={peak}",
-            )
-            .unwrap();
             assert_eq!(store.info().best_hash, info.best_hash);
             assert_eq!(store.info().finalized_hash, info.finalized_hash);
             assert_eq!(store.leaves().unwrap(), leaves);

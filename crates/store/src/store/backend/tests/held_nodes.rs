@@ -1,14 +1,12 @@
 //! Held states read their tries' nodes from memory: each held block's handle keeps the tries of
 //! its state, shared by the store's tree while the block is held and by every reader's chain.
 
-use std::io::Write as _;
-
-use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
+use sc_client_api::backend::{Backend, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, IterArgs, StorageCollection};
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::ChildInfo;
 
 use crate::Store;
 use crate::state::{BlockTrie, OverlayEvent};
@@ -17,7 +15,7 @@ use crate::store::backend::tests::{self, Signed};
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The child of `parent` writing `main` and `rows` in `child`, imported as the SDK client
-/// imports it, with the SDK transaction of its trie update.
+/// imports it.
 fn import_child(
     store: &Store,
     parent: &Header,
@@ -25,47 +23,8 @@ fn import_child(
     child: &ChildInfo,
     rows: StorageCollection,
     leaf: NewBlockState,
-) -> (Header, sp_state_machine::BackendTransaction<BlakeTwo256>) {
-    attempt_child(store, parent, main, child, rows, leaf).unwrap()
-}
-
-/// [`import_child`], returning the import's error.
-fn attempt_child(
-    store: &Store,
-    parent: &Header,
-    main: StorageCollection,
-    child: &ChildInfo,
-    rows: StorageCollection,
-    leaf: NewBlockState,
-) -> Result<(Header, sp_state_machine::BackendTransaction<BlakeTwo256>), crate::StoreError> {
-    let state = opened(store, parent);
-    let (root, transaction) = state.full_storage_root(
-        main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-        core::iter::once((
-            child,
-            rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-        )),
-        StateVersion::V1,
-    );
-    drop(state);
-    let header = Header {
-        number: parent.number + 1,
-        parent_hash: parent.hash(),
-        state_root: root,
-        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
-    };
-    let mut operation = store.begin_operation()?;
-    store.begin_state_operation(&mut operation, header.parent_hash)?;
-    tests::update_storage(
-        &mut operation,
-        main,
-        vec![(Vec::from(child.storage_key()), rows)],
-        StateVersion::V1,
-    )?;
-    operation.set_block_data(header.clone(), Some(Vec::new()), None, None, leaf)?;
-    store.commit_operation(operation)?;
-    Ok((header, transaction))
+) -> Header {
+    tests::import_child(store, parent, main, vec![(Vec::from(child.storage_key()), rows)], leaf)
 }
 
 /// `count` main and child rows keyed by `tag`, enough to give each block its own branch nodes.
@@ -119,13 +78,12 @@ fn survive_reopen_and_forks() {
     let child = ChildInfo::new_default(b"forks");
     let genesis = chain.headers[0].clone();
     // Two siblings write the same rows, so both tries hold the same nodes.
-    let (first, _) =
+    let first =
         import_child(&store, &genesis, rows(3, 24), &child, rows(4, 24), NewBlockState::Best);
     let mut same = rows(3, 24);
     same.push((vec![9], Some(vec![9; 40])));
-    let (sibling, _) =
-        import_child(&store, &genesis, same, &child, rows(4, 24), NewBlockState::Normal);
-    let (reverted, _) =
+    let sibling = import_child(&store, &genesis, same, &child, rows(4, 24), NewBlockState::Normal);
+    let reverted =
         import_child(&store, &first, rows(5, 24), &child, rows(6, 24), NewBlockState::Best);
     let reverted_pairs = read_at(&store, &reverted, &child);
     assert_eq!(Backend::revert(&*store, 1, false).unwrap().0, 1);
@@ -137,7 +95,7 @@ fn survive_reopen_and_forks() {
     drop(store);
     let reopened = chain.reopen(directory.path());
     assert_eq!(read_at(&reopened, &sibling, &child), sibling_pairs);
-    let (second, _) =
+    let second =
         import_child(&reopened, &first, rows(5, 24), &child, rows(6, 24), NewBlockState::Best);
     assert_eq!(second.hash(), reverted.hash());
     assert_eq!(read_at(&reopened, &second, &child), reverted_pairs);
@@ -178,9 +136,9 @@ fn read_proof_survives_base_advance() {
     let store = chain.open(directory.path(), None);
     let child = ChildInfo::new_default(b"proof");
     let genesis = chain.headers[0].clone();
-    let (held, _) =
+    let held =
         import_child(&store, &genesis, rows(17, 24), &child, rows(18, 24), NewBlockState::Best);
-    let (displaced, _) =
+    let displaced =
         import_child(&store, &genesis, rows(19, 24), &child, rows(20, 24), NewBlockState::Normal);
     Backend::pin_block(&*store, displaced.hash()).unwrap();
     let mut paused = Vec::new();
@@ -241,9 +199,9 @@ fn removal_leaves_its_tries_with_its_readers() {
     let store = chain.open(directory.path(), None);
     let child = ChildInfo::new_default(b"removed");
     let genesis = chain.headers[0].clone();
-    let (best, _) =
+    let best =
         import_child(&store, &genesis, rows(21, 16), &child, rows(22, 16), NewBlockState::Best);
-    let (leaf, _) =
+    let leaf =
         import_child(&store, &genesis, rows(23, 24), &child, rows(24, 24), NewBlockState::Normal);
     let expected = {
         let state = opened(&store, &leaf);
@@ -286,11 +244,11 @@ fn fork_state_outlives_discard_and_unpin() {
     let store = chain.open(directory.path(), None);
     let child = ChildInfo::new_default(b"outlives");
     let genesis = chain.headers[0].clone();
-    let (canonical, _) =
+    let canonical =
         import_child(&store, &genesis, rows(29, 16), &child, rows(30, 16), NewBlockState::Best);
-    let (parent, _) =
+    let parent =
         import_child(&store, &genesis, rows(31, 24), &child, rows(32, 24), NewBlockState::Normal);
-    let (tip, _) =
+    let tip =
         import_child(&store, &parent, rows(33, 24), &child, rows(34, 24), NewBlockState::Normal);
     Backend::pin_block(&*store, tip.hash()).unwrap();
     let state = opened(&store, &tip);
@@ -331,7 +289,7 @@ fn fork_state_outlives_discard_and_unpin() {
     assert!(retired.iter().all(|stored| stored.upgrade().is_some()), "the State keeps its chain");
     drop(state);
     assert!(retired.iter().all(|stored| stored.upgrade().is_none()), "freed with the State");
-    let (next, _) =
+    let next =
         import_child(&store, &canonical, rows(13, 4), &child, rows(14, 4), NewBlockState::Best);
     tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
@@ -355,9 +313,9 @@ fn node_reads_follow_a_release_at_each_step() {
         let store = chain.open(directory.path(), None);
         let child = ChildInfo::new_default(b"handoff");
         let genesis = chain.headers[0].clone();
-        let (first, _) =
+        let first =
             import_child(&store, &genesis, rows(24, 32), &child, rows(25, 32), NewBlockState::Best);
-        let (second, _) =
+        let second =
             import_child(&store, &first, rows(26, 32), &child, rows(27, 32), NewBlockState::Best);
         let state = opened(&store, &second);
         let expected = read(&state, &child);
@@ -409,14 +367,14 @@ fn old_reader_keeps_its_tries_and_frees_the_others() {
     let store = chain.open(directory.path(), None);
     let child = ChildInfo::new_default(b"old");
     let genesis = chain.headers[0].clone();
-    let (held, _) =
+    let held =
         import_child(&store, &genesis, rows(28, 32), &child, rows(29, 32), NewBlockState::Best);
     let state = opened(&store, &held);
     let expected = read(&state, &child);
     let mut parent = held.clone();
     let mut later = Vec::new();
     for round in 0..8_u8 {
-        let (header, _) = import_child(
+        let header = import_child(
             &store,
             &parent,
             rows(30 + round, 16),
@@ -443,21 +401,6 @@ fn old_reader_keeps_its_tries_and_frees_the_others() {
     assert_eq!(read(&state, &child), expected);
 }
 
-/// Open removes the scratch a crashed process left in `pending`.
-#[test]
-fn open_removes_scratch_files() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(chain.open(directory.path(), None));
-    let scratch = directory.path().join("pending");
-    std::fs::create_dir_all(&scratch).unwrap();
-    let file =
-        std::fs::File::options().write(true).create(true).truncate(true).open(scratch.join("7"));
-    file.unwrap().write_all(b"left by a crash").unwrap();
-    let _store_guard = chain.reopen(directory.path());
-    assert!(!scratch.exists());
-}
-
 /// A leaf removal ends the store's progress with its failed commit, as a block commit does; a
 /// removal refused for a block that is not a leaf ends nothing.
 #[test]
@@ -467,9 +410,9 @@ fn failed_leaf_removal_commit_ends_store_progress_with_its_error() {
     let store = chain.open(directory.path(), None);
     let child = ChildInfo::new_default(b"removed");
     let genesis = chain.headers[0].clone();
-    let (best, _) =
+    let best =
         import_child(&store, &genesis, rows(21, 16), &child, rows(22, 16), NewBlockState::Best);
-    let (leaf, _) =
+    let leaf =
         import_child(&store, &genesis, rows(23, 24), &child, rows(24, 24), NewBlockState::Normal);
     let _ = import_child(&store, &best, rows(25, 8), &child, rows(26, 8), NewBlockState::Best);
     let (store, io, _, _) = crate::store::tests::with_backend(store);

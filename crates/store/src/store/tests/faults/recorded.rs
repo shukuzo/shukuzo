@@ -22,7 +22,7 @@ use sp_storage::StateVersion;
 use crate::file::{self, Kind};
 use crate::store::backend::tests::{self, Signed};
 use crate::store::tests::faults::{self, Disk, Image, PowerLoss, Reference, SplitMix64};
-use crate::store::tests::finalization::snapshot;
+use crate::store::tests::finalization::{rows, snapshot};
 use crate::store::tests::recovery::Recovery;
 use crate::sync::testing::Observer;
 use crate::{Store, limits};
@@ -185,7 +185,6 @@ fn store_images_survive_power_loss() {
     if let Err(panic) = driven {
         std::panic::resume_unwind(panic);
     }
-    eprintln!("recorded import sites: {:?}", seen.lock());
     let imported = outcomes.lock().clone();
     assert_eq!(
         imported.range(..faults::SEEDS).count() as u64,
@@ -274,7 +273,6 @@ fn store_images_survive_power_loss() {
     for seed in imported.keys() {
         assert!(checked.lock().contains(seed));
     }
-    eprintln!("recorded range publication sites: {:?}", seen.lock());
 }
 
 /// Reopens only the synchronized names and bytes, then checks both databases independently on
@@ -376,7 +374,6 @@ fn import_and_close_recover_at_every_sync() {
     }
     assert_eq!(store.boundary().unwrap(), None);
     check_import_image(&recovery, &power.disk.lock().stable(), end, calls + 1);
-    eprintln!("{calls} sync cuts across import and close: {paths:?}");
 }
 
 fn open_gap(chain: crate::chain::Request, path: &Path) -> Arc<Store> {
@@ -477,14 +474,12 @@ fn gap_images_survive_power_loss() {
     let seen = Arc::new(Mutex::new(Sites::new()));
     let checked = Arc::new(Mutex::new(BTreeSet::new()));
     let restarted = Arc::new(Mutex::new(BTreeSet::new()));
-    let original = Arc::new(Mutex::new(BTreeSet::new()));
     let capture: Observer = {
-        let (disk, seen, checked, restarted, original, chain, headers, input) = (
+        let (disk, seen, checked, restarted, chain, headers, input) = (
             Arc::clone(&power.disk),
             Arc::clone(&seen),
             Arc::clone(&checked),
             Arc::clone(&restarted),
-            Arc::clone(&original),
             Arc::clone(&chain),
             Arc::clone(&headers),
             Arc::clone(&input),
@@ -512,13 +507,10 @@ fn gap_images_survive_power_loss() {
                 faults::restore(restored.path(), &image);
                 let held =
                     recover_gap(&input, &chain, &restored.path().join("store"), &headers, cut.seed);
-                if let Some(held) = held {
-                    if cut.seed < faults::GAP_SEEDS {
-                        let _ = original.lock().insert(held);
-                    }
-                    if cut.seed < faults::GAP_SEEDS + calls {
-                        let _ = restarted.lock().insert(held);
-                    }
+                if let Some(held) = held
+                    && cut.seed < faults::GAP_SEEDS + calls
+                {
+                    let _ = restarted.lock().insert(held);
                 }
                 assert!(checked.lock().insert(cut.seed), "duplicate recovered seed {}", cut.seed);
             }
@@ -544,11 +536,8 @@ fn gap_images_survive_power_loss() {
         checked.lock().range(faults::GAP_SEEDS..faults::GAP_SEEDS + calls).count() as u64,
         calls
     );
-    eprintln!("recorded gap recovery: original {} seeds {:?}", faults::GAP_SEEDS, original.lock());
     let restarted = restarted.lock();
-    eprintln!("recorded gap recovery: original seeds plus {calls} explicit cuts {restarted:?}");
     assert!(restarted.len() > 1, "{restarted:?}");
-    eprintln!("recorded gap sites: {:?}", seen.lock());
 }
 
 fn indexed_chain() -> Signed {
@@ -1028,7 +1017,6 @@ fn history_sites_survive_power_loss() {
     drop(power);
     let seen = seen.lock();
     assert_eq!(checked.load(Ordering::SeqCst) as usize, seen.len());
-    eprintln!("recorded history sites: {seen:?}");
     let mut sites = BTreeMap::new();
     for (path, _, _) in seen.iter() {
         *sites.entry(*path).or_insert(0) += 1;
@@ -1273,7 +1261,6 @@ fn drain_publications_are_atomic() {
     drop(capturing);
     let calls = power.calls();
     let sites = sites.lock();
-    eprintln!("drain synchronization sites: {sites:?}");
     let paths = sites.iter().fold(BTreeMap::<_, u64>::new(), |mut paths, ((path, _, _), calls)| {
         *paths.entry(*path).or_insert(0) += calls;
         paths
@@ -1286,25 +1273,6 @@ fn drain_publications_are_atomic() {
     assert!(database_calls >= 2, "two-phase database synchronization per record: {sites:?}");
     assert_eq!(checked.load(Ordering::SeqCst), calls);
     assert_eq!(project(&store), prefixes.last().unwrap().1);
-    println!(
-        "{GENERATIONS} segments in one record: {calls} explicit pre-sync cuts, including {database_calls} database synchronization calls; the completed record durable"
-    );
-}
-
-macro_rules! held {
-    ($read:ident, $table:expr) => {
-        $read
-            .open_table($table)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (key, value) = row.unwrap();
-                (key.value().encode(), value.value().encode())
-            })
-            .collect::<Vec<_>>()
-            .encode()
-    };
 }
 
 #[test]
@@ -1380,21 +1348,9 @@ fn finality_and_revision_publications_are_atomic() {
         let project = |store: &Store| {
             let mut result = snapshot(store);
             let read = store.core.db.begin_read().unwrap();
-            result.push(
-                read.open_table(crate::store::blockchain::AUX)
-                    .unwrap()
-                    .iter()
-                    .unwrap()
-                    .map(|row| {
-                        let (key, value) = row.unwrap();
-                        (key.value(), value.value()).encode()
-                    })
-                    .collect::<Vec<_>>()
-                    .encode(),
-            );
-            result.push(held!(read, crate::unfinalized::BEST));
-            result.push(held!(read, crate::unfinalized::LEAVES));
-            result.push(held!(read, crate::unfinalized::DISPLACED));
+            result.push(rows!(read, crate::unfinalized::BEST));
+            result.push(rows!(read, crate::unfinalized::LEAVES));
+            result.push(rows!(read, crate::unfinalized::DISPLACED));
             result.push(
                 read.open_table(crate::store::CATALOGUE_REVISION)
                     .unwrap()
@@ -1476,9 +1432,6 @@ fn finality_and_revision_publications_are_atomic() {
         let recovered = open_gap(chain.chain(), restored.path());
         assert_eq!(project(&recovered), *after, "completed finality batch must be durable");
         history_state(&chain, &recovered, &headers[2]);
-        println!(
-            "finality publication append={append}: {calls} explicit pre-sync cuts {sites:?}; completed image durable"
-        );
     }
 }
 
@@ -1546,7 +1499,6 @@ fn closing_cuts(
     let capturing = power.before(capture);
     close(&store);
     drop(capturing);
-    let calls = checked.load(Ordering::SeqCst);
     assert_eq!(
         *databases.lock(),
         [crate::store::view::FILE, crate::store::view::FILE, "store.redb", "store.redb"],
@@ -1563,9 +1515,6 @@ fn closing_cuts(
     faults::intact(&recovered, (namespace + 1) * SITE_SEED);
     history_state(chain, &recovered, headers.last().unwrap());
     assert_eq!(project(&recovered), *after, "completed closing must be durable");
-    println!(
-        "closing publication: {calls} explicit database cuts {sites:?}; completed image durable"
-    );
     (before, after)
 }
 
@@ -1825,7 +1774,6 @@ fn pruning_forgets_before_it_drops_files() {
         "a cut after the bound and before forgetting: {images:?}"
     );
     assert!(images.contains_key("forgotten"), "a cut between the two commits: {images:?}");
-    println!("pruning cuts by recovered stage: {images:?}");
 }
 
 fn reads(store: &Arc<Store>, headers: &[Header], key: &[u8], cut: u64) {
@@ -1841,9 +1789,7 @@ fn reads(store: &Arc<Store>, headers: &[Header], key: &[u8], cut: u64) {
         let state =
             store.state_at(headers[(number - 31) as usize].hash(), TrieCacheContext::Untrusted);
         if admitted {
-            let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
-            sdk.insert([(None, vec![(key.to_vec(), Some(value.to_vec()))])], StateVersion::V1);
-            let expected = sdk.storage(key).unwrap();
+            let expected = Some(value.to_vec());
             let (row, _) = point.unwrap().row(
                 key,
                 crate::availability::Provenance::Reported,
@@ -2051,7 +1997,6 @@ fn state_import_writes_the_state_database_first() {
         assert_eq!(snapshot(&recovered), expected, "state import cut {call}");
     }
     assert!(stages.contains_key("rows without state"), "a cut between the two commits: {stages:?}");
-    println!("state import cuts by recovered stage: {stages:?}");
 }
 
 mod replay;

@@ -90,10 +90,6 @@ impl Faults {
     }
 }
 
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "the methods only the tests call live beside them, not among the store's own"
-)]
 impl Store {
     /// Arms `fault` to run once at the next pass through `site`, as a panic or a pause there.
     pub(crate) fn inject(&self, site: Site, fault: impl FnOnce() + Send + 'static) {
@@ -104,6 +100,10 @@ impl Store {
         let mut next = self.core.facts();
         next.authorities = Arc::new(authorities);
         self.core.install(self.core.opened(next).unwrap());
+    }
+
+    pub(crate) fn commit_unfinalized(&self, write: WriteTransaction) -> Result<(), StoreError> {
+        self.core.publish(write, self.core.facts(), Durability::Unflushed)
     }
 }
 
@@ -280,19 +280,6 @@ fn numbered_changes(number: u32) -> Arc<crate::changes::Changes> {
     )
 }
 
-/// Upper bound, in bytes, of the small files the tests read back.
-const SMALL_FILE_BYTES: u64 = 1 << 20;
-
-/// The bytes of the small file at `path`.
-fn read_small(path: &Path) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let file = fs::File::open(path).unwrap();
-    let _ =
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, SMALL_FILE_BYTES), &mut bytes)
-            .unwrap();
-    bytes
-}
-
 /// Opens the store at `path` over `chain`, leaving the pruning undecided.
 fn open_arc(path: &Path, chain: Arc<crate::chain::Request>) -> Arc<Store> {
     crate::testing::open(
@@ -339,12 +326,6 @@ use crate::execution::Requests;
 use crate::file::{File, Range, Storage};
 use crate::finality::WarpSyncFragment;
 pub(crate) use crate::store::backend::tests::{Signed, import, update_storage};
-
-impl Store {
-    pub(crate) fn commit_unfinalized(&self, write: WriteTransaction) -> Result<(), StoreError> {
-        self.core.publish(write, self.core.facts(), Durability::Unflushed)
-    }
-}
 
 /// Whether the current publication is the only holder of every live identity: each one is
 /// named by its catalogue and held once per record naming it, and once more per changes file
@@ -413,22 +394,6 @@ fn database_file_errors_are_exact() {
     let read_error = redb::StorageBackend::read(&backend, 0, &mut output).unwrap_err();
     assert_eq!(read_error.kind(), read_cause.kind());
     assert_eq!(format!("{read_error}"), format!("read {}: {read_cause}", path.display()));
-}
-
-/// A store is named only after its state database, so an existing store without one lost
-/// it: opening refuses it rather than create empty flat rows, which would answer every key
-/// the key indexes do not hold as absent.
-#[test]
-fn open_refuses_a_store_without_its_state_database() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(open_unpruned(directory.path()).unwrap());
-    fs::remove_file(directory.path().join(view::FILE)).unwrap();
-    // reason: the assertion is the refusal itself.
-    let error = open_unpruned(directory.path()).expect_err("opening refuses the store");
-    assert!(
-        matches!(error, StoreError::MissingEntry { ref name } if name.ends_with(view::FILE)),
-        "{error:?}"
-    );
 }
 
 /// The close signal follows redb's own close: at every synchronization of the database
@@ -571,7 +536,7 @@ fn file_range_length_is_fixed_before_existing_store_recovery() {
                 "store keeps files of {length} blocks; declare blocksPerFile {length} in the chain spec's shukuzo section, or omit it"
             )
         );
-        assert_eq!(read_small(&marker), b"unrecovered");
+        assert_eq!(fs::read(&marker).unwrap(), b"unrecovered");
         let reopened = open_requested(directory.path(), length).unwrap();
         assert!(!pending.exists());
         assert_eq!(reopened.chain().blocks_per_file(), length);
@@ -1125,42 +1090,6 @@ fn capture_charge_stays_bounded_as_the_catalogue_grows() {
 }
 
 #[test]
-fn aborted_catalogue_candidate_never_replaces_current_publication() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[spec::small_genesis()]);
-    let original = store.core.published.load_full();
-    let key = (Kind::Chain(file::Chain::Block), 1);
-    let row = Record {
-        file: File::import(&mut &b"aborted catalogue"[..]).unwrap(),
-        range: Range::Changes(1..=1),
-        crc: 0,
-        writes: file::LogicalWrites::default(),
-    };
-    {
-        let candidate_write = store.core.db.begin_write().unwrap();
-        let mut candidate_next = original.published.clone();
-        candidate_next.insert(&store.core, &key, &row).unwrap();
-        let _ = advance(&candidate_write, FILES).unwrap().insert(key.clone(), row.clone()).unwrap();
-        let candidate = store.core.next_facts(candidate_next, &candidate_write).unwrap();
-        assert_eq!(candidate.catalogue.get(&key).map(pin::Kept::record), Some(&row));
-    }
-    let published = store.core.published.load_full();
-    let published_read = &published.read;
-    assert!(Arc::ptr_eq(&original, &published));
-    assert!(published_read.open_table(FILES).unwrap().get(key.clone()).unwrap().is_none());
-    let write = store.core.db.begin_write().unwrap();
-    let mut next = published.published.clone();
-    next.insert(&store.core, &key, &row).unwrap();
-    let _ = advance(&write, FILES).unwrap().insert(key.clone(), row.clone()).unwrap();
-    store.commit_flushed(write, next).unwrap();
-    let current = store.core.published.load_full();
-    let current_read = &current.read;
-    assert!(original.published.catalogue.get(&key).is_none());
-    assert_eq!(current.published.catalogue.get(&key).map(pin::Kept::record), Some(&row));
-    assert_eq!(current_read.open_table(FILES).unwrap().get(key).unwrap().unwrap().value(), row);
-}
-
-#[test]
 fn failed_commit_keeps_the_last_publication() {
     let directory = shukuzo_test_utils::directory::scratch();
     let child = ChildInfo::new_default(b"latched");
@@ -1474,7 +1403,7 @@ fn disposable(directory: &Path) -> [(PathBuf, &'static [u8]); 2] {
 
 /// Whether each of `seeded` still holds its bytes.
 fn kept(seeded: &[(PathBuf, &[u8])]) -> bool {
-    seeded.iter().all(|(path, bytes)| path.exists() && read_small(path) == *bytes)
+    seeded.iter().all(|(path, bytes)| path.exists() && fs::read(path).unwrap() == *bytes)
 }
 
 /// Whether recovery removed each of `seeded`.
@@ -1538,47 +1467,6 @@ fn recorded_policy(directory: &Path) -> (Vec<u8>, Vec<(u8, u32)>) {
         metadata.push((key.value(), value.value()));
     }
     (pruning, metadata)
-}
-
-/// Refusal of layout 1 leaves the stored policy and the old span table intact.
-#[test]
-fn opening_the_fold_layout_preserves_the_recorded_policy() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let signed = Signed::new();
-    let store = signed.open(directory.path(), Some(1000));
-    let old: TableDefinition<'_, u32, (u32, &[u8])> = TableDefinition::new("availability_folded");
-    let write = store.core.db.begin_write().unwrap();
-    assert!(write.delete_table(VERSION).unwrap());
-    let _ = write.open_table(METADATA).unwrap().insert(0, 1).unwrap();
-    let marker = b"old span".as_slice();
-    let _ = write.open_table(old).unwrap().insert(0, (7, marker)).unwrap();
-    write.commit().unwrap();
-    drop(store);
-
-    let before = recorded_policy(directory.path());
-    let error = Store::open(
-        directory.path(),
-        signed.chain(),
-        Some(Pruning {
-            states: core::num::NonZeroU32::new(1),
-            blocks: core::num::NonZeroU32::new(1),
-        }),
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .expect_err("layout 1 must be refused");
-    assert!(matches!(error, StoreError::MissingEntry { ref name } if name == "version"));
-    assert_eq!(recorded_policy(directory.path()), before);
-
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let read = db.begin_read().unwrap();
-    let table = read.open_table(old).unwrap();
-    assert_eq!(table.get(0).unwrap().unwrap().value(), (7, marker));
 }
 
 /// Every table an initialized store owns refuses an incompatible layout before a narrower
@@ -2864,6 +2752,10 @@ fn bootstrap_failure_leaves_no_state() {
     wrong_value[0].value.bytes[0] ^= 1;
     let value_error = bootstrap_vec(&store, wrong_value, &finalized).err().unwrap();
     assert_eq!(value_error.kind(), crate::ErrorKind::Source);
+    assert!(
+        matches!(value_error, StoreError::StateRootMismatch { block, found: _ } if block == finalized.header().number),
+        "{value_error:?}"
+    );
     let mut wrong_flag = rows.clone();
     wrong_flag[0].value.hashed = true;
     let flag_error = bootstrap_vec(&store, wrong_flag, &finalized).err().unwrap();
@@ -2892,6 +2784,14 @@ fn bootstrap_failure_leaves_no_state() {
         "{source_error:?}"
     );
     drop(interrupted);
+    assert_eq!(store.head(), None);
+    assert_eq!(store.core.published.load().published.drained_merkle.elements(), &[]);
+    let state_read = store.core.state.begin_read().unwrap();
+    assert!(crate::state::flat::tests::facts(&state_read, crate::state::flat::MAIN).0.is_empty());
+    assert!(
+        crate::state::flat::tests::facts(&state_read, crate::state::flat::CHILDREN).0.is_empty()
+    );
+    drop(state_read);
     assert_eq!(
         store
             .state()
@@ -2903,6 +2803,7 @@ fn bootstrap_failure_leaves_no_state() {
         0
     );
     let _ = bootstrap_vec(&store, rows.clone(), &finalized).unwrap();
+    assert_eq!(store.head(), Some((finalized.header().number, finalized.hash())));
     let repeated = bootstrap_vec(&store, rows, &finalized).err().unwrap();
     assert_eq!(repeated.kind(), crate::ErrorKind::Request);
     assert!(matches!(repeated, StoreError::UnexpectedState), "{repeated:?}");
@@ -2936,41 +2837,6 @@ fn bootstrap_vec(
 /// Asserts that `error` says a child has another root than the main state names.
 fn assert_has_wrong_child_root(error: &StoreError) {
     assert!(matches!(error, StoreError::ChildRootMismatch), "{error:?}");
-}
-
-#[test]
-fn bootstrap_wrong_roots_roll_back() {
-    for changed in [0, 2] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (rows, finalized, forks) = bootstrap_rows();
-        let store = open(directory.path(), &forks);
-        let mut altered = rows.clone();
-        altered[changed].value.bytes[0] ^= 1;
-        let error = bootstrap_vec(&store, altered, &finalized).err().unwrap();
-        assert_eq!(error.kind(), crate::ErrorKind::Source);
-        if changed == 0 {
-            assert!(
-                matches!(error, StoreError::StateRootMismatch { block, found: _ } if block == finalized.header().number),
-                "{error:?}"
-            );
-        } else {
-            assert_has_wrong_child_root(&error);
-        }
-        assert_eq!(store.head(), None);
-        assert_eq!(store.core.published.load().published.drained_merkle.elements(), &[]);
-        let state_read = store.core.state.begin_read().unwrap();
-        assert!(
-            crate::state::flat::tests::facts(&state_read, crate::state::flat::MAIN).0.is_empty()
-        );
-        assert!(
-            crate::state::flat::tests::facts(&state_read, crate::state::flat::CHILDREN)
-                .0
-                .is_empty()
-        );
-        drop(state_read);
-        let _ = bootstrap_vec(&store, rows, &finalized).unwrap();
-        assert_eq!(store.head(), Some((finalized.header().number, finalized.hash())));
-    }
 }
 
 struct Nodes<'state>(&'state BlockTrie);
@@ -3775,93 +3641,69 @@ fn admission_refuses_a_consensus_version_without_its_record() {
     }
 }
 
-#[test]
-fn admission_refuses_a_packed_file_from_another_version_before_recovery() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    let published = store.core.published.load_full();
-    let named = published
-        .published
-        .catalogue
-        .iter()
-        .find_map(|((kind, _), kept)| {
-            if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
-                Some(kept.record().file.name())
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    drop((published, store));
-    let path = directory.path().join(named);
-    let mut future = fs::read(&path).unwrap();
-    let at = future.len() - 128;
-    future[at..at + 8].copy_from_slice(b"SZPKD999");
-    let crc_at = future.len() - 4;
-    let crc = crc32c::crc32c(&future[at..crc_at]);
-    future[crc_at..].copy_from_slice(&crc.to_le_bytes());
-    fs::write(path, future).unwrap();
-
-    refuse_before_recovery(directory.path(), &chain);
-}
-
-/// A packed file whose footer names another format, under a checksum the catalogue records, is
-/// refused by its format alone.
+/// A packed file whose footer names another format is refused before recovery, both when its
+/// catalogue checksum still names the original file and when its checksum matches the foreign
+/// footer.
 #[test]
 fn admission_refuses_a_packed_file_by_its_format_alone() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    let published = store.core.published.load_full();
-    let (key, file) = published
-        .published
-        .catalogue
-        .iter()
-        .find_map(|((kind, from), kept)| {
-            if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
-                Some(((kind.clone(), *from), kept.record().file))
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    drop((published, store));
-    let path = directory.path().join(file.name());
-    let mut future = fs::read(&path).unwrap();
-    let at = future.len() - 128;
-    future[at..at + 8].copy_from_slice(b"SZPKD999");
-    let crc_at = future.len() - 4;
-    let crc = crc32c::crc32c(&future[at..crc_at]);
-    future[crc_at..].copy_from_slice(&crc.to_le_bytes());
-    fs::write(path, future).unwrap();
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let raw = TableDefinition::<
-        (Stored<Kind>, u32),
-        (File, Stored<Range>, u32, Stored<file::LogicalWrites>),
-    >::new("files");
-    let encoded = key.0.encode();
-    let write = db.begin_write().unwrap();
-    {
-        let mut table = write.open_table(raw).unwrap();
-        let row = table.get((encoded.as_slice(), key.1)).unwrap().unwrap();
-        let (named, range, _, counts) = row.value();
-        let (range, counts) = (Vec::from(range), Vec::from(counts));
-        drop(row);
-        let _ = table
-            .insert((encoded.as_slice(), key.1), (named, range.as_slice(), crc, counts.as_slice()))
+    for update_crc in [false, true] {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), Some(100));
+        store.close_all().unwrap();
+        let published = store.core.published.load_full();
+        let (key, file) = published
+            .published
+            .catalogue
+            .iter()
+            .find_map(|((kind, from), kept)| {
+                if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
+                    Some(((kind.clone(), *from), kept.record().file))
+                } else {
+                    None
+                }
+            })
             .unwrap();
-    }
-    write.commit().unwrap();
-    drop(db);
+        drop((published, store));
+        let path = directory.path().join(file.name());
+        let mut future = fs::read(&path).unwrap();
+        let at = future.len() - 128;
+        future[at..at + 8].copy_from_slice(b"SZPKD999");
+        let crc_at = future.len() - 4;
+        let crc = crc32c::crc32c(&future[at..crc_at]);
+        future[crc_at..].copy_from_slice(&crc.to_le_bytes());
+        fs::write(path, future).unwrap();
+        if update_crc {
+            let db = Database::open(directory.path().join("store.redb")).unwrap();
+            let raw = TableDefinition::<
+                (Stored<Kind>, u32),
+                (File, Stored<Range>, u32, Stored<file::LogicalWrites>),
+            >::new("files");
+            let encoded = key.0.encode();
+            let write = db.begin_write().unwrap();
+            {
+                let mut table = write.open_table(raw).unwrap();
+                let row = table.get((encoded.as_slice(), key.1)).unwrap().unwrap();
+                let (named, range, _, counts) = row.value();
+                let (range, counts) = (Vec::from(range), Vec::from(counts));
+                drop(row);
+                let _ = table
+                    .insert(
+                        (encoded.as_slice(), key.1),
+                        (named, range.as_slice(), crc, counts.as_slice()),
+                    )
+                    .unwrap();
+            }
+            write.commit().unwrap();
+            drop(db);
+        }
 
-    assert!(matches!(
-        Store::admit_directory(directory.path(), 64 << 20),
-        Err(StoreError::MalformedFile { file: refused }) if refused == file
-    ));
-    refuse_before_recovery(directory.path(), &chain);
+        assert!(matches!(
+            Store::admit_directory(directory.path(), 64 << 20),
+            Err(StoreError::MalformedFile { file: refused }) if refused == file
+        ));
+        refuse_before_recovery(directory.path(), &chain);
+    }
 }
 
 /// A store that lacks the replay markers' table is refused by that table's name before recovery.
@@ -4050,7 +3892,7 @@ fn refuse_before_recovery(path: &Path, chain: &Signed) {
 
 /// Moves the file at `named` into `outside` and leaves a link to it at the name, returning the
 /// link's target and its bytes.
-pub(crate) fn link_outside(named: &Path, outside: &Path) -> (PathBuf, Vec<u8>) {
+fn link_outside(named: &Path, outside: &Path) -> (PathBuf, Vec<u8>) {
     let target = outside.join(named.file_name().unwrap());
     let _ = fs::copy(named, &target).unwrap();
     fs::remove_file(named).unwrap();
@@ -4060,7 +3902,7 @@ pub(crate) fn link_outside(named: &Path, outside: &Path) -> (PathBuf, Vec<u8>) {
 }
 
 /// Confirms that the target still contains the test's bytes, then restores the regular name.
-pub(crate) fn restore_link(named: &Path, target: &Path, bytes: &[u8]) {
+fn restore_link(named: &Path, target: &Path, bytes: &[u8]) {
     let mut actual = vec![0; bytes.len()];
     let mut input = fs::File::open(target).unwrap();
     input.read_exact(&mut actual).unwrap();

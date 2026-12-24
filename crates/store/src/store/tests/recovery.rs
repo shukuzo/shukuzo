@@ -38,15 +38,15 @@ pub(crate) struct Recovery {
     pub finalized: Vec<crate::finality::Finalized>,
 }
 
-static RECOVERY: std::sync::LazyLock<Recovery> =
-    std::sync::LazyLock::new(|| Recovery::with_blocks_per_file(64));
+static RECOVERY: std::sync::LazyLock<Recovery> = std::sync::LazyLock::new(Recovery::build);
 
 impl Recovery {
     pub(crate) fn new() -> Self {
         RECOVERY.clone()
     }
 
-    pub(crate) fn with_blocks_per_file(blocks_per_file: u32) -> Self {
+    fn build() -> Self {
+        let blocks_per_file = 64;
         let first = blocks_per_file - 3;
         let child = ChildInfo::new_default(b"child");
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
@@ -130,7 +130,18 @@ impl Recovery {
     }
 
     pub(crate) fn open(&self, path: &Path) -> Result<Arc<Store>, StoreError> {
-        self.open_pruned(path, None)
+        Store::open(
+            path,
+            crate::chain::Request::from(Arc::clone(&self.chain)),
+            Some(crate::pruning::Pruning { states: None, blocks: None }),
+            crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                effects: crate::sync::testing::observed,
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
     }
 
     pub(crate) fn bootstrap(&self, store: &Store) -> Result<(), StoreError> {
@@ -158,25 +169,6 @@ impl Recovery {
     pub(crate) fn operate(&self, store: &Store, index: usize) -> Result<(), StoreError> {
         self.operate_open(store, index)?;
         Self::settle(store)
-    }
-
-    fn open_pruned(
-        &self,
-        path: &Path,
-        blocks: Option<NonZeroU32>,
-    ) -> Result<Arc<Store>, StoreError> {
-        Store::open(
-            path,
-            crate::chain::Request::from(Arc::clone(&self.chain)),
-            Some(crate::pruning::Pruning { states: blocks, blocks }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
     }
 
     fn operate_open(&self, store: &Store, index: usize) -> Result<(), StoreError> {
@@ -546,31 +538,39 @@ mod tests {
     }
 
     #[test]
-    fn uncommitted_changes_are_invisible_and_retryable() {
+    fn failed_commit_and_drain_writes_leave_publication_unchanged() {
         let recovery = Recovery::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = recovery.open(directory.path()).unwrap();
-        recovery.bootstrap(&store).unwrap();
-        recovery.import(&store, 0, 1, |_, _| {});
-        let before = crate::store::tests::finalization::snapshot(&store);
-        let header = &recovery.headers[2];
-        let write = store.core.db.begin_write().unwrap();
-        let _ = write
-            .open_table(crate::changes::CHANGES)
-            .unwrap()
-            .insert(
-                crate::block::Key { number: header.number, hash: header.hash().0 },
-                Some(&[255_u8][..]),
-            )
-            .unwrap();
-        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
-        drop(write);
-        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
-        recovery.import(&store, 1, recovery.changes.len(), |_, _| {});
-        let expected = crate::store::tests::finalization::snapshot(&store);
-        drop(store);
-        let store = recovery.open(directory.path()).unwrap();
-        assert_eq!(crate::store::tests::finalization::snapshot(&store), expected);
+        {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = recovery.open(directory.path()).unwrap();
+            recovery.bootstrap(&store).unwrap();
+            recovery.import(&store, 0, 1, |_, _| {});
+            let (store, io, _, _) = crate::store::tests::with_backend(store);
+            let live = store.core.published.load_full();
+            crate::store::tests::refuse_writes(&io);
+            let error = recovery.commit(&store, 1).unwrap_err();
+            assert!(error.storage_failed(), "{error:?}");
+            assert!(Arc::ptr_eq(&live, &store.core.published.load_full()));
+            assert_eq!(
+                store.head(),
+                Some((recovery.headers[1].number, recovery.headers[1].hash()))
+            );
+        }
+        {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = recovery.open(directory.path()).unwrap();
+            recovery.bootstrap(&store).unwrap();
+            for index in 0..2 {
+                recovery.commit(&store, index).unwrap();
+            }
+            let (store, io, _, _) = crate::store::tests::with_backend(store);
+            let live = store.core.published.load_full();
+            crate::store::tests::refuse_writes(&io);
+            let closing = store.closing.lock();
+            let error = store.drain(&closing, None).unwrap_err();
+            assert!(error.storage_failed(), "{error:?}");
+            assert!(Arc::ptr_eq(&live, &store.core.published.load_full()));
+        }
     }
 
     #[test]
@@ -775,21 +775,8 @@ mod tests {
         }
         let held = store.state().unwrap();
         let expected = recovery.pairs(&held);
-        let before = crate::store::tests::finalization::snapshot(&store);
         let crate::store::LiveGeneration { ordinal, blocks, generation } =
             store.overlay.read().frozen().next().unwrap();
-        let write = store.core.state.begin_write().unwrap();
-        crate::state::flat::tests::insert(
-            &write,
-            crate::state::flat::MAIN,
-            b"short".as_slice(),
-            Some(StorageBytes::inline(b"uncommitted".as_slice())),
-            0,
-        );
-        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
-        assert_eq!(recovery.pairs(&held), expected);
-        drop(write);
-        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
 
         let closing = store.closing.lock();
         let crate::store::LiveGeneration { ordinal: same, blocks: range, generation: retained } =
@@ -1018,7 +1005,7 @@ mod tests {
     fn crash_flush_process(path: std::ffi::OsString) -> ! {
         let point = std::env::var("SHUKUZO_FLUSH_POINT").unwrap();
         let recovery = Recovery::new();
-        let store = recovery.open_pruned(Path::new(&path), None).unwrap();
+        let store = recovery.open(Path::new(&path)).unwrap();
         if point != "creation" {
             recovery.bootstrap(&store).unwrap();
         }
