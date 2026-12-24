@@ -2119,6 +2119,10 @@ mod tests {
         // Each client reads what it is sent up to the last piece, and then stalls.
         let (done, held) = tokio::sync::watch::channel(false);
         let (ended_tx, mut ended) = tokio::sync::mpsc::channel(calls);
+        let mut next = async || {
+            let status = tokio::time::timeout(Duration::from_secs(20), ended.recv()).await;
+            status.expect("every call is answered or refused").unwrap()
+        };
         for call in 0..calls {
             let (method, message, least) = match call % 2 {
                 0 => ("GetFlightInfo", info.clone(), 4 << 20),
@@ -2147,13 +2151,14 @@ mod tests {
                 ended.send(status).await.unwrap();
                 let _ = held.wait_for(|done| *done).await;
             }));
+            // Calls that start together can all refuse each other, so the first one runs alone.
+            if call == 0 {
+                assert_eq!(next().await, None);
+            }
         }
         let mut refused = 0;
-        for _ in 0..calls {
-            let status = tokio::time::timeout(Duration::from_secs(20), ended.recv())
-                .await
-                .expect("every call is answered or refused");
-            if let Some(status) = status.unwrap() {
+        for _ in 1..calls {
+            if let Some(status) = next().await {
                 assert_eq!(status, "8");
                 refused += 1;
             }
