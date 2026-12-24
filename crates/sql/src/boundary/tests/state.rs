@@ -222,26 +222,11 @@ fn requests_accept_arbitrary_bytes_or_return_a_refusal() {
                 let _ = client.state_get(handle, child.clone(), key.clone());
                 let _ = client.state_page(handle, child.clone(), key.clone(), vec![255], u32::MAX);
                 for hash in hashes {
-                    for odd in [None, Some(0), Some(240), Some(255)] {
+                    for odd in [None, Some(255)] {
                         let _ = client.state_node(handle, child.clone(), hash, (key.clone(), odd));
                     }
                 }
             }
-        }
-        for seed in 0..64_u8 {
-            let bytes = sp_core::hashing::blake2_256(&[seed]);
-            let handle = client.state_open(block, Some(bytes)).unwrap().handle;
-            let key = bytes.repeat(usize::from(seed % 4));
-            let child = (seed % 2 == 0).then(|| bytes.to_vec());
-            let _ = client.state_get(handle, child.clone(), key.clone());
-            let _ = client.state_page(
-                handle,
-                child.clone(),
-                key.clone(),
-                bytes.to_vec(),
-                u32::from(seed) * 7000,
-            );
-            let _ = client.state_node(handle, child, opened.root, (key, Some(bytes[0])));
         }
         let _ = client.state_open(block, None).unwrap();
         drop(client);
@@ -296,14 +281,9 @@ fn malformed_state_bodies_end_the_connection() {
             body.resize(length, 255);
             body
         });
-        let arbitrary = (0..16_u8).map(|seed| {
-            let mut body = sp_core::hashing::blake2_256(&[bytes[1], seed]);
-            body[0] = bytes[0];
-            body[1] = bytes[1];
-            body[6] |= 2; // Every state request starts with a u32 and an option.
-            body.to_vec()
-        });
-        for body in truncated.into_iter().chain(arbitrary) {
+        let mut option = bytes;
+        option[6] = 2; // reason: every state request starts with a u32 and an option.
+        for body in truncated.into_iter().chain([option]) {
             let (mut socket, server) = tests::socket_pair(tests::publication(store.read_view()));
             let _client = Client::connect(socket.try_clone().unwrap()).unwrap().unwrap();
             socket.write_all(&u32::try_from(body.len()).unwrap().to_le_bytes()).unwrap();

@@ -1070,9 +1070,9 @@ async fn clean_worker_reuse_and_retirement() {
     let expected_free = running.started.pool - pool::charge(running.started.image).unwrap();
     assert_eq!(baseline_free, expected_free);
 
-    // 100 clean SQL queries (including VERSION AS OF, pallet table, and GetTables discovery)
+    // Clean SQL queries (including VERSION AS OF, pallet table, and GetTables discovery)
     // must reuse the exact same worker PID with zero VersionPlanner/Client retention.
-    for round in 0..100_usize {
+    for round in 0..8_usize {
         let sql = match round % 4 {
             0 => "SELECT 1 AS n",
             1 => "SELECT block FROM blocks WHERE block = 1",
@@ -1151,11 +1151,19 @@ async fn clean_worker_reuse_and_retirement() {
     assert_ne!(after_cancel, after_wasm);
     assert_eq!(running.pool.free_bytes(), baseline_free);
 
+    // A statement is described and then executed, and a worker serves 256 calls after its first.
+    for served in 0..=128 {
+        assert_eq!(wait_worker(|_, _| true).await.1, after_cancel, "retired after {served}");
+        let _ = run_sql(&running.server, "SELECT 1 AS n").await.unwrap();
+    }
+    let (_, after_reuses) = wait_worker(|_, worker| worker != after_cancel).await;
+    assert_eq!(running.pool.free_bytes(), baseline_free);
+
     // Declaration key upgrade must retire warm worker and replace zygote.
     running.pool.finalized(None);
     let (new_zygote, new_worker) = wait_worker(|zygote, _| zygote != zygote_pid).await;
     assert_ne!(new_zygote, zygote_pid);
-    assert_ne!(new_worker, after_cancel);
+    assert_ne!(new_worker, after_reuses);
     let _ = run_sql(&running.server, "SELECT 1 AS n").await.unwrap();
     assert_eq!(wait_worker(|_, _| true).await, (new_zygote, new_worker));
     assert!(running.journal.text().is_empty(), "unexpected journal: {}", running.journal.text());

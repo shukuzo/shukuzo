@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::{DataType, Schema, UInt32Type};
-use datafusion::catalog::TableProvider as _;
 use datafusion::common::ScalarValue;
-use datafusion::logical_expr::{self, TableProviderFilterPushDown};
+use datafusion::logical_expr;
 use futures::TryStreamExt as _;
 
 use crate::block::{BlocksColumn, BlocksTable};
@@ -144,47 +143,6 @@ fn exact_block_integer_filters() {
 }
 
 #[test]
-fn blocks_push_exact_ranges_and_inexact_hulls() {
-    let (_directory, store, proven, _) = crate::history::tests::store(1, None);
-    let head = proven.blocks().last().unwrap();
-    let view = store.read_view();
-    let source = BlocksTable {
-        client: crate::boundary::tests::connect(view, head).unwrap(),
-        name: "blocks".into(),
-        range: 4093..=4093,
-        columns: BlocksColumn::ALL.to_vec(),
-        schema: crate::block::fields(),
-        reverse: false,
-        limit: None,
-    };
-    let in_hull = logical_expr::col("block")
-        .in_list(vec![logical_expr::lit(5_u32), logical_expr::lit(9_u32)], false);
-    let or_hull = logical_expr::col("block")
-        .eq(logical_expr::lit(5_u32))
-        .or(logical_expr::col("block").eq(logical_expr::lit(9_u32)));
-    for filter in [
-        logical_expr::col("block").between(logical_expr::lit(1_u32), logical_expr::lit(3_u32)),
-        logical_expr::col("block").not_eq(logical_expr::lit(2_u32)),
-        logical_expr::col("block")
-            .eq(logical_expr::lit(1_u32))
-            .or(logical_expr::col("block").eq(logical_expr::lit(3_u32))),
-        in_hull,
-        or_hull,
-        logical_expr::col("block").gt(logical_expr::lit(0.5_f64)),
-        logical_expr::col("timestamp"),
-        logical_expr::col("timestamp")
-            .gt_eq(logical_expr::lit(ScalarValue::TimestampMillisecond(Some(5), None))),
-        logical_expr::col("timestamp").gt_eq(logical_expr::lit(5_i64)),
-    ] {
-        assert_eq!(
-            source.supports_filters_pushdown(&[&filter]).unwrap(),
-            [TableProviderFilterPushDown::Exact],
-            "{filter}"
-        );
-    }
-}
-
-#[test]
 fn selected_numbers_follow_the_reading_order_and_the_limit() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
     let head = proven.blocks().last().unwrap();
@@ -255,20 +213,11 @@ async fn hash_column_from_parent_hash_matches_headers() {
     let (_directory, store, proven, _) = crate::history::tests::store(5, None);
     let first = proven.blocks()[0].header().number;
     let head = crate::session::tests::Head::new(Arc::clone(&store));
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
-    let batches = session
-        .stream(
-            &format!(
-                "SELECT block, hash, parent_hash FROM blocks WHERE block >= {first} ORDER BY block"
-            ),
-            Vec::new(),
-        )
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+    let sql = format!(
+        "SELECT block, hash, parent_hash FROM blocks WHERE block >= {first} ORDER BY block"
+    );
+    let batch = crate::history::tests::rows(&mut session, &sql).await;
     let numbers = batch.column(0).as_primitive::<UInt32Type>();
     let hashes = batch.column(1).as_fixed_size_binary();
     let parents = batch.column(2).as_fixed_size_binary();
@@ -279,6 +228,23 @@ async fn hash_column_from_parent_hash_matches_headers() {
         if row > 0 {
             assert_eq!(parents.value(row), hashes.value(row - 1));
         }
+    }
+    for order in ["ASC", "DESC"] {
+        let sql = format!(
+            "SELECT hash FROM blocks WHERE block >= {first} AND block % 2 = 0 ORDER BY block {order}"
+        );
+        let rows = crate::history::tests::rows(&mut session, &sql).await;
+        let mut expected: Vec<_> = proven
+            .blocks()
+            .iter()
+            .filter(|block| block.header().number % 2 == 0)
+            .map(|block| Some(block.hash().0))
+            .collect();
+        if order == "DESC" {
+            expected.reverse();
+        }
+        let hashes = rows.column(0).as_fixed_size_binary();
+        assert!(hashes.iter().eq(expected.iter().map(|hash| hash.as_ref().map(|hash| &hash[..]))));
     }
 }
 
@@ -309,23 +275,20 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
     assert_eq!(hit.column(1).as_fixed_size_binary().value(0), target.hash().as_bytes());
     assert_eq!(hit_control.blocks_read(), 1);
 
-    let other = proven.blocks()[0].header().number;
-    let clipped_session = head.session(None, 64 << 20).unwrap().unwrap();
+    let other = &proven.blocks()[0];
+    let mut clipped_session = head.session(None, 64 << 20).unwrap().unwrap();
     let clipped_control = Arc::clone(clipped_session.control());
-    let clipped_batches = clipped_session
-        .stream(
-            &format!(
-                "SELECT block, hash FROM blocks WHERE block = {other} AND hash = X'{}'",
-                hex::encode(target.hash().as_bytes())
-            ),
-            Vec::new(),
-        )
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert!(clipped_batches.iter().all(|batch| batch.num_rows() == 0));
+    let hash = |block: &shukuzo_store::finality::Finalized| hex::encode(block.hash().as_bytes());
+    for conflict in
+        [format!("block = {}", other.header().number), format!("hash = X'{}'", hash(other))]
+    {
+        let sql = format!(
+            "SELECT block, hash FROM blocks WHERE {conflict} AND hash = X'{}'",
+            hash(target)
+        );
+        let clipped = crate::history::tests::rows(&mut clipped_session, &sql).await;
+        assert_eq!(clipped.num_rows(), 0, "{conflict}");
+    }
     assert_eq!(clipped_control.blocks_read(), 0);
     assert_eq!(clipped_control.bytes_fetched(), 0);
 

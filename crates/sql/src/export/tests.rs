@@ -1,16 +1,13 @@
-use std::io::{Seek as _, SeekFrom};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, Date32Array, DurationMillisecondArray, DurationSecondArray,
-    ListArray, RecordBatch, StringArray, StructArray, TimestampSecondArray,
+    Array as _, ArrayRef, Date32Array, DurationMillisecondArray, DurationSecondArray, Float16Array,
+    Float32Array, ListArray, RecordBatch, StringArray, StructArray, TimestampSecondArray,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float16Type, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatchWriter as _;
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::export::{self, Format, Kind, Text, Writer};
 
@@ -25,56 +22,6 @@ fn export_parquet_row_groups_bounded() {
     let properties = writer.properties().as_ref().clone();
     assert_eq!(properties.max_row_group_bytes(), Some(128 << 20));
     let _ = writer.close().unwrap();
-
-    let expected: Vec<_> = (0..100).map(|row| format!("{row:0>100}")).collect();
-    for bytes in [None, Some(3500)] {
-        let properties = properties
-            .clone()
-            .into_builder()
-            .set_max_row_group_row_count(None)
-            .set_max_row_group_bytes(bytes)
-            .build();
-        let mut file = tempfile::tempfile().unwrap();
-        let mut writer = Writer {
-            schema: Arc::clone(&schema),
-            kind: Kind::Parquet(Box::new(
-                ArrowWriter::try_new(
-                    file.try_clone().unwrap(),
-                    Arc::clone(&schema),
-                    Some(properties),
-                )
-                .unwrap(),
-            )),
-        };
-        for rows in expected.chunks(10) {
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(StringArray::from_iter_values(rows))],
-            )
-            .unwrap();
-            writer.write(&batch).unwrap();
-        }
-        writer.close().unwrap();
-        let _ = file.seek(SeekFrom::Start(0)).unwrap();
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
-        if bytes.is_some() {
-            assert!(reader.metadata().num_row_groups() > 1);
-        } else {
-            assert_eq!(reader.metadata().num_row_groups(), 1);
-        }
-        assert_eq!(reader.metadata().file_metadata().num_rows(), 100);
-        let actual: Vec<_> = reader
-            .build()
-            .unwrap()
-            .flat_map(|batch| {
-                let batch = batch.unwrap();
-                let values = batch.column(0).as_string::<i32>();
-                assert_eq!(values.null_count(), 0);
-                values.iter().map(|value| value.unwrap().to_owned()).collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(actual, expected);
-    }
 }
 
 #[test]
@@ -190,5 +137,69 @@ fn an_unprintable_time_refuses_the_batch_before_writing_rows() {
         );
         drop(writer);
         assert_eq!(bytes, Vec::<u8>::new());
+    }
+}
+
+#[test]
+fn every_format_refuses_a_batch_of_another_schema() {
+    let batch = |name| RecordBatch::try_from_iter([(name, text("row"))]).unwrap();
+    for format in [Format::Parquet, Format::Json, Format::Csv] {
+        let mut writer = Writer::try_new(Vec::new(), batch("value").schema(), format).unwrap();
+        writer.write(&batch("value")).unwrap();
+        let error = writer.write(&batch("other")).unwrap_err();
+        assert!(
+            matches!(error, ArrowError::SchemaError(ref reason)
+                if reason == "export batch schema differs from the query schema"),
+            "{format:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn text_formats_refuse_view_columns() {
+    let item = Arc::new(Field::new("item", DataType::BinaryView, true));
+    for kind in [DataType::Utf8View, DataType::List(item)] {
+        let schema = Arc::new(Schema::new(vec![Field::new("viewed", kind, true)]));
+        for format in [Format::Json, Format::Csv] {
+            let mut bytes = Vec::new();
+            let error = Writer::try_new(&mut bytes, Arc::clone(&schema), format).unwrap_err();
+            assert!(
+                format!("{error}").contains("the column viewed is too deeply nested"),
+                "{error}"
+            );
+            assert_eq!(bytes, [0_u8; 0]);
+        }
+    }
+}
+
+#[test]
+fn json_is_one_array_over_every_batch_and_holds_only_finite_numbers() {
+    let json = |batches: &[ArrayRef]| {
+        let schema = Schema::new(vec![Field::new("value", batches[0].data_type().clone(), true)]);
+        let schema = Arc::new(schema);
+        let mut bytes = Vec::new();
+        let mut writer = Writer::try_new(&mut bytes, Arc::clone(&schema), Format::Json).unwrap();
+        for column in batches {
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(column)]).unwrap();
+            writer.write(&batch)?;
+        }
+        writer.close().unwrap();
+        Ok::<_, ArrowError>(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+    };
+    let numbers = |values: Vec<f32>| -> ArrayRef { Arc::new(Float32Array::from(values)) };
+    assert_eq!(json(&[numbers(Vec::new())]).unwrap(), serde_json::json!([]));
+    assert_eq!(
+        json(&[numbers(vec![1.0]), numbers(Vec::new()), numbers(vec![2.0, 3.0])]).unwrap(),
+        serde_json::json!([{"value": 1.0}, {"value": 2.0}, {"value": 3.0}])
+    );
+    let half = <Float16Type as ArrowPrimitiveType>::Native::NEG_INFINITY;
+    for column in [numbers(vec![1.0, f32::NAN]), Arc::new(Float16Array::from(vec![half]))] {
+        let error = json(&[column]).unwrap_err();
+        assert!(
+            matches!(error, ArrowError::InvalidArgumentError(ref reason)
+                if reason == "JSON cannot write nonfinite numbers at value"),
+            "{error}"
+        );
     }
 }

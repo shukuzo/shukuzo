@@ -357,6 +357,37 @@ fn flight_parameters_refuse_wrong_row_counts_without_decoding() {
 }
 
 #[test]
+fn flight_parameters_refuse_malformed_schemas_and_frames() {
+    let schema = |kind| {
+        let schema = Schema::new(vec![Field::new("value", kind, true)]);
+        FlightData::from(arrow_flight::SchemaAsIpc::new(&schema, &IpcWriteOptions::default()))
+    };
+    let row = || int32_parameter_batch(1, 0);
+    let width = DataType::FixedSizeBinary(-1);
+    let item = Arc::new(Field::new("item", DataType::Int32, true));
+    let nested = DataType::Struct(vec![Field::new("member", width.clone(), true)].into());
+    let trailing = [&flight::binding(schema(DataType::Int32), row())[..], &[0]].concat();
+    for (encoded, reason) in [
+        (flight::binding(schema(width), row()), "fixed-size binary width must be nonnegative"),
+        (flight::binding(schema(nested), row()), "fixed-size binary width must be nonnegative"),
+        (
+            flight::binding(schema(DataType::FixedSizeList(item, -1)), row()),
+            "fixed-size list length must be nonnegative",
+        ),
+        (Bytes::from(trailing), "parameters require exactly one Arrow row in one batch"),
+        (flight::binding(row(), row()), "parameters require a schema before their row"),
+        (
+            flight::binding(schema(DataType::Int32), schema(DataType::Int32)),
+            "parameters carry one schema and record batches",
+        ),
+    ] {
+        let refused = worker::decode_parameters(encoded).unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{reason}");
+        assert_eq!(refused.message(), reason);
+    }
+}
+
+#[test]
 fn flight_parameters_preserve_flat_and_nested_values() {
     let null: ArrayRef = Arc::new(arrow::array::NullArray::new(1));
     let list_values = arrow::array::Int32Array::from(vec![10, 20]);
@@ -379,5 +410,11 @@ fn flight_parameters_preserve_flat_and_nested_values() {
     .unwrap();
     let encoded = encode_binding(&batch);
     let decoded = worker::decode_parameters(Bytes::from(encoded)).unwrap();
-    assert_eq!(decoded.len(), 8);
+    let decoded: Vec<_> = decoded.into_iter().map(|parameter| parameter.value).collect();
+    let expected: Vec<_> = batch
+        .columns()
+        .iter()
+        .map(|column| datafusion::common::ScalarValue::try_from_array(column, 0).unwrap())
+        .collect();
+    assert_eq!(decoded, expected);
 }

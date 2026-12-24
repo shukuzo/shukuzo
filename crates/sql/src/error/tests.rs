@@ -163,7 +163,38 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
             prefix: [0; 32],
         });
     }
+    let mut three = entries.clone();
+    three.events.as_mut().unwrap().push(StorageName {
+        pallet: "Bar".into(),
+        name: "Events".into(),
+        prefix: [0; 32],
+    });
+    let mut unclassified = events.clone();
+    unclassified.events = Err(Unread::Invalid(String::from("a reason")));
+    let mut accounts = missing.clone();
+    accounts.accounts = vec![5, 6];
     for (rule, resolution, next, written, expected) in [
+        (
+            Rule::Account,
+            Ok(accounts),
+            Some(10),
+            "events('5F\u{2026}')",
+            "events('5F\u{2026}') over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 sp_core::crypto::AccountId32 types. The next runtime declaring one starts at block 10.",
+        ),
+        (
+            Rule::Events,
+            Ok(three),
+            Some(10),
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares 3 storage entries holding its event records, System.Events, Foo.Events and Bar.Events.",
+        ),
+        (
+            Rule::Events,
+            Ok(unclassified),
+            Some(10),
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares storage this node cannot classify (a reason). The next readable runtime starts at block 10.",
+        ),
         (
             Rule::Account,
             Ok(missing.clone()),
@@ -239,6 +270,27 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
         let refused = error::wording(&error::converted(rule.refusal(&run, &written, next)));
         assert_eq!(refused.to_string(), expected);
         assert_eq!(tonic::Status::from(refused).code(), tonic::Code::InvalidArgument);
+    }
+}
+
+#[test]
+fn an_absent_name_lists_the_merged_spans_that_declare_it() {
+    let name = TableReference::partial("Ledger", "Map");
+    for (empty, spans, expected) in [
+        (None, vec![], "no runtime of the chain declares Ledger.Map"),
+        (
+            None,
+            vec![1..=5, 2..=3, 6..=7, 9..=9, 11..=u32::MAX, 12..=13],
+            "Ledger.Map is not declared at block 8. It is declared over blocks 1 to 7, 9 to 9, 11 to 4294967295.",
+        ),
+        (
+            Some("calls"),
+            vec![1..=5, 6..=7],
+            "Ledger.Map is not declared at block 8: the runtime's metadata there declares no calls. It is declared over blocks 1 to 7.",
+        ),
+    ] {
+        let absent = error::declared::absent(&name, 8, empty, spans.into_iter());
+        assert_eq!(error::wording(&absent).to_string(), expected);
     }
 }
 
