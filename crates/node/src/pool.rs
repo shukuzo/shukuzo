@@ -471,20 +471,21 @@ fn stopped() -> SdkError {
     SdkError::from(Error::ImmediatelyDropped)
 }
 
-/// Converts one pool-validated transaction into its wire `PooledTransaction`, charging its owned
-/// byte buffers against `charge`.
-pub(crate) fn pooled_transaction(
-    transaction: &Valid,
-    charge: &mut Charge,
-) -> Result<PooledTransaction, MemoryError> {
-    let extrinsic_len = transaction.data().encoded_size();
+/// Byte footprint of one wire `PooledTransaction`, including its struct header and owned buffers.
+pub(crate) fn pooled_transaction_bytes(transaction: &Valid) -> usize {
     let requires_bytes: usize =
         transaction.requires().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
     let provides_bytes: usize =
         transaction.provides().iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum();
-    charge
-        .grow(size_of::<PooledTransaction>() + extrinsic_len + requires_bytes + provides_bytes)?;
-    Ok(PooledTransaction {
+    size_of::<PooledTransaction>()
+        .saturating_add(transaction.data().encoded_size())
+        .saturating_add(requires_bytes)
+        .saturating_add(provides_bytes)
+}
+
+/// Converts one pool-validated transaction into its wire `PooledTransaction` without charging.
+pub(crate) fn encode_pooled_transaction(transaction: &Valid) -> PooledTransaction {
+    PooledTransaction {
         hash: *transaction.hash(),
         extrinsic: transaction.data().encode(),
         priority: *transaction.priority(),
@@ -492,7 +493,17 @@ pub(crate) fn pooled_transaction(
         requires: Vec::from(transaction.requires()),
         provides: Vec::from(transaction.provides()),
         propagate: transaction.is_propagable(),
-    })
+    }
+}
+
+/// Converts one pool-validated transaction into its wire `PooledTransaction`, charging its owned
+/// byte buffers against `charge`.
+pub(crate) fn pooled_transaction(
+    transaction: &Valid,
+    charge: &mut Charge,
+) -> Result<PooledTransaction, MemoryError> {
+    charge.grow(pooled_transaction_bytes(transaction))?;
+    Ok(encode_pooled_transaction(transaction))
 }
 
 /// What bounds the pool: the limits of its ready and future queues, and how long a refused

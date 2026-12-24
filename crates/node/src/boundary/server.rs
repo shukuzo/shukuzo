@@ -27,7 +27,6 @@ use sc_rpc::author::AuthorApiServer as _;
 use sc_rpc::system::{self, SystemApiServer as _};
 use sc_rpc_api::DenyUnsafe;
 use sc_service::config::RpcConfiguration;
-use sc_transaction_pool_api::InPoolTransaction as _;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use sc_utils::mpsc::TracingUnboundedSender;
 use shukuzo_core::block::Block;
@@ -1665,17 +1664,6 @@ fn handle_pool_statuses(
     pool.poll_statuses(&op.watches, charge).map_err(map_memory_error)
 }
 
-fn pooled_transaction_bytes(transaction: &crate::service::Valid) -> usize {
-    let requires_bytes: usize =
-        transaction.requires().iter().map(|tag| size_of::<Vec<u8>>() + tag.len()).sum();
-    let provides_bytes: usize =
-        transaction.provides().iter().map(|tag| size_of::<Vec<u8>>() + tag.len()).sum();
-    size_of::<PooledTransaction>()
-        .saturating_add(transaction.data().encoded_size())
-        .saturating_add(requires_bytes)
-        .saturating_add(provides_bytes)
-}
-
 fn handle_pool_remove(
     op: PoolRemoveRequest,
     services: &Services,
@@ -1695,20 +1683,13 @@ fn handle_pool_remove(
         .runtime
         .block_on(services.pool.remove_invalid(op))
         .map_err(|_stopped| WireError::Internal(String::from("transaction pool stopped")))?;
-    let mut actual_reply_bytes = removed.len().saturating_mul(size_of::<PooledTransaction>());
+    let mut actual_reply_bytes: usize = 0;
     for transaction in &removed {
         actual_reply_bytes =
-            actual_reply_bytes.saturating_add(pooled_transaction_bytes(transaction));
+            actual_reply_bytes.saturating_add(crate::pool::pooled_transaction_bytes(transaction));
     }
     reserve_for_call(charge, actual_reply_bytes)?;
-    let mut uncharged = Charge::default();
-    let mut output = Vec::with_capacity(removed.len());
-    for transaction in removed {
-        output.push(
-            crate::pool::pooled_transaction(&transaction, &mut uncharged)
-                .map_err(map_memory_error)?,
-        );
-    }
+    let output = removed.iter().map(|tx| crate::pool::encode_pooled_transaction(tx)).collect();
     charge.shrink(charge.bytes().saturating_sub(actual_reply_bytes));
     Ok(output)
 }
@@ -3983,6 +3964,43 @@ mod tests {
             .unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].hash, submitted.hash);
+
+        // Removing a transaction charges its single wire footprint, not twice its struct size.
+        let second = lanes
+            .client
+            .call(PoolSubmitRequest {
+                at: genesis,
+                source: WireTransactionSource::External,
+                extrinsic: development::extrinsic(2).encode(),
+                watch: false,
+            })
+            .unwrap();
+        let exact_bytes = sc_transaction_pool_api::TransactionPool::ready(&*services.pool)
+            .find(|tx| *sc_transaction_pool_api::InPoolTransaction::hash(&**tx) == second.hash)
+            .map(|tx| crate::pool::pooled_transaction_bytes(&tx))
+            .expect("submitted transaction is ready");
+        let tight = Arc::new(Budget::try_new(exact_bytes).unwrap());
+        let mut charge = tight.charge(0).unwrap();
+        let removed_exact = tokio::task::spawn_blocking({
+            let services = Arc::clone(&services);
+            move || {
+                let removed = boundary::server::handle_pool_remove(
+                    PoolRemoveRequest {
+                        at: Some(genesis),
+                        momentary: Vec::new(),
+                        invalid: vec![second.hash],
+                    },
+                    &services,
+                    &mut charge,
+                )
+                .unwrap();
+                (removed, charge.bytes())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(removed_exact.0.len(), 1);
+        assert_eq!(removed_exact.1, exact_bytes);
 
         // An `AuxGet` larger than `GATED_SLICE_INITIAL_BYTES` (`384 KiB`) must wait cleanly when
         // escalating to `GATED_SLICE_MEDIUM_BYTES` (`4 MiB`), then succeed once `held` releases.
