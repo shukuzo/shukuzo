@@ -432,6 +432,7 @@ impl Budget {
 
     /// Runs one pending background grow request synchronously if one is queued, returning the
     /// target byte count that was serviced.
+    #[cfg(any(test, feature = "testing"))]
     pub fn step_grower<F: FnOnce(usize) -> bool>(&self, grow: F) -> Option<usize> {
         let target = {
             let mut account = self.account.lock();
@@ -706,8 +707,8 @@ impl Budget {
         if !account.grow_active && !account.has_waiters() {
             let covered = account.held.covered.min(self.covering(account.held.used));
             account.held.covered = covered;
-            self.reconcile(account);
         }
+        self.reconcile(account);
     }
 
     fn settle(&self, account: &mut Account, held: Held) {

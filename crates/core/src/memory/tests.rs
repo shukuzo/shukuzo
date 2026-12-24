@@ -5,10 +5,6 @@ use std::task::Wake;
 
 use super::*;
 
-fn remaining(budget: &Budget) -> usize {
-    budget.limit() - budget.account.lock().held.used
-}
-
 #[derive(Default)]
 struct Notified(AtomicUsize);
 
@@ -31,11 +27,11 @@ fn async_byte_admission_waits_for_released_capacity() {
     let mut context = Context::from_waker(&waker);
     let mut waiting = Box::pin(budget.charge_wait(16));
     assert!(waiting.as_mut().poll(&mut context).is_pending());
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     held.shrink(8);
     assert_eq!(notified.0.load(Ordering::Relaxed), 0, "8 free bytes do not fit 16");
     assert!(waiting.as_mut().poll(&mut context).is_pending());
-    assert_eq!(remaining(&budget), 8);
+    assert_eq!(budget.remaining(), 8);
     held.shrink(8);
     assert_eq!(notified.0.load(Ordering::Relaxed), 1);
     let Poll::Ready(Ok(admitted)) = waiting.as_mut().poll(&mut context) else {
@@ -43,9 +39,9 @@ fn async_byte_admission_waits_for_released_capacity() {
     };
     assert_eq!(admitted.bytes(), 16);
     assert!(Arc::ptr_eq(admitted.budget().unwrap(), &budget));
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     drop((admitted, held));
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
 }
 
 /// Polls a waiting admission once, reporting its wakeups to `notified`.
@@ -84,7 +80,7 @@ fn a_release_wakes_waiters_one_by_one_in_arrival_order() {
     };
     assert_eq!(wakes(), [1, 1, 1, 1]);
     drop((next, last));
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
     assert_eq!(budget.waiting(), 0);
 }
 
@@ -141,7 +137,7 @@ fn large_owners_leave_the_small_reserve_to_small_ones() {
     let mut waiting = Box::pin(budget.charge_wait(3));
     assert!(poll(waiting.as_mut(), &notified[0]).is_pending());
     let mut small: Vec<_> = (0..4).map(|_| budget.charge(2).unwrap()).collect();
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     let mut next = Box::pin(budget.charge_wait(2));
     assert!(poll(next.as_mut(), &notified[1]).is_pending());
     drop(small.pop());
@@ -224,7 +220,11 @@ fn an_owner_that_grows_passes_the_admissions_waiting_for_its_bytes() {
     assert!(poll(fresh.as_mut(), &notified[0]).is_pending(), "a new owner passed a growing one");
     assert!(matches!(poll(larger.as_mut(), &notified[1]), Poll::Ready(Ok(()))));
     drop(larger);
+    assert_eq!(charges[0].bytes(), 28);
+    assert_eq!(charges[1].bytes(), 0);
+    assert_eq!(budget.remaining(), 4);
     drop(charges);
+    assert_eq!(budget.remaining(), 32);
     assert!(matches!(poll(fresh.as_mut(), &notified[0]), Poll::Ready(Ok(_))));
 }
 
@@ -244,13 +244,13 @@ fn a_reservation_only_grows_on_admission_and_only_shrinks_on_release() {
     large.grow(6).unwrap();
     assert_eq!(taken(), [32]);
     small.extend((0..4).map(|_| budget.charge(2).unwrap()));
-    assert_eq!((remaining(&budget), taken()), (0, vec![]));
+    assert_eq!((budget.remaining(), taken()), (0, vec![]));
     large.shrink(4);
     assert_eq!(taken(), [0; 0], "the free bytes are the reserve");
     large.shrink(8);
     assert_eq!(taken(), [28]);
     large.record(16);
-    assert_eq!((remaining(&budget), taken()), (0, vec![32]));
+    assert_eq!((budget.remaining(), taken()), (0, vec![32]));
     drop(small);
     assert_eq!(taken(), [30, 28, 26, 24]);
     drop(large);
@@ -319,9 +319,9 @@ fn async_byte_admission_observes_release_on_another_thread() {
     let Poll::Ready(Ok(admitted)) = waiting.as_mut().poll(&mut context) else {
         panic!("bytes released on another serving thread must wake admission");
     };
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     drop(admitted);
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn async_byte_admission_cancellation_preserves_the_existing_owner() {
     let mut context = Context::from_waker(Waker::noop());
     let mut growing = Box::pin(owner.grow_wait(8));
     assert!(growing.as_mut().poll(&mut context).is_pending());
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     drop(growing);
     assert_eq!(owner.bytes(), 8);
     held.shrink(8);
@@ -340,29 +340,9 @@ fn async_byte_admission_cancellation_preserves_the_existing_owner() {
     let Poll::Ready(Ok(admitted)) = waiting.as_mut().poll(&mut context) else {
         panic!("a cancelled wait must not retain a byte reservation");
     };
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     drop((admitted, held, owner));
-    assert_eq!(remaining(&budget), 32);
-}
-
-#[test]
-fn async_byte_admission_growth_adds_only_the_released_bytes() {
-    let budget = Arc::new(Budget::try_new(32).unwrap());
-    let mut owner = budget.charge(8).unwrap();
-    let mut held = budget.charge(24).unwrap();
-    let mut context = Context::from_waker(Waker::noop());
-    let mut growing = Box::pin(owner.grow_wait(8));
-    assert!(growing.as_mut().poll(&mut context).is_pending());
-    held.shrink(8);
-    assert!(matches!(growing.as_mut().poll(&mut context), Poll::Ready(Ok(()))));
-    drop(growing);
-    assert_eq!(owner.bytes(), 16);
-    assert_eq!(held.bytes(), 16);
-    assert_eq!(remaining(&budget), 0);
-    drop(owner);
-    assert_eq!(remaining(&budget), 16);
-    drop(held);
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
 }
 
 struct Inspect {
@@ -396,9 +376,9 @@ fn async_byte_admission_notifies_after_all_account_locks_are_released() {
     let Poll::Ready(Ok(admitted)) = waiting.as_mut().poll(&mut context) else {
         panic!("the account must release before resuming admission");
     };
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     drop((admitted, held));
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
 }
 
 #[test]
@@ -428,7 +408,7 @@ fn async_byte_admission_rejects_impossible_requests() {
         too_large.as_mut().poll(&mut context),
         Poll::Ready(Err(MemoryError::Exhausted))
     ));
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
 
     let mut owner = budget.charge(24).unwrap();
     let mut growing = Box::pin(owner.grow_wait(16));
@@ -438,7 +418,7 @@ fn async_byte_admission_rejects_impossible_requests() {
     ));
     drop(growing);
     assert_eq!(owner.bytes(), 24);
-    assert_eq!(remaining(&budget), 8);
+    assert_eq!(budget.remaining(), 8);
 }
 
 #[test]
@@ -446,14 +426,14 @@ fn admission_refuses_before_ownership_changes() {
     let budget = Arc::new(Budget::try_new(32).unwrap());
     assert!(matches!(budget.charge(33), Err(MemoryError::Exhausted)));
     let mut charge = budget.charge(8).unwrap();
-    assert_eq!(remaining(&budget), 24);
+    assert_eq!(budget.remaining(), 24);
     assert!(matches!(charge.grow(25), Err(MemoryError::Exhausted)));
-    assert_eq!(remaining(&budget), 24);
+    assert_eq!(budget.remaining(), 24);
     charge.grow(24).unwrap();
     charge.shrink(12);
-    assert_eq!(remaining(&budget), 12);
+    assert_eq!(budget.remaining(), 12);
     drop(charge);
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
 }
 
 /// A reservation the allocator refuses after its admission succeeded leaves the charge and
@@ -463,18 +443,18 @@ fn refused_reservation_leaves_the_charge_unchanged() {
     let budget = Arc::new(Budget::try_new(usize::MAX).unwrap());
     let mut charge = budget.charge(3).unwrap();
     let mut items = vec![1_u8];
-    let held = (charge.bytes(), remaining(&budget), items.capacity());
+    let held = (charge.bytes(), budget.remaining(), items.capacity());
     // reason: the allocator refuses any capacity above `isize::MAX` bytes, which the budget
     // admits.
     assert!(matches!(
         charge.reserve(&mut items, isize::MAX.unsigned_abs()),
         Err(MemoryError::Allocation)
     ));
-    assert_eq!((charge.bytes(), remaining(&budget), items.capacity()), held);
+    assert_eq!((charge.bytes(), budget.remaining(), items.capacity()), held);
     charge.reserve(&mut items, 7).unwrap();
     assert_eq!(items.capacity(), 8);
     assert_eq!(charge.bytes(), 3 + 7);
-    assert_eq!(remaining(&budget), usize::MAX - 10);
+    assert_eq!(budget.remaining(), usize::MAX - 10);
 }
 
 #[test]
@@ -484,16 +464,16 @@ fn transferred_byte_credit_keeps_each_allocation_owner_charged() {
     let control = body.split(8);
     assert_eq!(body.bytes(), 24);
     assert_eq!(control.bytes(), 8);
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     assert!(Arc::ptr_eq(body.budget().unwrap(), control.budget().unwrap()));
     body.absorb(control);
     assert_eq!(body.bytes(), 32);
-    assert_eq!(remaining(&budget), 0);
+    assert_eq!(budget.remaining(), 0);
     let control = body.split(8);
     drop(body);
-    assert_eq!(remaining(&budget), 24);
+    assert_eq!(budget.remaining(), 24);
     drop(control);
-    assert_eq!(remaining(&budget), 32);
+    assert_eq!(budget.remaining(), 32);
 }
 
 #[test]
@@ -509,7 +489,7 @@ fn stack_budget_admits_the_limit_and_distinguishes_overflow() {
     let account = Arc::new(budget);
     let charge = account.charge(0).unwrap();
     drop(charge);
-    assert_eq!(remaining(&account), 0);
+    assert_eq!(account.remaining(), 0);
 }
 
 #[test]
@@ -652,4 +632,121 @@ fn async_grower_yields_without_blocking_same_thread_small_charges() {
         poll(abandoned.as_mut(), &notified),
         Poll::Ready(Err(MemoryError::Exhausted))
     ));
+}
+
+#[test]
+fn record_during_active_grow_reconciles_with_waiting_admissions() {
+    let recorded = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&recorded);
+    let budget = Arc::new(
+        Budget::with_account(
+            256,
+            |bytes| if bytes <= 16 { Ok(()) } else { Err(MemoryError::Exhausted) },
+            move |bytes| observed.store(bytes, Ordering::Relaxed),
+        )
+        .unwrap()
+        .with_grower(),
+    );
+    let mut held = budget.try_charge(8).unwrap();
+    let mut waiting = core::pin::pin!(budget.charge_wait(64));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    // While `grow_active` is true, `record` raises `held.covered` above `recorded` without
+    // calling `backing.record`.
+    held.record(48);
+    assert_eq!(recorded.load(Ordering::Relaxed), 0);
+    // Refusing the grow clears `grow_active` while `waiting` is still parked; `backing.record`
+    // must immediately observe the raised `held.covered` (48).
+    assert_eq!(budget.step_grower(|_target| false), Some(8 + 64));
+    assert_eq!(recorded.load(Ordering::Relaxed), 48);
+}
+
+#[test]
+fn charge_for_classifies_reserve_overflow_and_growing_priority() {
+    let budget = Arc::new(
+        Budget::with_account(
+            32,
+            |bytes| if bytes <= 24 { Ok(()) } else { Err(MemoryError::Exhausted) },
+            |_bytes| {},
+        )
+        .unwrap()
+        .with_grower()
+        .with_small(Small { most: 4, reserve: 8 })
+        .unwrap(),
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(budget.try_charge_for(usize::MAX, 1), Err(MemoryError::Overflow)));
+    assert!(matches!(
+        core::pin::pin!(budget.charge_async_for(usize::MAX, 1)).poll(&mut cx),
+        Poll::Ready(Err(MemoryError::Overflow))
+    ));
+    assert!(matches!(
+        core::pin::pin!(budget.charge_wait_for(usize::MAX, 1)).poll(&mut cx),
+        Poll::Ready(Err(MemoryError::Overflow))
+    ));
+    let large = budget.try_charge(16).unwrap();
+    // `own + bytes <= most` uses the small reserve; `own + bytes > most` is refused non-blockingly.
+    let small = budget.try_charge_for(2, 2).unwrap();
+    assert_eq!(small.bytes(), 2);
+    assert!(matches!(budget.try_charge_for(3, 2), Err(MemoryError::Exhausted)));
+    assert_eq!(budget.step_grower(|_target| true), None);
+    // `charge_async_for` yields to the grower when `own + bytes > most`.
+    let mut grown = core::pin::pin!(budget.charge_async_for(3, 2));
+    assert!(grown.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(budget.step_grower(|_target| true), Some(28));
+    assert!(matches!(grown.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    drop((grown, small, large));
+
+    // `charge_wait_for` with `own > 0` takes the growing queue ahead of fresh waiters.
+    let plain = Arc::new(Budget::try_new(32).unwrap());
+    let held = plain.charge(32).unwrap();
+    let notified: [Arc<Notified>; 2] = Default::default();
+    let mut fresh = Box::pin(plain.charge_wait(16));
+    let mut growing = Box::pin(plain.charge_wait_for(8, 16));
+    assert!(poll(fresh.as_mut(), &notified[0]).is_pending());
+    assert!(poll(growing.as_mut(), &notified[1]).is_pending());
+    drop(held);
+    assert_eq!(notified.each_ref().map(|count| count.0.load(Ordering::Relaxed)), [0, 1]);
+    assert!(poll(fresh.as_mut(), &notified[0]).is_pending());
+    let Poll::Ready(Ok(admitted)) = poll(growing.as_mut(), &notified[1]) else {
+        panic!("growing owner goes first");
+    };
+    assert_eq!(admitted.bytes(), 16);
+    drop(admitted);
+    assert!(matches!(poll(fresh.as_mut(), &notified[0]), Poll::Ready(Ok(_))));
+}
+
+#[test]
+fn try_grow_resize_and_while_active_preserve_invariants() {
+    let active = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&active);
+    let budget = Arc::new(
+        Budget::with_account(
+            32,
+            |bytes| if bytes <= 16 { Ok(()) } else { Err(MemoryError::Exhausted) },
+            |_bytes| {},
+        )
+        .unwrap()
+        .with_grower()
+        .while_active(move || flag.load(Ordering::Relaxed)),
+    );
+    assert!(budget.active());
+    let mut charge = budget.try_charge(8).unwrap();
+    assert!(charge.active());
+    active.store(false, Ordering::Relaxed);
+    assert!(!budget.active());
+    assert!(!charge.active());
+
+    charge.try_grow(0).unwrap();
+    assert!(matches!(charge.try_grow(16), Err(MemoryError::Exhausted)));
+    assert_eq!(charge.bytes(), 8);
+    assert_eq!(budget.step_grower(|_target| true), None);
+
+    charge.resize(12).unwrap();
+    assert_eq!((charge.bytes(), budget.remaining()), (12, 20));
+    charge.resize(4).unwrap();
+    assert_eq!((charge.bytes(), budget.remaining()), (4, 28));
+    assert!(matches!(charge.resize(33), Err(MemoryError::Exhausted)));
+    assert_eq!((charge.bytes(), budget.remaining()), (4, 28));
 }
