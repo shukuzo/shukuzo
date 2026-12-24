@@ -47,7 +47,7 @@ mod batches;
 mod decode;
 mod keys;
 mod native;
-mod projection;
+pub(crate) mod projection;
 
 pub(crate) use native::{KeyWrite, KeyWrites, key_writes};
 pub(crate) use projection::ValuePaths;

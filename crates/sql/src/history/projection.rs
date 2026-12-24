@@ -67,7 +67,7 @@ impl OptimizerRule for ValuePaths {
 }
 
 /// The source column and field names `expression` reads, a column or a `get_field` chain over it.
-fn path(expression: &Expr) -> Option<(&Column, Vec<&str>)> {
+pub(crate) fn path(expression: &Expr) -> Option<(&Column, Vec<&str>)> {
     let mut current = expression;
     let mut groups: Vec<&[Expr]> = Vec::new();
     // Bound: each iteration unwraps one outer `get_field` call toward the root column.

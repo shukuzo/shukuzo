@@ -12,7 +12,7 @@ use datafusion::logical_expr::{Expr, Operator, utils};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use sp_core::H256;
 
-use crate::{runtime, session};
+use crate::{history, runtime, session};
 
 /// The lower and upper bound of a column span.
 #[derive(Clone, PartialEq, Eq)]
@@ -733,37 +733,15 @@ fn find_address_equality(filter: &Expr) -> Option<(String, ScalarValue)> {
     None
 }
 
-fn address_side(target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
-    let path = field_path(target)?;
-    if path.first().map(String::as_str) != Some("address") {
+fn address_side(mut target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
+    // Bound: each pass peels one outer cast.
+    while let Expr::Cast(cast) = target {
+        target = &cast.expr;
+    }
+    let (column, names) = history::projection::path(target)?;
+    if column.name != "address" {
         return None;
     }
-    let value = operand(other)?.clone();
-    Some((path.join("."), value))
-}
-
-fn field_path(mut expr: &Expr) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    // Bound: each iteration peels one outer `Cast` or `get_field` call toward the root column.
-    loop {
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "only column, get_field and cast expressions name a field path"
-        )]
-        match expr {
-            Expr::Column(column) => {
-                segments.push(column.name.clone());
-                segments.reverse();
-                return Some(segments);
-            }
-            Expr::ScalarFunction(function) if function.name() == "get_field" => {
-                let [base, Expr::Literal(name, _)] = function.args.as_slice() else { return None };
-                let name = name.try_as_str()??;
-                segments.push(String::from(name));
-                expr = base;
-            }
-            Expr::Cast(cast) => expr = &cast.expr,
-            _ => return None,
-        }
-    }
+    let names: Vec<_> = core::iter::once(column.name.as_str()).chain(names).collect();
+    Some((names.join("."), operand(other)?.clone()))
 }

@@ -473,6 +473,27 @@ struct NestedRecordAfter {
 }
 
 #[tokio::test]
+async fn a_member_filter_keeps_the_other_members() {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let runtime = code(vec![pallet("Visible", scale_info::meta_type::<(u32, u32)>())]);
+    let states = [10_u32, 11, 12]
+        .map(|value| {
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), runtime.clone()),
+                (key.clone(), (value, value * 2).encode()),
+            ])
+        })
+        .into();
+    let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
+    let mut session = tests::session(&store).await;
+    let written = "SELECT * FROM changes.Visible.Value WHERE block = 4094";
+    let filtered = tests::rows(&mut session, &format!("{written} AND value._0 = 11")).await;
+    let written = tests::rows(&mut session, written).await;
+    assert_eq!(filtered.num_rows(), 1);
+    assert_eq!(filtered, written);
+}
+
+#[tokio::test]
 async fn changes_preserve_compatible_metadata() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let before = code(vec![pallet("Visible", scale_info::meta_type::<NestedRecordBefore>())]);
@@ -554,7 +575,14 @@ async fn a_member_projection_ignores_a_changed_sibling() {
             "changes.Visible.Value.value.other",
         ),
         (scale_info::meta_type::<(u16, u16)>(), scale_info::meta_type::<(u32, bool)>(), "_0", "_1"),
+        (
+            scale_info::meta_type::<((u16, u16),)>(),
+            scale_info::meta_type::<((u32, bool),)>(),
+            "_0._0",
+            "changes.Visible.Value.value over",
+        ),
     ] {
+        let names = member.replace('.', "', '");
         let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
         let before = code(vec![pallet("Visible", old)]);
         let after = code(vec![pallet("Visible", new)]);
@@ -577,9 +605,12 @@ async fn a_member_projection_ignores_a_changed_sibling() {
         let changes = "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)";
         for sql in [
             format!("SELECT value.{member} FROM {changes} ORDER BY block"),
-            format!("SELECT value['{member}'] FROM {changes} ORDER BY block"),
-            format!("SELECT get_field(value, '{member}') FROM {changes} ORDER BY block"),
-            format!("SELECT GET_FIELD(value, '{member}') FROM {changes} ORDER BY block"),
+            format!(
+                "SELECT value['{}'] FROM {changes} ORDER BY block",
+                member.replace('.', "']['")
+            ),
+            format!("SELECT get_field(value, '{names}') FROM {changes} ORDER BY block"),
+            format!("SELECT GET_FIELD(value, '{names}') FROM {changes} ORDER BY block"),
             format!(
                 "SELECT x.v.{member} FROM (SELECT value AS v, block FROM {changes}) x ORDER BY x.block"
             ),

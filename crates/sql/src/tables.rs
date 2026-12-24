@@ -744,6 +744,17 @@ enum ColumnUse {
 }
 
 impl ColumnUse {
+    /// The use of a column of which this is the use of the member at `names`.
+    fn under(self, names: &[&str]) -> Self {
+        let paths = match self {
+            Self::Whole if names.is_empty() => return Self::Whole,
+            Self::Whole => BTreeSet::from([Vec::new()]),
+            Self::Paths(paths) => paths,
+        };
+        let prefix = names.iter().copied().map(String::from);
+        Self::Paths(paths.into_iter().map(|path| prefix.clone().chain(path).collect()).collect())
+    }
+
     fn merge(&mut self, other: Self) {
         match (self, other) {
             (Self::Whole, _) => {}
@@ -764,64 +775,13 @@ fn record_use(uses: &mut ColumnUses, column: &str, usage: ColumnUse) {
     }
 }
 
-fn unwrap_get_field(expr: &Expr) -> Option<(&Column, Vec<String>)> {
-    let mut fields = Vec::new();
-    let mut current = expr;
-    // Bound: unwraps one get_field call per pass until reaching its base expression.
-    while let Expr::ScalarFunction(func) = current {
-        if !func.name().eq_ignore_ascii_case("get_field") {
-            break;
-        }
-        let [base, field_expr] = func.args.as_slice() else { break };
-        let Expr::Literal(
-            ScalarValue::Utf8(Some(name))
-            | ScalarValue::Utf8View(Some(name))
-            | ScalarValue::LargeUtf8(Some(name)),
-            _,
-        ) = field_expr
-        else {
-            break;
-        };
-        fields.push(name.clone());
-        current = base;
-    }
-    if fields.is_empty() {
-        return None;
-    }
-    if let Expr::Column(column) = current {
-        fields.reverse();
-        Some((column, fields))
-    } else {
-        None
-    }
-}
-
-fn collect_expr_uses(mut expr: &Expr, uses: &mut ColumnUses) {
-    // Bound: unwraps one Alias layer per pass until reaching its inner expression.
-    while let Expr::Alias(alias) = expr {
-        expr = &alias.expr;
-    }
-    if let Some((column, path)) = unwrap_get_field(expr) {
-        record_use(uses, &column.name, ColumnUse::Paths(BTreeSet::from([path])));
-        return;
-    }
-    if let Expr::Column(column) = expr {
-        record_use(uses, &column.name, ColumnUse::Whole);
-        return;
-    }
+fn collect_expr_uses(expr: &Expr, uses: &mut ColumnUses) {
     let Ok(_) = expr.apply(|sub| {
-        if core::ptr::eq(sub, expr) {
+        let Some((column, names)) = history::projection::path(sub) else {
             return Ok(TreeNodeRecursion::Continue);
-        }
-        if let Some((column, path)) = unwrap_get_field(sub) {
-            record_use(uses, &column.name, ColumnUse::Paths(BTreeSet::from([path])));
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        if let Expr::Column(column) = sub {
-            record_use(uses, &column.name, ColumnUse::Whole);
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        Ok(TreeNodeRecursion::Continue)
+        };
+        record_use(uses, &column.name, ColumnUse::Whole.under(&names));
+        Ok(TreeNodeRecursion::Jump)
     }) else {
         return;
     };
@@ -849,31 +809,13 @@ fn propagate_projection(
             Expr::Alias(alias) => alias.expr.as_ref(),
             other => other,
         };
-        if let Expr::Column(column) = stripped {
-            record_use(&mut child, &column.name, out_use);
-        } else if let Some((column, prefix)) = unwrap_get_field(stripped) {
-            let paths = append_member_paths(prefix, out_use);
-            record_use(&mut child, &column.name, ColumnUse::Paths(paths));
+        if let Some((column, names)) = history::projection::path(stripped) {
+            record_use(&mut child, &column.name, out_use.under(&names));
         } else {
             collect_expr_uses(stripped, &mut child);
         }
     }
     child
-}
-
-fn append_member_paths(prefix: Vec<String>, out_use: ColumnUse) -> BTreeSet<Vec<String>> {
-    match out_use {
-        ColumnUse::Whole => BTreeSet::from([prefix]),
-        ColumnUse::Paths(suffixes) => {
-            let mut combined = BTreeSet::new();
-            for mut suffix in suffixes {
-                let mut full = prefix.clone();
-                full.append(&mut suffix);
-                let _ = combined.insert(full);
-            }
-            combined
-        }
-    }
 }
 
 fn collect_scan_columns(scan: &TableScan) -> Option<BTreeSet<String>> {
@@ -904,7 +846,12 @@ fn scan_projection(scan: &TableScan, parent: Option<&ColumnUses>) -> storage::Pr
     let columns = collect_scan_columns(scan);
     let mut uses = match parent {
         Some(parent) => parent.clone(),
-        None => ColumnUses::new(),
+        None => scan
+            .projected_schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), ColumnUse::Whole))
+            .collect(),
     };
     for filter in &scan.filters {
         collect_expr_uses(filter, &mut uses);
