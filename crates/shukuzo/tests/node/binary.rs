@@ -508,11 +508,12 @@ fn accept_errors_do_not_end_service() {
     );
     let mut held = Vec::new();
     for _ in 0..(TEST_CONNECTIONS * 2) {
-        let mut session = TcpStream::connect(&rpc).unwrap();
+        // The node resets a connection past its limit, which can end the connect.
+        let Ok(mut session) = TcpStream::connect(&rpc) else { continue };
         let _ = session.write_all(upgrade.as_bytes());
         held.push(session);
     }
-    held.push(TcpStream::connect(&flight_address).unwrap());
+    held.extend(TcpStream::connect(&flight_address));
     assert!(
         process.0.as_mut().unwrap().try_wait().unwrap().is_none(),
         "connection saturation ended the service"
