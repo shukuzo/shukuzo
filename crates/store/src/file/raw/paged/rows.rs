@@ -6,7 +6,7 @@
 //! counts them into block order.
 
 use core::cmp::Ordering;
-use core::ops::{Bound, RangeInclusive};
+use core::ops::{Bound, ControlFlow, RangeInclusive};
 use core::{fmt, mem};
 
 use crate::file::raw::paged::{At, Decoding, Descriptor, Loaded, Pages, Version};
@@ -1019,10 +1019,27 @@ impl<'file> BlockRows<'file> {
         number: u32,
         receive: &mut F,
     ) -> Result<(), StoreError> {
-        // Bound: advance one row until the block changes or the scan ends.
+        self.visit_block_until(number, &mut |key, payload| {
+            receive(key, payload)?;
+            Ok(ControlFlow::Continue(()))
+        })
+    }
+
+    /// Visits the rows of block `number` as `visit_block` does, until `receive` breaks.
+    pub(crate) fn visit_block_until<
+        F: FnMut(&[u8], &[u8]) -> Result<ControlFlow<()>, StoreError>,
+    >(
+        &mut self,
+        number: u32,
+        receive: &mut F,
+    ) -> Result<(), StoreError> {
+        // Bound: advance one row until the block changes, the caller stops, or the scan ends.
         while let Some(kept) = self.next_entry()?.filter(|kept| kept.block == number) {
-            receive(self.chrono.key(kept), self.chrono.payload(kept))?;
+            let flow = receive(self.chrono.key(kept), self.chrono.payload(kept))?;
             self.chrono.minor += 1;
+            if flow.is_break() {
+                break;
+            }
         }
         Ok(())
     }

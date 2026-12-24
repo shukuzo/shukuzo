@@ -5007,3 +5007,51 @@ fn genesis_is_found_by_its_hash_before_the_backfill_ends() {
         Err(StoreError::UnknownBlock { hash }) if hash == missing
     ));
 }
+
+#[test]
+fn packed_block_changes_page_through_rows_larger_than_the_page() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let parent = chain.headers[0].clone();
+    let k1 = b"packed_k1".to_vec();
+    let k2 = b"packed_k2".to_vec();
+    let v1 = vec![1_u8; 24];
+    let v2 = vec![2_u8; 200];
+    let header = backend::tests::import_child(
+        &store,
+        &parent,
+        vec![(k1.clone(), Some(v1.clone())), (k2.clone(), Some(v2.clone()))],
+        Vec::new(),
+        NewBlockState::Best,
+    );
+    backend::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+    chain.finalize_through(&store, header.number + limits::SEGMENT_BLOCKS);
+    assert!(
+        !store
+            .core
+            .published
+            .load()
+            .sources
+            .iter()
+            .any(|(_, range, _)| range.contains(&header.number))
+    );
+
+    let page = |hash: &H256, after: Option<&[u8]>, max_bytes| {
+        let mut rows = Vec::new();
+        let mut charge = shukuzo_core::memory::Charge::default();
+        let more = store
+            .block_changes(hash, None, after, max_bytes, &mut charge, &mut |_, key, value| {
+                rows.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+            })
+            .unwrap();
+        (more, rows)
+    };
+    let first = (Some(true), vec![(k1.clone(), Some(v1.clone()))]);
+    assert_eq!(page(&header.hash(), None, 10), first, "a page holds at least one row");
+    // reason: the page has room left after its first row, but less than the second row takes.
+    let max_bytes = k1.len() + v1.len() + size_of::<(Vec<u8>, Option<Vec<u8>>)>() + 5;
+    assert_eq!(page(&header.hash(), None, max_bytes), first);
+    assert_eq!(page(&header.hash(), Some(&k1), max_bytes), (Some(false), vec![(k2, Some(v2))]));
+    assert_eq!(page(&store.chain().genesis_hash(), None, 4096), (None, vec![]));
+}

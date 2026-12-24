@@ -3948,14 +3948,12 @@ impl Store {
             let page = collect_changes_page(&changes, &cursor, max_bytes, charge, receive)?;
             return Ok(Some(page.has_more));
         }
-        let number = if *hash == self.chain.genesis_hash() {
-            0
-        } else {
-            let Some(number) = self.core.published.load().finalized_number(hash)? else {
-                return Ok(None);
-            };
-            number
+        let Some(number) = self.core.published.load().finalized_number(hash)? else {
+            return Ok(None);
         };
+        if number == 0 {
+            return Ok(None);
+        }
         let _lease_guard = self.core.lease(number);
         let published = self.core.published.load_full();
         let Some(head) = published.published.committed else { return Ok(None) };
@@ -5680,14 +5678,6 @@ impl ChangesPage {
         Self { last_child: None, bytes: 0, max_bytes, emitted: false, has_more: false }
     }
 
-    const fn is_empty(&self) -> bool {
-        !self.emitted
-    }
-
-    const fn remaining_bytes(&self) -> usize {
-        self.max_bytes.saturating_sub(self.bytes)
-    }
-
     fn emit<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
         &mut self,
         child: Option<&[u8]>,
@@ -5767,38 +5757,11 @@ fn scan_packed_block<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
     charge: &mut shukuzo_core::memory::Charge,
     receive: &mut F,
 ) -> Result<(), StoreError> {
-    // Bound: reads bounded batches of `number` until exhausted or `page` reaches `max_bytes`.
-    while rows.block()? == Some(number) {
-        let remaining = page.remaining_bytes();
-        if !page.is_empty() && remaining == 0 {
-            page.has_more = true;
-            return Ok(());
-        }
-        let mut batch_charge = charge.split(0);
-        let batch_budget = match charge.budget() {
-            Some(budget) => {
-                let half = budget.remaining() / 2;
-                let limit = if page.is_empty() { half } else { remaining.min(half) };
-                batch_charge.grow(limit)?;
-                limit
-            }
-            None => remaining,
-        };
-        let batch = rows.read_block::<file::raw::Row>(batch_budget)?;
-        let actual_bytes: usize = batch
-            .iter()
-            .map(|row| row.key().len() + row.payload().len() + size_of::<file::raw::Row>())
-            .sum();
-        batch_charge.resize(actual_bytes)?;
-        for row in batch {
-            let value = file::storage(row.payload())?;
-            let value_bytes = value.map(|stored| stored.bytes);
-            if !page.emit(child, row.key(), value_bytes, charge, receive)? {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
+    rows.visit_block_until(number, &mut |key, payload| {
+        let value = file::storage(payload)?.map(|stored| stored.bytes);
+        let more = page.emit(child, key, value, charge, receive)?;
+        Ok(if more { ControlFlow::Continue(()) } else { ControlFlow::Break(()) })
+    })
 }
 
 struct ChangesCursor<'cursor> {
