@@ -2839,3 +2839,22 @@ fn positioned_multi_page_value_preserves_tag_failure_order() {
     assert_eq!(pages.reads.unit_decodes, before.unit_decodes + 1);
     assert_eq!(pages.reads.logical_decodes, before.logical_decodes);
 }
+
+#[test]
+fn choose_handles_the_final_u32_segment() {
+    let domain = Domain { first: u32::MAX - (paged::SEGMENT - 1), last: u32::MAX };
+    let arrays = [Array {
+        place: Place {
+            segment: 0,
+            slot: 0,
+            first: 0,
+            last: u8::try_from(paged::SEGMENT - 1).unwrap(),
+            full: true,
+        },
+        resolved: None,
+    }];
+    assert_eq!(
+        paged::choose(&arrays, domain, Some(domain.first - 1), u32::MAX),
+        Some(Choice::Array { array: 0, offset: paged::SEGMENT - 1 })
+    );
+}

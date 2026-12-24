@@ -1475,7 +1475,7 @@ pub(crate) fn choose(
         .find(|(_, array)| array_start(domain, array.place) <= block)
         .map(|(position, array)| (position, segment_start(domain, array.place.segment)));
     match (array, inline) {
-        (Some((_, start)), Some(inline)) if inline >= start + SEGMENT => Some(Choice::Inline),
+        (Some((_, start)), Some(inline)) if inline > start + (SEGMENT - 1) => Some(Choice::Inline),
         (Some((array, start)), _) => {
             Some(Choice::Array { array, offset: (block - start).min(SEGMENT - 1) })
         }
