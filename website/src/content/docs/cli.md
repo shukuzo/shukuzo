@@ -13,7 +13,7 @@ lede: Every command and flag of the shukuzo binary, with defaults and exit statu
 | `--log`, `-l` | `DIRECTIVES` | none | Log filter directives, as `RUST_LOG` takes them |
 | `--disable-log-color` | | off | Write log lines without terminal colour |
 | `--help`, `-h` | | | Prints help (also `shukuzo help [COMMAND]`) |
-| `--version`, `-V` | | | Prints the version, as `shukuzo 0.1.3` |
+| `--version`, `-V` | | | Prints the version, as `shukuzo 0.1.4` |
 
 Commands that open a store take `--chain` (default `finney`) and `--base-path` or `-d` ([Base path](/docs/data#base-path)). `verify` takes only `--chain`. `query` and `status` connect to a running node with `--connect` and take neither.
 

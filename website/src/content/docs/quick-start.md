@@ -32,7 +32,7 @@ shukuzo --base-path /srv/shukuzo --state-pruning 100000
 Logs go to standard error ([Logs](/docs/log-events)).
 
 ```text
-2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.3 on Bittensor as a full node
+2026-12-18 16:01:27.463Z    Starting Shukuzo 0.1.4 on Bittensor as a full node
 2026-12-18 16:01:27.684Z   Compiling runtime 0x47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f, 60,000 heap pages
 2026-12-18 16:01:28.038Z     Genesis 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03
 2026-12-18 16:01:28.101Z   Compiling runtime 0x739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77, 60,000 heap pages
@@ -52,7 +52,7 @@ shukuzo status
 ```
 
 ```text
-Shukuzo 0.1.3  running 12m00s  observed 0.4 s ago
+Shukuzo 0.1.4  running 12m00s  observed 0.4 s ago
 
 Chain     best #9,744,365  finalized #9,744,363  40 peers
 Store     drained #9,744,351  applied #9,740,287
