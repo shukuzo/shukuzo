@@ -459,6 +459,27 @@ impl QueryEngine {
         }
     }
 
+    /// Return the response peer list if `message` matches the expected response type for `query`.
+    pub fn response_peers<'a>(
+        &self,
+        query: QueryId,
+        message: &'a KademliaMessage,
+    ) -> Option<&'a [KademliaPeer]> {
+        match (self.queries.get(&query)?, message) {
+            (
+                QueryType::FindNode { .. }
+                | QueryType::PutRecord { .. }
+                | QueryType::PutRecordToPeers { .. }
+                | QueryType::AddProvider { .. },
+                KademliaMessage::FindNode { peers, .. },
+            )
+            | (QueryType::GetRecord { .. }, KademliaMessage::GetRecord { peers, .. })
+            | (QueryType::GetProviders { .. }, KademliaMessage::GetProviders { peers, .. }) =>
+                Some(peers),
+            _ => None,
+        }
+    }
+
     /// Register that `response` received from `peer`.
     pub fn register_response(
         &mut self,

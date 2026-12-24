@@ -440,9 +440,14 @@ impl Kademlia {
     ) -> crate::Result<()> {
         tracing::trace!(target: LOG_TARGET, ?peer, query = ?query_id, "handle message from peer");
 
-        match KademliaMessage::from_bytes(message, self.replication_factor)
-            .ok_or(Error::InvalidData)?
-        {
+        let Some(message) = KademliaMessage::from_bytes(message, self.replication_factor) else {
+            if let Some(query_id) = query_id {
+                self.engine.register_response_failure(query_id, peer);
+            }
+            return Err(Error::InvalidData);
+        };
+
+        match message {
             KademliaMessage::FindNode { target, peers } => {
                 match query_id {
                     Some(query_id) => {
@@ -454,13 +459,11 @@ impl Kademlia {
                             "handle `FIND_NODE` response",
                         );
 
-                        // update routing table and inform user about the update
-                        self.update_routing_table(&peers).await;
-                        self.engine.register_response(
-                            query_id,
-                            peer,
-                            KademliaMessage::FindNode { target, peers },
-                        );
+                        let message = KademliaMessage::FindNode { target, peers };
+                        if let Some(peers) = self.engine.response_peers(query_id, &message) {
+                            self.update_routing_table(peers).await;
+                        }
+                        self.engine.register_response(query_id, peer, message);
                     }
                     None => {
                         tracing::trace!(
@@ -480,6 +483,11 @@ impl Kademlia {
                 }
             }
             KademliaMessage::PutValue { record } => {
+                if let Some(query_id) = query_id {
+                    self.engine.register_response_failure(query_id, peer);
+                    return Ok(());
+                }
+
                 tracing::trace!(
                     target: LOG_TARGET,
                     ?peer,
@@ -505,14 +513,11 @@ impl Kademlia {
                             "handle `GET_VALUE` response",
                         );
 
-                        // update routing table and inform user about the update
-                        self.update_routing_table(&peers).await;
-
-                        self.engine.register_response(
-                            query_id,
-                            peer,
-                            KademliaMessage::GetRecord { key, record, peers },
-                        );
+                        let message = KademliaMessage::GetRecord { key, record, peers };
+                        if let Some(peers) = self.engine.response_peers(query_id, &message) {
+                            self.update_routing_table(peers).await;
+                        }
+                        self.engine.register_response(query_id, peer, message);
                     }
                     (None, Some(key)) => {
                         tracing::trace!(
@@ -541,6 +546,11 @@ impl Kademlia {
                 }
             }
             KademliaMessage::AddProvider { key, mut providers } => {
+                if let Some(query_id) = query_id {
+                    self.engine.register_response_failure(query_id, peer);
+                    return Ok(());
+                }
+
                 tracing::trace!(
                     target: LOG_TARGET,
                     ?peer,
@@ -609,18 +619,15 @@ impl Kademlia {
                             "handle `GET_PROVIDERS` response",
                         );
 
-                        // update routing table and inform user about the update
-                        self.update_routing_table(&peers).await;
-
-                        self.engine.register_response(
-                            query_id,
-                            peer,
-                            KademliaMessage::GetProviders {
-                                key,
-                                peers,
-                                providers,
-                            },
-                        );
+                        let message = KademliaMessage::GetProviders {
+                            key,
+                            peers,
+                            providers,
+                        };
+                        if let Some(peers) = self.engine.response_peers(query_id, &message) {
+                            self.update_routing_table(peers).await;
+                        }
+                        self.engine.register_response(query_id, peer, message);
                     }
                     (None, Some(key)) => {
                         tracing::trace!(
@@ -1497,5 +1504,96 @@ mod tests {
             }
             _ => panic!("Peer not found in routing table"),
         };
+    }
+
+    #[tokio::test]
+    async fn unexpected_or_invalid_query_replies_fail_peer_without_side_effects() {
+        use crate::mock::substream::MockSubstream;
+
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let peer_info = || KademliaPeer::new(peer, vec![], ConnectionType::NotConnected);
+        let mock_substream =
+            || Substream::new_mock(peer, SubstreamId::from(0usize), Box::new(MockSubstream::new()));
+        let key = RecordKey::from(vec![7, 8, 9]);
+
+        // 1. PutValue reply to FindNode fails the query and does not store the record.
+        let q1 = QueryId(1);
+        kademlia.engine.start_find_node(q1, PeerId::random(), vec![peer_info()].into());
+        assert!(matches!(kademlia.engine.next_action(), Some(QueryAction::SendMessage { .. })));
+        let put = KademliaMessage::put_value(Record::new(key.clone(), vec![1]));
+        kademlia
+            .on_message_received(peer, Some(q1), BytesMut::from(put.as_ref()), mock_substream())
+            .await
+            .unwrap();
+        assert!(matches!(
+            kademlia.engine.next_action(),
+            Some(QueryAction::QueryFailed { query }) if query == q1
+        ));
+        assert!(kademlia.store.get(&key).is_none());
+
+        // 2. AddProvider reply to GetProviders fails the query and does not store the provider.
+        let q2 = QueryId(2);
+        kademlia.engine.start_get_providers(q2, key.clone(), vec![peer_info()].into(), vec![]);
+        assert!(matches!(kademlia.engine.next_action(), Some(QueryAction::SendMessage { .. })));
+        let add_provider = KademliaMessage::add_provider(
+            key.clone(),
+            ContentProvider {
+                peer,
+                addresses: vec![],
+            },
+        );
+        kademlia
+            .on_message_received(
+                peer,
+                Some(q2),
+                BytesMut::from(add_provider.as_ref()),
+                mock_substream(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            kademlia.engine.next_action(),
+            Some(QueryAction::QueryFailed { query }) if query == q2
+        ));
+        assert!(kademlia.store.get_providers(&key).is_empty());
+
+        // 3. Malformed bytes reply to FindNode fails the query.
+        let q3 = QueryId(3);
+        kademlia.engine.start_find_node(q3, PeerId::random(), vec![peer_info()].into());
+        assert!(matches!(kademlia.engine.next_action(), Some(QueryAction::SendMessage { .. })));
+        assert!(kademlia
+            .on_message_received(peer, Some(q3), BytesMut::from(&[0xffu8, 0xff][..]), mock_substream())
+            .await
+            .is_err());
+        assert!(matches!(
+            kademlia.engine.next_action(),
+            Some(QueryAction::QueryFailed { query }) if query == q3
+        ));
+
+        // 4. Mismatched FindNode reply to GetRecord fails the query without polluting routing table.
+        let q4 = QueryId(4);
+        kademlia.engine.start_get_record(q4, key.clone(), vec![peer_info()].into(), Quorum::One, false);
+        assert!(matches!(kademlia.engine.next_action(), Some(QueryAction::SendMessage { .. })));
+        let spoofed = PeerId::random();
+        let spoofed_addr = Multiaddr::from_str("/ip4/1.2.3.4/tcp/30333").unwrap();
+        let find_node = KademliaMessage::find_node_response(
+            key.as_ref(),
+            vec![KademliaPeer::new(spoofed, vec![spoofed_addr], ConnectionType::NotConnected)],
+        );
+        kademlia
+            .on_message_received(
+                peer,
+                Some(q4),
+                BytesMut::from(find_node.as_slice()),
+                mock_substream(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            kademlia.engine.next_action(),
+            Some(QueryAction::QueryFailed { query }) if query == q4
+        ));
+        assert!(matches!(kademlia.routing_table.entry(Key::from(spoofed)), KBucketEntry::Vacant(_)));
     }
 }
