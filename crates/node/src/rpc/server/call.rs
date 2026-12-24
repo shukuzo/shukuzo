@@ -1057,7 +1057,11 @@ impl Calls {
         let extensions = match self.extensions(&request, None, &id, Called::Sdk(callback), None) {
             Ok(extensions) => extensions,
             Err(error) => {
-                return Self::error(&request, id, ErrorObjectOwned::from(error), limiter);
+                let answer = Self::error(&request, id, ErrorObjectOwned::from(error), limiter);
+                if matches!(answer, Inline::Answered(_)) {
+                    finished(self.started(name), Outcome::Error, Limit::Passed);
+                }
+                return answer;
             }
         };
         if !matches!(request.refusal(&id).now_or_never(), Some(Ok(())))
@@ -1253,9 +1257,7 @@ impl Calls {
         Ok(writer)
     }
 
-    /// The answer to one parsed element of a batch, or the refusal that ends the whole batch. A
-    /// point read the limiter admits waits only for output room, then answers in place without
-    /// queueing behind pool calls.
+    /// The answer to one parsed element of a batch, or the refusal that ends the whole batch.
     async fn element(
         &self,
         request: &Request,
@@ -1264,18 +1266,6 @@ impl Calls {
         input: Option<&Arc<Charge>>,
     ) -> Result<bytes::Bytes, RpcError> {
         let found = self.method(&envelope.method);
-        if let Some(Method::CachedPoint { name, point }) = found
-            && !listed(envelope.params)
-            && limiter.is_none_or(Limiter::admits)
-        {
-            let started = self.started(name);
-            let answer = self
-                .point_answer(request, &envelope.id, &Params::new(envelope.params), point)
-                .await?;
-            let outcome = if answer.is_success() { Outcome::Success } else { Outcome::Error };
-            finished(started, outcome, Limit::Passed);
-            return Ok(answer.into_bytes());
-        }
         let Envelope { id, method, params } = envelope;
         drop(method);
         self.call(
@@ -1499,7 +1489,9 @@ impl Calls {
             Some(limiter) => match limiter.admit().await {
                 Ok(limited) => limited,
                 Err(refused) => {
-                    return refuse(request, &id.value, ErrorObjectOwned::from(refused)).await;
+                    let answer = refuse(request, &id.value, ErrorObjectOwned::from(refused)).await;
+                    finished(started, Outcome::Error, Limit::Refused);
+                    return answer;
                 }
             },
             None => false,
@@ -4101,5 +4093,71 @@ pub(crate) mod tests {
         assert!(subs.poll_stalled(&cx).is_ready());
         drop((sink, ext, gate, calls));
         assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_and_inline_unsubscription_refusals_record_metrics() {
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module.register_method("ok", |_, _, _| Ok::<_, RpcError>(1_u32)).unwrap();
+        let _ =
+            module.register_subscription("sub", "sub", "unsub", async |_, _, _, _| Ok(())).unwrap();
+        let registry = substrate_prometheus_endpoint::Registry::new();
+        let metrics =
+            Arc::new(Metrics::try_new(&registry, ["ok", "sub", "unsub"].into_iter()).unwrap());
+        let mut calls = calls(module, Vec::new(), SMALL_MAXIMUM);
+        calls.metrics = Some(metrics);
+
+        // Exhaust the per-minute limiter so Calls::call rejects with RateLimited.
+        let limiter = Limiter::per_minute(core::num::NonZeroU32::new(1).unwrap());
+        assert!(limiter.admits());
+        let reply = calls
+            .answer(
+                Shape::Single,
+                br#"{"jsonrpc":"2.0","id":1,"method":"ok","params":[]}"#,
+                Some(&limiter),
+                None,
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reply.into_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], -32999);
+
+        // Unsubscription over HTTP (subscriptions: None) answers inline with an error and metrics.
+        let Inline::Answered(Some(unsub)) = calls.inline(
+            Shape::Single,
+            br#"{"jsonrpc":"2.0","id":2,"method":"unsub","params":[1]}"#,
+            None,
+        ) else {
+            panic!("HTTP unsubscription refusal should answer inline");
+        };
+        let unsub_body: serde_json::Value = serde_json::from_slice(&unsub.into_bytes()).unwrap();
+        assert_eq!(unsub_body["error"]["code"], ErrorCode::InternalError.code());
+
+        let count =
+            |family_name: &str, method: &str, rate_limited: Option<&str>| -> Vec<f64> {
+                registry
+                    .gather()
+                    .iter()
+                    .filter(|family| family.get_name() == family_name)
+                    .flat_map(
+                        substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric,
+                    )
+                    .filter(|metric| {
+                        metric.get_label().iter().any(|label| {
+                            label.get_name() == "method" && label.get_value() == method
+                        }) && rate_limited.is_none_or(|expected| {
+                            metric.get_label().iter().any(|label| {
+                                label.get_name() == "is_rate_limited"
+                                    && label.get_value() == expected
+                            })
+                        })
+                    })
+                    .map(|metric| metric.get_counter().get_value())
+                    .collect()
+            };
+        assert_eq!(count("substrate_rpc_calls_started", "ok", None), [1.0]);
+        assert_eq!(count("substrate_rpc_calls_finished", "ok", Some("true")), [1.0]);
+        assert_eq!(count("substrate_rpc_calls_started", "unsub", None), [1.0]);
+        assert_eq!(count("substrate_rpc_calls_finished", "unsub", Some("false")), [1.0]);
     }
 }
