@@ -1,7 +1,7 @@
 mod availability;
 
 use core::num::NonZero;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -2372,6 +2372,31 @@ async fn bounded_enumeration(
     .unwrap()
 }
 
+/// The key `entries`, each storing in `allocated` the bytes its last call allocated on the thread
+/// that wrote the answer: the store's and the runtime's own threads allocate meanwhile.
+fn counting(
+    entries: crate::rpc::server::Entries,
+    allocated: &Arc<AtomicU64>,
+) -> crate::rpc::server::Entries {
+    entries
+        .into_iter()
+        .map(|(name, entry)| {
+            let crate::rpc::server::Entry::Native(producer) = entry else {
+                panic!("{name} is a native key entry")
+            };
+            let allocated = Arc::clone(allocated);
+            let counted: Arc<crate::rpc::answer::Producer> =
+                Arc::new(move |params, extensions, writer| {
+                    let (written, calls) =
+                        allocations::counted(|| producer(params, extensions, writer));
+                    allocated.store(calls.bytes, Ordering::Relaxed);
+                    written
+                });
+            (name, crate::rpc::server::Entry::Native(counted))
+        })
+        .collect()
+}
+
 fn enumeration_refuses_before_collecting(method: &'static str) {
     shukuzo_test_utils::process::alone(|| {
         tokio::runtime::Builder::new_current_thread()
@@ -2432,7 +2457,11 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
                     let mut sdk = state.into_rpc().remove_context();
                     sdk.merge(child_state.into_rpc().remove_context()).unwrap();
                     let remote = RemoteFixture::new(Arc::clone(&store), Arc::clone(&client));
-                    let ours = crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries();
+                    let allocated = Arc::new(AtomicU64::new(0));
+                    let ours = counting(
+                        crate::rpc::keys::Keys::new(Arc::clone(&remote.client)).entries(),
+                        &allocated,
+                    );
                     let id = || Id::Str("keys\"\n".into());
                     let params = |prefix: &str| {
                         let mut params = Vec::new();
@@ -2463,10 +2492,9 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
                         jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE,
                         "{method}: {error}"
                     );
-                    let before = allocations::process().unwrap();
                     let actual =
                         served_key(&ours, method, &all, id(), MAXIMUM, DenyUnsafe::No).await;
-                    let allocated = allocations::process().unwrap().since(before).bytes;
+                    let allocated = allocated.load(Ordering::Relaxed);
                     assert_eq!(actual, expected.as_result(), "{method}");
                     assert!(
                         allocated <= ALLOCATED,
