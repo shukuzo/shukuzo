@@ -223,3 +223,68 @@ async fn unprojected_value_has_no_program() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn multifile_changes_count_and_generate_series_scan_once() {
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
+        ("Measure", 7),
+        "Measure",
+        "Total",
+        StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+    );
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, metadata);
+    let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Measure", "Total"));
+    let now_key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Timestamp", "Now"));
+    let mut states = Vec::with_capacity(161);
+    for block in 0_u32..=160 {
+        let mut state = BTreeMap::from([
+            (Vec::from(sp_storage::well_known_keys::CODE), code.clone()),
+            (now_key.clone(), (u64::from(block) * 1000_u64).encode()),
+        ]);
+        if block == 0 || !block.is_multiple_of(3) {
+            let _ = state.insert(key.clone(), block.encode());
+        } else {
+            let _ = state.insert(key.clone(), (block - 1).encode());
+        }
+        states.push(state);
+    }
+    let (_directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    while tests::close(&store).is_some() {}
+
+    let mut head = crate::session::tests::Head::new(Arc::clone(&store));
+    let captures =
+        Arc::new(crate::probe::tests::HistoryCaptures(core::sync::atomic::AtomicUsize::new(0)));
+    head.state_mut().config_mut().set_extension(Arc::clone(&captures));
+    let session = head.session(None).unwrap().unwrap();
+
+    let (plan, mut stream) = tests::executed(
+        &session,
+        "SELECT count(*) FROM changes.Measure.Total WHERE block BETWEEN 1 AND 159",
+    )
+    .await;
+    let batch = stream.next().await.unwrap().unwrap();
+    let expected_changes =
+        i64::try_from((1_u32..=159).filter(|block| !block.is_multiple_of(3)).count()).unwrap();
+    assert_eq!(batch.column(0).as_primitive::<Int64Type>().value(0), expected_changes);
+    assert!(stream.next().await.is_none());
+    assert_eq!(captures.0.load(Ordering::Relaxed), 1);
+    assert_eq!(tests::metric(&plan, "payloads_read").iter().sum::<usize>(), 0);
+
+    let mut session = tests::session(&store).await;
+    let sampled = tests::rows(
+        &mut session,
+        "SELECT b AS block, Measure.Total(block => b) AS total FROM generate_series(1, 151, 30) AS t(b)",
+    )
+    .await;
+    assert_eq!(sampled.column(0).as_primitive::<Int64Type>().values(), &[1, 31, 61, 91, 121, 151]);
+    assert_eq!(sampled.column(1).as_primitive::<UInt32Type>().values(), &[1, 31, 61, 91, 121, 151]);
+
+    let by_time = tests::rows(
+        &mut session,
+        "SELECT Measure.Total(timestamp => ts) AS total FROM generate_series(TIMESTAMP '1970-01-01T00:00:03Z', TIMESTAMP '1970-01-01T00:01:03Z', INTERVAL '30 seconds') AS t(ts)",
+    )
+    .await;
+    assert_eq!(by_time.column(0).as_primitive::<UInt32Type>().values(), &[2, 32, 62]);
+}

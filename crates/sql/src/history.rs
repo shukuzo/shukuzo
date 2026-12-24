@@ -193,18 +193,6 @@ pub(crate) fn first(blocks: &RangeInclusive<u32>, direction: Direction) -> u32 {
     }
 }
 
-fn file_span(
-    width: u32,
-    blocks: &RangeInclusive<u32>,
-    direction: Direction,
-) -> RangeInclusive<u32> {
-    let (first, last) = (*blocks.start(), *blocks.end());
-    match direction {
-        Direction::Forward => first..=last.min((first / width * width).saturating_add(width - 1)),
-        Direction::Reverse => first.max(last / width * width)..=last,
-    }
-}
-
 /// A node reader held until the last consumer of its deliveries drops it.
 #[clippy::has_significant_drop]
 pub(crate) struct Capture {
@@ -239,11 +227,10 @@ impl Capture {
         direction: Direction,
         relation: &'static str,
     ) -> Result<(Self, RangeInclusive<u32>)> {
-        let span = file_span(client.open().blocks_per_file, blocks, direction);
-        let block = first(&span, direction);
-        let captured = Self::history(client, entry, span.clone(), relation)?;
+        let block = first(blocks, direction);
+        let captured = Self::history(client, entry, blocks.clone(), relation)?;
         let kept = client
-            .kept(captured.id, entry.clone(), span)
+            .kept(captured.id, entry.clone(), blocks.clone())
             .map_err(|error| error.into_error().context(relation))?;
         let covered =
             kept.0.into_iter().find(|part| part.contains(&block)).unwrap_or(block..=block);
