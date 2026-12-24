@@ -56,7 +56,6 @@ pub(crate) enum WorkerError {
     Advance(Box<sc_transaction_pool_api::error::Error>),
     Banish(Box<sc_transaction_pool_api::error::Error>),
     FinalizeMempool(Box<sc_transaction_pool_api::error::Error>),
-    MissingBlockBody { hash: H256 },
     PinBlock { hash: H256, source: Box<PoolError> },
     Prepare(Box<PoolError>),
     ReadBody { hash: H256, source: Box<sp_blockchain::Error> },
@@ -78,9 +77,6 @@ impl fmt::Display for WorkerError {
             }
             Self::FinalizeMempool(source) => {
                 write!(f, "pool maintenance failed to finalize mempool: {source}")
-            }
-            Self::MissingBlockBody { hash } => {
-                write!(f, "pool maintenance found missing body for known block {hash}")
             }
             Self::PinBlock { hash, source } => {
                 write!(f, "pool maintenance failed to pin block {hash}: {source}")
@@ -125,7 +121,6 @@ impl error::Error for WorkerError {
             | Self::RemoveFinalized(source)
             | Self::RemoveStalled(source)
             | Self::Unqueue(source) => Some(source),
-            Self::MissingBlockBody { hash: _ } => None,
         }
     }
 }
@@ -186,18 +181,14 @@ fn is_obsolete_block(error: &PoolError) -> bool {
     }
 }
 
+/// The body of `hash`. A displaced block keeps its header alone, and the SDK's pool reads its body
+/// as empty too.
 fn read_block_body(
     client: &Client,
     hash: &H256,
 ) -> Result<Option<Vec<sp_runtime::OpaqueExtrinsic>>, WorkerError> {
     match client.block_body(*hash) {
-        Ok(Some(body)) => Ok(Some(body)),
-        Ok(None) => match client.number(*hash) {
-            Ok(Some(_)) => Err(WorkerError::MissingBlockBody { hash: *hash }),
-            Ok(None) => Ok(None),
-            Err(error) if is_unknown_block(&error) => Ok(None),
-            Err(error) => Err(WorkerError::ReadNumber { hash: *hash, source: Box::new(error) }),
-        },
+        Ok(body) => Ok(body),
         Err(error) if is_unknown_block(&error) => Ok(None),
         Err(error) => Err(WorkerError::ReadBody { hash: *hash, source: Box::new(error) }),
     }

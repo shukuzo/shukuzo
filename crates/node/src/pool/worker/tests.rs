@@ -19,6 +19,7 @@ use sc_transaction_pool_api::{
 use shukuzo_core::memory::Budget;
 use shukuzo_test_support::generated::development;
 use shukuzo_test_utils::wait;
+use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
 use sp_runtime::OpaqueExtrinsic;
@@ -1762,39 +1763,6 @@ async fn stalled_removal_budget_refusal_defers_and_recovers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn store_read_fault_stops_worker_with_error() {
-    let node = Node::new();
-    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
-    let (own, mut worker) = node.pool_with_spawn(node.spawn()).unwrap();
-    let initial =
-        crate::pool::Incoming::try_new(development::extrinsic(37), worker.bytes()).unwrap();
-    let answered = worker
-        .submit(
-            &base,
-            crate::pool::forks::Submission::Checked(TransactionSource::External),
-            initial,
-            WatchMode::Unwatched,
-        )
-        .await;
-    assert_eq!(answered.result.unwrap().hash, hash(37));
-    let missing_body = node.block_without_body(base);
-    let store = node.store();
-    let worker_task = tokio::spawn(crate::service::supervised(
-        Arc::downgrade(&store),
-        "transaction-pool",
-        worker.run(),
-    ));
-    within(own.maintain(ChainEvent::NewBestBlock { hash: missing_body, tree_route: None })).await;
-    within(worker_task).await.unwrap();
-    assert!(
-        matches!(store.closed().end(), Some(shukuzo_store::End::Failed(_))),
-        "a missing block body fault must stop the pool worker and fail the store"
-    );
-    drop((store, own));
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seventeenth_ready_waiter_is_refused_by_name() {
     let node = Node::new();
     let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
@@ -1825,14 +1793,25 @@ async fn seventeenth_ready_waiter_is_refused_by_name() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn obsolete_discarded_block_event_is_skipped_without_stopping_worker() {
-    let node = Node::new();
-    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let mut node = Node::new();
+    let row = (37, sdk::validity(10, &[], &[10]));
+    let base = node.runtime_table(core::slice::from_ref(&row));
     let side = node.block(base, vec![development::extrinsic(1)]);
-    let canonical = node.block(base, vec![development::extrinsic(2)]);
+    let canonical = node.runtime_table_at(base, &[row, (38, sdk::validity(5, &[], &[20]))]);
+    assert_ne!(side, canonical);
     node.finalize(canonical);
+    // reason: once finality is stored, the displaced block answers its number and no body.
+    let store = node.store();
+    wait::eventually(
+        "the displaced block's header is stored",
+        wait::ANSWER,
+        || format!("{:?}", store.number(side)),
+        node.died(),
+        async || store.number(side).unwrap().is_some(),
+    )
+    .await;
     let unknown = H256::repeat_byte(0xBB);
     let (own, worker) = node.pool_with_spawn(node.spawn()).unwrap();
-    let store = node.store();
     let worker_task = tokio::spawn(crate::service::supervised(
         Arc::downgrade(&store),
         "transaction-pool",
@@ -1841,14 +1820,15 @@ async fn obsolete_discarded_block_event_is_skipped_without_stopping_worker() {
     assert_eq!(submit(&own, canonical, 37).await.unwrap(), hash(37));
     within(own.maintain(ChainEvent::NewBestBlock { hash: side, tree_route: None })).await;
     within(own.maintain(ChainEvent::NewBestBlock { hash: unknown, tree_route: None })).await;
+    let next = node.child(canonical);
+    within(own.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    drop(own);
+    within(worker_task).await.unwrap();
+    // reason: a failed worker ends the store only after its last event was answered.
     assert!(
         store.closed().end().is_none(),
         "obsolete discarded or unknown block events must not stop the worker"
     );
-    let next = node.child(canonical);
-    within(own.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
-    assert!(store.closed().end().is_none());
-    drop((store, own));
-    within(worker_task).await.unwrap();
+    drop(store);
     node.shutdown().await;
 }

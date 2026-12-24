@@ -294,19 +294,6 @@ impl Node {
 
     /// A best child of `parent` with its state and the given body.
     pub(crate) fn block(&self, parent: H256, body: Vec<sp_runtime::OpaqueExtrinsic>) -> H256 {
-        self.block_with_body(parent, Some(body))
-    }
-
-    /// A best child of `parent` with its state and no stored body.
-    pub(crate) fn block_without_body(&self, parent: H256) -> H256 {
-        self.block_with_body(parent, None)
-    }
-
-    fn block_with_body(
-        &self,
-        parent: H256,
-        body: Option<Vec<sp_runtime::OpaqueExtrinsic>>,
-    ) -> H256 {
         let parent = self.partial.parts.client.header(parent).unwrap().unwrap();
         let store = &self.partial.parts.backend;
         let mut operation = store.begin_operation().unwrap();
@@ -318,7 +305,7 @@ impl Node {
         let hash = header.hash();
         operation.update_db_storage(transaction).unwrap();
         operation.update_storage(Vec::new(), Vec::new()).unwrap();
-        operation.set_block_data(header, body, None, None, NewBlockState::Best).unwrap();
+        operation.set_block_data(header, Some(body), None, None, NewBlockState::Best).unwrap();
         store.commit_operation(operation).unwrap();
         hash
     }
