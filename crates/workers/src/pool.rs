@@ -797,6 +797,11 @@ impl Memory {
         self.retiring_zygotes.load(Ordering::Acquire)
     }
 
+    fn admitted(&self) -> u64 {
+        // reason: only the supervisor that admits statements compares these numbers.
+        self.admissions.load(Ordering::Relaxed)
+    }
+
     fn next_admission(&self) -> u64 {
         // reason: strictly monotonic sequence identifying the youngest admitted statement.
         self.admissions.fetch_add(1, Ordering::Relaxed) + 1
@@ -911,6 +916,15 @@ enum Phase {
     Stopping,
 }
 
+/// A statement's ask for more memory, kept until it is answered.
+#[derive(Clone, Copy)]
+struct Ask {
+    needed: usize,
+    wanted: usize,
+    /// The youngest statement admitted when it was made.
+    admitted: u64,
+}
+
 struct Worker {
     grants: net::UnixStream,
     request: Option<Arc<Request>>,
@@ -919,7 +933,7 @@ struct Worker {
     permit: Arc<OwnedSemaphorePermit>,
     state: Phase,
     refusal: Option<Refusal>,
-    pending_up: Option<(usize, usize)>,
+    ask: Option<Ask>,
     grant_buf: [u8; shukuzo_allocator::MESSAGE_BYTES],
     grant_len: usize,
     grants_open: bool,
@@ -939,7 +953,7 @@ impl Worker {
     }
 
     fn transition_to_stopping(&mut self) {
-        self.pending_up = None;
+        self.ask = None;
         self.grants_open = false;
         self.state = Phase::Stopping;
     }
@@ -1017,6 +1031,12 @@ enum Reuse {
     Forbidden,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Allowed,
+    Forbidden,
+}
+
 fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> Poll<Action> {
     // Bound: reads at most one 17-byte settlement message per ready turn.
     loop {
@@ -1053,7 +1073,7 @@ fn poll_worker(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
     if send.poll_closed(context).is_ready() {
         return Poll::Ready(Action::Kill(index));
     }
-    if !worker.grants_open || worker.pending_up.is_some() {
+    if !worker.grants_open || worker.ask.is_some() {
         return Poll::Pending;
     }
     poll_grants(worker, index, context)
@@ -1319,10 +1339,13 @@ impl Parent {
         })
     }
 
-    fn has_pending_up(&self) -> bool {
-        self.workers
-            .iter()
-            .any(|entry| entry.as_ref().is_some_and(|worker| worker.pending_up.is_some()))
+    fn has_ask(&self) -> bool {
+        self.workers.iter().flatten().any(|worker| worker.ask.is_some())
+    }
+
+    /// Whether a stopped worker's bytes are about to return.
+    fn is_draining(&self) -> bool {
+        self.workers.iter().flatten().any(|worker| !worker.is_live())
     }
 
     async fn reclaim_warm(&mut self, skip: Option<usize>, deficit: usize) -> io::Result<bool> {
@@ -1384,7 +1407,7 @@ impl Parent {
             permit: Arc::new(permit),
             state: Phase::Warm,
             refusal: None,
-            pending_up: None,
+            ask: None,
             grant_buf: [0_u8; shukuzo_allocator::MESSAGE_BYTES],
             grant_len: 0,
             grants_open: true,
@@ -1484,8 +1507,7 @@ impl Parent {
         if self.reclaim_warm(None, deficit).await? {
             return Ok(PreemptOutcome::Preempted);
         }
-        let draining = self.workers.iter().flatten().any(|worker| !worker.is_live());
-        if draining {
+        if self.is_draining() {
             return Ok(PreemptOutcome::Draining);
         }
         let mut youngest: Option<(usize, u64)> = None;
@@ -1514,47 +1536,90 @@ impl Parent {
             budget: self.memory.budget,
         };
         worker.state = Phase::Preempting { send, refusal };
-        worker.pending_up = None;
+        worker.ask = None;
         worker.grants_open = false;
         self.kill(index).await?;
         Ok(PreemptOutcome::Preempted)
     }
 
-    async fn resolve_up(&mut self, index: usize, first: usize, second: usize) -> io::Result<()> {
-        let attempt = {
-            let worker =
-                self.workers.get(index).and_then(Option::as_ref).ok_or(ErrorKind::InvalidData)?;
-            try_worker_up(&self.memory, worker, first, second)
+    /// Answers the asks that fit. Another waits for the statements that ran when it was made, and
+    /// once each of them has ended or waits as well, the youngest that waits is refused.
+    async fn answer_asks(&mut self) -> io::Result<()> {
+        for index in 0..self.workers.len() {
+            if self.memory.serving_waiters() > 0 {
+                return Ok(());
+            }
+            self.answer(index, Wait::Allowed).await?;
+        }
+        if let Some(index) = self.stuck() {
+            self.answer(index, Wait::Forbidden).await?;
+        }
+        Ok(())
+    }
+
+    /// The youngest statement that waits for none any more.
+    fn stuck(&self) -> Option<usize> {
+        if self.is_draining() {
+            return None;
+        }
+        let mut running = u64::MAX;
+        for worker in self.workers.iter().flatten() {
+            if let Phase::Serving { send: _, admitted } = worker.state
+                && worker.ask.is_none()
+            {
+                // A refused statement ends, whenever it began.
+                if worker.refusal.is_some() {
+                    return None;
+                }
+                running = running.min(admitted);
+            }
+        }
+        let mut youngest = None;
+        for (index, entry) in self.workers.iter().enumerate() {
+            let Some(worker) = entry.as_ref() else { continue };
+            if let Phase::Serving { send: _, admitted } = worker.state
+                && worker.ask.is_some_and(|ask| ask.admitted < running)
+            {
+                youngest = youngest.max(Some((admitted, index)));
+            }
+        }
+        youngest.map(|(_, index)| index)
+    }
+
+    async fn answer(&mut self, index: usize, wait: Wait) -> io::Result<()> {
+        let Some(Some(worker)) = self.workers.get(index) else { return Ok(()) };
+        let Some(ask) = worker.ask else { return Ok(()) };
+        let Some(outcome) = try_worker_up(&self.memory, worker, ask.needed, ask.wanted) else {
+            return Ok(());
         };
-        let Some(outcome) = attempt else { return Ok(()) };
+        // A refused statement ends, so none may wait for it to wait again.
+        if outcome.is_err()
+            && wait == Wait::Allowed
+            && worker.refusal.is_none()
+            && let Some(deficit) = self.deficit(index, ask.needed)
+        {
+            let _ = self.reclaim_warm(None, deficit).await?;
+            return Ok(());
+        }
+        let asker =
+            self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
+        asker.ask = None;
         let answer = match outcome {
             Ok(granted) => granted,
             Err(refusal) => {
-                let deficit = self.up_deficit(index, first);
-                if let Some(deficit) = deficit
-                    && self.reclaim_warm(None, deficit).await?
-                {
-                    if let Some(Some(worker)) = self.workers.get_mut(index) {
-                        worker.pending_up = Some((first, second));
-                    }
-                    return Ok(());
-                }
-                if let Some(Some(worker)) = self.workers.get_mut(index) {
-                    let _ = worker.refusal.get_or_insert(refusal);
-                }
+                let _ = asker.refusal.get_or_insert(refusal);
                 0
             }
         };
-        let worker =
-            self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
-        if write_reply(&worker.grants, answer).await.is_err() {
-            worker.transition_to_stopping();
+        if write_reply(&asker.grants, answer).await.is_err() {
+            asker.transition_to_stopping();
             self.kill(index).await?;
         }
         Ok(())
     }
 
-    fn up_deficit(&self, index: usize, needed: usize) -> Option<usize> {
+    /// The bytes the pool lacks to grant `needed`, or `None` when its budget could never.
+    fn deficit(&self, index: usize, needed: usize) -> Option<usize> {
         let worker = self.workers.get(index)?.as_ref()?;
         let base = self.memory.stack + self.memory.call;
         let needed_cost = base.checked_add(needed).and_then(charge)?;
@@ -1562,25 +1627,7 @@ impl Parent {
             return None;
         }
         let held = worker.warm_hold.held() + worker.request.as_ref()?.slot.held();
-        let delta = needed_cost.checked_sub(held)?;
-        let deficit = delta.saturating_sub(self.memory.free());
-        if deficit > 0 { Some(deficit) } else { None }
-    }
-
-    async fn flush_pending_ups(&mut self) -> io::Result<()> {
-        for index in 0..self.workers.len() {
-            if self.memory.serving_waiters() > 0 {
-                break;
-            }
-            let pending = self
-                .workers
-                .get_mut(index)
-                .and_then(Option::as_mut)
-                .and_then(|worker| worker.pending_up.take());
-            let Some((first, second)) = pending else { continue };
-            self.resolve_up(index, first, second).await?;
-        }
-        Ok(())
+        Some(needed_cost.checked_sub(held)?.saturating_sub(self.memory.free()))
     }
 
     async fn handle_idle(&mut self, index: usize, reuse: Reuse) -> io::Result<()> {
@@ -1620,13 +1667,14 @@ impl Parent {
                 return self.handle_idle(index, reuse).await;
             }
             Action::Settle { index, op: shukuzo_allocator::OP_UP, first, second } => {
-                if self.memory.serving_waiters() > 0 {
-                    if let Some(Some(worker)) = self.workers.get_mut(index) {
-                        worker.pending_up = Some((first, second));
-                    }
-                    return Ok(());
-                }
-                return self.resolve_up(index, first, second).await;
+                let admitted = self.memory.admitted();
+                let worker = self
+                    .workers
+                    .get_mut(index)
+                    .and_then(Option::as_mut)
+                    .ok_or(ErrorKind::InvalidData)?;
+                worker.ask = Some(Ask { needed: first, wanted: second, admitted });
+                return Ok(());
             }
             Action::Settle { index, op: shukuzo_allocator::OP_DOWN, first, second: _ } => {
                 let worker = self
@@ -1703,9 +1751,7 @@ impl Parent {
             let notified = memory.freed.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            if memory.serving_waiters() == 0 {
-                self.flush_pending_ups().await?;
-            }
+            self.answer_asks().await?;
             tokio::select! {
                 Some(request) = next_preempt(preempt) => {
                     let outcome = self.preempt_youngest(request.needed, request.deficit).await?;
@@ -1865,15 +1911,12 @@ impl<K> Supervisor<K> {
     }
 
     fn can_fork(&self, parent: &Parent) -> bool {
-        if parent.has_pending_up() {
-            return false;
-        }
         let warm = count_warm(&parent.workers);
         let live = count_live(&parent.workers);
         if self.pending.is_some() && warm == 0 {
             return self.memory.free() >= parent.warm_cost + parent.admit_cost;
         }
-        if live >= parent.warm_cap {
+        if live >= parent.warm_cap || parent.has_ask() {
             return false;
         }
         let min_free = if live == warm {
@@ -1889,7 +1932,7 @@ impl<K> Supervisor<K> {
         memory: &Arc<Memory>,
         parent: &mut Parent,
     ) -> io::Result<bool> {
-        if pending.is_none() || parent.has_pending_up() {
+        if pending.is_none() {
             return Ok(false);
         }
         let Some(index) = parent
@@ -1935,15 +1978,14 @@ impl<K> Supervisor<K> {
             let notified = self.memory.freed.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            if self.memory.serving_waiters() == 0 {
-                parent.flush_pending_ups().await?;
-            }
-            let open = !changed && self.memory.serving_waiters() == 0;
+            parent.answer_asks().await?;
+            // What is reclaimed for an ask goes to no new statement.
+            let reclaiming = parent.has_ask() && parent.is_draining();
+            let open = !changed && self.memory.serving_waiters() == 0 && !reclaiming;
             if open && Self::try_admit_pending(&mut self.pending, &self.memory, parent).await? {
                 continue;
             }
-            let reuse =
-                if open && !parent.has_pending_up() { Reuse::Allowed } else { Reuse::Forbidden };
+            let reuse = if open && !parent.has_ask() { Reuse::Allowed } else { Reuse::Forbidden };
             let can_fork = open && self.can_fork(parent);
             tokio::select! {
                 biased;

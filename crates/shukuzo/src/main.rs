@@ -1639,10 +1639,11 @@ async fn prepare_serving_pool(
     let weight = PeerWeight::below_caller();
     // reason: dropping a runtime in the start's async context panics in Tokio, so the read
     // runtime moves into `SqlReads` as soon as it is built and only `SqlReads` drops it.
-    // Sized strictly from `cpus` (`cpus` gated store passes plus declaration/capture headroom).
+    // `gate` bounds the store passes. A statement's answer can wait for memory in its worker, so
+    // every statement has a thread, beside those of a declaration.
     let reads_runtime = tokio::runtime::Builder::new_current_thread()
         .thread_name("shukuzo-read")
-        .max_blocking_threads(cpus.get().saturating_add(2))
+        .max_blocking_threads(limits.max_workers()?.saturating_add(2))
         // reason: a thread can always lower its own priority.
         .on_thread_start(move || weight.take().expect("a thread can lower its priority"))
         .build()?;

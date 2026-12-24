@@ -13,7 +13,7 @@ use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
 use rustix::process::{self, Pid, PidfdFlags, Resource, Rlimit, Signal, WaitOptions};
 use shukuzo_allocator::Mapping;
-use shukuzo_workers::pool::{self, Call, Limits, Pool};
+use shukuzo_workers::pool::{self, Call, Limits, Pool, ServingReservation};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Builder;
@@ -81,9 +81,10 @@ pub(crate) fn assert_settle_bounds(floor: usize) {
     }
 }
 
-pub(crate) fn compete(mut socket: UnixStream) {
-    // 300 MiB per worker: at most two of four simultaneous askers can fit in a 1 GiB budget.
-    let bytes: Vec<u8> = Vec::with_capacity(300 << 20);
+pub(crate) fn compete(mut socket: UnixStream, held: usize) {
+    let mut bytes: Vec<u8> = Vec::with_capacity(held);
+    // 300 MiB per worker: two of four simultaneous askers fit in a 1 GiB budget.
+    bytes.reserve_exact(300 << 20);
     socket.write_all(b"c").unwrap();
     socket.read_exact(&mut [0]).unwrap();
     let _ = hint::black_box(bytes);
@@ -341,27 +342,6 @@ pub(crate) fn walk_small_6g(mut socket: UnixStream) {
     socket.write_all(b"S").unwrap();
 }
 
-pub(crate) fn hold_exact_need(mut socket: UnixStream) {
-    let mut big = Vec::with_capacity(512);
-    let mut small = Vec::with_capacity(32);
-    // Bound: fills the remaining pool with 8 MiB then 2 MiB chunks until C malloc returns null.
-    while let Some(chunk) = crate::CBuffer::allocate(8 << 20) {
-        big.push(chunk);
-    }
-    // Bound: drains the remaining < 8 MiB slack in 2 MiB steps until C malloc returns null.
-    while let Some(chunk) = crate::CBuffer::allocate(2 << 20) {
-        small.push(chunk);
-    }
-    socket.write_all(b"H").unwrap();
-    let mut command = [0];
-    // Bound: pops one 8 MiB chunk per supervisor request until told to exit.
-    while socket.read_exact(&mut command).is_ok() && command[0] == b'-' {
-        drop(big.pop());
-        socket.write_all(b"-").unwrap();
-    }
-    drop((small, big));
-}
-
 pub(crate) fn walk_exact_need(mut socket: UnixStream) {
     // Phase 1: allocate 64-byte objects until block 12 (32 MiB) raises reserve to 42 MiB.
     // Bound: 32 MiB base block is reached well below 6 GiB of 64-byte objects.
@@ -390,7 +370,7 @@ pub(crate) fn walk_exact_need(mut socket: UnixStream) {
         }
     }
     socket.write_all(b"D").unwrap();
-    // Phase 2: step 32 MiB per turn while the holder keeps free_pool below walker's head (84 MiB).
+    // Phase 2: step 32 MiB per turn while less than its head (84 MiB) is free.
     // Bound: crossing the 40 MiB block takes at most 1 GiB (32 turns) from block 12.
     while socket.read_exact(&mut command).is_ok() && command[0] == b'+' {
         for _ in 0..32 {
@@ -648,7 +628,7 @@ pub(crate) fn check_small_6g() {
         stack_bytes: 8 << 20,
         call_bytes: 32 << 20,
         cpus: NonZero::new(1).unwrap(),
-        pre_fork: 2,
+        pre_fork: 1,
     };
     let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
     let mut output = Vec::new();
@@ -663,33 +643,18 @@ pub(crate) fn check_small_6g() {
             drop(call.request);
             call.released.await.unwrap_or(());
             assert_idle_pool(&pool, parent, &limits).await;
-            // Force exact-need grants across the 40 MiB base block using a holder in the same pool.
-            let (walker, walker_pid, _) = crate::take(&pool, 1).await;
-            let (holder, holder_pid, _) = crate::take(&pool, 1).await;
+            // The serving process holds the rest, so the walker finds room for a turn, and less than
+            // the 42 MiB its head would add.
+            let room = 36 << 20;
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            let (walker, _, _) = crate::take(&pool, 1).await;
             walker.request.socket().write_all(b"T").unwrap();
             assert_eq!(reply(&walker).await, Some(b'R'));
-            holder.request.socket().write_all(b"K").unwrap();
-            assert_eq!(reply(&holder).await, Some(b'H'));
+            leave(&pool, &hold, room);
             walker.request.socket().write_all(b"D").unwrap();
             assert_eq!(reply(&walker).await, Some(b'D'));
-            let initial_sum =
-                proc_soft_data_limit(walker_pid).saturating_add(proc_soft_data_limit(holder_pid));
             let mut exhausted_on_block = false;
             for _ in 0..48 {
-                let current_sum = proc_soft_data_limit(walker_pid)
-                    .saturating_add(proc_soft_data_limit(holder_pid));
-                // Only shrink holder when pool headroom is below 36 MiB so free space stays
-                // below walker's 84 MiB head grant even when holder's Plan::Down exceeds 32 MiB.
-                if initial_sum.saturating_sub(current_sum) < (36 << 20) {
-                    let before_drop = proc_soft_data_limit(holder_pid);
-                    for _ in 0..10 {
-                        holder.request.socket().write_all(b"-").unwrap();
-                        assert_eq!(reply(&holder).await, Some(b'-'));
-                        if proc_soft_data_limit(holder_pid) < before_drop {
-                            break;
-                        }
-                    }
-                }
                 walker.request.socket().write_all(b"+").unwrap();
                 match reply(&walker).await {
                     Some(b'+') => {}
@@ -699,6 +664,8 @@ pub(crate) fn check_small_6g() {
                     }
                     other => panic!("unexpected exact-need walker reply {other:?}"),
                 }
+                let used = room.saturating_sub(pool.free_bytes());
+                let _ = hold.down(hold.granted_bytes() - used).unwrap();
             }
             assert!(exhausted_on_block, "walker did not hit the 40 MiB block within 48 turns");
             let exhausted = walker.status.await.unwrap();
@@ -722,9 +689,92 @@ pub(crate) fn check_small_6g() {
             );
             drop(walker.request);
             walker.released.await.unwrap_or(());
-            crate::finish(holder).await;
+            drop(hold);
             assert_idle_pool(&pool, parent, &limits).await;
             drop(pool);
+        };
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
+    });
+}
+
+/// Lets the serving process hold all that is free but `room`.
+fn leave(pool: &Pool<u8>, hold: &ServingReservation, room: usize) {
+    let rest = pool.free_bytes() - room;
+    let filled = hold.granted_bytes() + rest - rest / 512;
+    assert_eq!(hold.try_up(filled, filled), filled);
+}
+
+/// A statement that asks for more gets the bytes of kept workers before a new one starts in them.
+pub(crate) fn check_ask_before_new() {
+    let limits = Limits { pre_fork: 3, ..crate::BUDGET };
+    for round in 0..8 {
+        let (pool, supervisor) = pool::channel(&limits, crate::LARGE_KEY).unwrap();
+        let mut output = Vec::new();
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let test = async {
+                let (asker, _, parent) = crate::take(&pool, crate::LARGE_KEY).await;
+                // Bound: the pool forks two spare workers of the idle budget.
+                while children(parent).len() < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let hold = pool.serving().reserve_initial().await.unwrap();
+                leave(&pool, &hold, 195 << 20);
+                asker.request.socket().write_all(b"c").unwrap();
+                let grown = async {
+                    assert_eq!(reply(&asker).await, Some(b'c'));
+                    crate::finish(asker).await;
+                };
+                let next = async {
+                    tokio::time::sleep(Duration::from_micros(250 * round)).await;
+                    let (next, _, _) = crate::take(&pool, crate::LARGE_KEY).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    crate::finish(next).await;
+                };
+                let ((), ()) = tokio::join!(grown, next);
+                drop((hold, pool));
+            };
+            let supervised = crate::run_supervisor(supervisor, crate::declaration, &mut output);
+            let (outcome, ()) = tokio::join!(supervised, test);
+            let _ = outcome.unwrap();
+        });
+    }
+}
+
+/// The bytes of a refused statement go to the one that has waited longer.
+pub(crate) fn check_ask_after_refused() {
+    let limits = Limits { pre_fork: 1, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (first, _, _) = crate::take(&pool, 1).await;
+            let (second, _, _) = crate::take(&pool, 1).await;
+            let (older, _, _) = crate::take(&pool, 1).await;
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            leave(&pool, &hold, 232 << 20);
+            older.request.socket().write_all(b"c").unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (younger, _, _) = crate::take(&pool, 1).await;
+            // Its buffer grows: refused more bytes in place, it asks again for a new place.
+            younger.request.socket().write_all(b"E").unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (last, _, _) = crate::take(&pool, 1).await;
+            crate::finish(first).await;
+            crate::finish(second).await;
+            let refused = async {
+                let ending = younger.status.await.unwrap();
+                assert!(ending.refusal.is_some());
+                drop(younger.request);
+            };
+            let answers = async { tokio::join!(reply(&older), refused) };
+            let (answer, ()) =
+                tokio::time::timeout(Duration::from_secs(15), answers).await.unwrap();
+            assert_eq!(answer, Some(b'c'));
+            crate::finish(older).await;
+            crate::finish(last).await;
+            drop((hold, pool));
         };
         let (outcome, ()) =
             tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
@@ -912,33 +962,32 @@ async fn simultaneous(pool: &Pool<u8>) {
     for (call, _, _) in &active {
         call.request.socket().write_all(b"c").unwrap();
     }
-    let mut winners = Vec::new();
-    let mut losers = Vec::new();
+    // The budget has room for two of them at a time.
+    let mut answers = tokio::task::JoinSet::new();
     for (call, pid, _) in active {
-        match reply(&call).await {
-            Some(b'c') => {
-                assert!(proc_soft_data_limit(pid) >= (300 << 20));
-                winners.push((call, pid));
-            }
-            None => losers.push(call),
-            other => panic!("unexpected compete reply {other:?}"),
-        }
+        let _ = answers.spawn(async move {
+            assert_eq!(reply(&call).await, Some(b'c'));
+            assert!(proc_soft_data_limit(pid) >= (300 << 20));
+            crate::finish(call).await;
+        });
     }
-    assert!(!winners.is_empty(), "at least one competitor must be granted");
-    assert!(!losers.is_empty(), "not all four 300 MiB competitors can fit in 1 GiB");
-    let total_limits: usize = winners.iter().map(|(_, pid)| proc_soft_data_limit(*pid)).sum();
-    assert!(
-        pool::charge(total_limits).unwrap() <= crate::BUDGET.query_memory,
-        "winners exceeded budget: {total_limits}"
-    );
-    for loser in losers {
-        let refused = loser.status.await.unwrap();
-        assert_eq!(refused.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
-        assert!(refused.refusal.is_some());
+    let _ = answers.join_all().await;
+}
+
+async fn outgrow_together(pool: &Pool<u8>) {
+    let (older, _, _) = crate::take(pool, 2).await;
+    let (younger, _, _) = crate::take(pool, 2).await;
+    for call in [&older, &younger] {
+        call.request.socket().write_all(b"g").unwrap();
     }
-    for (winner, _) in winners {
-        crate::finish(winner).await;
-    }
+    let refused = younger.status.await.unwrap();
+    assert_eq!(refused.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
+    assert!(refused.refusal.is_some());
+    drop(younger.request);
+    let alone = older.status.await.unwrap();
+    assert_eq!(alone.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
+    let held = alone.refusal.unwrap().held;
+    assert!(held > crate::BUDGET.query_memory / 4 * 3, "the older got {held} bytes only");
 }
 
 async fn check_non_data_failure(pool: &Pool<u8>, parent: Pid) {
@@ -1110,6 +1159,8 @@ pub(crate) async fn exits(pool: &Pool<u8>, parent: Pid) {
     exhaust(pool, 2).await;
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
     simultaneous(pool).await;
+    assert_idle_pool(pool, parent, &crate::BUDGET).await;
+    outgrow_together(pool).await;
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
     check_non_data_failure(pool, parent).await;
     check_map_unmap(pool, parent).await;

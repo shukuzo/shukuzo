@@ -150,14 +150,14 @@ fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<b
     match command[0] {
         b'g' => linux::grow(None),
         b'm' => linux::grow(Some(socket)),
-        b'c' => linux::compete(socket),
+        b'c' => linux::compete(socket, 0),
+        b'E' => linux::compete(socket, 8 << 20),
         b'f' => linux::non_data_failure(socket),
         b'u' => linux::map_unmap(socket),
         b'F' => linux::map_fixed_settle(socket),
         b'W' => linux::walk_128g(socket),
         b'S' => linux::walk_small_6g(socket),
         b'T' => linux::walk_exact_need(socket),
-        b'K' => linux::hold_exact_need(socket),
         b'H' => linux::hold_pool(socket),
         b'r' => linux::recurse(4096),
         b's' => linux::segfault(),
@@ -504,6 +504,8 @@ fn main() {
         linux::check_clean_reuse();
         linux::check_walk_128g();
         linux::check_small_6g();
+        linux::check_ask_before_new();
+        linux::check_ask_after_refused();
     }
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();
     let mut output = Vec::new();
