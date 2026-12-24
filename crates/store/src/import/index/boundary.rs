@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow::array::Array;
 use parity_scale_codec::{Compact, Encode as _};
-use shukuzo_core::memory::{Charge, MemoryError};
+use shukuzo_core::memory::MemoryError;
 use shukuzo_core::schema::alignment::{AlignmentError, Domain};
 
 use crate::file::raw::Presence;
@@ -33,10 +33,9 @@ impl Boundary {
     pub(crate) fn try_new(
         older: &Arc<TypeDomain>,
         newer: &Arc<TypeDomain>,
-        admit: &mut Charge,
     ) -> Result<Self, AlignmentError> {
         let newer_at = older.declarations().len();
-        let common = Domain::across(older.declarations(), newer.declarations(), admit)?;
+        let common = Domain::across(older.declarations(), newer.declarations())?;
         let older_matches_common = common.same_encoding(older.domain());
         let newer_matches_common = common.same_encoding(newer.domain());
         Ok(Self {
@@ -54,26 +53,20 @@ impl Boundary {
         &self,
         before: &[Member<'_>],
         after: &[Member<'_>],
-        admit: &mut Charge,
     ) -> Result<Vec<(Vec<u8>, bool)>, AlignmentError> {
-        let mut scratch = admit.split(0);
-        let before = self.members(Presence::Absent, before, &mut scratch)?;
-        let after = self.members(Presence::Present, after, &mut scratch)?;
+        let before = self.members(Presence::Absent, before)?;
+        let after = self.members(Presence::Present, after)?;
         let mut changes = Vec::new();
         for (present, from, other) in [(false, &before, &after), (true, &after, &before)] {
             for member in from {
                 if other.binary_search_by(|value| value.logical.cmp(&member.logical)).is_ok() {
                     continue;
                 }
-                if changes.len() == changes.capacity() {
-                    let additional = changes.len().max(1);
-                    admit.reserve(&mut changes, additional)?;
-                }
                 let value = match &member.local {
                     Some(local) => local.as_ref(),
                     None => member.logical.as_ref(),
                 };
-                changes.push((prefix(value, Some(present), admit)?, present));
+                changes.push((prefix(value, Some(present))?, present));
             }
         }
         Ok(changes)
@@ -89,40 +82,32 @@ impl Boundary {
         literal: &dyn Array,
         row: usize,
         format: Option<shukuzo_core::ss58::Format>,
-        admit: &mut Charge,
     ) -> Result<[Option<Vec<u8>>; 2], AlignmentError> {
-        let mut scratch = admit.split(0);
-        let older = self.older.domain().literal(literal, row, format, &mut scratch)?;
-        let newer = self.newer.domain().literal(literal, row, format, &mut scratch)?;
-        let mut prefixes = admit.split(0);
-        let seeks = [
-            older.as_deref().map(|bytes| prefix(bytes, Some(false), &mut prefixes)).transpose()?,
-            newer.as_deref().map(|bytes| prefix(bytes, Some(true), &mut prefixes)).transpose()?,
-        ];
-        admit.absorb(prefixes);
-        Ok(seeks)
+        let older = self.older.domain().literal(literal, row, format)?;
+        let newer = self.newer.domain().literal(literal, row, format)?;
+        Ok([
+            older.as_deref().map(|bytes| prefix(bytes, Some(false))).transpose()?,
+            newer.as_deref().map(|bytes| prefix(bytes, Some(true))).transpose()?,
+        ])
     }
 
     fn members<'bytes>(
         &self,
         side: Presence,
         members: &[Member<'bytes>],
-        admit: &mut Charge,
     ) -> Result<Vec<Aligned<'bytes>>, AlignmentError> {
         let (domain, offset, identical) = if matches!(side, Presence::Present) {
             (self.newer.domain(), self.newer_at, self.newer_matches_common)
         } else {
             (self.older.domain(), 0, self.older_matches_common)
         };
-        let mut aligned = Vec::new();
-        admit.reserve(&mut aligned, members.len())?;
+        let mut aligned = Vec::with_capacity(members.len());
         for member in members {
-            let logical =
-                self.common.occurrence(offset + member.declaration, member.bytes, admit)?;
+            let logical = self.common.occurrence(offset + member.declaration, member.bytes)?;
             let local = if identical {
                 None
             } else {
-                Some(domain.occurrence(member.declaration, member.bytes, admit)?)
+                Some(domain.occurrence(member.declaration, member.bytes)?)
             };
             aligned.push(Aligned { logical, local });
         }
@@ -132,22 +117,13 @@ impl Boundary {
     }
 }
 
-pub(crate) fn prefix(
-    value: &[u8],
-    side: Option<bool>,
-    admit: &mut Charge,
-) -> Result<Vec<u8>, AlignmentError> {
-    let bytes =
-        value.len().checked_add(usize::from(side.is_some())).ok_or(MemoryError::Overflow)?;
+pub(crate) fn prefix(value: &[u8], side: Option<bool>) -> Result<Vec<u8>, AlignmentError> {
+    let bytes = value.len() + usize::from(side.is_some());
     let Ok(length) = u32::try_from(bytes) else {
         return Err(AlignmentError::from(MemoryError::Overflow));
     };
     let length = Compact(length);
-    let mut output = Vec::new();
-    admit.reserve(
-        &mut output,
-        bytes.checked_add(length.encoded_size()).ok_or(MemoryError::Overflow)?,
-    )?;
+    let mut output = Vec::with_capacity(bytes + length.encoded_size());
     length.encode_to(&mut output);
     if let Some(present) = side {
         output.push(u8::from(present));

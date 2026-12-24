@@ -388,10 +388,9 @@ fn a_body_larger_than_a_frame_arrives_whole() {
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
     let id = client.history(history()).unwrap();
-    let error = client.extrinsics(id, vec![(LAST + 1, 0)], &mut Charge::default()).unwrap_err();
+    let error = client.extrinsics(id, vec![(LAST + 1, 0)]).unwrap_err();
     assert!(matches!(error, Failure::MissingHistory(_) | Failure::Status { code: _, message: _ }));
-    let (lengths, values, _) =
-        client.extrinsics(id, vec![(FIRST, 0), (FIRST, 1)], &mut Charge::default()).unwrap();
+    let (lengths, values, _) = client.extrinsics(id, vec![(FIRST, 0), (FIRST, 1)]).unwrap();
     assert_eq!(lengths, [Some(u32::try_from(bytes.len()).unwrap()), None]);
     assert_eq!(values, bytes);
     drop(client);
@@ -439,29 +438,6 @@ fn stateless_scan_and_state_drop_views_between_requests() {
 }
 
 mod state;
-
-#[test]
-fn stored_layout_charges_the_tag_table_to_the_reply() {
-    let header = (None::<bool>, "", 0_u8, 0_u8);
-    let bytes = (header, 1_u8).encode();
-    let layout = Stored::read(&bytes, &mut Charge::default()).unwrap();
-    let reply = (0..=1_u32, [Some(layout), None]).encode();
-    let budget = Arc::new(Budget::try_new(128).unwrap());
-    let mut charge = budget.charge(0).unwrap();
-    let result: Answer<Outers> = charged_reply(&reply, &mut charge);
-    assert!(matches!(result, Err(Failure::Limit)), "{result:?}");
-
-    let budget = Arc::new(Budget::try_new(4096).unwrap());
-    let mut owner = budget.charge(0).unwrap();
-    let retained = {
-        let (_, layouts): <Outers as Reply>::Value = charged_reply(&reply, &mut owner).unwrap();
-        layouts[0].clone().unwrap()
-    };
-    assert!(owner.bytes() > 128);
-    assert_eq!(budget.remaining(), budget.limit() - owner.bytes());
-    drop((retained, owner));
-    assert_eq!(budget.remaining(), budget.limit());
-}
 
 #[test]
 fn concurrent_flight_calls_do_not_pin_blocking_threads() {

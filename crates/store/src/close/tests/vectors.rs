@@ -113,10 +113,9 @@ fn typed_rows_follow_arrow_shape() {
         let decl = Declaration::bound("value", &binding, &mut charge).unwrap();
         let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
         let program = Program::declared(&binding, &domain.selection(), &mut charge).unwrap();
-        let (decoder, rest) =
-            program.decoder(1, &mut charge).unwrap().append(&value, &mut charge).unwrap();
+        let (decoder, rest) = program.decoder(1).append(&value).unwrap();
         assert_eq!(rest, b"");
-        let actual = decoder.finish(&mut charge).unwrap();
+        let actual = decoder.finish().unwrap();
         assert!(actual.is_valid(0));
         if metadata.resolution().as_ref().unwrap().event().as_ref() != Some(&entry) {
             let keys = Vec::<u8>::decode_all(&mut &value[..]).unwrap();

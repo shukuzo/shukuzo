@@ -7,7 +7,6 @@ use arrow::array::{ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray};
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use scale_info::PortableRegistry;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::storage::{self, KeyBatch};
 
 use crate::support::schema;
@@ -40,10 +39,7 @@ pub(crate) fn run() {
             for count in payload_cases::BATCHES {
                 let keys = &keys[..count];
                 let suffixes: Vec<_> = keys.iter().map(|key| &key[prefix.len()..]).collect();
-                let decode = || {
-                    KeyBatch::try_new(&programs, &[hasher], &suffixes, &mut Charge::default())
-                        .unwrap()
-                };
+                let decode = || KeyBatch::try_new(&programs, &[hasher], &suffixes).unwrap();
                 let library = || library(keys, &info, declared.registry());
                 let batch = decode();
                 let (_, column) = batch.columns().next().unwrap();

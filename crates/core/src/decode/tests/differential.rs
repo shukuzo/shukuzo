@@ -186,35 +186,29 @@ fn inhabited(types: &PortableRegistry, id: u32, depth: u32) -> bool {
 type Decoded = Result<(arrow::array::ArrayRef, usize), DecodeError>;
 
 fn programmed(program: &Program, rows: &[&[u8]]) -> Decoded {
-    let mut charge = Charge::default();
-    let mut decoder = program.decoder(rows.len(), &mut charge)?;
+    let mut decoder = program.decoder(rows.len());
     let mut rest = 0;
     for row in rows {
-        let (next, left) = decoder.append(row, &mut charge)?;
+        let (next, left) = decoder.append(row)?;
         rest += left.len();
         decoder = next;
     }
-    let column = decoder.finish(&mut charge)?;
+    let column = decoder.finish()?;
     Ok((column, rest))
 }
 
 fn batched(program: &Program, rows: &[&[u8]]) -> Decoded {
-    let mut charge = Charge::default();
     let mut inputs = rows.to_vec();
-    let column = program
-        .decoder(rows.len(), &mut charge)?
-        .extend(&mut inputs, &mut charge)?
-        .finish(&mut charge)?;
+    let column = program.decoder(rows.len()).extend(&mut inputs)?.finish()?;
     let rest = inputs.iter().map(|left| left.len()).sum();
     Ok((column, rest))
 }
 
 fn skipped(program: &Program, rows: &[&[u8]]) -> Result<usize, DecodeError> {
-    let mut charge = Charge::default();
     let mut rest = 0;
     for row in rows {
         let mut input = *row;
-        program.pass(&mut input, &mut charge)?;
+        program.pass(&mut input)?;
         rest += input.len();
     }
     Ok(rest)
@@ -278,7 +272,7 @@ impl DeclaredType {
     }
 
     pub(crate) fn skip(&self) -> Program {
-        Program::skip_declared(&Binding::from(self.wire.as_ref()), &mut Charge::default()).unwrap()
+        Program::skip_declared(&Binding::from(self.wire.as_ref())).unwrap()
     }
 }
 
@@ -356,7 +350,7 @@ fn program_decodes_every_type_as_the_visitor() {
         let Ok(program) = Program::declared(&binding, &selection, &mut charge) else {
             continue;
         };
-        let skip = Program::skip_declared(&binding, &mut charge).unwrap();
+        let skip = Program::skip_declared(&binding).unwrap();
         accepted.push((ty.id, declaration, program, skip));
     }
     let check = |(id, declaration, program, skip): &(u32, Declaration, Program, Program)| {
@@ -389,15 +383,9 @@ fn program_decodes_every_type_as_the_visitor() {
                     Err(other) => panic!("type {id} visitor error: {other:?}"),
                 }
                 if !program.uses_errors() {
-                    let mut encode_charge = Charge::default();
                     let reencoded = declaration
                         .native()
-                        .native_literal(
-                            column.as_ref(),
-                            row_index,
-                            Format::bind(42),
-                            &mut encode_charge,
-                        )
+                        .native_literal(column.as_ref(), row_index, Format::bind(42))
                         .unwrap();
                     assert_eq!(
                         reencoded.as_deref(),
@@ -534,11 +522,7 @@ fn a_null_compact_unit_has_no_wire_encoding() {
     let (registry, id) = registered::<Compact<Unit>>();
     let declared = declared_of(registry, id);
     let null = arrow::array::new_null_array(declared.field.data_type(), 1);
-    let mut charge = Charge::default();
-    assert_eq!(
-        declared.declaration.native().native_literal(null.as_ref(), 0, None, &mut charge).unwrap(),
-        None
-    );
+    assert_eq!(declared.declaration.native().native_literal(null.as_ref(), 0, None).unwrap(), None);
 }
 
 fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T]) {
@@ -551,25 +535,13 @@ fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T])
         encoded.iter().map(|bytes| [bytes.as_slice(), &[0xA7, 0x19]].concat()).collect();
     let rows: Vec<_> = suffixed.iter().map(Vec::as_slice).collect();
     let mut inputs = rows.clone();
-    let mut charge = Charge::default();
-    let column = program
-        .decoder(rows.len(), &mut charge)
-        .unwrap()
-        .extend(&mut inputs, &mut charge)
-        .unwrap()
-        .finish(&mut charge)
-        .unwrap();
+    let column = program.decoder(rows.len()).extend(&mut inputs).unwrap().finish().unwrap();
     assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
     let bulk = Ok((Arc::clone(&column), inputs.iter().map(|rest| rest.len()).sum()));
     same(&programmed(&program, &rows), &bulk, "fixed columns appended separately");
     for (row, bytes) in encoded.iter().enumerate() {
-        let mut charge = Charge::default();
         assert_eq!(
-            declared
-                .declaration
-                .native()
-                .native_literal(column.as_ref(), row, None, &mut charge)
-                .unwrap(),
+            declared.declaration.native().native_literal(column.as_ref(), row, None).unwrap(),
             Some(bytes.clone())
         );
         for end in 0..bytes.len() {
@@ -699,14 +671,13 @@ fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
     let cut = [&first[..first.len() - 1]];
     for selection in selections {
         let program = declared.program(Some(selection));
-        let mut charge = Charge::default();
-        let mut decoder = program.decoder(rows.len(), &mut charge).unwrap();
+        let mut decoder = program.decoder(rows.len());
         for row in &rows {
-            let (next, suffix) = decoder.append(row, &mut charge).unwrap();
+            let (next, suffix) = decoder.append(row).unwrap();
             assert_eq!(suffix, [0xAF]);
             decoder = next;
         }
-        let column = decoder.finish(&mut charge).unwrap();
+        let column = decoder.finish().unwrap();
         let selected = column;
         let borrowed: Vec<&[usize]> = selection.iter().map(Vec::as_slice).collect();
         let expected = projected(&whole, &declared.field, &borrowed);

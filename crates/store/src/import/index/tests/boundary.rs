@@ -6,7 +6,6 @@ use frame_decode::storage::StorageHasher;
 use frame_metadata::RuntimeMetadata;
 use scale_info::TypeInfo;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::memory::{Budget, MemoryError};
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::Runtime;
 
@@ -41,7 +40,6 @@ fn members<'key>(key: &'key [u8], parts: &[Program], selected: &[usize]) -> Vec<
         parts,
         core::iter::repeat_n(StorageHasher::Identity, parts.len()),
         key,
-        &mut tests::admission(),
         |part, bytes| {
             if let Some(declaration) = selected.iter().position(|&position| position == part) {
                 input.push(Member { declaration, bytes });
@@ -62,7 +60,7 @@ fn signed_and_unsigned_keys_have_no_common_domain() {
     ));
     let (older, newer) = pair();
     assert!(matches!(
-        Boundary::try_new(&domain(older), &domain(newer), &mut tests::admission()),
+        Boundary::try_new(&domain(older), &domain(newer)),
         Err(AlignmentError::Incompatible)
     ));
 }
@@ -71,55 +69,15 @@ fn signed_and_unsigned_keys_have_no_common_domain() {
 fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
     let (narrow, old) = declaration::<u16>();
     let (wide, new) = declaration::<u32>();
-    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
+    let boundary = Boundary::try_new(&domain(old), &domain(new)).unwrap();
     let key = [7, 0, 0, 0];
     let old_members = members(&key, &[narrow.clone(), narrow], &[0]);
     let new_members = members(&key, &[wide], &[0]);
-    let mut charge = tests::admission();
-    assert_eq!(boundary.changes(&old_members, &new_members, &mut charge).unwrap(), []);
+    assert_eq!(boundary.changes(&old_members, &new_members).unwrap(), []);
     assert_eq!(
-        boundary.seeks(&UInt32Array::from(vec![65_536]), 0, None, &mut charge).unwrap(),
+        boundary.seeks(&UInt32Array::from(vec![65_536]), 0, None).unwrap(),
         [None, Some(vec![20, 1, 0, 0, 1, 0])]
     );
-}
-
-#[test]
-fn a_refused_second_prefix_refunds_the_first_prefix() {
-    let (_, older) = declaration::<u16>();
-    let (_, newer) = declaration::<u32>();
-    let boundary =
-        Boundary::try_new(&domain(older), &domain(newer), &mut tests::admission()).unwrap();
-    let literal = UInt32Array::from(vec![7]);
-    let observe = |refuse_at: Option<usize>| {
-        let state = Arc::new(parking_lot::Mutex::new((0_usize, 0_usize)));
-        let reservation = Arc::clone(&state);
-        let budget = Arc::new(
-            Budget::with_reservation(1 << 20, move |bytes| {
-                let mut observed = reservation.lock();
-                if bytes > observed.0 {
-                    observed.1 += 1;
-                    if refuse_at == Some(observed.1) {
-                        return Err(MemoryError::Exhausted);
-                    }
-                }
-                observed.0 = bytes;
-                Ok(())
-            })
-            .unwrap(),
-        );
-        let mut charge = budget.charge(0).unwrap();
-        let result = boundary.seeks(&literal, 0, None, &mut charge);
-        let admissions = state.lock().1;
-        (result, admissions, charge.bytes(), budget.remaining(), budget.limit())
-    };
-    let (prefixes, admits, charged, _, _) = observe(None);
-    assert_eq!(prefixes.unwrap(), [Some(vec![12, 0, 7, 0]), Some(vec![20, 1, 7, 0, 0, 0])]);
-    assert!(charged > 0);
-    let (result, tried, charged, remaining, limit) = observe(Some(admits));
-    assert!(matches!(result, Err(AlignmentError::Memory(MemoryError::Exhausted))));
-    assert_eq!(tried, admits);
-    assert_eq!(charged, 0);
-    assert_eq!(remaining, limit);
 }
 
 #[derive(TypeInfo)]
@@ -142,32 +100,28 @@ enum New {
 fn an_untouched_key_uses_distinct_prefixes_for_retagged_members() {
     let (old_key, old) = declaration::<Old>();
     let (new_key, new) = declaration::<New>();
-    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
-    let mut charge = tests::admission();
+    let boundary = Boundary::try_new(&domain(old), &domain(new)).unwrap();
     let key = [0];
     let before = members(&key, core::slice::from_ref(&old_key), &[0]);
     let after = members(&key, core::slice::from_ref(&new_key), &[0]);
     assert_eq!(
-        boundary.changes(&before, &after, &mut charge).unwrap(),
+        boundary.changes(&before, &after).unwrap(),
         [(vec![8, 0, 0], false), (vec![8, 1, 0], true)]
     );
 
     let stable = [2];
     let before = members(&stable, &[old_key], &[0]);
     let after = members(&stable, &[new_key], &[0]);
-    assert_eq!(boundary.changes(&before, &after, &mut charge).unwrap(), []);
+    assert_eq!(boundary.changes(&before, &after).unwrap(), []);
     let DataType::Struct(fields) = boundary.field().data_type() else { unreachable!() };
     let literal =
         StructArray::new(fields.clone(), vec![Arc::new(StringArray::from(vec!["First"]))], None);
     assert_eq!(
-        boundary.seeks(&literal, 0, None, &mut charge).unwrap(),
+        boundary.seeks(&literal, 0, None).unwrap(),
         [Some(vec![8, 0, 0]), Some(vec![8, 1, 1])]
     );
     let text = StringArray::from(vec!["First"]);
-    assert_eq!(
-        boundary.seeks(&text, 0, None, &mut charge).unwrap(),
-        [Some(vec![8, 0, 0]), Some(vec![8, 1, 1])]
-    );
+    assert_eq!(boundary.seeks(&text, 0, None).unwrap(), [Some(vec![8, 0, 0]), Some(vec![8, 1, 1])]);
 }
 
 #[derive(TypeInfo)]
@@ -189,12 +143,11 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
     let (new_key, new) = declaration::<After>();
     let (pad_byte, _) = declaration::<u8>();
     let (pad_word, _) = declaration::<u16>();
-    let boundary = Boundary::try_new(&domain(old), &domain(new), &mut tests::admission()).unwrap();
+    let boundary = Boundary::try_new(&domain(old), &domain(new)).unwrap();
     let key = [0, 7, 0, 0, 0];
     let before = members(&key, &[pad_byte, old_key, pad_word], &[1]);
     let after = members(&key, &[new_key], &[0]);
-    let mut charge = tests::admission();
-    let changes = boundary.changes(&before, &after, &mut charge).unwrap();
+    let changes = boundary.changes(&before, &after).unwrap();
     assert_eq!(changes, [(vec![12, 0, 7, 0], false), (vec![24, 1, 0, 7, 0, 0, 0], true)]);
     let DataType::Struct(fields) = boundary.field().data_type() else { unreachable!() };
     let literals = StructArray::new(
@@ -205,12 +158,9 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
         ],
         None,
     );
+    assert_eq!(boundary.seeks(&literals, 0, None).unwrap(), [Some(vec![12, 0, 7, 0]), None]);
     assert_eq!(
-        boundary.seeks(&literals, 0, None, &mut charge).unwrap(),
-        [Some(vec![12, 0, 7, 0]), None]
-    );
-    assert_eq!(
-        boundary.seeks(&literals, 1, None, &mut charge).unwrap(),
+        boundary.seeks(&literals, 1, None).unwrap(),
         [None, Some(vec![24, 1, 0, 7, 0, 0, 0])]
     );
 }
@@ -219,15 +169,10 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
 fn equivalent_declarations_share_one_unframed_seek() {
     let (_, old) = declaration::<u16>();
     let (_, new) = declaration_with_registry::<u16>(true);
-    let mut charge = tests::admission();
-    let encoding = crate::import::index::LookupEncoding::try_new(
-        &domain(new),
-        Some(&domain(old)),
-        &mut charge,
-    )
-    .unwrap();
+    let encoding =
+        crate::import::index::LookupEncoding::try_new(&domain(new), Some(&domain(old))).unwrap();
     assert_eq!(
-        encoding.prefixes(&UInt32Array::from(vec![7]), 0, None, &mut charge).unwrap(),
+        encoding.prefixes(&UInt32Array::from(vec![7]), 0, None).unwrap(),
         [None, Some(vec![8, 7, 0])]
     );
 }

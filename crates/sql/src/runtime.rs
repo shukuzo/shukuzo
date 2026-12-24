@@ -12,7 +12,6 @@ use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use shukuzo_core::decode::program::bytes;
-use shukuzo_core::memory::Charge;
 use shukuzo_store::code::declared::Execution;
 
 use crate::block::set::BlockSet;
@@ -66,7 +65,6 @@ impl Scan {
         let scan = self.clone();
         let batch_size = context.session_config().batch_size();
         table::stream(Arc::clone(&self.schema), context, move || {
-            let mut charge = Charge::default();
             let mut runs = scan
                 .client
                 .executed_codes(0..=*scan.blocks.end(), scan.blocks.clone())
@@ -83,8 +81,7 @@ impl Scan {
                 if rows == 0 {
                     return None;
                 }
-                let mut workspace = charge.split(0);
-                Some(scan.batch(&mut runs, rows, &mut workspace))
+                Some(scan.batch(&mut runs, rows))
             }))
         })
     }
@@ -93,7 +90,6 @@ impl Scan {
         &self,
         run: &Execution,
         column: &mut BinaryBuilder,
-        charge: &mut Charge,
     ) -> Result<shukuzo_store::runtime::RecordedVersion> {
         let (version, bytes) = self
             .client
@@ -101,23 +97,18 @@ impl Scan {
             .map_err(error::remote("runtime"))?
             .pop()
             .expect("one record per hash");
-        bytes::append(column, &bytes.expect("the request included metadata"), charge)
+        bytes::append(column, &bytes.expect("the request included metadata"))
             .map_err(error::external("runtime"))?;
         Ok(version)
     }
 
-    fn batch(
-        &self,
-        runs: &mut std::vec::IntoIter<Execution>,
-        limit: usize,
-        charge: &mut Charge,
-    ) -> Result<RecordBatch> {
+    fn batch(&self, runs: &mut std::vec::IntoIter<Execution>, limit: usize) -> Result<RecordBatch> {
         let fields = self.schema.fields();
         let metadata = self.schema.column_with_name("metadata");
         let details = fields.iter().any(|field| {
             !matches!(field.name().as_str(), "first_block" | "last_block" | "code_hash")
         });
-        let mut batch = builder(fields, limit, charge)?;
+        let mut batch = builder(fields, limit);
         let mut versions = if details && metadata.is_none() {
             let hashes: Vec<_> = runs.as_slice().iter().take(limit).map(|run| run.hash).collect();
             self.client.records(hashes, false).map_err(error::remote("runtime"))?.into_iter()
@@ -126,7 +117,7 @@ impl Scan {
         };
         for run in runs.take(limit) {
             let version = if let Some((index, _)) = metadata {
-                Some(self.metadata(&run, column(&mut batch, index), charge)?.0)
+                Some(self.metadata(&run, column(&mut batch, index))?.0)
             } else {
                 versions.next().map(|(version, _)| version.0)
             };
@@ -144,7 +135,6 @@ impl Scan {
                     ("spec_name", Some(version)) => bytes::append(
                         column::<StringBuilder>(&mut batch, index),
                         &version.spec_name,
-                        charge,
                     )
                     .map_err(error::external("runtime"))?,
                     ("spec_version", Some(version)) => column::<UInt32Builder>(&mut batch, index)
@@ -152,7 +142,6 @@ impl Scan {
                     ("impl_name", Some(version)) => bytes::append(
                         column::<StringBuilder>(&mut batch, index),
                         &version.impl_name,
-                        charge,
                     )
                     .map_err(error::external("runtime"))?,
                     ("authoring_version", Some(version)) => {
@@ -184,13 +173,10 @@ impl Scan {
     }
 }
 
-fn builder(fields: &Fields, limit: usize, charge: &mut Charge) -> Result<StructBuilder> {
+fn builder(fields: &Fields, limit: usize) -> StructBuilder {
     let mut builders: Vec<Box<dyn ArrayBuilder>> = Vec::with_capacity(fields.len());
     for field in fields {
         let kind = field.data_type();
-        if matches!(kind, DataType::Utf8 | DataType::Binary) {
-            bytes::offsets(limit, charge).map_err(error::external("runtime"))?;
-        }
         builders.push(if *kind == DataType::Utf8 {
             Box::new(StringBuilder::with_capacity(limit, 0))
         } else if *kind == DataType::Binary {
@@ -199,7 +185,7 @@ fn builder(fields: &Fields, limit: usize, charge: &mut Charge) -> Result<StructB
             array::make_builder(kind, limit)
         });
     }
-    Ok(StructBuilder::new(fields.clone(), builders))
+    StructBuilder::new(fields.clone(), builders)
 }
 
 fn apis(

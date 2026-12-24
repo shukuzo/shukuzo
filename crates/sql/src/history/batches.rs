@@ -4,7 +4,6 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{Row, Storage};
 use shukuzo_store::import::{Direction, Occurrence};
@@ -121,7 +120,7 @@ impl Projection {
                 history::Declared::Bodies { source: body, calls: _ } => Some(body),
                 history::Declared::Storage(_) => None,
             };
-            aligned.require(&source.client, block, body, &mut Charge::default())?;
+            aligned.require(&source.client, block, body)?;
         }
         if !matches!(
             input.read,
@@ -137,7 +136,7 @@ impl Projection {
             self.postings = Some(postings.prepare(remaining, self.scan.reverse));
         }
         if let Some(runs) = input.calls()
-            && let Some(passed) = runs.skip(block, &mut Charge::default())?
+            && let Some(passed) = runs.skip(block)?
         {
             let prepared = self.postings.as_mut().expect("typed calls seek their name");
             prepared.skip(passed, Entry::Extrinsics)?;
@@ -323,11 +322,7 @@ pub(crate) fn batches(
         .iter()
         .any(|input| input.typed.as_deref().is_some_and(history::Typed::uses_errors));
     let errors = if uses_errors {
-        Some(crate::errors::Errors::new(
-            &source.client,
-            crate::errors::ResolutionPoint::Execution,
-            Charge::default(),
-        ))
+        Some(crate::errors::Errors::new(&source.client, crate::errors::ResolutionPoint::Execution))
     } else {
         None
     };

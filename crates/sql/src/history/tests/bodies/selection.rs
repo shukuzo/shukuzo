@@ -105,9 +105,8 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                         else {
                             panic!("an extrinsic scan compiles body projections");
                         };
-                        let mut charge = shukuzo_core::memory::Charge::default();
                         if let Some(body) = crate::history::decode::tests::body(projection) {
-                            let decoded = body.decode(&encoded_refs, &mut charge).unwrap();
+                            let decoded = body.decode(&encoded_refs).unwrap();
                             assert_eq!(names(decoded.data_type()), names(value), "{sql}");
                         } else {
                             assert!(

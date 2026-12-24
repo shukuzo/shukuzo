@@ -2,8 +2,6 @@
 //! refuses as it does decoding each value alone. A batch that refuses one of its values consumes
 //! its decoder: neither that batch's rows nor the rows appended before it can be read.
 
-use std::sync::Arc;
-
 use arrow::array::ArrayRef;
 use arrow::datatypes::DataType;
 use parity_scale_codec::{Compact, Encode};
@@ -12,50 +10,46 @@ use scale_info::PortableRegistry;
 use crate::decode::DecodeError;
 use crate::decode::program::Program;
 use crate::decode::tests::{self, differential};
-use crate::memory::{Budget, Charge};
 
 /// A column's arrays and each value's unconsumed byte count.
 type Decoded = Result<(ArrayRef, Vec<usize>), DecodeError>;
 
 /// `rows` appended one value at a time; `None` is a null row.
 fn alone(program: &Program, rows: &[Option<&[u8]>]) -> Decoded {
-    let mut charge = Charge::default();
-    let mut decoder = program.decoder(rows.len(), &mut charge)?;
+    let mut decoder = program.decoder(rows.len());
     let mut rests = Vec::new();
     for row in rows {
         match row {
             Some(row) => {
-                let (next, rest) = decoder.append(row, &mut charge)?;
+                let (next, rest) = decoder.append(row)?;
                 rests.push(rest.len());
                 decoder = next;
             }
-            None => decoder.append_null(&mut charge)?,
+            None => decoder.append_null(),
         }
     }
-    Ok((decoder.finish(&mut charge)?, rests))
+    Ok((decoder.finish()?, rests))
 }
 
 /// `rows` decoded in batches of at most `size` values, each run of values between null rows cut
 /// into such batches, after an empty batch, by a decoder sized for one row.
 fn batched(program: &Program, rows: &[Option<&[u8]>], size: usize) -> Decoded {
-    let mut charge = Charge::default();
-    let mut decoder =
-        program.decoder(1, &mut charge).and_then(|decoder| decoder.extend(&mut [], &mut charge))?;
+    let mut decoder = program.decoder(1).extend(&mut [])?;
     let mut rests = Vec::new();
     for run in rows.chunk_by(|left, right| left.is_some() == right.is_some()) {
         for batch in run.chunks(size) {
             let mut inputs: Vec<&[u8]> = batch.iter().flatten().copied().collect();
             if inputs.is_empty() {
                 for _ in batch {
-                    decoder.append_null(&mut charge)?;
+                    decoder.append_null();
                 }
             } else {
-                decoder = decoder.extend(&mut inputs, &mut charge)?;
+                decoder = decoder.extend(&mut inputs)?;
                 rests.extend(inputs.iter().map(|rest| rest.len()));
             }
         }
     }
-    Ok((decoder.finish(&mut charge)?, rests))
+    Ok((decoder.finish()?, rests))
 }
 
 /// Decodes `rows` alone and in batches of one, two, three and all values: the same arrays and
@@ -326,89 +320,4 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
         let refused = batched(&program, &rows, rows.len()).unwrap_err();
         assert!(tests::same_refusal(&refused, &own), "row {at}: {refused:?}");
     }
-}
-
-#[test]
-fn a_refused_null_append_preserves_the_batch_for_retry() {
-    let (registry, id) = differential::registered::<u32>();
-    let program = differential::declared_of(registry, id).program(None);
-    let budget = Arc::new(Budget::try_new(1_000_000).unwrap());
-    let mut charge = budget.charge(0).unwrap();
-    let mut decoder = program.decoder(1, &mut charge).unwrap();
-    decoder.append_null(&mut charge).unwrap();
-    let held = charge.bytes();
-    let competing = budget.charge(budget.limit() - held).unwrap();
-    assert!(matches!(
-        decoder.append_null(&mut charge),
-        Err(DecodeError::InsufficientMemory { requested: _ })
-    ));
-    assert_eq!(charge.bytes(), held);
-    drop(competing);
-    decoder.append_null(&mut charge).unwrap();
-    let column = decoder.finish(&mut charge).unwrap();
-    assert_eq!(column.len(), 2);
-    assert_eq!(column.null_count(), 2);
-}
-
-#[test]
-fn all_null_finalization_preserves_each_allocation_refusal() {
-    let (registry, id) = differential::registered::<u32>();
-    let program = differential::declared_of(registry, id).program(None);
-    for rows in [1, 17] {
-        let filled = |charge: &mut Charge| {
-            let mut decoder = program.decoder(rows, charge).unwrap();
-            for _ in 0..rows {
-                decoder.append_null(charge).unwrap();
-            }
-            decoder
-        };
-        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed = Arc::clone(&sizes);
-        let budget = Arc::new(
-            Budget::with_reservation(1_000_000, move |size| {
-                observed.lock().unwrap().push(size);
-                Ok(())
-            })
-            .unwrap(),
-        );
-        let mut charge = budget.charge(0).unwrap();
-        let decoder = filled(&mut charge);
-        let before = sizes.lock().unwrap().len() - 1;
-        let column = decoder.finish(&mut charge).unwrap();
-        assert_eq!(column.len(), rows);
-        assert_eq!(column.null_count(), rows);
-        let sizes = sizes.lock().unwrap();
-        let finish = &sizes[before..];
-        assert_eq!(finish.len(), 3);
-        assert!(finish[1] > finish[0]);
-        assert_eq!(finish[2] - finish[1], rows * 3 * (size_of::<u32>() + 1));
-        for pair in finish.windows(2) {
-            let mut charge = Arc::new(Budget::try_new(pair[1] - 1).unwrap()).charge(0).unwrap();
-            let error = filled(&mut charge).finish(&mut charge).unwrap_err();
-            assert!(
-                matches!(error, DecodeError::InsufficientMemory { requested } if requested == pair[1] - pair[0])
-            );
-            assert_eq!(charge.bytes(), pair[0]);
-        }
-    }
-}
-
-#[test]
-fn empty_extend_allocates_and_charges_nothing() {
-    let (registry, id) = differential::registered::<u32>();
-    let program = differential::declared_of(registry, id).program(None);
-    let mut setup = Charge::default();
-    let probe = program.decoder(16, &mut setup).unwrap();
-    let header_bytes = setup.bytes();
-    drop(probe);
-
-    let budget = Arc::new(Budget::try_new(header_bytes).unwrap());
-    let mut charge = budget.charge(0).unwrap();
-    let decoder = program.decoder(16, &mut charge).unwrap();
-    assert_eq!(budget.remaining(), 0);
-    let decoder = decoder.extend(&mut [], &mut charge).unwrap();
-    assert_eq!(charge.bytes(), header_bytes);
-    let mut finish_charge = Charge::default();
-    let column = decoder.finish(&mut finish_charge).unwrap();
-    assert_eq!(column.len(), 0);
 }

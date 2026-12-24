@@ -8,10 +8,9 @@ use arrow::array::{ArrayRef, FixedSizeBinaryArray};
 use arrow::datatypes::FieldRef;
 use frame_decode::storage::StorageHasher;
 
+use crate::decode::DecodeError;
 use crate::decode::program::Program;
-use crate::decode::{DecodeError, admission};
 use crate::error::ErrorKind;
-use crate::memory::Charge;
 
 /// Reasons storage keys are not decoded or encoded.
 #[derive(Debug)]
@@ -114,14 +113,13 @@ enum Part {
 
 impl KeyBatch {
     #[cfg(feature = "testing")]
-    /// Keep the charge alive while the returned arrays are in use.
+    /// Decodes every part of each suffix.
     pub fn try_new<'programs>(
         keys: &'programs [Program],
         hashers: &[StorageHasher],
         suffixes: &[&[u8]],
-        admit: &mut Charge,
     ) -> Result<KeyColumns<'programs>, StorageError> {
-        let batch = Self::selected_with(keys, hashers, suffixes, None, None, admit)?;
+        let batch = Self::selected_with(keys, hashers, suffixes, None, None)?;
         Ok(KeyColumns { keys, batch })
     }
 
@@ -132,7 +130,6 @@ impl KeyBatch {
         suffixes: &[&[u8]],
         keep: Option<&[bool]>,
         mut errors: Option<(&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
-        admit: &mut Charge,
     ) -> Result<Self, StorageError> {
         if hashers.is_empty() {
             return match suffixes.iter().find(|suffix| !suffix.is_empty()) {
@@ -140,10 +137,7 @@ impl KeyBatch {
                 None => Ok(Self { parts: Vec::new() }),
             };
         }
-        let count = admission::multiply(suffixes.len(), 2)?;
-        admission::vector::<&[u8]>(admit, count)?;
-        admission::vector::<Option<Part>>(admit, hashers.len())?;
-        let mut scratch = Vec::with_capacity(count);
+        let mut scratch = Vec::with_capacity(2 * suffixes.len());
         scratch.resize(suffixes.len(), &[][..]);
         scratch.extend_from_slice(suffixes);
         let Some((starts, cursors)) = scratch.split_at_mut_checked(suffixes.len()) else {
@@ -170,9 +164,9 @@ impl KeyBatch {
             let part = match reversible(hasher) {
                 Some(reversible) => {
                     let decoded = if selected {
-                        Some(reversible_part(program, cursors, errors.as_mut(), admit)?)
+                        Some(reversible_part(program, cursors, errors.as_mut())?)
                     } else {
-                        skip_part(program, cursors, admit)?;
+                        skip_part(program, cursors)?;
                         None
                     };
                     if width != 0 {
@@ -180,7 +174,7 @@ impl KeyBatch {
                     }
                     decoded
                 }
-                None if selected => Some(hash_part(width, starts, admit)?),
+                None if selected => Some(hash_part(width, starts)),
                 None => None,
             };
             parts.push(part);
@@ -248,13 +242,9 @@ impl<'batch> Iterator for Columns<'batch> {
     }
 }
 
-fn skip_part(
-    program: &Program,
-    cursors: &mut [&[u8]],
-    admit: &mut Charge,
-) -> Result<(), StorageError> {
+fn skip_part(program: &Program, cursors: &mut [&[u8]]) -> Result<(), StorageError> {
     for cursor in cursors {
-        program.pass(cursor, &mut admit.split(0))?;
+        program.pass(cursor)?;
     }
     Ok(())
 }
@@ -263,7 +253,6 @@ fn reversible_part(
     program: &Program,
     cursors: &mut [&[u8]],
     errors: Option<&mut (&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
-    admit: &mut Charge,
 ) -> Result<Part, StorageError> {
     let resolver = if program.uses_errors() {
         errors.map(|(blocks, resolver)| (*blocks, &mut **resolver))
@@ -272,25 +261,22 @@ fn reversible_part(
     };
     let column = match resolver {
         Some((blocks, resolver)) => {
-            let mut decoder = program.decoder(cursors.len(), admit)?;
+            let mut decoder = program.decoder(cursors.len());
             // reason: `blocks` carries one execution block for each key cursor in the batch.
             for (cursor, &block) in cursors.iter_mut().zip(blocks) {
-                let (next, rest) = decoder.append_with(cursor, Some((block, resolver)), admit)?;
+                let (next, rest) = decoder.append_with(cursor, Some((block, resolver)))?;
                 *cursor = rest;
                 decoder = next;
             }
-            decoder.finish(admit)?
+            decoder.finish()?
         }
-        None => program.decoder(cursors.len(), admit)?.extend(cursors, admit)?.finish(admit)?,
+        None => program.decoder(cursors.len()).extend(cursors)?.finish()?,
     };
     Ok(Part::Value { column })
 }
 
 /// The raw hash bytes of one key part as a fixed-size binary column.
-fn hash_part(width: usize, starts: &[&[u8]], admit: &mut Charge) -> Result<Part, StorageError> {
-    let bytes = admission::multiply(width, starts.len())?;
-    admission::builder_header(admit)?;
-    admission::reserve(admit, admission::multiply(bytes, 3)?)?;
+fn hash_part(width: usize, starts: &[&[u8]]) -> Part {
     let bits =
         i32::try_from(width).expect("a storage hash is at most 32 bytes, far below i32::MAX");
     let hashes = match width {
@@ -298,9 +284,9 @@ fn hash_part(width: usize, starts: &[&[u8]], admit: &mut Charge) -> Result<Part,
         HASH_256_BYTES => hash_bytes::<HASH_256_BYTES>(starts),
         _ => unreachable!("an opaque storage key has a 128-bit or 256-bit hash"),
     };
-    Ok(Part::Hash {
+    Part::Hash {
         value: Arc::new(FixedSizeBinaryArray::new(bits, arrow::buffer::Buffer::from(hashes), None)),
-    })
+    }
 }
 
 /// Copies the hash at the start of each input into one buffer at its declared width.
@@ -323,7 +309,6 @@ pub fn key_parts<
     keys: &[Program],
     hashers: Hashers,
     mut suffix: &'key [u8],
-    admit: &mut Charge,
     mut each: Each,
 ) -> Result<(), StorageError> {
     for (part, hasher) in hashers.into_iter().enumerate() {
@@ -337,8 +322,7 @@ pub fn key_parts<
         };
         suffix = rest;
         if let Some(reversible) = reversible(hasher) {
-            let mut scratch = admit.split(0);
-            program.pass(&mut suffix, &mut scratch)?;
+            program.pass(&mut suffix)?;
             let value = hash_value(reversible, width, part, start, suffix)?;
             each(part, value);
         }

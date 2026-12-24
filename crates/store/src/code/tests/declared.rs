@@ -476,11 +476,9 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         };
         // Generated.Nested(Generated.Changed(u64::MAX)) needs the second registry.
         let encoded = [vec![0, 2, 0, 1], u64::MAX.encode()].concat();
-        let call =
-            shukuzo_core::decode::program::Program::skip_declared(&binding, &mut Charge::default())
-                .unwrap();
+        let call = shukuzo_core::decode::program::Program::skip_declared(&binding).unwrap();
         let mut input = encoded.as_slice();
-        call.pass(&mut input, &mut Charge::default()).unwrap();
+        call.pass(&mut input).unwrap();
         assert_eq!(input, b"");
     }
 }
@@ -906,12 +904,9 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
             let _ = outer.header(&[15, 0]).unwrap_err();
         } else {
             let [pallet, _] = outer.header(&[15, 0]).unwrap();
-            let names = shukuzo_core::decode::program::bytes::outer(
-                outer,
-                [pallet.unwrap()].into_iter(),
-                &mut Charge::default(),
-            )
-            .unwrap();
+            let names =
+                shukuzo_core::decode::program::bytes::outer(outer, [pallet.unwrap()].into_iter())
+                    .unwrap();
             assert_eq!(arrow::array::AsArray::as_string::<i32>(&names).value(0), "Added");
         }
     }

@@ -18,7 +18,7 @@ use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::error::ErrorKind;
-use shukuzo_core::memory::{Charge, MemoryError};
+use shukuzo_core::memory::MemoryError;
 use shukuzo_core::schema::declaration;
 use shukuzo_core::storage::{self, KeyBatch, StorageError};
 
@@ -246,7 +246,6 @@ fn recursive_keys_and_values_are_their_bytes() {
         &[&value.encode()],
         None,
         None,
-        &mut Charge::default(),
     )
     .unwrap();
     assert_eq!(reencoded(&key, &[declared], &[StorageHasher::Identity], 0), value.encode());
@@ -279,13 +278,12 @@ fn values_decode_consecutive_records() {
             };
             Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id))
         }),
-        &mut Charge::default(),
     )
     .unwrap();
     let mut records = Vec::new();
     let mut cursor = &input[..first.len() + second.len() + 1];
     let _ = scanner
-        .scan_members::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, record, found| {
+        .scan_members::<(), _>(&mut cursor, 2, |position, record, found| {
             records.push((
                 position,
                 record,
@@ -319,21 +317,16 @@ fn values_decode_consecutive_records() {
     );
 
     let mut cursor = input.as_slice();
-    let _ = scanner
-        .scan_members::<(), _>(&mut cursor, 0, &mut Charge::default(), |_, _, _| {
-            panic!("no record")
-        })
-        .unwrap();
+    let _ = scanner.scan_members::<(), _>(&mut cursor, 0, |_, _, _| panic!("no record")).unwrap();
     assert_eq!(at(cursor), (0, input.len()));
 
     let truncated = &input[..first.len() + second.len() - 1];
     let mut cursor = truncated;
     let mut positions = Vec::new();
-    let result =
-        scanner.scan_members::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, _, _| {
-            positions.push(position);
-            ControlFlow::Continue(())
-        });
+    let result = scanner.scan_members::<(), _>(&mut cursor, 2, |position, _, _| {
+        positions.push(position);
+        ControlFlow::Continue(())
+    });
     assert!(matches!(
         decode::cause(&result.unwrap_err()),
         DecodeError::UnexpectedEnd | DecodeError::Decode(_)
@@ -342,7 +335,7 @@ fn values_decode_consecutive_records() {
 
     let mut cursor = input.as_slice();
     let mut positions = Vec::new();
-    let stopped = scanner.scan_members(&mut cursor, 3, &mut Charge::default(), |position, _, _| {
+    let stopped = scanner.scan_members(&mut cursor, 3, |position, _, _| {
         positions.push(position);
         if position == 1 {
             return ControlFlow::Break(position);
@@ -357,97 +350,24 @@ fn values_decode_consecutive_records() {
         let mut cursor = page.as_slice();
         let mut seen = 0_usize;
         let _ = scanner
-            .scan_members::<(), _>(
-                &mut cursor,
-                1,
-                &mut Charge::default(),
-                |position, record, members| {
-                    assert_eq!(position, 0);
-                    assert_eq!(record, first);
-                    assert_eq!(
-                        members
-                            .iter()
-                            .map(|member| (member.ty(), member.range().clone()))
-                            .collect::<Vec<_>>(),
-                        &[(id, 0..first.len()), (id, 3..3 + node(2, vec![]).encode().len())]
-                    );
-                    seen += 1;
-                    ControlFlow::Continue(())
-                },
-            )
+            .scan_members::<(), _>(&mut cursor, 1, |position, record, members| {
+                assert_eq!(position, 0);
+                assert_eq!(record, first);
+                assert_eq!(
+                    members
+                        .iter()
+                        .map(|member| (member.ty(), member.range().clone()))
+                        .collect::<Vec<_>>(),
+                    &[(id, 0..first.len()), (id, 3..3 + node(2, vec![]).encode().len())]
+                );
+                seen += 1;
+                ControlFlow::Continue(())
+            })
             .unwrap();
         assert_eq!(seen, 1);
         assert_eq!(cursor, [0_u8; 0]);
         drop(page);
     }
-}
-
-#[test]
-fn a_scan_refused_its_reports_leaves_the_program_reusable() {
-    let declared = schema::schema::<Node>();
-    let id = declared.id;
-    let small = Node { number: 1, next: None, children: vec![] }.encode();
-    let large = Node {
-        number: 1,
-        next: None,
-        children: (0..20).map(|number| Node { number, next: None, children: vec![] }).collect(),
-    }
-    .encode();
-    // The first room for reports holds eight; a larger request is the reports growing.
-    let first = 3 * 8 * size_of::<shukuzo_core::decode::program::ScannedMember>();
-
-    let scanner = Program::reporting(
-        &declared.binding(),
-        &schema::scan_selection(),
-        shukuzo_core::decode::program::declared::Report::Members(&mut |site| {
-            let shukuzo_core::decode::program::declared::Site::Local(site) = site else {
-                return Ok(None);
-            };
-            Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id))
-        }),
-        &mut Charge::default(),
-    )
-    .unwrap();
-    let (mut measured, sizes) = decode::reservations(1_000_000);
-    let _ = scanner
-        .scan_members::<(), _>(&mut large.as_slice(), 1, &mut measured, |_, _, _| {
-            ControlFlow::Continue(())
-        })
-        .unwrap();
-    let limit = sizes
-        .lock()
-        .unwrap()
-        .windows(2)
-        .find(|pair| pair[1] - pair[0] > first)
-        .expect("the large scan grows its report buffer")[1]
-        - 1;
-    let error = scanner
-        .scan_members::<(), _>(&mut large.as_slice(), 1, &mut decode::limited(limit), |_, _, _| {
-            panic!("refused partial record")
-        })
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    assert!(
-        matches!(error, DecodeError::InsufficientMemory { requested } if requested > first),
-        "{error:?}"
-    );
-    let mut seen = 0;
-    let _ = scanner
-        .scan_members::<(), _>(
-            &mut small.as_slice(),
-            1,
-            &mut decode::limited(limit),
-            |position, record, found| {
-                assert_eq!(position, 0);
-                assert_eq!(record, small);
-                assert_eq!(found.len(), 1);
-                assert_eq!((found[0].ty(), found[0].range()), (id, &(0..small.len())));
-                seen += 1;
-                ControlFlow::Continue(())
-            },
-        )
-        .unwrap();
-    assert_eq!(seen, 1);
 }
 
 #[derive(Debug)]
@@ -512,10 +432,9 @@ fn decode_all_is_exact_and_bounded() {
 fn decode_preserves_the_first_error() {
     let null = |declared: &Declared| -> Result<_, DecodeError> {
         let program = declared.program();
-        let mut charge = Charge::default();
-        let mut decoder = program.decoder(0, &mut charge)?;
-        decoder.append_null(&mut charge)?;
-        decoder.finish(&mut charge)
+        let mut decoder = program.decoder(0);
+        decoder.append_null();
+        decoder.finish()
     };
     assert!(null(&schema::schema::<[u16; 3]>()).unwrap().is_null(0));
     let units = schema::schema::<Vec<()>>();
@@ -608,7 +527,6 @@ fn bit_rows_reject_noncanonical_padding() {
                 });
             let declared_type = schema::from_registry(registry.clone(), root);
             let field = &declared_type.field;
-            let mut charge = Charge::default();
             let declared = declared_type.program();
             for length in
                 [0, 1, 3, width - 1, width, width + 1, 2 * width - 1, 2 * width, 2 * width + 1]
@@ -619,16 +537,12 @@ fn bit_rows_reject_noncanonical_padding() {
                 );
                 let mut followed = bytes.clone();
                 followed.push(0x5A);
-                let (decoded, rest) = declared
-                    .decoder(1, &mut charge)
-                    .unwrap()
-                    .append(&followed, &mut charge)
-                    .unwrap();
+                let (decoded, rest) = declared.decoder(1).append(&followed).unwrap();
                 assert_eq!(rest, [0x5A]);
-                let column = decoded.finish(&mut charge).unwrap();
+                let column = decoded.finish().unwrap();
                 assert_eq!(declared_type.encode(column.as_ref(), 0).unwrap(), Some(bytes.clone()));
                 let mut rest = followed.as_slice();
-                declared.pass(&mut rest, &mut charge).unwrap();
+                declared.pass(&mut rest).unwrap();
                 assert_eq!(rest, [0x5A]);
                 if length.is_multiple_of(width) {
                     continue;
@@ -642,12 +556,8 @@ fn bit_rows_reject_noncanonical_padding() {
                     let mut tampered = bytes.clone();
                     let offset = tampered.len() - width / 8 + bit / 8;
                     tampered[offset] |= 1 << (bit % 8);
-                    let selected = declared
-                        .decoder(1, &mut charge)
-                        .unwrap()
-                        .append(&tampered, &mut charge)
-                        .unwrap_err();
-                    let checked = declared.pass(&mut tampered.as_slice(), &mut charge).unwrap_err();
+                    let selected = declared.decoder(1).append(&tampered).unwrap_err();
+                    let checked = declared.pass(&mut tampered.as_slice()).unwrap_err();
                     for error in [selected, checked] {
                         let report = shukuzo_core::error::report(&error);
                         assert_eq!(
@@ -671,28 +581,13 @@ fn a_storage_key_part_must_decode_its_text() {
     let programs = [declared.program()];
     let hashers = [StorageHasher::Identity];
     let invalid = [4, 0xFF];
-    let typed = KeyBatch::selected_with(
-        &programs,
-        &hashers,
-        &[&invalid],
-        None,
-        None,
-        &mut Charge::default(),
-    );
+    let typed = KeyBatch::selected_with(&programs, &hashers, &[&invalid], None, None);
     assert!(matches!(typed, Err(StorageError::InvalidKey(_))));
-    let projected = KeyBatch::selected_with(
-        &programs,
-        &hashers,
-        &[&invalid],
-        Some(&[false]),
-        None,
-        &mut Charge::default(),
-    );
+    let projected = KeyBatch::selected_with(&programs, &hashers, &[&invalid], Some(&[false]), None);
     assert!(matches!(projected, Err(StorageError::InvalidKey(_))));
-    let result =
-        storage::key_parts(&programs, hashers, &invalid, &mut Charge::default(), |_, _| {
-            panic!("invalid key has no reversible part");
-        });
+    let result = storage::key_parts(&programs, hashers, &invalid, |_, _| {
+        panic!("invalid key has no reversible part");
+    });
     assert!(matches!(result, Err(StorageError::InvalidKey(_))));
 }
 
@@ -721,20 +616,12 @@ fn storage_key_reconstructs_hashers() {
 
     let programs: Vec<Program> = parts.iter().map(Declared::program).collect();
     let mut seen_parts = Vec::new();
-    storage::key_parts(&programs, hashers, &suffix, &mut Charge::default(), |part, bytes| {
+    storage::key_parts(&programs, hashers, &suffix, |part, bytes| {
         seen_parts.push((part, bytes));
     })
     .unwrap();
     assert_eq!(seen_parts, [(0, value.as_slice()), (1, &value), (2, &value)]);
-    let key = KeyBatch::selected_with(
-        &programs,
-        &hashers,
-        &[&suffix],
-        None,
-        None,
-        &mut Charge::default(),
-    )
-    .unwrap();
+    let key = KeyBatch::selected_with(&programs, &hashers, &[&suffix], None, None).unwrap();
     assert_eq!(reencoded(&key, &parts, &hashers, 0), suffix);
     for (index, hasher) in hashers.iter().enumerate() {
         let decoded = key.column(index).expect("all parts selected");
@@ -749,23 +636,17 @@ fn storage_key_reconstructs_hashers() {
         let mut bad = suffix.clone();
         bad[offset] ^= 1;
         assert!(matches!(
-            KeyBatch::selected_with(&programs, &hashers, &[&bad], None, None, &mut Charge::default()),
+            KeyBatch::selected_with(&programs, &hashers, &[&bad], None, None),
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
         assert!(matches!(
-            storage::key_parts(&programs, hashers, &bad, &mut Charge::default(), |_, _| {}),
+            storage::key_parts(&programs, hashers, &bad, |_, _| {}),
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
     }
-    let selected = KeyBatch::selected_with(
-        &programs,
-        &hashers,
-        &[&suffix],
-        Some(&[false, false, true]),
-        None,
-        &mut Charge::default(),
-    )
-    .unwrap();
+    let selected =
+        KeyBatch::selected_with(&programs, &hashers, &[&suffix], Some(&[false, false, true]), None)
+            .unwrap();
     assert_eq!((0..hashers.len()).filter(|&part| selected.column(part).is_some()).count(), 1);
     assert!(selected.column(0).is_none());
     assert_eq!(selected.column(2).unwrap().as_ref(), key.column(2).unwrap().as_ref());
@@ -777,51 +658,27 @@ fn storage_key_reconstructs_hashers() {
             &hashers,
             &[&tampered],
             Some(&[false, false, true]),
-            None,
-            &mut Charge::default()
+            None
         ),
         Err(StorageError::HashMismatch { part: 1 })
     ));
     let mut extra = suffix.clone();
     extra.push(0);
     assert!(matches!(
-        KeyBatch::selected_with(&programs, &hashers, &[&extra], None, None, &mut Charge::default()),
+        KeyBatch::selected_with(&programs, &hashers, &[&extra], None, None),
         Err(StorageError::UnexpectedBytes { count: 1 })
     ));
     assert!(matches!(
-        KeyBatch::selected_with(
-            &programs,
-            &hashers,
-            &[&suffix[..5]],
-            None,
-            None,
-            &mut Charge::default()
-        ),
+        KeyBatch::selected_with(&programs, &hashers, &[&suffix[..5]], None, None),
         Err(StorageError::UnexpectedEnd { part: 1, available: 1 })
     ));
     assert!(matches!(
-        KeyBatch::selected_with(&programs, &hashers, &[&suffix[..2]], None, None, &mut Charge::default()),
+        KeyBatch::selected_with(&programs, &hashers, &[&suffix[..2]], None, None),
         Err(error) if error.kind() == ErrorKind::Source
     ));
 
-    let refused = KeyBatch::selected_with(
-        &programs,
-        &hashers,
-        &[&suffix],
-        None,
-        None,
-        &mut decode::limited(1),
-    );
-    assert!(
-        matches!(
-            refused,
-            Err(StorageError::InvalidKey(DecodeError::InsufficientMemory { requested: _ }))
-        ),
-        "{refused:?}"
-    );
-
     assert!(matches!(
-        KeyBatch::selected_with(&[], &hashers, &[&suffix], None, None, &mut Charge::default()),
+        KeyBatch::selected_with(&[], &hashers, &[&suffix], None, None),
         Err(StorageError::MissingProgram { part: 0 })
     ));
 
@@ -860,15 +717,8 @@ fn storage_key_reconstructs_hashers() {
             })
             .collect();
         let borrowed: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
-        let batch = KeyBatch::selected_with(
-            &node_programs,
-            &[hasher],
-            &borrowed,
-            None,
-            None,
-            &mut Charge::default(),
-        )
-        .unwrap();
+        let batch =
+            KeyBatch::selected_with(&node_programs, &[hasher], &borrowed, None, None).unwrap();
         for (row, value) in encoded.iter().enumerate() {
             assert_eq!(reencoded(&batch, core::slice::from_ref(&declared), &[hasher], row), *value);
         }
@@ -926,15 +776,14 @@ fn typed_batches_preserve_rows() {
     let declared = schema::schema::<Option<Node>>();
 
     let program = declared.program();
-    let mut charge = Charge::default();
-    let mut builder = program.decoder(0, &mut charge).unwrap();
+    let mut builder = program.decoder(0);
     for value in &values {
-        let (next, rest) = builder.append(value, &mut charge).unwrap();
+        let (next, rest) = builder.append(value).unwrap();
         assert_eq!(rest, [0_u8; 0]);
         builder = next;
     }
-    builder.append_null(&mut charge).unwrap();
-    let column = builder.finish(&mut charge).unwrap();
+    builder.append_null();
+    let column = builder.finish().unwrap();
     assert_eq!(column.len(), 4);
     assert!(column.is_null(1) && column.is_null(3));
     for (row, value) in values.iter().enumerate() {
@@ -943,134 +792,27 @@ fn typed_batches_preserve_rows() {
 }
 
 #[test]
-fn admission_refusal_names_the_refused_request() {
-    let declared = schema::schema::<u64>();
-    let (mut charge, sizes) = decode::reservations(1);
-    let program = declared.program();
-    let Err(error) = program.decoder(0, &mut charge) else {
-        panic!("the initial decoder allocation must be admitted");
-    };
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    let DecodeError::InsufficientMemory { requested } = error else { panic!("{error:?}") };
-    assert!(requested > 1);
-    assert_eq!(*sizes.lock().unwrap(), [requested]);
-    assert_eq!(charge.bytes(), 0);
-}
-
-#[test]
 fn a_batch_whose_size_overflows_is_refused() {
-    let declared = schema::schema::<u64>();
+    let declared = schema::schema::<[u64; 2]>();
     let program = declared.program();
-    let encoded = 7_u64.encode();
-    let mut charge = Charge::default();
-    let appended = program.decoder(usize::MAX, &mut charge).unwrap().append(&encoded, &mut charge);
+    let encoded = [7_u64; 2].encode();
+    let appended = program.decoder(usize::MAX).append(&encoded);
     assert!(matches!(appended.map(drop).unwrap_err(), DecodeError::Memory(MemoryError::Overflow)));
 }
 
 #[test]
-fn nested_zero_sized_sequences_stop_after_any_failure() {
+fn zero_sized_sequences_of_impossible_length_are_refused() {
     let maximum = Compact(u64::MAX).encode();
-    let refused = Compact(10_001_u32).encode();
-    assert!(refused.len() <= 5);
     let cases = [
-        (schema::schema::<Vec<()>>(), refused.clone(), ErrorKind::Exhausted),
-        (
-            schema::schema::<Vec<Vec<()>>>(),
-            [vec![8], maximum.clone()].concat(),
-            ErrorKind::Exhausted,
-        ),
-        (
-            schema::schema::<Vec<(Vec<()>,)>>(),
-            [vec![8], maximum.clone()].concat(),
-            ErrorKind::Exhausted,
-        ),
-        (schema::schema::<[Vec<()>; 2]>(), maximum, ErrorKind::Exhausted),
-        (
-            schema::schema::<Vec<Vec<()>>>(),
-            [vec![8], refused.clone()].concat(),
-            ErrorKind::Exhausted,
-        ),
-        (
-            schema::schema::<Vec<(bool, Vec<()>)>>(),
-            [vec![8, 2], refused.clone()].concat(),
-            ErrorKind::Source,
-        ),
+        (schema::schema::<Vec<()>>(), maximum.clone()),
+        (schema::schema::<Vec<Vec<()>>>(), [vec![8], maximum.clone(), vec![0]].concat()),
+        (schema::schema::<Vec<(Vec<()>,)>>(), [vec![8], maximum.clone(), vec![0]].concat()),
+        (schema::schema::<[Vec<()>; 2]>(), [maximum, vec![0]].concat()),
     ];
-    for (declared, encoded, kind) in cases {
-        let mut charge = decode::limited(10_000);
-        let program = declared.program();
-        let builder = program.decoder(1, &mut charge).unwrap();
-        let error = builder.append(&encoded, &mut charge).unwrap_err();
-        assert_eq!(error.kind(), kind);
-        if encoded == refused {
-            assert!(matches!(error, DecodeError::InsufficientMemory { requested: 10_001 }));
-        }
+    for (declared, encoded) in cases {
+        let error = declared.program().decoder(1).append(&encoded).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Exhausted);
     }
-}
-
-#[test]
-fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
-    let count = Compact(1000_u32).encode();
-    for (declared, encoded) in [
-        (schema::schema::<Vec<()>>(), count.clone()),
-        (schema::schema::<Vec<Vec<()>>>(), [vec![8], count.clone()].concat()),
-        (schema::schema::<[Vec<()>; 2]>(), count),
-    ] {
-        let scanner = Program::reporting(
-            &declared.binding(),
-            &schema::scan_selection(),
-            shukuzo_core::decode::program::declared::Report::Members(&mut |_| Ok(None)),
-            &mut Charge::default(),
-        )
-        .unwrap();
-        for limit in [999, usize::MAX] {
-            let mut charge = decode::limited(limit);
-            charge.grow(limit - 999).unwrap();
-            let error = scanner
-                .scan_members::<(), _>(&mut encoded.as_slice(), 1, &mut charge, |_, _, _| {
-                    panic!("refused value cannot escape")
-                })
-                .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Exhausted);
-            if limit == usize::MAX {
-                assert!(matches!(error, DecodeError::Memory(MemoryError::Overflow)), "{error:?}");
-            } else {
-                assert!(
-                    matches!(error, DecodeError::InsufficientMemory { requested: 1000 }),
-                    "{error:?}"
-                );
-            }
-        }
-    }
-
-    let declared = schema::schema::<(u64, Vec<()>)>();
-    let mut charge = decode::limited(1_000_000);
-    let program = declared.selected(&[&[0]]);
-    let builder = program.decoder(0, &mut charge).unwrap();
-    let _held = charge.budget().unwrap().charge(1_000_000 - charge.bytes() - 999).unwrap();
-    let bytes = (7_u64, vec![(); 1000]).encode();
-    let error = builder.append(&bytes, &mut charge).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    assert!(
-        matches!(error, DecodeError::InsufficientMemory { requested } if requested >= 1000),
-        "{error:?}"
-    );
-}
-
-#[derive(Encode, scale_info::TypeInfo)]
-struct Nested(Vec<Self>);
-
-#[test]
-fn recursive_lists_reserve_each_declared_length_once() {
-    let declared = schema::schema::<Nested>();
-    let (mut charge, sizes) = decode::reservations(1_000_000);
-    let encoded = Nested(vec![Nested((0..5).map(|_| Nested(Vec::new())).collect())]).encode();
-    let program = declared.program();
-    let (builder, rest) =
-        program.decoder(0, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
-    assert_eq!(rest, [0_u8; 0]);
-    assert_eq!(sizes.lock().unwrap().windows(2).filter(|pair| pair[1] == pair[0] + 5).count(), 1);
-    let _ = builder.finish(&mut charge).unwrap();
 }
 
 #[derive(CompactAs, Encode, TypeInfo)]
@@ -1105,14 +847,10 @@ fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
                 };
                 Ok(slot.filter(|slot| wanted.contains(slot)))
             }),
-            &mut Charge::default(),
         )
         .unwrap();
         let mut cut = &encoded[..encoded.len() - 1];
-        let result =
-            scanner.scan_members::<(), _>(&mut cut, 1, &mut Charge::default(), |_, _, _| {
-                ControlFlow::Break(())
-            });
+        let result = scanner.scan_members::<(), _>(&mut cut, 1, |_, _, _| ControlFlow::Break(()));
         assert!(matches!(
             decode::cause(&result.unwrap_err()),
             DecodeError::UnexpectedEnd | DecodeError::Decode(_)
@@ -1121,28 +859,23 @@ fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
         let mut cursor = input.as_slice();
         let mut seen = 0;
         let _ = scanner
-            .scan_members::<(), _>(
-                &mut cursor,
-                2,
-                &mut Charge::default(),
-                |position, record, found| {
-                    assert_eq!(position, seen);
-                    assert_eq!(record, encoded);
-                    assert_eq!(
-                        found
-                            .iter()
-                            .map(|member| (member.ty(), member.range().clone()))
-                            .collect::<Vec<_>>(),
-                        expected
-                            .iter()
-                            .filter(|(slot, _)| wanted.contains(slot))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    );
-                    seen += 1;
-                    ControlFlow::Continue(())
-                },
-            )
+            .scan_members::<(), _>(&mut cursor, 2, |position, record, found| {
+                assert_eq!(position, seen);
+                assert_eq!(record, encoded);
+                assert_eq!(
+                    found
+                        .iter()
+                        .map(|member| (member.ty(), member.range().clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .filter(|(slot, _)| wanted.contains(slot))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                );
+                seen += 1;
+                ControlFlow::Continue(())
+            })
             .unwrap();
         assert_eq!(seen, 2);
         assert_eq!(cursor, [0xAA]);
@@ -1168,12 +901,11 @@ fn scans_report_compacts_and_their_inner_values_independently() {
             Ok(matches!(site.tree, declaration::Tree::Record(fields) if fields.is_empty())
                 .then_some(0))
         }),
-        &mut Charge::default(),
     )
     .unwrap();
     let mut found = Vec::new();
     let _ = scanner
-        .scan_members::<(), _>(&mut &[][..], 1, &mut Charge::default(), |_, record, reported| {
+        .scan_members::<(), _>(&mut &[][..], 1, |_, record, reported| {
             assert_eq!(record, [0_u8; 0]);
             found.extend(reported.iter().map(|member| (member.ty(), member.range().clone())));
             ControlFlow::Continue(())
@@ -1234,14 +966,7 @@ fn check_list_stride<T: Encode + TypeInfo + 'static>(
         let program = declared.selected(&borrowed);
         for count in [1, 2] {
             let mut inputs = vec![suffixed.as_slice(); count];
-            let mut charge = Charge::default();
-            let column = program
-                .decoder(count, &mut charge)
-                .unwrap()
-                .extend(&mut inputs, &mut charge)
-                .unwrap()
-                .finish(&mut charge)
-                .unwrap();
+            let column = program.decoder(count).extend(&mut inputs).unwrap().finish().unwrap();
             let values = column.as_list::<i32>().values().as_struct();
             assert_eq!(values.num_columns(), selection.len());
             for (column, &field) in values.columns().iter().zip(selection) {
@@ -1254,13 +979,8 @@ fn check_list_stride<T: Encode + TypeInfo + 'static>(
             assert!(inputs.iter().all(|input| *input == [0xA7, 0x19]));
         }
         for end in 0..encoded.len() {
-            let mut charge = Charge::default();
             assert!(
-                program
-                    .decoder(1, &mut charge)
-                    .unwrap()
-                    .append(&encoded[..end], &mut charge)
-                    .is_err(),
+                program.decoder(1).append(&encoded[..end]).is_err(),
                 "selected fields {selection:?}, short at {end}",
             );
         }
@@ -1311,10 +1031,8 @@ fn a_recursive_group_of_many_types_compiles_without_exhausting_the_stack() {
     let program = declared.program();
     // A sequence of one struct whose own sequence is empty.
     let bytes = [4_u8, 0];
-    let mut charge = Charge::default();
-    let (decoder, rest) =
-        program.decoder(1, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
+    let (decoder, rest) = program.decoder(1).append(&bytes).unwrap();
     assert_eq!(rest, [0_u8; 0]);
-    let column = decoder.finish(&mut charge).unwrap();
+    let column = decoder.finish().unwrap();
     assert_eq!(column.as_binary::<i32>().value(0), bytes);
 }

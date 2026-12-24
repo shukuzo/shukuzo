@@ -381,12 +381,7 @@ fn fields(
             crate::storage::shape(&name, *blocks.end()..=*blocks.end(), &chain).unwrap().fields()
         }
         Entry::Main(_) => shukuzo_store::schema::raw("suffix", "value"),
-        Entry::Extrinsics => crate::storage::envelope_fields(
-            client,
-            *blocks.end(),
-            &mut shukuzo_core::memory::Charge::default(),
-        )
-        .unwrap(),
+        Entry::Extrinsics => crate::storage::envelope_fields(client, *blocks.end()).unwrap(),
         Entry::Child(_) | Entry::Index(_) => shukuzo_store::schema::raw("key", "value"),
     }
 }
@@ -1829,8 +1824,7 @@ async fn typed_point(
     let through = shukuzo_store::code::state(block);
     let name = storage_name(client, target_prefix, through).expect("declared storage entry");
     let declared = crate::storage::Declared::load(statement(session).client, &name, block)?;
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let (_, storage) = declared.point(&name, block, &mut charge)?;
+    let (_, storage) = declared.point(&name, block)?;
     let plan = history::point(&statement(session), entry, block, Some(storage), None)?;
     let view = ViewTable::new(plan, None);
     Ok((block..=block, view))
@@ -2015,7 +2009,6 @@ fn test_typed(
 ) -> datafusion::common::Result<Option<Arc<history::Typed>>> {
     match entry {
         Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
-            let mut charge = shukuzo_core::memory::Charge::default();
             let through = shukuzo_store::code::state(*blocks.end());
             let Some(name) = storage_name(&statement.client, target_prefix, through) else {
                 return Ok(None);
@@ -2025,7 +2018,7 @@ fn test_typed(
                 &name,
                 *blocks.end(),
             )?;
-            let runs = declared.runs(&name, blocks, &mut charge)?;
+            let runs = declared.runs(&name, blocks)?;
             let [run] = runs.as_slice() else {
                 panic!("the entry has one declaration in this fixture")
             };

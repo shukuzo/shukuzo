@@ -6,7 +6,6 @@ use arrow::array::{Array as _, ArrayRef};
 use arrow::datatypes::{Field, Schema};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Definition, Held, Kind};
 use shukuzo_store::import::{self, Direction, Occurrence, Posting};
@@ -119,15 +118,10 @@ impl Prepared {
                 .expect("the encoding run meets this scan");
         }
         let (index, blocks) = self.advance(run, source)?;
-        let mut scan = Charge::default();
         let request = &self.request;
         let prefix = match &request.typed {
-            Some((_, value)) => encode(&index, value, *blocks.start(), &mut scan)?,
-            None => {
-                let member = member.expect("a direct lookup enters with its member");
-                scan.grow(member.encoded_size()).map_err(memory)?;
-                member.encode()
-            }
+            Some((_, value)) => encode(&index, value, *blocks.start())?,
+            None => member.expect("a direct lookup enters with its member").encode(),
         };
         index.client.seek(index.id, prefix.clone(), self.direction).map_err(failure)?;
         Ok(PostingCursor {
@@ -137,7 +131,6 @@ impl Prepared {
             prefix,
             names: None,
             previous: None,
-            scan,
             control,
         })
     }
@@ -241,9 +234,8 @@ pub(crate) struct PostingCursor {
     index: Capture,
     blocks: RangeInclusive<u32>,
     prefix: Vec<u8>,
-    names: Option<(RangeInclusive<u32>, Arc<Definition>, Charge)>,
-    previous: Option<(Arc<Definition>, Charge)>,
-    scan: Charge,
+    names: Option<(RangeInclusive<u32>, Arc<Definition>)>,
+    previous: Option<Arc<Definition>>,
     control: Option<Arc<StatementControl>>,
 }
 
@@ -256,20 +248,11 @@ impl PostingCursor {
         &self.prefix
     }
 
-    pub(crate) fn rows(
-        &self,
-        limit: NonZeroU32,
-        charge: &mut Charge,
-    ) -> Result<Vec<(file::Row, bool)>> {
+    pub(crate) fn rows(&self, limit: NonZeroU32) -> Result<Vec<(file::Row, bool)>> {
         let (batch, read) = self.index.client.postings(self.index.id, limit).map_err(failure)?;
         if let Some(control) = &self.control {
             control.add_bytes_fetched(read);
         }
-        let mut bytes = batch.capacity() * size_of::<(file::Row, bool)>();
-        for (row, _) in &batch {
-            bytes += row.capacity();
-        }
-        charge.resize(bytes).map_err(memory)?;
         Ok(batch)
     }
 
@@ -281,24 +264,22 @@ impl PostingCursor {
         let first = *self.blocks.start();
         // Removals at the boundary can interleave with additions throughout its first block.
         let previous = block < first;
-        if self.names.as_ref().is_none_or(|(range, _, _)| !range.contains(&block))
+        if self.names.as_ref().is_none_or(|(range, _)| !range.contains(&block))
             && !(previous && self.previous.is_some())
         {
-            let mut charge = self.scan.split(0);
             let (range, index) = self
                 .index
                 .client
                 .source_names(self.index.id, block)
                 .map_err(|error| error.into_error().context("index key name"))?;
-            charge.grow(index.encoded_size()).map_err(memory)?;
             if previous {
-                self.previous = Some((index, charge));
+                self.previous = Some(index);
             } else {
-                self.names = Some((range, index, charge));
+                self.names = Some((range, index));
             }
         }
         let index = match &self.previous {
-            Some((index, _)) if previous => index,
+            Some(index) if previous => index,
             _ => &self.names.as_ref().expect("the posting run is open").1,
         };
         let Definition::Index(domain) = index.as_ref() else {
@@ -311,25 +292,16 @@ impl PostingCursor {
             .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
-    pub(crate) fn grouped(mut self) -> GroupedCursor {
-        let charge = self.scan.split(0);
-        let held = self.scan.split(0);
-        GroupedCursor {
-            cursor: self,
-            pending: Vec::new().into_iter(),
-            held,
-            rows: Vec::new(),
-            charge,
-        }
+    pub(crate) fn grouped(self) -> GroupedCursor {
+        GroupedCursor { cursor: self, pending: Vec::new().into_iter(), rows: Vec::new() }
     }
 
-    fn ordinals(&self, charge: &mut Charge) -> Result<Vec<Posting>> {
+    fn ordinals(&self) -> Result<Vec<Posting>> {
         let (batch, read) =
             self.index.client.ordinals(self.index.id, MAX_POSTINGS).map_err(failure)?;
         if let Some(control) = &self.control {
             control.add_bytes_fetched(read);
         }
-        charge.resize(batch.capacity() * size_of::<Posting>()).map_err(memory)?;
         Ok(batch)
     }
 }
@@ -352,9 +324,7 @@ pub(crate) fn ordered(group: &[Posting], direction: Direction) -> impl Iterator<
 pub(crate) struct GroupedCursor {
     cursor: PostingCursor,
     pending: std::vec::IntoIter<Posting>,
-    held: Charge,
     rows: Vec<Posting>,
-    charge: Charge,
 }
 
 impl GroupedCursor {
@@ -365,7 +335,7 @@ impl GroupedCursor {
     /// The block of the next group.
     pub(crate) fn next_block(&mut self) -> Result<Option<u32>> {
         if self.pending.as_slice().is_empty() {
-            self.pending = self.cursor.ordinals(&mut self.held)?.into_iter();
+            self.pending = self.cursor.ordinals()?.into_iter();
         }
         Ok(self.pending.as_slice().first().map(|posting| posting.block))
     }
@@ -376,7 +346,7 @@ impl GroupedCursor {
         while self.next_block()?.is_some()
             && let Some(posting) = self.pending.next()
         {
-            crate::table::push(&mut self.rows, posting, &mut self.charge).map_err(memory)?;
+            self.rows.push(posting);
             if !posting.continues {
                 break;
             }
@@ -401,21 +371,14 @@ fn invalid_source() -> DataFusionError {
     error::external("lookup")(StoreError::UnexpectedKey)
 }
 
-fn encode(
-    index: &Capture,
-    value: &ScalarValue,
-    block: u32,
-    charge: &mut Charge,
-) -> Result<Vec<u8>> {
-    let mut scratch = charge.split(0);
+fn encode(index: &Capture, value: &ScalarValue, block: u32) -> Result<Vec<u8>> {
     let declarations = index.client.encoding(index.id, block).map_err(failure)?;
-    scratch.grow(declarations.encoded_size()).map_err(memory)?;
-    let encoding = declarations.encoding(&mut scratch).map_err(error::external("lookup"))?;
-    let typed = literal(value, encoding.field(), &mut scratch)
+    let encoding = declarations.encoding().map_err(error::external("lookup"))?;
+    let typed = literal(value, encoding.field())
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
     let ss58 = index.client.format();
     let [_, Some(prefix)] =
-        encoding.prefixes(typed.as_ref(), 0, ss58, charge).map_err(error::external("lookup"))?
+        encoding.prefixes(typed.as_ref(), 0, ss58).map_err(error::external("lookup"))?
     else {
         return Err(DataFusionError::Plan(format!(
             "lookup value cannot be represented at block {block}"
@@ -424,11 +387,10 @@ fn encode(
     Ok(prefix)
 }
 
-fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -> Result<ArrayRef> {
+fn literal(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
     if value.is_null() {
         return Err(DataFusionError::Plan(String::from("a lookup value must be non-null")));
     }
-    charge.grow(4 * value.size() + 4 * size_of::<ScalarValue>()).map_err(memory)?;
     let array = if relation::is_binary(&value.data_type()) {
         let fixed =
             Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
@@ -499,8 +461,4 @@ fn unindexed(request: &Request, block: u32) -> Result<DataFusionError> {
         Some(first) => format!("{cause}; lookup can start at block {first}"),
         None => format!("{cause}; no indexed interval extends through the session block"),
     }))
-}
-
-pub(crate) fn memory(error: MemoryError) -> DataFusionError {
-    error::external("lookup")(StoreError::from(error))
 }

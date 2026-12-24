@@ -1016,16 +1016,16 @@ pub use tags::LookupDeclarations;
 
 impl LookupDeclarations {
     /// Builds the encoder where the literal is bound.
-    pub fn encoding(&self, charge: &mut Charge) -> Result<LookupEncoding, StoreError> {
+    pub fn encoding(&self) -> Result<LookupEncoding, StoreError> {
         let Self::Domain { current, previous } = self else {
-            return LookupEncoding::try_new(&TypeDomain::account(charge)?, None, charge);
+            return LookupEncoding::try_new(&TypeDomain::account()?, None);
         };
-        let current = TypeDomain::try_new(current, charge)?;
+        let current = TypeDomain::try_new(current, &mut Charge::default())?;
         let predecessor = match previous {
-            Some(older) => TypeDomain::available(older, charge)?,
+            Some(older) => TypeDomain::available(older, &mut Charge::default())?,
             None => None,
         };
-        LookupEncoding::try_new(&current, predecessor.as_ref(), charge)
+        LookupEncoding::try_new(&current, predecessor.as_ref())
     }
 }
 

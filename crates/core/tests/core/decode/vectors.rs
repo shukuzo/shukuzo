@@ -8,7 +8,6 @@ use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use scale_info::TypeDefPrimitive;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::{Binding, Report, Site};
-use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::declaration::{Runtime, Tree};
 use shukuzo_core::storage::KeyBatch;
@@ -73,16 +72,9 @@ fn entries() {
 
             let hashers: Vec<_> = info.keys.iter().map(|key| key.hasher).collect();
             let programs: Vec<_> = keys.iter().map(Declared::program).collect();
-            let key_row = KeyBatch::selected_with(
-                &programs,
-                &hashers,
-                &[&key[32..]],
-                None,
-                None,
-                &mut Charge::default(),
-            )
-            .map_err(|error| format!("{}.{} key: {error}", pallet.name, entry.name))
-            .unwrap();
+            let key_row = KeyBatch::selected_with(&programs, &hashers, &[&key[32..]], None, None)
+                .map_err(|error| format!("{}.{} key: {error}", pallet.name, entry.name))
+                .unwrap();
             assert_eq!(
                 crate::decode::reencoded(&key_row, &keys, &hashers, 0),
                 key[32..],
@@ -193,7 +185,6 @@ fn finney_event_scans_report_compact_u64_values() {
                 }
             }
         }),
-        &mut Charge::default(),
     )
     .unwrap();
     let recorded = [
@@ -216,39 +207,34 @@ fn finney_event_scans_report_compact_u64_values() {
         let mut seen = 0;
         let mut block_accounts = 0;
         let _ = scanner
-            .scan_members::<(), _>(
-                &mut input,
-                count,
-                &mut Charge::default(),
-                |position, record, found| {
-                    assert_eq!(position, seen);
-                    seen += 1;
-                    let mut cursor = record;
-                    let _ = decode::column(&record_declared, &mut cursor).unwrap();
-                    assert_eq!(cursor, [0_u8; 0]);
-                    reconstructed.extend_from_slice(record);
-                    let mut accounts = Vec::new();
-                    for member in found {
-                        let range = member.range();
-                        assert!(range.start <= range.end && range.end <= record.len());
-                        if member.ty() == account_id {
-                            assert_eq!(range.len(), 32);
-                            accounts.push((
-                                account_id,
-                                u32::try_from(range.start).unwrap(),
-                                u32::try_from(range.end).unwrap(),
-                            ));
-                            account_matches += 1;
-                            block_accounts += 1;
-                        } else {
-                            assert_eq!(member.ty(), integer_tag);
-                            integer_matches += 1;
-                        }
+            .scan_members::<(), _>(&mut input, count, |position, record, found| {
+                assert_eq!(position, seen);
+                seen += 1;
+                let mut cursor = record;
+                let _ = decode::column(&record_declared, &mut cursor).unwrap();
+                assert_eq!(cursor, [0_u8; 0]);
+                reconstructed.extend_from_slice(record);
+                let mut accounts = Vec::new();
+                for member in found {
+                    let range = member.range();
+                    assert!(range.start <= range.end && range.end <= record.len());
+                    if member.ty() == account_id {
+                        assert_eq!(range.len(), 32);
+                        accounts.push((
+                            account_id,
+                            u32::try_from(range.start).unwrap(),
+                            u32::try_from(range.end).unwrap(),
+                        ));
+                        account_matches += 1;
+                        block_accounts += 1;
+                    } else {
+                        assert_eq!(member.ty(), integer_tag);
+                        integer_matches += 1;
                     }
-                    (position, &accounts).encode_to(&mut encoded_reports);
-                    ControlFlow::Continue(())
-                },
-            )
+                }
+                (position, &accounts).encode_to(&mut encoded_reports);
+                ControlFlow::Continue(())
+            })
             .unwrap();
         assert_eq!(seen, count);
         assert_eq!(input, [0_u8; 0]);

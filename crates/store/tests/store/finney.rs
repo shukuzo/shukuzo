@@ -328,9 +328,9 @@ fn decode_one(
     let selection = domain.selection().with_ss58(format);
     let program =
         shukuzo_core::decode::program::Program::declared(&binding, &selection, charge).unwrap();
-    let (builder, rest) = program.decoder(1, charge).unwrap().append(bytes, charge).unwrap();
+    let (builder, rest) = program.decoder(1).append(bytes).unwrap();
     assert_eq!(rest, b"");
-    builder.finish(charge).unwrap()
+    builder.finish().unwrap()
 }
 
 /// Finney's own events hold the account at the start of a `Raw` address. Block
@@ -359,7 +359,7 @@ fn finney_events_name_the_raw_signers_account() {
     let mut charge = shukuzo_core::memory::Charge::default();
     let signer = raw_signer_decoder(&runtime, &mut charge);
     let encoded = &extrinsics[raw_signer::RAW];
-    assert_eq!(signer.account(&mut Payload::encoded(encoded).unwrap(), &mut charge).unwrap(), None);
+    assert_eq!(signer.account(&mut Payload::encoded(encoded).unwrap()).unwrap(), None);
     let mut input = &encoded[..];
     let _ = Compact::<u32>::decode(&mut input).unwrap();
     assert_eq!(input[..2], [0x84, 2]);

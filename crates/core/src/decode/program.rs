@@ -161,7 +161,6 @@ pub trait ErrorResolver: 'static {
         block: u32,
         bytes: [u8; MODULE_ERROR_BYTES],
         mode: ValueMode,
-        admit: &mut Charge,
     ) -> Result<ResolvedError, DecodeError>;
 }
 
@@ -315,8 +314,6 @@ pub(crate) struct Sequence {
     /// How an item is passed over: the items of a batch are cut by it, at once where their
     /// layout is fixed, and decoded together.
     pub cut: Skip,
-    /// The bytes admitted per item of a sequence, compiled from its item's columns.
-    pub growth: Option<usize>,
     pub scratch: ScratchId,
     pub fixed: Option<Box<decode::fixed::Fixed>>,
 }
@@ -388,8 +385,6 @@ struct Layout {
     nodes: Vec<Node>,
     /// The root's op.
     root: OpId,
-    /// The bytes admitted per row beyond the batch's capacity.
-    growth: Option<usize>,
     /// The ops that split or expand their inputs, each with its own scratch lists.
     scratches: u32,
     recursive: usize,
@@ -407,10 +402,7 @@ fn span_slice<T>(table: &[T], span: Span) -> &[T] {
 
 impl Layout {
     fn refusal(&self, node: Option<NodeId>, position: usize, source: DecodeError) -> DecodeError {
-        if matches!(
-            source,
-            DecodeError::InsufficientMemory { requested: _ } | DecodeError::Memory(_)
-        ) {
+        if matches!(source, DecodeError::Memory(_)) {
             return source;
         }
         if matches!(source, DecodeError::Column { field: _, position: _, source: _ }) {
@@ -437,9 +429,7 @@ impl Layout {
     fn walk_refusal(&self, step: Skip, source: DecodeError) -> DecodeError {
         if matches!(
             source,
-            DecodeError::Column { field: _, position: _, source: _ }
-                | DecodeError::InsufficientMemory { requested: _ }
-                | DecodeError::Memory(_)
+            DecodeError::Column { field: _, position: _, source: _ } | DecodeError::Memory(_)
         ) {
             return source;
         }
@@ -508,8 +498,8 @@ impl Program {
     pub(crate) fn delimited(
         source: &Binding<'_>,
         selection: &Selection,
-        charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        let charge = &mut Charge::default();
         declared::compile(source, selection, None, OuterLink::Delimited, charge)
     }
 
@@ -526,8 +516,8 @@ impl Program {
     /// Compiles a wire walk that validates one value without writing output columns.
     pub fn skip_declared(
         source: &Binding<'_>,
-        charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        let charge = &mut Charge::default();
         let field = Arc::new(arrow::datatypes::Field::new("skip", DataType::Null, true));
         declared::compile(source, &Selection::new(field), None, OuterLink::Link, charge)
     }
@@ -537,17 +527,15 @@ impl Program {
         source: &Binding<'_>,
         selection: &Selection,
         report: Report<'_>,
-        charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        let charge = &mut Charge::default();
         declared::compile(source, selection, Some(report), OuterLink::Link, charge)
     }
 
     /// Passes over one value of the root type, validated as an unselected value is.
-    pub fn pass(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
-        admission::vector::<usize>(admit, self.layout.recursive)?;
+    pub fn pass(&self, input: &mut &[u8]) -> Result<(), DecodeError> {
         Run {
             program: &self.layout,
-            admit,
             capacity: 0,
             columns: &mut [],
             depths: &mut vec![0; self.layout.recursive],
@@ -570,20 +558,15 @@ impl Program {
         &self,
         input: &mut &'input [u8],
         count: u32,
-        admit: &mut Charge,
         mut each: Each,
     ) -> Result<ControlFlow<Stop>, DecodeError> {
         let mut reports = Vec::new();
-        // reason: zero-sized values consume no input, so their count bounds the work.
-        admission::reserve(admit, to_usize(count))?;
-        admission::vector::<usize>(admit, self.layout.recursive)?;
         let mut depths = vec![0; self.layout.recursive];
         for position in 0..count {
             let start = *input;
             reports.clear();
             Run {
                 program: &self.layout,
-                admit,
                 capacity: 0,
                 columns: &mut [],
                 depths: &mut depths,
@@ -616,27 +599,10 @@ impl Program {
         self.layout.uses_errors
     }
 
-    /// A batch of `rows` values. The batch's workspace is admitted at once; rows past `rows`
-    /// and lists' items are admitted as they are reached. The program itself is not charged.
-    pub fn decoder<'program, 'input>(
-        &'program self,
-        rows: usize,
-        admit: &mut Charge,
-    ) -> Result<Decoder<'program, 'input>, DecodeError> {
-        let layout = &self.layout;
-        let workspace = [
-            admission::multiply(layout.nodes.len(), size_of::<Option<Values>>())?,
-            admission::multiply(layout.recursive, size_of::<usize>())?,
-            admission::multiply(to_usize(layout.scratches), size_of::<Scratch<'_>>())?,
-            admission::multiply(layout.frames, size_of::<Entered>())?,
-        ];
-        let mut total: usize = 0;
-        for part in workspace {
-            total = total.checked_add(part).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        }
-        admission::reserve(admit, admission::multiply(total, 3)?)?;
-        Ok(Decoder {
-            program: layout,
+    /// A batch with room for `rows` values.
+    pub fn decoder<'input>(&self, rows: usize) -> Decoder<'_, 'input> {
+        Decoder {
+            program: &self.layout,
             capacity: rows,
             rows: 0,
             columns: core::iter::repeat_with(|| None).take(self.layout.nodes.len()).collect(),
@@ -645,7 +611,7 @@ impl Program {
                 .take(to_usize(self.layout.scratches))
                 .collect(),
             frames: vec![Entered::default(); self.layout.frames],
-        })
+        }
     }
 
     /// The allocation follows the Arc layout.
@@ -710,7 +676,6 @@ impl<'tree, 'report> Compiler<'tree, 'report> {
 
     fn finish(self, field: FieldRef, root: OpId, pass: Skip, recursive: usize) -> Program {
         let frames = continuations(&self.walks, &self.fields, &self.arm_branches, &self.ops);
-        let growth = admission::coefficient(field.data_type(), decode::ARROW);
         let uses_errors = self
             .ops
             .iter()
@@ -741,7 +706,6 @@ impl<'tree, 'report> Compiler<'tree, 'report> {
             frames,
             nodes: self.nodes,
             root,
-            growth,
             scratches,
             recursive,
             uses_errors,
@@ -1233,14 +1197,13 @@ fn arm_of(choices: &[usize], start: usize) -> usize {
 
 /// Counting-sorts `items` by arm index into `ends` (end offsets) and `order`.
 fn group_by_arm<I: ExactSizeIterator<Item = usize> + Clone>(
-    admit: &mut Charge,
     ends: &mut Vec<usize>,
     order: &mut Vec<usize>,
     items: I,
 ) -> Result<(), DecodeError> {
     let choices = items.clone().fold(0, usize::max) + 1;
-    room(admit, ends, choices)?;
-    room(admit, order, items.len())?;
+    room(ends, choices)?;
+    room(order, items.len())?;
     ends.resize(choices, 0);
     for arm in items.clone() {
         *ends.get_mut(arm).expect("an arm is below the count of arms") += 1;
@@ -1287,7 +1250,7 @@ impl At<'_> {
 }
 
 /// An unfinished batch of one program's values. A failed append consumes it before arrays
-/// can escape. Pass the same charge to each operation and retain it with the returned arrays.
+/// can escape.
 pub struct Decoder<'program, 'input> {
     program: &'program Layout,
     capacity: usize,
@@ -1327,14 +1290,10 @@ fn reserve_slots<T>(list: &mut Vec<T>, additional: usize) -> Result<(), DecodeEr
     Ok(())
 }
 
-/// Empties `list` and admits room for `count` elements before it grows.
-fn room<T>(admit: &mut Charge, list: &mut Vec<T>, count: usize) -> Result<(), DecodeError> {
+/// Empties `list` and reserves room for `count` elements.
+fn room<T>(list: &mut Vec<T>, count: usize) -> Result<(), DecodeError> {
     list.clear();
-    if list.capacity() < count {
-        admission::vector::<T>(admit, count)?;
-        reserve_slots(list, count)?;
-    }
-    Ok(())
+    reserve_slots(list, count)
 }
 
 /// The items of `encoded`, `size` bytes each.
@@ -1649,37 +1608,30 @@ impl core::fmt::Debug for Decoder<'_, '_> {
     }
 }
 
-fn grow<T: Default>(
-    list: &mut Vec<T>,
-    count: usize,
-    admit: &mut Charge,
-) -> Result<(), MemoryError> {
+fn grow<T: Default>(list: &mut Vec<T>, count: usize) {
     if count > list.len() {
-        admit.reserve(list, count - list.len())?;
         list.resize_with(count, T::default);
     }
-    Ok(())
 }
 
 impl<'program, 'input> Decoder<'program, 'input> {
-    /// Appends a null row, leaving the batch intact if growth is refused.
-    pub fn append_null(&mut self, admit: &mut Charge) -> Result<(), DecodeError> {
-        self.grow_rows(1, admit)
+    /// Appends a null row.
+    pub fn append_null(&mut self) {
+        self.rows += 1;
     }
 
     /// Continues the batch with another declaration of the same selected column.
     pub fn bind(
         mut self,
         program: &'program Program,
-        admit: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
         let next = &program.layout;
         if !Arc::ptr_eq(&self.program.field, &next.field) {
             return Err(crate::schema::alignment::AlignmentError::Incompatible);
         }
-        grow(&mut self.scratch, to_usize(next.scratches), admit)?;
-        grow(&mut self.frames, next.frames, admit)?;
-        grow(&mut self.depths, next.recursive, admit)?;
+        grow(&mut self.scratch, to_usize(next.scratches));
+        grow(&mut self.frames, next.frames);
+        grow(&mut self.depths, next.recursive);
         self.program = next;
         Ok(self)
     }
@@ -1688,12 +1640,8 @@ impl<'program, 'input> Decoder<'program, 'input> {
     /// bytes after its value. The values decode together: each op runs once over all of them.
     /// A refused value consumes the batch: the error is that value's own refusal, the decoder and
     /// its rows are gone, and the inputs' positions are unspecified.
-    pub fn extend(
-        self,
-        inputs: &mut [&'input [u8]],
-        admit: &mut Charge,
-    ) -> Result<Self, DecodeError> {
-        self.extend_with(inputs, None, admit)
+    pub fn extend(self, inputs: &mut [&'input [u8]]) -> Result<Self, DecodeError> {
+        self.extend_with(inputs, None)
     }
 
     /// Like [`Self::extend`], supplying a block-bound resolver for any selected `ModuleError`.
@@ -1701,24 +1649,19 @@ impl<'program, 'input> Decoder<'program, 'input> {
         mut self,
         inputs: &mut [&'input [u8]],
         errors: Option<(u32, &mut dyn ErrorResolver)>,
-        admit: &mut Charge,
     ) -> Result<Self, DecodeError> {
         if inputs.is_empty() {
             return Ok(self);
         }
         let (root, at) = (self.program.root, At::From(self.rows));
-        self.grow_rows(inputs.len(), admit)?;
-        self.run_with(admit, errors).op(root, inputs, at, decode::ARROW)?;
+        self.rows += inputs.len();
+        self.run_with(errors).op(root, inputs, at, decode::ARROW)?;
         Ok(self)
     }
 
     /// Appends a canonical SCALE value and returns its unconsumed input.
-    pub fn append(
-        self,
-        input: &'input [u8],
-        admit: &mut Charge,
-    ) -> Result<(Self, &'input [u8]), DecodeError> {
-        self.append_with(input, None, admit)
+    pub fn append(self, input: &'input [u8]) -> Result<(Self, &'input [u8]), DecodeError> {
+        self.append_with(input, None)
     }
 
     /// Like [`Self::append`], supplying a block-bound resolver for any selected `ModuleError`.
@@ -1726,10 +1669,9 @@ impl<'program, 'input> Decoder<'program, 'input> {
         self,
         input: &'input [u8],
         errors: Option<(u32, &mut dyn ErrorResolver)>,
-        admit: &mut Charge,
     ) -> Result<(Self, &'input [u8]), DecodeError> {
         let mut inputs = [input];
-        let decoder = self.extend_with(&mut inputs, errors, admit)?;
+        let decoder = self.extend_with(&mut inputs, errors)?;
         Ok((decoder, inputs[0]))
     }
 
@@ -1740,33 +1682,25 @@ impl<'program, 'input> Decoder<'program, 'input> {
         origin: &[u8],
         reports: &[ScannedMember],
         errors: Option<(u32, &mut dyn ErrorResolver)>,
-        admit: &mut Charge,
     ) -> Result<(Self, &'input [u8]), DecodeError> {
         let (root, at) = (self.program.root, At::From(self.rows));
-        self.grow_rows(1, admit)?;
+        self.rows += 1;
         let mut inputs = [input];
-        let mut run = self.run_with(admit, errors);
+        let mut run = self.run_with(errors);
         run.calls = (origin, reports);
         run.op(root, &mut inputs, at, decode::ARROW)?;
         Ok((self, inputs[0]))
     }
 
-    /// Appends a call delimited by its extrinsic, with its index bytes first. The extrinsic table
-    /// admits the length of every extrinsic before this decoder can copy its call bytes.
-    pub(crate) fn append_outer(
-        mut self,
-        value: &'input [u8],
-        admit: &mut Charge,
-    ) -> Result<Self, DecodeError> {
+    /// Appends a call delimited by its extrinsic, with its index bytes first.
+    pub(crate) fn append_outer(mut self, value: &'input [u8]) -> Result<Self, DecodeError> {
         let program = self.program;
         let at = self.rows;
-        self.grow_rows(1, admit)?;
+        self.rows += 1;
         match program.root.resolve(&program.ops) {
-            Op::Encoded(encoded) => {
-                encoded
-                    .delimited(&mut self.run_with(admit, None), value, at)
-                    .map_err(|error| program.refusal(Some(encoded.node()), at, error))?
-            }
+            Op::Encoded(encoded) => encoded
+                .delimited(&mut self.run_with(None), value, at)
+                .map_err(|error| program.refusal(Some(encoded.node()), at, error))?,
             Op::Null { node: _, skip: _ } => {}
             // reason: the caller appends only a root whose type maps as an outer enum.
             Op::Skip(_)
@@ -1783,32 +1717,18 @@ impl<'program, 'input> Decoder<'program, 'input> {
     }
 
     /// The batch's arrays, each column extended with nulls to the batch's rows.
-    pub fn finish(self, admit: &mut Charge) -> Result<ArrayRef, DecodeError> {
+    pub fn finish(self) -> Result<ArrayRef, DecodeError> {
         let program = self.program;
         let mut columns = self.columns;
-        build(program, &mut columns, NodeId::new(0), self.rows, admit, decode::ARROW)
-    }
-
-    /// Admits and counts `count` more rows. The first row past the batch's capacity
-    /// charges every row so far, as the builders then outgrow their first allocation.
-    fn grow_rows(&mut self, count: usize, admit: &mut Charge) -> Result<(), DecodeError> {
-        let rows = self.rows + count;
-        if rows > self.capacity {
-            let grown = if self.rows > self.capacity { count } else { rows };
-            admission::grow(admit, self.program.growth, grown)?;
-        }
-        self.rows = rows;
-        Ok(())
+        build(program, &mut columns, NodeId::new(0), self.rows, decode::ARROW)
     }
 
     fn run_with<'run>(
         &'run mut self,
-        admit: &'run mut Charge,
         errors: Option<(u32, &'run mut dyn ErrorResolver)>,
     ) -> Run<'run, 'program, 'input> {
         Run {
             program: self.program,
-            admit,
             capacity: self.capacity,
             columns: &mut self.columns,
             depths: &mut self.depths,
@@ -1831,14 +1751,13 @@ fn build(
     columns: &mut [Option<Values>],
     node: NodeId,
     rows: usize,
-    admit: &mut Charge,
     depth: Depth,
 ) -> Result<ArrayRef, DecodeError> {
     let below = depth.descend().expect("a schema's column nests within the walk budget");
     let node_entry = node.resolve(&program.nodes);
     let data = node_entry.field.data_type();
     let Some(mut values) = entry_mut(columns, node.get()).take() else {
-        return decode::null_column(data, rows, admit);
+        return Ok(arrow::array::new_null_array(data, rows));
     };
     values.pad(rows);
     Ok(match values {
@@ -1869,7 +1788,7 @@ fn build(
                 };
                 arrays.push(match like {
                     Some(like) => Arc::clone(like),
-                    None => build(program, columns, child, rows, admit, below)?,
+                    None => build(program, columns, child, rows, below)?,
                 });
             }
             Arc::new(
@@ -1881,7 +1800,7 @@ fn build(
             let DataType::List(item) = data else { unreachable!("list column") };
             // reason: a List column starts with its zero offset.
             let end = last_offset(&offsets);
-            let child = build(program, columns, first_child(node_entry), end, admit, below)?;
+            let child = build(program, columns, first_child(node_entry), end, below)?;
             Arc::new(
                 ListArray::try_new(
                     Arc::clone(item),
@@ -1904,7 +1823,6 @@ fn build(
                     rows,
                     usize::try_from(*width).expect("a width is not negative"),
                 )?,
-                admit,
                 below,
             )?;
             Arc::new(
@@ -2081,7 +1999,6 @@ impl<'runs> Keep for Chose<'runs> {
 
 pub(crate) struct Run<'run, 'program, 'input> {
     program: &'program Layout,
-    admit: &'run mut Charge,
     capacity: usize,
     columns: &'run mut [Option<Values>],
     depths: &'run mut [usize],
@@ -2143,16 +2060,10 @@ impl ScannedMember {
     }
 }
 
-fn report(
-    values: &mut Vec<ScannedMember>,
-    value: ScannedMember,
-    admit: &mut Charge,
-) -> Result<usize, DecodeError> {
+fn report(values: &mut Vec<ScannedMember>, value: ScannedMember) -> Result<usize, DecodeError> {
     let position = values.len();
-    if position == values.capacity() {
-        let additional = position.max(8);
-        admission::vector::<ScannedMember>(admit, additional)?;
-        reserve_slots(values, additional)?;
+    if values.try_reserve(1).is_err() {
+        return Err(DecodeError::Memory(MemoryError::Allocation));
     }
     values.push(value);
     Ok(position)
@@ -2161,14 +2072,6 @@ fn report(
 impl<'input> Run<'_, '_, 'input> {
     /// The column of `node`, created on first use and extended with nulls to row `at`.
     fn column(&mut self, node: NodeId, at: usize) -> Result<&mut Values, DecodeError> {
-        self.charged_column(node, at).map(|(column, _)| column)
-    }
-
-    fn charged_column(
-        &mut self,
-        node: NodeId,
-        at: usize,
-    ) -> Result<(&mut Values, &mut Charge), DecodeError> {
         let slot = entry_mut(self.columns, node.get());
         let values = if let Some(values) = slot {
             values
@@ -2179,12 +2082,10 @@ impl<'input> Run<'_, '_, 'input> {
                 Some(rows) => admission::multiply(rows, self.capacity)?,
                 None => 0,
             };
-            admission::builder_node(self.admit, data)?;
-            admission::reserve(self.admit, admission::multiply(rows, admission::width(data))?)?;
             slot.insert(Values::new(data, rows))
         };
         values.pad(at);
-        Ok((values, self.admit))
+        Ok(values)
     }
 
     fn module_error(
@@ -2204,7 +2105,7 @@ impl<'input> Run<'_, '_, 'input> {
             };
             *input = rest;
             let resolved = match self.errors.as_mut() {
-                Some((block, resolver)) => resolver.resolve(*block, *bytes, mode, self.admit),
+                Some((block, resolver)) => resolver.resolve(*block, *bytes, mode),
                 None => Err(DecodeError::MissingDeclaration {
                     path: String::from("sp_runtime::ModuleError"),
                 }),
@@ -2240,20 +2141,13 @@ impl<'input> Run<'_, '_, 'input> {
         Ok((offsets, nulls))
     }
 
-    fn text_column(
-        &mut self,
-        node: NodeId,
-        row: usize,
-    ) -> Result<(&mut StringBuilder, &mut Charge), DecodeError> {
-        let (Values::Text(values), charge) = self.charged_column(node, row)? else {
-            unreachable!("a label is text")
-        };
-        Ok((values, charge))
+    fn text_column(&mut self, node: NodeId, row: usize) -> Result<&mut StringBuilder, DecodeError> {
+        let Values::Text(values) = self.column(node, row)? else { unreachable!("a label is text") };
+        Ok(values)
     }
 
     fn write_text(&mut self, node: NodeId, row: usize, text: &str) -> Result<(), DecodeError> {
-        let (values, charge) = self.text_column(node, row)?;
-        bytes::append(values, text, charge)
+        bytes::append(self.text_column(node, row)?, text)
     }
 
     /// Writes `count` rows valid from `at`.
@@ -2330,7 +2224,7 @@ impl<'input> Run<'_, '_, 'input> {
             }
             Op::Option { some, scratch } => {
                 let mut lists = core::mem::take(scratch.slot(self.scratch));
-                room(self.admit, &mut lists.choices, inputs.len())?;
+                room(&mut lists.choices, inputs.len())?;
                 for (position, input) in inputs.iter_mut().enumerate() {
                     let choice = option_index(input).map_err(|error| {
                         program.refusal(some.resolve(&program.ops).destination(), position, error)
@@ -2348,14 +2242,14 @@ impl<'input> Run<'_, '_, 'input> {
             Op::Variant(variant) => {
                 let tags = span_slice(&program.arm_tags, variant.tags);
                 let mut lists = core::mem::take(variant.scratch.slot(self.scratch));
-                room(self.admit, &mut lists.choices, inputs.len())?;
+                room(&mut lists.choices, inputs.len())?;
                 let choices = &mut lists.choices;
                 match &variant.tag {
                     Some(Tag { node, names }) => {
-                        let (values, admit) = self.text_column(*node, at.row(0))?;
+                        let values = self.text_column(*node, at.row(0))?;
                         each(inputs, at, Every, values, |column, input| {
                             let position = index(input, tags)?;
-                            bytes::append(column, names.value(position), admit)?;
+                            bytes::append(column, names.value(position))?;
                             choices.push(position);
                             Ok(())
                         })
@@ -2400,9 +2294,9 @@ impl<'input> Run<'_, '_, 'input> {
             return decode(self, first, inputs, at);
         }
         // The inputs in arm order, each arm's in row order: counted, then placed.
-        group_by_arm(self.admit, &mut lists.ends, &mut lists.order, arms.iter().copied())?;
-        room(self.admit, &mut lists.rows, arms.len())?;
-        room(self.admit, &mut lists.cursors, arms.len())?;
+        group_by_arm(&mut lists.ends, &mut lists.order, arms.iter().copied())?;
+        room(&mut lists.rows, arms.len())?;
+        room(&mut lists.cursors, arms.len())?;
         let mut start = 0;
         for &end in &lists.ends {
             let group = lists.order.get(start..end).expect("a group lies within the order");
@@ -2446,7 +2340,7 @@ impl<'input> Run<'_, '_, 'input> {
         }
         // Where each run of inputs that chose one arm starts, and the inputs' end after the last.
         let starts = &mut lists.rows;
-        room(self.admit, starts, choices.len() + 1)?;
+        room(starts, choices.len() + 1)?;
         starts.push(0);
         // reason: the second side is the first without its head, so each pair is two neighbours.
         let changes = choices.iter().zip(choices.iter().skip(1)).enumerate();
@@ -2459,7 +2353,6 @@ impl<'input> Run<'_, '_, 'input> {
         let runs = starts.len() - 1;
         let heads = starts.get(..runs).expect("the runs are the starts before the end");
         group_by_arm(
-            self.admit,
             &mut lists.ends,
             &mut lists.order,
             heads.iter().map(|&start| arm_of(choices, start)),
@@ -2635,10 +2528,10 @@ impl<'input> Run<'_, '_, 'input> {
         at: At<'_>,
         depth: Depth,
     ) -> Result<(), DecodeError> {
-        let &Sequence { node, item, length, cut, growth, scratch, fixed: _ } = list;
+        let &Sequence { node, item, length, cut, scratch, fixed: _ } = list;
         let fixed = list.fixed.as_deref();
         let mut lists = core::mem::take(scratch.slot(self.scratch));
-        room(self.admit, &mut lists.choices, inputs.len())?;
+        room(&mut lists.choices, inputs.len())?;
         let mut items: usize = 0;
         for (position, input) in inputs.iter_mut().enumerate() {
             let count = match length {
@@ -2657,24 +2550,18 @@ impl<'input> Run<'_, '_, 'input> {
             lists.choices.push(count);
         }
         let program = self.program;
-        admission::reserve(self.admit, items)
-            .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
         // A sequence's items follow the column's items so far, as do an empty array's none; an
         // array's sit at its row's multiple, listed where the rows are.
         lists.rows.clear();
         let first = match length {
-            Some(0) | None => {
-                admission::grow(self.admit, growth, items)
-                    .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
-                self.offsets(node, at, &lists.choices)?
-            }
+            Some(0) | None => self.offsets(node, at, &lists.choices)?,
             Some(length @ 1..) => {
                 self.valid(node, at, inputs.len())?;
                 let length = to_usize(length);
                 match at {
                     At::From(first) => first * length,
                     At::Each(rows) => {
-                        room(self.admit, &mut lists.rows, items)
+                        room(&mut lists.rows, items)
                             .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
                         for &row in rows {
                             lists.rows.extend(row * length..(row + 1) * length);
@@ -2706,10 +2593,6 @@ impl<'input> Run<'_, '_, 'input> {
             return Ok(());
         }
         lists.cursors.clear();
-        if lists.cursors.capacity() < items {
-            admission::vector::<&'input [u8]>(self.admit, items)
-                .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
-        }
         let list_at = if lists.rows.is_empty() { At::From(first) } else { At::Each(&lists.rows) };
         match size {
             Some(size) if whole => {
@@ -2830,7 +2713,7 @@ impl<'input> Run<'_, '_, 'input> {
         keep: K,
     ) -> Result<(), DecodeError> {
         let program = self.program;
-        let (values, admit) = self.charged_column(node, at.row(0))?;
+        let values = self.column(node, at.row(0))?;
         match (leaf, values) {
             (Leaf::Bool, Values::Boolean(values)) => {
                 each(inputs, at, keep, values, |column, input| {
@@ -2990,13 +2873,13 @@ impl<'input> Run<'_, '_, 'input> {
             }
             (Leaf::Str, Values::Text(values)) => each(inputs, at, keep, values, |column, input| {
                 let text = core::str::from_utf8(bytes::read(input)?)?;
-                bytes::append(column, text, admit)
+                bytes::append(column, text)
             }),
             (Leaf::Char, Values::Text(values)) => {
                 each(inputs, at, keep, values, |column, input| {
                     let code = u32::decode(input)?;
                     let value = char::from_u32(code).ok_or(DecodeError::InvalidChar { code })?;
-                    bytes::append(column, value.encode_utf8(&mut [0; char::MAX.len_utf8()]), admit)
+                    bytes::append(column, value.encode_utf8(&mut [0; char::MAX.len_utf8()]))
                 })
             }
             (Leaf::Account(format), Values::Text(values)) => {
@@ -3004,11 +2887,7 @@ impl<'input> Run<'_, '_, 'input> {
                     let raw = take(input, crate::ss58::ACCOUNT_BYTES)?;
                     let account = <&[u8; crate::ss58::ACCOUNT_BYTES]>::try_from(raw)
                         .expect("an account leaf reads 32 bytes");
-                    bytes::append(
-                        column,
-                        format.encode(account, &mut [0; crate::ss58::MAX_TEXT]),
-                        admit,
-                    )
+                    bytes::append(column, format.encode(account, &mut [0; crate::ss58::MAX_TEXT]))
                 })
             }
             (Leaf::Bytes(length), Values::Binary(values)) => {
@@ -3017,7 +2896,7 @@ impl<'input> Run<'_, '_, 'input> {
                         Some(size) => take(input, to_usize(size))?,
                         None => bytes::read(input)?,
                     };
-                    bytes::append(column, value, admit)
+                    bytes::append(column, value)
                 })
             }
             (Leaf::Wide, Values::Fixed(values)) => {
@@ -3057,7 +2936,6 @@ impl<'input> Run<'_, '_, 'input> {
         let child = first_child(node.resolve(&self.program.nodes));
         let start = last_offset(self.list_column(node, at)?.0);
         extent(start, to_u64(bits.len()))?;
-        admission::rows(self.admit, &DataType::Boolean, bits.len())?;
         let count = bits.len();
         let Values::Boolean(values) = self.column(child, start)? else {
             unreachable!("bit column")
@@ -3111,7 +2989,7 @@ impl<'input> Run<'_, '_, 'input> {
     }
 
     /// Runs a layout with its innermost continuation in a local, and outer continuations in
-    /// the decoder's admitted workspace. Passing and scanning use the native stack instead.
+    /// the decoder's workspace. Passing and scanning use the native stack instead.
     #[expect(
         clippy::too_many_lines,
         reason = "one match over every walk, run as a loop on an explicit stack"
@@ -3195,7 +3073,6 @@ impl<'input> Run<'_, '_, 'input> {
                         } else {
                             item_count(small(Width::U64, input)?)?
                         };
-                        admission::reserve(self.admit, count)?;
                         if !CUT || matches!(item, Branch::Bytes { size: _, exact: _ }) {
                             self.items(*item, count, input, nesting)?;
                             None
@@ -3310,7 +3187,6 @@ impl<'input> Run<'_, '_, 'input> {
         let position = report(
             found.reports,
             ScannedMember { ty, descendants: 0, range: start..start, compact },
-            self.admit,
         )?;
         self.skip(inner, input, depth)?;
         // reason: a scan retains its reports throughout the value's walk.
@@ -3412,7 +3288,6 @@ impl<'input> Run<'_, '_, 'input> {
                     let _ = report(
                         found.reports,
                         ScannedMember { ty, descendants: 0, range: start..end, compact: encoding },
-                        self.admit,
                     )?;
                     *input = rest;
                 }
@@ -3488,13 +3363,9 @@ mod tests {
                 Ok(None)
             }
         };
-        let program = Program::reporting(
-            &(&root_wire).into(),
-            &selection,
-            Report::Members(&mut select),
-            &mut Charge::default(),
-        )
-        .unwrap();
+        let program =
+            Program::reporting(&(&root_wire).into(), &selection, Report::Members(&mut select))
+                .unwrap();
         (program, 0, 1)
     }
 
@@ -3521,17 +3392,17 @@ mod tests {
             Program::declared(&source, &Selection::new(Arc::clone(&field)), &mut charge).unwrap();
         let inputs: [&[u8]; 2] = [&[1, 0, 7], &[0]];
         for delimited in [false, true] {
-            let mut rows = program.decoder(2, &mut charge).unwrap();
+            let mut rows = program.decoder(2);
             for input in inputs {
                 rows = if delimited {
-                    rows.append_outer(input, &mut charge).unwrap()
+                    rows.append_outer(input).unwrap()
                 } else {
-                    let (next, rest) = rows.append(input, &mut charge).unwrap();
+                    let (next, rest) = rows.append(input).unwrap();
                     assert_eq!(rest, b"", "delimited {delimited}, input {input:?}");
                     next
                 };
             }
-            let column = rows.finish(&mut charge).unwrap();
+            let column = rows.finish().unwrap();
             let labels = column.as_struct();
             assert_eq!(
                 labels.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
@@ -3542,11 +3413,11 @@ mod tests {
                 [Some("Deep"), None]
             );
             for input in [&[9][..], &[1], &[1, 9]] {
-                let rows = program.decoder(1, &mut charge).unwrap();
+                let rows = program.decoder(1);
                 let error = if delimited {
-                    rows.append_outer(input, &mut charge).unwrap_err()
+                    rows.append_outer(input).unwrap_err()
                 } else {
-                    rows.append(input, &mut charge).unwrap_err()
+                    rows.append(input).unwrap_err()
                 };
                 let DecodeError::Column { field: target, position: 0, source } = error else {
                     panic!("{error:?}");
@@ -3563,17 +3434,17 @@ mod tests {
         let selection = Selection::new(Arc::new(Field::new("deep", DataType::UInt8, true)));
         let payload =
             Program::declared(&(&deep.fields[0].1).into(), &selection, &mut charge).unwrap();
-        let mut rows = payload.decoder(2, &mut charge).unwrap();
+        let mut rows = payload.decoder(2);
         for input in inputs {
             if let Some(rest) = input.strip_prefix(&[1, 0]) {
-                let (next, tail) = rows.append(rest, &mut charge).unwrap();
+                let (next, tail) = rows.append(rest).unwrap();
                 assert_eq!(tail, b"");
                 rows = next;
             } else {
-                rows.append_null(&mut charge).unwrap();
+                rows.append_null();
             }
         }
-        let column = rows.finish(&mut charge).unwrap();
+        let column = rows.finish().unwrap();
         assert_eq!(column.as_primitive::<UInt8Type>().iter().collect::<Vec<_>>(), [Some(7), None]);
     }
 
@@ -3598,9 +3469,9 @@ mod tests {
         let program =
             Program::declared(&source, &Selection::new(Arc::clone(&field)), &mut charge).unwrap();
         for input in [&[2][..], &[2, 9]] {
-            let rows = program.decoder(2, &mut charge).unwrap();
-            let rows = rows.append_outer(&[2, 0], &mut charge).unwrap();
-            let error = rows.append_outer(input, &mut charge).unwrap_err();
+            let rows = program.decoder(2);
+            let rows = rows.append_outer(&[2, 0]).unwrap();
+            let error = rows.append_outer(input).unwrap_err();
             let DecodeError::Column { field: target, position: 1, source } = error else {
                 panic!("{error:?}");
             };
@@ -3628,8 +3499,7 @@ mod tests {
         );
         let source =
             Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(&outer), None] };
-        let mut charge = Charge::default();
-        let program = Program::skip_declared(&source, &mut charge).unwrap();
+        let program = Program::skip_declared(&source).unwrap();
         let Walk::Nested { inner: Skip::Walk(root), recursive: _ } = program.layout.walks[0] else {
             panic!("linked outer root is nested");
         };
@@ -3639,10 +3509,10 @@ mod tests {
         ));
         let encoded = vec![[1_u16, 2, 3, 4], [5, 6, 7, 8]].encode();
         let (mut input, mut short) = (encoded.as_slice(), &encoded[..encoded.len() - 1]);
-        program.pass(&mut input, &mut charge).unwrap();
+        program.pass(&mut input).unwrap();
         assert_eq!(input, b"");
         assert!(matches!(
-            program.pass(&mut short, &mut charge),
+            program.pass(&mut short),
             Err(DecodeError::Column { field: _, position: _, source: _ })
         ));
     }
@@ -3664,7 +3534,7 @@ mod tests {
         let mut input = bytes.as_slice();
         let mut calls = 0;
         let _ = program
-            .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, record, reports| {
+            .scan_members::<(), _>(&mut input, 1, |_, record, reports| {
                 assert_eq!(record, encoded);
                 assert!(
                     reports
@@ -3694,9 +3564,7 @@ mod tests {
         let encoded = [0, 2, 0];
         let mut input = encoded.as_slice();
         let error = program
-            .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
-                panic!("invalid boolean was reported")
-            })
+            .scan_members::<(), _>(&mut input, 1, |_, _, _| panic!("invalid boolean was reported"))
             .unwrap_err();
         let cause = match &error {
             DecodeError::Column { source, field: _, position: _ } => source.as_ref(),
@@ -3712,9 +3580,7 @@ mod tests {
         for end in 0..encoded.len() {
             let mut input = &encoded[..end];
             let error = program
-                .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
-                    panic!("short array was reported")
-                })
+                .scan_members::<(), _>(&mut input, 1, |_, _, _| panic!("short array was reported"))
                 .unwrap_err();
             let expected = u16::decode(&mut &encoded[end - end % 2..end]).unwrap_err();
             let cause = match &error {

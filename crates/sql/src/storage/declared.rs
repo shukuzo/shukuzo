@@ -4,7 +4,6 @@ use std::sync::Arc;
 use datafusion::common::{DataFusionError, Result, TableReference};
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::walk::Stored;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::declaration::{Tree, Wire};
 use shukuzo_store::code;
@@ -107,10 +106,8 @@ impl Rows<code::declared::Row> {
     pub(crate) fn missing(
         client: &Client,
         blocks: &RangeInclusive<u32>,
-        charge: &mut Charge,
     ) -> Result<Option<RangeInclusive<u32>>> {
-        let mut scratch = charge.split(0);
-        let sources = Self::changes(client, Kind::Sources, "", "", blocks, &mut scratch)?;
+        let sources = Self::changes(client, Kind::Sources, "", "", blocks)?;
         let mut end = *blocks.end();
         for (_, span, row) in sources.typed(blocks).rev() {
             if !matches!(row.definition(), Ok(Some(_))) {
@@ -130,13 +127,11 @@ impl Rows<code::declared::Row> {
         pallet: &str,
         member: &str,
         blocks: &RangeInclusive<u32>,
-        charge: &mut Charge,
     ) -> Result<Self> {
         let changes = client
             .timeline(kind, String::from(pallet), String::from(member), blocks.clone())
             .map_err(error::remote("declarations"))?;
-        let mut rows = Vec::new();
-        charge.reserve(&mut rows, changes.len()).map_err(error::external("declarations"))?;
+        let mut rows = Vec::with_capacity(changes.len());
         for change in changes {
             rows.push((Rows::first_block(change.state()), change));
         }
@@ -226,15 +221,13 @@ impl Declared {
         &self,
         name: &TableReference,
         block: u32,
-        charge: &mut Charge,
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
         let Some(own) = self.at(name, block)? else {
             let Some(pallet) = name.schema() else {
                 return Err(error::declared::absent(name, block, None, core::iter::empty()));
             };
             let through = 0..=self.session_head;
-            let held =
-                Rows::changes(&self.client, Kind::Storage, pallet, name.table(), &through, charge)?;
+            let held = Rows::changes(&self.client, Kind::Storage, pallet, name.table(), &through)?;
             let spans = held
                 .typed(&through)
                 .filter(|(_, _, row)| matches!(row.definition(), Ok(Some(_))))
@@ -267,7 +260,6 @@ impl Declared {
         &self,
         name: &TableReference,
         blocks: &RangeInclusive<u32>,
-        charge: &mut Charge,
     ) -> Result<Vec<Run>> {
         let mut runs = Vec::new();
         for (index, span, row) in self.rows.typed(blocks) {
@@ -288,7 +280,7 @@ impl Declared {
                 let removed = Some(Arc::from(format!("{name}")));
                 runs.push(Run {
                     span: span.clone(),
-                    declared: self.owner(name, index, prefix, charge)?,
+                    declared: self.owner(name, index, prefix)?,
                     removed,
                 });
             }
@@ -316,7 +308,6 @@ impl Declared {
         name: &TableReference,
         index: usize,
         prefix: &Entry,
-        charge: &mut Charge,
     ) -> Result<Arc<Declaration>> {
         let context = "cannot establish the last owner of a retained storage prefix";
         for (position, (first, row)) in self.rows.0.iter().enumerate().take(index).rev() {
@@ -334,7 +325,7 @@ impl Declared {
             };
             let through = *self.rows.interval(index).start() - 1;
             let last = *self.rows.interval(position).end();
-            let missing = Rows::missing(&self.client, &(last..=through), charge)?;
+            let missing = Rows::missing(&self.client, &(last..=through))?;
             if let Some(gap) = missing {
                 let (blocks, runtime) =
                     self.client.selection(*gap.end()).map_err(error::remote("declarations"))?;
@@ -364,10 +355,9 @@ pub(crate) fn load_outers(
     trees: &[&Tree],
     definitions: &[Tree],
     operation: &'static str,
-    charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
     let needed = References::required(trees, definitions);
-    client.outers_at(state, needed, charge).map_err(error::remote(operation))
+    client.outers_at(state, needed).map_err(error::remote(operation))
 }
 
 pub(crate) fn selection(

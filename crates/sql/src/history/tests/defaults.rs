@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, ArrayRef, AsArray as _};
+use arrow::array::{Array as _, AsArray as _};
 use arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::ColumnarValue;
@@ -621,35 +621,6 @@ async fn entry_arguments_must_fit_the_declared_key() {
 }
 
 #[tokio::test]
-async fn digest_columns_use_the_pool_before_conversion() {
-    let (_directory, store) = maps();
-    let session = tests::session(&store).await;
-    let digest = format!("0x{}", hex::encode([0_u8; 32]));
-    let input = ColumnarValue::Array(Arc::new(arrow::array::StringArray::from_iter_values(
-        core::iter::repeat_n(digest.as_str(), 8192),
-    )));
-    let name = datafusion::common::TableReference::partial("Visible", "Hash");
-    let history =
-        crate::storage::Declared::load(tests::statement(&session).client, &name, 4095).unwrap();
-    let (_, own) = history.point(&name, 4095, &mut Default::default()).unwrap();
-    let pool = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 10).unwrap());
-    let mut charge = pool.charge(0).unwrap();
-    let result = crate::storage::KeyPart::bind(
-        &own,
-        0,
-        own.hashers()[0],
-        &input,
-        crate::storage::KeyUse::Argument,
-        &mut charge,
-    );
-    assert!(
-        result.is_err(),
-        "8192 digests fit without admission, {} bytes reserved",
-        charge.bytes()
-    );
-}
-
-#[tokio::test]
 async fn unsigned_keys_reject_values_outside_the_wire_range() {
     let (_directory, store) = default_map(scale_info::meta_type::<u128>());
     let session = tests::session(&store).await;
@@ -677,49 +648,4 @@ async fn a_struct_key_names_the_declared_type_on_failure() {
             && text.contains("UInt32"),
         "{text}"
     );
-}
-
-#[tokio::test]
-async fn binary_keys_reserve_offsets_and_copied_values() {
-    let (_directory, store) = default_map(scale_info::meta_type::<Vec<u8>>());
-    let name = datafusion::common::TableReference::partial("Visible", "DefaultMap");
-    let history = crate::storage::Declared::load(
-        crate::boundary::tests::connect(store.read_view(), store.authority_set().head().unwrap())
-            .unwrap(),
-        &name,
-        0,
-    )
-    .unwrap();
-    let (_, own) = history.point(&name, 0, &mut Default::default()).unwrap();
-    let input =
-        arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n([1_u8; 32], 8192))
-            .unwrap();
-    let bind = |array: ArrayRef, limit| {
-        let pool = Arc::new(shukuzo_core::memory::Budget::try_new(limit).unwrap());
-        let mut charge = pool.charge(0).unwrap();
-        let result = crate::storage::KeyPart::bind(
-            &own,
-            0,
-            own.hashers()[0],
-            &ColumnarValue::Array(array),
-            crate::storage::KeyUse::Argument,
-            &mut charge,
-        );
-        (result.is_ok(), charge.bytes())
-    };
-    let full: ArrayRef = Arc::new(input);
-    let (fits, held) = bind(Arc::clone(&full), 256 << 10);
-    assert!(!fits, "8192 fixed keys fit with {held} bytes reserved");
-    let offsets = 8193 * size_of::<i32>() + 1024;
-    assert_eq!(bind(full, 512 << 10), (true, offsets + 8192 * 32));
-    let some = arrow::array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-        (0..8192).map(|row| (row % 2 == 0).then_some([1_u8; 32])),
-        32,
-    )
-    .unwrap();
-    assert_eq!(bind(Arc::new(some), 512 << 10), (true, offsets + 4096 * 32));
-    let short =
-        arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n([1_u8; 12], 8192))
-            .unwrap();
-    assert_eq!(bind(Arc::new(short), 256 << 10), (true, offsets + 8192 * 12));
 }

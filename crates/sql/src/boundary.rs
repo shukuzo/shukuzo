@@ -310,15 +310,6 @@ fn read_answer<T: Decode>(wire: &mut Wire) -> Result<T, Failure> {
     Ok(frame::decode_reply(&reply)?)
 }
 
-fn charged_reply<T: Decode>(bytes: &[u8], charge: &mut Charge) -> Result<T, Failure> {
-    scale::decode_all_with_depth(
-        bytes,
-        3 * u32::from(scale::MAX_DEPTH) + 8,
-        |count| charge.grow(count).map_err(Failure::from),
-        |_error| Failure::Malformed,
-    )
-}
-
 fn read_payload(wire: &mut Wire, reply: &mut Vec<u8>) -> Result<(), Failure> {
     match wire.read_into(reply, &mut |_| Ok::<_, FrameError>(()))? {
         ReplyKind::Reply => Ok(()),
@@ -414,18 +405,6 @@ fn send_open_reply<S>(
             Ok(())
         }
         Err(_) => send_reply(frames, result),
-    }
-}
-
-/// The one buffer a scan reads its replies into, charged for as long as the scan keeps it.
-pub(crate) struct ReplyBuffer {
-    bytes: Vec<u8>,
-    charge: Charge,
-}
-
-impl ReplyBuffer {
-    pub(crate) const fn new(charge: Charge) -> Self {
-        Self { bytes: Vec::new(), charge }
     }
 }
 
@@ -529,13 +508,12 @@ impl Client {
         entry: &Entry,
         pairs: Vec<(Option<Bytes>, u32)>,
         provenance: Provenance,
-        reply: &'reply mut ReplyBuffer,
+        reply: &'reply mut Vec<u8>,
     ) -> Result<(Vec<Option<RowRef<'reply>>>, Reads), Failure> {
         let request = Pairs { entry: entry.clone(), pairs, whole: true, provenance };
         let request = WorkerFrame::Request(Request::Pairs(request)).encode();
-        exchange(&mut self.wire.lock(), &request, &mut reply.bytes)?;
-        reply.charge.resize(reply.bytes.capacity())?;
-        borrowed_rows(&reply.bytes).map_err(|_error| Failure::Malformed)
+        exchange(&mut self.wire.lock(), &request, reply)?;
+        borrowed_rows(reply).map_err(|_error| Failure::Malformed)
     }
 
     fn new(open: Open, wire: Wire) -> Self {
@@ -1066,23 +1044,18 @@ type Answer<T> = Result<<T as Reply>::Value, Failure>;
 
 /// Each row declares a request, its client method and reply.
 macro_rules! requests {
-    (@method $variant:ident $name:ident ($($arg:ident: $ty:ty),* $(; $charge:ident)?) -> $reply:ty) => {
+    (@method $variant:ident $name:ident ($($arg:ident: $ty:ty),*) -> $reply:ty) => {
         #[doc = concat!("Reads `", stringify!($name), "` from this statement's publication.")]
-        pub fn $name(&self, $($arg: $ty),* $(, $charge: &mut Charge)?) -> Result<$reply, Failure> {
+        pub fn $name(&self, $($arg: $ty),*) -> Result<$reply, Failure> {
             let args = $variant { $($arg),* };
-            requests!(@call $variant self, args $(, $charge)?)
+            requests!(@call $variant self, args)
         }
     };
     (@call StateOpen $client:ident, $args:ident) => { open_state_client($client, $args) };
-    (@call $other:ident $client:ident, $args:ident, $charge:ident) => {{
-        let mut reply = Vec::new();
-        exchange(&mut $client.wire.lock(), &WorkerFrame::Request(Request::$other($args)).encode(), &mut reply)?;
-        charged_reply(&reply, $charge)
-    }};
     (@call $other:ident $client:ident, $args:ident) => { call_client($client, Request::$other($args)) };
     (@reply StateOpen $frames:ident, $reply:ident) => { send_open_reply($frames, &$reply) };
     (@reply $other:ident $frames:ident, $reply:ident) => { send_reply($frames, &$reply) };
-    ($($variant:ident $([$($derive:ident),*])? $name:ident ($($arg:ident: $ty:ty),* $(; $charge:ident)?) -> $reply:ty;)*) => {
+    ($($variant:ident $([$($derive:ident),*])? $name:ident ($($arg:ident: $ty:ty),*) -> $reply:ty;)*) => {
         $(#[derive($($($derive,)*)? Decode, Encode)] pub(crate) struct $variant { $($arg: $ty),* }
         impl Reply for $variant { type Value = $reply; })*
         #[expect(
@@ -1106,7 +1079,7 @@ macro_rules! requests {
         }
         use requests::{Request, WorkerFrame};
         impl Client {
-            $(requests!(@method $variant $name ($($arg: $ty),* $(; $charge)?) -> $reply);)*
+            $(requests!(@method $variant $name ($($arg: $ty),*) -> $reply);)*
         }
         impl Request {
             fn dispatch<S: Send + Sync + 'static>(
@@ -1141,11 +1114,11 @@ requests! {
     PostState [Clone, Copy] post_state_runtime(block: u32) -> Option<declared::Run>;
     Selection [Clone, Copy] selection(block: u32) -> (Blocks, declared::Runtime);
     Storage storage_at(name: declared::StorageName, block: u32) -> declared::Resolved;
-    Outers [Clone, Copy] outers_at(state: u32, needed: declared::References; charge) -> (Blocks, [Option<Stored>; 2]);
+    Outers [Clone, Copy] outers_at(state: u32, needed: declared::References) -> (Blocks, [Option<Stored>; 2]);
     Errors [Clone, Copy] errors_at(state: u32) -> declared::ErrorsAt;
     StartDefinitions [Clone, Copy] definitions(kind: Kind, through: u32) -> Handle;
     NextDefinitions [Clone, Copy] next_definitions(id: Handle, limit: NonZeroU32) -> Vec<NameRun>;
-    Layouts layouts(id: Handle, values: Vec<LayoutRequest>; charge) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
+    Layouts layouts(id: Handle, values: Vec<LayoutRequest>) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
     Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
@@ -1158,7 +1131,7 @@ requests! {
     Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Vec<Version>, Progress);
     Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
     BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Vec<Vec<u8>>, (u64, u64, u64));
-    Extrinsics extrinsics(id: Handle, posted: Vec<(u32, u32)>; charge) -> (Vec<Option<u32>>, Vec<u8>, u64);
+    Extrinsics extrinsics(id: Handle, posted: Vec<(u32, u32)>) -> (Vec<Option<u32>>, Vec<u8>, u64);
     Indexed indexed_from(entry: Entry, occurrence: Occurrence, first: u32) -> Option<u32>;
     IndexSpan index_span(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
     Extent kept_extent(entry: Entry, blocks: Blocks, direction: Direction) -> (Blocks, Option<Failure>);

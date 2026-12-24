@@ -2,7 +2,6 @@
 //! slice's first block, typed by Finney's metadata.
 
 use parity_scale_codec::{Compact, Decode as _, Encode};
-use shukuzo_core::memory::Charge;
 
 use crate::support::extrinsic::Body;
 use crate::{columns, finney, payload_cases};
@@ -23,7 +22,7 @@ pub(crate) fn run() {
         .unwrap();
     for count in payload_cases::BATCHES {
         let inputs = vec![Some(extrinsic.as_slice()); count];
-        let decode = || body.decode(&inputs, &mut Charge::default()).unwrap();
+        let decode = || body.decode(&inputs).unwrap();
         assert_eq!(body.encode(&decode(), count - 1).unwrap(), extrinsic);
         shukuzo_test_utils::bench::bench(
             &format!("decode {count} signed extrinsics"),

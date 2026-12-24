@@ -150,8 +150,7 @@ fn direct(
     let columns = ["key_0", "key_1", "value"].map(|name| native.index_of(name).unwrap());
     let schema = fields(storage);
     let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
-    let mut batch_admit = decoding.split(0);
-    let combined = storage.decode_versions(&versions, &columns, &mut batch_admit);
+    let combined = storage.decode_versions(&versions, &columns);
     decoding.grow(combined.get_array_memory_size() * 4 + combined.num_rows() * 8 + 1024).unwrap();
     let left = combined.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
     let right = combined.column(1).as_any().downcast_ref::<UInt32Array>().unwrap();

@@ -14,7 +14,6 @@ use frame_decode::storage::StorageHasher;
 use parity_scale_codec::Encode;
 use scale_info::TypeInfo;
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::AlignmentError;
 use shukuzo_core::storage;
 
@@ -62,14 +61,7 @@ fn payloads<T: Encode + TypeInfo + 'static>(
         .collect();
     let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
     let mut inputs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
-    let mut charge = Charge::default();
-    let decoded = program
-        .decoder(inputs.len(), &mut charge)
-        .unwrap()
-        .extend(&mut inputs, &mut charge)
-        .unwrap()
-        .finish(&mut charge)
-        .unwrap();
+    let decoded = program.decoder(inputs.len()).extend(&mut inputs).unwrap().finish().unwrap();
     assert!(inputs.iter().all(|input| input.is_empty()));
     assert_eq!(decoded.as_ref(), column(&values, &declared.field).as_ref());
     for (index, bytes) in encoded.iter().enumerate() {
@@ -98,14 +90,7 @@ fn compare<T: Encode + TypeInfo + 'static>(values: Vec<T>) {
     let encoded = values.iter().map(Encode::encode).collect::<Vec<_>>();
     let mut inputs = encoded.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let program = declared.program();
-    let mut charge = Charge::default();
-    let column = program
-        .decoder(inputs.len(), &mut charge)
-        .unwrap()
-        .extend(&mut inputs, &mut charge)
-        .unwrap()
-        .finish(&mut charge)
-        .unwrap();
+    let column = program.decoder(inputs.len()).extend(&mut inputs).unwrap().finish().unwrap();
     assert!(inputs.iter().all(|input| input.is_empty()));
     for start in 0..=encoded.len() {
         for count in 0..=encoded.len() - start {
@@ -200,14 +185,7 @@ fn encoding_fixed_columns_checks_nulls_in_the_selected_rows() {
     ];
     let program = declared.program();
     let mut inputs = encoded.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let mut charge = Charge::default();
-    let column = program
-        .decoder(3, &mut charge)
-        .unwrap()
-        .extend(&mut inputs, &mut charge)
-        .unwrap()
-        .finish(&mut charge)
-        .unwrap();
+    let column = program.decoder(3).extend(&mut inputs).unwrap().finish().unwrap();
     let list = column.as_any().downcast_ref::<ListArray>().unwrap();
     let entries = list.values().as_any().downcast_ref::<StructArray>().unwrap();
     let DataType::List(field) = list.data_type() else { panic!("a list of pairs") };

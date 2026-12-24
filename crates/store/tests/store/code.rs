@@ -897,7 +897,6 @@ fn compile_body(
         outer,
         selected,
         shukuzo_core::ss58::Format::bind(42),
-        charge,
     )
     .unwrap())
 }
@@ -926,7 +925,6 @@ fn decode_declared_storage(
         &programs,
         &storage.root.hashers().collect::<Vec<_>>(),
         &(0..batch.num_rows()).map(|row| suffixes.value(row)).collect::<Vec<_>>(),
-        charge,
     )?;
     let (mut fields, mut columns): (Vec<_>, Vec<_>) =
         keys.columns().map(|(field, array)| (field, Arc::clone(array))).unzip();
@@ -934,19 +932,19 @@ fn decode_declared_storage(
     columns.extend_from_slice(&batch.columns()[1..3]);
     let program = compile("value", &storage.root.value, charge)?;
     let raw_values = batch.column(3).as_binary::<i32>();
-    let mut decoder = program.decoder(batch.num_rows(), charge)?;
+    let mut decoder = program.decoder(batch.num_rows());
     for value in raw_values {
         if let Some(value) = value {
-            let (next, rest) = decoder.append(value, charge)?;
+            let (next, rest) = decoder.append(value)?;
             if !rest.is_empty() {
                 return Err(StoreError::UnexpectedBytes);
             }
             decoder = next;
         } else {
-            decoder.append_null(charge)?;
+            decoder.append_null();
         }
     }
-    let decoded = decoder.finish(charge)?;
+    let decoded = decoder.finish()?;
     fields.push(Arc::new(Field::new("value", decoded.data_type().clone(), true)));
     columns.push(decoded);
 
@@ -978,11 +976,11 @@ fn typed_rows(
             if let Some((_, Held::Typed { declared: Some((definition, _)), .. })) = found.last() {
                 let body = compile_body(&view, code::state(block), definition, &mut charge)?;
                 let values: Vec<_> = batch.column(3).as_binary::<i32>().iter().collect();
-                let decoded = body.decode(&values, &mut charge)?;
+                let decoded = body.decode(&values)?;
                 let mut columns = batch.columns()[..3].to_vec();
                 columns.push(decoded);
                 output.push(RecordBatch::try_new(
-                    shukuzo_store::schema::extrinsics(body.field()),
+                    shukuzo_store::schema::extrinsics(&body.field()),
                     columns,
                 )?);
                 continue;

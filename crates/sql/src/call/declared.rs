@@ -8,7 +8,7 @@ use datafusion::logical_expr::ColumnarValue;
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::Binding;
-use shukuzo_core::memory::{Charge, MemoryError};
+use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Column, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::StoreError;
@@ -51,7 +51,7 @@ impl Signature {
         Self { blocks, method, definitions, view, arguments: Vec::new() }
     }
 
-    fn bind(&mut self, inputs: &[FieldRef], charge: &mut Charge) -> Result<()> {
+    fn bind(&mut self, inputs: &[FieldRef]) -> Result<()> {
         let parameters = core::mem::take(&mut self.method.inputs);
         self.arguments.reserve(parameters.len());
         for (name, tree) in parameters {
@@ -59,7 +59,7 @@ impl Signature {
                 .iter()
                 .position(|field| field.name() == &name)
                 .expect("aligned signatures have the same parameter names");
-            let domain = Shape::bound(&name, &tree, charge)
+            let domain = Shape::bound(&name, &tree, &mut Charge::default())
                 .and_then(Shape::column)
                 .map_err(declaration_error)?;
             self.arguments.push((position, domain));
@@ -91,7 +91,6 @@ impl Methods {
         at: u32,
     ) -> Result<Self> {
         let kind = method.declaration();
-        let mut workspace = Charge::default();
         let raw = storage::Rows::declarations(
             &client,
             kind,
@@ -131,7 +130,7 @@ impl Methods {
         for index in (0..signatures.len()).rev() {
             let suffix = signatures.get(index..).expect("the index names a signature");
             let target = (client.as_ref(), request);
-            match align_method(target, suffix, index, &mut workspace, &mut folds, &mut output) {
+            match align_method(target, suffix, index, &mut folds, &mut output) {
                 Ok(()) => {}
                 Err(error @ DataFusionError::Plan(_)) if suffix.len() > 1 => {
                     let failed = suffix.first().expect("two or more signatures");
@@ -144,15 +143,12 @@ impl Methods {
         }
         let mut inputs = Vec::with_capacity(folds.len());
         for input in folds {
-            let mut shape = input.finish(start, &mut workspace).map_err(declaration_error)?;
-            inputs.push(shape.argument().map_err(declaration_error)?.0);
+            let mut shape = input.finish(start).map_err(declaration_error)?;
+            inputs.push(shape.argument().map_err(declaration_error)?);
         }
-        let domain = output
-            .finish(start, &mut workspace)
-            .and_then(Shape::column)
-            .map_err(declaration_error)?;
+        let domain = output.finish(start).and_then(Shape::column).map_err(declaration_error)?;
         for run in signatures.iter_mut().skip(start) {
-            run.bind(&inputs, &mut workspace)?;
+            run.bind(&inputs)?;
         }
         let name = (method, Arc::clone(&request.name));
         let method = method.method(&request.entry);
@@ -163,7 +159,6 @@ impl Methods {
     pub(crate) fn programs(
         &self,
         outputs: &[Option<(u32, usize, Vec<u8>)>],
-        charge: &mut Charge,
     ) -> Result<Vec<(RangeInclusive<u32>, usize, Program)>> {
         let selection = self.domain.selection().with_ss58(self.format);
         let mut programs: Vec<(RangeInclusive<u32>, usize, Program)> = Vec::new();
@@ -180,15 +175,13 @@ impl Methods {
                 &[tree],
                 definitions,
                 "call declarations",
-                charge,
             )?;
             let binding =
                 Binding { tree, definitions, outer: loaded.each_ref().map(Option::as_ref) };
-            let program =
-                Program::declared(&binding, &selection, charge).map_err(declaration_error)?;
+            let program = Program::declared(&binding, &selection, &mut Charge::default())
+                .map_err(declaration_error)?;
             let span = (*run.blocks.start()).max(*outer_span.start())
                 ..=(*run.blocks.end()).min(*outer_span.end());
-            charge.reserve(&mut programs, 1).map_err(memory_error)?;
             programs.push((span, *index, program));
         }
         Ok(programs)
@@ -218,8 +211,8 @@ impl Methods {
         &self.inputs
     }
 
-    pub(crate) fn field(&self) -> FieldRef {
-        self.domain.field_with_owner().0
+    pub(crate) fn field(&self) -> &FieldRef {
+        self.domain.field()
     }
 
     pub(crate) fn input(
@@ -227,7 +220,6 @@ impl Methods {
         values: &[ColumnarValue],
         row: usize,
         block: u32,
-        charge: &mut Charge,
     ) -> Result<Option<(usize, Vec<u8>)>> {
         let index = self.index(block)?;
         // reason: the signature splits off the coordinates after exactly one value per input.
@@ -244,7 +236,7 @@ impl Methods {
         }
         let signature = self.signatures.get(index).expect("the block has a signature");
 
-        match encode(signature, values, row, self.format, charge) {
+        match encode(signature, values, row, self.format) {
             Ok(input) => Ok(Some((index, input))),
             Err(failure) => {
                 let spec = spec_at(&self.client, block)?;
@@ -317,7 +309,6 @@ fn align_method<'tree>(
     target: (&Client, &Descriptor),
     declarations: &'tree [Signature],
     index: usize,
-    charge: &mut Charge,
     inputs: &mut [Fold<'tree>],
     output: &mut Fold<'tree>,
 ) -> Result<()> {
@@ -330,9 +321,9 @@ fn align_method<'tree>(
             .iter()
             .find(|(name, _)| name == input.name())
             .expect("aligned signatures have the same parameter names");
-        align(target, declarations, index, input, tree, charge)?;
+        align(target, declarations, index, input, tree)?;
     }
-    align(target, declarations, index, output, &first.method.output, charge)
+    align(target, declarations, index, output, &first.method.output)
 }
 
 fn names(
@@ -374,12 +365,11 @@ fn align<'tree>(
     index: usize,
     column: &mut Fold<'tree>,
     tree: &'tree Tree,
-    charge: &mut Charge,
 ) -> Result<()> {
     let (client, request) = target;
     let old = signatures.first().expect("the method has a declaration");
     let Some(Disagreement { before, after, member, left, right }) =
-        column.push(index, tree, charge).map_err(declaration_error)?
+        column.push(index, tree).map_err(declaration_error)?
     else {
         return Ok(());
     };
@@ -402,13 +392,10 @@ fn encode(
     values: &[ColumnarValue],
     row: usize,
     format: Option<shukuzo_core::ss58::Format>,
-    charge: &mut Charge,
 ) -> Result<Vec<u8>> {
     let mut input = Vec::new();
-    let mut allocation = charge.split(0);
     for (position, domain) in &run.arguments {
         let input_value = values.get(*position).expect("the signature checks every argument");
-        let mut workspace = charge.split(0);
         let scalar;
         let value = match input_value {
             ColumnarValue::Scalar(value) => value,
@@ -417,8 +404,7 @@ fn encode(
                 &scalar
             }
         };
-        let bytes = encode_argument(domain, value, format, &mut workspace)?;
-        allocation.reserve(&mut input, bytes.len()).map_err(memory_error)?;
+        let bytes = encode_argument(domain, value, format)?;
         input.extend_from_slice(&bytes);
     }
     if let Some(id) = run.view {
@@ -428,16 +414,12 @@ fn encode(
             )));
         };
         let length = Compact(length);
-        let mut wrapped = Vec::new();
-        charge
-            .reserve(&mut wrapped, id.len() + length.encoded_size() + input.len())
-            .map_err(memory_error)?;
+        let mut wrapped = Vec::with_capacity(id.len() + length.encoded_size() + input.len());
         wrapped.extend_from_slice(&id);
         length.encode_to(&mut wrapped);
         wrapped.extend_from_slice(&input);
         Ok(wrapped)
     } else {
-        charge.absorb(allocation);
         Ok(input)
     }
 }
@@ -446,14 +428,13 @@ fn encode_argument(
     domain: &Column<()>,
     value: &ScalarValue,
     format: Option<shukuzo_core::ss58::Format>,
-    charge: &mut Charge,
 ) -> Result<Vec<u8>> {
     let field = domain.field();
     let name = field.name();
     let value = array(value, domain)?;
     let Some(bytes) = domain
         .shape()
-        .native_literal(value.as_ref(), 0, format, charge)
+        .native_literal(value.as_ref(), 0, format)
         .map_err(|error| declaration_error(error).context(format!("argument {name}")))?
     else {
         return Err(error::declared::argument(field));
@@ -481,13 +462,11 @@ fn array(value: &ScalarValue, domain: &Column<()>) -> Result<ArrayRef> {
     relation::call_array(value, field)
 }
 
-fn memory_error(error: MemoryError) -> DataFusionError {
-    error::external("runtime call declarations")(StoreError::from(error))
-}
-
 fn declaration_error(error: AlignmentError) -> DataFusionError {
     match error {
-        AlignmentError::Memory(error) => memory_error(error),
+        AlignmentError::Memory(error) => {
+            error::external("runtime call declarations")(StoreError::from(error))
+        }
         AlignmentError::InvalidAccount { text: _, error: _, format: _ }
         | AlignmentError::MissingSs58Format => DataFusionError::Plan(format!("{error}")),
         AlignmentError::Empty

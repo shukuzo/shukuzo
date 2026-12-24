@@ -31,7 +31,7 @@ pub(crate) fn run() {
     let blocks = finney::blocks(native);
     let declared = Declared::try_new(metadata.clone(), record).unwrap();
     let binding = declared.binding();
-    let split = Program::skip_declared(&binding, &mut Charge::default()).unwrap();
+    let split = Program::skip_declared(&binding).unwrap();
     let accounts = Program::address(&binding, &mut Charge::default()).unwrap();
     for (number, records) in blocks {
         for count in payload_cases::BATCHES {
@@ -70,16 +70,11 @@ fn measure(
     let ours = || {
         let mut records: Vec<Record> = Vec::with_capacity(count);
         let _ = program
-            .scan_members::<(), _>(
-                &mut &input[..],
-                count as u32,
-                &mut Charge::default(),
-                |position, record, found| {
-                    let found = found.iter().map(|member| member.range().clone()).collect();
-                    records.push((position, record.len(), found));
-                    ControlFlow::Continue(())
-                },
-            )
+            .scan_members::<(), _>(&mut &input[..], count as u32, |position, record, found| {
+                let found = found.iter().map(|member| member.range().clone()).collect();
+                records.push((position, record.len(), found));
+                ControlFlow::Continue(())
+            })
             .unwrap();
         records
     };

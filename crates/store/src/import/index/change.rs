@@ -40,18 +40,16 @@ fn project(
 ) -> Result<(items::Members, items::Members), StoreError> {
     let number = changes.number();
     let parent = number - 1;
-    let mut charge = Charge::default();
-    let runs = declarations(capture, entry, parent, number, &mut charge)?;
+    let runs = declarations(capture, entry, parent, number)?;
     let previous = runs.first().and_then(|(_, run)| run.as_ref());
     let run = runs
         .last()
         .and_then(|(_, run)| run.as_ref())
         .ok_or(StoreError::UnknownIndex { block: number })?;
     let boundary = match previous {
-        Some(old) if !old.domain.same_encoding(&run.domain) => Some(
-            Boundary::try_new(&old.domain, &run.domain, &mut charge)
-                .map_err(extract::alignment_error)?,
-        ),
+        Some(old) if !old.domain.same_encoding(&run.domain) => {
+            Some(Boundary::try_new(&old.domain, &run.domain).map_err(extract::alignment_error)?)
+        }
         Some(_) | None => None,
     };
     let before = previous.map(items::sources).unwrap_or(Vec::new());
@@ -100,7 +98,7 @@ fn project(
                 boundary: boundary.as_ref(),
                 written: written.is_some(),
             }
-            .rows(&mut charge, Some(&mut snapshot), &mut output)?;
+            .rows(Some(&mut snapshot), &mut output)?;
             if existed {
                 old = keys.next().transpose()?;
             }
@@ -114,7 +112,6 @@ fn declarations(
     entry: &Entry,
     parent: u32,
     number: u32,
-    charge: &mut Charge,
 ) -> Result<crate::close::changes::Ranges, StoreError> {
     let read = &capture.committed().read;
     let table = read.open_table(declared::DECLARATIONS)?;
@@ -127,7 +124,7 @@ fn declarations(
             let state = code::state(*range.start());
             let mut point =
                 reader::Point::recorded(&table, &prepared, state, &hash, Charge::default())?;
-            index::schemas(&mut point, Some(&selected), charge)?.remove(entry)
+            index::schemas(&mut point, Some(&selected))?.remove(entry)
         } else {
             None
         };

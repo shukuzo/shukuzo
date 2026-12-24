@@ -32,7 +32,6 @@ use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::optimizer::{ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability;
 use shukuzo_store::code::declared::Kind;
@@ -186,7 +185,7 @@ impl CatalogScan {
     ) -> Result<SchemaRef> {
         if matches!(self.kind, ScanKind::Extrinsics { upper: _ }) && envelope(projection).is_some()
         {
-            return extrinsics_schema(&statement.client, at, &mut Charge::default());
+            return extrinsics_schema(&statement.client, at);
         }
         Ok(Arc::clone(&self.schema))
     }
@@ -256,8 +255,7 @@ impl TableFunctionImpl for TableFunction {
             return Err(DataFusionError::Plan(format!("{} takes one account", self.name)));
         };
         let (first, fields) = if self.name == "events" {
-            let mut charge = Charge::default();
-            (FIRST_EXECUTED_BLOCK, events::fields(&statement.client, last, None, &mut charge)?)
+            (FIRST_EXECUTED_BLOCK, events::fields(&statement.client, last, None)?)
         } else {
             (0, crate::index::fields())
         };
@@ -268,8 +266,8 @@ impl TableFunctionImpl for TableFunction {
     }
 }
 
-fn extrinsics_schema(client: &Client, block: u32, charge: &mut Charge) -> Result<SchemaRef> {
-    let fields = storage::envelope_fields(client, block, charge)?;
+fn extrinsics_schema(client: &Client, block: u32) -> Result<SchemaRef> {
+    let fields = storage::envelope_fields(client, block)?;
     Ok(block::time::fields(&table::body_fields(&fields)))
 }
 
@@ -281,9 +279,7 @@ fn fixed_schema(client: &Client) -> Result<MemorySchemaProvider> {
             Arc::new(CatalogScan::new(ScanKind::Fixed(relation), relation.fields())),
         )?;
     }
-    let mut catalogue_charge = Charge::default();
-    let events_fields =
-        events::fields(client, client.open().head.number, None, &mut catalogue_charge)?;
+    let events_fields = events::fields(client, client.open().head.number, None)?;
     let _ = fixed.register_table(
         String::from("blocks"),
         Arc::new(CatalogScan::new(ScanKind::Blocks { upper: None }, block::fields())),
@@ -295,8 +291,7 @@ fn fixed_schema(client: &Client) -> Result<MemorySchemaProvider> {
             block::time::fields(&events_fields),
         )),
     )?;
-    let extrinsics_fields =
-        extrinsics_schema(client, client.open().head.number, &mut catalogue_charge)?;
+    let extrinsics_fields = extrinsics_schema(client, client.open().head.number)?;
     let _ = fixed.register_table(
         String::from("extrinsics"),
         Arc::new(CatalogScan::new(ScanKind::Extrinsics { upper: None }, extrinsics_fields)),
@@ -305,7 +300,7 @@ fn fixed_schema(client: &Client) -> Result<MemorySchemaProvider> {
         String::from("calls"),
         Arc::new(CatalogScan::new(
             ScanKind::Calls { upper: None },
-            calls::fields(client, client.open().head.number, None, &mut catalogue_charge)?,
+            calls::fields(client, client.open().head.number, None)?,
         )),
     )?;
     let _ =
@@ -410,15 +405,14 @@ impl PalletSchema {
         let client = &statement.client;
         let (_, [execution, _]) = client.open().declaration_key;
         let head = storage::Rows::first_block(execution.expect("a listed name has a runtime"));
-        let mut charge = Charge::default();
         if let Catalog::Arm(family) = self.catalog {
             let arm = calls::Arm { name: entry, at: head };
-            let table = arm_table(client, family, &arm, None, &mut charge)?;
+            let table = arm_table(client, family, &arm, None)?;
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             return Ok(Some(table));
         }
         let history = storage::Declared::load(Arc::clone(client), &entry, head)?;
-        let (chain, own) = history.point(&entry, head, &mut charge)?;
+        let (chain, own) = history.point(&entry, head)?;
         if matches!(self.catalog, Catalog::Changes) {
             let fields = storage::shape(&entry, 0..=head, &chain)?.fields();
             let table: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
@@ -450,15 +444,14 @@ fn arm_table(
     catalog: ArmCatalog,
     arm: &calls::Arm,
     upper: Option<u32>,
-    charge: &mut Charge,
 ) -> Result<Arc<dyn TableProvider>> {
     let (kind, fields) = match catalog {
         ArmCatalog::Events => {
-            let fields = events::fields(client, arm.at, Some(arm), charge)?;
+            let fields = events::fields(client, arm.at, Some(arm))?;
             (ScanKind::Events { upper }, block::time::fields(&fields))
         }
         ArmCatalog::Calls => {
-            let fields = calls::fields(client, arm.at, Some(arm), charge)?;
+            let fields = calls::fields(client, arm.at, Some(arm))?;
             (ScanKind::Calls { upper }, fields)
         }
     };
@@ -522,9 +515,7 @@ impl Statement {
         name: &TableReference,
         block: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        let mut charge = Charge::default();
-        let (chain, own) =
-            self.storage_declarations(name, block)?.point(name, block, &mut charge)?;
+        let (chain, own) = self.storage_declarations(name, block)?.point(name, block)?;
         if name.catalog() == Some(Catalog::Changes.name()) {
             let fields = storage::shape(name, 0..=block, &chain)?.fields();
             return Ok(Arc::new(CatalogScan::new(
@@ -550,7 +541,7 @@ impl Statement {
         name: TableReference,
         at: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        arm_table(&self.client, catalog, &calls::Arm { name, at }, Some(at), &mut Charge::default())
+        arm_table(&self.client, catalog, &calls::Arm { name, at }, Some(at))
     }
 
     /// Builds a lightweight versioned fixed-relation provider for `blocks`/`events`/`extrinsics`
@@ -560,20 +551,18 @@ impl Statement {
         name: &str,
         block: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        let mut charge = Charge::default();
         let (kind, schema) = match name {
             "blocks" => (ScanKind::Blocks { upper: Some(block) }, block::fields()),
             "events" => {
-                let fields = events::fields(&self.client, block, None, &mut charge)?;
+                let fields = events::fields(&self.client, block, None)?;
                 (ScanKind::Events { upper: Some(block) }, block::time::fields(&fields))
             }
-            "calls" => (
-                ScanKind::Calls { upper: Some(block) },
-                calls::fields(&self.client, block, None, &mut charge)?,
-            ),
+            "calls" => {
+                (ScanKind::Calls { upper: Some(block) }, calls::fields(&self.client, block, None)?)
+            }
             "extrinsics" => (
                 ScanKind::Extrinsics { upper: Some(block) },
-                extrinsics_schema(&self.client, block, &mut charge)?,
+                extrinsics_schema(&self.client, block)?,
             ),
             _ => {
                 return Err(DataFusionError::Plan(format!(
@@ -1279,8 +1268,7 @@ fn plan_events_scan(
         });
     }
     if blocks.is_empty() {
-        let fields =
-            events::fields(&statement.client, cap, arm.as_deref(), &mut Charge::default())?;
+        let fields = events::fields(&statement.client, cap, arm.as_deref())?;
         return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
     }
     Ok(PlannedScan::Events { blocks, arm, fields: events::RecordFields::Aligned })
@@ -1368,13 +1356,7 @@ fn plan_extrinsics_scan(
         None
     } else if Catalog::arm(name).is_some() {
         let arm = calls::Arm { name: name.clone(), at: cap };
-        let runs = calls::Runs::open(
-            &statement.client,
-            Kind::Call,
-            &arm,
-            &blocks,
-            &mut Charge::default(),
-        )?;
+        let runs = calls::Runs::open(&statement.client, Kind::Call, &arm, &blocks)?;
         Some(calls::Read::Arm(Arc::new(runs)))
     } else {
         Some(calls::Read::All)
@@ -1412,9 +1394,7 @@ fn plan_point_scan(
     let Point { block, own, aligned } = match source {
         Some(point) => point.clone(),
         None => {
-            let mut charge = Charge::default();
-            let (chain, own) =
-                statement.storage_declarations(name, last)?.point(name, last, &mut charge)?;
+            let (chain, own) = statement.storage_declarations(name, last)?.point(name, last)?;
             let aligned = storage::shape(name, last..=last, &chain)?;
             Point { block: None, own, aligned }
         }
@@ -1452,8 +1432,7 @@ fn plan_changes_scan(
     let (last, blocks) =
         history_bounds(filters.filters, 0, statement.client.open().head.number, upper);
     let declared = statement.storage_declarations(name, last)?;
-    let mut charge = Charge::default();
-    let (chain, _) = declared.point(name, last, &mut charge)?;
+    let (chain, _) = declared.point(name, last)?;
     let blocks = select_blocks(statement, blocks, filters.times)?;
     let kept: Vec<_> = statement
         .client
@@ -1464,7 +1443,7 @@ fn plan_changes_scan(
         .collect();
     let mut runs = Vec::new();
     for part in &kept {
-        runs.extend(declared.runs(name, part, &mut charge)?);
+        runs.extend(declared.runs(name, part)?);
     }
     let keys = relation::key_equalities(filters.filters, schema);
     Ok(PlannedScan::Changes(Box::new(PlannedChanges {
@@ -1642,17 +1621,9 @@ fn signer_postings(
     let Ok(bytes) = format.decode(text) else { return Ok(Vec::new()) };
     let literal = ScalarValue::FixedSizeBinary(32, Some(Vec::from(bytes.as_slice())));
     let path = shukuzo_core::schema::declaration::account_path();
-    let mut charge = Charge::default();
-    let sources =
-        storage::Rows::changes(&statement.client, Kind::Sources, "", "", blocks, &mut charge)?;
-    let indices = storage::Rows::changes(
-        &statement.client,
-        Kind::Index,
-        "",
-        &format!("{path}"),
-        blocks,
-        &mut charge,
-    )?;
+    let sources = storage::Rows::changes(&statement.client, Kind::Sources, "", "", blocks)?;
+    let indices =
+        storage::Rows::changes(&statement.client, Kind::Index, "", &format!("{path}"), blocks)?;
     let entry = Entry::Index(path);
     let mut signed = Vec::new();
     let mut next = Some(*blocks.start());
@@ -1664,7 +1635,6 @@ fn signer_postings(
             if !matches!(index.definition(), Ok(Some(_))) {
                 continue;
             }
-            charge.reserve(&mut signed, 2).map_err(lookup::memory)?;
             if let Some(first) = next
                 && first < *part.start()
             {
@@ -1679,7 +1649,6 @@ fn signer_postings(
         && let Some(first) = next
         && first <= *blocks.end()
     {
-        charge.reserve(&mut signed, 1).map_err(lookup::memory)?;
         signed.push((first..=*blocks.end(), None));
     }
     Ok(signed)

@@ -20,7 +20,6 @@ use datafusion::logical_expr::{
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::memory::Charge;
 use shukuzo_executor::Worker;
 use shukuzo_store::StoreError;
 use shukuzo_store::code::declared::Kind;
@@ -94,7 +93,7 @@ struct Descriptor {
 #[derive(Default)]
 pub(crate) struct Functions(BTreeMap<Arc<str>, Arc<Descriptor>>);
 
-/// The names used by a statement share its client and charge owner.
+/// The names used by a statement share its client.
 pub(crate) struct Bindings<'plan> {
     functions: &'plan Arc<Functions>,
     state: &'plan mut SessionState,
@@ -424,7 +423,7 @@ fn resolve_target(scope: &Scope, descriptor: &Descriptor, at: u32) -> Result<Tar
         Function::Entry => {
             let name = &descriptor.entry;
             let history = storage::Declared::load(Arc::clone(&scope.client), name, at)?;
-            let (chain, current) = history.point(name, at, &mut Charge::default())?;
+            let (chain, current) = history.point(name, at)?;
             let columns = storage::shape(name, 0..=at, &chain)?;
             Ok(Target::Entry { history, columns, current })
         }
@@ -702,7 +701,7 @@ impl Target {
     fn field(&self) -> FieldRef {
         let field = match self {
             Self::Entry { columns, current: _, history: _ } => {
-                columns.domain("value").expect("an entry returns its value").field_with_owner().0
+                columns.domain("value").expect("an entry returns its value").field()
             }
             Self::Method(methods) => methods.field(),
         };
@@ -806,16 +805,13 @@ fn values(
     inputs: &[ColumnarValue],
     points: &UInt32Array,
 ) -> Result<ArrayRef> {
-    let mut charge = Charge::default();
-    let mut workspace = charge.split(0);
     let mut outputs = Vec::with_capacity(points.len());
     for (row, point) in points.iter().enumerate() {
         let Some(block) = point else {
             outputs.push(None);
             continue;
         };
-        let mut input_charge = workspace.split(0);
-        let encoded = methods.input(inputs, row, block, &mut input_charge);
+        let encoded = methods.input(inputs, row, block);
         // Even a skipped input must report unavailable state first.
         if !matches!(encoded, Ok(Some(_))) {
             scope
@@ -833,39 +829,31 @@ fn values(
             .lock()
             .invoke(&scope.client, request, block, methods.method(), &input)
             .map_err(|error| error.context(format!("{request} at block {block}")))?;
-        drop(input);
-        drop(input_charge);
         outputs.push(Some((block, index, output)));
     }
-    decode(methods, request, scope, outputs, charge)
+    decode(methods, request, scope, &outputs)
 }
 
 fn decode(
     methods: &declared::Methods,
     request: &Descriptor,
     scope: &Scope,
-    outputs: Vec<Option<(u32, usize, Vec<u8>)>>,
-    mut charge: Charge,
+    outputs: &[Option<(u32, usize, Vec<u8>)>],
 ) -> Result<ArrayRef> {
-    let mut workspace = charge.split(0);
     let mut errors = if methods.uses_errors() {
-        Some(crate::errors::Errors::new(
-            &scope.client,
-            crate::errors::ResolutionPoint::Post,
-            workspace.split(0),
-        ))
+        Some(crate::errors::Errors::new(&scope.client, crate::errors::ResolutionPoint::Post))
     } else {
         None
     };
-    let programs = methods.programs(&outputs, &mut workspace)?;
+    let programs = methods.programs(outputs)?;
     let Some((first_span, first_index, first)) = programs.first() else {
         return Ok(arrow::array::new_null_array(methods.field().data_type(), outputs.len()));
     };
     let mut active = (first_span.clone(), *first_index);
-    let mut builder = first.decoder(outputs.len(), &mut charge).map_err(invalid_result)?;
-    for output in &outputs {
+    let mut builder = first.decoder(outputs.len());
+    for output in outputs {
         let Some((block, index, output)) = output else {
-            builder.append_null(&mut charge).map_err(invalid_result)?;
+            builder.append_null();
             continue;
         };
         let value = if matches!(request.function, Function::Method(MethodKind::View)) {
@@ -879,11 +867,10 @@ fn decode(
                 .iter()
                 .find(|(span, sig, _)| *sig == *index && span.contains(block))
                 .expect("each call output has a decoder");
-            builder =
-                builder.bind(program, &mut charge).map_err(error::external("runtime call"))?;
+            builder = builder.bind(program).map_err(error::external("runtime call"))?;
             active = (span.clone(), *sig);
         }
-        let (next, rest) = builder.append_with(value, resolver, &mut charge).map_err(|error| {
+        let (next, rest) = builder.append_with(value, resolver).map_err(|error| {
             invalid_result(error).context(format!("{request} at block {block}"))
         })?;
         if !rest.is_empty() {
@@ -894,5 +881,5 @@ fn decode(
         }
         builder = next;
     }
-    builder.finish(&mut charge).map_err(invalid_result)
+    builder.finish().map_err(invalid_result)
 }

@@ -299,12 +299,7 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
     );
     let mut session = tests::session(&store).await;
     let client = tests::statement(&session).client;
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let mut errors = crate::errors::Errors::new(
-        &client,
-        crate::errors::ResolutionPoint::Execution,
-        charge.split(0),
-    );
+    let mut errors = crate::errors::Errors::new(&client, crate::errors::ResolutionPoint::Execution);
     for (kind, name, sql) in [
         (declared::Kind::Call, "Store", "SELECT extrinsic, encoded FROM calls WHERE block = 4094"),
         (declared::Kind::Event, "Stored", "SELECT event, encoded FROM events WHERE block = 4094"),
@@ -320,19 +315,16 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
             name: datafusion::common::TableReference::partial("Ledger", name),
             at: 4094,
         };
-        let runs = calls::Runs::open(&client, kind, &arm, &(4094..=4094), &mut charge).unwrap();
-        let payload = runs.payload(4094, runs.aligned(), &mut charge).unwrap().unwrap();
-        let values = payload
-            .values([(4094, first), (4094, second)], None, &mut errors, &mut charge)
-            .unwrap();
-        let field = arm.payload_field(&client, kind, &mut charge).unwrap();
+        let runs = calls::Runs::open(&client, kind, &arm, &(4094..=4094)).unwrap();
+        let payload = runs.payload(4094, runs.aligned()).unwrap().unwrap();
+        let values = payload.values([(4094, first), (4094, second)], None, &mut errors).unwrap();
+        let field = arm.payload_field(&client, kind).unwrap();
         assert_eq!(field.data_type(), values.data_type());
         let column = values.as_struct().column_by_name("_0").unwrap();
         assert_eq!(column.as_primitive::<arrow::datatypes::UInt64Type>().values(), &[7, 13]);
         assert_eq!(crate::export::value_text(values.as_ref(), 0).unwrap(), "{_0: 7}");
         for bad in [vec![11, 0], first[..3].to_vec(), [first, &[1]].concat()] {
-            let error =
-                payload.values([(0, bad.as_slice())], None, &mut errors, &mut charge).unwrap_err();
+            let error = payload.values([(0, bad.as_slice())], None, &mut errors).unwrap_err();
             assert!(error.to_string().contains("block 0"), "{error}");
         }
     }

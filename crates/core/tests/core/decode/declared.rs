@@ -65,15 +65,15 @@ fn one_batch_widens_reorders_and_pads_selected_members_across_declarations() {
     let first = (b"payload".to_vec(), i8::MIN, Compact(u16::MAX)).encode();
     let second = (None::<u8>, u64::MAX).encode();
     let third = (Some(12_u8), 0_u64).encode();
-    let mut rows = before.decoder(1, &mut charge).unwrap();
-    (rows, _) = rows.append(&first, &mut charge).unwrap();
-    rows = rows.bind(&after, &mut charge).unwrap();
+    let mut rows = before.decoder(1);
+    (rows, _) = rows.append(&first).unwrap();
+    rows = rows.bind(&after).unwrap();
     let mut inputs = [second.as_slice(), third.as_slice()];
-    rows = rows.extend(&mut inputs, &mut charge).unwrap();
+    rows = rows.extend(&mut inputs).unwrap();
     assert!(inputs.iter().all(|rest| rest.is_empty()));
-    rows = rows.bind(&before, &mut charge).unwrap();
-    (rows, _) = rows.append(&first, &mut charge).unwrap();
-    let result = rows.finish(&mut charge).unwrap();
+    rows = rows.bind(&before).unwrap();
+    (rows, _) = rows.append(&first).unwrap();
+    let result = rows.finish().unwrap();
     assert_eq!(result.data_type(), selection.field().data_type());
     let values = result.as_struct();
     assert_eq!(values.num_columns(), 3);
@@ -102,10 +102,10 @@ fn stored_and_nested_options_keep_all_states() {
     let mut selection = Selection::new(Arc::clone(&field));
     selection.reserve(&[]);
     let stored = Program::declared(&(&inner).into(), &selection, &mut charge).unwrap();
-    let mut rows = stored.decoder(3, &mut charge).unwrap();
-    rows.append_null(&mut charge).unwrap();
-    rows = rows.extend(&mut [&[0], &[1, 9, 0]], &mut charge).unwrap();
-    let stored = rows.finish(&mut charge).unwrap();
+    let mut rows = stored.decoder(3);
+    rows.append_null();
+    rows = rows.extend(&mut [&[0], &[1, 9, 0]]).unwrap();
+    let stored = rows.finish().unwrap();
     let nested = program(&Tree::Option(Box::new(inner)), &field);
     let results = decode::rows(&nested, &[&[0], &[1, 0], &[1, 1, 9, 0]]).unwrap();
     assert_eq!(&stored, &results);
@@ -174,18 +174,6 @@ fn declared_arms_write_flat_tags_and_reserve_null_for_inactive_payloads() {
 }
 
 #[test]
-fn a_refused_text_growth_leaves_the_offsets_and_payload_intact() {
-    let mut values = arrow::array::StringBuilder::with_capacity(2, 3);
-    values.append_value("one");
-    let mut charge = decode::limited(1);
-    let error =
-        shukuzo_core::decode::program::bytes::append(&mut values, "two", &mut charge).unwrap_err();
-    assert!(matches!(error, DecodeError::InsufficientMemory { requested: _ }));
-    assert_eq!(charge.bytes(), 0);
-    assert_eq!(values.finish().iter().collect::<Vec<_>>(), [Some("one")]);
-}
-
-#[test]
 fn long_tags_outlive_their_declarations() {
     let first = "First_long_name";
     let second = "Second_long_name";
@@ -201,13 +189,13 @@ fn long_tags_outlive_their_declarations() {
     let rows = {
         let early = make(first, &mut charge);
         let late = make(second, &mut charge);
-        let mut rows = early.decoder(4, &mut charge).unwrap();
-        rows = rows.extend(&mut [&[6]], &mut charge).unwrap();
-        rows = rows.bind(&late, &mut charge).unwrap();
-        rows = rows.extend(&mut [&[6], &[4]], &mut charge).unwrap();
-        rows = rows.bind(&early, &mut charge).unwrap();
-        rows = rows.extend(&mut [&[6]], &mut charge).unwrap();
-        rows.finish(&mut charge).unwrap()
+        let mut rows = early.decoder(4);
+        rows = rows.extend(&mut [&[6]]).unwrap();
+        rows = rows.bind(&late).unwrap();
+        rows = rows.extend(&mut [&[6], &[4]]).unwrap();
+        rows = rows.bind(&early).unwrap();
+        rows = rows.extend(&mut [&[6]]).unwrap();
+        rows.finish().unwrap()
     };
     let tags = rows.as_struct().column(0).as_string::<i32>();
     assert_eq!(
@@ -321,18 +309,18 @@ fn both_indices_are_tested_before_reading_a_payload() {
         &mut charge,
     )
     .unwrap();
-    let mut rows = program.decoder(3, &mut charge).unwrap();
+    let mut rows = program.decoder(3);
     for row in [&[2, 1][..], &[1, 2], &[1, 1, 77]] {
         let _ = stored.header(row);
         if let Some(rest) = row.strip_prefix(&[1, 1]) {
-            let (next, tail) = rows.append(rest, &mut charge).unwrap();
+            let (next, tail) = rows.append(rest).unwrap();
             assert_eq!(tail, b"");
             rows = next;
         } else {
-            rows.append_null(&mut charge).unwrap();
+            rows.append_null();
         }
     }
-    let values = rows.finish(&mut charge).unwrap();
+    let values = rows.finish().unwrap();
     assert_eq!(
         values.as_primitive::<UInt16Type>().iter().collect::<Vec<_>>(),
         [None, None, Some(77)]
@@ -342,12 +330,10 @@ fn both_indices_are_tested_before_reading_a_payload() {
         assert!(matches!(stored.header(row), Err(DecodeError::UnknownVariant { index: 9 })));
     }
     assert!(matches!(
-        decode::cause(
-            &program.decoder(1, &mut charge).unwrap().append(&[], &mut charge).unwrap_err()
-        ),
+        decode::cause(&program.decoder(1).append(&[]).unwrap_err()),
         DecodeError::Decode(_)
     ));
-    let (_, tail) = program.decoder(1, &mut charge).unwrap().append(&[2, 3], &mut charge).unwrap();
+    let (_, tail) = program.decoder(1).append(&[2, 3]).unwrap();
     assert_eq!(tail, &[3]);
 }
 
@@ -374,33 +360,30 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
     )
     .unwrap();
     let inputs: [&[u8]; 2] = [&[2, 0], &[2, 1, 7]];
-    let mut one = some.decoder(2, &mut charge).unwrap();
-    let mut empty = none.decoder(2, &mut charge).unwrap();
+    let mut one = some.decoder(2);
+    let mut empty = none.decoder(2);
     for input in inputs {
         let _ = stored.header(input).unwrap();
         if let Some(rest) = input.strip_prefix(&[2, 1]) {
-            let (next, tail) = one.append(rest, &mut charge).unwrap();
+            let (next, tail) = one.append(rest).unwrap();
             assert_eq!(tail, b"");
             one = next;
         } else {
-            one.append_null(&mut charge).unwrap();
+            one.append_null();
         }
         if let Some(rest) = input.strip_prefix(&[2, 0]) {
-            let (next, tail) = empty.append(rest, &mut charge).unwrap();
+            let (next, tail) = empty.append(rest).unwrap();
             assert_eq!(tail, b"");
             empty = next;
         } else {
-            empty.append_null(&mut charge).unwrap();
+            empty.append_null();
         }
     }
     assert_eq!(
-        one.finish(&mut charge).unwrap().as_primitive::<UInt16Type>().iter().collect::<Vec<_>>(),
+        one.finish().unwrap().as_primitive::<UInt16Type>().iter().collect::<Vec<_>>(),
         [None, Some(7)]
     );
-    assert_eq!(
-        empty.finish(&mut charge).unwrap().as_boolean().iter().collect::<Vec<_>>(),
-        [Some(true), None]
-    );
+    assert_eq!(empty.finish().unwrap().as_boolean().iter().collect::<Vec<_>>(), [Some(true), None]);
     let source = Binding {
         tree: &Tree::OuterCall,
         definitions: &[],
@@ -487,7 +470,7 @@ fn checked_skip_and_budget_refusals_do_not_publish_a_batch() {
     let program = program(&tree, &field);
     let input = &[4, 0xFF, 0][..];
     for result in [
-        program.pass(&mut &input[..], &mut Charge::default()),
+        program.pass(&mut &input[..]),
         scan_refusal(&program, input),
         decode::rows(&program, &[input]).map(|_| ()),
     ] {
@@ -497,10 +480,6 @@ fn checked_skip_and_budget_refusals_do_not_publish_a_batch() {
     assert!(
         matches!(decode::rows(&program, &[&[4]]), Err(DecodeError::Column { position: 0, source, field: _ }) if matches!(*source, DecodeError::UnexpectedEnd))
     );
-    assert!(matches!(
-        program.decoder(1, &mut charge),
-        Err(DecodeError::InsufficientMemory { requested: _ })
-    ));
 }
 
 #[test]
@@ -517,10 +496,9 @@ fn projecting_a_stored_option_to_its_tag_keeps_absence_distinct() {
     let selection = selection.project(&[&[0]]).unwrap();
     let mut charge = Charge::default();
     let program = Program::declared(&(&tree).into(), &selection, &mut charge).unwrap();
-    let mut batch = program.decoder(3, &mut charge).unwrap();
-    batch.append_null(&mut charge).unwrap();
-    let rows =
-        batch.extend(&mut [&[0], &[1, 7]], &mut charge).unwrap().finish(&mut charge).unwrap();
+    let mut batch = program.decoder(3);
+    batch.append_null();
+    let rows = batch.extend(&mut [&[0], &[1, 7]]).unwrap().finish().unwrap();
     assert_eq!(rows.data_type(), selection.field().data_type());
     assert_eq!(
         rows.as_struct().column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
@@ -591,10 +569,8 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
     let inner = Tree::Enum(vec![Arm { index: 7, name: "Busy".into(), fields: vec![] }]);
     let output = record("state", vec![field("tag", DataType::Utf8)]);
     let direct = program(&inner, &output);
-    let mut charge = Charge::default();
     for (mut inputs, expected) in [([&[7][..], &[9]], 1), ([&[9][..], &[7]], 0)] {
-        let error =
-            direct.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        let error = direct.decoder(2).extend(&mut inputs).unwrap_err();
         assert!(matches!(error, DecodeError::Column { field, position, source }
             if position == expected && Arc::ptr_eq(&field, &output)
             && matches!(*source, DecodeError::UnknownVariant { index: 9 })));
@@ -602,8 +578,7 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
 
     let gathered = program(&Tree::Option(Box::new(inner)), &output);
     let mut inputs: [&[u8]; 4] = [&[0], &[1, 7], &[0], &[1, 9]];
-    let error =
-        gathered.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = gathered.decoder(4).extend(&mut inputs).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &output) && matches!(*source, DecodeError::UnknownVariant { index: 9 })));
 
@@ -616,12 +591,12 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
         &field("words", DataType::List(Arc::clone(&words))),
     );
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4]];
-    let error = list.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = list.decoder(4).extend(&mut inputs).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::UnexpectedEnd)));
 
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4, 255]];
-    let error = list.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = list.decoder(4).extend(&mut inputs).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::MalformedText(_))));
 
@@ -637,19 +612,17 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
         &field("words", DataType::List(item)),
     );
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4]];
-    let error =
-        records.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = records.decoder(4).extend(&mut inputs).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::UnexpectedEnd)));
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4, 255]];
-    let error =
-        records.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = records.decoder(4).extend(&mut inputs).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::MalformedText(_))));
 
     let bytes = (1_u8, Compact(u64::MAX)).encode();
     let mut inputs: [&[u8]; 2] = [&[0], &bytes];
-    let error = list.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = list.decoder(2).extend(&mut inputs).unwrap_err();
     assert_eq!(error.kind(), shukuzo_core::error::ErrorKind::Exhausted);
     assert!(matches!(error, DecodeError::Column { field, position: 1, source }
         if field.name() == "words" && matches!(*source, DecodeError::Extent { items: u64::MAX })));
@@ -681,46 +654,27 @@ fn skipped_bits_and_nested_options_report_the_declared_column() {
     let member = field("_1", DataType::UInt16);
     let output = record("row", vec![Arc::clone(&member)]);
     let program = program(&source, &output);
-    let mut charge = Charge::default();
     let malformed = &[4, 3][..];
-    for result in
-        [program.pass(&mut &malformed[..], &mut charge), scan_refusal(&program, malformed)]
-    {
+    for result in [program.pass(&mut &malformed[..]), scan_refusal(&program, malformed)] {
         assert!(matches!(result, Err(DecodeError::Column { field, position: 0, source })
             if Arc::ptr_eq(&field, &output) && matches!(*source, DecodeError::NonzeroPadding)));
     }
     let mut inputs: [&[u8]; 2] = [&[4, 1, 0], &[4, 3, 0]];
-    let error =
-        program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = program.decoder(2).extend(&mut inputs).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 1, source }
         if Arc::ptr_eq(&field, &output) && matches!(*source, DecodeError::NonzeroPadding)));
     let mut inputs: [&[u8]; 2] = [&[4, 1, 0], &[4, 1, 9]];
-    let error =
-        program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = program.decoder(2).extend(&mut inputs).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 1, source }
         if Arc::ptr_eq(&field, &member) && matches!(*source, DecodeError::UnknownVariant { index: 9 })));
 }
 
 fn scan_refusal(program: &Program, mut input: &[u8]) -> Result<(), DecodeError> {
     program
-        .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, _| {
+        .scan_members::<(), _>(&mut input, 1, |_, _, _| {
             panic!("a failed scan must not publish the value")
         })
         .map(|_| ())
-}
-
-#[test]
-fn list_admission_keeps_the_originating_count() {
-    let source = Tree::List { length: None, element: Box::new(Tree::Record(Vec::new())) };
-    let output = field("units", DataType::List(field("item", DataType::Boolean)));
-    let program = program(&source, &output);
-    let large = &[2, 0, 64, 0][..];
-    for mut inputs in [[&[0][..], large], [large, &[0]]] {
-        let mut charge = decode::limited(64 * 1024);
-        let error =
-            program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
-        assert!(matches!(error, DecodeError::InsufficientMemory { requested: 1_048_576 }));
-    }
 }
 
 #[test]
@@ -810,9 +764,7 @@ fn a_shared_recursive_body_reports_the_member_that_entered_it() {
         let program =
             Program::declared(&(&source).into(), &selection, &mut Charge::default()).unwrap();
         let mut inputs: [&[u8]; 2] = [&[0, 0], &[0, 1, 2]];
-        let mut charge = Charge::default();
-        let error =
-            program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        let error = program.decoder(2).extend(&mut inputs).unwrap_err();
         assert!(matches!(error, DecodeError::Column { field, position: 1, source }
             if Arc::ptr_eq(&field, &second)
             && matches!(*source, DecodeError::UnknownVariant { index: 2 })));
@@ -864,7 +816,6 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
     let Tree::Record(fields) = &tree else { unreachable!() };
     let direct = &fields[2].1;
     let source = Binding { tree: &tree, definitions: &[], outer: [None, Some(&event)] };
-    let mut charge = decode::limited(1024 * 1024);
     let program = Program::reporting(
         &source,
         &Selection::new(field("record", DataType::Null)),
@@ -881,12 +832,11 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
                 _ => None,
             })),
         }),
-        &mut charge,
     )
     .unwrap();
     let mut input = &[1, 8, 2, 12, 99, 8, 2, 28, 55][..];
     let stop = program
-        .scan_members(&mut input, 1, &mut charge, |_, bytes, found| {
+        .scan_members(&mut input, 1, |_, bytes, found| {
             assert_eq!(
                 found.iter().map(|item| (item.ty(), item.range().clone())).collect::<Vec<_>>(),
                 [(1, 3..4), (2, 4..4), (0, 5..8), (1, 7..8), (2, 8..8), (2, 8..8)]
@@ -932,10 +882,10 @@ fn non_enum_outer_does_not_take_nested_outer_labels() {
     let field = Arc::new(Field::new("event", DataType::Struct(fields.into()), false));
     let mut charge = Charge::default();
     let program = Program::declared(&source, &Selection::new(field), &mut charge).unwrap();
-    let rows = program.decoder(1, &mut charge).unwrap();
-    let (rows, rest) = rows.append(&[0, 0], &mut charge).unwrap();
+    let rows = program.decoder(1);
+    let (rows, rest) = rows.append(&[0, 0]).unwrap();
     assert_eq!(rest, b"");
-    let column = rows.finish(&mut charge).unwrap();
+    let column = rows.finish().unwrap();
     let values = column.as_struct();
     assert_eq!(values.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [None]);
     assert_eq!(values.column(1).as_string::<i32>().iter().collect::<Vec<_>>(), [None]);

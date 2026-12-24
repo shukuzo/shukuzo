@@ -59,10 +59,8 @@ impl Aligned {
         client: &Client,
         block: u32,
         source: Option<&BodySource>,
-        charge: &mut Charge,
     ) -> Result<()> {
         let Some(boundary) = self.boundary.as_deref() else { return Ok(()) };
-        let mut scratch = charge.split(0);
         let change = match boundary {
             Boundary::Unread { span, name } if block <= *span.end() => {
                 let _ = storage::declared::selection(client, name, *span.start())?;
@@ -75,7 +73,6 @@ impl Aligned {
             && let Some(span) = storage::Rows::missing(
                 client,
                 &(change.earlier.max(*change.blocks.start())..=change.later),
-                &mut scratch,
             )?
         {
             let _ = source.open(*span.start())?;
@@ -124,7 +121,6 @@ pub(crate) fn columns(
     let Some(latest) = eligible.last() else {
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
     };
-    let mut charge = Charge::default();
     let hashers = latest.hashers();
     let mut keys = Vec::with_capacity(hashers.len());
     for position in 0..hashers.len() {
@@ -137,8 +133,7 @@ pub(crate) fn columns(
     let mut boundary = None;
     let mut start = 0;
     for (index, declared) in eligible.iter().enumerate().rev() {
-        let failure =
-            extend(index, declared, &hashers, &mut keys, &mut value, projection, &mut charge)?;
+        let failure = extend(index, declared, &hashers, &mut keys, &mut value, projection)?;
         if let Some(failure) = failure {
             start = index + 1;
             boundary = Some(Box::new(Boundary::Change(Change::storage(
@@ -156,7 +151,7 @@ pub(crate) fn columns(
     for (key, hasher) in keys.into_iter().zip(hashers) {
         if hasher.ends_with_key() {
             let domain = key
-                .finish(start, &mut charge)
+                .finish(start)
                 .and_then(Shape::column)
                 .map_err(error::external("storage alignment"))?;
             output.push(Arc::clone(domain.field()));
@@ -169,7 +164,7 @@ pub(crate) fn columns(
     }
     output.push(Arc::new(Field::new("block", DataType::UInt32, false)));
     let domain = value
-        .finish(start, &mut charge)
+        .finish(start)
         .and_then(Shape::column)
         .map_err(error::external("storage alignment"))?;
     output.push(Arc::new(domain.field().as_ref().clone().with_nullable(true)));
@@ -253,7 +248,6 @@ fn extend<'tree>(
     keys: &mut [Fold<'tree>],
     value: &mut Fold<'tree>,
     projection: &Projection,
-    charge: &mut Charge,
 ) -> Result<Option<WindowFailure>> {
     let count = declared.hasher_count();
     if count != hashers.len()
@@ -276,7 +270,7 @@ fn extend<'tree>(
         }
         if hasher.ends_with_key() {
             let tree = declared.storage().keys.get(position).expect("each hasher has a key");
-            if let Some(failure) = key.include(index, tree, charge)? {
+            if let Some(failure) = key.include(index, tree)? {
                 return Ok(Some(failure));
             }
         }
@@ -284,7 +278,7 @@ fn extend<'tree>(
     if !value.runs.is_empty() && !projection.uses("value") {
         return Ok(None);
     }
-    value.include(index, &declared.storage().value, charge)
+    value.include(index, &declared.storage().value)
 }
 
 /// A column is checked newest first, but its field order and enum tags are chronological.
@@ -309,20 +303,18 @@ impl<'tree> Fold<'tree> {
         &mut self,
         index: usize,
         tree: &'tree Tree,
-        charge: &mut Charge,
     ) -> Result<Option<Disagreement>, AlignmentError> {
         if self.runs.last().is_some_and(|(_, previous)| core::ptr::eq(*previous, tree)) {
             return Ok(None);
         }
 
-        charge.reserve(&mut self.runs, 1)?;
         self.runs.push((index, tree));
-        let next = self.projected(tree, charge)?;
+        let next = self.projected(tree)?;
         self.shape = Some(match self.shape.take() {
             Some(shape) => match shape.merge(next) {
                 Ok(merged) => merged,
                 Err(error) if error.is_incompatible() => {
-                    return self.disagreement(charge).map(Some);
+                    return self.disagreement().map(Some);
                 }
                 Err(error) => return Err(error),
             },
@@ -331,20 +323,16 @@ impl<'tree> Fold<'tree> {
         Ok(None)
     }
 
-    pub(crate) fn finish(
-        mut self,
-        start: usize,
-        charge: &mut Charge,
-    ) -> Result<Shape, AlignmentError> {
+    pub(crate) fn finish(mut self, start: usize) -> Result<Shape, AlignmentError> {
         if self.runs.len() == 1 {
             return Ok(self.shape.expect("one declaration aligns with itself"));
         }
         drop(self.shape.take());
         let mut runs = self.runs.iter().rev().filter(|(index, _)| *index >= start);
         let (_, first) = runs.next().expect("the newest declaration participates");
-        let mut shape = self.projected(first, charge)?;
+        let mut shape = self.projected(first)?;
         for (_, next) in runs {
-            shape = shape.merge(self.projected(next, charge)?)?;
+            shape = shape.merge(self.projected(next)?)?;
         }
         Ok(shape)
     }
@@ -355,49 +343,39 @@ impl<'tree> Fold<'tree> {
         value
     }
 
-    fn include(
-        &mut self,
-        index: usize,
-        tree: &'tree Tree,
-        charge: &mut Charge,
-    ) -> Result<Option<WindowFailure>> {
-        let change =
-            self.push(index, tree, charge).map_err(error::external("storage declaration"))?;
+    fn include(&mut self, index: usize, tree: &'tree Tree) -> Result<Option<WindowFailure>> {
+        let change = self.push(index, tree).map_err(error::external("storage declaration"))?;
         Ok(change.map(|difference| WindowFailure::Types {
             column: self.name.clone(),
             difference: Box::new(difference),
         }))
     }
 
-    fn read(&self, tree: &Tree, charge: &mut Charge) -> Result<Shape, AlignmentError> {
+    fn read(&self, tree: &Tree) -> Result<Shape, AlignmentError> {
         if self.reserved {
-            Shape::bound_reserved(&self.name, tree, charge)
+            Shape::bound_reserved(&self.name, tree)
         } else {
-            Shape::bound(&self.name, tree, charge)
+            Shape::bound(&self.name, tree, &mut Charge::default())
         }
     }
 
-    fn projected(&self, tree: &Tree, charge: &mut Charge) -> Result<Shape, AlignmentError> {
-        self.read(tree, charge)?.project(&self.paths)
+    fn projected(&self, tree: &Tree) -> Result<Shape, AlignmentError> {
+        self.read(tree)?.project(&self.paths)
     }
 
     /// Only the oldest declaration can disagree with a member of the compatible suffix.
-    fn disagreement(&self, charge: &mut Charge) -> Result<Disagreement, AlignmentError> {
+    fn disagreement(&self) -> Result<Disagreement, AlignmentError> {
         let mut runs = self.runs.iter().rev();
         let &(before, first) = runs.next().expect("a failed merge has two declarations");
-        let mut shape = self.projected(first, charge)?;
+        let mut shape = self.projected(first)?;
         for &(after, next) in runs {
-            let projected = self.projected(next, charge)?;
+            let projected = self.projected(next)?;
             match shape.merge(projected) {
                 Ok(merged) => shape = merged,
                 Err(error) if error.is_incompatible() => {
                     let member = member_path(error, &self.paths);
-                    let (left, right) = Shape::describe_pair(
-                        &self.read(first, charge)?,
-                        &self.read(next, charge)?,
-                        &member,
-                        charge,
-                    )?;
+                    let (left, right) =
+                        Shape::describe_pair(&self.read(first)?, &self.read(next)?, &member)?;
                     return Ok(Disagreement { before, after, member, left, right });
                 }
                 Err(error) => return Err(error),
@@ -510,16 +488,12 @@ impl BodyDeclaration {
 }
 
 /// The session block gives the envelope its declared types. Positions do not need an envelope.
-pub(crate) fn envelope_fields(
-    client: &Client,
-    head: u32,
-    charge: &mut Charge,
-) -> Result<SchemaRef> {
+pub(crate) fn envelope_fields(client: &Client, head: u32) -> Result<SchemaRef> {
     let blocks = head..=head;
     let rows = client
         .timeline(Kind::Extension, String::new(), String::new(), blocks.clone())
         .map_err(error::remote("tables"))?;
-    let aligned = align_bodies(None, &blocks, &rows, &Projection::default(), None, charge)?;
+    let aligned = align_bodies(None, &blocks, &rows, &Projection::default(), None)?;
     Ok(aligned.fields())
 }
 
@@ -539,8 +513,7 @@ pub(crate) fn bodies(
     } else {
         Vec::new()
     };
-    let mut fields = Charge::default();
-    let aligned = align_bodies(Some(name), blocks, &rows, projection, calls, &mut fields)?;
+    let aligned = align_bodies(Some(name), blocks, &rows, projection, calls)?;
     Ok((aligned, BodySource::new(&statement.client, name, columns)))
 }
 
@@ -582,7 +555,6 @@ fn align_bodies(
     rows: &[shukuzo_store::code::declared::Row],
     projection: &Projection,
     calls: Option<&crate::calls::Read>,
-    charge: &mut Charge,
 ) -> Result<Aligned> {
     let members = envelopes(rows, projection);
     let mut folds = BTreeMap::new();
@@ -596,9 +568,8 @@ fn align_bodies(
                 btree_map::Entry::Occupied(slot) if selected => slot.into_mut(),
                 btree_map::Entry::Occupied(_) => continue,
             };
-            let change = fold
-                .push(index, tree.as_ref(), charge)
-                .map_err(error::external("extrinsics alignment"))?;
+            let change =
+                fold.push(index, tree.as_ref()).map_err(error::external("extrinsics alignment"))?;
             if let Some(difference) = change {
                 let name = name.expect("only scans align several declarations");
                 let column = match field {
@@ -626,8 +597,7 @@ fn align_bodies(
     let mut shapes = BTreeMap::new();
     for (field, fold) in folds {
         if fold.runs.first().is_some_and(|(index, _)| *index >= start) {
-            let shape =
-                fold.finish(start, charge).map_err(error::external("extrinsics alignment"))?;
+            let shape = fold.finish(start).map_err(error::external("extrinsics alignment"))?;
             let _ = shapes.insert(field, shape);
         }
     }
@@ -668,8 +638,7 @@ fn body_schema(
 }
 
 fn body_field(shape: Shape) -> Result<FieldRef> {
-    let (selection, _owner) =
-        shape.finish(FieldMode::Public).map_err(error::external("extrinsics"))?;
+    let selection = shape.finish(FieldMode::Public).map_err(error::external("extrinsics"))?;
     Ok(Arc::new(selection.field().as_ref().clone().with_nullable(true)))
 }
 
@@ -759,14 +728,13 @@ mod tests {
             let field = Tree::Option(Box::new(Tree::Bytes(None)));
             Tree::Record(vec![(Some(String::from(name)), field)])
         });
-        let mut charge = Charge::default();
         let mut fold = Fold::value(Vec::new());
         for (index, slot) in [0, 0, 1, 2, 2].into_iter().enumerate().rev() {
-            let change = fold.push(index, &declarations[slot], &mut charge).unwrap();
+            let change = fold.push(index, &declarations[slot]).unwrap();
             assert!(change.is_none());
         }
         assert_eq!(fold.runs.len(), declarations.len());
-        let column = fold.finish(0, &mut charge).unwrap().column().unwrap();
+        let column = fold.finish(0).unwrap().column().unwrap();
         let DataType::Struct(fields) = column.field().data_type() else { panic!("record") };
         assert!(fields.iter().map(|field| field.name().as_str()).eq(["index", "amount", "flag"]));
         assert!(fields.iter().all(|field| matches!(field.data_type(), DataType::Struct(_))));
@@ -775,12 +743,8 @@ mod tests {
     #[test]
     fn shape_encodes_native_literals() {
         let tree = Tree::Compact(Box::new(Tree::Primitive(TypeDefPrimitive::U32)));
-        let mut charge = Charge::default();
-        let shape = Shape::bound("key", &tree, &mut charge).unwrap();
+        let shape = Shape::bound("key", &tree, &mut Charge::default()).unwrap();
         let values = UInt32Array::from(vec![64]);
-        assert_eq!(
-            shape.native_literal(&values, 0, None, &mut charge).unwrap(),
-            Some(Compact(64_u32).encode())
-        );
+        assert_eq!(shape.native_literal(&values, 0, None).unwrap(), Some(Compact(64_u32).encode()));
     }
 }

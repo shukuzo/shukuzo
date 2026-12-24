@@ -39,7 +39,7 @@ use shukuzo_store::import::{Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, schema};
 
 use crate::block::set::BlockSet;
-use crate::boundary::{Client, ReplyBuffer};
+use crate::boundary::Client;
 use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
@@ -115,14 +115,7 @@ impl Reader {
         blocks: RangeInclusive<u32>,
         written: &dyn fmt::Display,
     ) -> Result<Self> {
-        let sources = storage::Rows::changes(
-            &statement.client,
-            Kind::Sources,
-            "",
-            "",
-            &blocks,
-            &mut Charge::default(),
-        )?;
+        let sources = storage::Rows::changes(&statement.client, Kind::Sources, "", "", &blocks)?;
         let written = format!("{written}");
         Ok(Self { client: Arc::clone(&statement.client), blocks, written, sources })
     }
@@ -183,11 +176,8 @@ impl<'input> Records<'input> {
         mut each: F,
     ) -> Result<()> {
         let mut next: u32 = 0;
-        let walked = self.run.scan.scan_members(
-            &mut self.input,
-            self.count,
-            &mut Charge::default(),
-            |index, bytes, found| {
+        let walked =
+            self.run.scan.scan_members(&mut self.input, self.count, |index, bytes, found| {
                 next = index + 1;
                 let posted = self.witnesses.and_then(|list| list.first());
                 if posted.is_some_and(|posting| posting.index != index) {
@@ -206,8 +196,7 @@ impl<'input> Records<'input> {
                     Ok(_) => ControlFlow::Continue(()),
                     Err(failure) => ControlFlow::Break(Err(failure)),
                 }
-            },
-        );
+            });
         if let ControlFlow::Break(read) =
             walked.map_err(StoreError::from).map_err(at_record(self.block, next))?
         {
@@ -344,13 +333,8 @@ impl RecordScan {
             return Err(StoreError::UnsupportedMetadata);
         }
         let field = Arc::new(Field::new("record", DataType::Null, true));
-        let scan = Program::reporting(
-            &record,
-            &Selection::new(field),
-            Report::Event(event),
-            &mut Charge::default(),
-        )
-        .map_err(alignment_error)?;
+        let scan = Program::reporting(&record, &Selection::new(field), Report::Event(event))
+            .map_err(alignment_error)?;
         Ok(Self { scan, outer, selected, storage })
     }
 }
@@ -386,12 +370,7 @@ fn schema_of(selection: &Selection, direct: usize, payload: Option<FieldRef>) ->
     Ok(Arc::new(Schema::new(fields)))
 }
 
-pub(crate) fn fields(
-    client: &Client,
-    head: u32,
-    arm: Option<&calls::Arm>,
-    charge: &mut Charge,
-) -> Result<SchemaRef> {
+pub(crate) fn fields(client: &Client, head: u32, arm: Option<&calls::Arm>) -> Result<SchemaRef> {
     let blocks = head..=head;
     let sources = client
         .timeline(Kind::Sources, String::new(), String::new(), blocks.clone())
@@ -410,10 +389,10 @@ pub(crate) fn fields(
     let Ok(EventRecord { record, event: _, position: direct }) = EventRecord::of(definition) else {
         return Ok(base_schema());
     };
-    let (selection, _owner) = Shape::bound("record", record.tree, charge)
+    let selection = Shape::bound("record", record.tree, &mut Charge::default())
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(error::external("events"))?;
-    let payload = arm.map(|arm| arm.payload_field(client, Kind::Event, charge)).transpose()?;
+    let payload = arm.map(|arm| arm.payload_field(client, Kind::Event)).transpose()?;
     schema_of(&selection, direct, payload)
 }
 
@@ -448,13 +427,7 @@ pub(crate) fn ordinary(
 ) -> Result<ViewTable> {
     let reader = Reader::open(statement, blocks.clone(), written)?;
     let typed = match arm {
-        Some(arm) => Some(calls::Runs::open(
-            &statement.client,
-            Kind::Event,
-            arm,
-            &blocks,
-            &mut Charge::default(),
-        )?),
+        Some(arm) => Some(calls::Runs::open(&statement.client, Kind::Event, arm, &blocks)?),
         None => None,
     };
     let input = Input::try_new(statement, reader, typed, fields)?;
@@ -484,9 +457,7 @@ pub(crate) fn indexed(
     written: &str,
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
-        let mut charge = Charge::default();
-        let empty =
-            fields(&statement.client, statement.client.open().head.number, None, &mut charge)?;
+        let empty = fields(&statement.client, statement.client.open().head.number, None)?;
         return Ok(ViewTable::new(table::empty(empty)?, None));
     }
     let reader = Reader::open(statement, blocks.clone(), &written)?;
@@ -545,7 +516,6 @@ impl Input {
         if matches!(fields, RecordFields::Fixed) {
             return Ok(input);
         }
-        let mut scratch = Charge::default();
         let mut records = Vec::new();
         for (blocks, name) in input.reader.sources() {
             let rows = storage::Rows::changes(
@@ -554,17 +524,10 @@ impl Input {
                 &name.pallet,
                 &name.name,
                 &blocks,
-                &mut scratch,
             )?;
             for (_, span, row) in rows.typed(&blocks) {
                 if let Ok(Some(definition)) = row.definition() {
-                    table::push(
-                        &mut records,
-                        (*span.start(), Arc::clone(definition)),
-                        &mut scratch,
-                    )
-                    .map_err(StoreError::from)
-                    .map_err(at_block(*span.start()))?;
+                    records.push((*span.start(), Arc::clone(definition)));
                 }
             }
         }
@@ -574,21 +537,16 @@ impl Input {
         for (index, (_, definition)) in records.iter().enumerate().rev() {
             let Ok(record) = EventRecord::of(definition) else { continue };
             let _ = direct.get_or_insert(record.position);
-            if fold
-                .push(index, record.record.tree, &mut scratch)
-                .map_err(error::external("events"))?
-                .is_some()
-            {
+            if fold.push(index, record.record.tree).map_err(error::external("events"))?.is_some() {
                 start = index + 1;
                 input.first = Some(records.get(start).expect("the newest record aligns").0);
                 break;
             }
         }
         if let Some(direct) = direct {
-            let shape = fold.finish(start, &mut scratch).map_err(error::external("events"))?;
+            let shape = fold.finish(start).map_err(error::external("events"))?;
             let ss58 = statement.client.format();
-            let (selection, _owner) =
-                shape.finish(FieldMode::Public).map_err(error::external("events"))?;
+            let selection = shape.finish(FieldMode::Public).map_err(error::external("events"))?;
             input.record = Some((selection.with_ss58(ss58), direct));
         }
         Ok(input)
@@ -600,7 +558,7 @@ impl Input {
             return Err(error::external("events")(AlignmentError::Incompatible));
         }
         if let Some(typed) = &self.typed {
-            typed.check(block, &mut Charge::default())?;
+            typed.check(block)?;
             run.selected = match typed.indices(block) {
                 Some(tags) => Selected::Arm(tags),
                 None => Selected::Absent,
@@ -664,7 +622,6 @@ impl Projection {
     }
 
     fn compile(&self, input: &Input, run: &Run, records: &RecordScan) -> Result<Programs> {
-        let mut charge = Charge::default();
         let (sources, [before_sel, after_sel]) = self.layout(input)?;
         let sides = match (before_sel, after_sel) {
             (None, None) => [None, None],
@@ -675,14 +632,8 @@ impl Projection {
                     return Err(error::external("events")(StoreError::UnsupportedEventShape));
                 };
                 [
-                    compile_side(fields, 0..position, before.as_ref(), &record, &mut charge)?,
-                    compile_side(
-                        fields,
-                        position + 1..fields.len(),
-                        after.as_ref(),
-                        &record,
-                        &mut charge,
-                    )?,
+                    compile_side(fields, 0..position, before.as_ref(), &record)?,
+                    compile_side(fields, position + 1..fields.len(), after.as_ref(), &record)?,
                 ]
             }
         };
@@ -693,7 +644,7 @@ impl Projection {
                 Some(selection) => selection.as_ref(),
                 None => runs.aligned(),
             };
-            runs.payload(*run.blocks.start(), selection, &mut charge)?
+            runs.payload(*run.blocks.start(), selection)?
         } else {
             None
         };
@@ -714,7 +665,6 @@ fn compile_side(
     range: Range<usize>,
     selection: Option<&Selection>,
     record: &Binding<'_>,
-    charge: &mut Charge,
 ) -> Result<Option<Program>> {
     let Some(selection) = selection else { return Ok(None) };
     let slice = fields.get(range.clone()).expect("event field position lies in record");
@@ -728,7 +678,10 @@ fn compile_side(
     }
     let tree = Tree::Record(members);
     let binding = Binding { tree: &tree, definitions: record.definitions, outer: record.outer };
-    Ok(Some(Program::declared(&binding, selection, charge).map_err(error::external("events"))?))
+    Ok(Some(
+        Program::declared(&binding, selection, &mut Charge::default())
+            .map_err(error::external("events"))?,
+    ))
 }
 
 struct Projection {
@@ -1095,7 +1048,7 @@ impl EventsScan {
                 prepared: indexed.prepare(scan.blocks.clone(), scan.direction),
                 cursor: None,
                 batch_rows,
-                reply: ReplyBuffer::new(Charge::default()),
+                reply: Vec::new(),
                 compiled: None,
             };
             Ok(core::iter::from_fn(move || {
@@ -1180,7 +1133,6 @@ impl EventsScan {
                     &self.input.reader.client,
                     rows,
                     core::iter::repeat_n(Some(block), rows),
-                    &mut Charge::default(),
                 )?,
                 _ => continue,
             };
@@ -1214,11 +1166,8 @@ impl EventsScan {
             None
         };
         let reader = &self.input.reader;
-        let errors = crate::errors::Errors::new(
-            &reader.client,
-            crate::errors::ResolutionPoint::Execution,
-            Charge::default(),
-        );
+        let errors =
+            crate::errors::Errors::new(&reader.client, crate::errors::ResolutionPoint::Execution);
         let decoding = Decoding { outer: records.outer.clone(), output, predicate, errors };
         Ok(Compiled { run, records, decoding })
     }
@@ -1567,7 +1516,7 @@ impl EventsStream {
     fn values(&self, blocks: &BlockSet) -> Result<VecDeque<ValueSpan>> {
         let current = self.compiled.as_ref().expect("a value belongs to the current run");
         let blocks = blocks.numbers(self.scan.direction);
-        let mut reply = ReplyBuffer::new(Charge::default());
+        let mut reply = Vec::new();
         let rows = history::as_of_blocks(
             &self.scan.input.reader.client,
             &current.run.source(),
@@ -1625,7 +1574,6 @@ fn event_count(block: u32, bytes: &mut &[u8]) -> Result<u32> {
 #[derive(Default)]
 struct Candidates<'input> {
     rows: Vec<(u32, Record<'input>)>,
-    charge: Charge,
 }
 
 const _: () = assert!(
@@ -1638,9 +1586,8 @@ impl<'input> Candidates<'input> {
         let start = self.rows.len();
         let block = records.block;
         records.walk(|record| {
-            table::push(&mut self.rows, (block, record), &mut self.charge)
-                .map_err(StoreError::from)
-                .map_err(at_block(block))
+            self.rows.push((block, record));
+            Ok(())
         })?;
         if direction == Direction::Reverse {
             self.rows.get_mut(start..).expect("the appended block is the suffix").reverse();
@@ -1668,9 +1615,7 @@ impl<'input> Candidates<'input> {
                 pallet,
                 name,
             };
-            table::push(&mut self.rows, (block, record), &mut self.charge)
-                .map_err(StoreError::from)
-                .map_err(at_block(block))?;
+            self.rows.push((block, record));
         }
         Ok(())
     }
@@ -1686,16 +1631,14 @@ impl Decoding {
             return Ok(None);
         }
         if let Some((predicate, programs)) = &self.predicate {
-            let mut scratch = Charge::default();
             let batch = programs.decode(
                 &scan.input.reader.client,
                 &self.outer,
                 &predicate.schema,
                 &candidates.rows,
                 &mut self.errors,
-                &mut scratch,
             )?;
-            predicate.retain(&batch, &mut candidates.rows, &mut scratch)?;
+            predicate.retain(&batch, &mut candidates.rows)?;
             if candidates.rows.is_empty() {
                 return Ok(None);
             }
@@ -1709,7 +1652,6 @@ impl Decoding {
             &scan.output.schema,
             &candidates.rows,
             &mut self.errors,
-            &mut Charge::default(),
         )?;
         Ok(Some(batch))
     }
@@ -1721,21 +1663,19 @@ impl Programs {
         rows: &[(u32, Record<'_>)],
         side: Side,
         errors: &mut crate::errors::Errors,
-        window: &mut Charge,
     ) -> Result<Option<ArrayRef>> {
         let Some(program) = program else { return Ok(None) };
-        let mut decoder = program.decoder(rows.len(), window).map_err(error::external("events"))?;
+        let mut decoder = program.decoder(rows.len());
         for &(block, row) in rows {
             let resolver = Some((block, errors.as_resolver()));
-            let (next, remaining) = decoder
-                .append_with(row.side(side), resolver, window)
-                .map_err(error::external("events"))?;
+            let (next, remaining) =
+                decoder.append_with(row.side(side), resolver).map_err(error::external("events"))?;
             if !remaining.is_empty() {
                 return Err(error::defect("validated event record left input"));
             }
             decoder = next;
         }
-        decoder.finish(window).map(Some).map_err(error::external("events"))
+        decoder.finish().map(Some).map_err(error::external("events"))
     }
 
     fn decode(
@@ -1745,11 +1685,10 @@ impl Programs {
         schema: &SchemaRef,
         rows: &[(u32, Record<'_>)],
         errors: &mut crate::errors::Errors,
-        window: &mut Charge,
     ) -> Result<RecordBatch> {
         let [before, after] = &self.sides;
-        let before = Self::decode_side(before.as_ref(), rows, Side::Before, errors, window)?;
-        let after = Self::decode_side(after.as_ref(), rows, Side::After, errors, window)?;
+        let before = Self::decode_side(before.as_ref(), rows, Side::Before, errors)?;
+        let after = Self::decode_side(after.as_ref(), rows, Side::After, errors)?;
         let before = before.as_ref().map(arrow::array::AsArray::as_struct);
         let after = after.as_ref().map(arrow::array::AsArray::as_struct);
         let mut columns = Vec::with_capacity(self.sources.len());
@@ -1760,28 +1699,21 @@ impl Programs {
                 }
                 Source::Timestamp => {
                     let blocks = rows.iter().map(|row| Some(row.0));
-                    block::time::gather(client, rows.len(), blocks, window)?
+                    block::time::gather(client, rows.len(), blocks)?
                 }
                 Source::Index => {
                     Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.1.index)))
                 }
-                Source::Value => {
-                    self.value.as_ref().expect("a typed event selects its payload").values(
-                        rows.iter().map(|(block, row)| (*block, row.event())),
-                        None,
-                        errors,
-                        window,
-                    )?
-                }
-                Source::Encoded => {
-                    bytes::binary(rows.iter().map(|(_, row)| Some(row.event())), window)
-                        .map_err(error::external("events"))?
-                }
-                Source::Pallet => {
-                    bytes::outer(outer, rows.iter().map(|(_, row)| row.pallet), window)
-                        .map_err(error::external("events"))?
-                }
-                Source::Name => bytes::outer(outer, rows.iter().map(|(_, row)| row.name), window)
+                Source::Value => self
+                    .value
+                    .as_ref()
+                    .expect("a typed event selects its payload")
+                    .values(rows.iter().map(|(block, row)| (*block, row.event())), None, errors)?,
+                Source::Encoded => bytes::binary(rows.iter().map(|(_, row)| Some(row.event())))
+                    .map_err(error::external("events"))?,
+                Source::Pallet => bytes::outer(outer, rows.iter().map(|(_, row)| row.pallet))
+                    .map_err(error::external("events"))?,
+                Source::Name => bytes::outer(outer, rows.iter().map(|(_, row)| row.name))
                     .map_err(error::external("events"))?,
                 Source::Record { side, slot } => {
                     let record = match side {
@@ -1806,7 +1738,7 @@ struct IndexedCursor {
     /// The open run's postings and the entry they name events of.
     cursor: Option<(Entry, lookup::GroupedCursor)>,
     batch_rows: usize,
-    reply: ReplyBuffer,
+    reply: Vec<u8>,
     compiled: Option<Compiled>,
 }
 

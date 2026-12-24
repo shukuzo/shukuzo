@@ -812,8 +812,8 @@ fn encoding_run_splits_keys_at_encoding_change_boundary() {
             &mut charge,
         )
         .unwrap();
-        let encoding = declarations.encoding(&mut charge).unwrap();
-        let [older, newer] = encoding.prefixes(&value, 0, None, &mut charge).unwrap();
+        let encoding = declarations.encoding().unwrap();
+        let [older, newer] = encoding.prefixes(&value, 0, None).unwrap();
         assert_eq!(older.is_some(), framed, "block {block}");
         assert!(newer.is_some());
     }

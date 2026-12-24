@@ -21,44 +21,25 @@ pub(crate) fn read<'input>(input: &mut &'input [u8]) -> Result<&'input [u8], Dec
     program::take(input, program::to_usize(length))
 }
 
-/// Admits one offset per row and the final offset before building a byte column.
-pub fn offsets(rows: usize, charge: &mut Charge) -> Result<(), DecodeError> {
-    admission::reserve(charge, (rows + 1) * size_of::<i32>())
-}
-
 /// Copies the selected byte strings into a single allocation of known size.
 pub fn binary<'input, I: ExactSizeIterator<Item = Option<&'input [u8]>> + Clone>(
     values: I,
-    charge: &mut Charge,
 ) -> Result<ArrayRef, DecodeError> {
     let bytes = values.clone().flatten().map(<[u8]>::len).sum();
     program::extent(bytes, 0)?;
-    offsets(values.len(), charge)?;
-    admission::reserve(charge, bytes + values.len().div_ceil(8))?;
     let mut column = BinaryBuilder::with_capacity(values.len(), bytes);
     column.extend(values);
     Ok(Arc::new(column.finish()))
 }
 
-/// The caller admits offsets and starts with zero payload capacity.
+/// Appends one value while the column's payload keeps within its offsets.
 pub fn append<T: ByteArrayType<Offset = i32>>(
     column: &mut GenericByteBuilder<T>,
     value: &T::Native,
-    charge: &mut Charge,
 ) -> Result<(), DecodeError> {
     let bytes: &[u8] = value.as_ref();
     program::extent(column.values_slice().len(), program::to_u64(bytes.len()))?;
-    let needed = column.values_slice().len() + bytes.len();
-    let capacity = column.values_capacity();
-    let held = charge.bytes();
-    if needed > capacity {
-        let next = needed.max(8).max(capacity.saturating_mul(2));
-        admission::reserve(charge, next)?;
-    }
     column.append_value(value);
-    if needed > capacity {
-        charge.record(held + (column.values_capacity() - capacity));
-    }
     Ok(())
 }
 
@@ -80,7 +61,6 @@ pub(crate) fn tags<'name, Names: ExactSizeIterator<Item = &'name str> + Clone>(
 pub fn outer<I: ExactSizeIterator<Item = u32> + Clone>(
     outer: &program::walk::Stored,
     ids: I,
-    charge: &mut Charge,
 ) -> Result<ArrayRef, DecodeError> {
-    Ok(Arc::new(tags(ids.map(|id| outer.label(id)), charge)?))
+    Ok(Arc::new(tags(ids.map(|id| outer.label(id)), &mut Charge::default())?))
 }

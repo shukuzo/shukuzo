@@ -139,8 +139,7 @@ async fn query_arguments_reencode_exactly() {
                 assert_eq!(result.column(0), &values.column(1).slice(row, 1));
                 let field = index_domain.field();
                 let array = crate::relation::array(&parameter, field).unwrap();
-                let bytes =
-                    index_domain.literal(array.as_ref(), 0, None, &mut charge).unwrap().unwrap();
+                let bytes = index_domain.literal(array.as_ref(), 0, None).unwrap().unwrap();
                 assert_eq!(bytes, encoded([3, 5][row]), "index");
             }
         }

@@ -9,7 +9,7 @@ use shukuzo_core::decode::program::declared::{Report, Selection, Site};
 use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::extrinsic::table::{Payload, Signer};
-use shukuzo_core::memory::{Charge, MemoryError};
+use shukuzo_core::memory::MemoryError;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::AlignmentError;
@@ -29,20 +29,16 @@ pub(crate) fn storage_members<'key>(
     entry: &Entry,
     key: &'key [u8],
     block: u32,
-    admit: &mut Charge,
 ) -> Result<Vec<Member<'key>>, StoreError> {
     let Entry::Main(prefix) = entry else { return Err(StoreError::UnsupportedEntry) };
     let Some(suffix) = key.strip_prefix(prefix.bytes()) else {
-        let failure = key_error(block, key, StoreError::UnexpectedKey, admit)?;
-        return Err(failure);
+        return Err(key_error(block, key, StoreError::UnexpectedKey));
     };
-    let mut members = Vec::new();
-    admit.reserve(&mut members, positions.len())?;
+    let mut members = Vec::with_capacity(positions.len());
     let decoded = shukuzo_core::storage::key_parts(
         keys,
         storage.storage().root.hashers(),
         suffix,
-        admit,
         |part, bytes| {
             if let Some(&(_, declaration)) = positions.iter().find(|&&(index, _)| index == part) {
                 members.push(Member { declaration, bytes });
@@ -52,22 +48,15 @@ pub(crate) fn storage_members<'key>(
     if let Err(error) = decoded {
         let error = StoreError::from(error).reservation();
         if error.kind() == ErrorKind::Source {
-            let failure = key_error(block, key, error, admit)?;
-            return Err(failure);
+            return Err(key_error(block, key, error));
         }
         return Err(error);
     }
     Ok(members)
 }
 
-fn key_error(
-    block: u32,
-    key: &[u8],
-    error: StoreError,
-    admit: &mut Charge,
-) -> Result<StoreError, StoreError> {
-    admit.grow(key.len())?;
-    Ok(at_input(block, IndexInput::Key(Box::from(key)), error))
+fn key_error(block: u32, key: &[u8], error: StoreError) -> StoreError {
+    at_input(block, IndexInput::Key(Box::from(key)), error)
 }
 
 pub(crate) fn signer<'encoded>(
@@ -75,9 +64,8 @@ pub(crate) fn signer<'encoded>(
     payload: &mut Payload<'encoded>,
     block: u32,
     position: u32,
-    admit: &mut Charge,
 ) -> Result<Option<&'encoded [u8]>, StoreError> {
-    signer.account(payload, admit).map_err(|error| {
+    signer.account(payload).map_err(|error| {
         at_input(block, IndexInput::Signer(position), StoreError::from(error).reservation())
     })
 }
@@ -105,34 +93,27 @@ impl Events {
     pub(crate) fn try_new(
         storage: &Resolved,
         domains: &[(&str, &Arc<TypeDomain>)],
-        admit: &mut Charge,
     ) -> Result<Self, StoreError> {
         let declared::EventRecord { record, event, position: _ } = storage.event_record()?;
         let outer = storage.outer(OuterEnum::Event)?.clone();
         if !outer.has_pallets() {
             return Err(StoreError::UnsupportedMetadata);
         }
-        let mut targets = Vec::new();
-        admit.reserve(&mut targets, domains.len())?;
-        for &(_, domain) in domains {
-            targets.push(Target { domain: Arc::clone(domain), slots: Vec::new() });
-        }
+        let mut targets: Vec<_> = domains
+            .iter()
+            .map(|&(_, domain)| Target { domain: Arc::clone(domain), slots: Vec::new() })
+            .collect();
         let mut next_report: u32 = 1;
-        let mut bind = admit.split(0);
         let field = Arc::new(Field::new("record", DataType::Null, true));
         let program = Program::reporting(
             &record,
             &Selection::new(field),
             Report::Occurrences {
                 event,
-                select: &mut |site| {
-                    bind_aliases(&site, domains, &mut targets, &mut next_report, &mut bind)
-                },
+                select: &mut |site| bind_aliases(&site, domains, &mut targets, &mut next_report),
             },
-            admit,
         )
         .map_err(alignment_error)?;
-        admit.absorb(bind);
         Ok(Self { program, outer, targets })
     }
 
@@ -146,7 +127,6 @@ impl Events {
         block: u32,
         value: &'value [u8],
         names: &mut Ordinals<[u8; 2]>,
-        admit: &mut Charge,
         mut emit: F,
     ) -> Result<bool, StoreError> {
         let mut input = value;
@@ -154,22 +134,14 @@ impl Events {
             .map_err(|error| at_input(block, IndexInput::Event(None), StoreError::from(error)))?
             .0;
         let mut next = 0;
-        let mut walk = admit.split(0);
-        let decoded =
-            self.program.scan_members(&mut input, count, &mut walk, |position, record, found| {
-                next = position + 1;
-                match self.record(
-                    &Record { block, position, bytes: record },
-                    found,
-                    names,
-                    admit,
-                    &mut emit,
-                ) {
-                    Ok(true) => ControlFlow::Continue(()),
-                    Ok(false) => ControlFlow::Break(Ok(())),
-                    Err(error) => ControlFlow::Break(Err(error)),
-                }
-            });
+        let decoded = self.program.scan_members(&mut input, count, |position, record, found| {
+            next = position + 1;
+            match self.record(&Record { block, position, bytes: record }, found, names, &mut emit) {
+                Ok(true) => ControlFlow::Continue(()),
+                Ok(false) => ControlFlow::Break(Ok(())),
+                Err(error) => ControlFlow::Break(Err(error)),
+            }
+        });
         match decoded.map_err(|error| {
             at_input(block, IndexInput::Event(Some(next)), StoreError::from(error).reservation())
         })? {
@@ -191,7 +163,6 @@ impl Events {
         source: &Record<'value>,
         found: &[ScannedMember],
         names: &mut Ordinals<[u8; 2]>,
-        admit: &mut Charge,
         emit: &mut F,
     ) -> Result<bool, StoreError> {
         let Record { block, position, bytes: record } = *source;
@@ -211,8 +182,7 @@ impl Events {
         names.push(Occurrence::EventNames, tags, block, position, &[]);
         let payload = event.range().start + 2;
         for (at, Target { domain, slots }) in self.targets.iter().enumerate() {
-            let mut scratch = admit.split(0);
-            let values = match occurrences(domain, slots, source, members, payload, &mut scratch) {
+            let values = match occurrences(domain, slots, source, members, payload) {
                 Ok(values) => values,
                 Err(error @ StoreError::InvalidIndexInput { block: _, input: _, cause: _ }) => {
                     if !emit(at, Err(error))? {
@@ -223,7 +193,6 @@ impl Events {
                 Err(error) => return Err(error),
             };
             for member in values {
-                admit.grow(member.len() + size_of::<Event<'_>>())?;
                 if !emit(at, Ok(Event { member, tags, position }))? {
                     return Ok(false);
                 }
@@ -234,14 +203,13 @@ impl Events {
 }
 
 /// The distinct occurrences in `domain` of the members `found` within the event payload of the
-/// record `source`, charged to `scratch`.
+/// record `source`.
 fn occurrences<'record>(
     domain: &TypeDomain,
     slots: &[(u32, usize)],
     source: &Record<'record>,
     found: &[ScannedMember],
     payload: usize,
-    scratch: &mut Charge,
 ) -> Result<BTreeSet<Cow<'record, [u8]>>, StoreError> {
     let Record { block, position, bytes: record } = *source;
     let mut values = BTreeSet::<Cow<'record, [u8]>>::new();
@@ -259,21 +227,15 @@ fn occurrences<'record>(
         let plain = member.plain(record, &mut integer).map_err(|error| {
             at_input(block, IndexInput::Event(Some(position)), StoreError::from(error))
         })?;
-        let mut member_charge = scratch.split(0);
-        let value = domain.encoded(declaration, plain, &mut member_charge).map_err(|error| {
+        let value = domain.encoded(declaration, plain).map_err(|error| {
             at_input(block, IndexInput::Event(Some(position)), alignment_error(error))
         })?;
         if values.contains(value.as_ref()) {
             continue;
         }
-        scratch.absorb(member_charge);
-        scratch.grow(crate::availability::tree_bytes::<Cow<'_, [u8]>>(2)?)?;
         let value = match value {
             Cow::Borrowed(bytes) if bytes == raw => Cow::Borrowed(raw),
-            Cow::Borrowed(bytes) => {
-                scratch.grow(bytes.len())?;
-                Cow::Owned(Vec::from(bytes))
-            }
+            Cow::Borrowed(bytes) => Cow::Owned(Vec::from(bytes)),
             Cow::Owned(bytes) => Cow::Owned(bytes),
         };
         let _ = values.insert(value);
@@ -326,7 +288,6 @@ fn bind_aliases(
     domains: &[(&str, &Arc<TypeDomain>)],
     targets: &mut [Target],
     next_report: &mut u32,
-    bind: &mut Charge,
 ) -> Result<Option<u32>, AlignmentError> {
     let Site::Stored(aliases) = *site else { return Ok(None) };
     let mut matched = false;
@@ -337,7 +298,6 @@ fn bind_aliases(
         };
         let slot = usize::try_from(slot)
             .map_err(|_overflow| AlignmentError::Memory(MemoryError::Overflow))?;
-        bind.reserve(&mut target.slots, 1)?;
         target.slots.push((*next_report, slot));
         matched = true;
     }

@@ -7,7 +7,6 @@ use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, InListExpr, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::ss58::Format;
 
@@ -125,7 +124,6 @@ fn listed<Paired: Fn(&Column, &DataType) -> Option<usize>>(
             _ => (core::slice::from_ref(operand), core::slice::from_ref(&values)),
         };
     let hashers = declared.hashers();
-    let mut charge = Charge::default();
     let mut bound = Vec::new();
     // reason: the struct has a column for each of its operands.
     for (member, column) in operands.iter().zip(columns) {
@@ -135,7 +133,7 @@ fn listed<Paired: Fn(&Column, &DataType) -> Option<usize>>(
         let Some(root) = paired(key, column.data_type()) else { continue };
         let Some(&hasher) = hashers.get(root) else { continue };
         let value = ColumnarValue::Array(Arc::clone(column));
-        let part = KeyPart::bind(declared, root, hasher, &value, KeyUse::Candidate, &mut charge)?;
+        let part = KeyPart::bind(declared, root, hasher, &value, KeyUse::Candidate)?;
         bound.push((root, column, part));
     }
     if bound.is_empty() {
@@ -150,7 +148,7 @@ fn listed<Paired: Fn(&Column, &DataType) -> Option<usize>>(
                 continue;
             }
             let mut encoded = Vec::new();
-            if !part.append(row, ss58, &mut encoded, &mut charge)? {
+            if !part.append(row, ss58, &mut encoded)? {
                 continue 'rows;
             }
             *parts.get_mut(*root).expect("a bound part has a hasher") = Some(encoded);

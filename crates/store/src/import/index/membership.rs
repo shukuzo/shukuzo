@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 
 use parity_scale_codec::Encode as _;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
@@ -53,7 +52,6 @@ enum WriteCheck {
 impl Transition<'_> {
     pub(crate) fn rows(
         &self,
-        admit: &mut Charge,
         snapshot: Option<&mut Vec<crate::file::Row>>,
         output: &mut Vec<crate::file::Row>,
     ) -> Result<(), StoreError> {
@@ -61,16 +59,15 @@ impl Transition<'_> {
         let Some(suffix) = self.key.strip_prefix(prefix.bytes()) else {
             return Err(StoreError::UnexpectedKey);
         };
-        let mut scratch = admit.split(0);
-        let before = self.inputs(&self.before, self.key, WriteCheck::Present, &mut scratch)?;
+        let before = self.inputs(&self.before, self.key, WriteCheck::Present)?;
         let verify = if self.written && !self.before.present {
             WriteCheck::Written
         } else {
             WriteCheck::Present
         };
-        let after = self.inputs(&self.after, self.key, verify, &mut scratch)?;
+        let after = self.inputs(&self.after, self.key, verify)?;
         if let Some(snapshot) = snapshot {
-            for member in values(&self.after, &after, &mut scratch)? {
+            for member in values(&self.after, &after)? {
                 snapshot.push(crate::import::index::indexed(
                     &(member.as_ref(), self.entry, suffix),
                     self.block,
@@ -80,9 +77,9 @@ impl Transition<'_> {
         }
         let changes = match self.boundary {
             Some(boundary) => {
-                boundary.changes(&before, &after, &mut scratch).map_err(extract::alignment_error)?
+                boundary.changes(&before, &after).map_err(extract::alignment_error)?
             }
-            None => unframed(&self.before, &self.after, &before, &after, &mut scratch)?,
+            None => unframed(&self.before, &self.after, &before, &after)?,
         };
         for (mut term, present) in changes {
             let extra = self
@@ -91,14 +88,9 @@ impl Transition<'_> {
                 .checked_add(suffix.encoded_size())
                 .and_then(|bytes| bytes.checked_add(crate::file::raw::PRESENCE_BYTES))
                 .ok_or(StoreError::SizeOverflow)?;
-            scratch.reserve(&mut term, extra)?;
+            term.reserve_exact(extra);
             self.entry.encode_to(&mut term);
             suffix.encode_to(&mut term);
-            if output.len() == output.capacity() {
-                let additional = output.len().max(1);
-                admit.reserve(output, additional)?;
-            }
-            admit.absorb(scratch.split(term.capacity()));
             let presence = if present { Presence::Present } else { Presence::Absent };
             output.push(crate::file::raw::presence(term, self.block, presence));
         }
@@ -110,7 +102,6 @@ impl Transition<'_> {
         state: &KeyPresence<'_>,
         key: &'key [u8],
         validate_write: WriteCheck,
-        admit: &mut Charge,
     ) -> Result<Vec<Member<'key>>, StoreError> {
         let Some(declared) = state.declaration else { return Ok(Vec::new()) };
         if !state.present && matches!(validate_write, WriteCheck::Present) {
@@ -123,7 +114,6 @@ impl Transition<'_> {
             self.entry,
             key,
             self.block,
-            admit,
         )?;
         if !state.present {
             members.clear();
@@ -137,19 +127,14 @@ fn unframed(
     newer: &KeyPresence<'_>,
     before: &[Member<'_>],
     after: &[Member<'_>],
-    admit: &mut Charge,
 ) -> Result<Vec<(Vec<u8>, bool)>, StoreError> {
-    let before = values(older, before, admit)?;
-    let after = values(newer, after, admit)?;
+    let before = values(older, before)?;
+    let after = values(newer, after)?;
     let mut changes = Vec::new();
     for (present, diff) in [(false, before.difference(&after)), (true, after.difference(&before))] {
         for member in diff {
-            if changes.len() == changes.capacity() {
-                let additional = changes.len().max(1);
-                admit.reserve(&mut changes, additional)?;
-            }
             changes.push((
-                boundary::prefix(member.as_ref(), None, admit).map_err(extract::alignment_error)?,
+                boundary::prefix(member.as_ref(), None).map_err(extract::alignment_error)?,
                 present,
             ));
         }
@@ -160,15 +145,13 @@ fn unframed(
 fn values<'key>(
     state: &KeyPresence<'_>,
     members: &[Member<'key>],
-    admit: &mut Charge,
 ) -> Result<BTreeSet<Cow<'key, [u8]>>, StoreError> {
     let Some(declared) = state.declaration else { return Ok(BTreeSet::new()) };
     let mut values = BTreeSet::new();
-    admit.grow(crate::availability::tree_bytes::<Cow<'_, [u8]>>(members.len() * 2)?)?;
     for member in members {
         let encoded = declared
             .domain
-            .encoded(member.declaration, member.bytes, admit)
+            .encoded(member.declaration, member.bytes)
             .map_err(extract::alignment_error)?;
         let _ = values.insert(encoded);
     }

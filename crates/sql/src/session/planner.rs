@@ -347,11 +347,7 @@ impl RelationPlanner for VersionPlanner {
             }) && provider.get_table_source(entry.clone()).is_err()
             {
                 let head = statement.client.open().head.number;
-                let _ = statement.storage_declarations(&entry, head)?.point(
-                    &entry,
-                    head,
-                    &mut shukuzo_core::memory::Charge::default(),
-                )?;
+                let _ = statement.storage_declarations(&entry, head)?.point(&entry, head)?;
             }
         }
         Ok(RelationPlanning::Original(Box::new(relation)))

@@ -14,7 +14,7 @@ use shukuzo_store::{StoreError, code, file};
 use crate::session::control::StatementControl;
 use crate::storage::declared::selection;
 use crate::storage::{Aligned, Declaration, Declared, KeyPart, KeyUse};
-use crate::{error, errors, lookup};
+use crate::{error, errors};
 
 /// One entry, typed at the session block, with the history that encodes its keys and values.
 pub(crate) struct Reader<'query> {
@@ -49,16 +49,13 @@ impl Slot {
 impl Reader<'_> {
     /// Reads each group of keys once, restoring argument order before decoding their values.
     pub(crate) fn values(&self, keys: &[ColumnarValue], blocks: &UInt32Array) -> Result<ArrayRef> {
-        let mut charge = Charge::default();
-        let mut work = charge.split(0);
-        let requests = self.requests(blocks, &mut work)?;
+        let requests = self.requests(blocks)?;
         let client = self.history.client();
         let format = client.format();
         let domain = self.columns.domain("value").expect("an entry returns its value");
         let layout = domain.selection().with_ss58(format);
         let mut runs = Vec::new();
-        let mut values = Vec::new();
-        work.reserve(&mut values, blocks.len()).map_err(lookup::memory)?;
+        let mut values = Vec::with_capacity(blocks.len());
         values.resize_with(blocks.len(), || None);
         let mut pending = requests.as_slice();
         // Bound: each group includes the first outstanding request.
@@ -71,41 +68,39 @@ impl Reader<'_> {
             let (group, rest) =
                 pending.split_at_checked(count).expect("the group is a prefix of the requests");
             pending = rest;
-            let program = self.compile_value(declared, first.block, &layout, &mut work)?;
-            self.read(keys, group, declared, runs.len(), &mut values, &mut work)?;
-            work.reserve(&mut runs, 1).map_err(lookup::memory)?;
+            let program = self.compile_value(declared, first.block, &layout)?;
+            self.read(keys, group, declared, runs.len(), &mut values)?;
             runs.push((program, declared.storage().default_value()));
         }
         let Some((first, _)) = runs.first() else {
             return Ok(arrow::array::new_null_array(domain.field().data_type(), blocks.len()));
         };
         let mut errors = if domain.uses_errors() {
-            Some(errors::Errors::new(client, errors::ResolutionPoint::Execution, work.split(0)))
+            Some(errors::Errors::new(client, errors::ResolutionPoint::Execution))
         } else {
             None
         };
-        let mut decoder = first.decoder(blocks.len(), &mut charge).map_err(invalid)?;
+        let mut decoder = first.decoder(blocks.len());
         let mut active = 0;
         for value in &values {
             let Some(value) = value else {
-                decoder.append_null(&mut charge).map_err(invalid)?;
+                decoder.append_null();
                 continue;
             };
             let (program, default) = runs.get(value.run).expect("a value belongs to one run");
             let Some(bytes) = value.bytes(*default)? else {
-                decoder.append_null(&mut charge).map_err(invalid)?;
+                decoder.append_null();
                 continue;
             };
             if value.run != active {
-                decoder =
-                    decoder.bind(program, &mut charge).map_err(error::external("entry value"))?;
+                decoder = decoder.bind(program).map_err(error::external("entry value"))?;
                 active = value.run;
             }
             let resolver = errors.as_mut().map(|errors| (value.block, errors.as_resolver()));
             let (next, rest) =
-                decoder.append_with(bytes, resolver, &mut charge).map_err(invalid).map_err(
-                    |error| error.context(format!("{} at block {}", self.name, value.block)),
-                )?;
+                decoder.append_with(bytes, resolver).map_err(invalid).map_err(|error| {
+                    error.context(format!("{} at block {}", self.name, value.block))
+                })?;
             if !rest.is_empty() {
                 return Err(DataFusionError::Execution(format!(
                     "{} at block {} leaves {} undecoded bytes",
@@ -116,12 +111,11 @@ impl Reader<'_> {
             }
             decoder = next;
         }
-        decoder.finish(&mut charge).map_err(invalid)
+        decoder.finish().map_err(invalid)
     }
 
-    fn requests(&self, blocks: &UInt32Array, work: &mut Charge) -> Result<Vec<Request>> {
-        let mut requests = Vec::new();
-        work.reserve(&mut requests, blocks.len()).map_err(lookup::memory)?;
+    fn requests(&self, blocks: &UInt32Array) -> Result<Vec<Request>> {
+        let mut requests = Vec::with_capacity(blocks.len());
         let head = self.history.client().open().head.number;
         for (index, point) in blocks.iter().enumerate() {
             let Some(block) = point else { continue };
@@ -135,7 +129,7 @@ impl Reader<'_> {
                 )));
             }
             let Some(declared) = self.history.at(self.name, block)? else { continue };
-            self.columns.require(self.history.client(), block, None, work)?;
+            self.columns.require(self.history.client(), block, None)?;
             requests.push(Request { index, block, declared });
         }
         requests.sort_unstable_by_key(|row| row.block);
@@ -149,20 +143,18 @@ impl Reader<'_> {
         declared: &Declaration,
         run: usize,
         values: &mut [Option<Slot>],
-        work: &mut Charge,
     ) -> Result<()> {
         let Entry::Main(prefix) = &declared.entry else {
             unreachable!("pallet storage is in the main trie")
         };
         let format = self.history.client().format();
-        let mut parts = Vec::new();
-        work.reserve(&mut parts, keys.len()).map_err(lookup::memory)?;
+        let mut parts = Vec::with_capacity(keys.len());
         // reason: the signature has one input for every declared hasher.
         for (root, (hasher, key)) in declared.storage().hashers().zip(keys).enumerate() {
-            parts.push(KeyPart::bind(declared, root, hasher, key, KeyUse::Argument, work)?);
+            parts.push(KeyPart::bind(declared, root, hasher, key, KeyUse::Argument)?);
         }
         let shared = if keys.iter().all(|key| matches!(key, ColumnarValue::Scalar(_))) {
-            Some(encoded_key(prefix.bytes(), &parts, 0, format, work)?.map(Bytes::from))
+            Some(encoded_key(prefix.bytes(), &parts, 0, format)?.map(Bytes::from))
         } else {
             None
         };
@@ -170,8 +162,9 @@ impl Reader<'_> {
         for request in requests {
             let key = match &shared {
                 Some(key) => key.clone(),
-                None => encoded_key(prefix.bytes(), &parts, request.index, format, work)?
-                    .map(Bytes::from),
+                None => {
+                    encoded_key(prefix.bytes(), &parts, request.index, format)?.map(Bytes::from)
+                }
             };
             if key.is_some() {
                 let slot = values.get_mut(request.index).expect("one slot per input row");
@@ -204,7 +197,6 @@ impl Reader<'_> {
         declared: &Declaration,
         block: u32,
         selection: &shukuzo_core::decode::program::declared::Selection,
-        charge: &mut Charge,
     ) -> Result<Program> {
         let storage = &declared.wire;
         let (_, loaded) = crate::storage::load_outers(
@@ -213,14 +205,14 @@ impl Reader<'_> {
             &[&storage.root.value],
             &storage.definitions,
             "declarations",
-            charge,
         )?;
         let binding = shukuzo_core::decode::program::declared::Binding {
             tree: &storage.root.value,
             definitions: &storage.definitions,
             outer: loaded.each_ref().map(Option::as_ref),
         };
-        Program::declared(&binding, selection, charge).map_err(error::external("entry value"))
+        Program::declared(&binding, selection, &mut Charge::default())
+            .map_err(error::external("entry value"))
     }
 }
 
@@ -229,18 +221,13 @@ fn encoded_key(
     parts: &[KeyPart],
     row: usize,
     format: Option<shukuzo_core::ss58::Format>,
-    work: &mut Charge,
 ) -> Result<Option<Vec<u8>>> {
-    let mut key = Vec::new();
-    let mut temporary = work.split(0);
-    temporary.reserve(&mut key, prefix.len()).map_err(lookup::memory)?;
-    key.extend_from_slice(prefix);
+    let mut key = Vec::from(prefix);
     for part in parts {
-        if !part.append(row, format, &mut key, &mut temporary)? {
+        if !part.append(row, format, &mut key)? {
             return Ok(None);
         }
     }
-    work.absorb(temporary);
     Ok(Some(key))
 }
 

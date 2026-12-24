@@ -55,7 +55,7 @@ pub(crate) fn run() {
             for count in payload_cases::BATCHES {
                 let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
                 let mut rest = inputs.clone();
-                let mut decode = || columns::finish(columns::fill(&program, &inputs, &mut rest));
+                let mut decode = || columns::fill(&program, &inputs, &mut rest).finish().unwrap();
                 let library = || {
                     let values: Vec<_> = inputs
                         .iter()

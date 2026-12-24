@@ -756,7 +756,7 @@ fn records_with<
     each: F,
 ) -> datafusion::common::Result<()> {
     let run = reader.enter(block, crate::error::declared::Rule::Events)?;
-    let mut reply = crate::boundary::ReplyBuffer::new(Default::default());
+    let mut reply = Vec::new();
     let mut rows = crate::history::as_of_blocks(
         reader.client(),
         &run.source(),
@@ -1474,8 +1474,8 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
                 };
                 assert_eq!(blocks.end(), &block);
                 for body in crate::history::decode::tests::programs(projection) {
-                    let arrow::datatypes::DataType::Struct(members) = body.field().data_type()
-                    else {
+                    let field = body.field();
+                    let arrow::datatypes::DataType::Struct(members) = field.data_type() else {
                         panic!("an extrinsic decodes to a struct")
                     };
                     components.push(

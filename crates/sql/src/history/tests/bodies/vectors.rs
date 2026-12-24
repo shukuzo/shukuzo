@@ -127,7 +127,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), block);
         let encoded_events = event_decl
             .native()
-            .native_literal(batches[0].column(1).as_ref(), 0, ss58, &mut charge)
+            .native_literal(batches[0].column(1).as_ref(), 0, ss58)
             .unwrap()
             .unwrap();
         assert_eq!(&encoded_events, events, "{number} event vector");
@@ -234,7 +234,7 @@ fn check_extrinsics(
         if let Some(signature) = decoded.signature_payload() {
             let address = address_decl
                 .native()
-                .native_literal(addresses.as_ref(), row, ss58, charge)
+                .native_literal(addresses.as_ref(), row, ss58)
                 .unwrap()
                 .unwrap();
             assert_eq!(address, bytes[signature.address_range()]);
@@ -247,7 +247,7 @@ fn check_extrinsics(
             let field = extensions.column_by_name(&version.to_string()).unwrap();
             let encoded = version_decls[&version]
                 .native()
-                .native_literal(field.as_ref(), row, ss58, charge)
+                .native_literal(field.as_ref(), row, ss58)
                 .unwrap()
                 .unwrap();
             assert_eq!(encoded, bytes[payload.range()]);

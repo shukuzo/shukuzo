@@ -1,9 +1,7 @@
 //! Index sources are derived from each runtime's metadata, so these tests exercise the one
 //! derivation that closing, import and pruning share.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use frame_metadata::{RuntimeMetadata, v14, v15, v16};
 use scale_info::form::PortableForm;
@@ -223,8 +221,7 @@ type Sources = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
 fn sources(metadata: &RuntimeMetadata) -> Result<Sources, StoreError> {
     let pallets = schema::pallets(metadata).expect("portable metadata");
     let types = shukuzo_core::schema::registry(metadata).expect("portable metadata");
-    let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 24).unwrap());
-    crate::pruning::indices(types, &pallets, &mut budget.charge(0)?)
+    crate::pruning::indices(types, &pallets)
 }
 
 #[test]
@@ -331,67 +328,4 @@ fn index_sources_refuse_invalid_metadata() {
         sources(&RuntimeMetadata::V14(invalid)),
         Err(StoreError::UnknownType { id: u32::MAX })
     ));
-}
-
-#[test]
-fn index_candidates_release_discarded_sources() {
-    for metadata in metadata() {
-        let pallets = schema::pallets(&metadata).unwrap();
-        let registry = shukuzo_core::schema::registry(&metadata).unwrap();
-        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
-        let before = budget.remaining();
-        let mut charge = budget.charge(0).unwrap();
-        let candidates = crate::pruning::indices(registry, &pallets, &mut charge).unwrap();
-        assert!(!candidates.contains_key(&Entry::Index(type_path::<OtherKey>())));
-        assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
-        assert!(charge.bytes() > 0);
-        drop(candidates);
-        drop(charge);
-        assert_eq!(budget.remaining(), before);
-    }
-}
-
-#[test]
-fn index_candidates_refuse_and_release_query_admission() {
-    for metadata in metadata() {
-        let pallets = schema::pallets(&metadata).unwrap();
-        let registry = shukuzo_core::schema::registry(&metadata).unwrap();
-        let limit = Arc::new(AtomicUsize::new(usize::MAX));
-        let current = Arc::new(AtomicUsize::new(0));
-        let budget = Arc::new(
-            shukuzo_core::memory::Budget::with_reservation(1 << 20, {
-                let limit = Arc::clone(&limit);
-                let current = Arc::clone(&current);
-                move |bytes| {
-                    if bytes > limit.load(Ordering::Relaxed) {
-                        return Err(shukuzo_core::memory::MemoryError::Exhausted);
-                    }
-                    current.store(bytes, Ordering::Relaxed);
-                    Ok(())
-                }
-            })
-            .unwrap(),
-        );
-        let mut charge = budget.charge(0).unwrap();
-        for maximum in [1, 2048] {
-            limit.store(maximum, Ordering::Relaxed);
-            assert_eq!(
-                crate::pruning::indices(registry, &pallets, &mut charge).unwrap_err().kind(),
-                ErrorKind::Exhausted,
-            );
-            assert_eq!(charge.bytes(), 0);
-            assert_eq!(current.load(Ordering::Relaxed), 0);
-            assert_eq!(budget.remaining(), budget.limit());
-        }
-        limit.store(usize::MAX, Ordering::Relaxed);
-        let candidates = crate::pruning::indices(registry, &pallets, &mut charge).unwrap();
-        assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
-        assert!(charge.bytes() > 0);
-        assert_eq!(current.load(Ordering::Relaxed), charge.bytes());
-        assert_eq!(budget.remaining(), budget.limit() - charge.bytes());
-        drop(candidates);
-        drop(charge);
-        assert_eq!(current.load(Ordering::Relaxed), 0);
-        assert_eq!(budget.remaining(), budget.limit());
-    }
 }

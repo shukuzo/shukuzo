@@ -3,7 +3,6 @@
     reason = "the `parity_scale_codec::Encode` derive casts each variant index"
 )]
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -15,14 +14,13 @@ use scale_info::{MetaType, TypeDef, TypeInfo};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::Binding;
-use shukuzo_core::error::ErrorKind;
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::extrinsic::{Envelope, ExtrinsicError};
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::{self, Tree, Wire};
 use shukuzo_core::ss58;
-use shukuzo_test_utils::{allocations, vectors};
+use shukuzo_test_utils::vectors;
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
@@ -129,13 +127,13 @@ fn body(metadata: RuntimeMetadata) -> Body {
 fn round_trip(table: &Body, payload: Vec<u8>, named: bool) -> ArrayRef {
     let bytes = payload.encode();
 
-    let row = table.decode(&[Some(&bytes)], &mut Charge::default()).unwrap();
+    let row = table.decode(&[Some(&bytes)]).unwrap();
     assert_eq!(table.encode(row.as_ref(), 0).unwrap(), bytes);
     if !table.has_signer() {
         assert!(!named);
         return row;
     }
-    let account = table.signed_account(&bytes, &mut Charge::default()).unwrap();
+    let account = table.signed_account(&bytes).unwrap();
     assert_eq!(account.is_some(), named);
     row
 }
@@ -147,15 +145,12 @@ fn extrinsic_rows_match_bodies() {
     for version in [4, 5] {
         let mut payload = Preamble::<(), (), ()>::Bare(version).encode();
         payload.extend(empty().encode());
-        assert_eq!(table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(), None);
+        assert_eq!(table.signed_account(&payload.encode()).unwrap(), None);
         let _ = round_trip(&table, payload, false);
     }
     let check = |table: &Body, payload: Vec<u8>, expected: Option<Vec<u8>>| {
         if let Some(expected) = expected {
-            assert_eq!(
-                table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(),
-                Some(expected.as_slice())
-            );
+            assert_eq!(table.signed_account(&payload.encode()).unwrap(), Some(expected.as_slice()));
             let _ = round_trip(table, payload, true);
         } else {
             let _ = round_trip(table, payload, false);
@@ -198,7 +193,7 @@ fn extrinsic_rows_match_bodies() {
             payload.extend(43_u16.encode());
         }
         payload.extend(amount(47).encode());
-        assert_eq!(table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(), None);
+        assert_eq!(table.signed_account(&payload.encode()).unwrap(), None);
         let _ = round_trip(&table, payload, false);
     }
 
@@ -240,7 +235,7 @@ fn extrinsic_rows_match_bodies() {
     let table = body(metadata(scale_info::meta_type::<MultiAddress<Void, u32>>()));
     let mut payload = Preamble::<(), (), ()>::Bare(4).encode();
     payload.extend(empty().encode());
-    assert_eq!(table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(), None);
+    assert_eq!(table.signed_account(&payload.encode()).unwrap(), None);
     let _ = round_trip(&table, payload, false);
 }
 
@@ -252,7 +247,7 @@ fn a_signed_account_cut_short_is_refused() {
         let mut payload = Preamble::<(), (), ()>::Signed((), (), ()).encode();
         payload.extend_from_slice(address);
         let encoded = payload.encode();
-        let refused = fixed.signed_account(&encoded, &mut Charge::default());
+        let refused = fixed.signed_account(&encoded);
         assert!(
             matches!(
                 refused,
@@ -266,7 +261,7 @@ fn a_signed_account_cut_short_is_refused() {
     let mut payload = Preamble::<(), (), ()>::Signed((), (), ()).encode();
     payload.extend_from_slice(&[0, 1]);
     let encoded = payload.encode();
-    let refused = unfixed.decode(&[Some(&encoded)], &mut Charge::default());
+    let refused = unfixed.decode(&[Some(&encoded)]);
     assert!(matches!(refused, Err(ExtrinsicError::InvalidComponent(_))), "{refused:?}");
 }
 
@@ -287,7 +282,7 @@ fn an_opaque_address_names_no_account_and_keeps_its_bytes() {
         let mut payload = Preamble::<_, _, _>::Signed(&address, [29_u8; 64], 31_u16).encode();
         payload.extend(empty().encode());
         assert!(matches!(
-            table.signed_account(&payload.encode(), &mut Charge::default()),
+            table.signed_account(&payload.encode()),
             Err(ExtrinsicError::UnsupportedSignedAddress)
         ));
         let row = round_trip(&table, payload, false);
@@ -328,7 +323,7 @@ fn kept_extrinsics_reconstruct() {
                 &address[1..]
             });
             let row = table
-                .decode(&[Some(&bytes)], &mut Charge::default())
+                .decode(&[Some(&bytes)])
                 .map_err(|error| format!("{number}/{index}: {error}"))
                 .unwrap();
             if sample == Some(index) {
@@ -347,11 +342,7 @@ fn kept_extrinsics_reconstruct() {
                 );
             }
             assert_eq!(table.encode(row.as_ref(), 0).unwrap(), bytes);
-            assert_eq!(
-                table.signed_account(&bytes, &mut Charge::default()).unwrap(),
-                expected,
-                "{number}/{index}"
-            );
+            assert_eq!(table.signed_account(&bytes).unwrap(), expected, "{number}/{index}");
             count += 1;
         }
     }
@@ -374,7 +365,7 @@ fn extrinsic_extension_versions_cover_the_byte_domain() {
             payload.extend(u16::from(version).encode());
         }
         payload.extend(empty().encode());
-        assert_eq!(table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(), None);
+        assert_eq!(table.signed_account(&payload.encode()).unwrap(), None);
         let _ = round_trip(&table, payload, false);
     }
 }
@@ -431,10 +422,7 @@ fn extrinsic_identity_is_metadata_bound() {
     let canonical_table = body(canonical);
     let row = round_trip(&canonical_table, payload.clone(), true);
     let bytes = canonical_table.encode(row.as_ref(), 0).unwrap();
-    assert_eq!(
-        canonical_table.signed_account(&bytes, &mut Charge::default()).unwrap().unwrap(),
-        address.encode()
-    );
+    assert_eq!(canonical_table.signed_account(&bytes).unwrap().unwrap(), address.encode());
     let signer =
         row.as_any().downcast_ref::<StructArray>().unwrap().column_by_name("address").unwrap();
     let mut expected_buf = [0_u8; 50];
@@ -491,19 +479,14 @@ fn extrinsic_errors_are_exact() {
 
     let metadata = metadata(scale_info::meta_type::<[u8; 32]>());
     let table = body(metadata);
+    assert!(matches!(table.decode(&[Some(&[1])]), Err(ExtrinsicError::Decode(_))));
     assert!(matches!(
-        table.decode(&[Some(&[1])], &mut Charge::default()),
-        Err(ExtrinsicError::Decode(_))
-    ));
-    assert!(matches!(
-        table.decode(&[Some(&[0, 4, 7])], &mut Charge::default()),
+        table.decode(&[Some(&[0, 4, 7])]),
         Err(ExtrinsicError::LengthMismatch { declared: 0, available: 2 })
     ));
     // Index bytes the metadata does not declare are refused at the call column.
     for call in [&[6_u8][..], &[7, 1], &[200, 0]] {
-        let refused = table
-            .decode(&[Some(&[&[4_u8][..], call].concat().encode())], &mut Charge::default())
-            .unwrap_err();
+        let refused = table.decode(&[Some(&[&[4_u8][..], call].concat().encode())]).unwrap_err();
         assert!(
             matches!(
                 refused,
@@ -522,19 +505,19 @@ fn extrinsic_errors_are_exact() {
         }
         assert!(
             matches!(
-                table.decode(&[Some(&vec![header, 0, 7].encode())], &mut Charge::default()),
+                table.decode(&[Some(&vec![header, 0, 7].encode())]),
                 Err(ExtrinsicError::Decode(_))
             ),
             "header {header}"
         );
     }
     assert!(matches!(
-        table.decode(&[Some(&vec![0x45_u8, 255, 7].encode())], &mut Charge::default()),
+        table.decode(&[Some(&vec![0x45_u8, 255, 7].encode())]),
         Err(ExtrinsicError::UnknownVersion { version: 255 })
     ));
     let legacy = body(legacy(scale_info::meta_type::<[u8; 32]>()));
     assert!(matches!(
-        legacy.decode(&[Some(&vec![0x45_u8, 0, 0, 0, 7].encode())], &mut Charge::default()),
+        legacy.decode(&[Some(&vec![0x45_u8, 0, 0, 0, 7].encode())]),
         Err(ExtrinsicError::UnknownVersion { version: 0 })
     ));
 }
@@ -579,7 +562,7 @@ fn extrinsic_batches_preserve_envelopes() {
     encoded.push(None);
 
     let input: Vec<_> = encoded.iter().map(Option::as_deref).collect();
-    let rows = table.decode(&input, &mut Charge::default()).unwrap();
+    let rows = table.decode(&input).unwrap();
     assert_eq!(rows.len(), encoded.len());
     for (row, original) in encoded.iter().enumerate() {
         if let Some(original) = original {
@@ -598,7 +581,7 @@ fn extrinsic_batches_preserve_envelopes() {
     }
     let mut invalid = input.clone();
     invalid[4] = Some(&[1]);
-    let _ = table.decode(&invalid, &mut Charge::default()).unwrap_err();
+    let _ = table.decode(&invalid).unwrap_err();
 }
 
 #[test]
@@ -653,17 +636,11 @@ fn nested_calls_close_to_runtime_depth() {
     let body_bytes = |depth| [&[4_u8][..], &nested(depth)].concat().encode();
     // The walk delimiting a call stops at the runtime's nested call depth.
     assert!(matches!(
-        crate::support::decode::cause(
-            &call_program
-                .decoder(1, &mut charge)
-                .unwrap()
-                .append(&nested(257), &mut charge)
-                .unwrap_err()
-        ),
+        crate::support::decode::cause(&call_program.decoder(1).append(&nested(257)).unwrap_err()),
         DecodeError::RecursionTooDeep
     ));
     // A body's call is the rest of the body, read without a walk.
-    let row = table.decode(&[Some(&body_bytes(257))], &mut Charge::default()).unwrap();
+    let row = table.decode(&[Some(&body_bytes(257))]).unwrap();
     assert_eq!(
         row.as_struct()
             .column_by_name("call")
@@ -677,17 +654,16 @@ fn nested_calls_close_to_runtime_depth() {
     );
     for depth in [21, 256] {
         let encoded = nested(depth);
-        let (decoder, rest) =
-            call_program.decoder(1, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
+        let (decoder, rest) = call_program.decoder(1).append(&encoded).unwrap();
         assert_eq!(rest, [0_u8; 0]);
-        let column = decoder.finish(&mut charge).unwrap();
+        let column = decoder.finish().unwrap();
         assert_eq!(
             column.as_struct().column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
             encoded
         );
         let bytes = body_bytes(depth);
         let row = table
-            .decode(&[Some(&bytes)], &mut Charge::default())
+            .decode(&[Some(&bytes)])
             .map_err(|error| format!("depth {depth}: {error}"))
             .unwrap();
         assert_eq!(table.encode(row.as_ref(), 0).unwrap(), bytes, "depth {depth}");
@@ -717,8 +693,8 @@ fn recursive_addresses_keep_each_rows_bytes_and_metadata() {
     let input: Vec<_> = encoded.iter().map(Option::as_deref).collect();
     let (_, addr_field) = table.selected.find("address").unwrap();
     let selected_body = table.compile_selected(Fields::from(vec![Arc::clone(addr_field)]));
-    let complete = table.decode(&input, &mut Charge::default()).unwrap();
-    let selected = selected_body.decode_with(&input, None, &mut Charge::default()).unwrap();
+    let complete = table.decode(&input).unwrap();
+    let selected = selected_body.decode_with(&input, None).unwrap();
     assert_eq!(selected.as_struct().num_columns(), 1);
     for rows in [complete, selected] {
         assert_eq!(rows.len(), 5);
@@ -739,109 +715,6 @@ fn recursive_addresses_keep_each_rows_bytes_and_metadata() {
 }
 
 #[test]
-fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
-    let table = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
-    let encoded: Vec<_> = [7_u8, 11]
-        .into_iter()
-        .map(|number| {
-            let account = Account::Next(Box::new(Account::Data(vec![number; 32])));
-            let mut payload = Preamble::<_, _, _>::Signed(
-                MultiAddress::<_, u32>::Id(account),
-                [number; 64],
-                u16::from(number),
-            )
-            .encode();
-            payload.extend(empty().encode());
-            payload.encode()
-        })
-        .collect();
-    let input: Vec<_> = encoded.iter().map(|bytes| Some(bytes.as_slice())).collect();
-    let reservation = Budget::with_reservation(64, |size| {
-        if size <= 1 {
-            Ok(())
-        } else {
-            Err(MemoryError::Reservation(Box::new(std::io::Error::from(
-                std::io::ErrorKind::OutOfMemory,
-            ))))
-        }
-    })
-    .unwrap();
-    let mut external = Arc::new(reservation).charge(1).unwrap();
-    let error = table.decode(&input, &mut external).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    let ExtrinsicError::InvalidComponent(DecodeError::Memory(MemoryError::Reservation(source))) =
-        error
-    else {
-        panic!("expected the original reservation error, got {error:?}")
-    };
-    assert_eq!(
-        source.downcast_ref::<std::io::Error>().unwrap().kind(),
-        std::io::ErrorKind::OutOfMemory
-    );
-    assert_eq!(external.bytes(), 1);
-    let (_, addr_field) = table.selected.find("address").unwrap();
-    let selected_body = table.compile_selected(Fields::from(vec![Arc::clone(addr_field)]));
-    for selected in [false, true] {
-        let run = |input: &[Option<&[u8]>], admit: &mut Charge| {
-            if selected {
-                selected_body.decode_with(input, None, admit)
-            } else {
-                table.decode(input, admit)
-            }
-        };
-        let (mut charge, sizes) = crate::support::decode::reservations(1_000_000);
-        let error = run(&[input[0], Some(&[1])], &mut charge).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Source);
-        let before_second = sizes.lock().unwrap().len() - 1;
-        let (mut charge, sizes) = crate::support::decode::reservations(1_000_000);
-        let rows = run(&input, &mut charge).unwrap();
-        assert_eq!(rows.len(), 2);
-        let sizes = sizes.lock().unwrap();
-        assert!(before_second > 0);
-        assert!(sizes.len() - 1 > before_second);
-        let peak = *sizes.iter().max().unwrap();
-        for (denied, pair) in sizes.windows(2).enumerate() {
-            let [prior, next] = *pair else { unreachable!() };
-            if next <= prior {
-                continue;
-            }
-            let seen = Arc::new(AtomicUsize::new(0));
-            let calls = Arc::clone(&seen);
-            let refused_at = Arc::new(AtomicU64::new(0));
-            let allocation = Arc::clone(&refused_at);
-            let budget = Arc::new(
-                Budget::with_reservation(peak, move |size| {
-                    // The first resize opens the charge at zero bytes.
-                    if calls.fetch_add(1, Ordering::Relaxed) == denied + 1 {
-                        assert_eq!(size, next);
-                        allocation.store(allocations::thread().unwrap().bytes, Ordering::Relaxed);
-                        return Err(MemoryError::Exhausted);
-                    }
-                    Ok(())
-                })
-                .unwrap(),
-            );
-            let mut charge = budget.charge(0).unwrap();
-            let before = allocations::thread().unwrap();
-            let result = run(&input, &mut charge);
-            let after = allocations::thread().unwrap();
-            let Err(error) = result else {
-                panic!("extrinsic output escaped refused request {denied}");
-            };
-            assert_eq!(charge.bytes(), prior);
-            assert_eq!(seen.load(Ordering::Relaxed), denied + 2);
-            assert_eq!(after.bytes, refused_at.load(Ordering::Relaxed));
-            if denied == 0 {
-                assert_eq!(after.allocations - before.allocations, 0);
-            }
-            assert_eq!(error.kind(), ErrorKind::Exhausted);
-            assert!(matches!(error, ExtrinsicError::InvalidComponent(
-                DecodeError::InsufficientMemory { requested }) if requested == next - prior));
-        }
-    }
-}
-
-#[test]
 fn declared_body_decodes_account_address_as_ss58_and_refuses_missing_format() {
     let envelope = Wire {
         root: Envelope {
@@ -855,14 +728,11 @@ fn declared_body_decodes_account_address_as_ss58_and_refuses_missing_format() {
         Arc::new(arrow::datatypes::Field::new("preamble", DataType::UInt8, true)),
         Arc::new(arrow::datatypes::Field::new("address", DataType::Utf8, true)),
     ]);
-    let mut charge = Charge::default();
-    let refused =
-        DeclaredBody::compile(&envelope, [None, None], selected.clone(), None, &mut charge);
+    let refused = DeclaredBody::compile(&envelope, [None, None], selected.clone(), None);
     assert!(matches!(refused, Err(AlignmentError::MissingSs58Format)));
 
     let format = ss58::Format::bind(42).unwrap();
-    let body = DeclaredBody::compile(&envelope, [None, None], selected, Some(format), &mut charge)
-        .unwrap();
+    let body = DeclaredBody::compile(&envelope, [None, None], selected, Some(format)).unwrap();
     let account = [7_u8; 32];
     let signed = {
         let mut inner = vec![0x84_u8];
@@ -871,9 +741,8 @@ fn declared_body_decodes_account_address_as_ss58_and_refuses_missing_format() {
         inner.encode()
     };
     let bare = vec![4_u8].encode();
-    let rows = body
-        .decode_with(&[Some(signed.as_slice()), Some(bare.as_slice()), None], None, &mut charge)
-        .unwrap();
+    let rows =
+        body.decode_with(&[Some(signed.as_slice()), Some(bare.as_slice()), None], None).unwrap();
     let addresses = rows.as_struct().column_by_name("address").unwrap().as_string::<i32>();
     assert_eq!(addresses.value(0), "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n");
     assert!(addresses.is_null(1) && addresses.is_null(2));

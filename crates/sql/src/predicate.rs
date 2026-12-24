@@ -8,7 +8,6 @@ use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, Result};
 use datafusion::logical_expr::{Expr, utils};
 use datafusion::physical_expr::PhysicalExpr;
-use shukuzo_core::memory::Charge;
 
 use crate::history::ValuePaths;
 use crate::relation::{self, Exact};
@@ -60,14 +59,8 @@ impl Predicate {
         Ok(Some(Arc::new(Self { schema, paths, expression, written })))
     }
 
-    pub(crate) fn retain<T>(
-        &self,
-        batch: &RecordBatch,
-        rows: &mut Vec<T>,
-        scratch: &mut Charge,
-    ) -> Result<()> {
+    pub(crate) fn retain<T>(&self, batch: &RecordBatch, rows: &mut Vec<T>) -> Result<()> {
         let mask = self.expression.evaluate(batch)?.into_array(batch.num_rows())?;
-        scratch.grow(mask.get_buffer_memory_size()).map_err(error::external("filter"))?;
         let mut keep = mask.as_boolean().iter();
         rows.retain(|_| keep.next() == Some(Some(true)));
         Ok(())

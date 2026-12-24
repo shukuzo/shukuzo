@@ -3,7 +3,6 @@
 use scale_info::TypeDefPrimitive;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::{Report, Site};
-use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration::Tree;
 
 use crate::columns;
@@ -55,7 +54,6 @@ pub(crate) fn run() {
                                 Site::Stored(_) => None,
                             })
                         }),
-                        &mut Charge::default(),
                     )
                     .unwrap()
                 },

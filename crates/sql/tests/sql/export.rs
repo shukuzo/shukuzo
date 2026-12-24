@@ -39,13 +39,13 @@ fn encoded(ty: scale_info::MetaType, values: Vec<Vec<u8>>) -> RecordBatch {
     let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
     let program = Program::declared(&binding, &domain.selection(), &mut charge).unwrap();
     let rows = values.len();
-    let mut decoder = program.decoder(rows, &mut charge).unwrap();
+    let mut decoder = program.decoder(rows);
     for value in &values {
-        let (next, rest) = decoder.append(value, &mut charge).unwrap();
+        let (next, rest) = decoder.append(value).unwrap();
         assert_eq!(rest, [0_u8; 0]);
         decoder = next;
     }
-    let decoded = decoder.finish(&mut charge).unwrap();
+    let decoded = decoder.finish().unwrap();
     let schema = Arc::new(
         Schema::new(vec![
             Field::new("block", DataType::UInt32, false),

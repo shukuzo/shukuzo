@@ -63,22 +63,21 @@ async fn null_arguments_follow_the_method_declaration() {
     let function = method(&session, "SELECT Api.page(NULL, 50, NULL)").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
     let Target::Method(methods) = binding.target().unwrap() else { panic!("expected method") };
-    let mut charge = Charge::default();
     let null = ColumnarValue::Scalar(ScalarValue::Null);
     let limit = ColumnarValue::Scalar(ScalarValue::UInt32(Some(50)));
-    let mut input = |args: &[ColumnarValue]| methods.input(args, 0, 0, &mut charge).unwrap();
+    let input = |args: &[ColumnarValue]| methods.input(args, 0, 0).unwrap();
     assert!(input(&[limit.clone(), null.clone(), limit.clone()]).is_none());
     let (_, bytes) =
         input(&[null.clone(), limit, null.clone()]).expect("optional NULL calls the method");
     assert_eq!(bytes, (None::<u32>, 50_u32, None::<u32>).encode());
     let bad = ColumnarValue::Scalar(ScalarValue::Utf8(Some(String::from("bad"))));
-    let error = methods.input(&[null.clone(), bad, null], 0, 1, &mut charge).unwrap_err();
+    let error = methods.input(&[null.clone(), bad, null], 0, 1).unwrap_err();
     assert!(crate::error::wording(&error).to_string().starts_with("block 1 (spec 2):"), "{error}");
 
     let hash = Tree::Option(Box::new(Tree::Bytes(Some(32))));
-    let domain = Shape::bound("hash", &hash, &mut charge).unwrap().column().unwrap();
+    let domain = Shape::bound("hash", &hash, &mut Charge::default()).unwrap().column().unwrap();
     let text = ScalarValue::Utf8(None);
-    let encoded = declared::encode_argument(&domain, &text, None, &mut charge).unwrap();
+    let encoded = declared::encode_argument(&domain, &text, None).unwrap();
     assert_eq!(encoded, None::<[u8; 32]>.encode());
 }
 
@@ -113,29 +112,23 @@ fn only_the_sdk_account_takes_ss58_text() {
     let address = account.to_ss58check_with_version(42_u16.into());
     let text = ScalarValue::Utf8(Some(address.clone()));
 
-    let encoded = declared::encode_argument(&sdk_domain, &text, Some(format), &mut charge).unwrap();
+    let encoded = declared::encode_argument(&sdk_domain, &text, Some(format)).unwrap();
     assert_eq!(encoded.as_slice(), AsRef::<[u8]>::as_ref(&account));
-    let missing = declared::encode_argument(&sdk_domain, &text, None, &mut charge).unwrap_err();
+    let missing = declared::encode_argument(&sdk_domain, &text, None).unwrap_err();
     assert!(matches!(missing.find_root(), DataFusionError::Plan(_)));
     assert_eq!(
         format!("{}", crate::error::wording(&missing)),
         "argument sdk: ss58 requires properties.ss58Format in the chain specification"
     );
     let long = ScalarValue::Utf8(Some("1".repeat(51)));
-    let error =
-        declared::encode_argument(&sdk_domain, &long, Some(format), &mut charge).unwrap_err();
+    let error = declared::encode_argument(&sdk_domain, &long, Some(format)).unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
     assert_eq!(
         format!("{}", crate::error::wording(&error)),
         "argument sdk: SS58 account exceeds 50 characters"
     );
-    let error = declared::encode_argument(
-        &sdk_domain,
-        &text,
-        Some(Format::bind(105).unwrap()),
-        &mut charge,
-    )
-    .unwrap_err();
+    let error = declared::encode_argument(&sdk_domain, &text, Some(Format::bind(105).unwrap()))
+        .unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
     assert_eq!(
         crate::error::wording(&error).to_string(),
@@ -160,7 +153,7 @@ fn optional_sdk_account_argument_accepts_fixed_binary_from_ss58() {
     let format = Format::bind(42).unwrap();
     let value = ScalarValue::FixedSizeBinary(32, Some(AsRef::<[u8]>::as_ref(&account).to_vec()));
 
-    let encoded = declared::encode_argument(&domain, &value, Some(format), &mut charge).unwrap();
+    let encoded = declared::encode_argument(&domain, &value, Some(format)).unwrap();
     assert_eq!(encoded, Some(account).encode());
 }
 

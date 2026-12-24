@@ -723,7 +723,6 @@ fn collect_indices<
     table: &T,
     state: u32,
     entries: &mut BTreeSet<Entry>,
-    charge: &mut Charge,
 ) -> Result<(), StoreError> {
     let start = (Kind::Index.code(), "");
     let end = (Kind::Index.code() + 1, "");
@@ -734,7 +733,7 @@ fn collect_indices<
         let (_, (path, at)) = key.value();
         let changed = path != current;
         if changed && active {
-            insert_index(&current, entries, charge)?;
+            insert_index(&current, entries);
         }
         if changed {
             current.clear();
@@ -747,7 +746,7 @@ fn collect_indices<
         }
     }
     if active {
-        insert_index(&current, entries, charge)?;
+        insert_index(&current, entries);
     }
     Ok(())
 }
@@ -909,19 +908,19 @@ impl<'read> Point<'read> {
     }
 
     /// All active index entries declared at this point.
-    pub(crate) fn indices(&self, charge: &mut Charge) -> Result<BTreeSet<Entry>, StoreError> {
+    pub(crate) fn indices(&self) -> Result<BTreeSet<Entry>, StoreError> {
         let mut entries = BTreeSet::new();
         match &self.input {
             Input::Fresh(names) => {
                 for name in names.keys().filter(|name| name.kind == Kind::Index) {
-                    insert_index(&name.member, &mut entries, charge)?;
+                    insert_index(&name.member, &mut entries);
                 }
             }
             Input::Recorded { table, state } => {
-                collect_indices(*table, *state, &mut entries, charge)?;
+                collect_indices(*table, *state, &mut entries)?;
             }
             Input::Written { table, state } => {
-                collect_indices(table.as_ref(), *state, &mut entries, charge)?;
+                collect_indices(table.as_ref(), *state, &mut entries)?;
             }
         }
         Ok(entries)
@@ -1029,20 +1028,11 @@ impl<'read> Point<'read> {
     }
 }
 
-fn insert_index(
-    path: &str,
-    entries: &mut BTreeSet<Entry>,
-    charge: &mut Charge,
-) -> Result<(), StoreError> {
+fn insert_index(path: &str, entries: &mut BTreeSet<Entry>) {
     if !path.is_empty() {
-        let count = path.split("::").count();
-        charge.grow(
-            crate::availability::tree_bytes::<Entry>(1)? + path.len() + count * size_of::<String>(),
-        )?;
         let segments = path.split("::").map(String::from).collect();
         let _ = entries.insert(Entry::Index(Path { segments }));
     }
-    Ok(())
 }
 
 struct Selected {

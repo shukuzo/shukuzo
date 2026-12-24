@@ -31,7 +31,6 @@ use datafusion::physical_plan::{
 use either::Either;
 use parity_scale_codec::{Compact, Decode};
 use shukuzo_core::decode::program;
-use shukuzo_core::memory::Charge;
 use shukuzo_store::{StoreError, import};
 use sp_core::H256;
 
@@ -511,7 +510,6 @@ impl BlocksTable {
             };
             let mut remaining = source.blocks.clone();
             let mut limit = source.limit;
-            let mut condition = predicate.map(|predicate| (predicate, Charge::default()));
             let mut captured = None;
             Ok(core::iter::from_fn(move || {
                 let left = limit.unwrap_or(usize::MAX);
@@ -528,7 +526,8 @@ impl BlocksTable {
                     control: control.as_deref(),
                     held: Vec::new(),
                 };
-                let batch = source.filtered(&blocks, &filter_columns, &mut condition, &mut input);
+                let batch =
+                    source.filtered(&blocks, &filter_columns, predicate.as_deref(), &mut input);
                 table::delivered(&mut limit, batch.map(Some))
             }))
         })
@@ -538,7 +537,7 @@ impl BlocksTable {
         &self,
         blocks: &BlockSet,
         columns: &[BlocksColumn],
-        condition: &mut Option<(Arc<Predicate>, Charge)>,
+        condition: Option<&Predicate>,
         input: &mut Headers<'_>,
     ) -> Result<RecordBatch> {
         if self.columns.contains(&BlocksColumn::Timestamp)
@@ -547,14 +546,11 @@ impl BlocksTable {
             time::require_from(&self.client, &blocks.hull(), &self.blocks.hull())?;
         }
         self.require(&blocks.hull())?;
-        let mut rows = Vec::new();
-        let mut window;
-        let selected = if let Some((predicate, scratch)) = condition {
-            window = scratch.split(0);
-            window.reserve(&mut rows, blocks.count()).map_err(crate::error::external("blocks"))?;
-            rows.extend(blocks.numbers(self.direction()));
+        let mut rows: Vec<_>;
+        let selected = if let Some(predicate) = condition {
+            rows = blocks.numbers(self.direction()).collect();
             let batch = self.batch(blocks, columns, &predicate.schema, None, input)?;
-            predicate.retain(&batch, &mut rows, &mut window)?;
+            predicate.retain(&batch, &mut rows)?;
             Some(rows.as_slice())
         } else {
             None
@@ -633,7 +629,7 @@ impl BlocksTable {
         let mut headers = None;
         for &column in fields {
             if column == BlocksColumn::Header {
-                headers = Some((BinaryBuilder::with_capacity(rows, 0), Charge::default()));
+                headers = Some(BinaryBuilder::with_capacity(rows, 0));
             } else if let BlocksColumn::Hash(hash) = column {
                 hashes.push((hash, FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH)));
             }
@@ -646,16 +642,13 @@ impl BlocksTable {
         for column in fields {
             let array: ArrayRef = match column {
                 BlocksColumn::Header => {
-                    let (builder, _) = headers.as_mut().expect("a projected header has a builder");
+                    let builder = headers.as_mut().expect("a projected header has a builder");
                     Arc::new(builder.finish())
                 }
                 BlocksColumn::Block => Arc::new(UInt32Array::from_iter_values(numbers.clone())),
-                BlocksColumn::Timestamp => time::gather(
-                    &self.client,
-                    rows,
-                    numbers.clone().map(Some),
-                    &mut Charge::default(),
-                )?,
+                BlocksColumn::Timestamp => {
+                    time::gather(&self.client, rows, numbers.clone().map(Some))?
+                }
                 BlocksColumn::Hash(_) => {
                     let (_, mut builder) =
                         hashes.next().expect("one builder for each projected hash");
@@ -677,7 +670,7 @@ impl BlocksTable {
         selected: Option<&[u32]>,
         input: &mut Headers<'_>,
         hashes: &mut [(HashColumn, FixedSizeBinaryBuilder)],
-        mut headers: Option<&mut (BinaryBuilder, Charge)>,
+        mut headers: Option<&mut BinaryBuilder>,
     ) -> Result<()> {
         let ranges = match selected {
             None => Either::Left(blocks.read(self.direction())),
@@ -705,8 +698,8 @@ impl BlocksTable {
                 if row.number.0 != required {
                     return Err(missing(required));
                 }
-                if let Some((builder, charge)) = &mut headers {
-                    program::bytes::append(builder, encoded, charge)
+                if let Some(builder) = &mut headers {
+                    program::bytes::append(builder, encoded)
                         .map_err(crate::error::external("block"))?;
                 }
                 for (column, builder) in &mut *hashes {

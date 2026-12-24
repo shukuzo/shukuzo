@@ -13,7 +13,6 @@ use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::metrics::Count;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::{Row, Storage, Version};
@@ -259,7 +258,7 @@ impl IndexedRows {
         };
         let (lengths, values, read) = self
             .client
-            .extrinsics(bodies.id, self.posted.iter().copied().collect(), &mut Charge::default())
+            .extrinsics(bodies.id, self.posted.iter().copied().collect())
             .map_err(|error| error.into_error().context("indexed body"))?;
         let rows = lengths.len();
         let sizes = lengths.iter().flatten();

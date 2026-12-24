@@ -55,19 +55,9 @@ pub(crate) fn fill<'p, 'i>(
     program: &'p Program,
     inputs: &[&'i [u8]],
     rest: &mut [&'i [u8]],
-) -> (Decoder<'p, 'i>, Charge) {
+) -> Decoder<'p, 'i> {
     rest.copy_from_slice(inputs);
-    let mut charge = Charge::default();
-    let decoder = program
-        .decoder(inputs.len(), &mut charge)
-        .unwrap()
-        .extend(&mut *rest, &mut charge)
-        .unwrap();
-    (decoder, charge)
-}
-
-pub(crate) fn finish((decoder, mut charge): (Decoder<'_, '_>, Charge)) -> ArrayRef {
-    decoder.finish(&mut charge).unwrap()
+    program.decoder(inputs.len()).extend(&mut *rest).unwrap()
 }
 
 pub(crate) fn skip(input: &mut &[u8], id: u32, types: &PortableRegistry) {
@@ -108,7 +98,7 @@ pub(crate) fn round_trip(
 ) {
     let program = declared.program();
     let mut rest = inputs.to_vec();
-    let mut decode = || finish(fill(&program, inputs, &mut rest));
+    let mut decode = || fill(&program, inputs, &mut rest).finish().unwrap();
     let column = decode();
     let encode = || {
         (0..inputs.len())
@@ -133,7 +123,7 @@ pub(crate) fn round_trip(
     shukuzo_test_utils::bench::bench(&format!("pass over {name}"), iterations, || {
         for &input in inputs {
             let mut input = input;
-            program.pass(&mut input, &mut Charge::default()).unwrap();
+            program.pass(&mut input).unwrap();
             assert_eq!(input, b"");
         }
     });

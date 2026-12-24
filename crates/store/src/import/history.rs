@@ -578,7 +578,7 @@ mod tests {
             &mut charge,
         )
         .unwrap()
-        .encoding(&mut charge)
+        .encoding()
         .unwrap();
         assert!(matches!(
             prepare::lookup_declarations(

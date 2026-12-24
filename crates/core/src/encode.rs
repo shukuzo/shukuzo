@@ -12,7 +12,6 @@ use parity_scale_codec::{Compact, Encode as _};
 use scale_bits::scale::format::Format;
 
 use crate::decode::program::{Leaf, Width};
-use crate::memory::{Charge, MemoryError};
 
 pub(crate) fn append_bits(
     list: &ListArray,
@@ -28,94 +27,77 @@ pub(crate) fn append_bits(
     true
 }
 
+/// Writes `bytes` behind their compact length.
+pub(crate) fn append_prefixed(bytes: &[u8], output: &mut Vec<u8>) {
+    let length = Compact(u32::try_from(bytes.len()).expect("an Arrow length fits in 32 bits"));
+    output.reserve(length.encoded_size() + bytes.len());
+    length.encode_to(output);
+    output.extend_from_slice(bytes);
+}
+
 /// Writes one non-null scalar of its declared Arrow type when the value fits.
 pub(crate) fn write_leaf(
     leaf: Leaf,
     array: &dyn Array,
     index: usize,
-    charge: &mut Charge,
     output: &mut Vec<u8>,
-) -> Result<bool, MemoryError> {
+) -> bool {
     match leaf {
         Leaf::Bool => {
-            append(&[u8::from(cast::<BooleanArray>(array).value(index))], charge, output)?
+            output.extend_from_slice(&[u8::from(cast::<BooleanArray>(array).value(index))])
         }
         Leaf::Unsigned(Width::U8) => {
-            append(&cast::<UInt8Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<UInt8Array>(array).value(index).to_le_bytes())
         }
         Leaf::Unsigned(Width::U16) => {
-            append(&cast::<UInt16Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<UInt16Array>(array).value(index).to_le_bytes())
         }
         Leaf::Unsigned(Width::U32) => {
-            append(&cast::<UInt32Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<UInt32Array>(array).value(index).to_le_bytes())
         }
         Leaf::Unsigned(Width::U64) => {
-            append(&cast::<UInt64Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<UInt64Array>(array).value(index).to_le_bytes())
         }
         Leaf::Signed(Width::U8) => {
-            append(&cast::<Int8Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<Int8Array>(array).value(index).to_le_bytes())
         }
         Leaf::Signed(Width::U16) => {
-            append(&cast::<Int16Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<Int16Array>(array).value(index).to_le_bytes())
         }
         Leaf::Signed(Width::U32) => {
-            append(&cast::<Int32Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<Int32Array>(array).value(index).to_le_bytes())
         }
         Leaf::Signed(Width::U64) => {
-            append(&cast::<Int64Array>(array).value(index).to_le_bytes(), charge, output)?
+            output.extend_from_slice(&cast::<Int64Array>(array).value(index).to_le_bytes())
         }
         Leaf::Unsigned(Width::U128) => {
             let (value, high) = cast::<Decimal256Array>(array).value(index).to_parts();
             if high != 0 {
-                return Ok(false);
+                return false;
             }
-            append(&value.to_le_bytes(), charge, output)?;
+            output.extend_from_slice(&value.to_le_bytes());
         }
         Leaf::Signed(Width::U128) => {
             let Some(value) = cast::<Decimal256Array>(array).value(index).to_i128() else {
-                return Ok(false);
+                return false;
             };
-            append(&value.to_le_bytes(), charge, output)?;
+            output.extend_from_slice(&value.to_le_bytes());
         }
         Leaf::Char => {
             let mut chars = text(array, index).chars();
-            let (Some(char), None) = (chars.next(), chars.next()) else { return Ok(false) };
-            append(&u32::from(char).to_le_bytes(), charge, output)?;
+            let (Some(char), None) = (chars.next(), chars.next()) else { return false };
+            output.extend_from_slice(&u32::from(char).to_le_bytes());
         }
-        Leaf::Str => append_prefixed(text(array, index).as_bytes(), charge, output)?,
+        Leaf::Str => append_prefixed(text(array, index).as_bytes(), output),
         Leaf::Wide => {
             let value = cast::<FixedSizeBinaryArray>(array).value(index);
-            charge.reserve(output, value.len())?;
             output.extend(value.iter().rev().copied());
         }
         Leaf::Account(_) | Leaf::Bytes(_) | Leaf::Compact(_) => {
             unreachable!("alignment writes accounts, bytes and compacts directly")
         }
     }
-    Ok(true)
-}
-
-/// Writes `bytes` behind their compact length.
-pub(crate) fn append_prefixed(
-    bytes: &[u8],
-    charge: &mut Charge,
-    output: &mut Vec<u8>,
-) -> Result<(), MemoryError> {
-    let length = Compact(u32::try_from(bytes.len()).expect("an Arrow length fits in 32 bits"));
-    charge.reserve(output, length.encoded_size() + bytes.len())?;
-    length.encode_to(output);
-    output.extend_from_slice(bytes);
-    Ok(())
-}
-
-pub(crate) fn append(
-    bytes: &[u8],
-    charge: &mut Charge,
-    output: &mut Vec<u8>,
-) -> Result<(), MemoryError> {
-    charge.reserve(output, bytes.len())?;
-    output.extend_from_slice(bytes);
-    Ok(())
+    true
 }
 
 pub(crate) fn offsets(array: &ListArray, index: usize) -> Range<usize> {

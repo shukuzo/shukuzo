@@ -253,9 +253,7 @@ fn direct(
         let mut rows = read.unwrap();
         rows.retain(|row| row.version().unwrap().value.is_some());
         let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
-        let mut batch_admit = decoding.split(0);
-        let batch = storage.decode_versions(&versions, columns, &mut batch_admit);
-        batches.push(batch);
+        batches.push(storage.decode_versions(&versions, columns));
     }
     let combined = arrow::compute::concat_batches(&schema, &batches).unwrap();
     decoding.grow(combined.get_array_memory_size() * 2 + combined.num_rows() * 8).unwrap();

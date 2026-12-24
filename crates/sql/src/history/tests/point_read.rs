@@ -538,7 +538,6 @@ async fn version_predicates_preserve_canonical_key_domains() {
                 core::slice::from_ref(&program),
                 &[frame_decode::storage::StorageHasher::Blake2_128Concat],
                 &[&suffix],
-                &mut shukuzo_core::memory::Charge::default(),
             )
             .unwrap();
             let (_, column) = keys.columns().next().unwrap();

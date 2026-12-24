@@ -1,6 +1,5 @@
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::sync::Arc;
 
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15};
@@ -8,7 +7,7 @@ use parity_scale_codec::{Compact, Encode};
 use scale_info::form::PortableForm;
 use scale_info::{Path, TypeInfo};
 use shukuzo_core::extrinsic::table::Payload;
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_support::raw_signer;
 use sp_core::crypto::AccountId32;
@@ -36,29 +35,22 @@ pub(crate) fn storage(
     point: u32,
     run: &index::IndexRun,
     keys: &Keys,
-    allocate: &mut Charge,
 ) -> Result<Vec<Row>, StoreError> {
     let mut members = BTreeSet::new();
     let domain = &run.domain;
     for (entry, index::KeySource { storage, positions, keys: programs }) in &run.sources {
         for suffix in keys.get(entry).expect("required source keys") {
             let key = storage_key(entry, suffix);
-            for member in index::extract::storage_members(
-                storage, programs, positions, entry, &key, point, allocate,
-            )? {
+            for member in
+                index::extract::storage_members(storage, programs, positions, entry, &key, point)?
+            {
                 let bytes = domain
-                    .encoded(member.declaration, member.bytes, allocate)
+                    .encoded(member.declaration, member.bytes)
                     .map_err(index::extract::alignment_error)?;
-                let term = (bytes.as_ref(), entry, suffix.as_slice());
-                let bytes = term.encoded_size();
-                allocate.grow(bytes + crate::availability::tree_bytes::<Vec<u8>>(2)?)?;
-                let mut encoded = Vec::with_capacity(bytes);
-                term.encode_to(&mut encoded);
-                let _ = members.insert(encoded);
+                let _ = members.insert((bytes.as_ref(), entry, suffix.as_slice()).encode());
             }
         }
     }
-    allocate.grow(3 * members.len() * size_of::<Row>())?;
     Ok(members.into_iter().map(|key| raw::presence(key, point, Presence::Present)).collect())
 }
 
@@ -279,10 +271,8 @@ pub(crate) fn schema(
     metadata: &crate::runtime::Metadata,
     entry: &Entry,
 ) -> Result<Option<index::IndexRun>, StoreError> {
-    let budget = Arc::new(Budget::try_new(1 << 24).unwrap());
     let mut point = crate::code::declared::reader::Point::fresh(metadata)?;
-    Ok(index::schemas(&mut point, Some(&BTreeSet::from([entry.clone()])), &mut budget.charge(0)?)?
-        .remove(entry))
+    Ok(index::schemas(&mut point, Some(&BTreeSet::from([entry.clone()])))?.remove(entry))
 }
 
 pub(crate) fn event_storage(
@@ -325,7 +315,7 @@ fn event_type_change_keeps_written_membership() {
         boundary: None,
         written: true,
     }
-    .rows(&mut admission(), None, &mut rows)
+    .rows(None, &mut rows)
     .unwrap();
     assert_eq!(rows, [row(&alice, "First", &alice, 12, true)]);
 }
@@ -380,44 +370,6 @@ fn undecodable_signer_refuses_only_its_account_index() {
 }
 
 #[test]
-fn signer_preserves_its_decoder_reservation_error() {
-    let metadata = crate::runtime::Metadata::try_new(
-        &prefixed::<(), MultiAddress<AccountId32, u32>>(false, false, false).encode(),
-    )
-    .unwrap();
-    let table = signer_of(&metadata).unwrap();
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let signer = AccountId32::new([17; 32]);
-    let expected = signer.encode();
-    let encoded = body(Preamble::Signed(MultiAddress::Id(signer), [37; 64], ()));
-    let row = derive::tests::body_row(&index, &table, &encoded, 19, 3).unwrap().unwrap();
-    assert_eq!(row, (expected.encode(), vec![19, 12]));
-
-    let budget = Arc::new(
-        Budget::with_reservation(32 << 20, |bytes| {
-            if bytes == 0 {
-                return Ok(());
-            }
-            Err(MemoryError::Reservation(Box::new(io::Error::other("signer walk refused"))))
-        })
-        .unwrap(),
-    );
-    let error = index::extract::signer(
-        &table,
-        &mut Payload::encoded(&encoded).unwrap(),
-        19,
-        3,
-        &mut budget.charge(0).unwrap(),
-    )
-    .unwrap_err();
-    let StoreError::MemoryAdmission(cause) = error else {
-        panic!("original signer decoder error: {error}")
-    };
-    assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "signer walk refused");
-    assert_eq!(budget.remaining(), budget.limit());
-}
-
-#[test]
 fn signer_the_declaration_does_not_decode_refuses_its_region() {
     let metadata = metadata(false);
     let table = signer_of(&metadata).unwrap();
@@ -465,10 +417,7 @@ fn finalized_raw_address_has_no_signer_posting() {
         assert_eq!(row.is_some(), payload[..2] == [0x84, 0], "extrinsic {position}");
         if position == raw_signer::RAW {
             assert_eq!(payload[..2], [0x84, 2]);
-            assert_eq!(
-                table.account(&mut Payload::encoded(encoded).unwrap(), &mut admission()).unwrap(),
-                None
-            );
+            assert_eq!(table.account(&mut Payload::encoded(encoded).unwrap()).unwrap(), None);
         }
         rows.extend(row.map(|row| (position, row)));
     }
@@ -478,10 +427,7 @@ fn finalized_raw_address_has_no_signer_posting() {
     );
     for (position, row) in rows {
         let encoded = &extrinsics[position];
-        let account = table
-            .account(&mut Payload::encoded(encoded).unwrap(), &mut admission())
-            .unwrap()
-            .unwrap();
+        let account = table.account(&mut Payload::encoded(encoded).unwrap()).unwrap().unwrap();
         let mut payload = &encoded[..];
         let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
         assert_eq!(&payload[2..34], account);
@@ -495,7 +441,7 @@ pub(crate) fn admission() -> Charge {
 }
 
 #[test]
-fn flat_snapshot_keeps_only_its_native_workspace_charged() {
+fn flat_snapshot_removes_its_scratch_when_dropped() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
@@ -553,11 +499,10 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     store.commit_flushed(write, store.core().facts()).unwrap();
     crate::store::tests::overlay(&store, merkle);
     let schemas = [(10..=10, declaration)];
-    let expected = storage(10, schemas[0].1.as_ref().unwrap(), &keys, &mut admission()).unwrap();
+    let expected = storage(10, schemas[0].1.as_ref().unwrap(), &keys).unwrap();
     assert_eq!(expected.len(), 448);
     let state = crate::store::tests::state(&store).unwrap();
-    let budget = Arc::new(Budget::try_new(32 << 20).unwrap());
-    let snapshot = from_state(&store, &state, &index, &schemas, &budget, None).unwrap();
+    let snapshot = from_state(&store, &state, &index, &schemas, None).unwrap();
     let actual = snapshot
         .indexed_rows()
         .unwrap()
@@ -568,7 +513,6 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
-    assert_eq!(snapshot.charge().bytes(), snapshot.held());
     let directory = snapshot.directory().path().to_path_buf();
     let run = schemas[0].1.as_ref().unwrap();
     let sources = index::items::sources(run);
@@ -585,25 +529,16 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     assert_eq!(actual, expected);
     drop(snapshot);
     assert!(!directory.exists());
-    assert_eq!(budget.remaining(), budget.limit());
     assert_eq!(
-        from_state(&store, &state, &index, &[], &budget, None).err().unwrap().kind(),
+        from_state(&store, &state, &index, &[], None).err().unwrap().kind(),
         ErrorKind::Damaged
     );
-    assert_eq!(budget.remaining(), budget.limit());
-    let small = Arc::new(Budget::try_new(1024).unwrap());
-    assert_eq!(
-        from_state(&store, &state, &index, &schemas, &small, None).err().unwrap().kind(),
-        ErrorKind::Exhausted
-    );
-    assert_eq!(small.remaining(), small.limit());
     let checks = core::cell::Cell::new(0_usize);
     let cancelled = from_state(
         &store,
         &state,
         &index,
         &schemas,
-        &budget,
         Some(&|| {
             let checked = checks.get();
             checks.set(checked + 1);
@@ -612,7 +547,6 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     );
     assert_eq!(cancelled.err().unwrap().kind(), ErrorKind::Request);
     assert!(checks.get() >= 65);
-    assert_eq!(budget.remaining(), budget.limit());
 }
 
 /// The snapshot at block 10 of `index` from the flat rows `state` holds, as closing derives it, or
@@ -622,7 +556,6 @@ fn from_state(
     state: &crate::BlockTrie,
     index: &Entry,
     schemas: &[(RangeInclusive<u32>, Option<index::IndexRun>)],
-    budget: &Arc<Budget>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<index::Runs, StoreError> {
     let lease = {
@@ -632,10 +565,9 @@ fn from_state(
     let builder = index::RunBuilder::new_in(
         index::Scratch { directory: store.pending()?, fan_in: crate::store::SCRATCH_FAN_IN },
         10,
-        Some(budget),
         Arc::new(lease),
-    )?;
-    index::snapshot_from_state(builder, state, index, schemas, Some(budget), active)
+    );
+    index::snapshot_from_state(builder, state, index, schemas, active)
 }
 
 #[test]
@@ -673,7 +605,6 @@ fn v14_bodies_resolve_their_signers() {
                     &mut Payload::encoded(encoded).unwrap(),
                     number,
                     position,
-                    &mut admission(),
                 )
                 .unwrap();
                 let Some(payload) = decoded.signature_payload() else {
@@ -741,10 +672,9 @@ fn earlier_declaration_change_rederives_snapshot() {
     .enumerate()
     {
         let builder =
-            index::RunBuilder::new_in(writing.scratch().unwrap(), 8191, None, Arc::clone(&lease))
-                .unwrap();
+            index::RunBuilder::new_in(writing.scratch().unwrap(), 8191, Arc::clone(&lease));
         let snapshot =
-            index::snapshot_from_state(builder, &state, &index, &declarations, None, None).unwrap();
+            index::snapshot_from_state(builder, &state, &index, &declarations, None).unwrap();
         let actual = snapshot
             .indexed_rows()
             .unwrap()

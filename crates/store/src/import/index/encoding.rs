@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use arrow::array::Array;
 use arrow::datatypes::FieldRef;
-use shukuzo_core::memory::Charge;
 
 use crate::StoreError;
 use crate::import::index::boundary::Boundary;
@@ -11,14 +10,7 @@ use crate::import::index::domain::TypeDomain;
 use crate::import::index::extract;
 
 /// The logical value domain and encoding in force at one block.
-pub struct LookupEncoding {
-    encoding: Encoding,
-    #[expect(
-        dead_code,
-        reason = "keeps the boundary encoding allocation charged while this lookup encoding lives"
-    )]
-    allocation: Charge,
-}
+pub struct LookupEncoding(Encoding);
 
 enum Encoding {
     Run(Arc<TypeDomain>),
@@ -29,7 +21,7 @@ impl fmt::Debug for LookupEncoding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LookupEncoding")
             .field("field", self.field())
-            .field("side_framed", &matches!(&self.encoding, Encoding::Boundary(_)))
+            .field("side_framed", &matches!(&self.0, Encoding::Boundary(_)))
             .finish_non_exhaustive()
     }
 }
@@ -38,27 +30,20 @@ impl LookupEncoding {
     pub(crate) fn try_new(
         current: &Arc<TypeDomain>,
         predecessor: Option<&Arc<TypeDomain>>,
-        charge: &mut Charge,
     ) -> Result<Self, StoreError> {
         if let Some(older) = predecessor
             && !Arc::ptr_eq(older, current)
             && !current.same_encoding(older)
         {
-            let mut owner = charge.split(0);
-            owner.grow(size_of::<Boundary>())?;
-            let boundary =
-                Boundary::try_new(older, current, &mut owner).map_err(extract::alignment_error)?;
-            return Ok(Self {
-                encoding: Encoding::Boundary(Box::new(boundary)),
-                allocation: owner,
-            });
+            let boundary = Boundary::try_new(older, current).map_err(extract::alignment_error)?;
+            return Ok(Self(Encoding::Boundary(Box::new(boundary))));
         }
-        Ok(Self { encoding: Encoding::Run(Arc::clone(current)), allocation: charge.split(0) })
+        Ok(Self(Encoding::Run(Arc::clone(current))))
     }
 
-    /// The field used to bind the current run's value. Its owner is this encoding.
+    /// The field used to bind the current run's value.
     pub fn field(&self) -> &FieldRef {
-        match &self.encoding {
+        match &self.0 {
             Encoding::Run(domain) => domain.field(),
             Encoding::Boundary(boundary) => boundary.current_field(),
         }
@@ -71,15 +56,13 @@ impl LookupEncoding {
         value: &dyn Array,
         row: usize,
         format: Option<shukuzo_core::ss58::Format>,
-        charge: &mut Charge,
     ) -> Result<[Option<Vec<u8>>; 2], StoreError> {
-        match &self.encoding {
-            Encoding::Run(domain) => Ok([
-                None,
-                domain.seek(value, row, format, charge).map_err(extract::alignment_error)?,
-            ]),
+        match &self.0 {
+            Encoding::Run(domain) => {
+                Ok([None, domain.seek(value, row, format).map_err(extract::alignment_error)?])
+            }
             Encoding::Boundary(boundary) => {
-                boundary.seeks(value, row, format, charge).map_err(extract::alignment_error)
+                boundary.seeks(value, row, format).map_err(extract::alignment_error)
             }
         }
     }

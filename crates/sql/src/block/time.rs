@@ -17,7 +17,6 @@ use datafusion::logical_expr::{self, ColumnarValue, Expr, LogicalPlanBuilder, Vo
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::PlanProperties;
-use shukuzo_core::memory::Charge;
 use shukuzo_store::{Clock, StoreError};
 
 use crate::boundary::{Client, Failure};
@@ -264,12 +263,7 @@ pub(crate) fn gather<I: Iterator<Item = Option<u32>>>(
     client: &Client,
     count: usize,
     blocks: I,
-    charge: &mut Charge,
 ) -> Result<ArrayRef> {
-    charge
-        .grow(count * (size_of::<i64>() + 1))
-        .map_err(StoreError::from)
-        .map_err(error::external("timestamp"))?;
     // Rows of one block share its time, and blocks that follow each other share a run.
     let mut rows = Vec::with_capacity(count);
     let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -339,7 +333,7 @@ pub(crate) fn projected(
                 return Err(error::defect("slot_start takes one block"));
             };
             let numbers = blocks.as_primitive::<UInt32Type>();
-            let times = gather(&client, numbers.len(), numbers.iter(), &mut Charge::default())?;
+            let times = gather(&client, numbers.len(), numbers.iter())?;
             Ok(ColumnarValue::Array(times))
         }),
     );

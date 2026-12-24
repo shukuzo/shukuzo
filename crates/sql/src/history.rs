@@ -33,7 +33,7 @@ use shukuzo_store::file;
 use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::block::set::BlockSet;
-use crate::boundary::{Client, Handle, ReplyBuffer};
+use crate::boundary::{Client, Handle};
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
@@ -157,7 +157,7 @@ pub(crate) fn as_of_blocks<'reply, Blocks: Iterator<Item = u32>>(
     entry: &Entry,
     blocks: Blocks,
     provenance: shukuzo_store::availability::Provenance,
-    reply: &'reply mut ReplyBuffer,
+    reply: &'reply mut Vec<u8>,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::RowRef<'reply>>>> {
     let key = bytes::Bytes::copy_from_slice(entry_prefix(entry));

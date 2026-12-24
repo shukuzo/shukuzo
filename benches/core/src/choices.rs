@@ -33,7 +33,7 @@ pub(crate) fn run() {
             }
             for (selection, paths) in selections {
                 let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-                let field = decode::select(body.field(), &paths).unwrap();
+                let field = decode::select(&body.field(), &paths).unwrap();
                 shukuzo_test_utils::bench::bench(
                     &format!(
                         "select {selection} of an extrinsic with {count} extensions in {versions} versions"

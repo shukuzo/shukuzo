@@ -79,11 +79,9 @@ fn expected(
         let Some(value) = state.get(key) else {
             continue;
         };
-        let mut charge = shukuzo_core::memory::Charge::default();
-        let (decoder, rest) =
-            storage.value().decoder(1, &mut charge).unwrap().append(value, &mut charge).unwrap();
+        let (decoder, rest) = storage.value().decoder(1).append(value).unwrap();
         assert_eq!(rest, b"");
-        let value = decoder.finish(&mut charge).unwrap();
+        let value = decoder.finish().unwrap();
         rows.push(
             RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -132,8 +130,7 @@ fn direct(
             continue;
         };
         let version = [row.version().unwrap()];
-        let mut batch_admit = admit.split(0);
-        let batch = storage.decode_versions(&version, &columns, &mut batch_admit);
+        let batch = storage.decode_versions(&version, &columns);
         admit.grow(128).unwrap();
         let value = Arc::clone(batch.column(0));
         batches.push(

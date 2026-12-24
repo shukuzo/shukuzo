@@ -29,7 +29,7 @@ use crate::code::declared::Resolved;
 use crate::code::declared::reader::Point;
 use crate::file::raw::Presence;
 pub(crate) use crate::import::index::snapshot::{RunBuilder, Runs, Scratch};
-use crate::{ErrorKind, StoreError, availability, file, import};
+use crate::{ErrorKind, StoreError, file, import};
 
 /// One index's compiled value domain and posting sources for a runtime run.
 #[derive(Clone)]
@@ -70,7 +70,6 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
     state: &B,
     index: &Entry,
     declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
-    budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<Runs, StoreError> {
     import::require_active(active)?;
@@ -94,24 +93,12 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
                 return Err(StoreError::UnexpectedKey);
             };
             import::require_active(active)?;
-            let mut scratch = import::charge(budget, 0)?;
-            let projected = extract::storage_members(
-                storage,
-                keys,
-                positions,
-                entry,
-                &key,
-                point,
-                &mut scratch,
-            )?;
+            let projected = extract::storage_members(storage, keys, positions, entry, &key, point)?;
             let mut members = BTreeSet::new();
-            scratch.grow(availability::tree_bytes::<std::borrow::Cow<'_, [u8]>>(
-                projected.len() * 2,
-            )?)?;
             for member in projected {
                 let bytes = declared
                     .domain
-                    .encoded(member.declaration, member.bytes, &mut scratch)
+                    .encoded(member.declaration, member.bytes)
                     .map_err(extract::alignment_error)?;
                 let _ = members.insert(bytes);
             }
@@ -131,76 +118,58 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
 pub(crate) fn schemas(
     point: &mut Point<'_>,
     selected: Option<&BTreeSet<Entry>>,
-    charge: &mut Charge,
 ) -> Result<BTreeMap<Entry, IndexRun>, StoreError> {
+    let mut charge = Charge::default();
     // reason: a runtime whose event records cannot be read has no indices at all.
-    let _ = point.event_storage(charge)?;
-    let mut scratch = charge.split(0);
+    let _ = point.event_storage(&mut charge)?;
     let wanted = match selected {
-        Some(entries) => availability::entries(
-            entries.iter().filter(|entry| matches!(entry, Entry::Index(_))),
-            &mut scratch,
-        )?,
-        None => point.indices(&mut scratch)?,
+        Some(entries) => {
+            entries.iter().filter(|entry| matches!(entry, Entry::Index(_))).cloned().collect()
+        }
+        None => point.indices()?,
     };
     let mut key_programs: BTreeMap<[u8; crate::code::HASH_BYTES], Arc<[Program]>> = BTreeMap::new();
     let mut indices = BTreeMap::new();
     for entry in wanted {
         let Entry::Index(path) = &entry else { continue };
-        let Some(index) = point.index(path, charge)? else { continue };
-        let Some(domain) = domain::TypeDomain::available(&index, charge)? else { continue };
+        let Some(index) = point.index(path, &mut charge)? else { continue };
+        let Some(domain) = domain::TypeDomain::available(&index, &mut charge)? else { continue };
         let mut sources = BTreeMap::new();
         for (name, raw_positions) in &index.domain().sources {
-            let storage = point.storage(name, charge)?;
+            let storage = point.storage(name, &mut charge)?;
             let keys = match key_programs.get(&name.prefix) {
                 Some(compiled) => Arc::clone(compiled),
                 None => {
-                    let compiled = compile_key_programs(&storage, charge)?;
-                    scratch.grow(availability::tree_bytes::<(
-                        [u8; crate::code::HASH_BYTES],
-                        Arc<[Program]>,
-                    )>(1)?)?;
+                    let compiled = compile_key_programs(&storage)?;
                     let _ = key_programs.insert(name.prefix, Arc::clone(&compiled));
                     compiled
                 }
             };
             let entry_decl = storage.storage();
-            let mut positions = Vec::new();
-            charge.reserve(&mut positions, raw_positions.len())?;
+            let mut positions = Vec::with_capacity(raw_positions.len());
             for &raw in raw_positions {
                 let part = usize::try_from(raw).ok().ok_or(StoreError::CountOverflow)?;
                 let key_tree = entry_decl.root.keys.get(part).ok_or(StoreError::RecordMismatch)?;
                 let site = storage.bind(key_tree, &entry_decl.definitions)?;
-                let slot = domain::position(index.domain(), &site, &mut scratch)
+                let slot = domain::position(index.domain(), &site)
                     .map_err(extract::alignment_error)?
                     .ok_or(StoreError::RecordMismatch)?;
                 positions.push((part, slot));
             }
             let source_entry = Entry::Main(Key::Prefix(name.prefix));
-            charge.grow(
-                availability::tree_bytes::<(Entry, KeySource)>(1)?
-                    + availability::entry_bytes(&source_entry)?,
-            )?;
             let _ = sources.insert(source_entry, KeySource { storage, positions, keys });
         }
-        charge.grow(
-            availability::tree_bytes::<(Entry, IndexRun)>(1)? + availability::entry_bytes(&entry)?,
-        )?;
         let _ = indices.insert(entry, IndexRun { domain, sources });
     }
     Ok(indices)
 }
 
-fn compile_key_programs(
-    storage: &Resolved,
-    charge: &mut Charge,
-) -> Result<Arc<[Program]>, StoreError> {
+fn compile_key_programs(storage: &Resolved) -> Result<Arc<[Program]>, StoreError> {
     let entry_decl = storage.storage();
-    let mut programs = Vec::new();
-    charge.reserve(&mut programs, entry_decl.root.keys.len())?;
+    let mut programs = Vec::with_capacity(entry_decl.root.keys.len());
     for key_tree in &entry_decl.root.keys {
         let site = storage.bind(key_tree, &entry_decl.definitions)?;
-        programs.push(Program::skip_declared(&site, charge).map_err(extract::alignment_error)?);
+        programs.push(Program::skip_declared(&site).map_err(extract::alignment_error)?);
     }
     Ok(Arc::from(programs))
 }

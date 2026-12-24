@@ -1,7 +1,6 @@
 //! Null rows appended to columns that hold nothing else, beside arrow's own null arrays.
 
 use scale_info::TypeInfo;
-use shukuzo_core::memory::Charge;
 
 use crate::support::schema;
 use crate::{columns, payload_cases};
@@ -20,12 +19,11 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
     let program = declared.program();
     for count in payload_cases::BATCHES {
         let ours = || {
-            let mut charge = Charge::default();
-            let mut decoder = program.decoder(count, &mut charge).unwrap();
+            let mut decoder = program.decoder(count);
             for _ in 0..count {
-                decoder.append_null(&mut charge).unwrap();
+                decoder.append_null();
             }
-            columns::finish((decoder, charge))
+            decoder.finish().unwrap()
         };
         let library = || arrow::array::new_null_array(declared.field.data_type(), count);
         assert_eq!(ours().as_ref(), library().as_ref());

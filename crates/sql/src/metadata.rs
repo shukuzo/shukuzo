@@ -169,7 +169,6 @@ impl PartitionStream for Scan {
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let mut scan = self.clone();
         table::stream(Arc::clone(&self.schema), ctx, move || {
-            let mut workspace = Charge::default();
             let mut available = Vec::new();
             let head = scan.client.open().head.number;
             let runs = scan.client.runtime_runs(0..=head).map_err(error::remote("metadata"))?;
@@ -188,9 +187,7 @@ impl PartitionStream for Scan {
                 include(&mut available, head..=head);
             }
             let kinds = core::mem::take(&mut scan.kinds);
-            Ok(kinds
-                .into_iter()
-                .map(move |(kind, label)| scan.batch(kind, label, &available, &mut workspace)))
+            Ok(kinds.into_iter().map(move |(kind, label)| scan.batch(kind, label, &available)))
         })
     }
 }
@@ -212,11 +209,10 @@ impl Scan {
         kind: Kind,
         label: &'static str,
         available: &[RangeInclusive<u32>],
-        workspace: &mut Charge,
     ) -> Result<RecordBatch> {
         let through = storage::Rows::through(kind, self.client.open().head.number);
         let id = self.client.definitions(kind, through).map_err(error::remote("metadata"))?;
-        let batch = self.read(id, kind, label, available, workspace);
+        let batch = self.read(id, kind, label, available);
         let release = self.client.release(id).map_err(error::remote("metadata"));
         let rows = batch?;
         release?;
@@ -229,7 +225,6 @@ impl Scan {
         kind: Kind,
         label: &'static str,
         available: &[RangeInclusive<u32>],
-        workspace: &mut Charge,
     ) -> Result<RecordBatch> {
         let mut batch = StructBuilder::from_fields(self.schema.fields().clone(), 0);
         let values = matches!(kind, Kind::Constant | Kind::Storage);
@@ -249,7 +244,6 @@ impl Scan {
             if page.is_empty() {
                 break;
             }
-            let mut charge = workspace.split(0);
             let mut pending = Vec::new();
             let windows =
                 page.iter().flat_map(|run| available.iter().map(move |window| (run, window)));
@@ -283,10 +277,10 @@ impl Scan {
                 }
                 pending.push(Pending::new(self, row, description, states));
                 if pending.len() == capacity {
-                    self.emit(id, core::mem::take(&mut pending), &mut batch, &mut charge)?;
+                    self.emit(id, core::mem::take(&mut pending), &mut batch)?;
                 }
             }
-            self.emit(id, pending, &mut batch, &mut charge)?;
+            self.emit(id, pending, &mut batch)?;
         }
         Ok(RecordBatch::from(batch.finish()))
     }
@@ -296,17 +290,14 @@ impl Scan {
         id: Handle,
         mut rows: Vec<Pending<'_>>,
         batch: &mut StructBuilder,
-        charge: &mut Charge,
     ) -> Result<()> {
-        let mut values = charge.split(0);
         // Bound: each round advances every pending value past its next outer change.
         while rows.iter().any(|row| row.step.is_some()) {
             let requests: Vec<_> = rows.iter().filter_map(Pending::request).collect();
-            let mut reply = charge.split(0);
             let replies = if requests.is_empty() {
                 Vec::new()
             } else {
-                self.client.layouts(id, requests, &mut reply).map_err(error::remote("metadata"))?
+                self.client.layouts(id, requests).map_err(error::remote("metadata"))?
             };
             let mut layouts = replies.into_iter();
             for row in &mut rows {
@@ -317,7 +308,7 @@ impl Scan {
                     Some((*step.states.end(), [None, None]))
                 };
                 if let Some((last, outer)) = layout {
-                    row.advance(self, &step, last, &outer, &mut values)?;
+                    row.advance(self, &step, last, &outer)?;
                 }
             }
         }
@@ -463,7 +454,6 @@ impl<'declaration> Pending<'declaration> {
         step: &LayoutRequest,
         last: u32,
         outer: &[Option<Stored>; 2],
-        charge: &mut Charge,
     ) -> Result<()> {
         let item = self.description.value.as_ref().expect("only encoded values need layouts");
         let binding = Binding {
@@ -472,19 +462,16 @@ impl<'declaration> Pending<'declaration> {
             outer: outer.each_ref().map(Option::as_ref),
         };
         let block = storage::Rows::first_block(*step.states.start());
-        let text = Row::value(&binding, item.bytes, block, &scan.client, &mut charge.split(0))
-            .map_err(|failure| {
-                failure.context(format!(
-                    "{}.{} at blocks {} to {}",
-                    self.row.pallet,
-                    self.row.name,
-                    block,
-                    self.row.blocks.end()
-                ))
-            })?;
+        let text = Row::value(&binding, item.bytes, block, &scan.client).map_err(|failure| {
+            failure.context(format!(
+                "{}.{} at blocks {} to {}",
+                self.row.pallet,
+                self.row.name,
+                block,
+                self.row.blocks.end()
+            ))
+        })?;
         if self.values.last().is_none_or(|(_, previous)| *previous != text) {
-            charge.grow(text.capacity()).map_err(error::external("metadata"))?;
-            charge.reserve(&mut self.values, 1).map_err(error::external("metadata"))?;
             self.values.push((block, text));
         }
         if last < *step.states.end() {
@@ -588,28 +575,25 @@ impl Row<'_> {
         bytes: &[u8],
         block: u32,
         client: &Arc<Client>,
-        charge: &mut Charge,
     ) -> Result<String> {
-        let (selection, _owner) = Shape::bound_reserved("value", binding.tree, charge)
+        let selection = Shape::bound_reserved("value", binding.tree)
             .and_then(|shape| shape.finish(FieldMode::Public))
             .map_err(error::external("metadata"))?;
         let format = client.format();
-        let program = Program::declared(binding, &selection.with_ss58(format), charge)
-            .map_err(error::external("metadata"))?;
-        let mut errors =
-            Errors::new(client, crate::errors::ResolutionPoint::Execution, charge.split(0));
+        let program =
+            Program::declared(binding, &selection.with_ss58(format), &mut Charge::default())
+                .map_err(error::external("metadata"))?;
+        let mut errors = Errors::new(client, crate::errors::ResolutionPoint::Execution);
         let resolver = Some((block, errors.as_resolver()));
-        let (builder, rest) = program
-            .decoder(1, charge)
-            .and_then(|decoder| decoder.append_with(bytes, resolver, charge))
-            .map_err(error::external("metadata"))?;
+        let (builder, rest) =
+            program.decoder(1).append_with(bytes, resolver).map_err(error::external("metadata"))?;
         if !rest.is_empty() {
             return Err(DataFusionError::Execution(format!(
                 "metadata value leaves {} undecoded bytes",
                 rest.len()
             )));
         }
-        let column = builder.finish(charge).map_err(error::external("metadata"))?;
+        let column = builder.finish().map_err(error::external("metadata"))?;
         Ok(export::value_text(column.as_ref(), 0)?)
     }
 }

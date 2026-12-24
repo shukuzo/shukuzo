@@ -120,14 +120,6 @@ impl fmt::Display for Pruning {
     }
 }
 
-/// `node` bytes of tree and the bytes of `entry`.
-fn with_entry(node: usize, entry: &Entry) -> Result<usize, StoreError> {
-    let Some(bytes) = node.checked_add(crate::availability::entry_bytes(entry)?) else {
-        return Err(StoreError::SizeOverflow);
-    };
-    Ok(bytes)
-}
-
 pub(crate) fn runtime_code() -> [Entry; 2] {
     [sp_storage::well_known_keys::CODE, sp_storage::well_known_keys::HEAP_PAGES]
         .map(|key| Entry::Main(Entry::of(key).into_owned()))
@@ -151,66 +143,25 @@ pub(crate) mod tests;
 pub(crate) fn indices(
     types: &PortableRegistry,
     pallets: &[Pallet],
-    output: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>, StoreError> {
-    let mut charge = crate::import::charge(output.budget(), 0)?;
     let mut indices: BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>> = BTreeMap::new();
     for pallet in pallets {
         for (_, entry, info) in pallet.entries() {
             let info = info.map_err(|error| StoreError::from(error.clone()))?;
-            add_entry(types, &mut charge, &mut indices, entry, info)?;
+            add_entry(types, &mut indices, entry, info)?;
         }
     }
-    let mut released: usize = 0;
-    for (index, sources) in indices.extract_if(.., |_, sources| sources.len() < 2) {
-        let discarded = discarded_bytes(&index, sources)?;
-        drop(index);
-        let Some(total) = released.checked_add(discarded) else {
-            return Err(StoreError::SizeOverflow);
-        };
-        released = total;
-    }
-    charge.shrink(released);
+    indices.retain(|_, sources| sources.len() >= 2);
     for sources in indices.values_mut() {
-        charge.grow(crate::availability::tree_bytes::<(Entry, Vec<usize>)>(1)?)?;
         let _ = sources.insert(Entry::Extrinsics, Vec::new());
     }
-    output.absorb(charge);
     Ok(indices)
-}
-
-/// The bytes the charge held for the index `index` with its `sources`.
-fn discarded_bytes(
-    index: &Entry,
-    sources: BTreeMap<Entry, Vec<usize>>,
-) -> Result<usize, StoreError> {
-    let node = crate::availability::tree_bytes::<(Entry, Vec<usize>)>(1)?;
-    let mut bytes = with_entry(
-        crate::availability::tree_bytes::<(Entry, BTreeMap<Entry, Vec<usize>>)>(1)?,
-        index,
-    )?;
-    for (entry, positions) in sources {
-        let Some(held) = positions.capacity().checked_mul(size_of::<usize>()) else {
-            return Err(StoreError::SizeOverflow);
-        };
-        let named = crate::availability::entry_bytes(&entry)?;
-        let Some(total) = bytes
-            .checked_add(node)
-            .and_then(|bytes| bytes.checked_add(named))
-            .and_then(|bytes| bytes.checked_add(held))
-        else {
-            return Err(StoreError::SizeOverflow);
-        };
-        bytes = total;
-    }
-    Ok(bytes)
 }
 
 /// Records in `indices` each key position of `entry`, declared as `info`, that an index can be
 /// built from.
 fn add_entry(
     types: &PortableRegistry,
-    charge: &mut shukuzo_core::memory::Charge,
     indices: &mut BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>,
     entry: &Entry,
     info: &StorageInfo<'static, u32>,
@@ -224,37 +175,8 @@ fn add_entry(
         if ty.path.segments.is_empty() || ty.path.segments.iter().any(String::is_empty) {
             continue;
         }
-        let path = &ty.path;
-        let path_bytes = crate::availability::path_bytes(
-            path.segments.len(),
-            path.segments.iter().map(String::len),
-        )?;
-        let path_charge = crate::import::charge(charge.budget(), path_bytes)?;
-        let index = Entry::Index(path.clone());
-        let sources = match indices.entry(index) {
-            std::collections::btree_map::Entry::Occupied(held) => held.into_mut(),
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                let bytes =
-                    crate::availability::tree_bytes::<(Entry, BTreeMap<Entry, Vec<usize>>)>(1)?
-                        .checked_add(path_bytes)
-                        .ok_or(StoreError::SizeOverflow)?;
-                charge.grow(bytes)?;
-                slot.insert(BTreeMap::new())
-            }
-        };
-        drop(path_charge);
-        let positions = match sources.get_mut(entry) {
-            Some(positions) => positions,
-            None => {
-                charge.grow(with_entry(
-                    crate::availability::tree_bytes::<(Entry, Vec<usize>)>(1)?,
-                    entry,
-                )?)?;
-                sources.entry(entry.clone()).or_insert(Vec::new())
-            }
-        };
-        charge.reserve(positions, 1)?;
-        positions.push(position);
+        let sources = indices.entry(Entry::Index(ty.path.clone())).or_insert(BTreeMap::new());
+        sources.entry(entry.clone()).or_insert(Vec::new()).push(position);
     }
     Ok(())
 }

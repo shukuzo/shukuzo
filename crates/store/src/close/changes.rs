@@ -1,7 +1,6 @@
 use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
@@ -56,16 +55,15 @@ fn record_run(
     mut point: Option<Point<'_>>,
     indices: &mut Indices,
 ) -> Result<(), StoreError> {
-    let mut charge = Charge::default();
     let mut current = match point.as_mut() {
-        Some(point) => match index::schemas(point, None, &mut charge)
-            .map_err(|cause| cause.index_sources(&range))
-        {
-            Ok(schemas) => schemas,
-            // Closing cannot certify any index when a source is unknown.
-            Err(StoreError::IndexSources { blocks: _, cause: _ }) => BTreeMap::new(),
-            Err(error) => return Err(error),
-        },
+        Some(point) => {
+            match index::schemas(point, None).map_err(|cause| cause.index_sources(&range)) {
+                Ok(schemas) => schemas,
+                // Closing cannot certify any index when a source is unknown.
+                Err(StoreError::IndexSources { blocks: _, cause: _ }) => BTreeMap::new(),
+                Err(error) => return Err(error),
+            }
+        }
         None => BTreeMap::new(),
     };
     for (entry, ranges) in indices.iter_mut() {

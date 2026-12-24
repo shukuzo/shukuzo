@@ -10,7 +10,7 @@ use datafusion::common::{DataFusionError, Result};
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::walk::Stored;
-use shukuzo_core::decode::program::{Program, bytes};
+use shukuzo_core::decode::program::{Decoder, Program, bytes};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -82,7 +82,6 @@ impl Recipe {
     }
 
     fn open(typed: &Typed, block: u32, decoding: &Decoding<'_>) -> Result<Self> {
-        let mut charge = Charge::default();
         match &typed.declared {
             Declared::Storage(storage) => {
                 let removed = typed.removed.is_some();
@@ -106,7 +105,6 @@ impl Recipe {
                     &trees,
                     &entry.definitions,
                     "declarations",
-                    &mut charge,
                 )?;
                 let outer = loaded.each_ref().map(Option::as_ref);
                 let options = StorageOptions {
@@ -129,25 +127,19 @@ impl Recipe {
                         ss58: decoding.scan.source.ss58,
                         value_literal: None,
                     };
-                    Some(Box::new(compile_storage(
-                        entry,
-                        outer,
-                        &predicate.schema,
-                        &filter,
-                        &mut charge,
-                    )?))
+                    Some(Box::new(compile_storage(entry, outer, &predicate.schema, &filter)?))
                 } else {
                     None
                 };
                 let target = &decoding.scan.source.schema;
-                let projection = compile_storage(entry, outer, target, &options, &mut charge)?;
+                let projection = compile_storage(entry, outer, target, &options)?;
                 let declaration = Arc::clone(storage);
                 Ok(Self::Storage { blocks, declaration, removed, projection, condition })
             }
             Declared::Bodies { source, calls } => {
                 let body = source.open(block)?;
                 let blocks = body.blocks.clone();
-                let projection = compile_body(&body, calls.as_ref(), block, decoding, &mut charge)?;
+                let projection = compile_body(&body, calls.as_ref(), block, decoding)?;
                 Ok(Self::Body { blocks, projection })
             }
         }
@@ -214,7 +206,6 @@ fn compile_keys(
     options: &StorageOptions<'_>,
     hashers: &[StorageHasher],
     key_mask: &[bool],
-    charge: &mut Charge,
 ) -> Result<Vec<Program>> {
     let mut keys = Vec::with_capacity(hashers.len());
     // reason: key_mask has one slot per hasher.
@@ -228,9 +219,9 @@ fn compile_keys(
                 None => Selection::new(Arc::new(target.field_with_name(&col_name)?.clone())),
             }
             .with_ss58(options.ss58);
-            Program::declared(&binding, &selection, charge)
+            Program::declared(&binding, &selection, &mut Charge::default())
         } else {
-            Program::skip_declared(&binding, charge)
+            Program::skip_declared(&binding)
         }
         .map_err(error::external("history projection"))?;
         keys.push(program);
@@ -243,7 +234,6 @@ fn compile_storage(
     outer: [OuterRef<'_>; 2],
     target: &SchemaRef,
     options: &StorageOptions<'_>,
-    charge: &mut Charge,
 ) -> Result<DeclaredStorage> {
     let StorageOptions { aligned, value_paths: _, removed, ss58, value_literal } = *options;
     let hashers: Vec<_> = entry.root.hashers().collect();
@@ -271,15 +261,15 @@ fn compile_storage(
             }
         }
     }
-    let keys = compile_keys(entry, outer, target, options, &hashers, &key_mask, charge)?;
+    let keys = compile_keys(entry, outer, target, options, &hashers, &key_mask)?;
     let value_field = value_field.filter(|_| !removed);
     let value = match value_field {
-        Some(field) => Some(compile_value(entry, outer, field, options, charge)?),
+        Some(field) => Some(compile_value(entry, outer, field, options)?),
         None => None,
     };
     let value_equals = match value_literal {
         Some(literal) if !removed => {
-            encode_value_literal(&entry.root.value, aligned, literal, ss58, charge)?
+            encode_value_literal(&entry.root.value, aligned, literal, ss58)?
         }
         Some(_) | None => None,
     };
@@ -301,7 +291,6 @@ fn compile_value(
     outer: [OuterRef<'_>; 2],
     field: &arrow::datatypes::FieldRef,
     options: &StorageOptions<'_>,
-    charge: &mut Charge,
 ) -> Result<Program> {
     let selection = match options.aligned.and_then(|aligned| aligned.domain("value")) {
         Some(domain) => {
@@ -322,7 +311,8 @@ fn compile_value(
     }
     .with_ss58(options.ss58);
     let binding = Binding { tree: &entry.root.value, definitions: &entry.definitions, outer };
-    Program::declared(&binding, &selection, charge).map_err(error::external("history projection"))
+    Program::declared(&binding, &selection, &mut Charge::default())
+        .map_err(error::external("history projection"))
 }
 
 fn encode_value_literal(
@@ -330,24 +320,21 @@ fn encode_value_literal(
     aligned: Option<&crate::storage::Aligned>,
     literal: &dyn Array,
     ss58: Option<shukuzo_core::ss58::Format>,
-    charge: &mut Charge,
 ) -> Result<Option<Vec<u8>>> {
     let Some(aligned_domain) = aligned.and_then(|aligned| aligned.domain("value")) else {
         return Ok(None);
     };
-    let mut declaration =
-        shukuzo_core::schema::alignment::Shape::bound_reserved("value", tree, charge)
-            .map_err(error::external("history projection"))?;
+    let mut declaration = shukuzo_core::schema::alignment::Shape::bound_reserved("value", tree)
+        .map_err(error::external("history projection"))?;
     if !aligned_domain.shape().same_encoding(&declaration) {
         // An added member changes the aligned key. Its SQL type changes only when an
         // option needs a tag to distinguish None from an absent member.
-        let (field, _owner) =
-            declaration.argument().map_err(error::external("history projection"))?;
+        let field = declaration.argument().map_err(error::external("history projection"))?;
         if field.data_type() != aligned_domain.field().data_type() {
             return Ok(None);
         }
     }
-    match declaration.native_literal(literal, 0, ss58, charge) {
+    match declaration.native_literal(literal, 0, ss58) {
         Ok(encoded) => Ok(encoded),
         Err(shukuzo_core::schema::alignment::AlignmentError::InvalidAccount {
             text: _,
@@ -363,7 +350,6 @@ fn compile_body(
     read: Option<&calls::Read>,
     block: u32,
     decoding: &Decoding<'_>,
-    charge: &mut Charge,
 ) -> Result<DeclaredBodyProjection> {
     let target = decoding.scan.source.schema.fields();
     let predicate = decoding.scan.predicate.as_ref();
@@ -388,7 +374,6 @@ fn compile_body(
         &trees,
         &envelope.definitions,
         operation,
-        charge,
     )?;
     let calls = if let Some(read) = read {
         let [Some(call), event] = &loaded else {
@@ -404,7 +389,6 @@ fn compile_body(
                 decoding.scan.source.selection.as_ref().and_then(|(paths, _)| paths.as_deref()),
             ),
             predicate,
-            charge,
         )?;
 
         Some(Box::new(source))
@@ -412,9 +396,9 @@ fn compile_body(
         None
     };
     let outer = loaded.each_ref().map(Option::as_ref);
-    let body = compile_envelope(envelope, outer, output, decoding, charge)?;
+    let body = compile_envelope(envelope, outer, output, decoding)?;
     let condition = match condition {
-        Some(fields) => compile_envelope(envelope, outer, fields, decoding, charge)?,
+        Some(fields) => compile_envelope(envelope, outer, fields, decoding)?,
         None => None,
     };
     Ok(DeclaredBodyProjection { body, condition, calls })
@@ -442,12 +426,11 @@ fn compile_envelope(
     outer: [Option<&Stored>; 2],
     selected: arrow::datatypes::Fields,
     decoding: &Decoding<'_>,
-    charge: &mut Charge,
 ) -> Result<Option<DeclaredBody>> {
     if selected.is_empty() {
         return Ok(None);
     }
-    DeclaredBody::compile(envelope, outer, selected, decoding.scan.source.ss58, charge)
+    DeclaredBody::compile(envelope, outer, selected, decoding.scan.source.ss58)
         .map(Some)
         .map_err(body_error)
 }
@@ -480,8 +463,8 @@ fn chunk_end<T, F: Fn(&T) -> usize>(rows: &[T], at: usize, step: usize, bytes_of
     end
 }
 
-fn timestamps(client: &Client, blocks: &[u32], admit: &mut Charge) -> Result<ArrayRef> {
-    crate::block::time::gather(client, blocks.len(), blocks.iter().copied().map(Some), admit)
+fn timestamps(client: &Client, blocks: &[u32]) -> Result<ArrayRef> {
+    crate::block::time::gather(client, blocks.len(), blocks.iter().copied().map(Some))
 }
 
 impl DeclaredStorage {
@@ -538,7 +521,7 @@ impl DeclaredStorage {
                     client,
                 )?;
                 filtered = Vec::from(slice);
-                predicate.retain(&batch, &mut filtered, &mut Charge::default())?;
+                predicate.retain(&batch, &mut filtered)?;
                 filtered.as_slice()
             } else {
                 slice
@@ -566,29 +549,20 @@ impl DeclaredStorage {
         point_block: Option<u32>,
         client: &Client,
     ) -> Result<RecordBatch> {
-        let mut window = Charge::default();
-        let mut value = self
-            .value
-            .as_ref()
-            .map(|program| program.decoder(slice.len(), &mut window))
-            .transpose()
-            .map_err(error::external("history"))?;
+        let mut value = self.value.as_ref().map(|program| program.decoder(slice.len()));
         let mut suffixes = Vec::with_capacity(slice.len());
         let mut blocks = Vec::with_capacity(slice.len());
         for row in slice {
-            Self::decode_row(row, &mut value, errors.as_deref_mut(), point_block, &mut window)?;
+            Self::decode_row(row, &mut value, errors.as_deref_mut(), point_block)?;
             suffixes.push(
                 row.key.get(prefix.len()..).expect("each row starts with the checked entry prefix"),
             );
             blocks.push(row.block);
         }
-        let decoded_value = value
-            .map(|dec| dec.finish(&mut window))
-            .transpose()
-            .map_err(error::external("history"))?;
-        let keys = self.decode_keys(&suffixes, &blocks, errors, point_block, &mut window)?;
-        let columns =
-            self.assemble_columns(&keys, &blocks, decoded_value.as_ref(), client, &mut window)?;
+        let decoded_value =
+            value.map(Decoder::finish).transpose().map_err(error::external("history"))?;
+        let keys = self.decode_keys(&suffixes, &blocks, errors, point_block)?;
+        let columns = self.assemble_columns(&keys, &blocks, decoded_value.as_ref(), client)?;
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(&self.fields),
             columns,
@@ -598,21 +572,20 @@ impl DeclaredStorage {
 
     fn decode_row<'input>(
         row: &Version<'input>,
-        value: &mut Option<shukuzo_core::decode::program::Decoder<'_, 'input>>,
+        value: &mut Option<Decoder<'_, 'input>>,
         errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
-        window: &mut Charge,
     ) -> Result<()> {
         let Some(mut decoder) = value.take() else { return Ok(()) };
         let Some(StorageBytes { hashed: _, bytes }) = row.value else {
-            decoder.append_null(window).map_err(error::external("history"))?;
+            decoder.append_null();
             *value = Some(decoder);
             return Ok(());
         };
         let error_block = point_block.unwrap_or(row.block);
         let resolver = errors.map(|errors| (error_block, errors.as_resolver()));
         let (next, rest) =
-            decoder.append_with(bytes, resolver, window).map_err(error::external("history"))?;
+            decoder.append_with(bytes, resolver).map_err(error::external("history"))?;
         if !rest.is_empty() {
             return Err(error::external("history")(StoreError::UnexpectedBytes));
         }
@@ -626,7 +599,6 @@ impl DeclaredStorage {
         blocks: &[u32],
         errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
-        window: &mut Charge,
     ) -> Result<KeyBatch> {
         let error_blocks: Vec<u32>;
         let key_errors = match errors {
@@ -648,7 +620,6 @@ impl DeclaredStorage {
             suffixes,
             Some(&self.key_mask),
             key_errors,
-            window,
         )
         .map_err(error::external("history"))
     }
@@ -659,7 +630,6 @@ impl DeclaredStorage {
         blocks: &[u32],
         decoded_value: Option<&ArrayRef>,
         client: &Client,
-        window: &mut Charge,
     ) -> Result<Vec<ArrayRef>> {
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
         for (position, &slot) in self.columns.iter().enumerate() {
@@ -668,7 +638,7 @@ impl DeclaredStorage {
                     Arc::clone(keys.column(index).expect("a selected key has a column"))
                 }
                 StorageColumn::Block => Arc::new(UInt32Array::from(Vec::from(blocks))),
-                StorageColumn::Timestamp => timestamps(client, blocks, window)?,
+                StorageColumn::Timestamp => timestamps(client, blocks)?,
                 StorageColumn::Value => match decoded_value {
                     Some(column) => Arc::clone(column),
                     None => arrow::array::new_null_array(
@@ -799,7 +769,6 @@ impl DeclaredBodyProjection {
                 row.bytes.map(<[u8]>::len).unwrap_or(0)
             });
             let slice = parts.get(at..end).expect("chunk bounds lie within body rows");
-            let mut window = Charge::default();
             let mut selected;
             let slice = if self.calls.is_none()
                 && let Some(predicate) = decoding.scan.predicate.as_ref()
@@ -811,10 +780,9 @@ impl DeclaredBodyProjection {
                     self.condition.as_ref(),
                     None,
                     *remaining,
-                    &mut window,
                 )?;
                 selected = Vec::from(slice);
-                predicate.retain(&batch, &mut selected, &mut window)?;
+                predicate.retain(&batch, &mut selected)?;
                 selected.as_slice()
             } else {
                 slice
@@ -828,7 +796,6 @@ impl DeclaredBodyProjection {
                     self.body.as_ref(),
                     self.calls.as_deref_mut().map(|calls| (calls, self.condition.as_ref())),
                     *remaining,
-                    &mut window,
                 )?;
                 *remaining -= batch.num_rows();
                 push_sliced(&batch, decoding.batch_size, output);
@@ -842,11 +809,10 @@ impl DeclaredBodyProjection {
         slice: &[BodyRow<'_>],
         blocks: &[u32],
         decoding: &mut Decoding<'_>,
-        window: &mut Charge,
     ) -> Result<ArrayRef> {
         let encoded: Vec<_> = slice.iter().map(|row| row.bytes).collect();
         let errors = decoding.errors.as_deref_mut().map(|errors| (blocks, errors.as_resolver()));
-        body.decode_with(&encoded, errors, window)
+        body.decode_with(&encoded, errors)
             .map_err(StoreError::from)
             .map_err(error::external("history"))
     }
@@ -856,7 +822,6 @@ impl DeclaredBodyProjection {
         datatype: &DataType,
         slice: &[BodyRow<'_>],
         hash: Option<&sp_core::H256>,
-        window: &mut Charge,
     ) -> Result<ArrayRef> {
         let count = slice.len();
         Ok(match name {
@@ -878,7 +843,7 @@ impl DeclaredBodyProjection {
                     .expect("an encoded extrinsic fits its block")
             }))),
             "value" if datatype == &DataType::Null => Arc::new(arrow::array::NullArray::new(count)),
-            "value" | "encoded" => bytes::binary(slice.iter().map(|row| row.bytes), window)
+            "value" | "encoded" => bytes::binary(slice.iter().map(|row| row.bytes))
                 .map_err(error::external("history"))?,
             other => {
                 return Err(error::defect(&format!("unexpected extrinsic column {other}")));
@@ -893,7 +858,6 @@ impl DeclaredBodyProjection {
         body: Option<&DeclaredBody>,
         calls: Option<(&mut calls::Source, Option<&DeclaredBody>)>,
         remaining: usize,
-        window: &mut Charge,
     ) -> Result<RecordBatch> {
         let blocks: Vec<_> = if fields.fields().find("timestamp").is_some()
             || calls.is_some()
@@ -904,7 +868,7 @@ impl DeclaredBodyProjection {
             Vec::new()
         };
         let mut value =
-            body.map(|body| Self::envelope(body, slice, &blocks, decoding, window)).transpose()?;
+            body.map(|body| Self::envelope(body, slice, &blocks, decoding)).transpose()?;
         let expanded = if let Some((calls, address)) = calls {
             let decoded = value.as_ref().expect("a call has an envelope");
             let expanded = calls.expand(
@@ -912,8 +876,7 @@ impl DeclaredBodyProjection {
                 decoded,
                 fields.fields(),
                 (remaining, decoding.scan.reverse),
-                window,
-                |predicate, expanded, scratch| {
+                |predicate, expanded| {
                     Self::columns(
                         slice,
                         &blocks,
@@ -921,7 +884,6 @@ impl DeclaredBodyProjection {
                         &predicate.schema,
                         Some(decoded),
                         Some(expanded),
-                        scratch,
                     )
                 },
             )?;
@@ -939,14 +901,13 @@ impl DeclaredBodyProjection {
                     })
                     .collect();
                 let selected_blocks: Vec<_> = selected.iter().map(|row| row.block).collect();
-                value =
-                    Some(Self::envelope(address, &selected, &selected_blocks, decoding, window)?);
+                value = Some(Self::envelope(address, &selected, &selected_blocks, decoding)?);
             }
             Some(expanded)
         } else {
             None
         };
-        Self::columns(slice, &blocks, decoding, fields, value.as_ref(), expanded, window)
+        Self::columns(slice, &blocks, decoding, fields, value.as_ref(), expanded)
     }
 
     fn columns(
@@ -956,7 +917,6 @@ impl DeclaredBodyProjection {
         fields: &SchemaRef,
         value: Option<&ArrayRef>,
         mut expanded: Option<calls::Expanded>,
-        window: &mut Charge,
     ) -> Result<RecordBatch> {
         let hash = decoding.scan.hash.as_ref();
         let (count, parents) =
@@ -979,7 +939,7 @@ impl DeclaredBodyProjection {
                     Arc::new(UInt32Array::from_iter_values(rows.clone().map(|row| row.block)))
                 }
                 "timestamp" => {
-                    let time = timestamps(&decoding.scan.source.client, blocks, window)?;
+                    let time = timestamps(&decoding.scan.source.client, blocks)?;
                     match &parents {
                         Some(parents) => arrow::compute::take(&time, parents, None)?,
                         None => time,
@@ -999,10 +959,10 @@ impl DeclaredBodyProjection {
                 "call" | "pallet" | "name" | "encoded" | "value"
                     if let Some(calls) = &mut expanded =>
                 {
-                    calls.column(field, window)?
+                    calls.column(field)?
                 }
                 "value" if let Some(value) = value => Arc::clone(value),
-                other => Self::physical(other, field.data_type(), slice, hash, window)?,
+                other => Self::physical(other, field.data_type(), slice, hash)?,
             };
             columns.push(column);
         }
@@ -1171,7 +1131,7 @@ fn imported(
     let rows = if let Some(predicate) = predicate {
         let batch = raw_batch(rows, prefix, &predicate.schema, client)?;
         selected = Vec::from(rows);
-        predicate.retain(&batch, &mut selected, &mut Charge::default())?;
+        predicate.retain(&batch, &mut selected)?;
         selected.as_slice()
     } else {
         rows
@@ -1190,14 +1150,13 @@ fn raw_batch(
     fields: &SchemaRef,
     client: &Client,
 ) -> Result<RecordBatch> {
-    let mut charge = Charge::default();
     let mut columns = Vec::with_capacity(fields.fields().len());
     for field in fields.fields() {
         let column: ArrayRef = match field.name().as_str() {
             "block" => Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.block))),
             "timestamp" => {
                 let blocks = rows.iter().map(|row| Some(row.block));
-                crate::block::time::gather(client, rows.len(), blocks, &mut charge)?
+                crate::block::time::gather(client, rows.len(), blocks)?
             }
             "hashed" => Arc::new(BooleanArray::from_iter(
                 rows.iter().map(|row| row.value.map(|value| value.hashed)),
@@ -1208,7 +1167,7 @@ fn raw_batch(
                     "suffix" => row.key.get(prefix.len()..),
                     _ => row.value.map(|value| value.bytes),
                 });
-                bytes::binary(values, &mut charge).map_err(error::external("history"))?
+                bytes::binary(values).map_err(error::external("history"))?
             }
             name => return Err(error::defect(&format!("unexpected raw field {name}"))),
         };

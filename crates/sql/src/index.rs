@@ -14,7 +14,6 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use shukuzo_core::decode::program::bytes;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
 use shukuzo_store::import::{Direction, Occurrence};
@@ -149,19 +148,18 @@ impl KeyBatches {
                 self.cursor = self.prepared.keys(self.control.clone())?;
             }
             let Some(cursor) = self.cursor.as_mut() else { return Ok(None) };
-            let mut charge = Charge::default();
             let limit = crate::history::row_limit(self.batch_rows.min(remaining));
-            let mut rows = cursor.rows(limit, &mut charge)?;
+            let mut rows = cursor.rows(limit)?;
             if rows.is_empty() {
                 self.cursor = None;
                 continue;
             }
             if let Some(predicate) = &self.predicate {
-                let batch = batch(cursor, &rows, &predicate.schema, &mut charge)?;
-                predicate.retain(&batch, &mut rows, &mut charge)?;
+                let batch = batch(cursor, &rows, &predicate.schema)?;
+                predicate.retain(&batch, &mut rows)?;
             }
             self.remaining -= rows.len();
-            return batch(cursor, &rows, &self.schema, &mut charge).map(Some);
+            return batch(cursor, &rows, &self.schema).map(Some);
         }
     }
 }
@@ -178,7 +176,6 @@ fn batch(
     cursor: &mut lookup::PostingCursor,
     rows: &[(shukuzo_store::file::Row, bool)],
     schema: &SchemaRef,
-    charge: &mut Charge,
 ) -> Result<RecordBatch> {
     let mut blocks = UInt32Builder::new();
     let mut pallets = StringBuilder::with_capacity(0, 0);
@@ -217,8 +214,7 @@ fn batch(
             joined.clear();
             joined.extend_from_slice(key.bytes());
             joined.extend_from_slice(suffix);
-            bytes::append(&mut keys, &joined, charge)
-                .map_err(crate::error::external("index key"))?;
+            bytes::append(&mut keys, &joined).map_err(crate::error::external("index key"))?;
         }
         if named {
             let state = row.block.saturating_sub(u32::from(!present));
@@ -229,11 +225,11 @@ fn batch(
                 )));
             };
             if pallet_column {
-                bytes::append(&mut pallets, pallet, charge)
+                bytes::append(&mut pallets, pallet)
                     .map_err(crate::error::external("index key name"))?;
             }
             if name_column {
-                bytes::append(&mut names, name, charge)
+                bytes::append(&mut names, name)
                     .map_err(crate::error::external("index key name"))?;
             }
         }

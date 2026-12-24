@@ -255,19 +255,17 @@ fn encode_outer(
     candidates: &[(String, Vec<Wire<Tree>>)],
 ) -> Result<Vec<u8>, Unread> {
     let wire = types.outer_tree(id).map_err(unread)?;
-    let mut scratch = shukuzo_core::memory::Charge::default();
-    walk::encode(kind, &wire, |site| outer_aliases(&site, candidates, &mut scratch)).map_err(unread)
+    walk::encode(kind, &wire, |site| outer_aliases(&site, candidates)).map_err(unread)
 }
 
 fn outer_aliases(
     site: &shukuzo_core::decode::program::declared::Binding<'_>,
     candidates: &[(String, Vec<Wire<Tree>>)],
-    scratch: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<(String, u32)>, shukuzo_core::schema::alignment::AlignmentError> {
     let mut aliases = Vec::new();
     for (path, group) in candidates {
         for (slot, candidate) in group.iter().enumerate() {
-            if crate::import::index::domain::same_wire(candidate, site, scratch)? {
+            if crate::import::index::domain::same_wire(candidate, site)? {
                 aliases
                     .push((path.clone(), u32::try_from(slot).expect("candidate count fits u32")));
             }
@@ -355,8 +353,7 @@ fn domains(
     names: &mut Names,
 ) -> Vec<(String, Vec<Wire<Tree>>)> {
     let registry = types.registry();
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let indices = match crate::pruning::indices(registry, pallets, &mut charge) {
+    let indices = match crate::pruning::indices(registry, pallets) {
         Ok(indices) => indices,
         Err(error) => {
             let _ = names.insert(

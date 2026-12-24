@@ -10,10 +10,10 @@ use frame_decode::extrinsics::ExtrinsicTypeInfo as _;
 use parity_scale_codec::Decode as _;
 use sp_runtime::generic::Preamble;
 
+use crate::decode::DecodeError;
 use crate::decode::program::declared::{Binding, Report, Selection};
 use crate::decode::program::walk::Stored;
 use crate::decode::program::{Decoder, Program, ScannedMember};
-use crate::decode::{DecodeError, admission};
 use crate::extrinsic::{Envelope, ExtrinsicError};
 use crate::memory::Charge;
 use crate::schema::Portable;
@@ -50,7 +50,6 @@ impl Signer {
     pub fn account<'input>(
         &self,
         payload: &mut Payload<'input>,
-        admit: &mut Charge,
     ) -> Result<Option<&'input [u8]>, ExtrinsicError> {
         match payload.preamble {
             Preamble::Bare(_) => Ok(None),
@@ -67,18 +66,17 @@ impl Signer {
                 let Some(program) = self.address.as_ref() else {
                     return Err(ExtrinsicError::UnsupportedSignedAddress);
                 };
-                let result =
-                    program.scan_members(&mut payload.input, 1, admit, |_, value, found| {
-                        ControlFlow::Break(match found {
-                            [] => Ok(None),
-                            [member] => Ok(Some(
-                                value
-                                    .get(member.range().clone())
-                                    .expect("a member is part of the scanned address"),
-                            )),
-                            [_, _, ..] => Err(ExtrinsicError::UnsupportedSignedAddress),
-                        })
-                    })?;
+                let result = program.scan_members(&mut payload.input, 1, |_, value, found| {
+                    ControlFlow::Break(match found {
+                        [] => Ok(None),
+                        [member] => Ok(Some(
+                            value
+                                .get(member.range().clone())
+                                .expect("a member is part of the scanned address"),
+                        )),
+                        [_, _, ..] => Err(ExtrinsicError::UnsupportedSignedAddress),
+                    })
+                })?;
                 let ControlFlow::Break(account) = result else {
                     unreachable!("one address was scanned")
                 };
@@ -115,23 +113,19 @@ pub struct CallWalk(Program);
 
 impl CallWalk {
     /// Compiles the runtime's outer call declaration.
-    pub fn try_new(
-        source: &Binding<'_>,
-        charge: &mut Charge,
-    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+    pub fn try_new(source: &Binding<'_>) -> Result<Self, crate::schema::alignment::AlignmentError> {
         let field = Arc::new(Field::new("call", DataType::Null, true));
-        Program::reporting(source, &Selection::new(field), Report::Calls, charge).map(Self)
+        Program::reporting(source, &Selection::new(field), Report::Calls).map(Self)
     }
 
     /// Reports the trailing byte count and each call in its original position.
     pub fn rows<T, F: FnMut(usize, &[ScannedMember]) -> T>(
         &self,
         bytes: &[u8],
-        charge: &mut Charge,
         mut read: F,
     ) -> Result<T, DecodeError> {
         let mut input = bytes;
-        let result = self.0.scan_members(&mut input, 1, charge, |_, value, members| {
+        let result = self.0.scan_members(&mut input, 1, |_, value, members| {
             ControlFlow::Break(read(bytes.len() - value.len(), members))
         })?;
         let ControlFlow::Break(rows) = result else { unreachable!("one call was scanned") };
@@ -155,25 +149,22 @@ impl Calls {
         envelope: &crate::schema::declaration::Wire<Envelope<Tree>>,
         outer: [Option<&Stored>; 2],
         signer: Option<&Signer>,
-        charge: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
         let definitions = envelope.definitions.as_slice();
         let [address, signature, call] = &envelope.root.components;
         let address = if signer.is_some_and(Signer::unique) {
             None
         } else {
-            Some(Program::skip_declared(&Binding { tree: address, definitions, outer }, charge)?)
+            Some(Program::skip_declared(&Binding { tree: address, definitions, outer })?)
         };
-        let signature =
-            Program::skip_declared(&Binding { tree: signature, definitions, outer }, charge)?;
+        let signature = Program::skip_declared(&Binding { tree: signature, definitions, outer })?;
         let mut extensions = Vec::with_capacity(envelope.root.versions.len());
         for (version, declared) in &envelope.root.versions {
             let tree = extension_record(declared);
-            let program =
-                Program::skip_declared(&Binding { tree: &tree, definitions, outer }, charge)?;
+            let program = Program::skip_declared(&Binding { tree: &tree, definitions, outer })?;
             extensions.push((*version, program));
         }
-        let walk = CallWalk::try_new(&Binding { tree: call, definitions, outer }, charge)?;
+        let walk = CallWalk::try_new(&Binding { tree: call, definitions, outer })?;
         Ok(Self { address, signature, extensions, general: envelope.root.general, walk })
     }
 
@@ -181,7 +172,6 @@ impl Calls {
     pub fn visit<F: FnMut([u8; 2])>(
         &self,
         payload: Payload<'_>,
-        charge: &mut Charge,
         mut emit: F,
     ) -> Result<(), ExtrinsicError> {
         let Payload { preamble, mut input } = payload;
@@ -195,9 +185,9 @@ impl Calls {
             }
             Preamble::Signed(..) => {
                 if let Some(address) = &self.address {
-                    address.pass(&mut input, charge)?;
+                    address.pass(&mut input)?;
                 }
-                self.signature.pass(&mut input, charge)?;
+                self.signature.pass(&mut input)?;
                 Some(0)
             }
         };
@@ -207,9 +197,9 @@ impl Calls {
                 .iter()
                 .find(|(tag, _)| *tag == version)
                 .ok_or(ExtrinsicError::UnknownVersion { version })?;
-            program.pass(&mut input, charge)?;
+            program.pass(&mut input)?;
         }
-        self.walk.rows(input, charge, |trailing, members| {
+        self.walk.rows(input, |trailing, members| {
             if trailing != 0 {
                 return Err(ExtrinsicError::InvalidComponent(DecodeError::UnexpectedTrailingBytes));
             }
@@ -235,7 +225,6 @@ fn extension_record(declared: &[(String, Tree)]) -> Tree {
 #[derive(Debug)]
 pub struct DeclaredBody {
     general: bool,
-    field: FieldRef,
     selected: Fields,
     address: Option<RootProgram>,
     signature: Option<RootProgram>,
@@ -254,17 +243,16 @@ impl RootProgram {
         source: &Binding<'_>,
         target: &FieldRef,
         ss58: Option<crate::ss58::Format>,
-        admit: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
         let selection = Selection::new(Arc::clone(target)).with_ss58(ss58);
-        Ok(Self { program: Program::declared(source, &selection, admit)?, emit: true })
+        Ok(Self {
+            program: Program::declared(source, &selection, &mut Charge::default())?,
+            emit: true,
+        })
     }
 
-    fn skip(
-        source: &Binding<'_>,
-        admit: &mut Charge,
-    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
-        Ok(Self { program: Program::skip_declared(source, admit)?, emit: false })
+    fn skip(source: &Binding<'_>) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        Ok(Self { program: Program::skip_declared(source)?, emit: false })
     }
 }
 
@@ -276,7 +264,6 @@ impl DeclaredBody {
         outer: [Option<&Stored>; 2],
         selected: Fields,
         ss58: Option<crate::ss58::Format>,
-        admit: &mut Charge,
     ) -> Result<Self, crate::schema::alignment::AlignmentError> {
         let definitions = envelope.definitions.as_slice();
         if selected_field(&selected, "call")
@@ -289,7 +276,6 @@ impl DeclaredBody {
             Some(field) => Some(Program::delimited(
                 &Binding { tree: &envelope.root.components[2], definitions, outer },
                 &Selection::new(Arc::clone(field)).with_ss58(ss58),
-                admit,
             )?),
             None => None,
         };
@@ -299,27 +285,26 @@ impl DeclaredBody {
             let record = extension_record(declared);
             let source = Binding { tree: &record, definitions, outer };
             let root = match target {
-                Some(field) => Some(RootProgram::compile(&source, field, ss58, admit)?),
-                None if call.is_some() => Some(RootProgram::skip(&source, admit)?),
+                Some(field) => Some(RootProgram::compile(&source, field, ss58)?),
+                None if call.is_some() => Some(RootProgram::skip(&source)?),
                 None => None,
             };
             extensions.push((*version, root));
         }
         let signature_source = Binding { tree: &envelope.root.components[1], definitions, outer };
         let signature = match selected_field(&selected, "signature") {
-            Some(field) => Some(RootProgram::compile(&signature_source, field, ss58, admit)?),
-            None if need_extensions => Some(RootProgram::skip(&signature_source, admit)?),
+            Some(field) => Some(RootProgram::compile(&signature_source, field, ss58)?),
+            None if need_extensions => Some(RootProgram::skip(&signature_source)?),
             None => None,
         };
         let address_source = Binding { tree: &envelope.root.components[0], definitions, outer };
         let address = match selected_field(&selected, "address") {
-            Some(field) => Some(RootProgram::compile(&address_source, field, ss58, admit)?),
-            None if signature.is_some() => Some(RootProgram::skip(&address_source, admit)?),
+            Some(field) => Some(RootProgram::compile(&address_source, field, ss58)?),
+            None if signature.is_some() => Some(RootProgram::skip(&address_source)?),
             None => None,
         };
-        let field = Arc::new(Field::new("value", DataType::Struct(selected.clone()), true));
         let general = envelope.root.general;
-        Ok(Self { general, field, selected, address, signature, extensions, call })
+        Ok(Self { general, selected, address, signature, extensions, call })
     }
 
     /// Appends the wire roots of `envelope` that compiling `selected` reads.
@@ -349,18 +334,14 @@ impl DeclaredBody {
 
     #[cfg(feature = "testing")]
     /// The decoded `value` struct field.
-    pub fn field(&self) -> &FieldRef {
-        &self.field
+    pub fn field(&self) -> FieldRef {
+        Arc::new(Field::new("value", DataType::Struct(self.selected.clone()), true))
     }
 
     #[cfg(feature = "testing")]
     /// Decodes `encoded` directly into the aligned target `Struct` array.
-    pub fn decode(
-        &self,
-        encoded: &[Option<&[u8]>],
-        admit: &mut Charge,
-    ) -> Result<ArrayRef, ExtrinsicError> {
-        self.decode_with(encoded, None, admit)
+    pub fn decode(&self, encoded: &[Option<&[u8]>]) -> Result<ArrayRef, ExtrinsicError> {
+        self.decode_with(encoded, None)
     }
 
     /// Decodes the aligned struct with a block-bound resolver for any selected `ModuleError`.
@@ -368,20 +349,14 @@ impl DeclaredBody {
         &self,
         encoded: &[Option<&[u8]>],
         mut errors: Option<(&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
-        admit: &mut Charge,
     ) -> Result<ArrayRef, ExtrinsicError> {
-        admission::vector::<(Option<u8>, Option<u8>, bool)>(admit, encoded.len())?;
-        admission::vector::<ArrayRef>(admit, self.selected.len() + 8)?;
-        admission::builder_header(admit)?;
-        admission::rows(admit, self.field.data_type(), encoded.len())?;
-
-        let mut decoders = self.open_decoders(encoded.len(), admit)?;
+        let mut decoders = self.open_decoders(encoded.len());
         let mut headers = Vec::with_capacity(encoded.len());
         let mut versions = Vec::with_capacity(encoded.len());
 
         for (row_index, entry) in encoded.iter().enumerate() {
             let Some(extrinsic) = entry else {
-                decoders.append_null(admit)?;
+                decoders.append_null();
                 headers.push(None);
                 versions.push(None);
                 continue;
@@ -395,12 +370,12 @@ impl DeclaredBody {
                 }
                 None => None,
             };
-            let (first, version) = self.decode_row(extrinsic, &mut decoders, resolver, admit)?;
+            let (first, version) = self.decode_row(extrinsic, &mut decoders, resolver)?;
             headers.push(Some(first));
             versions.push(version);
         }
 
-        self.finish_batch(decoders, &headers, &versions, encoded.len(), admit)
+        self.finish_batch(decoders, &headers, &versions, encoded.len())
     }
 
     fn root_needs<'selected>(
@@ -428,34 +403,18 @@ impl DeclaredBody {
         (call, targets, need_extensions)
     }
 
-    fn open_decoders<'input>(
-        &self,
-        rows: usize,
-        admit: &mut Charge,
-    ) -> Result<BodyDecoders<'_, 'input>, ExtrinsicError> {
-        let address = self
-            .address
-            .as_ref()
-            .filter(|root| root.emit)
-            .map(|root| root.program.decoder(rows, admit))
-            .transpose()?;
-        let signature = self
-            .signature
-            .as_ref()
-            .filter(|root| root.emit)
-            .map(|root| root.program.decoder(rows, admit))
-            .transpose()?;
+    fn open_decoders<'input>(&self, rows: usize) -> BodyDecoders<'_, 'input> {
+        let address =
+            self.address.as_ref().filter(|root| root.emit).map(|root| root.program.decoder(rows));
+        let signature =
+            self.signature.as_ref().filter(|root| root.emit).map(|root| root.program.decoder(rows));
         let mut extensions = Vec::with_capacity(self.extensions.len());
         for (version, root) in &self.extensions {
-            let dec = root
-                .as_ref()
-                .filter(|root| root.emit)
-                .map(|root| root.program.decoder(rows, admit))
-                .transpose()?;
+            let dec = root.as_ref().filter(|root| root.emit).map(|root| root.program.decoder(rows));
             extensions.push((*version, dec));
         }
-        let call = self.call.as_ref().map(|program| program.decoder(rows, admit)).transpose()?;
-        Ok(BodyDecoders { address, signature, extensions, call })
+        let call = self.call.as_ref().map(|program| program.decoder(rows));
+        BodyDecoders { address, signature, extensions, call }
     }
 
     fn decode_row<'input>(
@@ -463,7 +422,6 @@ impl DeclaredBody {
         extrinsic: &'input [u8],
         decoders: &mut BodyDecoders<'_, 'input>,
         mut resolver: Option<(u32, &mut dyn crate::decode::program::ErrorResolver)>,
-        admit: &mut Charge,
     ) -> Result<(u8, Option<u8>), ExtrinsicError> {
         let mut input = crate::extrinsic::payload(extrinsic)?;
         let header = input;
@@ -508,7 +466,6 @@ impl DeclaredBody {
                 after_address,
                 &mut input,
                 resolver.as_mut().map(|(block, target)| (*block, &mut **target)),
-                admit,
             )?;
             advance_root(
                 &mut decoders.signature,
@@ -516,10 +473,9 @@ impl DeclaredBody {
                 after_signature,
                 &mut input,
                 resolver.as_mut().map(|(block, target)| (*block, &mut **target)),
-                admit,
             )?;
         } else {
-            decoders.append_unsigned_nulls(admit)?;
+            decoders.append_unsigned_nulls();
         }
 
         self.decode_extensions(
@@ -528,11 +484,10 @@ impl DeclaredBody {
             &mut decoders.extensions,
             &mut input,
             resolver,
-            admit,
         )?;
 
         if let Some(decoder) = decoders.call.take() {
-            decoders.call = Some(decoder.append_outer(input, admit)?);
+            decoders.call = Some(decoder.append_outer(input)?);
         }
 
         let first = header.first().expect("the preamble byte was decoded");
@@ -546,7 +501,6 @@ impl DeclaredBody {
         decoders: &mut [(u8, Option<Decoder<'_, 'input>>)],
         input: &mut &'input [u8],
         mut resolver: Option<(u32, &mut dyn crate::decode::program::ErrorResolver)>,
-        admit: &mut Charge,
     ) -> Result<(), ExtrinsicError> {
         // reason: `decoders` is created one-to-one with `self.extensions`.
         for (position, ((_, decoder), (_, root))) in
@@ -559,10 +513,9 @@ impl DeclaredBody {
                     after_extension,
                     input,
                     resolver.as_mut().map(|(block, target)| (*block, &mut **target)),
-                    admit,
                 )?;
             } else if let Some(inactive) = decoder {
-                inactive.append_null(admit)?;
+                inactive.append_null();
             }
         }
         Ok(())
@@ -574,16 +527,15 @@ impl DeclaredBody {
         headers: &[Option<u8>],
         versions: &[Option<u8>],
         rows: usize,
-        admit: &mut Charge,
     ) -> Result<ArrayRef, ExtrinsicError> {
-        let address_col = decoders.address.map(|dec| dec.finish(admit)).transpose()?;
-        let signature_col = decoders.signature.map(|dec| dec.finish(admit)).transpose()?;
+        let address_col = decoders.address.map(Decoder::finish).transpose()?;
+        let signature_col = decoders.signature.map(Decoder::finish).transpose()?;
         let mut ext_cols: Vec<(u8, Option<ArrayRef>)> =
             Vec::with_capacity(decoders.extensions.len());
         for (version, dec) in decoders.extensions {
-            ext_cols.push((version, dec.map(|dec| dec.finish(admit)).transpose()?));
+            ext_cols.push((version, dec.map(Decoder::finish).transpose()?));
         }
-        let call_col = decoders.call.map(|dec| dec.finish(admit)).transpose()?;
+        let call_col = decoders.call.map(Decoder::finish).transpose()?;
 
         let present = NullBuffer::from(headers.iter().map(Option::is_some).collect::<Vec<_>>());
         let mut values: Vec<ArrayRef> = Vec::with_capacity(self.selected.len());
@@ -594,8 +546,6 @@ impl DeclaredBody {
             }
             match member.name().as_str() {
                 "preamble" => {
-                    admission::builder(admit, &DataType::UInt8, crate::decode::ARROW)?;
-                    admission::rows(admit, &DataType::UInt8, rows)?;
                     values.push(Arc::new(UInt8Array::from_iter(headers.iter().copied())));
                 }
                 "address" => {
@@ -612,7 +562,7 @@ impl DeclaredBody {
                     values.push(Arc::clone(call_col.as_ref().expect("selected wire call column")));
                 }
                 "extensions" => {
-                    values.push(Self::assemble_extensions(member, versions, &ext_cols, admit)?);
+                    values.push(Self::assemble_extensions(member, versions, &ext_cols));
                 }
                 _ => unreachable!("declared extrinsic component"),
             }
@@ -627,21 +577,15 @@ impl DeclaredBody {
         member: &Field,
         versions: &[Option<u8>],
         decoded: &[(u8, Option<ArrayRef>)],
-        admit: &mut Charge,
-    ) -> Result<ArrayRef, ExtrinsicError> {
+    ) -> ArrayRef {
         let DataType::Struct(fields) = member.data_type() else {
-            return Ok(Arc::new(NullArray::new(versions.len())));
+            return Arc::new(NullArray::new(versions.len()));
         };
-        admission::builder_header(admit)?;
-        admission::vector::<ArrayRef>(admit, fields.len())?;
         let present = NullBuffer::from(versions.iter().map(Option::is_some).collect::<Vec<_>>());
         let mut parts: Vec<ArrayRef> = Vec::with_capacity(fields.len());
         for field in fields {
             if field.name() == "tag" {
-                admission::builder(admit, &DataType::Utf8, crate::decode::ARROW)?;
-                admission::rows(admit, &DataType::Utf8, versions.len())?;
                 let capacity = versions.len() * 3;
-                admission::reserve(admit, capacity)?;
                 let mut builder = StringBuilder::with_capacity(versions.len(), capacity);
                 for version in versions {
                     match version {
@@ -658,22 +602,16 @@ impl DeclaredBody {
                         .find(|(declared, _)| *declared == version)
                         .and_then(|(_, col)| col.as_ref())
                 });
-                match found {
-                    Some(col) => parts.push(Arc::clone(col)),
-                    None => {
-                        parts.push(crate::decode::null_column(
-                            field.data_type(),
-                            versions.len(),
-                            admit,
-                        )?);
-                    }
-                }
+                parts.push(match found {
+                    Some(col) => Arc::clone(col),
+                    None => arrow::array::new_null_array(field.data_type(), versions.len()),
+                });
             }
         }
-        Ok(Arc::new(
+        Arc::new(
             StructArray::try_new_with_length(fields.clone(), parts, Some(present), versions.len())
                 .expect("a struct is built from columns of its fields"),
-        ))
+        )
     }
 }
 
@@ -746,32 +684,30 @@ struct BodyDecoders<'program, 'input> {
 }
 
 impl BodyDecoders<'_, '_> {
-    fn append_null(&mut self, admit: &mut Charge) -> Result<(), ExtrinsicError> {
+    fn append_null(&mut self) {
         if let Some(dec) = &mut self.address {
-            dec.append_null(admit)?;
+            dec.append_null();
         }
         if let Some(dec) = &mut self.signature {
-            dec.append_null(admit)?;
+            dec.append_null();
         }
         for (_, dec) in &mut self.extensions {
             if let Some(dec) = dec {
-                dec.append_null(admit)?;
+                dec.append_null();
             }
         }
         if let Some(dec) = &mut self.call {
-            dec.append_null(admit)?;
+            dec.append_null();
         }
-        Ok(())
     }
 
-    fn append_unsigned_nulls(&mut self, admit: &mut Charge) -> Result<(), ExtrinsicError> {
+    fn append_unsigned_nulls(&mut self) {
         if let Some(decoder) = &mut self.address {
-            decoder.append_null(admit)?;
+            decoder.append_null();
         }
         if let Some(decoder) = &mut self.signature {
-            decoder.append_null(admit)?;
+            decoder.append_null();
         }
-        Ok(())
     }
 }
 
@@ -787,16 +723,15 @@ fn advance_root<'input>(
     mode: AdvanceMode,
     input: &mut &'input [u8],
     resolver: Option<(u32, &mut dyn crate::decode::program::ErrorResolver)>,
-    admit: &mut Charge,
 ) -> Result<(), ExtrinsicError> {
     if let Some(dec) = decoder.take() {
-        let (next, rest) = dec.append_with(input, resolver, admit)?;
+        let (next, rest) = dec.append_with(input, resolver)?;
         *input = rest;
         *decoder = Some(next);
     } else if mode == AdvanceMode::Pass
         && let Some(root) = root
     {
-        root.program.pass(input, admit)?;
+        root.program.pass(input)?;
     }
     Ok(())
 }

@@ -956,15 +956,13 @@ impl Closing<'_> {
                 let builder = index::RunBuilder::new_in(
                     self.writing.scratch()?,
                     point,
-                    None,
                     Arc::clone(self.lease),
-                )?;
+                );
                 let source = match index::snapshot_from_state(
                     builder,
                     self.state,
                     entry,
                     declarations,
-                    None,
                     None,
                 ) {
                     Ok(source) => source,

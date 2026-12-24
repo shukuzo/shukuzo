@@ -35,12 +35,8 @@ impl Shape {
     }
 
     /// Reads a root that reserves NULL for absence, such as a storage value.
-    pub fn bound_reserved(
-        name: &str,
-        tree: &Tree,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        Self::read(name, tree, Place::Member, charge)
+    pub fn bound_reserved(name: &str, tree: &Tree) -> Result<Self, AlignmentError> {
+        Self::read(name, tree, Place::Member, &mut Charge::default())
     }
 
     /// Describes the incompatible members of two logical shapes at `path`.
@@ -48,9 +44,8 @@ impl Shape {
         before: &Self,
         after: &Self,
         path: &[String],
-        charge: &mut Charge,
     ) -> Result<(String, String), AlignmentError> {
-        Node::describe_pair(&before.root, &after.root, path, charge)
+        Node::describe_pair(&before.root, &after.root, path)
     }
 
     /// Whether the selected fields need the runtime's error resolver.
@@ -65,9 +60,8 @@ impl Shape {
         array: &dyn Array,
         row: usize,
         format: Option<ss58::Format>,
-        charge: &mut Charge,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
-        self.root.literal(array, row, Input::NativeLiteral, format, charge)
+        self.root.literal(array, row, Input::NativeLiteral, format)
     }
 
     /// Whether both shapes admit the same values with the same encoded keys.
@@ -76,17 +70,16 @@ impl Shape {
     }
 
     /// Only a root option accepts NULL as a function argument.
-    pub fn argument(&mut self) -> Result<(FieldRef, Arc<FieldOwner>), AlignmentError> {
-        let (mut field, owner) = self.field(FieldMode::Public)?;
+    pub fn argument(&mut self) -> Result<FieldRef, AlignmentError> {
+        let mut field = self.field(FieldMode::Public)?;
         let optional = self.root.place == Place::Root && matches!(self.root.kind, Kind::Option(_));
         Arc::make_mut(&mut field).set_nullable(optional);
-        Ok((field, owner))
+        Ok(field)
     }
 
     /// Restricts one declaration before merging. An empty path selects the whole root.
     pub fn project(mut self, paths: &[Vec<String>]) -> Result<Self, AlignmentError> {
-        self.root.focus(paths, &mut self.allocation, decode::ARROW)?;
-        self.allocation.resize(self.root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
+        self.root.focus(paths, decode::ARROW)?;
         Ok(self)
     }
 
@@ -104,17 +97,14 @@ impl Shape {
 
     /// Retains the recipe alongside its public field for later selection and encoding.
     pub fn column(mut self) -> Result<Column<()>, AlignmentError> {
-        let (field, field_owner) = self.field(FieldMode::Public)?;
-        Ok(Column { shape: self, field, field_owner, sources: () })
+        let field = self.field(FieldMode::Public)?;
+        Ok(Column { shape: self, field, sources: () })
     }
 
-    /// Exports the selection and the reservation to keep with its field.
-    pub fn finish(
-        mut self,
-        mode: FieldMode,
-    ) -> Result<(Selection, Arc<FieldOwner>), AlignmentError> {
-        let (field, owner) = self.field(mode)?;
-        Ok((self.root.selection(field), owner))
+    /// Exports the selection of the root's field.
+    pub fn finish(mut self, mode: FieldMode) -> Result<Selection, AlignmentError> {
+        let field = self.field(mode)?;
+        Ok(self.root.selection(field))
     }
 
     fn read(
@@ -128,11 +118,8 @@ impl Shape {
         Ok(Self { root, allocation })
     }
 
-    fn field(&mut self, mode: FieldMode) -> Result<(FieldRef, Arc<FieldOwner>), AlignmentError> {
-        let mut owner = FieldOwner { allocation: self.allocation.split(0) };
-        owner.allocation.grow(ARC_HEADER + size_of::<FieldOwner>())?;
-        let field = Arc::new(self.root.field(mode, decode::ARROW, &mut owner)?);
-        Ok((field, Arc::new(owner)))
+    fn field(&mut self, mode: FieldMode) -> Result<FieldRef, AlignmentError> {
+        Ok(Arc::new(self.root.field(mode, decode::ARROW, &mut self.allocation)?))
     }
 }
 
@@ -165,8 +152,8 @@ impl Declaration {
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
         let root = &shape.root;
-        let mut owner = FieldOwner { allocation: charge.split(0) };
-        let field = Arc::new(root.field(FieldMode::Wire, decode::ARROW, &mut owner)?);
+        let mut workspace = charge.split(0);
+        let field = Arc::new(root.field(FieldMode::Wire, decode::ARROW, &mut workspace)?);
         let program = Program::declared(source, &root.selection(field), charge)?;
         Ok(Self { shape, program })
     }
@@ -304,7 +291,6 @@ impl From<MemoryError> for AlignmentError {
 pub struct Column<S> {
     shape: Shape,
     field: FieldRef,
-    field_owner: Arc<FieldOwner>,
     sources: S,
 }
 
@@ -314,12 +300,6 @@ pub struct Sources(Vec<Source>);
 
 /// The logical type and deterministic key representation of ordered declarations.
 pub type Domain = Column<Sources>;
-
-/// Lifetime of an exported aligned Arrow field and the shared children it references.
-#[derive(Debug)]
-pub struct FieldOwner {
-    allocation: Charge,
-}
 
 #[derive(Debug)]
 struct Source {
@@ -360,11 +340,6 @@ impl<S> Column<S> {
         &self.field
     }
 
-    /// Clones the aligned field with the reservation to keep when exporting it from the domain.
-    pub fn field_with_owner(&self) -> (FieldRef, Arc<FieldOwner>) {
-        (Arc::clone(&self.field), Arc::clone(&self.field_owner))
-    }
-
     /// Whether both domains admit the same values with the same encoded keys.
     pub fn same_encoding(&self, other: &Self) -> bool {
         self.shape.same_encoding(&other.shape)
@@ -373,16 +348,11 @@ impl<S> Column<S> {
 
 impl Domain {
     /// The comparison domain across a change of local key encoding.
-    pub fn across(
-        older: &[Declaration],
-        newer: &[Declaration],
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        Self::build(older.iter().chain(newer), charge)
+    pub fn across(older: &[Declaration], newer: &[Declaration]) -> Result<Self, AlignmentError> {
+        Self::build(older.iter().chain(newer), &mut Charge::default())
     }
 
     /// Admits the aligned recipe, Arrow field tree, and sources before allocating them.
-    /// Callers exporting the field use [`Self::field_with_owner`] to retain its reservation.
     /// Source codecs share the declarations' layouts without reserving them again.
     pub fn new_charged(
         declarations: &[Declaration],
@@ -399,26 +369,22 @@ impl Domain {
         &self,
         declaration: usize,
         bytes: &'value [u8],
-        charge: &mut Charge,
     ) -> Result<Cow<'value, [u8]>, AlignmentError> {
         let source = self.sources.0.get(declaration).ok_or(AlignmentError::UnknownDeclaration)?;
-        let mut workspace = charge.split(0);
         if source.native {
             let mut input = bytes;
-            source.program.pass(&mut input, &mut workspace)?;
+            source.program.pass(&mut input)?;
             if !input.is_empty() {
                 return Err(AlignmentError::UnexpectedTrailingBytes);
             }
             return Ok(Cow::Borrowed(bytes));
         }
-        let source = source.program.decoder(1, &mut workspace)?;
-        let (source, rest) = source.append(bytes, &mut workspace)?;
+        let (source, rest) = source.program.decoder(1).append(bytes)?;
         if !rest.is_empty() {
             return Err(AlignmentError::UnexpectedTrailingBytes);
         }
-        let source = source.finish(&mut workspace)?;
-        let Some(key) =
-            self.shape.root.literal(source.as_ref(), 0, Input::Occurrence, None, charge)?
+        let source = source.finish()?;
+        let Some(key) = self.shape.root.literal(source.as_ref(), 0, Input::Occurrence, None)?
         else {
             return Err(AlignmentError::OutsideDomain);
         };
@@ -431,9 +397,8 @@ impl Domain {
         array: &dyn Array,
         row: usize,
         format: Option<ss58::Format>,
-        charge: &mut Charge,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
-        self.shape.root.literal(array, row, Input::Literal, format, charge)
+        self.shape.root.literal(array, row, Input::Literal, format)
     }
 
     fn build<'input, I: Iterator<Item = &'input Declaration> + Clone>(
@@ -446,7 +411,7 @@ impl Domain {
         for next in remaining {
             shape = shape.merge(next.shape(charge)?)?;
         }
-        let (field, field_owner) = shape.field(FieldMode::Public)?;
+        let field = shape.field(FieldMode::Public)?;
         let mut sources = Vec::new();
         shape.allocation.reserve(&mut sources, declarations.clone().count())?;
         sources.extend(declarations.map(|declaration| Source {
@@ -454,7 +419,7 @@ impl Domain {
             native: declaration.shape.root.native(decode::ARROW)
                 && shape.same_encoding(&declaration.shape),
         }));
-        Ok(Self { shape, field, field_owner, sources: Sources(sources) })
+        Ok(Self { shape, field, sources: Sources(sources) })
     }
 }
 
@@ -591,10 +556,8 @@ const ARC_HEADER: usize = 2 * size_of::<usize>();
 fn child_paths<'paths, P: AsRef<[String]>>(
     paths: &'paths [P],
     name: &str,
-    charge: &mut Charge,
-) -> Result<Vec<&'paths [String]>, MemoryError> {
+) -> Vec<&'paths [String]> {
     let mut output = Vec::new();
-    charge.reserve(&mut output, paths.len())?;
     for path in paths {
         if let [member, children @ ..] = path.as_ref()
             && member == name
@@ -602,7 +565,7 @@ fn child_paths<'paths, P: AsRef<[String]>>(
             output.push(children);
         }
     }
-    Ok(output)
+    output
 }
 
 fn field_bytes(field: &Field) -> usize {
@@ -745,7 +708,6 @@ impl Node {
     fn focus<P: AsRef<[String]>>(
         &mut self,
         paths: &[P],
-        charge: &mut Charge,
         depth: Depth,
     ) -> Result<(), AlignmentError> {
         if paths.is_empty() || paths.iter().any(|path| path.as_ref().is_empty()) {
@@ -754,14 +716,11 @@ impl Node {
         let below = descend(depth)?;
         match &mut self.kind {
             Kind::Record { members, names: _ } => {
-                let count = members.len();
                 let mut selected = Vec::new();
-                charge.reserve(&mut selected, count)?;
                 for mut member in core::mem::take(members) {
-                    let mut workspace = charge.split(0);
-                    let requested = child_paths(paths, member.node.field.name(), &mut workspace)?;
+                    let requested = child_paths(paths, member.node.field.name());
                     if !requested.is_empty() {
-                        member.node.focus(&requested, charge, below)?;
+                        member.node.focus(&requested, below)?;
                         member.order = Appearance::new(selected.len());
                         selected.push(member);
                     }
@@ -771,12 +730,10 @@ impl Node {
             }
             Kind::Enum(arms) => {
                 let mut selected = Vec::new();
-                charge.reserve(&mut selected, arms.len())?;
                 for mut arm in core::mem::take(arms) {
-                    let mut arm_paths = charge.split(0);
-                    let members = child_paths(paths, arm.payload.field.name(), &mut arm_paths)?;
+                    let members = child_paths(paths, arm.payload.field.name());
                     if !members.is_empty() {
-                        arm.payload.focus(&members, charge, below)?;
+                        arm.payload.focus(&members, below)?;
                         arm.order = Appearance::new(selected.len());
                         selected.push(arm);
                     }
@@ -784,16 +741,15 @@ impl Node {
                 *arms = selected;
                 self.wrappers = Vec::new();
             }
-            Kind::Option(some) if self.place == Place::Root => some.focus(paths, charge, below)?,
+            Kind::Option(some) if self.place == Place::Root => some.focus(paths, below)?,
             Kind::Option(some) => {
-                let mut workspace = charge.split(0);
-                let requested = child_paths(paths, "Some", &mut workspace)?;
+                let requested = child_paths(paths, "Some");
                 if !requested.is_empty() {
-                    some.focus(&requested, charge, below)?;
+                    some.focus(&requested, below)?;
                 }
                 self.wrappers = Vec::new();
             }
-            Kind::List { item, length: _ } => item.focus(paths, charge, below)?,
+            Kind::List { item, length: _ } => item.focus(paths, below)?,
             Kind::Leaf(_) | Kind::Unit | Kind::Wide { signed: _ } => {}
         }
         Ok(())
@@ -868,10 +824,10 @@ impl Node {
         &self,
         mode: FieldMode,
         depth: Depth,
-        owner: &mut FieldOwner,
+        charge: &mut Charge,
     ) -> Result<Field, AlignmentError> {
-        owner.allocation.grow(field_bytes(&self.field))?;
-        let datatype = self.datatype(mode, depth, owner)?;
+        charge.grow(field_bytes(&self.field))?;
+        let datatype = self.datatype(mode, depth, charge)?;
         Ok(self.field.as_ref().clone().with_data_type(datatype))
     }
 
@@ -879,26 +835,26 @@ impl Node {
         &self,
         mode: FieldMode,
         depth: Depth,
-        owner: &mut FieldOwner,
+        charge: &mut Charge,
     ) -> Result<DataType, AlignmentError> {
         let below = descend(depth)?;
         Ok(match &self.kind {
-            Kind::Leaf(leaf) => leaf.datatype(mode, owner)?,
+            Kind::Leaf(leaf) => leaf.datatype(mode, charge)?,
             Kind::Unit => DataType::Boolean,
             Kind::Wide { signed: _ } => DataType::FixedSizeBinary(32),
             Kind::Record { members, names: _ } => DataType::Struct(ordered_fields(
                 members,
                 |member| member.order,
-                owner,
-                |member, owner| {
+                charge,
+                |member, charge| {
                     let mut field = if member.order.was_missing()
                         && let Kind::Option(some) = &member.node.kind
                     {
-                        owner.allocation.grow(field_bytes(&member.node.field))?;
-                        let datatype = some.flat_option_datatype(mode, below, owner)?;
+                        charge.grow(field_bytes(&member.node.field))?;
+                        let datatype = some.flat_option_datatype(mode, below, charge)?;
                         member.node.field.as_ref().clone().with_data_type(datatype)
                     } else {
-                        member.node.field(mode, below, owner)?
+                        member.node.field(mode, below, charge)?
                     };
                     if member.order.was_missing() {
                         field.set_nullable(true);
@@ -907,7 +863,7 @@ impl Node {
                 },
             )?),
             Kind::List { item, length } => {
-                let item = Arc::new(item.field(mode, below, owner)?);
+                let item = Arc::new(item.field(mode, below, charge)?);
                 match length {
                     Some(length @ 1..) => DataType::FixedSizeList(
                         item,
@@ -916,9 +872,11 @@ impl Node {
                     Some(0) | None => DataType::List(item),
                 }
             }
-            Kind::Enum(arms) => flat_enum(arms, mode, below, owner)?,
-            Kind::Option(some) if self.place == Place::Root => some.datatype(mode, below, owner)?,
-            Kind::Option(some) => some.flat_option_datatype(mode, below, owner)?,
+            Kind::Enum(arms) => flat_enum(arms, mode, below, charge)?,
+            Kind::Option(some) if self.place == Place::Root => {
+                some.datatype(mode, below, charge)?
+            }
+            Kind::Option(some) => some.flat_option_datatype(mode, below, charge)?,
         })
     }
 
@@ -926,11 +884,11 @@ impl Node {
         &self,
         mode: FieldMode,
         depth: Depth,
-        owner: &mut FieldOwner,
+        charge: &mut Charge,
     ) -> Result<DataType, AlignmentError> {
-        owner.allocation.grow(2 * ARC_HEADER + 2 * size_of::<FieldRef>())?;
+        charge.grow(2 * ARC_HEADER + 2 * size_of::<FieldRef>())?;
         let tag = Arc::new(Field::new("tag", DataType::Utf8, false));
-        let some = Arc::new(self.field(mode, depth, owner)?.with_name("Some").with_nullable(true));
+        let some = Arc::new(self.field(mode, depth, charge)?.with_name("Some").with_nullable(true));
         Ok(DataType::Struct(Fields::from([tag, some])))
     }
 
@@ -989,7 +947,6 @@ impl Node {
         before: &Self,
         after: &Self,
         path: &[String],
-        charge: &mut Charge,
     ) -> Result<(String, String), AlignmentError> {
         let left = before.at_path(path);
         let right = after.at_path(path);
@@ -997,21 +954,21 @@ impl Node {
             (Some(left), Some(right)) if left.wrappers != right.wrappers => {
                 let left_text = match left.wrappers.last() {
                     Some(wrapper) => wrapper.clone(),
-                    None => left.describe_type(charge)?,
+                    None => left.describe_type()?,
                 };
                 let right_text = match right.wrappers.last() {
                     Some(wrapper) => wrapper.clone(),
-                    None => right.describe_type(charge)?,
+                    None => right.describe_type()?,
                 };
                 Ok((left_text, right_text))
             }
             (left, right) => Ok((
                 match left {
-                    Some(node) => node.describe_type(charge)?,
+                    Some(node) => node.describe_type()?,
                     None => String::from("absent"),
                 },
                 match right {
-                    Some(node) => node.describe_type(charge)?,
+                    Some(node) => node.describe_type()?,
                     None => String::from("absent"),
                 },
             )),
@@ -1055,9 +1012,8 @@ impl Node {
         }
     }
 
-    fn describe_type(&self, charge: &mut Charge) -> Result<String, AlignmentError> {
-        let mut owner = FieldOwner { allocation: charge.split(0) };
-        let datatype = self.datatype(FieldMode::Public, decode::ARROW, &mut owner)?;
+    fn describe_type(&self) -> Result<String, AlignmentError> {
+        let datatype = self.datatype(FieldMode::Public, decode::ARROW, &mut Charge::default())?;
         Ok(format!("{datatype}"))
     }
 
@@ -1067,18 +1023,11 @@ impl Node {
         row: usize,
         input: Input,
         format: Option<ss58::Format>,
-        charge: &mut Charge,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
         let mut output = Vec::new();
-        let mut allocation = charge.split(0);
-        let mut sink =
-            LiteralOutput { input, format, charge: &mut allocation, output: &mut output };
-        if self.write(array, row, decode::ARROW, &mut sink)? {
-            charge.absorb(allocation);
-            Ok(Some(output))
-        } else {
-            Ok(None)
-        }
+        let mut sink = LiteralOutput { input, format, output: &mut output };
+        let written = self.write(array, row, decode::ARROW, &mut sink)?;
+        Ok(if written { Some(output) } else { None })
     }
 
     fn write(
@@ -1105,9 +1054,9 @@ impl Node {
         let below = descend(depth)?;
         match &self.kind {
             Kind::Leaf(leaf) if self.compact && matches!(sink.input, Input::NativeLiteral) => {
-                compact_literal(leaf, array, row, sink.format, sink.charge, sink.output)
+                compact_literal(leaf, array, row, sink.format, sink.output)
             }
-            Kind::Leaf(leaf) => leaf.write(array, row, sink.format, sink.charge, sink.output),
+            Kind::Leaf(leaf) => leaf.write(array, row, sink.format, sink.output),
             Kind::Unit => Ok(array
                 .as_boolean_opt()
                 .is_some_and(|array| array.is_valid(row) && array.value(row))),
@@ -1115,7 +1064,7 @@ impl Node {
                 if array.data_type() != &DataType::FixedSizeBinary(32) || array.is_null(row) {
                     return Ok(false);
                 }
-                Ok(encode::write_leaf(program::Leaf::Wide, array, row, sink.charge, sink.output)?)
+                Ok(encode::write_leaf(program::Leaf::Wide, array, row, sink.output))
             }
             Kind::Record { members, names: _ } => {
                 let Some(array) = array.as_struct_opt() else { return Ok(false) };
@@ -1126,11 +1075,7 @@ impl Node {
             }
             Kind::Option(some) => {
                 let Some(value) = option_value(array, row, place) else { return Ok(false) };
-                encode::append(
-                    &[u8::from(matches!(value, OptionArm::Some(_)))],
-                    sink.charge,
-                    sink.output,
-                )?;
+                sink.output.push(u8::from(matches!(value, OptionArm::Some(_))));
                 match value {
                     OptionArm::Some(value) => some.write(value, row, below, sink),
                     OptionArm::None => Ok(true),
@@ -1153,9 +1098,7 @@ impl Node {
                         return Ok(false);
                     }
                 } else {
-                    Compact(count).using_encoded(|encoded| {
-                        encode::append(encoded, sink.charge, sink.output)
-                    })?;
+                    Compact(count).using_encoded(|encoded| sink.output.extend_from_slice(encoded));
                 }
                 for index in 0..values.len() {
                     if !item.write(values.as_ref(), index, below, sink)? {
@@ -1187,7 +1130,7 @@ fn write_members(
         let value = array.column_by_name(member.node.field.name());
         if member.order.was_missing() {
             let present = value.is_some_and(|value| value.is_valid(row));
-            encode::append(&[u8::from(present)], sink.charge, sink.output)?;
+            sink.output.push(u8::from(present));
             if !present {
                 continue;
             }
@@ -1231,11 +1174,7 @@ impl Leaf {
         if self == &other { Ok(()) } else { Err(AlignmentError::Incompatible) }
     }
 
-    fn datatype(
-        &self,
-        mode: FieldMode,
-        owner: &mut FieldOwner,
-    ) -> Result<DataType, AlignmentError> {
+    fn datatype(&self, mode: FieldMode, charge: &mut Charge) -> Result<DataType, AlignmentError> {
         Ok(match self {
             Self::Primitive(primitive) => program::Leaf::primitive(primitive).1,
             Self::Account => match mode {
@@ -1244,10 +1183,10 @@ impl Leaf {
             },
             Self::ModuleError => match mode {
                 FieldMode::Public | FieldMode::Call => {
-                    let pallet = simple_field("pallet", DataType::Utf8, &mut owner.allocation)?;
-                    let name = simple_field("name", DataType::Utf8, &mut owner.allocation)?;
-                    let value = simple_field("value", DataType::Utf8, &mut owner.allocation)?;
-                    DataType::Struct(fields(vec![pallet, name, value], &mut owner.allocation)?)
+                    let pallet = simple_field("pallet", DataType::Utf8, charge)?;
+                    let name = simple_field("name", DataType::Utf8, charge)?;
+                    let value = simple_field("value", DataType::Utf8, charge)?;
+                    DataType::Struct(fields(vec![pallet, name, value], charge)?)
                 }
                 FieldMode::Wire => DataType::FixedSizeBinary(5),
             },
@@ -1260,18 +1199,18 @@ impl Leaf {
             }
             Self::Bits(_) => {
                 let item = Arc::new(Field::new_list_field(DataType::Boolean, false));
-                owner.allocation.grow(field_bytes(&item))?;
+                charge.grow(field_bytes(&item))?;
                 DataType::List(item)
             }
             Self::Outer(which) => {
-                let pallet = simple_field("pallet", DataType::Utf8, &mut owner.allocation)?;
-                let name = simple_field("name", DataType::Utf8, &mut owner.allocation)?;
+                let pallet = simple_field("pallet", DataType::Utf8, charge)?;
+                let name = simple_field("name", DataType::Utf8, charge)?;
                 let reference = if matches!((mode, which), (FieldMode::Call, OuterEnum::Call)) {
-                    simple_field("call", DataType::UInt32, &mut owner.allocation)?
+                    simple_field("call", DataType::UInt32, charge)?
                 } else {
-                    simple_field("encoded", DataType::Binary, &mut owner.allocation)?
+                    simple_field("encoded", DataType::Binary, charge)?
                 };
-                DataType::Struct(fields(vec![pallet, name, reference], &mut owner.allocation)?)
+                DataType::Struct(fields(vec![pallet, name, reference], charge)?)
             }
         })
     }
@@ -1281,17 +1220,16 @@ impl Leaf {
         array: &dyn Array,
         row: usize,
         format: Option<ss58::Format>,
-        charge: &mut Charge,
         output: &mut Vec<u8>,
     ) -> Result<bool, AlignmentError> {
         if array.is_null(row) {
             return Ok(false);
         }
         match self {
-            Self::Primitive(primitive) => write_primitive(primitive, array, row, charge, output),
+            Self::Primitive(primitive) => write_primitive(primitive, array, row, output),
             Self::Account => {
                 let Some(value) = text(array, row) else {
-                    return write_fixed_bytes(32, array, row, charge, output);
+                    return Ok(write_fixed_bytes(32, array, row, output));
                 };
                 let Some(format) = format else { return Err(AlignmentError::MissingSs58Format) };
                 let bytes =
@@ -1300,14 +1238,14 @@ impl Leaf {
                         error,
                         format: format.number(),
                     })?;
-                encode::append(&bytes, charge, output)?;
+                output.extend_from_slice(&bytes);
                 Ok(true)
             }
-            Self::ModuleError => write_fixed_bytes(5, array, row, charge, output),
-            Self::Bytes(Some(length)) => write_fixed_bytes(*length, array, row, charge, output),
+            Self::ModuleError => Ok(write_fixed_bytes(5, array, row, output)),
+            Self::Bytes(Some(length)) => Ok(write_fixed_bytes(*length, array, row, output)),
             Self::Bytes(None) => {
                 let Some(bytes) = binary(array, row) else { return Ok(false) };
-                encode::append_prefixed(bytes, charge, output)?;
+                encode::append_prefixed(bytes, output);
                 Ok(true)
             }
             Self::Bits(bits) => {
@@ -1319,7 +1257,7 @@ impl Leaf {
                 if !encode::append_bits(list, encode::offsets(list, row), bits.0, &mut scratch) {
                     return Ok(false);
                 }
-                encode::append(&scratch, charge, output)?;
+                output.extend_from_slice(&scratch);
                 Ok(true)
             }
             Self::Outer(_) => {
@@ -1330,9 +1268,9 @@ impl Leaf {
                 if encoded.is_null(row) {
                     return Ok(false);
                 }
-                write_binary(encoded.as_ref(), row, charge, output)
+                Ok(write_binary(encoded.as_ref(), row, output))
             }
-            Self::Recursive => write_binary(array, row, charge, output),
+            Self::Recursive => Ok(write_binary(array, row, output)),
         }
     }
 }
@@ -1344,22 +1282,16 @@ fn binary(array: &dyn Array, row: usize) -> Option<&[u8]> {
     array.as_binary_opt::<i32>().map(|bytes| bytes.value(row))
 }
 
-fn write_binary(
-    array: &dyn Array,
-    row: usize,
-    charge: &mut Charge,
-    output: &mut Vec<u8>,
-) -> Result<bool, AlignmentError> {
-    let Some(bytes) = binary(array, row) else { return Ok(false) };
-    encode::append(bytes, charge, output)?;
-    Ok(true)
+fn write_binary(array: &dyn Array, row: usize, output: &mut Vec<u8>) -> bool {
+    let Some(bytes) = binary(array, row) else { return false };
+    output.extend_from_slice(bytes);
+    true
 }
 
 fn write_primitive(
     primitive: &TypeDefPrimitive,
     array: &dyn Array,
     row: usize,
-    charge: &mut Charge,
     output: &mut Vec<u8>,
 ) -> Result<bool, AlignmentError> {
     let (leaf, datatype) = program::Leaf::primitive(primitive);
@@ -1390,26 +1322,20 @@ fn write_primitive(
     {
         return Ok(false);
     }
-    Ok(encode::write_leaf(leaf, array, row, charge, output)?)
+    Ok(encode::write_leaf(leaf, array, row, output))
 }
 
-fn write_fixed_bytes(
-    length: u32,
-    array: &dyn Array,
-    row: usize,
-    charge: &mut Charge,
-    output: &mut Vec<u8>,
-) -> Result<bool, AlignmentError> {
+fn write_fixed_bytes(length: u32, array: &dyn Array, row: usize, output: &mut Vec<u8>) -> bool {
     let bytes = match array.as_fixed_size_binary_opt() {
         Some(fixed) => Some(fixed.value(row)),
         None => binary(array, row),
     };
-    let Some(bytes) = bytes else { return Ok(false) };
+    let Some(bytes) = bytes else { return false };
     if usize::try_from(length).ok() != Some(bytes.len()) {
-        return Ok(false);
+        return false;
     }
-    encode::append(bytes, charge, output)?;
-    Ok(true)
+    output.extend_from_slice(bytes);
+    true
 }
 
 fn bound_enum(
@@ -1479,29 +1405,29 @@ fn flat_enum(
     arms: &[Arm],
     mode: FieldMode,
     depth: Depth,
-    owner: &mut FieldOwner,
+    charge: &mut Charge,
 ) -> Result<DataType, AlignmentError> {
     let ordered = ordered_fields(
         arms,
         |arm| arm.order,
-        owner,
-        |arm, owner| {
+        charge,
+        |arm, charge| {
             if matches!(arm.payload.kind, Kind::Unit) {
                 Ok(Field::new(arm.payload.field.name(), DataType::Null, true))
             } else {
-                Ok(arm.payload.field(mode, depth, owner)?.with_nullable(true))
+                Ok(arm.payload.field(mode, depth, charge)?.with_nullable(true))
             }
         },
     )?;
     let mut members = Vec::with_capacity(ordered.len() + 1);
-    owner.allocation.grow(ARC_HEADER + size_of::<Field>() + "tag".len())?;
+    charge.grow(ARC_HEADER + size_of::<Field>() + "tag".len())?;
     members.push(Arc::new(Field::new("tag", DataType::Utf8, false)));
     for field in ordered.iter() {
         if field.data_type() != &DataType::Null {
             members.push(Arc::clone(field));
         }
     }
-    Ok(DataType::Struct(fields(members, &mut owner.allocation)?))
+    Ok(DataType::Struct(fields(members, charge)?))
 }
 
 fn compact_literal(
@@ -1509,12 +1435,10 @@ fn compact_literal(
     array: &dyn Array,
     row: usize,
     format: Option<ss58::Format>,
-    charge: &mut Charge,
     output: &mut Vec<u8>,
 ) -> Result<bool, AlignmentError> {
-    let mut workspace = charge.split(0);
     let mut value = Vec::new();
-    if !leaf.write(array, row, format, &mut workspace, &mut value)? {
+    if !leaf.write(array, row, format, &mut value)? {
         return Ok(false);
     }
     let mut padded = [0_u8; size_of::<u128>()];
@@ -1523,8 +1447,7 @@ fn compact_literal(
     for (destination, byte) in slot.iter_mut().zip(value) {
         *destination = byte;
     }
-    Compact(u128::from_le_bytes(padded))
-        .using_encoded(|encoded| encode::append(encoded, charge, output))?;
+    Compact(u128::from_le_bytes(padded)).using_encoded(|encoded| output.extend_from_slice(encoded));
     Ok(true)
 }
 
@@ -1651,14 +1574,14 @@ fn merge_arms(
 fn ordered_fields<
     Item,
     Order: Fn(&Item) -> Appearance,
-    Render: Fn(&Item, &mut FieldOwner) -> Result<Field, AlignmentError>,
+    Render: Fn(&Item, &mut Charge) -> Result<Field, AlignmentError>,
 >(
     items: &[Item],
     appearance: Order,
-    owner: &mut FieldOwner,
+    charge: &mut Charge,
     render: Render,
 ) -> Result<Fields, AlignmentError> {
-    let mut workspace = owner.allocation.split(0);
+    let mut workspace = charge.split(0);
     if items.last().is_some_and(|item| !appearance(item).is_latest()) {
         let historical = items.partition_point(|item| appearance(item).is_latest());
         let earlier = items.get(historical..).expect("the partition lies within the fields");
@@ -1666,23 +1589,20 @@ fn ordered_fields<
             let mut output = Vec::new();
             workspace.reserve(&mut output, items.len())?;
             for item in items {
-                output.push((appearance(item).first(), Arc::new(render(item, owner)?)));
+                output.push((appearance(item).first(), Arc::new(render(item, charge)?)));
             }
             let suffix =
                 output.get_mut(historical..).expect("the partition lies within the fields");
             suffix.sort_unstable_by_key(|&(first, _)| first);
-            return Ok(fields(
-                output.into_iter().map(|(_, field)| field).collect(),
-                &mut owner.allocation,
-            )?);
+            return Ok(fields(output.into_iter().map(|(_, field)| field).collect(), charge)?);
         }
     }
     let mut output = Vec::new();
     workspace.reserve(&mut output, items.len())?;
     for item in items {
-        output.push(Arc::new(render(item, owner)?));
+        output.push(Arc::new(render(item, charge)?));
     }
-    Ok(fields(output, &mut owner.allocation)?)
+    Ok(fields(output, charge)?)
 }
 
 fn mark_compact(mut node: &mut Node) {
@@ -1710,7 +1630,6 @@ fn mark_compact(mut node: &mut Node) {
 struct LiteralOutput<'write> {
     input: Input,
     format: Option<ss58::Format>,
-    charge: &'write mut Charge,
     output: &'write mut Vec<u8>,
 }
 
@@ -1734,7 +1653,7 @@ fn write_arm(
     let encoded = arm.tag.to_le_bytes();
     let [byte, ..] = encoded;
     let tag: &[u8] = if arms.len() <= WIRE_TAGS { core::slice::from_ref(&byte) } else { &encoded };
-    encode::append(tag, sink.charge, sink.output)?;
+    sink.output.extend_from_slice(tag);
     match value {
         Some(value) => arm.payload.write(value, row, depth, sink),
         // reason: a text or unit arm carries no payload column.

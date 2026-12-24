@@ -101,10 +101,7 @@ fn direct(
             .visit(&mut workspace, &reserve, None, NonZeroUsize::MIN, &mut |rows, _| {
                 let versions = rows.collect::<Result<Vec<_>, _>>()?;
                 match &columns {
-                    Some(columns) => {
-                        let mut batch_admit = admit.split(0);
-                        batches.push(typed.decode_versions(&versions, columns, &mut batch_admit));
-                    }
+                    Some(columns) => batches.push(typed.decode_versions(&versions, columns)),
                     None => {
                         total += shukuzo_store::import::count(
                             &entry,

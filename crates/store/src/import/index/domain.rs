@@ -51,15 +51,12 @@ impl TypeDomain {
     }
 
     /// The single-declaration domain for SDK account signers.
-    pub(crate) fn account(admit: &mut Charge) -> Result<Arc<Self>, StoreError> {
-        let mut charge = admit.split(0);
-        let mut declarations = Vec::new();
-        charge.reserve(&mut declarations, 1)?;
+    pub(crate) fn account() -> Result<Arc<Self>, StoreError> {
+        let mut charge = Charge::default();
         let tree = Tree::Account;
         let declaration = Declaration::bound("member", &Binding::from(&tree), &mut charge)
             .map_err(extract::alignment_error)?;
-        declarations.push(declaration);
-        Self::compile(declarations, charge).map_err(extract::alignment_error)
+        Self::compile(vec![declaration], charge).map_err(extract::alignment_error)
     }
 
     pub(crate) fn compile(
@@ -88,13 +85,11 @@ impl TypeDomain {
         value: &dyn Array,
         row: usize,
         format: Option<shukuzo_core::ss58::Format>,
-        admit: &mut Charge,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
-        let mut scratch = admit.split(0);
-        let encoded = self.domain.literal(value, row, format, &mut scratch)?;
+        let encoded = self.domain.literal(value, row, format)?;
         encoded
             .as_deref()
-            .map(|bytes| crate::import::index::boundary::prefix(bytes, None, admit))
+            .map(|bytes| crate::import::index::boundary::prefix(bytes, None))
             .transpose()
     }
 
@@ -106,9 +101,8 @@ impl TypeDomain {
         &self,
         position: usize,
         bytes: &'value [u8],
-        admit: &mut Charge,
     ) -> Result<Cow<'value, [u8]>, AlignmentError> {
-        self.domain.occurrence(position, bytes, admit)
+        self.domain.occurrence(position, bytes)
     }
 }
 
@@ -116,10 +110,9 @@ impl TypeDomain {
 pub(crate) fn position(
     domain: &declared::Domain,
     site: &Binding<'_>,
-    charge: &mut Charge,
 ) -> Result<Option<usize>, AlignmentError> {
     for (slot, candidate) in domain.candidates.iter().enumerate() {
-        if same_wire(candidate, site, charge)? {
+        if same_wire(candidate, site)? {
             return Ok(Some(slot));
         }
     }
@@ -129,14 +122,12 @@ pub(crate) fn position(
 pub(crate) fn same_wire(
     candidate: &Wire<Tree>,
     site: &Binding<'_>,
-    charge: &mut Charge,
 ) -> Result<bool, AlignmentError> {
     if candidate.definitions.is_empty() && !matches!(site.tree, Tree::Recursive(_)) {
         return Ok(candidate.root == *site.tree);
     }
-    let mut scratch = charge.split(0);
     let mut seen = Vec::new();
-    if !same_tree(&candidate.root, site.tree, &mut seen, &mut scratch, definition::WALK)? {
+    if !same_tree(&candidate.root, site.tree, &mut seen, definition::WALK)? {
         return Ok(false);
     }
     let mut index = 0;
@@ -157,7 +148,7 @@ pub(crate) fn same_wire(
         } else {
             right
         };
-        if !same_tree(left, right, &mut seen, &mut scratch, definition::WALK)? {
+        if !same_tree(left, right, &mut seen, definition::WALK)? {
             return Ok(false);
         }
     }
@@ -168,7 +159,6 @@ fn same_fields<'left, 'right>(
     left: &'left Fields,
     right: &'right Fields,
     seen: &mut Vec<(&'left Tree, &'right Tree)>,
-    charge: &mut Charge,
     depth: Depth,
 ) -> Result<bool, AlignmentError> {
     if left.len() != right.len() {
@@ -176,7 +166,7 @@ fn same_fields<'left, 'right>(
     }
     // reason: `left` and `right` have the same field count, checked above.
     for ((left_name, old), (right_name, new)) in left.iter().zip(right) {
-        if left_name != right_name || !same_tree(old, new, seen, charge, depth)? {
+        if left_name != right_name || !same_tree(old, new, seen, depth)? {
             return Ok(false);
         }
     }
@@ -187,7 +177,6 @@ fn same_tree<'left, 'right>(
     left: &'left Tree,
     right: &'right Tree,
     seen: &mut Vec<(&'left Tree, &'right Tree)>,
-    charge: &mut Charge,
     depth: Depth,
 ) -> Result<bool, AlignmentError> {
     let below = depth.descend().ok_or(AlignmentError::Nesting)?;
@@ -197,7 +186,6 @@ fn same_tree<'left, 'right>(
         }) {
             return Ok(true);
         }
-        charge.reserve(seen, 1)?;
         seen.push((left, right));
         return Ok(true);
     }
@@ -209,15 +197,15 @@ fn same_tree<'left, 'right>(
         | (
             Tree::Wrapper { path: left_path, inner: old },
             Tree::Wrapper { path: right_path, inner: new },
-        ) => Ok(left_path == right_path && same_tree(old, new, seen, charge, below)?),
+        ) => Ok(left_path == right_path && same_tree(old, new, seen, below)?),
         (
             Tree::List { length: left_len, element: old },
             Tree::List { length: right_len, element: new },
-        ) => Ok(left_len == right_len && same_tree(old, new, seen, charge, below)?),
+        ) => Ok(left_len == right_len && same_tree(old, new, seen, below)?),
         (Tree::Option(old), Tree::Option(new)) | (Tree::Compact(old), Tree::Compact(new)) => {
-            same_tree(old, new, seen, charge, below)
+            same_tree(old, new, seen, below)
         }
-        (Tree::Record(old), Tree::Record(new)) => same_fields(old, new, seen, charge, below),
+        (Tree::Record(old), Tree::Record(new)) => same_fields(old, new, seen, below),
         (Tree::Enum(old), Tree::Enum(new)) => {
             if old.len() != new.len() {
                 return Ok(false);
@@ -226,13 +214,7 @@ fn same_tree<'left, 'right>(
             for (left_variant, right_variant) in old.iter().zip(new) {
                 if left_variant.index != right_variant.index
                     || left_variant.name != right_variant.name
-                    || !same_fields(
-                        &left_variant.fields,
-                        &right_variant.fields,
-                        seen,
-                        charge,
-                        below,
-                    )?
+                    || !same_fields(&left_variant.fields, &right_variant.fields, seen, below)?
                 {
                     return Ok(false);
                 }
@@ -247,7 +229,6 @@ fn same_tree<'left, 'right>(
 mod tests {
     use scale_info::TypeDefPrimitive;
     use shukuzo_core::decode::program::declared::Binding;
-    use shukuzo_core::memory::Charge;
     use shukuzo_core::schema::alignment::AlignmentError;
     use shukuzo_core::schema::declaration::{Tree, Wire};
 
@@ -278,9 +259,8 @@ mod tests {
             root: Tree::Recursive(0),
             definitions: definitions(Tree::Compact(Box::new(Tree::Recursive(0)))),
         };
-        let mut charge = Charge::default();
-        assert!(same_wire(&left, &Binding::from(&same), &mut charge).unwrap());
-        assert!(!same_wire(&left, &Binding::from(&different), &mut charge).unwrap());
+        assert!(same_wire(&left, &Binding::from(&same)).unwrap());
+        assert!(!same_wire(&left, &Binding::from(&different)).unwrap());
 
         let mut deep = Tree::Primitive(TypeDefPrimitive::U8);
         for _ in 0..=definition::WALK.0 {
@@ -288,7 +268,7 @@ mod tests {
         }
         let nested = Wire { root: deep, definitions: vec![Tree::Primitive(TypeDefPrimitive::U8)] };
         assert!(matches!(
-            same_wire(&nested, &Binding::from(&nested), &mut charge),
+            same_wire(&nested, &Binding::from(&nested)),
             Err(AlignmentError::Nesting)
         ));
     }

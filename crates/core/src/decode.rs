@@ -4,7 +4,6 @@ use core::str::Utf8Error;
 use core::{error, fmt};
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, FieldRef, Fields};
 use shukuzo_kernel::limits::Depth;
 
@@ -223,17 +222,6 @@ impl error::Error for DecodeError {
             | Self::ValueTooDeep => None,
         }
     }
-}
-
-/// An all-null Arrow column, admitted before its buffers are constructed.
-pub fn null_column(
-    data: &DataType,
-    rows: usize,
-    charge: &mut crate::memory::Charge,
-) -> Result<ArrayRef, DecodeError> {
-    admission::builder(charge, data, ARROW)?;
-    admission::grow(charge, admission::coefficient(data, ARROW), rows)?;
-    Ok(arrow::array::new_null_array(data, rows))
 }
 
 /// `field` narrowed to the Arrow field `paths` select.

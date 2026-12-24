@@ -42,12 +42,11 @@ fn event_rows(
     };
     let run = tests::schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
     let domain = &run.domain;
-    let mut admit = tests::admission();
     let Entry::Index(path) = index else { unreachable!("index entry") };
     let path = path.to_string();
-    let events = extract::Events::try_new(&storage, &[(path.as_str(), domain)], &mut admit)?;
+    let events = extract::Events::try_new(&storage, &[(path.as_str(), domain)])?;
     let mut rows = Ordinals::default();
-    assert!(events.values(10, bytes, &mut Ordinals::default(), &mut admit, |_, row| {
+    assert!(events.values(10, bytes, &mut Ordinals::default(), |_, row| {
         rows.event(10, row?);
         Ok(true)
     })?);
@@ -145,8 +144,7 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
         (tests::entry("Repeated"), BTreeSet::new()),
     ]);
     let declaration = tests::schema(&runtime, &index).unwrap().unwrap();
-    let storage =
-        tests::storage(19, &declaration, &keys, &mut tests::admission()).unwrap().remove(0);
+    let storage = tests::storage(19, &declaration, &keys).unwrap().remove(0);
     assert_eq!(
         storage.key(),
         [&[0x80][..], &account, &[0], &storage_prefix, &[0x80], &account].concat()
@@ -262,12 +260,7 @@ fn prepared_rows(
         let value =
             arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::once(member)).unwrap();
         assert_eq!(
-            pinned.declarations(3, &mut charge)?.encoding(&mut charge)?.prefixes(
-                &value,
-                0,
-                None,
-                &mut charge
-            )?,
+            pinned.declarations(3, &mut charge)?.encoding()?.prefixes(&value, 0, None)?,
             [None, Some(member.encode())]
         );
     }
@@ -375,7 +368,7 @@ fn prepared_lookup_refuses_a_bad_concat_hash() {
         unreachable!()
     };
     assert!(matches!(
-        extract::storage_members(storage, keys, positions, &source, &bad_key, 3, &mut tests::admission()),
+        extract::storage_members(storage, keys, positions, &source, &bad_key, 3),
         Err(StoreError::InvalidIndexInput { block: 3, input: IndexInput::Key(found), cause })
             if found.as_ref() == bad_key && matches!(cause.as_ref(),
                 StoreError::InvalidStorageKey(shukuzo_core::storage::StorageError::HashMismatch { part: 1 })
@@ -470,19 +463,8 @@ fn prepared_lookup_matches_plain_and_compact_members() {
         for other in [&second, &first] {
             let suffix = (first.clone(), other.clone(), vec![0x5A_u8; padding]).encode();
             let key = tests::storage_key(&repeated, &suffix);
-            let budget = Arc::new(Budget::try_new(3 * suffix.len() + (64 << 10)).unwrap());
-            let mut charge = budget.charge(0).unwrap();
             let (members, copies) = crate::tests::allocations_of(key.len(), || {
-                extract::storage_members(
-                    storage,
-                    programs,
-                    positions,
-                    &repeated,
-                    &key,
-                    3,
-                    &mut charge,
-                )
-                .unwrap()
+                extract::storage_members(storage, programs, positions, &repeated, &key, 3).unwrap()
             });
             assert_eq!(copies, 0);
             assert_eq!(

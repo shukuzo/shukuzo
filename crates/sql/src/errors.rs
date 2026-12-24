@@ -4,11 +4,10 @@ use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
-use parity_scale_codec::Encode as _;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::{self, ErrorResolver, Program, ResolvedError, ValueMode};
 use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, FieldOwner, Shape};
+use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code;
 use shukuzo_store::code::declared::{
@@ -17,13 +16,12 @@ use shukuzo_store::code::declared::{
 
 use crate::boundary::{Client, Failure};
 
-type Payload = Option<(Program, Arc<FieldOwner>)>;
+type Payload = Option<Program>;
 
 struct Cached {
     states: RangeInclusive<u32>,
     declarations: ErrorDeclarations,
     compiled: Vec<([u8; 2], Payload)>,
-    charge: Charge,
 }
 
 /// Which runtime state resolves `sp_runtime::ModuleError` bytes for a block.
@@ -42,12 +40,11 @@ pub(crate) struct Errors {
     ss58: Option<shukuzo_core::ss58::Format>,
     point: ResolutionPoint,
     cached: Option<Cached>,
-    charge: Charge,
 }
 
 impl Errors {
-    pub(crate) fn new(client: &Arc<Client>, point: ResolutionPoint, charge: Charge) -> Self {
-        Self { client: Arc::clone(client), ss58: client.format(), point, cached: None, charge }
+    pub(crate) fn new(client: &Arc<Client>, point: ResolutionPoint) -> Self {
+        Self { client: Arc::clone(client), ss58: client.format(), point, cached: None }
     }
 
     pub(crate) fn as_resolver(&mut self) -> &mut dyn ErrorResolver {
@@ -65,14 +62,12 @@ impl Errors {
         match &mut self.cached {
             Some(cached) => Ok(cached),
             slot @ None => {
-                let mut charge = self.charge.split(0);
                 let ErrorsAt { states, state: declarations } = match self.client.errors_at(state) {
                     Ok(errors) => errors,
                     Err(Failure::Limit) => return Err(DecodeError::Memory(MemoryError::Exhausted)),
                     Err(failure) => return Err(invalid_module(block, &failure.into_error())),
                 };
-                charge.grow(declarations.encoded_size()).map_err(DecodeError::Memory)?;
-                Ok(slot.insert(Cached { states, declarations, compiled: Vec::new(), charge }))
+                Ok(slot.insert(Cached { states, declarations, compiled: Vec::new() }))
             }
         }
     }
@@ -84,7 +79,6 @@ impl ErrorResolver for Errors {
         block: u32,
         bytes: [u8; program::MODULE_ERROR_BYTES],
         mode: ValueMode,
-        admit: &mut Charge,
     ) -> Result<ResolvedError, DecodeError> {
         let ss58 = self.ss58;
         let pair = [bytes[0], bytes[1]];
@@ -96,16 +90,14 @@ impl ErrorResolver for Errors {
         let index = match cached.compiled.binary_search_by_key(&pair, |(key, _)| *key) {
             Ok(index) => index,
             Err(index) => {
-                let compiled = compile_arm(arm, ss58, block, &mut cached.charge)?;
-                cached.charge.reserve(&mut cached.compiled, 1).map_err(DecodeError::Memory)?;
+                let compiled = compile_arm(arm, ss58, block)?;
                 #[expect(clippy::disallowed_methods, reason = "binary search found this slot")]
                 cached.compiled.insert(index, (pair, compiled));
                 index
             }
         };
         let (_, payload) = cached.compiled.get(index).expect("the requested error was compiled");
-        let program = payload.as_ref().map(|(program, _)| program);
-        let value = decode_payload(program, block, &pallet, &name, tail, mode, admit)?;
+        let value = decode_payload(payload.as_ref(), block, &pallet, &name, tail, mode)?;
         Ok(ResolvedError { pallet, name, value })
     }
 }
@@ -167,12 +159,11 @@ fn decode_payload(
     name: &str,
     tail: &[u8],
     mode: ValueMode,
-    admit: &mut Charge,
 ) -> Result<Option<String>, DecodeError> {
     let (decoder, remaining, kind) = if let Some(program) = program {
         let (decoder, rest) = program
-            .decoder(1, admit)
-            .and_then(|decoder| decoder.append_with(tail, None, admit))
+            .decoder(1)
+            .append_with(tail, None)
             .map_err(|error| payload_refusal(block, pallet, name, error))?;
         (Some(decoder), rest, "trailing")
     } else {
@@ -189,9 +180,8 @@ fn decode_payload(
     match mode {
         ValueMode::Omit => Ok(None),
         ValueMode::Include => {
-            let column = decoder
-                .finish(admit)
-                .map_err(|error| payload_refusal(block, pallet, name, error))?;
+            let column =
+                decoder.finish().map_err(|error| payload_refusal(block, pallet, name, error))?;
             let text = crate::export::value_text(column.as_ref(), 0).map_err(|error| {
                 DecodeError::InvalidModule {
                     block,
@@ -207,7 +197,6 @@ fn compile_arm(
     arm: &ErrorArm,
     ss58: Option<shukuzo_core::ss58::Format>,
     block: u32,
-    charge: &mut Charge,
 ) -> Result<Payload, DecodeError> {
     let Definition::Error(wire) = arm.resolved.definition().as_ref() else {
         return Err(DecodeError::InvalidModule {
@@ -227,12 +216,12 @@ fn compile_arm(
             reason: crate::error::store_fact(&error).into_boxed_str(),
         }
     })?;
-    let (selection, owner) = Shape::bound("value", &tree, charge)
+    let selection = Shape::bound("value", &tree, &mut Charge::default())
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
-    let program = Program::declared(&binding, &selection.with_ss58(ss58), charge)
+    let program = Program::declared(&binding, &selection.with_ss58(ss58), &mut Charge::default())
         .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
-    Ok(Some((program, owner)))
+    Ok(Some(program))
 }
 
 fn invalid_module(block: u32, failure: &DataFusionError) -> DecodeError {
@@ -263,7 +252,7 @@ fn alignment_refusal(block: u32, pallet: &str, name: &str, error: AlignmentError
 }
 
 fn payload_refusal(block: u32, pallet: &str, name: &str, error: DecodeError) -> DecodeError {
-    if matches!(error, DecodeError::Memory(_) | DecodeError::InsufficientMemory { requested: _ }) {
+    if matches!(error, DecodeError::Memory(_)) {
         return error;
     }
     DecodeError::InvalidModule {

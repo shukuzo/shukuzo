@@ -158,20 +158,13 @@ impl DeclaredStorage {
         &self,
         versions: &[Version<'_>],
         columns: &[usize],
-        admit: &mut Charge,
     ) -> RecordBatch {
         let parts = self.keys.len();
         let selected = (0..parts).map(|part| columns.contains(&part)).collect::<Vec<_>>();
         let suffixes = versions.iter().map(|row| &row.key[32..]).collect::<Vec<_>>();
-        let keys = KeyBatch::selected_with(
-            &self.keys,
-            &self.hashers,
-            &suffixes,
-            Some(&selected),
-            None,
-            admit,
-        )
-        .unwrap();
+        let keys =
+            KeyBatch::selected_with(&self.keys, &self.hashers, &suffixes, Some(&selected), None)
+                .unwrap();
         let arrays = columns
             .iter()
             .map(|&column| -> ArrayRef {
@@ -182,18 +175,18 @@ impl DeclaredStorage {
                     let blocks = versions.iter().map(|row| row.block);
                     return Arc::new(UInt32Array::from_iter_values(blocks));
                 }
-                let mut decoder = self.value.decoder(versions.len(), admit).unwrap();
+                let mut decoder = self.value.decoder(versions.len());
                 for row in versions {
                     match &row.value {
                         Some(value) => {
-                            let (next, rest) = decoder.append(value.bytes, admit).unwrap();
+                            let (next, rest) = decoder.append(value.bytes).unwrap();
                             assert_eq!(rest, [0_u8; 0]);
                             decoder = next;
                         }
-                        None => decoder.append_null(admit).unwrap(),
+                        None => decoder.append_null(),
                     }
                 }
-                decoder.finish(admit).unwrap()
+                decoder.finish().unwrap()
             })
             .collect();
         RecordBatch::try_new(Arc::new(self.fields.project(columns).unwrap()), arrays).unwrap()

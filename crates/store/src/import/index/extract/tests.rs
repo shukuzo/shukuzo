@@ -1,11 +1,10 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io;
 use std::sync::Arc;
 
 use frame_metadata::v14::StorageEntryModifier;
 use parity_scale_codec::{Compact, Encode as _};
 use scale_info::{TypeDefPrimitive, TypeInfo as _};
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::declaration::{Arm, Tree, Wire};
 use sp_core::crypto::AccountId32;
@@ -14,11 +13,11 @@ use crate::code::declared::Resolved;
 use crate::import::index::items::{Event, Ordinals};
 use crate::import::index::tests::{self, Alias, Posting, RuntimeEvent, UnkeyedRuntimeEvent};
 use crate::import::index::{IndexRun, extract};
-use crate::{ErrorKind, IndexInput, StoreError};
+use crate::{IndexInput, StoreError};
 
 fn scanner(storage: &Resolved, runs: &[(String, IndexRun)]) -> extract::Events {
     let domains = runs.iter().map(|(path, run)| (path.as_str(), &run.domain)).collect::<Vec<_>>();
-    extract::Events::try_new(storage, &domains, &mut tests::admission()).unwrap()
+    extract::Events::try_new(storage, &domains).unwrap()
 }
 
 fn posting(block: u32, event: Event<'_>) -> Posting {
@@ -31,10 +30,9 @@ fn collect(
     scanner: &extract::Events,
     block: u32,
     value: &[u8],
-    charge: &mut Charge,
     rows: &mut Vec<Posting>,
 ) -> Result<bool, StoreError> {
-    scanner.values(block, value, &mut Ordinals::default(), charge, |_, row| {
+    scanner.values(block, value, &mut Ordinals::default(), |_, row| {
         rows.push(posting(block, row?));
         Ok(true)
     })
@@ -55,8 +53,8 @@ impl Evented {
         let run = tests::schema(&metadata, &index).unwrap().unwrap();
         Self { path: path.to_string(), storage, run }
     }
-    fn compile(&self, charge: &mut Charge) -> Result<extract::Events, StoreError> {
-        extract::Events::try_new(&self.storage, &[(self.path.as_str(), &self.run.domain)], charge)
+    fn compile(&self) -> extract::Events {
+        extract::Events::try_new(&self.storage, &[(self.path.as_str(), &self.run.domain)]).unwrap()
     }
 }
 
@@ -80,7 +78,7 @@ fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
         (11, [Compact(1_u32).encode(), keyed.clone()].concat()),
         (12, [Compact(3_u32).encode(), loose, bare, keyed].concat()),
     ] {
-        if let Err(error) = collect(&scan, block, &value, &mut tests::admission(), &mut rows) {
+        if let Err(error) = collect(&scan, block, &value, &mut rows) {
             refusals.push(error);
         }
     }
@@ -93,172 +91,42 @@ fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
 }
 
 #[test]
-fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
+fn event_occurrences_preserve_receiver_errors_and_stop() {
     let region = Evented::new();
-    let storage = &region.storage;
-    let domain = &region.run.domain;
-    let alone = Arc::new(Budget::try_new(32 << 20).unwrap());
-    let mut charge = alone.charge(0).unwrap();
-    let scanner =
-        extract::Events::try_new(storage, &[(region.path.as_str(), domain)], &mut charge).unwrap();
-    let program = alone.limit() - alone.remaining();
-    drop((scanner, charge));
-
-    let value = [Compact(1_u32).encode(), vec![1, 0, 0], vec![7; 32], vec![0]].concat();
-    let expected = [(vec![7_u8; 32].encode(), vec![10, 0, 0, 0])];
-    let peak = Arc::new(parking_lot::Mutex::new(0));
-    let observed = Arc::clone(&peak);
-    let budget = Arc::new(
-        Budget::with_reservation(32 << 20, move |bytes| {
-            let mut maximum = observed.lock();
-            *maximum = (*maximum).max(bytes);
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let before = budget.remaining();
-    let mut charge = budget.charge(0).unwrap();
-    let (compiled, heap) = crate::tests::allocated(|| region.compile(&mut charge));
-    let scan = compiled.unwrap();
-    assert!(
-        scan.values(10, &[0], &mut Ordinals::default(), &mut tests::admission(), |_, _| panic!(
-            "an empty value has no rows"
-        ))
-        .unwrap()
-    );
-    let retained = before - budget.remaining();
-    assert_eq!(retained, program);
-    let peak = *peak.lock();
-    assert!(retained > 0);
-    assert!(peak > retained, "compilation workspace precedes the finished program");
-    assert!(peak >= heap, "compiler allocated {heap} bytes with only {peak} reserved");
-    for _ in 0..2 {
-        let mut rows = Vec::new();
-        assert!(collect(&scan, 10, &value, &mut tests::admission(), &mut rows).unwrap());
-        assert_eq!(rows, expected);
-    }
-    assert_eq!(budget.remaining(), before - retained);
-    drop((scan, charge));
-    assert_eq!(budget.remaining(), before);
-
-    for limit in [1, peak - 1] {
-        let refused = Arc::new(Budget::try_new(limit).unwrap());
-        let mut charge = refused.charge(0).unwrap();
-        let (result, used) = crate::tests::allocated(|| region.compile(&mut charge));
-        let Err(error) = result else { panic!("compilation succeeded") };
-        assert_eq!(error.kind(), ErrorKind::Exhausted);
-        if limit == 1 {
-            assert_eq!(used, 0);
-            assert_eq!(crate::tests::calls(), 0);
-        }
-        drop(charge);
-        assert_eq!(refused.remaining(), limit);
-        let mut charge = budget.charge(0).unwrap();
-        let scan = region.compile(&mut charge).unwrap();
-        let mut rows = Vec::new();
-        assert!(collect(&scan, 10, &value, &mut tests::admission(), &mut rows).unwrap());
-        assert_eq!(rows, expected);
-        assert_eq!(budget.remaining(), before - retained);
-        drop((scan, charge));
-        assert_eq!(budget.remaining(), before);
-    }
-}
-
-#[test]
-fn event_occurrences_preserve_output_refusals_and_stop() {
-    let region = Evented::new();
-    let scan = region.compile(&mut tests::admission()).unwrap();
+    let scan = region.compile();
     let mut value = Compact(3_u32).encode();
     for member in [3_u8, 5, 7] {
         value.extend([1, 0, 0]);
         value.extend([member; 32]);
         value.push(0);
     }
+    let mut names = Ordinals::default();
+    assert!(
+        scan.values(10, &[0], &mut names, |_, _| panic!("an empty value has no rows")).unwrap()
+    );
     let expected = [
         (vec![3_u8; 32].encode(), vec![10, 0, 0, 0]),
         (vec![5_u8; 32].encode(), vec![10, 0, 0, 4]),
         (vec![7_u8; 32].encode(), vec![10, 0, 0, 8]),
     ];
     let mut rows = Vec::new();
-    assert!(collect(&scan, 10, &value, &mut tests::admission(), &mut rows).unwrap());
+    assert!(collect(&scan, 10, &value, &mut rows).unwrap());
     assert_eq!(rows, expected);
 
-    let observed = Arc::new(AtomicUsize::new(0));
-    let used = Arc::clone(&observed);
-    let failing = Arc::new(
-        Budget::with_reservation(32 << 20, move |bytes| {
-            let previous = used.load(Ordering::Relaxed);
-            if bytes.checked_sub(previous) == Some(3) {
-                return Err(MemoryError::Reservation(Box::new(io::Error::other(
-                    "event walk refused",
-                ))));
-            }
-            used.store(bytes, Ordering::Relaxed);
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let error = scan
-        .values(10, &value, &mut Ordinals::default(), &mut failing.charge(0).unwrap(), |_, _| {
-            panic!("a refused scan emits no rows")
-        })
-        .unwrap_err();
-    let StoreError::MemoryAdmission(cause) = error else {
-        panic!("original scanner error: {error}")
-    };
-    assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "event walk refused");
-    assert_eq!(failing.remaining(), failing.limit());
-
-    let output_bytes = 32 + size_of::<Event<'_>>();
-    for refused in 0..=1 {
-        let reservations = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&reservations);
-        let mut charge = Arc::new(
-            Budget::with_reservation(32 << 20, {
-                let previous = AtomicUsize::new(0);
-                move |bytes| {
-                    let used = previous.load(Ordering::Relaxed);
-                    if bytes.checked_sub(used) == Some(output_bytes)
-                        && counted.fetch_add(1, Ordering::Relaxed) == refused
-                    {
-                        return Err(MemoryError::Reservation(Box::new(io::Error::other(
-                            "index row refused",
-                        ))));
-                    }
-                    previous.store(bytes, Ordering::Relaxed);
-                    Ok(())
-                }
-            })
-            .unwrap(),
-        )
-        .charge(0)
-        .unwrap();
-        let mut rows = Vec::new();
-        let error = collect(&scan, 10, &value, &mut charge, &mut rows).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
-        let StoreError::MemoryAdmission(cause) = error else {
-            panic!("row reservation cause: {error}")
-        };
-        assert_eq!(cause.to_string(), "index row refused");
-        assert_eq!(reservations.load(Ordering::Relaxed), refused + 1);
-        // reason: `refused` is below the three expected rows.
-        assert_eq!(rows, expected.get(..refused).expect("at most three rows"));
-    }
     for fail in [false, true] {
         let mut rows = Vec::new();
-        let result =
-            scan.values(10, &value, &mut Ordinals::default(), &mut tests::admission(), |_, row| {
-                rows.push(posting(10, row?));
-                if rows.len() == 2 {
-                    if fail {
-                        Err(StoreError::Write(io::Error::other("occurrence receiver refused")))
-                    } else {
-                        Ok(false)
-                    }
+        let result = scan.values(10, &value, &mut Ordinals::default(), |_, row| {
+            rows.push(posting(10, row?));
+            if rows.len() == 2 {
+                if fail {
+                    Err(StoreError::Write(io::Error::other("occurrence receiver refused")))
                 } else {
-                    Ok(true)
+                    Ok(false)
                 }
-            });
+            } else {
+                Ok(true)
+            }
+        });
         if fail {
             let error = result.unwrap_err();
             let StoreError::Write(cause) = error else { panic!("the receiver's error: {error}") };
@@ -328,11 +196,10 @@ impl Paired {
     ) -> (Vec<Vec<Posting>>, Result<bool, StoreError>) {
         let scan = scanner(&self.storage, runs);
         let mut rows = vec![Vec::new(); runs.len()];
-        let result =
-            scan.values(10, value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
-                rows[at].push(posting(10, row?));
-                Ok(true)
-            });
+        let result = scan.values(10, value, &mut Ordinals::default(), |at, row| {
+            rows[at].push(posting(10, row?));
+            Ok(true)
+        });
         (rows, result)
     }
 }
@@ -375,7 +242,7 @@ fn event_walk_failure_refuses_each_reader_and_a_refused_index_no_other() {
     let mut rows = [Vec::new(), Vec::new()];
     assert!(
         scanner(&paired.storage, &paired.runs)
-            .values(10, &value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
+            .values(10, &value, &mut Ordinals::default(), |at, row| {
                 if at == 1 {
                     rows[at].push(posting(10, row?));
                 }
@@ -393,12 +260,11 @@ fn store_outer(
     wire: &Wire<Tree>,
     candidates: &[(&str, &[Wire<Tree>])],
 ) -> shukuzo_core::decode::program::walk::Stored {
-    let mut scratch = Charge::default();
     let bytes = shukuzo_core::decode::program::walk::encode(kind, wire, |site| {
         let mut aliases = Vec::new();
         for &(path, group) in candidates {
             for (slot, candidate) in group.iter().enumerate() {
-                if crate::import::index::domain::same_wire(candidate, &site, &mut scratch)? {
+                if crate::import::index::domain::same_wire(candidate, &site)? {
                     aliases.push((String::from(path), u32::try_from(slot).unwrap()));
                 }
             }
@@ -480,7 +346,7 @@ fn event_scanner_follows_an_upgraded_domain_under_equal_event_storage() {
     let mut rows = Vec::new();
     for (block, run) in [(10, run_one), (11, run_two)] {
         let scan = scanner(&storage, &[(String::from("demo::Foo"), run)]);
-        assert!(collect(&scan, block, &value, &mut tests::admission(), &mut rows).unwrap());
+        assert!(collect(&scan, block, &value, &mut rows).unwrap());
     }
     let expected = |term: &[u8], block: u8| (term.encode(), vec![block, 0, 0, 0]);
     assert_eq!(rows, [expected(&[7], 10), expected(&[7, 0], 11)]);
@@ -503,7 +369,7 @@ fn overlapping_non_equal_event_domains_both_post() {
     let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
     let mut rows = [Vec::new(), Vec::new()];
     assert!(
-        scan.values(10, &value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
+        scan.values(10, &value, &mut Ordinals::default(), |at, row| {
             rows.get_mut(at).unwrap().push(posting(10, row?));
             Ok(true)
         })
@@ -562,6 +428,6 @@ fn sparse_event_reports_only_its_members() {
     let call = |value: u16| (201_u8, 42_u8, Compact(value));
     let value = vec![(17_u16, 219_u8, 71_u8, vec![call(5), call(130)], call(29))].encode();
     let mut rows = Vec::new();
-    assert!(collect(&scan, 10, &value, &mut tests::admission(), &mut rows).unwrap());
+    assert!(collect(&scan, 10, &value, &mut rows).unwrap());
     assert_eq!(rows, [5_u16, 130].map(|value| (value.encode().encode(), vec![10, 219, 71, 0])));
 }

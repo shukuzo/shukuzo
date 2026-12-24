@@ -9,7 +9,6 @@ use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::{MetaType, Path, Type, TypeDef, TypeInfo, TypeParameter, build};
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::extrinsic::ExtrinsicError;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration;
 use sp_runtime::generic::{Preamble, UncheckedExtrinsic};
 
@@ -62,7 +61,7 @@ fn v14_rows_match_frame_decode() {
         let mut signed = 0;
         for (number, extrinsics) in blocks {
             let encoded: Vec<_> = extrinsics.iter().map(|bytes| Some(&bytes[..])).collect();
-            let rows = table.decode(&encoded, &mut Charge::default()).unwrap();
+            let rows = table.decode(&encoded).unwrap();
             let calls = rows.as_struct().column_by_name("call").unwrap().as_struct();
             let pallets = calls.column_by_name("pallet").unwrap().as_string::<i32>();
             let names = calls.column_by_name("name").unwrap().as_string::<i32>();
@@ -89,11 +88,7 @@ fn v14_rows_match_frame_decode() {
                     assert_eq!(address[0], 0, "{at}: MultiAddress::Id");
                     &address[1..]
                 });
-                assert_eq!(
-                    table.signed_account(bytes, &mut Charge::default()).unwrap(),
-                    expected,
-                    "{at}"
-                );
+                assert_eq!(table.signed_account(bytes).unwrap(), expected, "{at}");
             }
         }
         assert!(signed > 0, "spec {spec} signed bodies");
@@ -173,8 +168,8 @@ fn v14_tables_equal_their_v15_declaration() {
         assert_eq!(first.wire, second.wire, "spec {spec}");
         for (_, extrinsics) in blocks {
             let encoded: Vec<_> = extrinsics.iter().map(|extrinsic| Some(&extrinsic[..])).collect();
-            let rows = first.decode(&encoded, &mut Charge::default()).unwrap();
-            assert_eq!(*rows, *second.decode(&encoded, &mut Charge::default()).unwrap());
+            let rows = first.decode(&encoded).unwrap();
+            assert_eq!(*rows, *second.decode(&encoded).unwrap());
         }
     }
 }
@@ -231,12 +226,12 @@ fn selected_extrinsic_fields_match_complete_output() {
     general.extend(Call::Ledger(Ledger::Value(17)).encode());
     let general = general.encode();
     let encoded = [Some(signed.as_slice()), Some(bare.as_slice()), Some(general.as_slice()), None];
-    let complete = table.decode(&encoded, &mut Charge::default()).unwrap();
+    let complete = table.decode(&encoded).unwrap();
     for member in ["preamble", "address", "call", "extensions"] {
         let (_, expected_field) = table.selected.find(member).unwrap();
         let selected = table
             .compile_selected(Fields::from(vec![Arc::clone(expected_field)]))
-            .decode_with(&encoded, None, &mut Charge::default())
+            .decode_with(&encoded, None)
             .unwrap();
         assert_eq!(selected.as_struct().column(0).to_data(), field(&complete, member).to_data());
         assert_eq!(selected.nulls(), complete.nulls());
@@ -245,7 +240,7 @@ fn selected_extrinsic_fields_match_complete_output() {
     let (_, call) = table.selected.find("call").unwrap();
     let selected = table
         .compile_selected(Fields::from(vec![Arc::clone(addr), Arc::clone(call)]))
-        .decode_with(&encoded, None, &mut Charge::default())
+        .decode_with(&encoded, None)
         .unwrap();
     assert_eq!(selected.as_struct().num_columns(), 2);
     assert_eq!(selected.as_struct().column(0).to_data(), field(&complete, "address").to_data());
@@ -254,7 +249,7 @@ fn selected_extrinsic_fields_match_complete_output() {
     bad.push(9);
     let _ = table
         .compile_selected(Fields::from(vec![Arc::clone(addr)]))
-        .decode_with(&[Some(&bad)], None, &mut Charge::default())
+        .decode_with(&[Some(&bad)], None)
         .unwrap_err();
 }
 
@@ -303,7 +298,7 @@ fn a_body_ends_at_its_last_active_selected_root() {
     let rows = [Some(signed.as_slice()), Some(&bare), Some(&general), Some(&empty), None];
     let selected = table
         .compile_selected(Fields::from(vec![Arc::clone(addr_field), Arc::clone(&only_mode)]))
-        .decode_with(&rows, None, &mut Charge::default())
+        .decode_with(&rows, None)
         .unwrap();
     let address = field(&selected, "address").as_primitive::<arrow::datatypes::UInt64Type>();
     assert_eq!(address.iter().collect::<Vec<_>>(), [Some(7), None, None, None, None]);
@@ -322,25 +317,16 @@ fn a_body_ends_at_its_last_active_selected_root() {
         (&general, Fields::from(vec![Arc::clone(call_field)])),
     ] {
         assert!(matches!(
-            table.compile_selected(selected_fields).decode_with(
-                &[Some(bytes)],
-                None,
-                &mut Charge::default()
-            ),
+            table.compile_selected(selected_fields).decode_with(&[Some(bytes)], None),
             Err(ExtrinsicError::InvalidComponent(_))
         ));
-        assert!(matches!(
-            table.decode(&[Some(bytes)], &mut Charge::default()),
-            Err(ExtrinsicError::InvalidComponent(_))
-        ));
+        assert!(matches!(table.decode(&[Some(bytes)]), Err(ExtrinsicError::InvalidComponent(_))));
     }
     let unknown = Preamble::<(), (), ()>::General(9, ()).encode().encode();
     assert!(matches!(
-        table.compile_selected(Fields::from(vec![Arc::clone(addr_field)])).decode_with(
-            &[Some(&unknown)],
-            None,
-            &mut Charge::default()
-        ),
+        table
+            .compile_selected(Fields::from(vec![Arc::clone(addr_field)]))
+            .decode_with(&[Some(&unknown)], None),
         Err(ExtrinsicError::UnknownVersion { version: 9 })
     ));
 }
@@ -353,7 +339,7 @@ fn v14_extrinsics_with_a_call_require_address_and_signature_types() {
     let mut payload = Preamble::<_, _, _>::Signed([7_u8; 32], [9_u8; 64], ()).encode();
     payload.extend(Call::Ledger(Ledger::Empty).encode());
     let encoded = payload.encode();
-    let rows = complete.decode(&[Some(&encoded)], &mut Charge::default()).unwrap();
+    let rows = complete.decode(&[Some(&encoded)]).unwrap();
     assert_eq!(complete.encode(rows.as_ref(), 0).unwrap(), encoded);
     let RuntimeMetadata::V14(declared) = &metadata.1 else {
         panic!("V14 metadata");

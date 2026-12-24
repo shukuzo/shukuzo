@@ -12,7 +12,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema;
 
 use crate::tables::Statement;
-use crate::{error, history, lookup, relation, status};
+use crate::{error, history, relation, status};
 
 mod alignment;
 mod declared;
@@ -62,7 +62,6 @@ pub(crate) fn lookup(
     if included == 0 || (scope == KeyScope::Exact && included != hashers.len()) {
         return Ok(Lookup::Scan);
     }
-    let mut charge = Charge::default();
     let ss58 = statement.client.format();
     let mut key = Vec::new();
     for (root, &hasher) in hashers.iter().take(included).enumerate() {
@@ -76,9 +75,8 @@ pub(crate) fn lookup(
             hasher,
             &ColumnarValue::Scalar(value.clone()),
             KeyUse::Predicate,
-            &mut charge,
         )?;
-        if !part.append(0, ss58, &mut key, &mut charge)? {
+        if !part.append(0, ss58, &mut key)? {
             return Ok(Lookup::Missing);
         }
     }
@@ -104,7 +102,7 @@ struct Reversible {
     hasher: StorageHasher,
     native: schema::alignment::Shape,
     usage: KeyUse,
-    argument: Option<(FieldRef, Arc<schema::alignment::FieldOwner>)>,
+    argument: Option<FieldRef>,
 }
 
 impl KeyPart {
@@ -114,26 +112,24 @@ impl KeyPart {
         hasher: StorageHasher,
         value: &ColumnarValue,
         usage: KeyUse,
-        charge: &mut Charge,
     ) -> Result<Self> {
         if !hasher.ends_with_key() {
             let width =
                 i32::try_from(hasher.len_excluding_key()).expect("a digest width fits in i32");
-            let values = Self::input(value, &DataType::FixedSizeBinary(width), usage, charge)?;
+            let values = Self::input(value, &DataType::FixedSizeBinary(width), usage)?;
             return Ok(Self { values, reversible: None });
         }
         let name = format!("key_{root}");
         let tree = declared.storage().keys.get(root).expect("each reversible hasher has a key");
-        let mut native = schema::alignment::Shape::bound(&name, tree, charge)
+        let mut native = schema::alignment::Shape::bound(&name, tree, &mut Charge::default())
             .map_err(error::external("storage key declaration"))?;
-        let (field, owner) =
-            native.argument().map_err(error::external("storage key declaration"))?;
+        let field = native.argument().map_err(error::external("storage key declaration"))?;
         let values = if value.data_type().is_nested() {
             value.to_array(1)?
         } else {
-            Self::input(value, field.data_type(), usage, charge)?
+            Self::input(value, field.data_type(), usage)?
         };
-        let argument = if usage == KeyUse::Argument { Some((field, owner)) } else { None };
+        let argument = if usage == KeyUse::Argument { Some(field) } else { None };
         Ok(Self { values, reversible: Some(Reversible { hasher, native, usage, argument }) })
     }
 
@@ -142,7 +138,6 @@ impl KeyPart {
         row: usize,
         ss58: Option<shukuzo_core::ss58::Format>,
         key: &mut Vec<u8>,
-        charge: &mut Charge,
     ) -> Result<bool> {
         let row = if self.values.len() == 1 { 0 } else { row };
         if (self.values.data_type().is_null() || self.values.is_null(row))
@@ -150,14 +145,12 @@ impl KeyPart {
                 .reversible
                 .as_ref()
                 .and_then(|part| part.argument.as_ref())
-                .is_none_or(|(field, _)| !field.is_nullable())
+                .is_none_or(|field| !field.is_nullable())
         {
             return Ok(false);
         }
         if let Some(Reversible { hasher, native, usage, argument }) = &self.reversible {
-            let mut scratch = charge.split(0);
-            let encoded = match native.native_literal(self.values.as_ref(), row, ss58, &mut scratch)
-            {
+            let encoded = match native.native_literal(self.values.as_ref(), row, ss58) {
                 Err(schema::alignment::AlignmentError::InvalidAccount {
                     text: _,
                     error: _,
@@ -166,94 +159,43 @@ impl KeyPart {
                 encoded => encoded.map_err(error::external("storage key literal"))?,
             };
             let Some(encoded) = encoded else {
-                if let Some((field, _)) = argument {
+                if let Some(field) = argument {
                     return Err(error::declared::argument(field));
                 }
                 return Ok(false);
             };
-            charge
-                .reserve(key, hasher.len_excluding_key() + encoded.len())
-                .map_err(lookup::memory)?;
+            key.reserve(hasher.len_excluding_key() + encoded.len());
             shukuzo_core::storage::append_reversible_key(*hasher, &encoded, key)
                 .map_err(error::external("storage"))?;
         } else {
             let digest = self.values.as_fixed_size_binary().value(row);
-            charge.reserve(key, digest.len()).map_err(lookup::memory)?;
+            key.reserve(digest.len());
             key.extend_from_slice(digest);
         }
         Ok(true)
     }
 
-    fn input(
-        value: &ColumnarValue,
-        target: &DataType,
-        usage: KeyUse,
-        charge: &mut Charge,
-    ) -> Result<ArrayRef> {
+    fn input(value: &ColumnarValue, target: &DataType, usage: KeyUse) -> Result<ArrayRef> {
         let source = value.data_type();
         let integer = relation::is_integer(&source) && relation::is_integer(target);
         let compare = integer && usage != KeyUse::Argument;
         if source == *target || source.is_null() || compare {
             return value.to_array(1);
         }
-        let rows = match value {
-            ColumnarValue::Array(array) => array.len(),
-            ColumnarValue::Scalar(_) => 1,
-        };
+        if source.is_string()
+            && let DataType::FixedSizeBinary(width) = target
+        {
+            let byte_len = usize::try_from(*width).expect("a binary width is nonnegative");
+            return crate::ss58::fixed_hex_operand(core::slice::from_ref(value), *width, byte_len)?
+                .to_array(1);
+        }
         let binary = relation::is_binary(&source) && relation::is_binary(target);
         let text = source.is_string() && target.is_string();
-        let hex = source.is_string() && matches!(target, DataType::FixedSizeBinary(_));
-        let cast = binary || text || integer;
-        if !cast && !hex {
+        if !binary && !text && !integer {
             return Err(DataFusionError::Plan(format!(
                 "argument cannot convert {source} to {target}"
             )));
         }
-        let bytes = if let DataType::FixedSizeBinary(width) = target {
-            let byte_len = usize::try_from(*width).expect("a binary width is nonnegative");
-            if hex {
-                charge.grow(rows * byte_len + rows.div_ceil(8)).map_err(lookup::memory)?;
-                let mut scratch = charge.split(0);
-                if source != DataType::Utf8View {
-                    scratch.grow(rows * size_of::<u128>()).map_err(lookup::memory)?;
-                }
-                return crate::ss58::fixed_hex_operand(
-                    core::slice::from_ref(value),
-                    *width,
-                    byte_len,
-                )?
-                .to_array(1);
-            }
-            rows * byte_len
-        } else if integer {
-            rows * target.primitive_width().expect("an integer has a fixed width")
-        } else {
-            (rows + 1) * size_of::<i32>()
-        };
-        let copied = if let DataType::FixedSizeBinary(width) = source
-            && *target == DataType::Binary
-        {
-            let present = match value {
-                ColumnarValue::Array(array) => rows - array.null_count(),
-                ColumnarValue::Scalar(scalar) => usize::from(!scalar.is_null()),
-            };
-            present * usize::try_from(width).expect("a binary width is nonnegative")
-        } else if matches!(target, DataType::Utf8 | DataType::Binary) {
-            match value {
-                ColumnarValue::Array(array) if source == DataType::Utf8View => {
-                    array.as_string_view().total_bytes_len()
-                }
-                ColumnarValue::Array(array) if source == DataType::BinaryView => {
-                    array.as_binary_view().total_bytes_len()
-                }
-                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(payload))) => payload.len(),
-                ColumnarValue::Scalar(ScalarValue::BinaryView(Some(payload))) => payload.len(),
-                ColumnarValue::Array(_) | ColumnarValue::Scalar(_) => 0,
-            }
-        } else {
-            0
-        };
-        charge.grow(bytes + rows.div_ceil(8) + copied).map_err(lookup::memory)?;
         value.cast_to(target, None)?.to_array(1)
     }
 }
@@ -268,8 +210,7 @@ pub(crate) fn align(
     projection: &Projection,
 ) -> Result<Arc<Aligned>> {
     let mut aligned = alignment::columns(name, from_range, chain, projection)?;
-    let mut charge = Charge::default();
-    let gap = Rows::missing(&statement.client, blocks, &mut charge)?;
+    let gap = Rows::missing(&statement.client, blocks)?;
     if let Some(span) = gap {
         aligned.unread(name, span);
     }

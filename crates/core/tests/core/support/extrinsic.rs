@@ -116,8 +116,7 @@ impl Body {
             extensions_field,
         ]);
         let ss58 = ss58::Format::bind(42);
-        let body =
-            DeclaredBody::compile(&wire, outer_refs, selected.clone(), ss58, &mut charge).unwrap();
+        let body = DeclaredBody::compile(&wire, outer_refs, selected.clone(), ss58).unwrap();
         let address_binding = bind(&wire.root.components[0]);
         let signer = Signer::try_new(
             &wire.root,
@@ -138,7 +137,7 @@ impl Body {
         })
     }
 
-    pub fn field(&self) -> &FieldRef {
+    pub fn field(&self) -> FieldRef {
         self.body.field()
     }
 
@@ -148,30 +147,18 @@ impl Body {
 
     pub fn compile_selected(&self, selected: Fields) -> DeclaredBody {
         let outer_refs = [self.outer[0].as_ref(), self.outer[1].as_ref()];
-        DeclaredBody::compile(
-            &self.wire,
-            outer_refs,
-            selected,
-            ss58::Format::bind(42),
-            &mut Charge::default(),
-        )
-        .unwrap()
+        DeclaredBody::compile(&self.wire, outer_refs, selected, ss58::Format::bind(42)).unwrap()
     }
 
-    pub fn decode(
-        &self,
-        encoded: &[Option<&[u8]>],
-        admit: &mut Charge,
-    ) -> Result<ArrayRef, ExtrinsicError> {
-        self.body.decode_with(encoded, None, admit)
+    pub fn decode(&self, encoded: &[Option<&[u8]>]) -> Result<ArrayRef, ExtrinsicError> {
+        self.body.decode_with(encoded, None)
     }
 
     pub fn signed_account<'a>(
         &self,
         encoded: &'a [u8],
-        admit: &mut Charge,
     ) -> Result<Option<&'a [u8]>, ExtrinsicError> {
-        self.signer.account(&mut table::Payload::encoded(encoded)?, admit)
+        self.signer.account(&mut table::Payload::encoded(encoded)?)
     }
 
     /// Re-encodes one decoded row back to canonical length-prefixed SCALE bytes.
@@ -201,7 +188,6 @@ impl Body {
         let preamble = Preamble::<(), (), ()>::decode(&mut header.as_slice()).unwrap();
         let signed = matches!(preamble, Preamble::Signed(..));
         let ss58 = ss58::Format::bind(42);
-        let mut charge = Charge::default();
         let mut payload = preamble.encode();
         if signed {
             let addr = value.column_by_name("address").unwrap();
@@ -209,13 +195,13 @@ impl Body {
             payload.extend(
                 self.address_decl
                     .native()
-                    .native_literal(addr.as_ref(), row, ss58, &mut charge)?
+                    .native_literal(addr.as_ref(), row, ss58)?
                     .expect("signed address encodes"),
             );
             payload.extend(
                 self.signature_decl
                     .native()
-                    .native_literal(sig.as_ref(), row, ss58, &mut charge)?
+                    .native_literal(sig.as_ref(), row, ss58)?
                     .expect("signed signature encodes"),
             );
         }
@@ -225,7 +211,7 @@ impl Body {
             let decl = &self.extension_decls[&version];
             payload.extend(
                 decl.native()
-                    .native_literal(member.as_ref(), row, ss58, &mut charge)?
+                    .native_literal(member.as_ref(), row, ss58)?
                     .expect("extension encodes"),
             );
         }
@@ -233,7 +219,7 @@ impl Body {
         payload.extend(
             self.call_decl
                 .native()
-                .native_literal(call.as_ref(), row, ss58, &mut charge)?
+                .native_literal(call.as_ref(), row, ss58)?
                 .expect("call encodes"),
         );
         let mut bytes = Compact(u32::try_from(payload.len()).unwrap()).encode();

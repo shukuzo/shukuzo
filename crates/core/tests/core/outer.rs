@@ -251,11 +251,9 @@ fn nested_calls_are_their_pallet_name_and_bytes() {
     let items = value.as_list::<i32>().values();
     assert_eq!(items.len(), calls.len());
     let program = seq_declared.program();
-    let mut charge = Charge::default();
-    let (decoder, rest) =
-        program.decoder(1, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
+    let (decoder, rest) = program.decoder(1).append(&bytes).unwrap();
     assert_eq!(rest, [0_u8; 0]);
-    let batch = decoder.finish(&mut charge).unwrap();
+    let batch = decoder.finish().unwrap();
     let batch = batch.as_list::<i32>().values();
     assert_eq!(batch, items);
     let mut doubled = Compact(u32::try_from(calls.len() * 2).unwrap()).encode();
@@ -264,14 +262,7 @@ fn nested_calls_are_their_pallet_name_and_bytes() {
             doubled.extend_from_slice(call);
         }
     }
-    let twice = program
-        .decoder(1, &mut charge)
-        .unwrap()
-        .append(&doubled, &mut charge)
-        .unwrap()
-        .0
-        .finish(&mut charge)
-        .unwrap();
+    let twice = program.decoder(1).append(&doubled).unwrap().0.finish().unwrap();
     let twice = twice.as_list::<i32>().values();
     for member in ["pallet", "name"] {
         let held = |values: &ArrayRef| {
@@ -544,12 +535,10 @@ fn a_recursive_type_inside_and_outside_a_call_decodes_alike() {
     }
     .encode();
     let root_declared = Declared::try_new(Arc::clone(&metadata), root).unwrap();
-    let mut charge = Charge::default();
     let program = root_declared.selected(&[&[1]]);
-    let (decoder, rest) =
-        program.decoder(1, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
+    let (decoder, rest) = program.decoder(1).append(&encoded).unwrap();
     assert_eq!(rest, [0_u8; 0]);
-    let programmed = decoder.finish(&mut charge).unwrap();
+    let programmed = decoder.finish().unwrap();
     let whole = decode::rows(&root_declared.program(), &[&encoded]).unwrap();
     assert_eq!(programmed.as_struct().column(0).to_data(), whole.as_struct().column(1).to_data());
     assert_eq!(
@@ -723,24 +712,16 @@ fn a_short_value_of_many_fixed_fields_is_refused_without_nesting_per_field() {
     let call = declared.outer_enums.call_enum_ty.id;
     let call_declared = Declared::try_new(Arc::clone(&metadata), call).unwrap();
     let program = call_declared.program();
-    let mut charge = Charge::default();
-    let short = program
-        .decoder(1, &mut charge)
-        .unwrap()
-        .append(&[0, 1, 2], &mut charge)
-        .map(drop)
-        .unwrap_err();
+    let short = program.decoder(1).append(&[0, 1, 2]).map(drop).unwrap_err();
     assert!(
         matches!(decode::cause(&short), DecodeError::Decode(source) if *source == u8::decode(&mut &[][..]).unwrap_err())
     );
 
     let mut encoded = vec![0];
     encoded.extend((0..200_000).map(|index| (index % 256) as u8));
-    let mut charge = Charge::default();
-    let (decoder, rest) =
-        program.decoder(1, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
+    let (decoder, rest) = program.decoder(1).append(&encoded).unwrap();
     assert_eq!(rest, [0_u8; 0]);
-    let column = decoder.finish(&mut charge).unwrap();
+    let column = decoder.finish().unwrap();
     assert_eq!(
         column.as_struct().column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
         encoded
@@ -792,13 +773,12 @@ fn a_compact_reports_no_more_types_than_a_walk_nests() {
                             }
                         },
                     ),
-                    &mut Charge::default(),
                 )
                 .unwrap();
                 let mut input = &[0, 4][..];
                 let mut found = Vec::new();
                 let _ = scanner
-                    .scan_members::<(), _>(&mut input, 1, &mut Charge::default(), |_, _, values| {
+                    .scan_members::<(), _>(&mut input, 1, |_, _, values| {
                         found.extend(
                             values.iter().map(|member| (member.ty(), member.range().clone())),
                         );
@@ -903,14 +883,7 @@ fn a_list_item_cuts_its_opaque_field_where_it_lies() {
     let encoded = vec![(1_u32, Vec::<u8>::new(), 2_u32, 3_u8), (4, vec![5], 6, 7)].encode();
     for program in [list_declared.program(), list_declared.selected(&[&[0, 2]])] {
         let mut inputs = [&encoded[..], &encoded[..]];
-        let mut charge = Charge::default();
-        let column = program
-            .decoder(2, &mut charge)
-            .unwrap()
-            .extend(&mut inputs, &mut charge)
-            .unwrap()
-            .finish(&mut charge)
-            .unwrap();
+        let column = program.decoder(2).extend(&mut inputs).unwrap().finish().unwrap();
         assert!(inputs.iter().all(|rest| rest.is_empty()));
         let items = column.as_list::<i32>().values().as_struct().clone();
         let opaque = items.column(if items.num_columns() == 4 { 2 } else { 0 }).as_struct();
@@ -941,14 +914,7 @@ fn a_list_of_a_newtype_of_itself_compiles() {
     let list_declared = Declared::try_new(Arc::clone(&metadata), list).unwrap();
     let program = list_declared.program();
     let mut inputs = [&[0_u8][..]];
-    let mut charge = Charge::default();
-    let column = program
-        .decoder(1, &mut charge)
-        .unwrap()
-        .extend(&mut inputs, &mut charge)
-        .unwrap()
-        .finish(&mut charge)
-        .unwrap();
+    let column = program.decoder(1).extend(&mut inputs).unwrap().finish().unwrap();
     assert_eq!(inputs[0], [0_u8; 0]);
     assert_eq!(column.as_list::<i32>().value_length(0), 0);
 }
@@ -979,14 +945,7 @@ fn a_list_cuts_items_of_varying_layout_and_refuses_a_non_canonical_compact() {
     ];
     let encoded = items.encode();
     let mut inputs = [&encoded[..], &encoded[..]];
-    let mut charge = Charge::default();
-    let column = program
-        .decoder(2, &mut charge)
-        .unwrap()
-        .extend(&mut inputs, &mut charge)
-        .unwrap()
-        .finish(&mut charge)
-        .unwrap();
+    let column = program.decoder(2).extend(&mut inputs).unwrap().finish().unwrap();
     assert!(inputs.iter().all(|rest| rest.is_empty()));
     let values = column.as_list::<i32>();
     assert_eq!(values.value_length(0), 3);
@@ -1004,12 +963,7 @@ fn a_list_cuts_items_of_varying_layout_and_refuses_a_non_canonical_compact() {
     let expected = parity_scale_codec::Decode::decode(&mut &[0x05_u8, 0x00][..])
         .map(|Compact::<u32>(value)| value)
         .unwrap_err();
-    let mut charge = Charge::default();
-    let error = program
-        .decoder(1, &mut charge)
-        .unwrap()
-        .extend(&mut [&refused[..]], &mut charge)
-        .unwrap_err();
+    let error = program.decoder(1).extend(&mut [&refused[..]]).unwrap_err();
     assert!(matches!(decode::cause(&error), DecodeError::Decode(source) if *source == expected));
 }
 
@@ -1051,14 +1005,7 @@ fn a_list_cut_nested_as_deep_as_types_may_nest_decodes() {
     let deep = [vec![1, 0], vec![7; depth]].concat();
     let encoded = [vec![8], deep.clone(), vec![0, 7]].concat();
     let mut inputs = [&encoded[..]];
-    let mut charge = Charge::default();
-    let column = program
-        .decoder(1, &mut charge)
-        .unwrap()
-        .extend(&mut inputs, &mut charge)
-        .unwrap()
-        .finish(&mut charge)
-        .unwrap();
+    let column = program.decoder(1).extend(&mut inputs).unwrap().finish().unwrap();
     assert_eq!(inputs[0], [0_u8; 0]);
     let items = column.as_list::<i32>().values().clone();
     assert_eq!(members(&items, 0).2, deep);
@@ -1113,12 +1060,7 @@ fn a_list_cuts_variants_inside_variant_arms_and_refuses_an_unknown_inner_index()
     ];
     let encoded = items.encode();
     let decode = |inputs: &mut [&[u8]]| {
-        let mut charge = Charge::default();
-        program
-            .decoder(inputs.len(), &mut charge)
-            .unwrap()
-            .extend(inputs, &mut charge)
-            .map(|decoder| decoder.finish(&mut charge).unwrap())
+        program.decoder(inputs.len()).extend(inputs).map(|decoder| decoder.finish().unwrap())
     };
     let mut inputs = [&encoded[..], &encoded[..]];
     let column = decode(&mut inputs).unwrap();

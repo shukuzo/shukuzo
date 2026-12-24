@@ -9,23 +9,21 @@ use crate::support::schema::Declared;
 
 /// `program`'s rows of `inputs`, each consumed whole.
 pub fn rows(program: &Program, inputs: &[&[u8]]) -> Result<ArrayRef, DecodeError> {
-    let mut charge = Charge::default();
-    let mut decoder = program.decoder(0, &mut charge)?;
+    let mut decoder = program.decoder(0);
     for input in inputs {
-        let (next, rest) = decoder.append(input, &mut charge)?;
+        let (next, rest) = decoder.append(input)?;
         assert_eq!(rest, [0_u8; 0]);
         decoder = next;
     }
-    let column = decoder.finish(&mut charge)?;
+    let column = decoder.finish()?;
     Ok(column)
 }
 
 /// The first value of `input` at `declared`; `input` keeps the bytes after it.
 pub fn column(declared: &Declared, input: &mut &[u8]) -> Result<ArrayRef, DecodeError> {
     let program = declared.program();
-    let mut charge = Charge::default();
-    let (decoder, rest) = program.decoder(0, &mut charge)?.append(input, &mut charge)?;
-    let column = decoder.finish(&mut charge)?;
+    let (decoder, rest) = program.decoder(0).append(input)?;
+    let column = decoder.finish()?;
     *input = rest;
     Ok(column)
 }

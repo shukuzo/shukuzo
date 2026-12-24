@@ -11,7 +11,6 @@ use arrow::datatypes::Fields;
 use frame_decode::extrinsics::ExtrinsicType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v16};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::memory::Charge;
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
@@ -62,9 +61,7 @@ pub(crate) fn run() {
 
                 let encoded = || inputs.iter().copied().flatten();
                 let signers = || {
-                    encoded()
-                        .map(|input| body.signed_account(input, &mut Charge::default()).unwrap())
-                        .collect::<Vec<_>>()
+                    encoded().map(|input| body.signed_account(input).unwrap()).collect::<Vec<_>>()
                 };
                 let codec = || encoded().map(account).collect::<Vec<_>>();
                 assert_eq!(signers(), codec(), "{name}");
@@ -76,7 +73,7 @@ pub(crate) fn run() {
                     codec,
                 );
 
-                let preambles = || selected.decode(&inputs, &mut Charge::default()).unwrap();
+                let preambles = || selected.decode(&inputs).unwrap();
                 let library = || library(&inputs, native, &preamble);
                 assert_eq!(preambles().as_ref(), library().as_ref(), "{name}");
                 let decoded = format!("decode the preambles of {name}");

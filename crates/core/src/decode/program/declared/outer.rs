@@ -125,8 +125,9 @@ impl Encoded {
         } else {
             self.node
         };
-        let (column, charge) = run.charged_column(target, row)?;
-        let Values::Binary(values) = column else { unreachable!("encoded calls are binary") };
-        crate::decode::program::bytes::append(values, bytes, charge)
+        let Values::Binary(values) = run.column(target, row)? else {
+            unreachable!("encoded calls are binary")
+        };
+        crate::decode::program::bytes::append(values, bytes)
     }
 }

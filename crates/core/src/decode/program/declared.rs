@@ -913,22 +913,14 @@ impl Compiler<'_, '_> {
         let Some(node) = output else { return Ok(Part { pass, write: None, direct: false }) };
         let child = program::first_child(node.resolve(&self.nodes));
         let item = self.operation(&part);
-        let growth = admission::coefficient(self.data(child), decode::ARROW);
         let fixed = if part.direct {
             decode::fixed::fixed(&self.ops, &self.nodes, item, child)
         } else {
             None
         };
         let scratch = self.scratch();
-        let write = self.push(Op::List(Sequence {
-            node,
-            item,
-            length,
-            cut: part.pass,
-            growth,
-            scratch,
-            fixed,
-        }));
+        let write =
+            self.push(Op::List(Sequence { node, item, length, cut: part.pass, scratch, fixed }));
         Ok(Part { pass, write: Some(write), direct: false })
     }
 
