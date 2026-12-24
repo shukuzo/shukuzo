@@ -9,6 +9,7 @@ use arrow::datatypes::UInt32Type;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt as _;
+use parity_scale_codec::{DecodeAll as _, Encode as _};
 
 use crate::history::tests::{self, slice};
 use crate::session::Session;
@@ -168,6 +169,8 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
         options.set("datafusion.optimizer.enable_dynamic_filter_pushdown", pushdown).unwrap();
         session
     });
+    // A join's final sort can hide a backwards input; read its source directly too.
+    assert_extrinsic_source_order(&planning).await;
     for (heading, sql) in shukuzo_test_support::slice::examples() {
         let order: &[(&str, bool)] = match heading {
             "Account activity" | "Extrinsic outcomes" => &[("block", false), ("extrinsic", false)],
@@ -203,10 +206,6 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 let expected: Vec<_> = ordered.0.iter().rev().cloned().collect();
                 assert_eq!(reversed, expected);
             }
-            if heading == "Extrinsic outcomes" {
-                // A join's final sort can hide a backwards input; read its source directly too.
-                assert_extrinsic_source_order(session).await;
-            }
             answers.push(ordered);
         }
         let [(filtered, filtered_blocks), (unfiltered, unfiltered_blocks)] =
@@ -222,7 +221,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 .unwrap()
                 .split_once('.')
                 .unwrap();
-            let id = sql
+            let id: u16 = sql
                 .split_once("WHERE key_0 = ")
                 .unwrap()
                 .1
@@ -231,70 +230,12 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let name = datafusion::common::TableReference::partial(pallet, member);
             let number = head.header().number;
-            let mut charge = shukuzo_core::memory::Charge::default();
-            let declaration =
-                crate::storage::Declared::load(tests::statement(&planning).client, &name, number)
-                    .unwrap()
-                    .at(&name, number)
-                    .unwrap()
-                    .unwrap();
-            let shukuzo_core::merkle::Entry::Main(prefix) = &declaration.entry else { panic!() };
-            let view = built.store.read_view();
-            let storage = &declaration.wire;
-            let state = shukuzo_store::code::state(number).0;
-            let (_, key_outers) = view
-                .outers_at(state, &[&storage.root.keys[0]], &storage.definitions, &mut charge)
-                .unwrap();
-            let key_decl = shukuzo_core::schema::alignment::Declaration::bound(
-                "key_0",
-                &shukuzo_core::decode::program::declared::Binding {
-                    tree: &storage.root.keys[0],
-                    definitions: &storage.definitions,
-                    outer: key_outers.each_ref().map(Option::as_ref),
-                },
-                &mut charge,
-            )
-            .unwrap();
-            let key_domain =
-                shukuzo_core::schema::alignment::Domain::new_charged(&[key_decl], &mut charge)
-                    .unwrap();
-            let array = crate::relation::array(
-                &datafusion::common::ScalarValue::UInt32(Some(id)),
-                key_domain.field(),
-            )
-            .unwrap();
-            let encoded_key =
-                key_domain.literal(array.as_ref(), 0, None, &mut charge).unwrap().unwrap();
-            let mut suffix = Vec::new();
-            shukuzo_core::storage::append_reversible_key(
-                declaration.hashers()[0],
-                &encoded_key,
-                &mut suffix,
-            )
-            .unwrap();
-            let key = [prefix.bytes(), suffix.as_slice()].concat();
-            let (selection, _owner) = shukuzo_core::schema::alignment::Shape::bound_reserved(
-                "value",
-                &storage.root.value,
-                &mut charge,
-            )
-            .and_then(|shape| shape.finish(shukuzo_core::schema::alignment::FieldMode::Public))
-            .unwrap();
-            let (_, val_outers) = view
-                .outers_at(state, &[&storage.root.value], &storage.definitions, &mut charge)
-                .unwrap();
-            let val_program = shukuzo_core::decode::program::Program::declared(
-                &shukuzo_core::decode::program::declared::Binding {
-                    tree: &storage.root.value,
-                    definitions: &storage.definitions,
-                    outer: val_outers.each_ref().map(Option::as_ref),
-                },
-                &selection,
-                &mut charge,
-            )
-            .unwrap();
+            let key = [
+                &frame_decode::storage::encode_storage_key_prefix(pallet, member)[..],
+                &id.encode(),
+            ]
+            .concat();
             let slice = shukuzo_test_support::slice::slice();
             let mut expected = Vec::new();
             for (block, changes) in slice.blocks.iter().zip(&slice.changes) {
@@ -302,18 +243,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                     if changed == &key {
                         let mut row = serde_json::json!({"block": block.header.number});
                         if let Some(value) = value {
-                            let mut charge = shukuzo_core::memory::Charge::default();
-                            let (decoder, rest) = val_program
-                                .decoder(1, &mut charge)
-                                .unwrap()
-                                .append(value, &mut charge)
-                                .unwrap();
-                            assert_eq!(rest, b"", "{}", block.header.number);
-                            let decoded = decoder.finish(&mut charge).unwrap();
-                            let text =
-                                arrow::util::display::array_value_to_string(decoded.value(), 0)
-                                    .unwrap();
-                            row["subnet_tao"] = serde_json::from_str(&text).unwrap();
+                            row["subnet_tao"] = u64::decode_all(&mut &value[..]).unwrap().into();
                         }
                         expected.push(row);
                     }

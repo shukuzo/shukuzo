@@ -20,12 +20,12 @@ use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::boundary::{QueryPayload, Terminal};
 
-#[test]
-fn call_coverage_stays_at_the_captured_publication_during_import() {
-    let top = BTreeMap::from([(
-        well_known_keys::CODE.to_vec(),
-        runtime::metadata_code(1, 1, runtime::empty_metadata()),
-    )]);
+/// A store warped to block 2 of a chain declaring `code`, with that block's state and the bodies
+/// below it but not their states, and its headers.
+fn warped_store(
+    code: Vec<u8>,
+) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Vec<Header>) {
+    let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let root = LayoutV1::<BlakeTwo256>::trie_root(&top);
     let headers = history::headers(
         0,
@@ -36,17 +36,16 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
         ),
     );
     let (forks, proofs) = generated::finality(&[&headers[1], &headers[2]]);
-    let document =
-        serde_json::to_vec(&spec::document("call-backfill", top.clone(), &forks)).unwrap();
+    let document = serde_json::to_vec(&spec::document("call-gap", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain = shukuzo_store::chain::Request::try_new(
+    // Another store can drop while its compiler still has this same code queued.
+    let (chain, _) = shukuzo_store::chain::Request::try_new(
         &document,
-        &runtime::executor(),
+        &runtime::isolated_executor(),
         NonZeroU32::new(32),
         None,
     )
-    .unwrap()
-    .0;
+    .unwrap();
     let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
@@ -74,7 +73,13 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
         vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
     )
     .unwrap();
+    (directory, store, headers)
+}
 
+#[test]
+fn call_coverage_stays_at_the_captured_publication_during_import() {
+    let (_directory, store, headers) =
+        warped_store(runtime::metadata_code(1, 1, runtime::empty_metadata()));
     let view = store.read_view();
     let head = view.finalized(None).unwrap().unwrap();
     let at = view.head().unwrap();
@@ -84,7 +89,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let before =
         crate::tables::Statement::capture(crate::boundary::tests::connect(view, &head).unwrap());
     assert_eq!(before.client.open().revision, revision);
-    let next = history::child(&headers[2], root);
+    let next = history::child(&headers[2], headers[2].state_root);
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, headers[2].hash()).unwrap();
     operation.update_storage(Vec::new(), Vec::new()).unwrap();
@@ -129,57 +134,22 @@ fn timestamp_arguments_keep_null_rows_in_place() {
 
 #[tokio::test]
 async fn unread_post_state_api_reports_its_own_spec_and_interval() {
-    let first_meta = v15::RuntimeMetadataV15::new(
-        Vec::new(),
-        v15::ExtrinsicMetadata {
-            version: 4,
-            address_ty: scale_info::meta_type::<()>(),
-            call_ty: scale_info::meta_type::<()>(),
-            signature_ty: scale_info::meta_type::<()>(),
-            extra_ty: scale_info::meta_type::<()>(),
-            signed_extensions: Vec::new(),
-        },
-        scale_info::meta_type::<()>(),
-        Vec::new(),
-        v15::OuterEnums {
-            call_enum_ty: scale_info::meta_type::<()>(),
-            event_enum_ty: scale_info::meta_type::<()>(),
-            error_enum_ty: scale_info::meta_type::<()>(),
-        },
-        v15::CustomMetadata { map: BTreeMap::new() },
-    );
-    let mut second_meta = v15::RuntimeMetadataV15::new(
-        Vec::new(),
-        v15::ExtrinsicMetadata {
-            version: 4,
-            address_ty: scale_info::meta_type::<()>(),
-            call_ty: scale_info::meta_type::<()>(),
-            signature_ty: scale_info::meta_type::<()>(),
-            extra_ty: scale_info::meta_type::<()>(),
-            signed_extensions: Vec::new(),
-        },
-        scale_info::meta_type::<()>(),
-        vec![v15::RuntimeApiMetadata {
-            name: "Foo",
-            methods: vec![v15::RuntimeApiMethodMetadata {
-                name: "bar",
-                inputs: vec![v15::RuntimeApiMethodParamMetadata {
-                    name: "key",
-                    ty: scale_info::meta_type::<u32>(),
-                }],
-                output: scale_info::meta_type::<()>(),
-                docs: Vec::new(),
+    let first_meta =
+        crate::history::tests::bodies::metadata(scale_info::meta_type::<()>(), Vec::new());
+    let mut second_meta = first_meta.clone();
+    second_meta.apis.push(v15::RuntimeApiMetadata {
+        name: "Foo".into(),
+        methods: vec![v15::RuntimeApiMethodMetadata {
+            name: "bar".into(),
+            inputs: vec![v15::RuntimeApiMethodParamMetadata {
+                name: "key".into(),
+                ty: second_meta.ty,
             }],
+            output: u32::MAX.into(),
             docs: Vec::new(),
         }],
-        v15::OuterEnums {
-            call_enum_ty: scale_info::meta_type::<()>(),
-            event_enum_ty: scale_info::meta_type::<()>(),
-            error_enum_ty: scale_info::meta_type::<()>(),
-        },
-        v15::CustomMetadata { map: BTreeMap::new() },
-    );
-    second_meta.apis[0].methods[0].output = u32::MAX.into();
+        docs: Vec::new(),
+    });
     let code_v1 = runtime::metadata_code(1, 1, first_meta.into());
     let code_v2 = runtime::metadata_code(2, 1, second_meta.into());
     let (_directory, store, _, _) = crate::history::tests::imported(
@@ -557,55 +527,7 @@ async fn a_call_series_starts_at_the_first_held_state() {
         scale_info::meta_type::<u32>(),
         (Vec::new(), 7_u32.encode()),
     );
-    let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
-    let root = BlakeTwo256::trie_root(top.clone().into_iter().collect(), StateVersion::V1);
-    let headers = history::headers(
-        0,
-        sp_core::H256::zero(),
-        core::iter::repeat_n(
-            (root, BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1)),
-            3,
-        ),
-    );
-    let (forks, proofs) = generated::finality(&[&headers[1], &headers[2]]);
-    let document = serde_json::to_vec(&spec::document("call-gap", top.clone(), &forks)).unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    // Another store can drop while its compiler still has this same code queued.
-    let (chain, _) = shukuzo_store::chain::Request::try_new(
-        &document,
-        &runtime::isolated_executor(),
-        NonZeroU32::new(32),
-        None,
-    )
-    .unwrap();
-    let store = shukuzo_store::testing::open(
-        directory.path(),
-        chain,
-        None,
-        shukuzo_store::sync::testing::observed,
-    );
-    let fragments: Vec<_> = headers[1..]
-        .iter()
-        .zip(proofs)
-        .map(|(header, justification)| shukuzo_store::finality::WarpSyncFragment {
-            header: header.clone(),
-            justification,
-        })
-        .collect();
-    store.warp(&fragments).unwrap();
-    let target = &headers[2];
-    let storage = Storage { top, children_default: Default::default() };
-    let mut operation = store.begin_operation().unwrap();
-    let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
-    operation
-        .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
-    let _ = shukuzo_store::testing::record_ancestry(
-        &store,
-        vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
-    )
-    .unwrap();
+    let (_directory, store, headers) = warped_store(code);
     let head_before = store.head();
     let revision_before = store.revision();
     let point = "SELECT Example.read(block => 0)";
@@ -614,7 +536,7 @@ async fn a_call_series_starts_at_the_first_held_state() {
 
     assert!(!store.have_state_at(headers[0].hash(), 0));
     assert!(!store.have_state_at(headers[1].hash(), 1));
-    assert!(store.have_state_at(target.hash(), 2));
+    assert!(store.have_state_at(headers[2].hash(), 2));
 
     assert_eq!(store.head(), head_before);
     assert_eq!(store.revision(), revision_before);
@@ -653,7 +575,8 @@ async fn a_call_series_starts_at_the_first_held_state() {
     .unwrap();
     assert_eq!(rows.schema().field(1).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(rows.num_rows(), 0);
-    let third = history::child(target, root);
+    let target = &headers[2];
+    let third = history::child(target, target.state_root);
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, target.hash()).unwrap();
     operation.update_storage(Vec::new(), Vec::new()).unwrap();

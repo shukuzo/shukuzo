@@ -903,15 +903,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     let states = states(7);
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 4093);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
     let context = tests::context(&session);
     register(&context, &session, "blocks", 4093..=4099);
@@ -972,15 +964,7 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
         .collect::<Vec<_>>();
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     for batch_size in [1, 2] {
         let mut session = tests::session(&store, 64 << 20).await;
         let config = session.state().config().clone().with_batch_size(batch_size);
@@ -1132,15 +1116,7 @@ async fn temporal_timestamp_comes_from_the_executing_declaration() {
     assert!(states[0].insert(Vec::from(well_known_keys::CODE), old).is_some());
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows =
         tests::rows(&mut session, "SELECT block, timestamp FROM blocks ORDER BY block").await;
@@ -1238,15 +1214,7 @@ async fn a_date_is_its_first_instant_in_utc() {
     });
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let head = Head::new(Arc::clone(&store));
     for (time, expected) in [
         ("'1970-01-01T23:59:59.999Z'", DAY - 1),

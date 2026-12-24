@@ -137,11 +137,6 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
         scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
         Vec::new(),
     );
-    let expected_identities = [first.clone(), second.clone()].map(|metadata| {
-        let metadata: frame_metadata::RuntimeMetadataPrefixed = metadata.into();
-        sp_core::hashing::blake2_256(&metadata.encode())
-    });
-    assert_ne!(expected_identities[0], expected_identities[1]);
     let state = |spec, metadata: frame_metadata::v15::RuntimeMetadataV15| {
         BTreeMap::from([(
             well_known_keys::CODE.to_vec(),
@@ -174,11 +169,7 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
         rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values().as_ref(),
         &[4094, 4095]
     );
-    assert_eq!(
-        (0..2).map(|row| rows.column(1).is_valid(row)).collect::<Vec<_>>(),
-        [true, true],
-        "each row's variant decodes under its own metadata"
-    );
+    assert_eq!(rows.column(1).null_count(), 0, "each row's variant decodes under its own metadata");
     let stored = rows.column(1).as_struct();
     assert_eq!(stored.num_columns(), 1);
     assert_eq!(stored.fields()[0].name(), "_0");

@@ -393,25 +393,25 @@ async fn outer_names_follow_the_declared_tags() {
     }
 }
 
-#[tokio::test]
-async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
+/// A runtime whose map `Ledger.Invalid` is keyed by the type `key`, or by a declared one.
+fn invalid_entry(spec: u32, key: Option<u32>) -> Vec<u8> {
     let mut native = metadata::<Event>(None, true);
     let storage = native.pallets[0].storage.as_mut().unwrap();
     let mut invalid = storage.entries[0].clone();
     invalid.name = "Invalid".into();
     invalid.ty = v15::StorageEntryType::Map {
         hashers: vec![v15::StorageHasher::Identity],
-        key: native.ty,
+        key: key.map_or(native.ty, Into::into),
         value: native.ty,
     };
     storage.entries.push(invalid);
-    let first = shukuzo_test_support::runtime::metadata_code(7, 1, native.clone().into());
-    let entry = &mut native.pallets[0].storage.as_mut().unwrap().entries[1];
-    let v15::StorageEntryType::Map { key, hashers: _, value: _ } = &mut entry.ty else {
-        unreachable!()
-    };
-    *key = u32::MAX.into();
-    let last = shukuzo_test_support::runtime::metadata_code(8, 1, native.into());
+    shukuzo_test_support::runtime::metadata_code(spec, 1, native.into())
+}
+
+#[tokio::test]
+async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
+    let first = invalid_entry(7, None);
+    let last = invalid_entry(8, Some(u32::MAX));
     let states = [first, last.clone(), last]
         .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, _, _) =
@@ -528,23 +528,8 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
 
 #[tokio::test]
 async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
-    let mut native = metadata::<Event>(None, true);
-    let storage = native.pallets[0].storage.as_mut().unwrap();
-    let mut invalid = storage.entries[0].clone();
-    invalid.name = "Invalid".into();
-    invalid.ty = v15::StorageEntryType::Map {
-        hashers: vec![v15::StorageHasher::Identity],
-        key: (u32::MAX - 1).into(),
-        value: native.ty,
-    };
-    storage.entries.push(invalid);
-    let first = shukuzo_test_support::runtime::metadata_code(7, 1, native.clone().into());
-    let entry = &mut native.pallets[0].storage.as_mut().unwrap().entries[1];
-    let v15::StorageEntryType::Map { key, hashers: _, value: _ } = &mut entry.ty else {
-        unreachable!()
-    };
-    *key = u32::MAX.into();
-    let last = shukuzo_test_support::runtime::metadata_code(8, 1, native.into());
+    let first = invalid_entry(7, Some(u32::MAX - 1));
+    let last = invalid_entry(8, Some(u32::MAX));
     let states = [first, last.clone(), last]
         .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, _, _) =
@@ -643,21 +628,8 @@ async fn point_schema_charges_only_the_history_through_its_block() {
 
 #[tokio::test]
 async fn an_equal_failure_names_the_runtime_of_the_requested_block() {
-    let mut native = metadata::<Event>(None, true);
-    let storage = native.pallets[0].storage.as_mut().unwrap();
-    let mut invalid = storage.entries[0].clone();
-    invalid.name = "Invalid".into();
-    invalid.ty = v15::StorageEntryType::Map {
-        hashers: vec![v15::StorageHasher::Identity],
-        key: u32::MAX.into(),
-        value: native.ty,
-    };
-    storage.entries.push(invalid);
     let states = [7, 8, 8].map(|spec| {
-        BTreeMap::from([(
-            well_known_keys::CODE.to_vec(),
-            shukuzo_test_support::runtime::metadata_code(spec, 1, native.clone().into()),
-        )])
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), invalid_entry(spec, Some(u32::MAX)))])
     });
     let (_directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
@@ -675,17 +647,7 @@ async fn an_equal_failure_names_the_runtime_of_the_requested_block() {
 
 #[tokio::test]
 async fn one_invalid_entry_does_not_hide_other_declarations() {
-    let mut declared = metadata::<Event>(None, true);
-    let storage = declared.pallets[0].storage.as_mut().unwrap();
-    let mut invalid = storage.entries[0].clone();
-    invalid.name = String::from("Invalid");
-    invalid.ty = v15::StorageEntryType::Map {
-        hashers: vec![v15::StorageHasher::Identity],
-        key: u32::MAX.into(),
-        value: declared.ty,
-    };
-    storage.entries.push(invalid);
-    let runtime = shukuzo_test_support::runtime::metadata_code(1, 1, declared.into());
+    let runtime = invalid_entry(1, Some(u32::MAX));
     let (_directory, mut session) = open(runtime, Some(records(vec![passed(0)])), 1).await;
     let rows =
         tests::rows(&mut session, r#"SELECT block FROM "Ledger"."Journal" WHERE block = 4094"#)
@@ -1984,104 +1946,47 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
     }
 }
 
-async fn module_error_query_error(session: Session) -> String {
-    tokio::task::spawn_blocking(move || {
-        match session.execute(
-            "SELECT value['dispatch_error']['Module']
-               FROM events.System.ExtrinsicFailed WHERE block = 4094",
-            Vec::new(),
-        ) {
-            Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
-            Err(error) => shukuzo_core::error::report(&error),
-        }
-    })
-    .await
-    .unwrap()
+/// How the module error `error` of block 4094 refuses under a runtime declaring `metadata`.
+async fn module_error_refusal(metadata: v15::RuntimeMetadataV15, error: [u8; 4]) -> String {
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, metadata.into());
+    let quiet = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let mut failed = quiet.clone();
+    let _ = failed.insert(
+        frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec(),
+        records(vec![sdk_failed(0, 7, error)]),
+    );
+    let (_directory, store, _, _) = tests::imported(
+        vec![quiet.clone(), failed, quiet],
+        [Vec::new(), vec![body()], Vec::new()],
+        Some(42),
+        &[],
+        false,
+    );
+    let session = tests::session(&store, 64 << 20).await;
+    let error = tests::first_error(
+        &session,
+        "SELECT value['dispatch_error']['Module']
+           FROM events.System.ExtrinsicFailed WHERE block = 4094",
+    )
+    .await;
+    crate::error::wording(&error).to_string()
 }
 
 #[tokio::test]
 async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_block() {
-    let journal = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
-
-    // 1. Unknown pair [7, 99] at block 4094.
-    let v1 = shukuzo_test_support::runtime::metadata_code(
-        1,
-        1,
-        sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>()).into(),
-    );
-    let s0 = BTreeMap::from([(well_known_keys::CODE.to_vec(), v1.clone())]);
-    let s1 = BTreeMap::from([
-        (well_known_keys::CODE.to_vec(), v1.clone()),
-        (journal.clone(), records(vec![sdk_failed(0, 7, [99, 0, 0, 0])])),
-    ]);
-    let (_d1, store1, _, _) = tests::imported(
-        vec![s0.clone(), s1, s0.clone()],
-        [Vec::new(), vec![body()], Vec::new()],
-        Some(42),
-        &[],
-        false,
-    );
-    let session1 = tests::session(&store1, 64 << 20).await;
-    let err1 = module_error_query_error(session1).await;
-    assert!(err1.contains("4094") && err1.contains("7") && err1.contains("99"), "{err1}");
-
-    // 2. Non-zero trailing padding on unit arm [7, 9, 1, 0, 0] at block 4094.
-    let s_pad = BTreeMap::from([
-        (well_known_keys::CODE.to_vec(), v1.clone()),
-        (journal.clone(), records(vec![sdk_failed(0, 7, [9, 1, 0, 0])])),
-    ]);
-    let (_d2, store2, _, _) = tests::imported(
-        vec![s0.clone(), s_pad, s0],
-        [Vec::new(), vec![body()], Vec::new()],
-        Some(42),
-        &[],
-        false,
-    );
-    let session2 = tests::session(&store2, 64 << 20).await;
-    let err2 = module_error_query_error(session2).await;
-    assert!(err2.contains("4094") && err2.contains("padding"), "{err2}");
-
-    // 3. Ambiguous pair [7, 9] declared twice at block 4094.
-    let ambig = shukuzo_test_support::runtime::metadata_code(
-        1,
-        1,
-        sdk_error_metadata(scale_info::meta_type::<AmbiguousLedgerError>()).into(),
-    );
-    let sa0 = BTreeMap::from([(well_known_keys::CODE.to_vec(), ambig.clone())]);
-    let sa1 = BTreeMap::from([
-        (well_known_keys::CODE.to_vec(), ambig),
-        (journal.clone(), records(vec![sdk_failed(0, 7, [9, 0, 0, 0])])),
-    ]);
-    let (_d3, store3, _, _) = tests::imported(
-        vec![sa0.clone(), sa1, sa0],
-        [Vec::new(), vec![body()], Vec::new()],
-        Some(42),
-        &[],
-        false,
-    );
-    let session3 = tests::session(&store3, 64 << 20).await;
-    let err3 = module_error_query_error(session3).await;
-    assert!(err3.contains("4094") && err3.contains("duplicate variant name or index 9"), "{err3}");
-
-    // 4. Unread error declaration (missing registry id 9999) at block 4094.
-    let mut bad_meta = sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>());
-    bad_meta.pallets[0].error = Some(v15::PalletErrorMetadata { ty: 9999.into() });
-    let unread = shukuzo_test_support::runtime::metadata_code(1, 1, bad_meta.into());
-    let su0 = BTreeMap::from([(well_known_keys::CODE.to_vec(), unread.clone())]);
-    let su1 = BTreeMap::from([
-        (well_known_keys::CODE.to_vec(), unread),
-        (journal, records(vec![sdk_failed(0, 7, [9, 0, 0, 0])])),
-    ]);
-    let (_d4, store4, _, _) = tests::imported(
-        vec![su0.clone(), su1, su0],
-        [Vec::new(), vec![body()], Vec::new()],
-        Some(42),
-        &[],
-        false,
-    );
-    let session4 = tests::session(&store4, 64 << 20).await;
-    let err4 = module_error_query_error(session4).await;
-    assert!(err4.contains("4094") && err4.contains("9999"), "{err4}");
+    let declared = || sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>());
+    let mut unread = declared();
+    unread.pallets[0].error = Some(v15::PalletErrorMetadata { ty: 9999.into() });
+    let ambiguous = sdk_error_metadata(scale_info::meta_type::<AmbiguousLedgerError>());
+    for (metadata, error, cause) in [
+        (declared(), [99, 0, 0, 0], "(7, 99)"),
+        (declared(), [9, 1, 0, 0], "padding"),
+        (ambiguous, [9, 0, 0, 0], "duplicate variant name or index 9"),
+        (unread, [9, 0, 0, 0], "9999"),
+    ] {
+        let refusal = module_error_refusal(metadata, error).await;
+        assert!(refusal.contains("4094") && refusal.contains(cause), "{cause}: {refusal}");
+    }
 }
 
 #[tokio::test]

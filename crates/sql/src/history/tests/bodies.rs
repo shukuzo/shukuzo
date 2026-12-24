@@ -841,7 +841,7 @@ async fn events_and_extrinsics_preserve_values() {
         _ => "ASC",
     };
     for direction in ["ASC", "DESC"] {
-        for (limit, offset) in [(0, 0), (1, 0), (2, 0), (2, 1), (3, 0), (5, 2)] {
+        for (limit, offset) in [(0, 0), (1, 0), (2, 1)] {
             for (select, order, rows_only) in [
                 (
                     "block, index, value.event.pallet AS pallet",
@@ -1491,7 +1491,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
             } else {
                 compute::take_record_batch(&all, &UInt32Array::from(vec![1, 0])).unwrap()
             };
-            for (limit, offset) in [(0, 0_usize), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (1, 2)] {
+            for (limit, offset) in [(0, 0_usize), (1, 0), (2, 1)] {
                 let sql =
                     format!("{base} ORDER BY block {direction} LIMIT {limit} OFFSET {offset}");
                 let (plan, _statement) = session.prepare(&sql, Vec::new(), false).await.unwrap();

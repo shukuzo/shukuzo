@@ -258,6 +258,15 @@ fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + '
     default: Option<Vec<u8>>,
     index: u8,
 ) -> Vec<u8> {
+    let metadata = records_metadata::<R, E, T>(event_entry, default, index);
+    shukuzo_test_support::runtime::metadata_code(version, 1, metadata.into())
+}
+
+fn records_metadata<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + 'static>(
+    event_entry: &'static str,
+    default: Option<Vec<u8>>,
+    index: u8,
+) -> v15::RuntimeMetadataV15 {
     let modifier = match default {
         Some(_) => v15::StorageEntryModifier::Default,
         None => v15::StorageEntryModifier::Optional,
@@ -282,38 +291,33 @@ fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + '
             docs: Vec::new(),
         });
     }
-    shukuzo_test_support::runtime::metadata_code(
-        version,
-        1,
-        v15::RuntimeMetadataV15::new(
-            vec![v15::PalletMetadata {
-                name: "Balances",
-                storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
-                calls: None,
-                event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<T>() }),
-                constants: Vec::new(),
-                error: None,
-                index,
-                docs: Vec::new(),
-            }],
-            v15::ExtrinsicMetadata {
-                version: 4,
-                address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
-                call_ty: scale_info::meta_type::<Call>(),
-                signature_ty: scale_info::meta_type::<[u8; 64]>(),
-                extra_ty: scale_info::meta_type::<()>(),
-                signed_extensions: Vec::new(),
-            },
-            scale_info::meta_type::<()>(),
-            Vec::new(),
-            v15::OuterEnums {
-                call_enum_ty: scale_info::meta_type::<Call>(),
-                event_enum_ty: scale_info::meta_type::<E>(),
-                error_enum_ty: scale_info::meta_type::<()>(),
-            },
-            v15::CustomMetadata { map: BTreeMap::new() },
-        )
-        .into(),
+    v15::RuntimeMetadataV15::new(
+        vec![v15::PalletMetadata {
+            name: "Balances",
+            storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
+            calls: None,
+            event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<T>() }),
+            constants: Vec::new(),
+            error: None,
+            index,
+            docs: Vec::new(),
+        }],
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<E>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
     )
 }
 
@@ -2338,53 +2342,10 @@ async fn account_events_refuses_ineligible_middle_runtime_across_single_index_fi
     let event_source =
         frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let ok_code = events_code();
-    let mut entries = vec![v15::StorageEntryMetadata {
-        name: "Events",
-        modifier: v15::StorageEntryModifier::Default,
-        ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<AccountRecord>>()),
-        default: Vec::<AccountRecord>::new().encode(),
-        docs: Vec::new(),
-    }];
-    for name in ["First", "Second"] {
-        entries.push(v15::StorageEntryMetadata {
-            name,
-            modifier: v15::StorageEntryModifier::Optional,
-            ty: v15::StorageEntryType::Map {
-                hashers: vec![v15::StorageHasher::Identity],
-                key: scale_info::meta_type::<AccountId32>(),
-                value: scale_info::meta_type::<u32>(),
-            },
-            default: Vec::new(),
-            docs: Vec::new(),
-        });
-    }
-    let mut bad_metadata = v15::RuntimeMetadataV15::new(
-        vec![v15::PalletMetadata {
-            name: "Balances",
-            storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
-            calls: None,
-            event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Transfers>() }),
-            constants: Vec::new(),
-            error: None,
-            index: 9,
-            docs: Vec::new(),
-        }],
-        v15::ExtrinsicMetadata {
-            version: 4,
-            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
-            call_ty: scale_info::meta_type::<Call>(),
-            signature_ty: scale_info::meta_type::<[u8; 64]>(),
-            extra_ty: scale_info::meta_type::<()>(),
-            signed_extensions: Vec::new(),
-        },
-        scale_info::meta_type::<()>(),
-        Vec::new(),
-        v15::OuterEnums {
-            call_enum_ty: scale_info::meta_type::<Call>(),
-            event_enum_ty: scale_info::meta_type::<RuntimeEvent>(),
-            error_enum_ty: scale_info::meta_type::<()>(),
-        },
-        v15::CustomMetadata { map: BTreeMap::new() },
+    let mut bad_metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
+        "Events",
+        Some(Vec::<AccountRecord>::new().encode()),
+        9,
     );
     let mut duplicate = bad_metadata
         .types

@@ -204,20 +204,20 @@ async fn absent_method_names_the_requested_block_and_every_declaration() {
     );
 }
 
-fn listing(size: usize) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
+fn listing() -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
     let mut metadata = bodies::metadata(scale_info::meta_type::<u32>(), Vec::new());
-    let method = |name: &str, docs| v15::RuntimeApiMethodMetadata {
+    let method = |name: &str| v15::RuntimeApiMethodMetadata {
         name: name.to_owned(),
         inputs: vec![v15::RuntimeApiMethodParamMetadata {
             name: "key".into(),
             ty: metadata.extrinsic.address_ty,
         }],
         output: metadata.outer_enums.event_enum_ty,
-        docs,
+        docs: Vec::new(),
     };
     metadata.apis.push(v15::RuntimeApiMetadata {
         name: "Api".into(),
-        methods: vec![method("one", Vec::new()), method("two", vec!["x".repeat(size)])],
+        methods: vec![method("one"), method("two")],
         docs: Vec::new(),
     });
     let code = runtime::metadata_code(1, 1, metadata.into());
@@ -229,7 +229,7 @@ fn listing(size: usize) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_
 
 #[tokio::test]
 async fn typed_planning_reads_only_the_method() {
-    let (_directory, store) = listing(0);
+    let (_directory, store) = listing();
     let reads = crate::probe::tests::Watch::outers(&store);
     let head = crate::session::tests::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
@@ -247,7 +247,7 @@ async fn typed_planning_reads_only_the_method() {
 
 #[tokio::test]
 async fn routines_resolve_matching_names() {
-    let (_directory, store) = listing(0);
+    let (_directory, store) = listing();
     let head = crate::session::tests::Head::new(Arc::clone(&store));
     for (table, column, expected) in
         [("routines", "routine_name", 1), ("parameters", "specific_name", 2)]

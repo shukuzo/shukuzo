@@ -424,7 +424,7 @@ async fn history_preserves_authenticated_absence() {
             Arc::new(datafusion::catalog::view::ViewTable::new(rows, None)),
         )
         .unwrap();
-    let rows = tests::collected(&context, "SELECT key_0, value FROM deletions").await;
+    let rows = tests::runtimes::collect(&context, "SELECT key_0, value FROM deletions").await;
     let mut keys = tests::opaque(rows.column(0));
     keys.sort();
     assert_eq!(keys, [1, 2].map(|leaf| Tree::Next(Box::new(Tree::Leaf(leaf))).encode()));

@@ -61,15 +61,7 @@ pub(crate) fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc
     }
     let (directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let _ = tests::close(&store);
     (directory, store)
 }
@@ -367,15 +359,7 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
     let (directory, mut store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     let chain = Arc::clone(store.chain());
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let _ = tests::close(&store);
     let entry = Entry::Main(
         Entry::of(&frame_decode::storage::encode_storage_key_prefix("Physical", "Map"))
@@ -493,15 +477,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
         let states = vec![state; 3];
         let (directory, store, headers, mut authority, _) =
             runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-        for point in 1..states.len() {
-            runtimes::append(
-                &store,
-                &mut authority,
-                &headers[point],
-                &states[point - 1],
-                &states[point],
-            );
-        }
+        runtimes::append_remaining(&store, &mut authority, &headers, &states);
         let _ = tests::close(&store);
         let bound = (!padding.is_empty()).then(|| {
             file_bytes(directory.path(), &store, Entry::Main(Entry::of(&prefix).into_owned()))
@@ -625,15 +601,7 @@ async fn changes_key_lookup_decodes_only_located_pages() {
     let states = [initial.clone(), initial, changed];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
     let table = "(SELECT * FROM changes.Measure.Map WHERE block BETWEEN 0 AND 2)";
@@ -727,15 +695,7 @@ async fn an_account_key_narrows_under_every_spelling() {
     let states = [initial.clone(), initial, changed];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
     let owner = AccountId32::new(account(42));
@@ -956,7 +916,7 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
 }
 
 /// Every row of `batch` as the text of its cells, a null as the empty text.
-fn cells(batch: &RecordBatch) -> Vec<Vec<String>> {
+pub(crate) fn cells(batch: &RecordBatch) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     for row in 0..batch.num_rows() {
         let cells: Result<Vec<_>, _> = batch
@@ -1010,15 +970,7 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
     let states = [initial, changed, removed];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
     let map = r#""Measure"."Map""#;
@@ -1113,12 +1065,6 @@ async fn cross_join_retains_typed_list_fields() {
     assert_eq!(batch.column(0), batch.column(1));
 }
 
-#[derive(TypeInfo)]
-#[expect(dead_code, reason = "only the declared record shape is read")]
-struct AccountOwner {
-    account: AccountId32,
-}
-
 #[tokio::test]
 async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
     let declaration = shukuzo_test_support::runtime::storage_metadata(
@@ -1128,7 +1074,7 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
             key: scale_info::meta_type::<AccountId32>(),
-            value: scale_info::meta_type::<AccountOwner>(),
+            value: scale_info::meta_type::<Owner>(),
         },
     );
     let account = AccountId32::new([0x4A; 32]);

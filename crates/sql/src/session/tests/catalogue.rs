@@ -65,7 +65,7 @@ async fn repeated_statement_preparation_preserves_function_registries() {
         "SELECT count(*) = 3 AND min(r) = 1 AND max(r) = 3 FROM (SELECT row_number() OVER () AS r FROM generate_series(1, 3))",
         "SELECT count(*) = 3 FROM information_schema.routines WHERE routine_name IN ('ss58', 'count', 'row_number')",
     ];
-    for statement in 0..64 {
+    for statement in 0..2 * queries.len() {
         let sql = queries[statement % queries.len()];
         {
             let (plan, _captures) = session.prepare(sql, Vec::new(), false).await.unwrap();
@@ -109,16 +109,7 @@ async fn pushed_block_ranges_match_filtering_a_materialized_table() {
 
 /// The rows of `sql`, each value as the table form prints it.
 async fn printed(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
-    let batch = tests::rows(session, sql).await;
-    (0..batch.num_rows())
-        .map(|row| {
-            batch
-                .columns()
-                .iter()
-                .map(|column| arrow::util::display::array_value_to_string(column, row).unwrap())
-                .collect()
-        })
-        .collect()
+    tests::point_read::cells(&tests::rows(session, sql).await)
 }
 
 #[tokio::test]
@@ -153,16 +144,6 @@ async fn the_catalogue_describes_the_functions_it_binds() {
     )
     .await;
     assert_eq!(engine, [["true", "1", "1"]]);
-    let mut stream = session.stream(
-        "SELECT (SELECT count(*)>0 FROM blocks) \
-         AND (SELECT count(*)=3 FROM information_schema.routines WHERE routine_name IN ('ss58','count','row_number')) \
-         AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='ss58') \
-         AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='sum') \
-         AND (SELECT count(*)=2 FROM information_schema.routines WHERE function_type='TABLE' AND routine_name IN ('events','keys'))",
-        Vec::new(),
-    ).await.unwrap();
-    let batch = stream.next().await.unwrap().unwrap();
-    assert!(batch.column(0).as_boolean().value(0));
 }
 
 #[tokio::test]

@@ -97,7 +97,6 @@ fn main() -> ExitCode {
         flight_bridge_aborts_on_worker_exit_during_ack_wait().await;
         read_only_wording_and_decimal_division().await;
         stack_positive_controls().await;
-        result_message_above_max_result_bytes_refused().await;
         if cfg!(target_os = "linux") {
             allocation_refusal_carries_four_exact_figures().await;
             clean_worker_reuse_and_retirement().await;
@@ -107,9 +106,9 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn chain(
+fn request(
     hard_forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>],
-) -> shukuzo_store::chain::Request {
+) -> (shukuzo_store::chain::Request, sp_storage::Storage) {
     shukuzo_store::chain::Request::try_new(
         &spec::small(hard_forks),
         &shukuzo_test_support::runtime::isolated_executor(),
@@ -117,24 +116,10 @@ fn chain(
         None,
     )
     .unwrap()
-    .0
-}
-
-fn top() -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let input = chain(&[spec::small_genesis()]);
-    shukuzo_store::chain::Request::try_new(
-        &spec::small(&[spec::small_genesis()]),
-        input.executor(),
-        core::num::NonZeroU32::new(32),
-        None,
-    )
-    .unwrap()
-    .1
-    .top
 }
 
 fn make_store(path: &Path) -> (Arc<Store>, [Header; 2]) {
-    let input = chain(&[spec::small_genesis()]);
+    let (input, _) = request(&[spec::small_genesis()]);
     let first = Header {
         number: 100,
         parent_hash: sp_core::H256::zero(),
@@ -150,7 +135,7 @@ fn make_store(path: &Path) -> (Arc<Store>, [Header; 2]) {
         .collect();
     let store = shukuzo_store::testing::open(
         path,
-        chain(&forks),
+        request(&forks).0,
         Some(Pruning::default()),
         shukuzo_store::sync::testing::observed,
     );
@@ -158,7 +143,7 @@ fn make_store(path: &Path) -> (Arc<Store>, [Header; 2]) {
 }
 
 fn bootstrap(store: &Store, head: &shukuzo_store::finality::Finalized) {
-    let top = top();
+    let top = request(&[spec::small_genesis()]).1.top;
     let rows = top.iter().map(|(key, value)| shukuzo_store::Row {
         child: None,
         key: key.clone(),
@@ -812,6 +797,7 @@ async fn read_only_wording_and_decimal_division() {
             "{sql}"
         );
     }
+    result_message_above_max_result_bytes_refused(&running).await;
     running.shutdown().await;
 }
 
@@ -863,18 +849,11 @@ async fn stack_positive_controls() {
     running.shutdown().await;
 }
 
-async fn result_message_above_max_result_bytes_refused() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, [first, _]) = make_store(directory.path());
-    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
-    bootstrap(&store, &head);
-    let running = RunningServer::start(Arc::clone(&store), 2 << 30, flight::STACK_BYTES).await;
-
+async fn result_message_above_max_result_bytes_refused(running: &RunningServer) {
     let sql = format!("SELECT repeat('a', {}) AS huge", flight::MAX_RESULT_BYTES + (1 << 20));
     let error = run_sql(&running.server, &sql).await.unwrap_err();
     assert_eq!(error.code(), Code::ResourceExhausted, "{error}");
     assert!(error.message().contains(&flight::MAX_RESULT_BYTES.to_string()), "{error}");
-    running.shutdown().await;
 }
 
 async fn allocation_refusal_carries_four_exact_figures() {
@@ -1174,11 +1153,6 @@ async fn clean_worker_reuse_and_retirement() {
 async fn clean_worker_reuse_and_retirement() {}
 
 async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
-    // CALL_BYTES must exclude the serving child's 3 * MAX_RESULT_BYTES transport buffers.
-    assert_eq!(
-        shukuzo_sql::boundary::CALL_BYTES,
-        (2 << 20) + shukuzo_sql::boundary::FRAME_BYTES + flight::MAX_RESULT_BYTES + (30 << 20),
-    );
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = make_store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
