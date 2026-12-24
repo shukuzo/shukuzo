@@ -327,76 +327,53 @@ impl Clock {
         Ok(lower)
     }
 
-    /// Appends the time of each block in input order, sharing a read across adjacent rows.
-    /// Genesis is the only block without a time.
-    pub fn gather<F: FnMut(Option<i64>)>(
+    /// Appends the time of each block of `runs`, which reach from their first block to their last
+    /// either way. Genesis has no time.
+    pub fn gather<F: FnMut(i64)>(
         &self,
-        blocks: &[u32],
+        runs: &[(u32, u32)],
         mut append: F,
     ) -> Result<(), StoreError> {
-        let (full, rest) = blocks.as_chunks::<BATCH>();
-        for page in full {
-            self.gather_page(page, &mut append)?;
-        }
-        if !rest.is_empty() {
-            self.gather_page(rest, &mut append)?;
+        let width = u32::try_from(BATCH).expect("1024 slots fit u32");
+        for &(first, last) in runs {
+            self.require(&(first.min(last)..=first.max(last)))?;
+            let mut next = first;
+            // Bound: each page ends nearer to the last block, which ends the loop.
+            loop {
+                let end =
+                    last.clamp(next.saturating_sub(width - 1), next.saturating_add(width - 1));
+                self.gather_page(next, end, &mut append)?;
+                if end == last {
+                    break;
+                }
+                next = if first <= last { end + 1 } else { end - 1 };
+            }
         }
         Ok(())
     }
 
-    fn gather_page<F: FnMut(Option<i64>)>(
+    fn gather_page<F: FnMut(i64)>(
         &self,
-        mut blocks: &[u32],
+        first: u32,
+        last: u32,
         append: &mut F,
     ) -> Result<(), StoreError> {
         crate::import::check(&self.charge)?;
+        let low = first.min(last);
+        let count = usize::try_from(first.abs_diff(last)).expect("at most 1024 slots") + 1;
         let mut page = [0; BATCH * BYTES];
-        let capacity = u32::try_from(BATCH).expect("1024 slots fit u32");
-        // Bound: each batch consumes at least one input block.
-        while let Some((&first, tail)) = blocks.split_first() {
-            if first == 0 {
-                append(None);
-                blocks = tail;
-                continue;
+        let bytes = page.get_mut(..count * BYTES).expect("the blocks fit one page");
+        self.read(low, bytes)?;
+        let (slots, _) = bytes.as_chunks::<BYTES>();
+        let mut run = self.run(first)?;
+        for at in 0..count {
+            let index = if first <= last { at } else { count - 1 - at };
+            let block = low + u32::try_from(index).expect("at most 1024 slots");
+            if !run.blocks.contains(&block) {
+                run = self.run(block)?;
             }
-            if !self.blocks().contains(&first) {
-                return Err(self.missing(first));
-            }
-            let mut low = first;
-            let mut high = first;
-            let mut count = 1;
-            for &block in tail {
-                let adjacent = (low.saturating_sub(1)..=high.saturating_add(1)).contains(&block);
-                if !self.blocks().contains(&block)
-                    || !adjacent
-                    || high.max(block) - low.min(block) >= capacity
-                {
-                    break;
-                }
-                low = low.min(block);
-                high = high.max(block);
-                count += 1;
-            }
-            let length = usize::try_from(high - low + 1).expect("at most 1024 slots") * BYTES;
-            let bytes = page.get_mut(..length).expect("the batch fits one page");
-            self.read(low, bytes)?;
-            let (slots, _) = bytes.as_chunks::<BYTES>();
-            let (batch, rest) =
-                blocks.split_at_checked(count).expect("the gathered prefix came from these blocks");
-            let mut run = self.run(low)?;
-            let mut duration = run.duration(low)?;
-            for &block in batch {
-                if !run.blocks.contains(&block) {
-                    run = self.run(block)?;
-                    duration = run.duration(block)?;
-                }
-                let index = usize::try_from(block - low).expect("at most 1024 slots");
-                append(Some(start(
-                    *slots.get(index).expect("the selected page covers the batch"),
-                    duration,
-                )?));
-            }
-            blocks = rest;
+            let slot = *slots.get(index).expect("the page covers its blocks");
+            append(start(slot, run.duration(block)?)?);
         }
         Ok(())
     }
@@ -469,11 +446,9 @@ mod tests {
             }]),
             charge: Charge::default(),
         };
-        let mut gathered = Vec::new();
         assert!(matches!(
-            clock.gather(&[11, 10], |time| gathered.push(time)),
+            clock.gather(&[(11, 10)], |time| panic!("gathered {time}")),
             Err(StoreError::MissingHistory { block: 11 })
         ));
-        assert_eq!(gathered, Vec::new());
     }
 }

@@ -453,11 +453,8 @@ fn slot_starts_use_the_executing_codes_duration() {
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.blocks(), 1..=3);
     let mut times = Vec::new();
-    clock.gather(&[0, 1, 2, 3, 2, 2, 1], |time| times.push(time)).unwrap();
-    assert_eq!(
-        times,
-        [None, Some(6000), Some(12000), Some(60000), Some(12000), Some(12000), Some(6000)]
-    );
+    clock.gather(&[(1, 3), (2, 2), (2, 1)], |time| times.push(time)).unwrap();
+    assert_eq!(times, [6000, 12000, 60000, 12000, 12000, 6000]);
     assert_eq!(clock.first(clock.blocks(), |time| time > 12000).unwrap(), 3);
     let finalized = authority.advance(&headers[4..], None).unwrap().unwrap();
     assert_matches!(

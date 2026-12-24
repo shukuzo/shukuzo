@@ -498,6 +498,17 @@ impl BlocksTable {
             {
                 from = from.max(time::from(&source.client)?);
             }
+            // Only headers are read by file.
+            let file_blocks = if source
+                .columns
+                .iter()
+                .chain(&filter_columns)
+                .any(|column| matches!(column, BlocksColumn::Hash(_) | BlocksColumn::Header))
+            {
+                source.client.open().blocks_per_file
+            } else {
+                u32::MAX
+            };
             let mut remaining = source.blocks.clone();
             let mut limit = source.limit;
             let mut condition = predicate.map(|predicate| (predicate, Charge::default()));
@@ -507,7 +518,8 @@ impl BlocksTable {
                 if left == 0 {
                     return None;
                 }
-                let (file, blocks) = source.next_batch(&mut remaining, step.min(left), from)?;
+                let (file, blocks) =
+                    source.next_batch(&mut remaining, file_blocks, step.min(left), from)?;
                 let mut input = Headers {
                     context: &context,
                     file: &file,
@@ -532,7 +544,7 @@ impl BlocksTable {
         if self.columns.contains(&BlocksColumn::Timestamp)
             || columns.contains(&BlocksColumn::Timestamp)
         {
-            time::require_span(&self.client, &blocks.hull(), &self.blocks.hull())?;
+            time::require_from(&self.client, &blocks.hull(), &self.blocks.hull())?;
         }
         self.require(&blocks.hull())?;
         let mut rows = Vec::new();
@@ -559,15 +571,16 @@ impl BlocksTable {
             || self.client.open().lowest.is_some_and(|from| (*range.start()).max(1) >= from)
     }
 
-    /// The next blocks in reading order, and the range of their file's blocks still to read.
+    /// The next blocks in reading order, and the range of the blocks still to read of their file
+    /// of `width` blocks.
     fn next_batch(
         &self,
         remaining: &mut BlockSet,
+        width: u32,
         step: usize,
         from: u32,
     ) -> Option<(RangeInclusive<u32>, BlockSet)> {
         let direction = self.direction();
-        let width = self.client.open().blocks_per_file;
         let at = remaining.first(direction)?;
         let mut first = at / width * width;
         let mut last = first.saturating_add(width - 1);

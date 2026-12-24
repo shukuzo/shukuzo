@@ -25,7 +25,6 @@ use crate::error::{self, SqlError};
 use crate::relation::Span;
 use crate::session::arithmetic;
 
-const BATCH: usize = 1024;
 const MILLIS: i128 = 1_000_000;
 
 pub(crate) fn literal(expr: &Expr) -> Option<i128> {
@@ -80,7 +79,8 @@ fn timestamp(failure: Failure) -> DataFusionError {
     failure.into_error().context("timestamp")
 }
 
-pub(crate) fn require_span(
+/// Refuses `reached` when it begins below the blocks whose time the node can state.
+pub(crate) fn require_from(
     client: &Client,
     reached: &RangeInclusive<u32>,
     requested: &RangeInclusive<u32>,
@@ -90,7 +90,12 @@ pub(crate) fn require_span(
     if first < from && first <= *reached.end() {
         return Err(below(&"timestamp", from, (*requested.start()).max(1), *requested.end()));
     }
-    client.require_time(reached.clone()).map_err(timestamp)
+    Ok(())
+}
+
+pub(crate) fn require_span(client: &Client, blocks: &RangeInclusive<u32>) -> Result<()> {
+    require_from(client, blocks, blocks)?;
+    client.require_time(blocks.clone()).map_err(timestamp)
 }
 
 fn at(clock: &Clock, block: u32) -> Result<String> {
@@ -215,7 +220,7 @@ pub(crate) fn select(
         if from > end {
             return Err(below(written, from, first, end));
         }
-        let Some(Some(time)) = client.gather(vec![from]).map_err(timestamp)?.pop() else {
+        let Some(time) = client.gather(vec![(from, from)]).map_err(timestamp)?.pop() else {
             return Err(timestamp(Failure::Malformed));
         };
         let held = i128::from(time) * MILLIS;
@@ -254,27 +259,55 @@ fn ceiling(nanos: i128) -> i128 {
     floor(nanos) + i128::from(remainder != 0)
 }
 
+/// The time of each of `count` rows, by its block. Genesis has none.
 pub(crate) fn gather<I: Iterator<Item = Option<u32>>>(
     client: &Client,
     count: usize,
-    mut blocks: I,
+    blocks: I,
     charge: &mut Charge,
 ) -> Result<ArrayRef> {
     charge
         .grow(count * (size_of::<i64>() + 1))
         .map_err(StoreError::from)
         .map_err(error::external("timestamp"))?;
-    let mut times = TimestampMillisecondBuilder::with_capacity(count);
-    // Bound: consumes a finite block iterator in fixed-size chunks.
-    loop {
-        // Genesis and a null input both produce a null timestamp.
-        let batch: Vec<_> = blocks.by_ref().take(BATCH).map(|block| block.unwrap_or(0)).collect();
-        if batch.is_empty() {
-            break;
+    // Rows of one block share its time, and blocks that follow each other share a run.
+    let mut rows = Vec::with_capacity(count);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut previous = 0;
+    for block in blocks {
+        let block = block.unwrap_or(0);
+        rows.push(block);
+        if block == 0 || block == previous {
+            continue;
         }
-        times.extend(client.gather(batch).map_err(timestamp)?);
+        previous = block;
+        match runs.last_mut() {
+            Some((first, last)) if extends(*first, *last, block) => *last = block,
+            Some(_) | None => runs.push((block, block)),
+        }
     }
-    Ok(Arc::new(times.finish().with_timezone("UTC")))
+    let mut times = client.gather(runs).map_err(timestamp)?.into_iter();
+    let mut builder = TimestampMillisecondBuilder::with_capacity(count);
+    let mut held = (0, 0);
+    for block in rows {
+        if block == 0 {
+            builder.append_null();
+            continue;
+        }
+        if block != held.0 {
+            let Some(time) = times.next() else { return Err(timestamp(Failure::Malformed)) };
+            held = (block, time);
+        }
+        builder.append_value(held.1);
+    }
+    Ok(Arc::new(builder.finish().with_timezone("UTC")))
+}
+
+/// Whether `block` follows the run from `first` to `last`. A run of one block goes either way.
+fn extends(first: u32, last: u32, block: u32) -> bool {
+    let up = first <= last && last.checked_add(1) == Some(block);
+    let down = first >= last && last.checked_sub(1) == Some(block);
+    up || down
 }
 
 fn insert<T>(fields: &mut Vec<T>, block: usize, timestamp: T) {

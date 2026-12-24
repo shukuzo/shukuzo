@@ -1429,7 +1429,7 @@ fn plan_point_scan(
         let narrowed_blocks =
             relation::block_bounds(filters.filters, "block", state_start..=at, UpperBound::Clamp);
         let narrowed_blocks = select_blocks(statement, narrowed_blocks, filters.times)?;
-        block::time::require_span(&statement.client, &narrowed_blocks, &narrowed_blocks)?;
+        block::time::require_span(&statement.client, &narrowed_blocks)?;
         if filters.times.is_some() || narrowed_blocks != (state_start..=at) {
             Some(narrowed_blocks)
         } else {

@@ -73,7 +73,6 @@ type Reads = Vec<import::cursor::FileReads>;
 type Names = BTreeMap<String, BTreeSet<String>>;
 type Declarations = Vec<(u32, declared::Held)>;
 type Records = Vec<(RecordedVersion, Option<Vec<u8>>)>;
-type Times = Vec<Option<i64>>;
 type Page = Vec<(Vec<u8>, Vec<u8>)>;
 
 #[expect(
@@ -1131,7 +1130,7 @@ requests! {
     RequireState require_state_range(blocks: Blocks) -> ();
     RequireTime require_time(blocks: Blocks) -> ();
     Shorter shorter_durations(blocks: Blocks) -> Option<bool>;
-    Gather gather(blocks: Vec<u32>) -> Times;
+    Gather gather(runs: Vec<(u32, u32)>) -> Vec<i64>;
     Resolve resolve(instants: Vec<(i128, String)>) -> Vec<u32>;
     First first_time(blocks: Blocks, at_least_ms: i128) -> u32;
     DeclaredNames declared_names(kind: Kind, states: Blocks) -> Names;
@@ -1251,10 +1250,13 @@ impl Node {
     }
 
     fn gather(&self, request: Gather, charge: &mut Charge) -> Answer<Gather> {
-        let Gather { blocks } = request;
+        let Gather { runs } = request;
+        let blocks = runs.iter().map(|&(first, last)| {
+            usize::try_from(first.abs_diff(last)).expect("a block fits an address") + 1
+        });
         let mut times = Vec::new();
-        charge.reserve(&mut times, blocks.len())?;
-        self.clock()?.gather(&blocks, |time| times.push(time))?;
+        charge.reserve(&mut times, blocks.sum())?;
+        self.clock()?.gather(&runs, |time| times.push(time))?;
         Ok(times)
     }
 
