@@ -305,7 +305,7 @@ fn enter_zygote_child() -> ExitCode {
     match shukuzo_workers::zygote::run(shukuzo_sql::worker::load, shukuzo_sql::worker::serve) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            report_child_error("query zygote", &error);
+            report_child_error("query zygote", &shukuzo_core::error::report(&error));
             ExitCode::FAILURE
         }
     }
@@ -313,7 +313,7 @@ fn enter_zygote_child() -> ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn enter_zygote_child() -> ExitCode {
-    report_child_error("query zygote", &"running a node requires Linux");
+    report_child_error("query zygote", "running a node requires Linux");
     ExitCode::FAILURE
 }
 
@@ -328,7 +328,7 @@ fn enter_serving_child() -> ExitCode {
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            report_child_error("serving child", &error);
+            report_child_error("serving child", &shukuzo_core::error::report(&error));
             ExitCode::FAILURE
         }
     }
@@ -336,18 +336,18 @@ fn enter_serving_child() -> ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn enter_serving_child() -> ExitCode {
-    report_child_error("serving child", &"running a node requires Linux");
+    report_child_error("serving child", "running a node requires Linux");
     ExitCode::FAILURE
 }
 
-fn report_child_error(role: &str, error: &dyn fmt::Display) {
+fn report_child_error(role: &str, message: &str) {
     #[expect(
         clippy::disallowed_methods,
         reason = "the child process inherits the node's standard error"
     )]
     let mut stderr = io::stderr();
     // reason: there is no logger or other error channel before startup completes.
-    writeln!(stderr, "{role}: {error}").unwrap_or(());
+    writeln!(stderr, "{role}: {message}").unwrap_or(());
 }
 
 fn main() -> ExitCode {
@@ -431,9 +431,9 @@ impl fmt::Display for ServingError {
 impl error::Error for ServingError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Boundary(source) => Some(source),
-            Self::Io(source) => Some(source),
-            Self::Server(source) => Some(&**source),
+            Self::Boundary(source) => error::Error::source(source),
+            Self::Io(source) => error::Error::source(source),
+            Self::Server(source) => error::Error::source(&**source),
             Self::Allocation
             | Self::BoundaryFatal
             | Self::ServerEnded(_)
@@ -792,7 +792,7 @@ fn init_serving_logging(
     match cli::logging::init(&log, rust_log.as_deref(), no_color.as_deref()) {
         Ok(()) => Ok(()),
         Err(LoggingError::InstallSubscriber(error)) => {
-            report_child_error("serving child logging", &error);
+            report_child_error("serving child logging", &shukuzo_core::error::report(&error));
             Ok(())
         }
         Err(error) => Err(ServingError::Server(Box::new(error))),
@@ -1006,7 +1006,7 @@ fn serve_inherited_with<
     let chain_spec = serving_config.chain_spec().map_err(ServingError::Server)?;
     let (fatal_tx, fatal_rx) = tokio::sync::watch::channel(false);
     let on_fatal: shukuzo_node::boundary::OnFatal = Arc::new(move |error| {
-        report_child_error("serving child boundary", error);
+        report_child_error("serving child boundary", &shukuzo_core::error::report(error));
         let _ = fatal_tx.send_replace(true);
     });
     let mut prepared = prepare_granted_serving(
@@ -2760,6 +2760,26 @@ mod tests {
             }
         }
         assert_eq!(shukuzo_core::error::report(&errors[7]), "file read failed: disk");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serving_error_does_not_repeat_its_source() {
+        let errors = [
+            crate::ServingError::Io(std::io::Error::other("broken pipe")),
+            crate::ServingError::Server(Box::new(std::io::Error::other("rpc failed"))),
+            crate::ServingError::Boundary(shukuzo_node::boundary::BoundaryError::ReadOnly),
+        ];
+        for error in &errors {
+            let mut current: &(dyn core::error::Error + 'static) = error;
+            while let Some(next) = current.source() {
+                let outer = format!("{current}");
+                let inner = format!("{next}");
+                assert!(!outer.ends_with(&inner), "layer repeated its source: {outer} -> {inner}");
+                current = next;
+            }
+        }
+        assert_eq!(shukuzo_core::error::report(&errors[0]), "broken pipe");
     }
 
     #[test]
