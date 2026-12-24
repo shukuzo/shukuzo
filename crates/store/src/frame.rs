@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::num::NonZeroUsize;
-use std::io::{self, IoSlice, IoSliceMut, Read as _, Write as _};
+use std::io::{self, IoSlice, IoSliceMut, Read as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -447,10 +447,7 @@ impl<S> Frames<S> {
                 encode_header(self.bytes.len() - PREFIX_BYTES + tail.len(), kind, position);
             self.error = self
                 .pass
-                .outside(|| {
-                    let mut socket = (self.stream)(&self.socket);
-                    socket.write_all(&self.bytes).and_then(|()| socket.write_all(tail))
-                })
+                .outside(|| write_both(&mut (self.stream)(&self.socket), &self.bytes, tail))
                 .err();
         }
         self.flags = 0;
@@ -575,9 +572,8 @@ impl Wire {
     ) -> Result<(), FrameError> {
         check_request_len(encoded_request.len(), max_request_bytes)?;
         let size = u32::try_from(encoded_request.len()).expect("bounded request length fits u32");
-        self.socket.write_all(&size.to_le_bytes()).map_err(FrameError::from_io)?;
-        self.socket.write_all(encoded_request).map_err(FrameError::from_io)?;
-        Ok(())
+        write_both(&mut self.socket, &size.to_le_bytes(), encoded_request)
+            .map_err(FrameError::from_io)
     }
 
     fn read_frames<E: From<FrameError>, F: FnMut(usize) -> Result<(), E>>(
@@ -618,6 +614,16 @@ impl Wire {
             }
         }
     }
+}
+
+/// Writes `head` and `tail` as one message, so a waiting reader wakes once for both.
+fn write_both<W: io::Write>(socket: &mut W, head: &[u8], tail: &[u8]) -> io::Result<()> {
+    let written = match socket.write_vectored(&[IoSlice::new(head), IoSlice::new(tail)]) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
+        written => written?,
+    };
+    socket.write_all(head.get(written..).unwrap_or(&[]))?;
+    socket.write_all(tail.get(written.saturating_sub(head.len())..).unwrap_or(&[]))
 }
 
 /// Reads one 4-byte little-endian frame prefix from `socket`, returning `Ok(None)` on clean EOF.
