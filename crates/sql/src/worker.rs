@@ -824,6 +824,6 @@ pub(crate) mod tests {
     use crate::worker::{Loaded, WorkerError, load_with};
 
     pub(crate) fn load_in_process(socket: UnixStream) -> Result<Loaded, WorkerError> {
-        load_with(socket, || Worker::in_process(None))
+        load_with(socket, Worker::in_process)
     }
 }

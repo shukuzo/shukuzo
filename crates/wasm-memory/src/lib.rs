@@ -174,12 +174,6 @@ impl<'borrow, T: 'static, V: View> Access<'borrow, T, V> {
         Self(caller.as_context_mut())
     }
 
-    /// Caller state alone.
-    #[inline]
-    pub fn data(&self) -> &T {
-        &self.0.data().data
-    }
-
     /// Mutable caller state alone.
     #[inline]
     pub fn data_mut(&mut self) -> &mut T {
@@ -371,7 +365,7 @@ impl View for Growing {
 
     fn grow<T, F: FnOnce(&T) -> u64>(access: &mut Access<'_, T, Self>, end: F) {
         let Some(memory) = access.0.data().view.memory else { return };
-        let end = end(access.data());
+        let end = end(&access.0.data().data);
         let current = access.0.data().view.heap_end;
         let bytes = u64::try_from(current).expect("a slice length fits in u64");
         if end <= bytes {

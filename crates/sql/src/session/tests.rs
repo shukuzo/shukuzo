@@ -36,7 +36,7 @@ impl Head {
         let control = Arc::new(StatementControl::default());
         let versions = Arc::new(planner::VersionPlanner::default());
         let state = session::template(ss58, &control, &versions).expect("test template builds");
-        let worker = Worker::in_process(None).expect("test executor worker builds");
+        let worker = Worker::in_process().expect("test executor worker builds");
         Self { store, state, executor: Arc::new(parking_lot::Mutex::new(worker)) }
     }
 

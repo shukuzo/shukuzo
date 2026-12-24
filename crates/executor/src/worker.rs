@@ -23,14 +23,14 @@ impl Worker {
     /// Initializes the zygote's only thread before any worker forks.
     pub fn try_new() -> Result<Self, WasmError> {
         initialize_thread()?;
-        Self::link_head(None, crate::config().macos_use_mach_ports(false))
+        let linker = initialize(crate::config().macos_use_mach_ports(false))?;
+        Ok(Self { linker, head: None, heap: Box::new(Growing::default) })
     }
 
     /// Initializes the linker when the process already has its own thread pool.
-    pub fn in_process(
-        head: Option<(&[u8; form::HASH_BYTES], FormFile)>,
-    ) -> Result<Self, WasmError> {
-        Self::link_head(head, &mut crate::config())
+    pub fn in_process() -> Result<Self, WasmError> {
+        let linker = initialize(&mut crate::config())?;
+        Ok(Self { linker, head: None, heap: Box::new(Growing::default) })
     }
 
     /// The extension available to a worker without a compiler.
@@ -103,18 +103,6 @@ impl Worker {
             Ok(answer) => answer,
             Err(error) => Err(CallError::Unwind(Box::new(error))),
         }
-    }
-
-    fn link_head(
-        head: Option<(&[u8; form::HASH_BYTES], FormFile)>,
-        config: &mut wasmtime::Config,
-    ) -> Result<Self, WasmError> {
-        let linker = initialize(config)?;
-        let head = match head {
-            Some((hash, file)) => Some((*hash, Arc::new(attach(&linker, file)?))),
-            None => None,
-        };
-        Ok(Self { linker, head, heap: Box::new(Growing::default) })
     }
 }
 
@@ -239,7 +227,9 @@ mod tests {
             .wait(None)
             .unwrap();
 
-        let worker = Arc::new(Worker::in_process(Some((&hash_v1, form_v1))).unwrap());
+        let mut worker = Worker::in_process().unwrap();
+        worker.replace(&hash_v1, form_v1).unwrap();
+        let worker = Arc::new(worker);
         let linked_v2 = Arc::new(worker.link(form_v2).unwrap());
         let head = Arc::clone(worker.head().unwrap().1);
 

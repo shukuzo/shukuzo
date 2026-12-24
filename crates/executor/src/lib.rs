@@ -686,10 +686,7 @@ impl Executor {
     fn pages(&self, pages: Option<u64>) -> u32 {
         match pages {
             // reason: the SDK reads `:heappages` into `Static { extra_pages: h as _ }`.
-            Some(pages) => {
-                let [first, second, third, fourth, ..] = pages.to_le_bytes();
-                u32::from_le_bytes([first, second, third, fourth])
-            }
+            Some(pages) => allocator::low_u32(pages),
             None => self.shared.heap_pages,
         }
     }
@@ -1008,7 +1005,7 @@ fn invoke<V: View>(
     else {
         return Err(CallError::InvalidOutputRange);
     };
-    Ok(Box::<[u8]>::from(slice).into_vec())
+    Ok(Vec::from(slice))
 }
 
 /// Calls `entry` once and asserts the allocator did not overflow during it.

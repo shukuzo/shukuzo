@@ -198,7 +198,7 @@ const fn order_bytes(order: u32) -> u32 {
 }
 
 #[inline]
-const fn low_u32(raw: u64) -> u32 {
+pub(crate) const fn low_u32(raw: u64) -> u32 {
     let [first, second, third, fourth, ..] = raw.to_le_bytes();
     u32::from_le_bytes([first, second, third, fourth])
 }

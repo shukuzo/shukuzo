@@ -553,8 +553,9 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         .wait(None)
         .unwrap();
     let historical_slot = Arc::new(Mutex::new(Some(historical_form)));
-    let worker =
-        Arc::new(shukuzo_executor::Worker::in_process(Some((&head_hash, head_form))).unwrap());
+    let mut worker = shukuzo_executor::Worker::in_process().unwrap();
+    worker.replace(&head_hash, head_form).unwrap();
+    let worker = Arc::new(worker);
 
     let transport = scripted_with_fd(move |request, lane| match request {
         Request::HaveState(_) => {
@@ -975,8 +976,9 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
     let compiler =
         shukuzo_executor::Executor::try_new(1, one, one, Some(cache_dir.path())).unwrap();
     let (head_hash, head_form) = compile_wat_form(&compiler, READ_KEY_MODULE_V1);
-    let worker =
-        Arc::new(shukuzo_executor::Worker::in_process(Some((&head_hash, head_form))).unwrap());
+    let mut worker = shukuzo_executor::Worker::in_process().unwrap();
+    worker.replace(&head_hash, head_form).unwrap();
+    let worker = Arc::new(worker);
     let reader = make_reader(&Snapshot::initial(&H256::zero().0, 0));
     let (backend, client, _pool) = build_client_bundle(
         transport,
@@ -1111,7 +1113,9 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
         }
     }));
 
-    let worker = Arc::new(shukuzo_executor::Worker::in_process(Some((&v1_hash, v1_form))).unwrap());
+    let mut worker = shukuzo_executor::Worker::in_process().unwrap();
+    worker.replace(&v1_hash, v1_form).unwrap();
+    let worker = Arc::new(worker);
     let reader = make_reader(&Snapshot::initial(&H256::zero().0, 0));
     let (_backend, client, _pool) = build_client_bundle(
         transport,
@@ -1316,7 +1320,9 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let compiler =
         shukuzo_executor::Executor::try_new(1, one, one, Some(cache_dir.path())).unwrap();
     let (v1_hash, v1_form) = compile_wat_form(&compiler, READ_KEY_MODULE_V1);
-    let worker = Arc::new(shukuzo_executor::Worker::in_process(Some((&v1_hash, v1_form))).unwrap());
+    let mut worker = shukuzo_executor::Worker::in_process().unwrap();
+    worker.replace(&v1_hash, v1_form).unwrap();
+    let worker = Arc::new(worker);
     let mut initial = Snapshot::initial(&H256::zero().0, 0);
     initial.best_hash = hash_zero.0;
     initial.finalized_hash = hash_zero.0;
@@ -1488,7 +1494,9 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
     let writer =
         shared_page::SharedPageWriter::try_new(&Snapshot::initial(&H256::zero().0, 0)).unwrap();
     let reader = Arc::new(writer.reader().unwrap());
-    let worker = Arc::new(shukuzo_executor::Worker::in_process(Some((&v1_hash, v1_form))).unwrap());
+    let mut worker = shukuzo_executor::Worker::in_process().unwrap();
+    worker.replace(&v1_hash, v1_form).unwrap();
+    let worker = Arc::new(worker);
     let (backend, client, pool) = build_client_bundle(
         transport,
         Arc::clone(&reader),

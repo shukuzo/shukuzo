@@ -258,7 +258,7 @@ impl RemoteCallExecutor {
         receive_form: FormReceiver,
     ) -> Result<Self, WasmError> {
         let memory = Arc::clone(backend.memory());
-        let worker = Worker::in_process(None)?.with_admission(move || admit_heap(&memory));
+        let worker = Worker::in_process()?.with_admission(move || admit_heap(&memory));
         let worker = Arc::new(worker);
         let version_reader: Arc<dyn ReadRuntimeVersion> = Arc::<Worker>::clone(&worker);
         let execution_extensions = ExecutionExtensions::new(None, version_reader);
