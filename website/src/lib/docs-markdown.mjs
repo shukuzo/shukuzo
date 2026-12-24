@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { bareSvg } from './drawing-svg.mjs';
+import { sqlTokens } from './sql.mjs';
 
 // GitHub's heading slug: lower case, without punctuation or symbols, spaces
 // as hyphens; a repeated slug takes -1, -2 and so on.
@@ -60,35 +61,21 @@ function shellLines(lines) {
   });
 }
 
-const sqlKeywords = new Set(
-  (
-    'SELECT FROM JOIN LEFT RIGHT INNER OUTER FULL CROSS ON USING AND OR NOT WHERE BETWEEN GROUP BY ORDER ' +
-    'HAVING LIMIT OFFSET AS IS NULL IN LIKE ILIKE EXISTS DESC ASC DISTINCT ALL UNION EXCEPT INTERSECT WITH ' +
-    'CASE WHEN THEN ELSE END OVER PARTITION TRUE FALSE CAST INTERVAL'
-  ).split(' '),
-);
-
 // SQL as the home page's desk sets it: keywords heavier, byte literals and
 // comments soft.
 function sqlLine(line) {
   const children = [];
-  const token = /(--.*$)|(X'[0-9a-fA-F…]*')|('(?:[^']|'')*'|"[^"]*")|([A-Za-z_][A-Za-z0-9_]*)|([^A-Za-z_'"X-]+|.)/g;
   let plain = '';
   const flush = () => {
     if (plain) children.push(text(plain));
     plain = '';
   };
-  for (const [, comment, bytes, quoted, word, rest] of line.matchAll(token)) {
-    if (comment) {
+  for (const [kind, value] of sqlTokens(line)) {
+    if (kind === 'plain') plain += value;
+    else {
       flush();
-      children.push(span('comment', [text(comment)]));
-    } else if (bytes) {
-      flush();
-      children.push(span('bytes', [text(bytes)]));
-    } else if (word && sqlKeywords.has(word)) {
-      flush();
-      children.push(el('b', {}, [text(word)]));
-    } else plain += quoted ?? word ?? rest;
+      children.push(kind === 'keyword' ? el('b', {}, [text(value)]) : span(kind, [text(value)]));
+    }
   }
   flush();
   return span('line', children);
@@ -301,7 +288,7 @@ function flag(word) {
   const pieces = word.split(/(?<=[^-]{3}-)(?=[^-]{4})/);
   if (pieces.length === 1) return [span('nb', [text(word)])];
   const children = pieces.flatMap((piece, j) => [...(j ? [el('wbr', {})] : []), span('nb', [text(piece)])]);
-  return [span(word.length <= 24 ? 'flag' : 'flag-long', children)];
+  return word.length <= 24 ? [span('flag', children)] : children;
 }
 
 // Where a long code word may break: after a slash (not between two), a dot,

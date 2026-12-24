@@ -18,7 +18,6 @@ interface Row {
   label: string;
   ours: [string, number];
   theirs: [string, number];
-  estimate?: boolean;
 }
 interface Props {
   groups: { label: string; rows: Row[] }[];
@@ -61,11 +60,7 @@ const room = (rows: Row[]) =>
               </p>
               <p class="pair ours">
                 <span class="visually-hidden">Shukuzo: </span>
-                <span
-                  class:list={['bar', { estimate: row.estimate }]}
-                  style={`--share:${share(row.ours[1], row)}`}
-                  aria-hidden="true"
-                />
+                <span class="bar" style={`--share:${share(row.ours[1], row)}`} aria-hidden="true" />
                 <span class="figure">
                   {parts(row.ours[0])[0]}
                   {parts(row.ours[0])[1] && <span class="word">{parts(row.ours[0])[1]}</span>}
@@ -220,11 +215,6 @@ const room = (rows: Row[]) =>
   }
   .ours .bar {
     background: var(--ink);
-  }
-  .ours .bar.estimate {
-    background: none;
-    outline: 2px dashed var(--ink);
-    outline-offset: -2px;
   }
   .ours .figure {
     color: var(--ink);

@@ -11,7 +11,7 @@ const docs = defineCollection({
     // people search with.
     documentTitle: z.string(),
     lede: z.string(),
-    spot: z.enum(['state', 'history', 'keep', 'query']).optional(),
+    spot: z.enum(['state', 'keep', 'query']).optional(),
   }),
 });
 

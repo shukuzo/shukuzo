@@ -6,15 +6,24 @@ import { drawingHref } from '../../lib/drawings';
 import '../../styles/illustration.css';
 import '../../styles/feel.css';
 
-type Drawn = (props: Record<string, unknown>) => unknown;
-const drawings = import.meta.glob<{ default: Drawn }>('../../components/illustrations/*.astro', { eager: true });
-const component = (name: string) => drawings[`../../components/illustrations/${name}.astro`].default;
+import HeroKura from '../../components/illustrations/HeroKura.astro';
+import FooterKura from '../../components/illustrations/FooterKura.astro';
+import DiskChart from '../../components/illustrations/DiskChart.astro';
+import Press from '../../components/illustrations/Press.astro';
+import SyncStrand from '../../components/illustrations/SyncStrand.astro';
+import TreeOrTable from '../../components/illustrations/TreeOrTable.astro';
+import SqlDesk from '../../components/illustrations/SqlDesk.astro';
+import FullNode from '../../components/illustrations/FullNode.astro';
+import Spot from '../../components/illustrations/Spot.astro';
+
+const drawings = { HeroKura, FooterKura, DiskChart, Press, SyncStrand, TreeOrTable, SqlDesk, FullNode, Spot };
+type DrawingName = keyof typeof drawings;
 
 export async function getStaticPaths() {
   const spots = [...new Set((await getCollection('docs')).map((page) => page.data.spot).filter(Boolean))];
-  const shown = [
-    ...['HeroKura', 'FooterKura', 'DiskChart', 'Press', 'SyncStrand', 'TreeOrTable', 'SqlDesk', 'FullNode'].map((name) => ({ name })),
-    ...spots.map((spot) => ({ name: 'Spot', variant: spot })),
+  const shown: { name: DrawingName; variant?: string }[] = [
+    ...(['HeroKura', 'FooterKura', 'DiskChart', 'Press', 'SyncStrand', 'TreeOrTable', 'SqlDesk', 'FullNode'] as const).map((name) => ({ name })),
+    ...spots.map((spot) => ({ name: 'Spot' as const, variant: spot })),
   ];
   return shown.map(({ name, variant }) => ({
     params: { key: drawingHref(name, variant).slice(3, -1) },
@@ -23,7 +32,7 @@ export async function getStaticPaths() {
 }
 
 const { name, variant } = Astro.props;
-const Found = component(name);
+const Found = drawings[name];
 ---
 
 <!doctype html>

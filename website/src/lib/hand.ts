@@ -48,8 +48,8 @@ const SPAN = 40; // px between bends
 
 type Cubic = [Vec, Vec, Vec, Vec];
 
-// Mulberry32, as in frame.ts: small, fast and the same on every machine.
-function random(seed: number) {
+// Mulberry32: small, fast and the same on every machine.
+export function random(seed: number) {
   let s = seed >>> 0;
   return () => {
     s = (s + 0x6d2b79f5) >>> 0;
@@ -273,6 +273,22 @@ export function handCurve(points: Vec[], opts: Hand = {}): string {
     d += `C${nums([k1[0] + (k2[0] - k0[0]) / 6, k1[1] + (k2[1] - k0[1]) / 6, k2[0] - (k3[0] - k1[0]) / 6, k2[1] - (k3[1] - k1[1]) / 6, ...k2])}`;
   }
   return d;
+}
+
+/** A rectangle whose top-left and bottom-right corners step in by `c`. */
+export const cutRect = (x: number, y: number, w: number, h: number, c: number) =>
+  `M${x + c} ${y}H${x + w}V${y + h - c}H${x + w - c}V${y + h}H${x}V${y + c}H${x + c}Z`;
+
+/** The convex hull of screen points, in counter-clockwise order. */
+export function hull(points: Vec[]): Vec[] {
+  const pts = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o: Vec, a: Vec, b: Vec) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const half = (list: Vec[]) =>
+    list.reduce<Vec[]>((h, p) => {
+      while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop();
+      return [...h, p];
+    }, []);
+  return [...half(pts).slice(0, -1), ...half([...pts].reverse()).slice(0, -1)];
 }
 
 /** A polyline or polygon of world points, projected with iso.ts (u: one unit in px). */

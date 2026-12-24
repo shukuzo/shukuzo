@@ -228,27 +228,3 @@
     transform: scale(1.8);
   }
 }
-
-/* A tree grows: each branch draws out, each node pops, one --i step at a time. */
-/* A branch carries pathLength="1": one dash as long as the branch and a gap
-   twice that, started just past its end, so no round cap shows before it draws. */
-.cast-grow .cast-tree-branch {
-  stroke-dasharray: 1 2;
-  animation: cast-draw 420ms var(--ease) calc(var(--i, 0) * var(--cast-step, 160ms)) both;
-}
-.cast-grow .cast-tree-node,
-.cast-grow .cast-tree-value {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: cast-pop 320ms var(--ease-stamp) calc(var(--i, 0) * var(--cast-step, 160ms) + 300ms) both;
-}
-@keyframes cast-draw {
-  from {
-    stroke-dashoffset: 1.05;
-  }
-}
-@keyframes cast-pop {
-  from {
-    transform: scale(0);
-  }
-}

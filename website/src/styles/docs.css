@@ -342,7 +342,13 @@ html:not(.js) .find {
 }
 .page-spot {
   float: right;
+  width: 88px;
+  aspect-ratio: 1;
   margin: -0.25rem 0 0.75rem clamp(1rem, 3vw, 2rem);
+}
+.page-spot > .ill {
+  width: 100%;
+  margin-inline: 0;
 }
 .page-head h1 {
   font-size: var(--size-heading);
@@ -356,8 +362,8 @@ html:not(.js) .find {
   line-height: 1.5;
 }
 @media (max-width: 40rem) {
-  .page-spot .spot {
-    width: 56px !important;
+  .page-spot {
+    width: 56px;
   }
 }
 
@@ -376,7 +382,9 @@ html:not(.js) .find {
   border: 0;
   background: none;
   color: var(--text-soft);
-  font: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
   font-weight: 500;
   text-decoration: none;
   cursor: pointer;
@@ -540,15 +548,13 @@ html:not(.js) .page-tools button {
   font-weight: 500;
   line-height: 1;
   text-decoration: none;
+  opacity: 0;
 }
 .prose .anchor::before {
   content: '#';
 }
 .prose .anchor:hover {
   color: var(--ink);
-}
-.prose .anchor {
-  opacity: 0;
 }
 .prose .heading:hover .anchor,
 .prose .anchor:focus-visible {
@@ -796,12 +802,6 @@ html:not(.js) .prose .copy {
 }
 .prose .drawing .d-mono {
   font-family: var(--mono);
-}
-.prose .drawing .d-sans {
-  font-family: var(--text);
-}
-.prose .drawing .d-display {
-  font-family: var(--display);
 }
 .prose .drawing .d-soft {
   fill: var(--text-soft);

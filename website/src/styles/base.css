@@ -111,8 +111,6 @@ pre {
 }
 .terminal,
 .button:not(.quiet),
-.chip:not(.quiet),
-.ours,
 .sqldesk-ask[aria-pressed='true'] {
   --select-ground: var(--field);
   --select-ink: var(--ink);

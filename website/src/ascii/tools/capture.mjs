@@ -26,7 +26,7 @@ import { crc32, deflateSync, inflateSync } from 'node:zlib';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const site = resolve(here, '../../..');
-const CHROME = `${process.env.HOME}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`;
+const CHROME = process.env.CHROME ?? `${process.env.HOME}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`;
 const flags = Object.fromEntries(
   process.argv
     .slice(2)

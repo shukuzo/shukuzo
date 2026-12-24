@@ -6,7 +6,7 @@
 // negative: the root node sits just above (0, 0), the values spread across
 // `width` around x = 0, the highest about `height` above the foot.
 
-import { seedOf, type Vec } from '../../lib/hand';
+import { random, seedOf, type Vec } from '../../lib/hand';
 
 export interface TreeShape {
   /** Spread of the crown, px; default 240. */
@@ -47,17 +47,6 @@ export interface TreeLayout {
   old: Vec[][];
   /** The curve's points from node a's top to node b's foot (b a child of a). */
   branch(a: Vec, b: Vec, bIsValue: boolean): Vec[];
-}
-
-function random(seed: number) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
 }
 
 interface Raw {

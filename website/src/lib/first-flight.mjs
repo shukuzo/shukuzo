@@ -110,7 +110,7 @@ function rules(css, known, around = []) {
     else if (prelude.startsWith('@')) out.push({ around, text: `${prelude}{${body}}`, frames: /^@(-webkit-)?keyframes\s/.test(prelude) ? prelude.split(/\s+/)[1] : null });
     else {
       const kept = selectors(prelude).filter(can);
-      if (kept.length) out.push({ around, text: `${kept.join(',')}{${body}}`, whole: `${prelude}{${body}}` });
+      if (kept.length) out.push({ around, kept, body, text: `${kept.join(',')}{${body}}` });
     }
   }
   return out;
@@ -120,9 +120,6 @@ function keyframesUsed(list) {
   for (const { text, frames } of list) if (!frames) for (const [, value] of text.matchAll(/animation(?:-name)?\s*:([^;}]*)/g)) words(value, named);
   return list.filter(({ frames }) => !frames || named.has(frames));
 }
-// A rule's identity is its source text, however many of its selectors a file
-// keeps.
-const key = ({ around, text, whole = text }) => `${around.join('\n')}\n${whole}`;
 function sheet(list) {
   let css = '';
   let open = [];
@@ -174,15 +171,38 @@ function split(file, html, known) {
   const css = styleOf(html);
   const own = svgs.map(({ tag }) => classes(tag));
   const shellKnown = new Set([...known, ...classes(shell)]);
-  const shellRules = keyframesUsed(rules(css, shellKnown));
-  const inShell = new Set(shellRules.map(key));
-  const parts = svgs.map((svg, i) => {
+  const keysOf = (list) => {
+    const out = new Set();
+    for (const rule of list) {
+      const scope = rule.around.join('\n');
+      if (rule.kept) for (const sel of rule.kept) out.add(`${scope}\n${sel}{${rule.body}}`);
+      else out.add(`${scope}\n${rule.text}`);
+    }
+    return out;
+  };
+  const pick = (list, take) =>
+    list.flatMap((rule) => {
+      const scope = rule.around.join('\n');
+      if (!rule.kept) return take(`${scope}\n${rule.text}`) ? [rule] : [];
+      const kept = rule.kept.filter((sel) => take(`${scope}\n${sel}{${rule.body}}`));
+      return kept.length ? [{ around: rule.around, kept, body: rule.body, text: `${kept.join(',')}{${rule.body}}` }] : [];
+    });
+  const baseKeys = keysOf(keyframesUsed(rules(css, shellKnown)));
+  const each = svgs.map((svg, i) => {
     const content = html.slice(svg.tagEnd, svg.end);
     const others = new Set(own.filter((_, j) => j !== i).flatMap((set) => [...set]).filter((name) => !own[i].has(name)));
     const partKnown = new Set([...shellKnown].filter((name) => !others.has(name)));
     classes(content, partKnown);
-    const partRules = keyframesUsed(rules(css, partKnown)).filter((rule) => !inShell.has(key(rule)));
-    return [`${dir}${i + 1}.html`, `<style>${sheet(partRules)}</style><svg>${content}</svg>`];
+    const list = keyframesUsed(rules(css, partKnown));
+    return { content, list, keys: keysOf(list) };
+  });
+  const inShell = new Set(baseKeys);
+  for (const k of each[0].keys) if (each.every(({ keys }) => keys.has(k))) inShell.add(k);
+  const allRules = keyframesUsed(rules(css, new Set([...shellKnown, ...classes(html)])));
+  const shellRules = pick(allRules, (k) => inShell.has(k));
+  const parts = each.map(({ content, list }, i) => {
+    const cssText = sheet(pick(list, (k) => !inShell.has(k)));
+    return [`${dir}${i + 1}.html`, `${cssText ? `<style>${cssText}</style>` : ''}<svg>${content}</svg>`];
   });
   return { shell: withStyle(shell, sheet(shellRules)), parts };
 }
@@ -204,16 +224,17 @@ export const firstFlight = {
       // they may add.
       const scripted = new Set();
       for (const file of files.filter((name) => /\.m?js$/.test(name))) words(await read(file), scripted);
-      const known = (page) => {
+      const scripts = (page) => {
         const set = new Set(scripted);
         for (const [, body] of page.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)) words(body, set);
-        return classes(page, set);
+        return set;
       };
+      const known = (page) => classes(page, scripts(page));
       const prune = (page, set) => withStyle(page, sheet(keyframesUsed(rules(styleOf(page), set))));
 
       // The drawings first, so a page knows every class its drawings bring.
       for (const [file, page] of [...html].filter(([name]) => name.startsWith('d/'))) {
-        const done = split(file, page, known(page));
+        const done = split(file, page, scripts(page));
         if (!done) html.set(file, prune(page, known(page)));
         else for (const [name, text] of [[file, done.shell], ...done.parts]) html.set(name, text);
       }

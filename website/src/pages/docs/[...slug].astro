@@ -3,24 +3,19 @@
 // /docs. The navigation's list and the pages' files must match one for one.
 import { getCollection, render } from 'astro:content';
 import Docs from '../../layouts/Docs.astro';
-import { pages } from '../../lib/docs-nav';
+import { documentation } from '../../lib/docs-text';
 
 export async function getStaticPaths() {
-  const entries = new Map((await getCollection('docs')).map((entry) => [entry.id, entry]));
-  const listed = new Set(pages.map((page) => page.slug));
-  const missing = pages.filter((page) => !entries.has(page.slug)).map((page) => `${page.slug}.md`);
-  const unlisted = [...entries.keys()].filter((id) => !listed.has(id));
-  if (missing.length)
-    throw new Error(
-      `src/lib/docs-nav.ts lists documentation pages that have no file in src/content/docs: ${missing.join(', ')}`,
-    );
+  const docs = await documentation();
+  const listed = new Set(docs.map((page) => page.slug));
+  const unlisted = (await getCollection('docs')).map((entry) => entry.id).filter((id) => !listed.has(id));
   if (unlisted.length)
     throw new Error(
       `src/content/docs has pages that src/lib/docs-nav.ts does not list: ${unlisted.map((id) => `${id}.md`).join(', ')}`,
     );
-  return pages.map((page) => ({
-    params: { slug: page.slug === 'index' ? undefined : page.slug },
-    props: { entry: entries.get(page.slug)! },
+  return docs.map(({ slug, entry }) => ({
+    params: { slug: slug === 'index' ? undefined : slug },
+    props: { entry },
   }));
 }
 

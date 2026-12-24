@@ -8,12 +8,14 @@ import Points from '../components/page/Points.astro';
 import Drawing from '../components/page/Drawing.astro';
 import Start from '../components/page/Start.astro';
 import Terminal from '../components/Terminal.astro';
+import { archive } from '../numbers';
+import { ports } from '../site';
 ---
 
 <Base
   signed
   title="Shukuzo | A small, lean, queryable node for Bittensor"
-  description="Shukuzo is a Subtensor node for Bittensor. It keeps the whole Finney archive in 413 GB, serves 12× the JSON-RPC throughput, and answers SQL over every block it keeps."
+  description={`Shukuzo is a Subtensor node for Bittensor. It keeps the whole Finney archive in ${archive.oursText}, serves 12× the JSON-RPC throughput, and answers SQL over every block it keeps.`}
 >
   <Hero
     headline={['*Shukuzo* is a *small,*', '*lean* and *queryable*', 'node for Bittensor']}
@@ -21,7 +23,7 @@ import Terminal from '../components/Terminal.astro';
     start={{ href: '#start', label: 'Start a node' }}
     docs={{ href: '/docs', label: 'Read the docs' }}
     stats={[
-      { value: '413', unit: 'GB', label: 'the whole chain on disk', note: 'about 4.3 TB on node-subtensor' },
+      { value: String(archive.oursGb), unit: 'GB', label: 'the whole chain on disk', note: 'about 4.3 TB on node-subtensor' },
       { value: '12×', label: 'JSON-RPC throughput', note: '34,088 vs 2,781 req/s on 4 cores' },
       { value: '1,926', label: 'SQL tables, ready to query', note: 'none on node-subtensor' },
     ]}
@@ -32,7 +34,7 @@ import Terminal from '../components/Terminal.astro';
       id="history-title"
       name="Small"
       title="10× less disk"
-      text="A `node-subtensor` archive grows by more than a terabyte a year and reaches 4 to 5 TB today. Shukuzo holds the whole Finney chain from genesis in 413 GB."
+      text={`A \`node-subtensor\` archive grows by more than a terabyte a year and reaches 4 to 5 TB today. Shukuzo holds the whole Finney chain from genesis in ${archive.oursText}.`}
       flip
     >
       <Drawing name="DiskChart" width={480} height={420} />
@@ -59,7 +61,7 @@ import Terminal from '../components/Terminal.astro';
       items={[
         { title: 'The default', text: 'No flag. Last 256 finalized states and every block body.' },
         { title: 'A state window', text: '`--state-pruning N` and `--blocks-pruning N`, adjustable on restart.' },
-        { title: 'Every block', text: '`--state-pruning archive-canonical`. The whole Finney chain in 413 GB.' },
+        { title: 'Every block', text: `\`--state-pruning archive-canonical\`. The whole Finney chain in ${archive.oursText}.` },
       ]}
     />
   </Section>
@@ -111,7 +113,7 @@ import Terminal from '../components/Terminal.astro';
         commands={[
           {
             lines: [
-              'btcli --network ws://127.0.0.1:9944 query balance \\',
+              `btcli --network ws://127.0.0.1:${ports.rpc} query balance \\`,
               '  --coldkey \\',
               '  5HKgun2NsgGUsJkamtEXHno5HiSrjnEAWq3zEUaJicfEHCy9',
             ],
@@ -136,8 +138,8 @@ import Terminal from '../components/Terminal.astro';
         {
           label: 'Disk',
           rows: [
-            { label: 'Whole Finney archive', ours: ['413 GB', 413], theirs: ['~4.3 TB', 4300] },
-            { label: 'Per block', ours: ['42.4 KB', 42.4], theirs: ['~441 KB', 441] },
+            { label: 'Whole Finney archive', ours: [archive.oursText, archive.oursGb], theirs: [archive.theirsText, archive.theirsGb] },
+            { label: 'Per block', ours: [`${archive.perBlock.ours} KB`, archive.perBlock.ours], theirs: [`~${archive.perBlock.theirs} KB`, archive.perBlock.theirs] },
             { label: 'Written during warp sync', ours: ['2.24 GB', 2.24], theirs: ['2.36 GB', 2.36] },
           ],
         },

@@ -35,6 +35,10 @@ import { notkept } from '../ascii/notkept';
   })();
 </script>
 
+<script>
+  import '../scripts/ascii.ts';
+</script>
+
 <style is:global>
   /* Exactly one screen: the masthead, whatever its height, and the page
      under it, never scrolling. */
@@ -88,24 +92,20 @@ import { notkept } from '../ascii/notkept';
     .scene :global(.chain-phone) {
       display: none;
     }
-    .scene :global(.chain-small) {
+    .scene :global(.chain-full) {
       display: block;
     }
   }
   @media (min-width: 44rem) and (min-height: 34rem) {
-    .scene :global(.chain-small) {
-      display: none;
-    }
-    .scene :global(.chain-mid) {
-      display: block;
+    .scene :global(.chain-full) {
+      --ascii-size: 15px;
+      --ascii-line: 20px;
     }
   }
   @media (min-width: 60rem) and (min-height: 40rem) {
-    .scene :global(.chain-mid) {
-      display: none;
-    }
-    .scene :global(.chain-wide) {
-      display: block;
+    .scene :global(.chain-full) {
+      --ascii-size: 20px;
+      --ascii-line: 26px;
     }
   }
   @media (max-height: 24rem) {

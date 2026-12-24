@@ -66,6 +66,7 @@ const copyPage = doc.querySelector<HTMLButtonElement>('.copy-page');
 if (copyPage) {
   let reset = 0;
   copyPage.addEventListener('click', () => {
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') return;
     const text = fetch(copyPage.dataset.markdown!).then((response) => {
       if (!response.ok) throw new Error(`${copyPage.dataset.markdown}: ${response.status}`);
       return response.text();
@@ -211,10 +212,15 @@ interface Hit {
 
 let index: Promise<Page[]> | undefined;
 const load = () =>
-  (index ??= fetch('/docs/search.json').then((response) => {
-    if (!response.ok) throw new Error(`search index: ${response.status}`);
-    return response.json();
-  }));
+  (index ??= fetch('/docs/search.json')
+    .then((response) => {
+      if (!response.ok) throw new Error(`search index: ${response.status}`);
+      return response.json();
+    })
+    .catch((error) => {
+      index = undefined;
+      throw error;
+    }));
 
 // Case and the curly apostrophe do not matter; lengths stay, so a match's
 // place in the folded text is its place in the text.
@@ -340,6 +346,7 @@ for (const search of doc.querySelectorAll<HTMLElement>('[data-search]')) {
     if (!open) field.removeAttribute('aria-activedescendant');
   };
   const choose = (i: number) => {
+    if (i === active) return;
     active = i;
     list.querySelectorAll('[role="option"]').forEach((option, j) => {
       option.setAttribute('aria-selected', String(j === i));
@@ -353,6 +360,7 @@ for (const search of doc.querySelectorAll<HTMLElement>('[data-search]')) {
     const query = field.value.trim();
     if (!query) {
       hits = [];
+      active = -1;
       list.replaceChildren();
       show(false);
       return;
@@ -365,6 +373,7 @@ for (const search of doc.querySelectorAll<HTMLElement>('[data-search]')) {
     }
     if (field.value.trim() !== query) return;
     hits = find(pages, query);
+    active = -1;
     list.innerHTML = hits
       .map(
         (hit, i) =>

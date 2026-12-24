@@ -1,73 +1,37 @@
 ---
-// Spot: eight small drawings, one idea each, made from the cast. 120 × 120,
-// shown at about 96 px beside a few words. No labels, no frame, no motion but
-// a blink. Objects that stand (files, storehouse, blocks, crates) are
-// isometric; tables, strips and the door are flat, as the cast's table card
-// is. Every spot stands on the same ground line (GROUND), inks at the same
-// weight and fills about the same box, so any two side by side read as one set.
-//
+// Spot: small drawings made from the cast. 120 × 120, shown at about 88 px
+// beside a page heading. No labels, no frame, no motion but a blink.
 // Props:
-//   name   'state' | 'history' | 'keep' | 'query' | 'waste' | 'loop' | 'tests'
-//          | 'crates'. Without it, a contact sheet of all eight.
-import Block from '../cast/Block.astro';
+//   name   'state' | 'keep' | 'query'
 import Sealed from '../cast/Sealed.astro';
 import Kura from '../cast/Kura.astro';
 import Read from '../cast/Read.astro';
-import { blockUnit, sealedUnit, SEALED } from '../cast/cast';
 import { HOUSE, houseUnit } from '../cast/house';
-import { hand, handBox, handCurve, handIso, handLine, handRect, seedOf, type Vec } from '../../lib/hand';
+import { cutRect, type Vec } from '../../lib/hand';
 import { project, type Point } from '../../lib/iso';
 
-const NAMES = ['state', 'history', 'keep', 'query', 'waste', 'loop', 'tests', 'crates'] as const;
-type Name = (typeof NAMES)[number];
+type Name = 'state' | 'keep' | 'query';
 
 interface Props {
-  name?: Name;
+  name: Name;
 }
 const { name } = Astro.props;
 
 const LABELS: Record<Name, string> = {
   state: 'Three solid rows of a table, and a read come to the middle one',
-  history: 'A short stack of history files, asleep',
   keep: 'The storehouse with its door open and a history file on the step',
   query: 'A small ruled table with one cell solid and a read arriving at it',
-  waste: 'Two strips of the same height: an outlined long one and a solid shorter one',
-  loop: 'A door, and a read that goes in and comes straight back out in one loop',
-  tests: 'An outlined block and a solid block, both happy, with an equals sign between them',
-  crates: 'Five small solid crates stacked two, two and one',
 };
 
-// The ground every spot stands on: the lowest ink of each drawing.
 const GROUND = 104;
-// The middle of the drawing, across.
-const MID = 60;
-// Outline weight for the shapes drawn here, matching the cast at these sizes.
 const SW = 2.6;
 const FINE = 1.75;
 const num = (v: number) => Math.round(v * 10) / 10;
 
-// A box's eight corners, for fitting a drawing to the ground.
-const corners = ([x, y, z]: Point, [w, d, h]: Point): Point[] =>
-  [0, 1].flatMap((i) => [0, 1].flatMap((j) => [0, 1].map((k): Point => [x + i * w, y + j * d, z + k * h])));
-// The translate that puts the world origin where these points stand centred
-// across the spot with their lowest ink on the ground.
-function fit(points: Point[], u: number): Vec {
-  const s = points.map((p) => project(p, u));
-  const xs = s.map((p) => p[0]);
-  const low = Math.max(...s.map((p) => p[1]));
-  return [num(MID - (Math.min(...xs) + Math.max(...xs)) / 2), num(GROUND - SW / 2 - low)];
-}
-const place = ([x, y]: Vec) => `translate(${x} ${y})`;
-// A screen point of a world point, in spot coordinates, under a fit.
 const at = (p: Point, [ox, oy]: Vec, u: number): Vec => {
   const [sx, sy] = project(p, u);
   return [num(ox + sx), num(oy + sy)];
 };
-
-// A table and its rows are data, so they are ruled, their top-left and
-// bottom-right corners stepped in by `c` as every solid of the page is cut.
-const cutRect = (x: number, y: number, w: number, h: number, c: number) =>
-  `M${x + c} ${y}H${x + w}V${y + h - c}H${x + w - c}V${y + h}H${x}V${y + c}H${x + c}Z`;
 
 // state: three solid rows, a key cut from each value. The middle row has
 // slid out toward the read that came for it, like a drawer.
@@ -85,17 +49,11 @@ const stateRows = [0, 1, 2].map((k) => {
 const stateReadSize = 12;
 const stateRead: Vec = [stateRows[1].x - stateReadSize / 2 - 2, stateRows[1].mid];
 
-// history: a short stack, the foot placed so the lowest corner is on the ground.
-const historySize = 82;
-const historyFoot: Vec = [MID, num(GROUND - SW / 2 - ((SEALED.w + SEALED.d) / 2) * 0.5 * sealedUnit(historySize))];
-
 // keep: the storehouse, door open, a sealed file on the step before the door.
 const kuraSize = 78;
 const ku = houseUnit(kuraSize);
 const kuraFoot: Vec = [55, GROUND - 31];
-// Facing right, the door's middle is at world (D/2, 0, 0); the step lies before it.
 const keepFileSize = 36;
-// Clear of the plinth, so it lies on the step rather than on the wall's foot.
 const keepFile = at([HOUSE.D / 2 + 0.98, 0.04, 0], kuraFoot, ku);
 
 // query: a ruled table card, one cell solid, a read come to it from outside.
@@ -105,7 +63,6 @@ const tabH = tab.rowH * tab.rows;
 const tabY = GROUND - SW / 2 - tabH;
 const colX = tab.cols.reduce<number[]>((xs, w) => [...xs, xs[xs.length - 1] + w], [tab.x]);
 const tabCard = cutRect(tab.x, num(tabY), tabW, tabH, 6);
-// Table rules are measurement, so ruled straight.
 const tabRules =
   colX
     .slice(1, -1)
@@ -114,217 +71,51 @@ const tabRules =
 const pick = { col: 2, row: 1, inset: 3.5 };
 const pickCell = `M${colX[pick.col] + pick.inset} ${num(tabY + pick.row * tab.rowH + pick.inset)}h${tab.cols[pick.col] - 2 * pick.inset}v${tab.rowH - 2 * pick.inset}h${-(tab.cols[pick.col] - 2 * pick.inset)}Z`;
 const queryRead: Vec = [tab.x + tabW + 9, tabY + (pick.row + 0.5) * tab.rowH];
-
-// waste: two strips of one height from one ruled start. The solid one is
-// clearly shorter, and the block it ran sits on its end, done and happy.
-const strip = { x: 14, h: 16, long: 94, short: 62, gap: 7 };
-const stripTop = { solid: GROUND - SW / 2 - 2 * strip.h - strip.gap, open: GROUND - SW / 2 - strip.h };
-const wasteBlockSize = 38;
-const startRule = `M${strip.x - 5} ${stripTop.solid - 5}V${GROUND}`;
-
-// loop: a solid wall with a capped top, a doorway and its door swung open
-// toward us. The read's trip comes in low through the doorway, turns inside
-// and comes straight back out above, one loop, bringing its value. Where the
-// trip passes in front of the wall it is cut into it, so it reads as one line.
-const floor = GROUND - SW / 2;
-const wall = { x: 46, w: 62, top: 38 };
-const door = { x0: 55, x1: 80, top: 57 };
-const loopWall = handRect(wall.x, wall.top, wall.w, floor - wall.top, { seed: 700, round: 2.5 });
-const coping = handRect(wall.x - 4, wall.top - 7, wall.w + 8, 9, { seed: 704, round: 2 });
-const loopDoorway = hand(
-  [
-    [door.x0, floor + 1],
-    [door.x0, door.top],
-    [door.x1, door.top],
-    [door.x1, floor + 1],
-  ],
-  { seed: 701, round: 2.5 },
-);
-// The open leaf, hinged on the doorway's right, its free edge toward us.
-const loopLeaf = hand(
-  [
-    [door.x1, door.top],
-    [door.x1 + 16, door.top + 5],
-    [door.x1 + 16, floor],
-    [door.x1, floor],
-  ],
-  { closed: true, seed: 702, round: 2 },
-);
-const bend = { r: 7.5, x: door.x0 + 12, y: 83 };
-const [lowY, highY] = [bend.y + bend.r, bend.y - bend.r];
-const loopRead: Vec = [27, highY];
-const tripIn = handLine([8, lowY], [wall.x, lowY], { seed: 711, wobble: 0.3 });
-const tripOut = handLine([wall.x, highY], [loopRead[0] + 18, highY], { seed: 712, wobble: 0.3 });
-const tripCut = `M${wall.x} ${lowY}H${door.x0}M${door.x0} ${highY}H${wall.x}`;
-const tripTurn = handCurve(
-  [
-    [door.x0, lowY],
-    [bend.x, lowY - 0.3],
-    [bend.x + bend.r, bend.y],
-    [bend.x, highY + 0.3],
-    [door.x0, highY],
-  ],
-  { seed: 710, wobble: 0.3 },
-);
-
-// tests: two blocks face each other across an equals sign.
-const testSize = 42;
-const testFootY = num(GROUND - SW / 2 - 0.5 * blockUnit(testSize));
-const eq = { half: 6.5, gap: 4.2, y: testFootY - 17 };
-const equals = [-1, 1]
-  .map((k) => handLine([MID - eq.half, eq.y + k * eq.gap], [MID + eq.half, eq.y + k * eq.gap], { seed: 800 + k }))
-  .join('');
-
-// crates: five solid crates, two, two and one, a little wider than deep. The
-// top one carries the seal.
-const cu = 21;
-const crate = { w: 1.25, d: 1, h: 0.82 };
-const crateAt: Point[] = [
-  [0, 0, 0],
-  [crate.w, 0, 0],
-  [0, 0, crate.h],
-  [crate.w, 0, crate.h],
-  [crate.w / 2, 0, 2 * crate.h],
-];
-const pileFit = fit(
-  crateAt.flatMap((p) => corners(p, [crate.w, crate.d, crate.h])),
-  cu,
-);
-const crates = crateAt.map(([x, y, z], k) => {
-  const b = handBox(x, y, z, crate.w, crate.d, crate.h, cu, { seed: seedOf(400, k) });
-  // A lid line just under the top, on both faces that show.
-  const lz = z + crate.h - 0.2;
-  const lid = handIso(
-    [
-      [x, y + crate.d, lz],
-      [x + crate.w, y + crate.d, lz],
-      [x + crate.w, y, lz],
-    ],
-    cu,
-    { seed: seedOf(410, k), round: 0.8 },
-  );
-  return { ...b, lid };
-});
-const sealSquare = (half: number): Point[] => {
-  const [x, y, z] = crateAt[4];
-  const [cx, cy, cz] = [x + crate.w / 2, y + crate.d / 2, z + crate.h];
-  return [
-    [cx - half, cy - half, cz],
-    [cx + half, cy - half, cz],
-    [cx + half, cy + half, cz],
-    [cx - half, cy + half, cz],
-  ];
-};
-const crateSeal = handIso(sealSquare(0.24), cu, { closed: true, seed: 420, round: 1 });
-const crateSealInner = handIso(sealSquare(0.13), cu, { closed: true, seed: 421, round: 0.8 });
 ---
 
-{
-  name ? (
-    <svg
-      class:list={['ill', 'spot-ill', `spot-${name}`]}
-      viewBox="0 0 120 120"
-      width="120"
-      height="120"
-      role="img"
-      aria-label={LABELS[name]}
-      data-scene
-    >
-      {name === 'state' && (
-        <g>
-          {stateRows.map((r) => (
-            <>
-              <path class="spot-solid" stroke-linejoin="miter" d={r.body} />
-              <path class="spot-cut" stroke-width={FINE} stroke-linecap="butt" d={r.cut} />
-            </>
-          ))}
-          <Read x={stateRead[0]} y={stateRead[1]} size={stateReadSize} />
-        </g>
-      )}
+<svg
+  class:list={['ill', 'spot-ill', `spot-${name}`]}
+  viewBox="0 0 120 120"
+  width="120"
+  height="120"
+  role="img"
+  aria-label={LABELS[name]}
+  data-scene
+>
+  {
+    name === 'state' && (
+      <g>
+        {stateRows.map((r) => (
+          <>
+            <path class="spot-solid" stroke-linejoin="miter" d={r.body} />
+            <path class="spot-cut" stroke-width={FINE} stroke-linecap="butt" d={r.cut} />
+          </>
+        ))}
+        <Read x={stateRead[0]} y={stateRead[1]} size={stateReadSize} />
+      </g>
+    )
+  }
 
-      {name === 'history' && <Sealed x={historyFoot[0]} y={historyFoot[1]} size={historySize} n={4} />}
+  {
+    name === 'keep' && (
+      <g>
+        <Kura x={kuraFoot[0]} y={kuraFoot[1]} size={kuraSize} door="open" detail={0} />
+        <Sealed x={keepFile[0]} y={keepFile[1]} size={keepFileSize} />
+      </g>
+    )
+  }
 
-      {name === 'keep' && (
-        <g>
-          <Kura x={kuraFoot[0]} y={kuraFoot[1]} size={kuraSize} door="open" detail={0} />
-          <Sealed x={keepFile[0]} y={keepFile[1]} size={keepFileSize} />
-        </g>
-      )}
-
-      {name === 'query' && (
-        <g>
-          <path class="spot-open" stroke-width={SW} stroke-linejoin="miter" d={tabCard} />
-          <path class="spot-rule" stroke-linecap="butt" d={tabRules} />
-          <path class="spot-solid" stroke-linejoin="miter" d={pickCell} />
-          <Read x={queryRead[0]} y={queryRead[1]} size={12} dir={180} />
-        </g>
-      )}
-
-      {name === 'waste' && (
-        <g>
-          <path class="spot-rule" d={startRule} />
-          <path class="spot-solid" d={handRect(strip.x, stripTop.solid, strip.short, strip.h, { seed: 601, round: 2.5 })} />
-          <path class="spot-open" stroke-width={SW} d={handRect(strip.x, stripTop.open, strip.long, strip.h, { seed: 600, round: 2.5 })} />
-          <Block x={strip.x + strip.short - 15} y={stripTop.solid - 1.5} size={wasteBlockSize} tone="solid" mood="happy" face="left" />
-        </g>
-      )}
-
-      {name === 'loop' && (
-        <g>
-          <path class="spot-solid" d={loopWall} />
-          <path class="spot-solid" d={coping} />
-          <path class="spot-hole" d={loopDoorway} />
-          <path class="spot-trip" d={tripIn + tripTurn + tripOut} />
-          <path class="spot-trip spot-trip-cut" d={tripCut} />
-          <path class="spot-hatch" stroke-width={SW} d={loopLeaf} />
-          <Read x={loopRead[0]} y={loopRead[1]} size={12} dir={180} carry />
-        </g>
-      )}
-
-      {name === 'tests' && (
-        <g>
-          <Block x={MID - 32} y={testFootY} size={testSize} mood="happy" />
-          <Block x={MID + 32} y={testFootY} size={testSize} tone="solid" mood="happy" face="left" />
-          <path class="spot-ink" stroke-width={SW} d={equals} />
-        </g>
-      )}
-
-      {name === 'crates' && (
-        <g transform={place(pileFit)} stroke-width={SW}>
-          {crates.map((c) => (
-            <>
-              <path class="spot-solid" d={c.outline} />
-              <path class="spot-cut" d={c.inner} />
-              <path class="spot-cut" stroke-width={FINE} d={c.lid} />
-            </>
-          ))}
-          <path class="spot-cut" stroke-width={FINE} d={crateSeal} />
-          <path class="spot-cut" stroke-width="1.25" d={crateSealInner} />
-        </g>
-      )}
-    </svg>
-  ) : (
-    <div class="spot-sheet">
-      {NAMES.map((n) => (
-        <figure class="spot-card">
-          <div class="spot-box">
-            <Astro.self name={n} />
-          </div>
-          <figcaption class="mono spot-name">{n}</figcaption>
-        </figure>
-      ))}
-      {[96, 72].map((w) => (
-        <div class="spot-real" aria-hidden="true">
-          {NAMES.map((n) => (
-            <div class="spot-at" style={`width: ${w}px`}>
-              <Astro.self name={n} />
-            </div>
-          ))}
-        </div>
-      ))}
-    </div>
-  )
-}
+  {
+    name === 'query' && (
+      <g>
+        <path class="spot-open" stroke-width={SW} stroke-linejoin="miter" d={tabCard} />
+        <path class="spot-rule" stroke-linecap="butt" d={tabRules} />
+        <path class="spot-solid" stroke-linejoin="miter" d={pickCell} />
+        <Read x={queryRead[0]} y={queryRead[1]} size={12} dir={180} />
+      </g>
+    )
+  }
+</svg>
 
 <style>
   .spot-solid {
@@ -335,82 +126,13 @@ const crateSealInner = handIso(sealSquare(0.13), cu, { closed: true, seed: 421, 
     fill: var(--field);
     stroke: var(--ink);
   }
-  .spot-hatch {
-    fill: url(#hatch);
-    stroke: var(--ink);
-  }
   .spot-cut {
     fill: none;
     stroke: var(--field);
-  }
-  .spot-hole {
-    fill: var(--field);
-    stroke: var(--field);
-  }
-  .spot-ink {
-    fill: none;
-    stroke: var(--ink);
   }
   .spot-rule {
     fill: none;
     stroke: var(--ink-soft);
     stroke-width: 1.5;
-  }
-  .spot-trip {
-    fill: none;
-    stroke: var(--ink);
-    stroke-width: 2.4;
-    stroke-dasharray: 0.1 5.2;
-  }
-  .spot-trip-cut {
-    stroke: var(--field);
-  }
-
-  /* The contact sheet (the preview without a name). */
-  .spot-sheet {
-    display: grid;
-    grid-template-columns: repeat(4, 120px);
-    gap: 2rem 3rem;
-    justify-content: center;
-  }
-  .spot-card {
-    margin: 0;
-  }
-  .spot-box {
-    outline: 1px dashed var(--ink-faint);
-  }
-  .spot-box > :global(.ill) {
-    margin-inline: 0;
-  }
-  .spot-name {
-    margin-top: 0.5rem;
-    color: var(--ink-soft);
-    font-size: var(--size-small);
-    text-align: center;
-  }
-  .spot-real {
-    display: flex;
-    flex-wrap: wrap;
-    grid-column: 1 / -1;
-    gap: 1.5rem;
-    justify-content: center;
-    align-items: end;
-    padding-top: 1.5rem;
-    border-top: 1.5px solid var(--ink-faint);
-  }
-  .spot-at {
-    flex: none;
-  }
-  .spot-at > :global(.ill) {
-    width: 100%;
-    margin-inline: 0;
-  }
-  @media (max-width: 40rem) {
-    .spot-sheet {
-      grid-template-columns: repeat(2, 120px);
-    }
-    .spot-real {
-      flex-wrap: wrap;
-    }
   }
 </style>

@@ -17,8 +17,6 @@
 
   --field: var(--paper);
   --ink: var(--text-dark);
-  /* The other theme's field, for the theme switch. */
-  --field-other: var(--night);
   /* Secondary lines in drawings: ink mixed toward the field, flat. */
   --soft-share: 86%;
   --ink-soft: color-mix(in srgb, var(--ink) var(--soft-share), var(--field));
@@ -71,7 +69,6 @@
   :root:not([data-theme='light']) {
     --field: var(--night);
     --ink: var(--chalk);
-    --field-other: var(--paper);
     --soft-share: 70%;
     --solid-share: 70%;
     --text-ink: var(--ink);
@@ -83,7 +80,6 @@
 :root[data-theme='dark'] {
   --field: var(--night);
   --ink: var(--chalk);
-  --field-other: var(--paper);
   --soft-share: 70%;
   --solid-share: 70%;
   --text-ink: var(--ink);

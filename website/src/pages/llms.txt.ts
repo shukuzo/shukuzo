@@ -2,11 +2,10 @@
 // pages with their Markdown addresses and ledes.
 import type { APIRoute } from 'astro';
 import { groups } from '../lib/docs-nav';
-import { documentation, markdownHref, markdownResponse } from '../lib/docs-text';
+import { documentation, markdownResponse, markdownUrl } from '../lib/docs-text';
 
 export const GET: APIRoute = async ({ site }) => {
   const docs = await documentation();
-  const address = (slug: string) => (site ? new URL(markdownHref(slug), site).href : markdownHref(slug));
   const index = docs.find(({ slug }) => slug === 'index')!.entry;
   // The docs index's opening paragraph: its first block of plain text.
   const summary = (index.body ?? '')
@@ -19,7 +18,7 @@ export const GET: APIRoute = async ({ site }) => {
       `## ${group.name}\n\n` +
       docs
         .filter(({ group: name }) => name === group.name)
-        .map(({ slug, entry }) => `- [${entry.data.title}](${address(slug)}): ${entry.data.lede}`)
+        .map(({ slug, entry }) => `- [${entry.data.title}](${markdownUrl(slug, site)}): ${entry.data.lede}`)
         .join('\n'),
   );
   return markdownResponse(`# Shukuzo\n\n> ${summary}\n\n${sections.join('\n\n')}\n`, 'text/plain');

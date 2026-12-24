@@ -7,7 +7,6 @@
 //   bare?: boolean                           no masthead or footer (previews)
 //   footer?: boolean                         the footer (default true); a page
 //                                            of exactly one screen omits it
-//   nav?: { href: string; label: string }[]  the masthead's section links
 //   start?: string                           where the masthead's "Start a
 //                                            node" leads (default '#start')
 //   docs?: boolean                           a documentation page: the
@@ -37,7 +36,6 @@ interface Props {
   description: string;
   bare?: boolean;
   footer?: boolean;
-  nav?: { href: string; label: string }[];
   start?: string;
   docs?: boolean;
   card?: string;
@@ -49,7 +47,6 @@ const {
   description,
   bare = false,
   footer = true,
-  nav = [],
   start = '#start',
   docs = false,
   card = '/social.png',
@@ -59,8 +56,10 @@ const {
 
 // For whoever reads the page's source: the gate in plain characters, its bars
 // in the digits of real block hashes. A comment holds no "--".
-const source = `<!--\n${hashed(gate.card).map((row) => row.trimEnd()).join('\n')}\n\nEvery digit above is a Finney block hash, from #${gate.card.from.toLocaleString('en')}.\n-->`;
-if (source.slice(4, -3).includes('--')) throw new Error('the page source\'s gate would end its comment early');
+const source = signed
+  ? `<!--\n${hashed(gate.card).map((row) => row.trimEnd()).join('\n')}\n\nEvery digit above is a Finney block hash, from #${gate.card.from.toLocaleString('en')}.\n-->`
+  : '';
+if (signed && source.slice(4, -3).includes('--')) throw new Error('the page source\'s gate would end its comment early');
 
 ---
 
@@ -124,10 +123,6 @@ if (source.slice(4, -3).includes('--')) throw new Error('the page source\'s gate
           <rect class="ground" width="7" height="7"></rect>
           <line class="ink" x1="3.5" y1="0" x2="3.5" y2="7"></line>
         </pattern>
-        <pattern id="hatch-dense" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-          <rect class="ground" width="4" height="4"></rect>
-          <line class="ink" x1="2" y1="0" x2="2" y2="4"></line>
-        </pattern>
         <pattern id="lattice" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
           <rect class="ground" width="10" height="10"></rect>
           <line class="ink" x1="5" y1="0" x2="5" y2="10"></line>
@@ -136,7 +131,7 @@ if (source.slice(4, -3).includes('--')) throw new Error('the page source\'s gate
       </defs>
     </svg>
     {!bare && <a class="skip" href="#main">Skip to the content</a>}
-    {!bare && <Masthead nav={nav} start={start} docs={docs} />}
+    {!bare && <Masthead start={start} docs={docs} />}
     {
       docs ? (
         <slot />
@@ -150,7 +145,6 @@ if (source.slice(4, -3).includes('--')) throw new Error('the page source\'s gate
     <script>
       import '../scripts/drawings.ts';
       import '../scripts/feel.ts';
-      import '../scripts/ascii.ts';
     </script>
   </body>
 </html>

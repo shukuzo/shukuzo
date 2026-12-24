@@ -10,7 +10,7 @@
 //   headings: { depth: number; slug: string; text: string }[]
 // Slot: the page's text.
 import Base from './Base.astro';
-import Spot from '../components/page/Spot.astro';
+import Drawing from '../components/page/Drawing.astro';
 import Search from '../components/docs/Search.astro';
 import Toc from '../components/docs/Toc.astro';
 import { groups, pages, href } from '../lib/docs-nav';
@@ -96,7 +96,7 @@ const toc = headings.filter(({ depth }) => depth === 2 || depth === 3).length >=
           {
             spot && (
               <div class="page-spot" aria-hidden="true">
-                <Spot name={spot} size={88} />
+                <Drawing name="Spot" width={120} height={120} props={{ name: spot }} />
               </div>
             )
           }

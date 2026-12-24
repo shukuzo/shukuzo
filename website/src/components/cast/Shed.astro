@@ -1,34 +1,25 @@
 ---
 // Shed: the default node where it appears as an object. A plain outlined shed
 // with the storehouse's footprint, walls and roof, drawn with the same care:
-// board walls, a plain door, a small window. No face, no caricature.
+// a plain door and a small window.
 //
-// Props (as Kura):
+// Props:
 //   x, y     screen point of the foot, the centre of the footprint; default 0, 0
-//   size     screen width of the roof in px; default 200 (the same as a Kura of
-//            that size)
-//   door     'closed' (default) or 'open' (a single leaf swung out; the inside
-//            is hatched)
-//   facing   'right' (default) or 'left'
-//   detail   0, 1 or 2, chosen from size as for Kura (board lines at 2)
+//   size     screen width of the roof in px; default 200
+//   detail   0 or 1, chosen from size by default
 //   seed     the wobble; default taken from x, y and size
 //   class    on the outer group; other attributes pass through to it
 //   style    added after the position, for the illustration's own custom properties
-//
-// Structure: <g class="cast-shed" style="translate: x y"> around
-// <g class="cast-body">; the door is <g class="cast-door">.
 import '../../styles/cast.css';
 import { handEllipse, seedOf } from '../../lib/hand';
 import { project } from '../../lib/iso';
-import { HOUSE, houseBody, houseFrame, houseUnit, type Facing } from './house';
+import { HOUSE, houseBody, houseFrame, houseUnit } from './house';
 
 interface Props {
   x?: number;
   y?: number;
   size?: number;
-  door?: 'closed' | 'open';
-  facing?: Facing;
-  detail?: 0 | 1 | 2;
+  detail?: 0 | 1;
   seed?: number;
   class?: string;
   style?: string;
@@ -37,58 +28,36 @@ const {
   x = 0,
   y = 0,
   size = 200,
-  door = 'closed',
-  facing = 'right',
   seed: given,
   class: className,
   style: extra,
   ...rest
 } = Astro.props;
-const detail = Astro.props.detail ?? (size < 120 ? 0 : size < 300 ? 1 : 2);
+const detail = Astro.props.detail ?? (size < 120 ? 0 : 1);
 
-const { S, D, H } = HOUSE;
+const { S, D } = HOUSE;
 const seed = given ?? seedOf(x, y, size, 7);
 const u = houseUnit(size);
-const frame = houseFrame(facing, u, seed);
-const { ink, shape, prism, world } = frame;
+const frame = houseFrame('right', u, seed);
+const { ink, shape, world } = frame;
 const body = houseBody(frame);
 const sw = Math.round(Math.min(3, Math.max(2, 1.4 + size / 90)) * 10) / 10;
 const fine = detail === 0 ? 1.5 : 1.75;
 const num = (v: number) => Math.round(v * 10) / 10;
-
-// Boards: upright lines on both walls (the front's stop at the door and the gable).
-const boards =
-  detail === 2
-    ? [
-        ...Array.from({ length: 6 }, (_, i) => {
-          const f = (D * (i + 1)) / 7;
-          return ink([[f, 0, 0.04], [f, 0, H - 0.04]], { seed: 10 + i });
-        }),
-        ...[0.14, 0.32, S - 0.32, S - 0.14].map((s, i) => ink([[0, s, 0.04], [0, s, H - 0.04]], { seed: 20 + i })),
-      ].join('')
-    : '';
 
 // The door: a plain plank door in a plain frame.
 const dw = 0.5;
 const dh = 0.8;
 const [sL, sR] = [S / 2 - dw / 2, S / 2 + dw / 2];
 const opening = shape([[0, sL, 0], [0, sL, dh], [0, sR, dh], [0, sR, 0]], { seed: 30 });
-const planks = detail > 0 && door === 'closed' ? ink([[0, S / 2, 0.03], [0, S / 2, dh - 0.03]], { seed: 31 }) : '';
+const planks = detail > 0 ? ink([[0, S / 2, 0.03], [0, S / 2, dh - 0.03]], { seed: 31 }) : '';
 const handle =
-  detail > 0 && door === 'closed'
+  detail > 0
     ? (() => {
         const [px, py] = project(world([0, sR - 0.08, dh * 0.5]), u);
         return handEllipse(px, py, 0.025 * u, 0.03 * u, { seed: seed + 3 });
       })()
     : '';
-// Open: one leaf, hinged on the far side, swung out to 135 degrees.
-const c45 = Math.SQRT1_2;
-const leafLength = dw;
-const tip: [number, number] = [-c45 * leafLength, sR + c45 * leafLength];
-const leaf =
-  door === 'open' && detail > 0
-    ? prism([[0, sR], tip, [tip[0] - c45 * 0.05, tip[1] - c45 * 0.05], [-c45 * 0.05, sR - c45 * 0.05]], 0.02, dh, 40)
-    : [];
 
 // A small window on the side wall, with a cross bar.
 const win = { f0: D / 2 - 0.16, f1: D / 2 + 0.16, z0: 0.56, z1: 0.86 };
@@ -104,13 +73,11 @@ const cross =
   <g class="cast-body" stroke-width={sw}>
     <path class="cast-plain" d={body.side}></path>
     <path class="cast-plain" d={body.front}></path>
-    {boards && <path class="cast-ink" stroke-width={fine} d={boards} />}
     {window_ && <path class="cast-plain" stroke-width={fine} d={window_} />}
     {cross && <path class="cast-ink" stroke-width={fine} d={cross} />}
     <g class="cast-door">
-      <path class:list={[door === 'open' ? 'cast-shade' : 'cast-plain']} stroke-width={fine} d={opening}></path>
+      <path class="cast-plain" stroke-width={fine} d={opening}></path>
       {planks && <path class="cast-ink" stroke-width={fine} d={planks + handle} />}
-      {leaf.map((d) => <path class="cast-plain" stroke-width={fine} d={d} />)}
     </g>
     <path class="cast-plain" d={body.farSlope}></path>
     <path class="cast-plain" d={body.nearSlope}></path>

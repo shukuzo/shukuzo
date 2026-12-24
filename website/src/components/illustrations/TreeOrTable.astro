@@ -27,7 +27,7 @@ import Read from '../cast/Read.astro';
 import Tree from '../cast/Tree.astro';
 import { treeLayout } from '../cast/tree';
 import { blockUnit } from '../cast/cast';
-import type { Vec } from '../../lib/hand';
+import { cutRect, type Vec } from '../../lib/hand';
 
 const num = (v: number) => Math.round(v * 10) / 10;
 
@@ -259,7 +259,7 @@ const headY = 46;
 // the top-left and bottom-right as every solid of the page is, and its values
 // are straight bars.
 const CUT = 10;
-const tableOutline = `M${table.x + CUT} ${table.y}H${table.x + table.w}V${tableBottom - CUT}H${table.x + table.w - CUT}V${tableBottom}H${table.x}V${table.y + CUT}H${table.x + CUT}Z`;
+const tableOutline = cutRect(table.x, table.y, table.w, tableBottom - table.y, CUT);
 const rowRules = Array.from({ length: table.rows - 1 }, (_, k) => `M${table.x + 3} ${rowY(k + 1)}H${table.x + table.w - 3}`).join('');
 const headRule = `M${table.x + 3} ${rowY(0)}H${table.x + table.w - 3}`;
 const splitRule = `M${table.x + table.split} ${table.y + 3}V${tableBottom - 3}`;

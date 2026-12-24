@@ -1,8 +1,7 @@
 ---
 // A row of short points under an idea: a small strong title over two or three
 // soft lines each; one per row on phones. Four points stand two by two on
-// tablets and in one row on wide screens. With class "one", a single point
-// under a paragraph.
+// tablets and in one row on wide screens.
 // Props:
 //   items: { title: string; text: string }[]   backticked spans are code
 //   class?: string
@@ -52,12 +51,6 @@ const { items, class: className } = Astro.props;
       grid-template-columns: repeat(4, minmax(0, 1fr));
       column-gap: clamp(1.5rem, 3vw, 3rem);
     }
-  }
-
-  /* A single point stands under its paragraph, in the text column. */
-  .points.one {
-    grid-template-columns: minmax(0, 1fr);
-    margin-top: 0.5rem;
   }
 
   li {

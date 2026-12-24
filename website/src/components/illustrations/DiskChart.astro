@@ -21,8 +21,9 @@
 import Block from '../cast/Block.astro';
 import Sealed from '../cast/Sealed.astro';
 import { SEALED, blockUnit, sealedUnit } from '../cast/cast';
-import { handBox, handLine, seedOf } from '../../lib/hand';
+import { handBox, seedOf } from '../../lib/hand';
 import { project, type Point } from '../../lib/iso';
+import { archive } from '../../numbers';
 
 const num = (v: number) => Math.round(v * 10) / 10 + 0;
 
@@ -32,8 +33,8 @@ const num = (v: number) => Math.round(v * 10) / 10 + 0;
 // node-subtensor: estimated at the same height from Bittensor's documented
 // ~3.5 TB at block #7,929,000 (441 KB/block -> ~4.3 TB at #9,744,274, matching
 // operator reports of 4-5 TB).
-const PER_BLOCK = { ours: 42.4, theirs: 441 };
-const CHAIN = { ours: 413.462561e6, theirs: 4.3e9 };
+const PER_BLOCK = archive.perBlock;
+const CHAIN = { ours: archive.oursKb, theirs: archive.theirsKb };
 
 // A size in KB, as a person would say it: whole numbers from ten up, one
 // decimal below, in the largest unit that keeps it at one or more. An
@@ -139,7 +140,6 @@ const view = {
   y: Math.floor(Math.min(theirTop, at([D, 0, towerTop + topH])[1]) - 6),
 };
 const right = Math.ceil(sleeperFoot[0] + sleeper / 2 + 8);
-const groundLine = handLine([left - 10, ground], [right - 4, ground], { seed: 11, wobble: 0.6 });
 const W = right - view.x;
 const H = Math.ceil(ground + 6 - view.y);
 const pct = (v: number, of: number) => `${Math.round((v / of) * 1e5) / 1e3}%`;
@@ -275,12 +275,6 @@ const REST = TOPPED + 300;
   }
   .diskchart-open .diskchart-edge {
     stroke: var(--ink);
-  }
-
-  .diskchart-ground {
-    fill: none;
-    stroke: var(--ink-soft);
-    stroke-width: 1.5;
   }
 
   /* The story. Each of the tower's slabs hangs a little above its place,

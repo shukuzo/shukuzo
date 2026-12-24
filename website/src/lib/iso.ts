@@ -12,31 +12,6 @@ export function project([x, y, z]: Point, u: number): [number, number] {
   return [round((x - y) * cos30 * u), round((x + y) * 0.5 * u - z * u)];
 }
 
-/** A `points="…"` string. */
-export function pts(points: Point[], u: number): string {
-  return points.map((p) => project(p, u).join(',')).join(' ');
-}
-
-/** A `d="…"` string. */
-export function path(points: Point[], u: number, close = false): string {
-  const d = points.map((p, i) => (i ? 'L' : 'M') + project(p, u).join(' ')).join('');
-  return close ? d + 'Z' : d;
-}
-
-/**
- * The three visible faces of a box whose far corner is (x, y, z), as point
- * strings. `left` is the y + d face (it faces down-left), `right` the x + w face
- * (it faces down-right). The faces at x and at y are hidden.
- */
-export function box(x: number, y: number, z: number, w: number, d: number, h: number, u: number) {
-  const t = z + h;
-  return {
-    top: pts([[x, y, t], [x + w, y, t], [x + w, y + d, t], [x, y + d, t]], u),
-    left: pts([[x, y + d, t], [x + w, y + d, t], [x + w, y + d, z], [x, y + d, z]], u),
-    right: pts([[x + w, y + d, t], [x + w, y, t], [x + w, y, z], [x + w, y + d, z]], u),
-  };
-}
-
 /**
  * An SVG `matrix(…)` that lays flat artwork, drawn in px with its origin at
  * (0, 0), onto a plane through the world point `origin`:

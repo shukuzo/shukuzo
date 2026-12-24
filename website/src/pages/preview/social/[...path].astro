@@ -20,18 +20,15 @@ export async function getStaticPaths() {
   const art: Record<string, string> = {
     index: 'gate',
     glossary: 'gate',
-    'how-it-works': 'state',
     relations: 'state',
     'storage-entries': 'state',
     data: 'history',
     upgrading: 'history',
     'log-events': 'history',
-    keeping: 'keep',
     'quick-start': 'keep',
     docker: 'keep',
     service: 'keep',
     'from-node-subtensor': 'keep',
-    sql: 'query',
     recipes: 'query',
     'block-examples': 'query',
     functions: 'query',
@@ -47,7 +44,8 @@ export async function getStaticPaths() {
     cli: 'crates',
   };
   const entries = await getCollection('docs');
-  const unmapped = entries.filter((entry) => !art[entry.id]).map((entry) => `${entry.id}.md`);
+  const pick = (entry: (typeof entries)[number]) => entry.data.spot ?? art[entry.id];
+  const unmapped = entries.filter((entry) => !pick(entry)).map((entry) => `${entry.id}.md`);
   if (unmapped.length) throw new Error(`no card art for ${unmapped.join(', ')}`);
   return [
     {
@@ -59,15 +57,18 @@ export async function getStaticPaths() {
         master: gate.card,
       },
     },
-    ...entries.map((entry) => ({
-      params: { path: entry.id },
-      props: {
-        title: entry.data.title,
-        lede: entry.data.lede,
-        home: false,
-        master: art[entry.id] === 'gate' ? gate.card : spot[art[entry.id]],
-      },
-    })),
+    ...entries.map((entry) => {
+      const kind = pick(entry)!;
+      return {
+        params: { path: entry.id },
+        props: {
+          title: entry.data.title,
+          lede: entry.data.lede,
+          home: false,
+          master: kind === 'gate' ? gate.card : spot[kind],
+        },
+      };
+    }),
   ];
 }
 
@@ -99,6 +100,10 @@ const { title, lede, home, master } = Astro.props;
     )
   }
 </Base>
+
+<script>
+  import '../../../scripts/ascii.ts';
+</script>
 
 <style>
   .card {

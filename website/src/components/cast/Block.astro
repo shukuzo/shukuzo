@@ -58,7 +58,6 @@ interface Props {
   face?: 'left' | 'right';
   blink?: boolean;
   hop?: boolean;
-  pose?: string;
   seed?: number;
   class?: string;
   style?: string;
@@ -73,7 +72,6 @@ const {
   face = 'right',
   blink = false,
   hop = false,
-  pose,
   seed: given,
   class: className,
   style: extra,
@@ -119,7 +117,7 @@ const style = `translate:${n(x)}px ${n(y)}px` + (blinks ? `;--cast-blink-period:
 ---
 
 <g class:list={['cast-block', `cast-${tone}`, blinks && 'cast-blinks', className]} style={style + (extra ? `;${extra}` : '')} {...rest}>
-  <g class:list={['cast-body', hop && 'cast-hop']} stroke-width={sw} style={pose ? `transform:${pose}` : undefined}>
+  <g class:list={['cast-body', hop && 'cast-hop']} stroke-width={sw}>
   <g class="cast-poke">
     <path class="cast-skin" d={box.outline}></path>
     <path class="cast-edge" d={box.inner}></path>

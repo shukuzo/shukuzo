@@ -17,8 +17,6 @@ interface Props {
   line?: string;
 }
 const { id, title, name, line } = Astro.props;
-// A hyphenated name (node-subtensor) breaks at a space, never at its hyphen.
-const words = title?.split(/(\S+-\S+)/);
 ---
 
 <section class="section wrap" id={id} aria-labelledby={`${id}-title`}>
@@ -27,7 +25,7 @@ const words = title?.split(/(\S+-\S+)/);
       <div class="top">
         {name && <p class="attribute">{name}</p>}
         <h2 id={`${id}-title`} class="title">
-          {words!.map((w, i) => (i % 2 ? <span class="whole">{w}</span> : w))}
+          <Inline text={title} />
         </h2>
         {line && (
           <p class="line">
@@ -41,9 +39,6 @@ const words = title?.split(/(\S+-\S+)/);
 </section>
 
 <style>
-  .whole {
-    white-space: nowrap;
-  }
   /* Wide apart between ideas, close within one. */
   .section {
     display: grid;

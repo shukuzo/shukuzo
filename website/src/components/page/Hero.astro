@@ -19,7 +19,7 @@ interface Props {
   text: string;
   start: { href: string; label: string };
   docs: { href: string; label: string };
-  stats: { name?: string; value: string; unit?: string; label: string; note?: string }[];
+  stats: { value: string; unit?: string; label: string; note?: string }[];
 }
 const { headline, text, start, docs, stats } = Astro.props;
 ---
@@ -40,7 +40,7 @@ const { headline, text, start, docs, stats } = Astro.props;
       <Drawing name="HeroKura" width={760} height={520} />
     </div>
   </div>
-  <Stats class="stats" inline items={stats} />
+  <Stats class="stats" items={stats} />
 </section>
 
 <style>
@@ -55,16 +55,14 @@ const { headline, text, start, docs, stats } = Astro.props;
     gap: clamp(1.5rem, 3vw, 2rem) clamp(2rem, 3.5vw, 3rem);
   }
 
-  .hero {
-    line-height: 1.02;
-  }
-  .hero .line {
-    display: block;
-  }
   /* The joining words a step toward the field, nearer the ink than soft
      text, so the line reads as one sentence with its stressed words in ink. */
   .hero {
     color: color-mix(in srgb, var(--ink) 80%, var(--field));
+    line-height: 1.02;
+  }
+  .hero .line {
+    display: block;
   }
   .hero :global(.stress) {
     color: var(--ink);

@@ -6,6 +6,7 @@ import { pages } from './docs-nav';
 
 // A page's Markdown address: /docs/<slug>.md, and /docs/index.md for /docs.
 export const markdownHref = (slug: string) => `/docs/${slug}.md`;
+export const markdownUrl = (slug: string, site?: URL) => (site ? new URL(markdownHref(slug), site).href : markdownHref(slug));
 
 // A link to a documentation page leads to its Markdown, its fragment kept.
 const relink = (body: string) =>

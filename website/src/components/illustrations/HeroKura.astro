@@ -31,65 +31,33 @@ import Kura from '../cast/Kura.astro';
 import Read from '../cast/Read.astro';
 import { BLOCK_HEIGHT, SEALED, blockStep, blockUnit } from '../cast/cast';
 import { HOUSE, houseUnit } from '../cast/house';
-import { hand } from '../../lib/hand';
+import { cutRect, hand, hull as convexHull, random } from '../../lib/hand';
 import { project, type Point } from '../../lib/iso';
 
 type Vec = [number, number];
 const num = (v: number) => Math.round(v * 10) / 10;
 
 // ---------------------------------------------------------------- the frame
-// Two compositions of the same story. 'compact', close to 4:3, sits beside
-// the hero's text at every width; 'wide' is a full-width strip. Only the
-// chosen one is drawn.
-interface Props {
-  layout?: 'compact' | 'wide';
-}
-const { layout = 'compact' } = Astro.props;
-const LAYOUTS = {
-  wide: {
-    W: 1280,
-    H: 540,
-    SIZE: 430,
-    C: [692, 384] as Vec,
-    BLOCK: 56,
-    SPACING: 84,
-    RUN: 6, // places along the gable end before the line turns
-    jitter: 1, // how loose the line stands
-    PLACES: 9,
-    bench: 3.3,
-    upper: 2.12,
-    stacks: [[3.08, 5], [2.64, 6], [2.2, 4], [1.76, 6], [1.32, 3]] as [number, number][],
-    upperStacks: [[3.08, 3], [2.64, 5], [2.2, 2]] as [number, number][],
-    card: { x: 1126, y: 236, w: 118, h: 96 },
-    readBelow: true,
-    pair: [150, 470] as Vec | null,
-    ribbon: { gap: 50, length: 170, size: 18 },
-    dropAt: 2000,
-    loner: null as Vec | null,
-  },
-  compact: {
-    W: 760,
-    H: 520,
-    SIZE: 390,
-    C: [463, 372] as Vec,
-    BLOCK: 48,
-    SPACING: 72,
-    RUN: 4,
-    jitter: 0.5,
-    PLACES: 5,
-    bench: 2.45,
-    upper: 1.72,
-    stacks: [[2.18, 3], [1.75, 4], [1.32, 3]] as [number, number][],
-    upperStacks: [[2.18, 4], [1.8, 2]] as [number, number][],
-    card: { x: 640, y: 28, w: 104, h: 84 },
-    readBelow: true,
-    pair: [62, 168] as Vec | null,
-    ribbon: { gap: 40, length: 300, size: 18 },
-    dropAt: 1400,
-    loner: [196, 112] as Vec | null, // one block asleep off the line
-  },
+const L = {
+  W: 760,
+  H: 520,
+  SIZE: 390,
+  C: [463, 372] as Vec,
+  BLOCK: 48,
+  SPACING: 72,
+  RUN: 4,
+  jitter: 0.5,
+  PLACES: 5,
+  bench: 2.45,
+  upper: 1.72,
+  stacks: [[2.18, 3], [1.75, 4], [1.32, 3]] as [number, number][],
+  upperStacks: [[2.18, 4], [1.8, 2]] as [number, number][],
+  card: { x: 640, y: 28, w: 104, h: 84 },
+  pair: [62, 168] as Vec | null,
+  ribbon: { gap: 40, length: 300, size: 18 },
+  dropAt: 1400,
+  loner: [196, 112] as Vec | null, // one block asleep off the line
 };
-const L = LAYOUTS[layout];
 const W = L.W;
 const H_VIEW = L.H;
 const SIZE = L.SIZE;
@@ -107,19 +75,8 @@ const at = (p: Point): Vec => {
 const ink = (points: Point[], seed: number, closed = true) => hand(points.map(at), { closed, seed });
 const poly = (points: Point[]) => points.map(at).map((v) => v.map(num).join(',')).join(' ');
 /** The screen outline of a solid: the convex hull of its corners. */
-const hull = (corners: Point[]) => {
-  const pts = corners.map(at);
-  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const cross = (o: Vec, a: Vec, b: Vec) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-  const half = (list: Vec[]) =>
-    list.reduce<Vec[]>((h, p) => {
-      while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop();
-      return [...h, p];
-    }, []);
-  const lower = half(pts);
-  const upper = half([...pts].reverse());
-  return 'M' + [...lower.slice(0, -1), ...upper.slice(0, -1)].map((v) => v.map(num).join(',')).join(' ') + 'Z';
-};
+const hull = (corners: Point[]) =>
+  'M' + convexHull(corners.map(at)).map((v) => v.map(num).join(',')).join(' ') + 'Z';
 /** The screen outline of a face swept through space. */
 const swept = (face: Point[], move: Point) => hull([...face, ...face.map(([f, s, z]) => [f + move[0], s + move[1], z + move[2]] as Point)]);
 
@@ -127,7 +84,6 @@ const swept = (face: Point[], move: Point) => hull([...face, ...face.map(([f, s,
 // The door's opening on the gable end (Kura, detail 2), and the room in
 // front of it a block passes through on its way in.
 const DOOR = { s0: S / 2 - 0.28, s1: S / 2 + 0.28, h: 0.74 };
-const gable: Point[] = [[0, 0, 0], [0, S, 0], [0, S, H], [0, S / 2, H + HOUSE.R], [0, 0, H]];
 const doorway = (f: number): Point[] => [[f, DOOR.s0, 0], [f, DOOR.s1, 0], [f, DOOR.s1, DOOR.h], [f, DOOR.s0, DOOR.h]];
 // The door's near leaf, open to 135 degrees as Kura draws it: it stands
 // between the viewer and every block of the line, so it covers them where
@@ -252,10 +208,6 @@ const card = L.card;
 const rowGap = (card.h - 24) / 4;
 const rows = [0, 1, 2, 3].map((k) => card.y + 21 + rowGap * (k + 0.5));
 const cell = { x: card.x + card.w * 0.54, y: rows[2], w: card.w * 0.32 };
-// A rectangle whose top-left and bottom-right corners step in by `s`, and a
-// value bar's length, to the whole pixel.
-const cutRect = (x: number, y: number, w: number, h: number, s: number) =>
-  `M${x + s} ${y}H${x + w}V${y + h - s}H${x + w - s}V${y + h}H${x}V${y + s}H${x + s}Z`;
 const bar = (length: number) => Math.round(length * (card.w / 118));
 // The read stops just right of the rightmost corner of the top file of the
 // farthest stack on the upper shelf: a read and a file are both ink, so it
@@ -445,15 +397,6 @@ const queue = line('q', places, DROP_AT);
 // screen, y across them on the ground. The head is at x = 0; the tail runs
 // toward +x (sign 1) or -x (sign -1).
 const HEX = '0123456789abcdef';
-function random(seed: number) {
-  let a = seed;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const STEPS = 30; // cells the stream moves in a loop, a whole byte (three) every 600 ms
 const PERIOD = STEPS; // cells before a lane's bytes repeat, so the loop's end meets its start
 const HEAD = 3; // the head cells that lift off for each new block
@@ -592,10 +535,6 @@ const pairAfter = pair ? queue.findIndex((b) => b.final[1] > pair[1]) : -1;
     data-loop={LOOP}
   >
     <defs>
-      <mask id="herokura-leaf" maskUnits="userSpaceOnUse" x="0" y="0" width={W} height={H_VIEW}>
-        <rect width={W} height={H_VIEW} fill="white"></rect>
-        <path d={nearLeaf} fill="black"></path>
-      </mask>
       <mask id="herokura-door" maskUnits="userSpaceOnUse" x="0" y="0" width={W} height={H_VIEW}>
         <rect width={W} height={H_VIEW} fill="white"></rect>
         <path d={houseOutline} fill="black"></path>

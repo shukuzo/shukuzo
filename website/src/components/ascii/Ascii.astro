@@ -44,7 +44,7 @@ const html = text
     return out;
   })
   .join('\n');
-const style = `width:${(cols * size * 0.6).toFixed(1)}px;height:${rows * line}px;font-size:${size}px;line-height:${line}px`;
+const style = `--cols:${cols};--rows:${rows};--cell-size:${size}px;--cell-line:${line}px`;
 ---
 
 <pre
@@ -59,10 +59,14 @@ const style = `width:${(cols * size * 0.6).toFixed(1)}px;height:${rows * line}px
   .ascii {
     display: block;
     flex: none;
+    width: calc(var(--cols) * var(--ascii-size, var(--cell-size)) * 0.6);
+    height: calc(var(--rows) * var(--ascii-line, var(--cell-line)));
     margin: 0;
     overflow: hidden;
     color: var(--ink);
+    font-size: var(--ascii-size, var(--cell-size));
     font-weight: 600;
+    line-height: var(--ascii-line, var(--cell-line));
     font-variation-settings: 'GRAD' -50;
     font-variant-ligatures: none;
     font-kerning: none;
@@ -71,38 +75,30 @@ const style = `width:${(cols * size * 0.6).toFixed(1)}px;height:${rows * line}px
     contain: strict;
     user-select: none;
     -webkit-user-select: none;
-  }
-  /* Where a cell spans a fraction of a device pixel (pixel ratios such as
-     1.25 or 2.625), block glyphs and solid cells side by side leave hairline
-     gaps; a hairline of their own colour closes them. Hex digits, soft or
-     faint or cut out of a solid cell, keep their weight. */
-  .ascii {
+    /* Where a cell spans a fraction of a device pixel (pixel ratios such as
+       1.25 or 2.625), block glyphs and solid cells side by side leave hairline
+       gaps; a hairline of their own colour closes them. Hex digits, soft or
+       faint or cut out of a solid cell, keep their weight. */
     -webkit-text-stroke: 0.3px currentColor;
   }
   .ascii u,
   .ascii i,
   .ascii b {
     -webkit-text-stroke: 0;
-  }
-  .ascii b {
-    box-shadow: 0 0 0 0.5px var(--ink);
-  }
-  .ascii u,
-  .ascii i,
-  .ascii b {
     font-style: inherit;
     font-weight: inherit;
     text-decoration: none;
+  }
+  .ascii b {
+    background: var(--ink);
+    color: var(--field);
+    box-shadow: 0 0 0 0.5px var(--ink);
   }
   .ascii u {
     color: var(--ink-soft);
   }
   .ascii i {
     color: var(--ink-faint);
-  }
-  .ascii b {
-    background: var(--ink);
-    color: var(--field);
   }
   .ascii.cut-soft b {
     color: var(--ink-soft);

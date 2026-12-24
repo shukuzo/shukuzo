@@ -39,7 +39,6 @@ interface Props {
   seed?: number;
   path?: number | boolean;
   old?: number;
-  grow?: boolean;
   class?: string;
   style?: string;
 }
@@ -52,7 +51,6 @@ const {
   seed = 1,
   path,
   old = 0,
-  grow = false,
   class: className,
   style: extra,
   ...rest
@@ -115,7 +113,7 @@ const oldCopies = layout.old.map((points, k) => ({
 const state = (on: boolean) => (lit ? (on ? 'is-path' : 'is-dim') : null);
 ---
 
-<g class:list={['cast-tree', grow && 'cast-grow', className]} style={`translate:${num(x)}px ${num(y)}px` + (extra ? `;${extra}` : '')} {...rest}>
+<g class:list={['cast-tree', className]} style={`translate:${num(x)}px ${num(y)}px` + (extra ? `;${extra}` : '')} {...rest}>
   <g class="cast-body">
     {
       oldCopies.map((copy) => (

@@ -35,8 +35,9 @@ interface Piece {
 }
 
 function read(pre: HTMLElement): Piece {
-  const cell = parseFloat(pre.style.fontSize) * 0.6;
-  const line = parseFloat(pre.style.lineHeight);
+  const cs = getComputedStyle(pre);
+  const cell = parseFloat(cs.fontSize) * 0.6;
+  const line = parseFloat(cs.lineHeight);
   const nodes: Text[] = [];
   const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) nodes.push(walker.currentNode as Text);

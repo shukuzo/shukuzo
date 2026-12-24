@@ -13,6 +13,7 @@
 // prints, then at the result as its rows arrive.
 import Block from '../cast/Block.astro';
 import { blockUnit } from '../cast/cast';
+import { sqlTokens } from '../../lib/sql.mjs';
 
 type Kind = 'block' | 'num' | 'text' | 'hex' | 'name';
 interface Question {
@@ -125,22 +126,12 @@ ORDER BY uid`,
 // after a comma, before a quoted name or literal, or after the dot between a
 // quoted pallet and its entry; never inside a call's parentheses or between
 // BETWEEN's bounds. A full address can wrap inside its quotes on a phone.
-const keywords = new Set(
-  'SELECT FROM JOIN LEFT USING ON AND WHERE UNNEST BETWEEN GROUP BY ORDER AS IS NOT NULL IN DESC'.split(' '),
-);
 const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-function markup(line: string): string {
-  const token = /(X'[0-9a-f…]*')|('[^']*'|"[^"]*")|([A-Za-z_][A-Za-z0-9_]*)|([^A-Za-z_'"]+)/g;
-  let out = '';
-  for (const [, bytes, quoted, word, rest] of line.matchAll(token)) {
-    if (bytes) out += `<span class="sqldesk-bytes">${bytes}</span>`;
-    else if (quoted) out += escape(quoted);
-    else if (word) out += keywords.has(word) ? `<b>${word}</b>` : word;
-    else out += escape(rest);
-  }
-  return out;
-}
-const breaks = / (?=(?:AND|ON|AS|OR|BETWEEN)\b|"|'|X')|(?<=,) |(?<="\.)(?=")/g;
+const markup = (line: string) =>
+  sqlTokens(line)
+    .map(([kind, value]) => (kind === 'keyword' ? `<b>${value}</b>` : escape(value)))
+    .join('');
+const breaks = / (?=(?:AND|ON|AS|OR|BETWEEN)\b|')|(?<=,) /g;
 const bounds = /BETWEEN \d+$/;
 const depth = (text: string) => (text.match(/\(/g)?.length ?? 0) - (text.match(/\)/g)?.length ?? 0);
 function pieces(line: string): string {
@@ -502,9 +493,6 @@ const glance = Math.round(sitterUnit * 0.13 * 10) / 10;
   .sqldesk-line :global(b) {
     font-weight: 650;
   }
-  .sqldesk-line :global(.sqldesk-bytes) {
-    color: var(--ink-soft);
-  }
 
   /* The result: a ruled table. A result narrower than every column needs
      leaves out the columns marked wide. */
@@ -647,16 +635,9 @@ const glance = Math.round(sitterUnit * 0.13 * 10) / 10;
     }
     .sqldesk-ask {
       padding: 0.65rem 0.9rem 0.7rem;
-      font-size: var(--size-body);
     }
     .sqldesk-sitter {
       right: 1.5rem;
-    }
-    .sqldesk-code {
-      font-size: var(--size-small);
-    }
-    .sqldesk-table {
-      font-size: var(--size-small);
     }
     .sqldesk-table th,
     .sqldesk-table td {
@@ -668,7 +649,6 @@ const glance = Math.round(sitterUnit * 0.13 * 10) / 10;
     .sqldesk-status {
       grid-template-columns: minmax(0, 1fr) auto;
       gap: 0 1.5rem;
-      font-size: var(--size-small);
     }
     .sqldesk-range {
       order: 0;
