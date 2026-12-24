@@ -338,22 +338,36 @@ impl Reads for StorageCursor {
             if batch.len() >= rpc::STORAGE_QUERY_BUF {
                 break;
             }
-            let StorageQuery { key, query_type } = if let Some(scan) = &mut self.descendants {
-                let Some(key) = scan.keys.next_key(&self.state) else {
-                    self.descendants = None;
-                    continue;
+            let (StorageQuery { key, query_type }, value) =
+                if let Some(scan) = &mut self.descendants {
+                    let next = if matches!(scan.query_type, StorageQueryType::DescendantsValues) {
+                        let pair = scan.keys.next_pair(&self.state).transpose();
+                        pair.map_err(Box::new)?.map(|(key, value)| (key, Some(value)))
+                    } else {
+                        let key = scan.keys.next_key(&self.state).transpose();
+                        key.map_err(Box::new)?.map(|key| (key, None))
+                    };
+                    let Some((key, value)) = next else {
+                        self.descendants = None;
+                        continue;
+                    };
+                    (StorageQuery { key, query_type: scan.query_type }, value)
+                } else {
+                    let Some(item) = self.items.next() else { return Ok(ControlFlow::Break(())) };
+                    if item.query_type.descends() {
+                        let keys = rpc::open_iter(&self.state, &item.key, self.child.clone())?;
+                        self.descendants = Some(Descendants { keys, query_type: item.query_type });
+                        continue;
+                    }
+                    (item, None)
                 };
-                StorageQuery { key: key.map_err(Box::new)?, query_type: scan.query_type }
-            } else {
-                let Some(item) = self.items.next() else { return Ok(ControlFlow::Break(())) };
-                if item.query_type.descends() {
-                    let keys = rpc::open_iter(&self.state, &item.key, self.child.clone())?;
-                    self.descendants = Some(Descendants { keys, query_type: item.query_type });
-                    continue;
-                }
-                item
+            let result = match value {
+                Some(value) => StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value)),
+                None => match self.read(&key, query_type)? {
+                    Some(result) => result,
+                    None => continue,
+                },
             };
-            let Some(result) = self.read(&key, query_type)? else { continue };
             batch.push(ArchiveStorageEvent::Storage(StorageResult {
                 key: sc_rpc_spec_v2::hex_string(&key),
                 result,
