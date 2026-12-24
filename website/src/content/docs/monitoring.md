@@ -11,7 +11,7 @@ shukuzo status
 ```
 
 ```text
-Shukuzo 0.1.2  running 2h35m  observed 0.7 s ago
+Shukuzo 0.1.3  running 2h35m  observed 0.7 s ago
 
 Chain     best #9,744,365  finalized #9,744,363  40 peers
 Store     drained #9,744,351  applied #9,740,287
