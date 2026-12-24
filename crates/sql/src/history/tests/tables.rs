@@ -1381,12 +1381,9 @@ async fn aligned_query_exports_share_their_field() {
     assert!(!ipc.schema.is_empty());
 
     let session = tests::session(&store, 64 << 20).await;
-    let (caller_schema, batch) = tokio::task::spawn_blocking(move || {
-        let mut reader = session.execute(sql, Vec::new()).unwrap();
-        (reader.schema(), reader.next().unwrap().unwrap())
-    })
-    .await
-    .unwrap();
+    let mut rows = session.stream(sql, Vec::new()).await.unwrap();
+    let caller_schema = rows.schema();
+    let batch = rows.try_next().await.unwrap().unwrap();
     assert!(Arc::ptr_eq(&batch.schema(), &caller_schema));
     let detached = caller_schema.field(0).data_type();
     let actual = batch.column(0).data_type();

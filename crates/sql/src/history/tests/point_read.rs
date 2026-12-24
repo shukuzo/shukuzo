@@ -342,7 +342,7 @@ async fn reads_only_located_pages() {
 }
 
 #[tokio::test]
-async fn version_key_reads_within_its_file_in_a_small_pool() {
+async fn version_key_reads_within_its_file() {
     let count = 8192_u32;
     let first: BTreeMap<_, _> = core::iter::once((
         well_known_keys::CODE.to_vec(),
@@ -856,38 +856,25 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
     );
 
     let statement = tests::session(&store, 64 << 20).await;
-    let rows = tokio::task::spawn_blocking(move || {
-        let mut parameter = statement
-            .execute(
-                "SELECT value.account = $1 FROM Measure.Map WHERE key_0 = $1",
-                vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(first)), None)],
-            )
-            .unwrap();
-        let rows = parameter.next().unwrap().unwrap();
-        assert!(parameter.next().is_none());
-        rows
-    })
-    .await
-    .unwrap();
+    let rows = statement
+        .execute(
+            "SELECT value.account = $1 FROM Measure.Map WHERE key_0 = $1",
+            vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(first)), None)],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         ScalarValue::try_from_array(rows.column(0), 0).unwrap(),
         ScalarValue::Boolean(Some(true))
     );
 
-    for (sql, values) in [
-        (format!("SELECT value FROM Measure.Map WHERE key_0 = '{second}'"), Vec::new()),
-        (format!("SELECT from_ss58('{second}')"), Vec::new()),
+    for sql in [
+        format!("SELECT value FROM Measure.Map WHERE key_0 = '{second}'"),
+        format!("SELECT from_ss58('{second}')"),
     ] {
         let statement = tests::session(&store, 64 << 20).await;
-        let (sql, failure) = tokio::task::spawn_blocking(move || {
-            let failure = match statement.execute(&sql, values) {
-                Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
-                Err(error) => shukuzo_core::error::report(&error),
-            };
-            (sql, failure)
-        })
-        .await
-        .unwrap();
+        let error = statement.execute(&sql, Vec::new()).await.unwrap_err();
+        let failure = shukuzo_core::error::report(&error);
         assert!(failure.contains(&second), "{sql}: {failure}");
     }
     for (sql, values) in [
@@ -898,12 +885,7 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
         ),
     ] {
         let statement = tests::session(&store, 64 << 20).await;
-        let (sql, batch) = tokio::task::spawn_blocking(move || {
-            let mut reader = statement.execute(&sql, values).unwrap();
-            (sql, reader.next().unwrap().unwrap())
-        })
-        .await
-        .unwrap();
+        let batch = statement.execute(&sql, values).await.unwrap();
         assert_eq!(
             ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
             ScalarValue::Boolean(Some(false)),
@@ -1048,13 +1030,7 @@ async fn cross_join_retains_typed_list_fields() {
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT a.value AS first, b.value AS second
         FROM Measure.Samples a CROSS JOIN Measure.Samples b";
-    let batches = tokio::task::spawn_blocking(move || {
-        session.execute(sql, Vec::new()).unwrap().collect::<Result<Vec<_>, _>>()
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    let [batch] = <[RecordBatch; 1]>::try_from(batches).unwrap();
+    let batch = session.execute(sql, Vec::new()).await.unwrap();
     assert_eq!(batch.num_rows(), 1);
     let DataType::List(item) = batch.column(0).data_type() else { panic!("typed list") };
     assert_eq!(item.data_type(), &DataType::UInt16);
@@ -1130,14 +1106,9 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
     let mut no_fmt = tests::session(&no_fmt_store, 64 << 20).await;
     let blocks = tests::rows(&mut no_fmt, "SELECT block FROM blocks WHERE block = 4094").await;
     assert_eq!(blocks.num_rows(), 1);
-    let error = tokio::task::spawn_blocking(move || {
-        match no_fmt.execute("SELECT value.account FROM Measure.Map", Vec::new()) {
-            Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
-            Err(error) => shukuzo_core::error::report(&error),
-        }
-    })
-    .await
-    .unwrap();
+    let error =
+        no_fmt.execute("SELECT value.account FROM Measure.Map", Vec::new()).await.unwrap_err();
+    let error = shukuzo_core::error::report(&error);
     assert!(
         error.contains("ss58 requires properties.ss58Format in the chain specification"),
         "{error}"
@@ -1210,31 +1181,18 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
     );
 
     let sql = "EXPLAIN SELECT value FROM chain.Measure.Digest VERSION AS OF 4095";
-    let plan = tokio::task::spawn_blocking(move || {
-        session.execute(sql, Vec::new()).unwrap().next().unwrap().unwrap()
-    })
-    .await
-    .unwrap();
+    let plan = session.execute(sql, Vec::new()).await.unwrap();
     let details = plan.column(1).as_string::<i32>();
     assert!(details.iter().flatten().any(|line| line.starts_with("Measure.Digest block 4095 ")));
 
     let param_session = tests::session(&store, 64 << 20).await;
-    let batch = tokio::task::spawn_blocking(move || {
-        param_session
-            .execute(
-                "SELECT value = $1 FROM Measure.Digest",
-                vec![ScalarAndMetadata::new(
-                    ScalarValue::Utf8(Some(String::from("0x01020304"))),
-                    None,
-                )],
-            )
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let batch = param_session
+        .execute(
+            "SELECT value = $1 FROM Measure.Digest",
+            vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(String::from("0x01020304"))), None)],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
         ScalarValue::Boolean(Some(true))
@@ -1250,14 +1208,7 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
         "SELECT value FROM Measure.Digest WHERE key_0 = 'not-hex'",
     ] {
         let statement = tests::session(&store, 64 << 20).await;
-        let refused =
-            tokio::task::spawn_blocking(move || match statement.execute(bad, Vec::new()) {
-                Ok(mut rows) => rows.next().unwrap().is_err(),
-                Err(_) => true,
-            })
-            .await
-            .unwrap();
-        assert!(refused, "expected refusal for {bad}");
+        assert!(statement.execute(bad, Vec::new()).await.is_err(), "expected refusal for {bad}");
     }
 }
 
@@ -1551,20 +1502,14 @@ async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_
     .await;
     let outer_none = ScalarValue::try_from_array(reference.column(0), 0).unwrap();
 
-    let batch = tokio::task::spawn_blocking(move || {
-        session
-            .execute(
-                "SELECT block, key_0 FROM changes.Measure.Added \
+    let batch = session
+        .execute(
+            "SELECT block, key_0 FROM changes.Measure.Added \
              WHERE block BETWEEN 4094 AND 4095 AND value = $1 ORDER BY block, key_0",
-                vec![ScalarAndMetadata::new(outer_none, None)],
-            )
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+            vec![ScalarAndMetadata::new(outer_none, None)],
+        )
+        .await
+        .unwrap();
     assert_eq!(batch.num_rows(), 1);
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().value(0), 4095);
     assert_eq!(batch.column(1).as_primitive::<UInt32Type>().value(0), 1);
@@ -1593,15 +1538,10 @@ async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_
     let (_big_dir, big_store, _, _) =
         tests::closed(vec![big_state; 3], Default::default(), None, &[]);
     let big_session = tests::session(&big_store, 64 << 20).await;
-    let error = tokio::task::spawn_blocking(move || {
-        match big_session
-            .execute("SELECT count(*) FROM Measure.Big WHERE CAST(value AS BIGINT) = 5", Vec::new())
-        {
-            Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
-            Err(error) => shukuzo_core::error::report(&error),
-        }
-    })
-    .await
-    .unwrap();
+    let error = big_session
+        .execute("SELECT count(*) FROM Measure.Big WHERE CAST(value AS BIGINT) = 5", Vec::new())
+        .await
+        .unwrap_err();
+    let error = shukuzo_core::error::report(&error);
     assert!(error.contains("out of range Int64"), "expected cast overflow error, got: {error}");
 }

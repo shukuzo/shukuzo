@@ -2,9 +2,11 @@ use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow::array::{AsArray as _, RecordBatch, RecordBatchReader};
+use arrow::array::{AsArray as _, RecordBatch};
 use arrow::datatypes::{Int64Type, UInt32Type};
+use datafusion::execution::SendableRecordBatchStream;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
+use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
 use serde_json::Value;
 use shukuzo_core::merkle::Entry;
@@ -38,23 +40,10 @@ fn ledger(spec_version: u32) -> Vec<u8> {
     shukuzo_test_support::runtime::metadata_code(spec_version, 1, metadata)
 }
 
-/// Executes `sql` in a session bounded at `head`.
-async fn execute(
-    store: &Arc<Store>,
-    head: &Finalized,
-    sql: &str,
-) -> Box<dyn RecordBatchReader + Send> {
+/// The rows of `sql` in a session bounded at `head`.
+async fn execute(store: &Arc<Store>, head: &Finalized, sql: &str) -> SendableRecordBatchStream {
     let session = Session::try_new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20).unwrap();
-    let sql = sql.to_owned();
-    tokio::task::spawn_blocking(move || session.execute(&sql, Vec::new()).unwrap()).await.unwrap()
-}
-
-/// Drains a blocking result reader off the runtime's worker threads.
-async fn drain(reader: Box<dyn RecordBatchReader + Send>) -> Vec<RecordBatch> {
-    tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap()
+    session.stream(sql, Vec::new()).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -110,7 +99,7 @@ async fn result_status_pinned() {
     ] {
         let reader = execute(&store, &head, sql).await;
         let expected_schema = reader.schema();
-        let batches = drain(reader).await;
+        let batches = reader.try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
         for batch in &batches {
             assert_eq!(batch.schema(), expected_schema);
@@ -151,7 +140,7 @@ async fn result_status_pinned() {
     }
     let parent = head.parent(headers[1].clone()).unwrap();
     let reader = execute(&store, &parent, "SELECT value FROM \"Ledger\".\"Count\"").await;
-    let batches = drain(reader).await;
+    let batches = reader.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(status(&batches[0])["head"]["number"], 4094);
     // reason: the head's tables use the code that executed 4094, written at 4093.
     assert_eq!(status(&batches[0])["head"]["tables_code_hash"], old_hash);
@@ -166,7 +155,7 @@ async fn result_status_pinned() {
         "SELECT count(*) FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2",
     ))
     .await;
-    let changes_batches = drain(changes_reader).await;
+    let changes_batches = changes_reader.try_collect::<Vec<_>>().await.unwrap();
     let input = &status(&changes_batches[0])["inputs"][0];
     assert_eq!(input["from_block"], 0_u64);
     assert_eq!(input["to_block"], 3_u64);
@@ -223,28 +212,19 @@ async fn result_status_pinned() {
             }]),
             "{sql}"
         );
-        let batches = drain(reader).await;
+        let batches = reader.try_collect::<Vec<_>>().await.unwrap();
         assert!(batches.iter().all(|batch| batch.num_rows() == 0));
     }
     let session = Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
-    tokio::task::spawn_blocking(move || {
-        let mut reader = session
-            .execute("SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)", Vec::new())
-            .unwrap();
-        let first = reader.next().unwrap().unwrap();
-        assert!(first.num_rows() > 0);
-        assert!(first.schema().metadata().contains_key("shukuzo.status"));
-        let error = loop {
-            match reader.next() {
-                Some(Err(error)) => break error,
-                Some(Ok(_)) => {}
-                None => panic!("expected division by zero"),
-            }
-        };
-        assert!(error.to_string().to_lowercase().contains("zero"), "{error}");
-    })
-    .await
-    .unwrap();
+    let mut rows = session
+        .stream("SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)", Vec::new())
+        .await
+        .unwrap();
+    let first = rows.try_next().await.unwrap().unwrap();
+    assert!(first.num_rows() > 0);
+    assert!(first.schema().metadata().contains_key("shukuzo.status"));
+    let error = rows.try_collect::<Vec<_>>().await.unwrap_err();
+    assert!(error.to_string().to_lowercase().contains("zero"), "{error}");
 
     let reader = execute(&store, &head, "SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 UNION ALL SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4095").await;
     let description: Value =
@@ -258,7 +238,7 @@ async fn result_status_pinned() {
             .collect::<Vec<_>>(),
         vec![4094, 4095]
     );
-    let batches = drain(reader).await;
+    let batches = reader.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     assert!(batches.iter().all(|batch| status(batch) == description));
     for sql in [
@@ -282,7 +262,7 @@ async fn result_status_pinned() {
     std::fs::rename(&path, &hidden).unwrap();
     for sql in ["SELECT 1", "SELECT block FROM blocks WHERE block = 4095"] {
         let reader = execute(&store, &head, sql).await;
-        let batches = drain(reader).await;
+        let batches = reader.try_collect::<Vec<_>>().await.unwrap();
         let description = status(&batches[0]);
         assert_eq!(description["head"]["number"], 4095);
         assert_eq!(description["head"]["tables_code_hash"], new_hash);
@@ -302,7 +282,7 @@ async fn result_status_pinned() {
         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'Ledger'",
     )
     .await;
-    let batches = drain(reader).await;
+    let batches = reader.try_collect::<Vec<_>>().await.unwrap();
     assert!(batches.iter().map(RecordBatch::num_rows).sum::<usize>() > 0);
     assert_eq!(status(&batches[0])["inputs"], serde_json::json!([]));
     assert_eq!(status(&batches[0])["head"]["tables_code_hash"], new_hash);
@@ -325,7 +305,7 @@ async fn result_status_pinned() {
     assert_eq!(value["head"]["number"], 4095);
     let _ = store.prune().unwrap();
     assert!(directory.path().join(file.name()).exists());
-    let batches = drain(reader).await;
+    let batches = reader.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     assert!(batches.iter().all(|batch| batch.schema() == captured));
 }
@@ -449,7 +429,7 @@ async fn empty_history_preserves_status_inputs() {
         if history {
             assert_eq!(selected[0], &expected, "{sql}");
         }
-        let batches = drain(reader).await;
+        let batches = reader.try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), rows, "{sql}");
     }
 }

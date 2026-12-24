@@ -116,20 +116,18 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     after.client.require_state_range(3..=3).unwrap();
 }
 
-#[test]
-fn timestamp_arguments_keep_null_rows_in_place() {
+#[tokio::test]
+async fn timestamp_arguments_keep_null_rows_in_place() {
     let (_directory, store) = crate::history::tests::genesis_store_at(2, 3);
     let head = crate::session::tests::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let sql = "SELECT Ledger.Map(1, timestamp => CASE WHEN block = 2 THEN NULL ELSE timestamp END)
                FROM blocks WHERE block >= 1 ORDER BY block";
-    let mut rows = session.execute(sql, Vec::new()).unwrap();
-    let batch = rows.next().unwrap().unwrap();
+    let batch = session.execute(sql, Vec::new()).await.unwrap();
     assert_eq!(
         batch.column(0).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
         [Some(3), None, Some(7)]
     );
-    assert!(rows.next().is_none());
 }
 
 #[tokio::test]
@@ -183,12 +181,8 @@ async fn a_statement_resolves_only_the_names_it_uses() {
     let head = crate::session::tests::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
-    let rows = tokio::task::spawn_blocking(move || {
-        session.execute("SELECT 1", Vec::new()).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
-    })
-    .await
-    .unwrap();
-    assert_eq!(rows[0].num_rows(), 1);
+    let rows = session.execute("SELECT 1", Vec::new()).await.unwrap();
+    assert_eq!(rows.num_rows(), 1);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
     let _ = session

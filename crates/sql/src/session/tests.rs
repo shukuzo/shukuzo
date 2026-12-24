@@ -4,6 +4,7 @@ mod metadata;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -90,20 +91,16 @@ impl Session {
         &self.client
     }
 
-    pub(crate) fn execute(
+    /// Every row `sql` answers, in the statement's schema.
+    pub(crate) async fn execute(
         &self,
         sql: &str,
         parameters: Vec<datafusion::common::metadata::ScalarAndMetadata>,
-    ) -> Result<Box<dyn arrow::array::RecordBatchReader + Send>, DataFusionError> {
-        let stream =
-            futures::executor::block_on(self.clone_for_planning().stream(sql, parameters))?;
-        let schema = stream.schema();
-        let batches = futures::executor::block_on_stream(stream).map(|item| {
-            item.map_err(|error| {
-                arrow::error::ArrowError::ExternalError(Box::new(crate::error::wording(&error)))
-            })
-        });
-        Ok(Box::new(arrow::array::RecordBatchIterator::new(batches, schema)))
+    ) -> Result<RecordBatch, DataFusionError> {
+        let rows = self.clone_for_planning().stream(sql, parameters).await?;
+        let schema = rows.schema();
+        let batches: Vec<_> = rows.try_collect().await?;
+        Ok(arrow::compute::concat_batches(&schema, &batches)?)
     }
 
     pub(crate) async fn prepare(
@@ -242,7 +239,7 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
         let status: serde_json::Value =
             serde_json::from_str(&stream.schema().metadata()["shukuzo.status"]).unwrap();
         assert_eq!(status["head"]["number"], expected);
-        let rows: Vec<arrow::array::RecordBatch> = stream.try_collect().await.unwrap();
+        let rows: Vec<RecordBatch> = stream.try_collect().await.unwrap();
         assert_eq!(
             arrow::array::as_primitive_array::<arrow::datatypes::UInt32Type>(rows[0].column(0))
                 .value(0),
@@ -356,7 +353,7 @@ async fn floating_and_decimal_operands_coerce_to_float64() {
     let scalar = async |sql: &str| {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let stream = session.stream(sql, Vec::new()).await.unwrap();
-        let batches: Vec<arrow::array::RecordBatch> = stream.try_collect().await.unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
         ScalarValue::try_from_array(batches[0].column(0), 0).unwrap()
     };
     let big = "11839599058664509";
