@@ -2289,3 +2289,11 @@ fn filter_budget_caps_refuses_and_releases_against_root() {
     drop(fill);
     assert_eq!(root.remaining(), root.limit());
 }
+
+#[test]
+fn the_request_bound_saturates_at_u32() {
+    let config = RpcConfiguration { max_request_size: 4096, ..configuration() };
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let endpoint = Endpoint::try_new(&config, &address).unwrap();
+    assert_eq!(u32::try_from(endpoint.max_body), Ok(u32::MAX));
+}

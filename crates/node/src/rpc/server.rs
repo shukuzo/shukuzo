@@ -217,8 +217,8 @@ impl Endpoint {
             hosts: matches!(cors, Cors::Listed(_)),
             cors,
             deny_unsafe: sc_rpc_server::utils::deny_unsafe(address, &config.methods),
-            max_body: widen(config.max_request_size.saturating_mul(MEGABYTE)),
-            max_response: widen(config.max_response_size.saturating_mul(MEGABYTE)),
+            max_body: max_body_bytes(config.max_request_size),
+            max_response: max_body_bytes(config.max_response_size),
             batch: config.batch_config,
             max_subscriptions: config.max_subs_per_conn,
             message_buffer: widen(config.message_buffer_capacity),
@@ -689,8 +689,12 @@ impl core::fmt::Display for InputBudgetError {
 
 impl core::error::Error for InputBudgetError {}
 
+fn max_body_bytes(megabytes: u32) -> usize {
+    widen(megabytes.saturating_mul(MEGABYTE))
+}
+
 fn check_websocket_completion(config: &RpcConfiguration, budget: &Budget) -> Result<(), BoxError> {
-    let maximum = widen(config.max_request_size) * widen(MEGABYTE) + framing::HEAD_BYTES;
+    let maximum = max_body_bytes(config.max_request_size).saturating_add(framing::HEAD_BYTES);
     let large_limit = if budget.limit() > budget::SMALL_RESERVE_BYTES {
         budget.limit() - budget::SMALL_RESERVE_BYTES
     } else {
