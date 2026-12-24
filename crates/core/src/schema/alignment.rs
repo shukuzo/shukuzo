@@ -19,8 +19,6 @@ use crate::schema::declaration::{Bits, Tree};
 use crate::schema::{OuterEnum, Place, SchemaError};
 use crate::{encode, ss58};
 
-/// A 256-bit value takes 32 encoded bytes.
-const WIDE_BYTES: usize = 32;
 const WIRE_TAGS: usize = 256;
 
 /// The logical type accumulated while aligning a sequence of bound declarations.
@@ -1150,8 +1148,7 @@ impl Node {
                 if array.data_type() != &DataType::FixedSizeBinary(32) || array.is_null(row) {
                     return Ok(false);
                 }
-                sink.charge.reserve(sink.output, WIDE_BYTES)?;
-                Ok(encode::write_leaf(program::Leaf::Wide, array, row, sink.output))
+                Ok(encode::write_leaf(program::Leaf::Wide, array, row, sink.charge, sink.output)?)
             }
             Kind::Record { members, names: _ } => {
                 let Some(array) = array.as_struct_opt() else { return Ok(false) };
@@ -1162,7 +1159,11 @@ impl Node {
             }
             Kind::Option(some) => {
                 let Some(value) = option_value(array, row, place) else { return Ok(false) };
-                append(&[u8::from(matches!(value, OptionArm::Some(_)))], sink.charge, sink.output)?;
+                encode::append(
+                    &[u8::from(matches!(value, OptionArm::Some(_)))],
+                    sink.charge,
+                    sink.output,
+                )?;
                 match value {
                     OptionArm::Some(value) => some.write(value, row, below, sink),
                     OptionArm::None => Ok(true),
@@ -1185,8 +1186,9 @@ impl Node {
                         return Ok(false);
                     }
                 } else {
-                    Compact(count)
-                        .using_encoded(|encoded| append(encoded, sink.charge, sink.output))?;
+                    Compact(count).using_encoded(|encoded| {
+                        encode::append(encoded, sink.charge, sink.output)
+                    })?;
                 }
                 for index in 0..values.len() {
                     if !item.write(values.as_ref(), index, below, sink)? {
@@ -1218,7 +1220,7 @@ fn write_members(
         let value = array.column_by_name(member.node.field.name());
         if member.order.was_missing() {
             let present = value.is_some_and(|value| value.is_valid(row));
-            append(&[u8::from(present)], sink.charge, sink.output)?;
+            encode::append(&[u8::from(present)], sink.charge, sink.output)?;
             if !present {
                 continue;
             }
@@ -1322,41 +1324,40 @@ impl Leaf {
         if array.is_null(row) {
             return Ok(false);
         }
-        let mut scratch = Vec::new();
-        let ok = match self {
-            Self::Primitive(primitive) => write_primitive(primitive, array, row, &mut scratch)?,
+        match self {
+            Self::Primitive(primitive) => write_primitive(primitive, array, row, charge, output),
             Self::Account => {
-                if let Some(value) = text(array, row) {
-                    let Some(format) = format else {
-                        return Err(AlignmentError::MissingSs58Format);
-                    };
-                    let bytes =
-                        format.decode(value).map_err(|error| AlignmentError::InvalidAccount {
-                            text: String::from(value),
-                            error,
-                            format: format.number(),
-                        })?;
-                    scratch.extend_from_slice(&bytes);
-                    true
-                } else {
-                    write_fixed_bytes(32, array, row, &mut scratch)
-                }
+                let Some(value) = text(array, row) else {
+                    return write_fixed_bytes(32, array, row, charge, output);
+                };
+                let Some(format) = format else { return Err(AlignmentError::MissingSs58Format) };
+                let bytes =
+                    format.decode(value).map_err(|error| AlignmentError::InvalidAccount {
+                        text: String::from(value),
+                        error,
+                        format: format.number(),
+                    })?;
+                encode::append(&bytes, charge, output)?;
+                Ok(true)
             }
-            Self::ModuleError => write_fixed_bytes(5, array, row, &mut scratch),
-            Self::Bytes(Some(length)) => write_fixed_bytes(*length, array, row, &mut scratch),
+            Self::ModuleError => write_fixed_bytes(5, array, row, charge, output),
+            Self::Bytes(Some(length)) => write_fixed_bytes(*length, array, row, charge, output),
             Self::Bytes(None) => {
-                if !matches!(array.data_type(), DataType::Binary | DataType::BinaryView) {
-                    return Ok(false);
-                }
-                encode::write_leaf(program::Leaf::Bytes(None), array, row, &mut scratch)
+                let Some(bytes) = binary(array, row) else { return Ok(false) };
+                encode::append_prefixed(bytes, charge, output)?;
+                Ok(true)
             }
             Self::Bits(bits) => {
                 let Some(list) = array.as_list_opt::<i32>() else { return Ok(false) };
                 if list.values().data_type() != &DataType::Boolean {
                     return Ok(false);
                 }
-                let range = encode::offsets(list, row);
-                encode::append_bits(list, range, bits.0, &mut scratch)
+                let mut scratch = Vec::new();
+                if !encode::append_bits(list, encode::offsets(list, row), bits.0, &mut scratch) {
+                    return Ok(false);
+                }
+                encode::append(&scratch, charge, output)?;
+                Ok(true)
             }
             Self::Outer(_) => {
                 let Some(struct_array) = array.as_struct_opt() else { return Ok(false) };
@@ -1366,33 +1367,36 @@ impl Leaf {
                 if encoded.is_null(row) {
                     return Ok(false);
                 }
-                write_binary(encoded.as_ref(), row, &mut scratch)
+                write_binary(encoded.as_ref(), row, charge, output)
             }
-            Self::Recursive => write_binary(array, row, &mut scratch),
-        };
-        if !ok {
-            return Ok(false);
+            Self::Recursive => write_binary(array, row, charge, output),
         }
-        append(&scratch, charge, output)?;
-        Ok(true)
     }
 }
 
-fn write_binary(array: &dyn Array, row: usize, output: &mut Vec<u8>) -> bool {
+fn binary(array: &dyn Array, row: usize) -> Option<&[u8]> {
     if let Some(views) = array.as_binary_view_opt() {
-        output.extend_from_slice(views.value(row));
-    } else if let Some(bytes) = array.as_binary_opt::<i32>() {
-        output.extend_from_slice(bytes.value(row));
-    } else {
-        return false;
+        return Some(views.value(row));
     }
-    true
+    array.as_binary_opt::<i32>().map(|bytes| bytes.value(row))
+}
+
+fn write_binary(
+    array: &dyn Array,
+    row: usize,
+    charge: &mut Charge,
+    output: &mut Vec<u8>,
+) -> Result<bool, AlignmentError> {
+    let Some(bytes) = binary(array, row) else { return Ok(false) };
+    encode::append(bytes, charge, output)?;
+    Ok(true)
 }
 
 fn write_primitive(
     primitive: &TypeDefPrimitive,
     array: &dyn Array,
     row: usize,
+    charge: &mut Charge,
     output: &mut Vec<u8>,
 ) -> Result<bool, AlignmentError> {
     let (leaf, datatype) = program::Leaf::primitive(primitive);
@@ -1423,25 +1427,26 @@ fn write_primitive(
     {
         return Ok(false);
     }
-    Ok(encode::write_leaf(leaf, array, row, output))
+    Ok(encode::write_leaf(leaf, array, row, charge, output)?)
 }
 
-fn write_fixed_bytes(length: u32, array: &dyn Array, row: usize, output: &mut Vec<u8>) -> bool {
-    let expected = usize::try_from(length).ok();
-    let slice = if let Some(fixed) = array.as_fixed_size_binary_opt() {
-        fixed.value(row)
-    } else if let Some(views) = array.as_binary_view_opt() {
-        views.value(row)
-    } else if let Some(bytes) = array.as_binary_opt::<i32>() {
-        bytes.value(row)
-    } else {
-        return false;
+fn write_fixed_bytes(
+    length: u32,
+    array: &dyn Array,
+    row: usize,
+    charge: &mut Charge,
+    output: &mut Vec<u8>,
+) -> Result<bool, AlignmentError> {
+    let bytes = match array.as_fixed_size_binary_opt() {
+        Some(fixed) => Some(fixed.value(row)),
+        None => binary(array, row),
     };
-    if expected != Some(slice.len()) {
-        return false;
+    let Some(bytes) = bytes else { return Ok(false) };
+    if usize::try_from(length).ok() != Some(bytes.len()) {
+        return Ok(false);
     }
-    output.extend_from_slice(slice);
-    true
+    encode::append(bytes, charge, output)?;
+    Ok(true)
 }
 
 fn bound_enum(
@@ -1558,7 +1563,7 @@ fn compact_literal(
         *destination = byte;
     }
     Compact(u128::from_le_bytes(padded))
-        .using_encoded(|encoded| append(encoded, charge, output))?;
+        .using_encoded(|encoded| encode::append(encoded, charge, output))?;
     Ok(true)
 }
 
@@ -1766,7 +1771,7 @@ fn write_arm(
     let encoded = arm.tag.to_le_bytes();
     let [byte, ..] = encoded;
     let tag: &[u8] = if arms.len() <= WIRE_TAGS { core::slice::from_ref(&byte) } else { &encoded };
-    append(tag, sink.charge, sink.output)?;
+    encode::append(tag, sink.charge, sink.output)?;
     match value {
         Some(value) => arm.payload.write(value, row, depth, sink),
         // reason: a text or unit arm carries no payload column.
@@ -1826,12 +1831,6 @@ fn text(array: &dyn Array, row: usize) -> Option<&str> {
     } else {
         Some(array.as_string_view_opt()?.value(row))
     }
-}
-
-fn append(bytes: &[u8], charge: &mut Charge, output: &mut Vec<u8>) -> Result<(), MemoryError> {
-    charge.reserve(output, bytes.len())?;
-    output.extend_from_slice(bytes);
-    Ok(())
 }
 
 #[cfg(test)]
