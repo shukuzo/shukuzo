@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use parity_scale_codec::{Compact, Decode as _, Encode as _};
+use parity_scale_codec::Encode as _;
 use parking_lot::RwLock;
 use redb::{ReadTransaction, ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::UsageInfo;
@@ -595,32 +595,17 @@ impl Store {
     ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
         let files = self.core.files.read();
         crate::store::blockchain::Read::new(self, files).encoded_body(hash, |encoded, refuse| {
-            let mut cursor = encoded;
+            let walk = crate::block::extrinsics(encoded, refuse)?;
             let count =
-                usize::try_from(Compact::<u32>::decode(&mut cursor).map_err(|_decode| refuse())?.0)
-                    .map_err(|_overflow| StoreError::SizeOverflow)?;
+                usize::try_from(walk.left()).map_err(|_overflow| StoreError::SizeOverflow)?;
             let mut extrinsics = Vec::new();
             charge.reserve(&mut extrinsics, count)?;
-            for _ in 0..count {
-                let start = cursor;
-                let body_len = usize::try_from(
-                    Compact::<u32>::decode(&mut cursor).map_err(|_decode| refuse())?.0,
-                )
-                .map_err(|_overflow| StoreError::SizeOverflow)?;
-                let Some(prefix_len) = start.len().checked_sub(cursor.len()) else {
-                    return Err(refuse());
-                };
-                let Some(total) = prefix_len.checked_add(body_len) else { return Err(refuse()) };
-                let Some(raw) = start.get(..total) else { return Err(refuse()) };
-                let Some(next_cursor) = cursor.get(body_len..) else { return Err(refuse()) };
-                cursor = next_cursor;
+            for extrinsic in walk {
+                let (raw, _) = extrinsic?;
                 let mut bytes = Vec::new();
-                charge.reserve(&mut bytes, total)?;
+                charge.reserve(&mut bytes, raw.len())?;
                 bytes.extend_from_slice(raw);
                 extrinsics.push(bytes);
-            }
-            if !cursor.is_empty() {
-                return Err(refuse());
             }
             Ok(extrinsics)
         })
@@ -5892,6 +5877,32 @@ pub(crate) mod tests {
         let closing = store.closing.lock();
         assert!(recording.prepare(&store).is_err());
         drop(closing);
+    }
+
+    #[test]
+    fn body_raw_refuses_impossible_extrinsic_count_before_reserving() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let body = vec![OpaqueExtrinsic::from_bytes(&vec![5_u8; 3].encode()).unwrap()];
+        let (header, changes) = chain.child(&store, &chain.headers[0], (b"a", vec![1; 40]), &body);
+        import(&store, &header, changes, body, NewBlockState::Best).unwrap();
+        finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+        let write = store.core.db.begin_write().unwrap();
+        let corrupt = parity_scale_codec::Compact(u32::MAX).encode();
+        let _ = write
+            .open_table(crate::block::BODIES)
+            .unwrap()
+            .insert(
+                crate::block::Key { number: header.number, hash: header.hash().0 },
+                corrupt.as_slice(),
+            )
+            .unwrap();
+        store.commit_flushed(write, store.core.facts()).unwrap();
+        let budget = Arc::new(shukuzo_core::memory::Budget::try_new(4096).unwrap());
+        let mut charge = crate::import::charge(Some(&budget), 0).unwrap();
+        let error = store.body_raw(&header.hash(), &mut charge).unwrap_err();
+        assert!(matches!(error, StoreError::MalformedRecord), "{error:?}");
     }
 
     /// The pruning window decides whether a finalized block keeps its body, as `sc-client-db`
