@@ -73,7 +73,7 @@ pub enum Effect<'at> {
     },
 }
 
-/// What a store did, once per block, preparation, state request or runtime lookup.
+/// What a store did, once per block, preparation or runtime lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A caller asked a state for its root over a delta.
@@ -88,8 +88,6 @@ pub enum Event {
     ResultHeld,
     /// A preparation gave up a checked root result.
     ResultReleased,
-    /// The SDK asked for the state of a block.
-    StateAt(sp_core::H256),
     /// A read looked up a prepared runtime.
     RuntimeLookup,
 }
@@ -118,8 +116,8 @@ pub fn issue(effect: &Effect<'_>) -> io::Result<()> {
 
 /// Reports `event` of the store whose directory is `directory` through `effects`; effects that
 /// fail an event end the process as a failed synchronization does.
-pub(crate) fn report(effects: Effects, directory: &Path, event: &Event) {
-    if let Err(error) = effects(&Effect::Event { directory, event: *event }) {
+pub(crate) fn report(effects: Effects, directory: &Path, event: Event) {
+    if let Err(error) = effects(&Effect::Event { directory, event }) {
         ended(format_args!("cannot report {event:?} of {}: {error}", directory.display()));
     }
 }

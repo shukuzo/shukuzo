@@ -66,7 +66,7 @@ impl Store {
             next.generations = Arc::new(
                 next.generations.iter().filter(|live| live.ordinal > ordinal).cloned().collect(),
             );
-            next.drained_merkle = drained.clone();
+            next.drained_merkle = drained;
             record_drained(write, ordinal, end)?;
             Ok(Vec::new())
         })?;

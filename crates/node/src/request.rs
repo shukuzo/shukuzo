@@ -619,9 +619,7 @@ impl Downloader {
             }
             for number in low..=high {
                 let Some(hash) = self.store.hash(number)? else { return Ok(false) };
-                if fields.contains(BlockAttributes::BODY)
-                    && self.store.extrinsics(&hash, |_| ())?.is_none()
-                {
+                if fields.contains(BlockAttributes::BODY) && !self.store.has_body(&hash)? {
                     return Ok(false);
                 }
             }

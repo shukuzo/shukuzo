@@ -200,13 +200,10 @@ impl Materialized {
         let changes = Changes::try_new(header.number, version, main, children, &delta)?;
         drop(delta);
         let changes = Arc::new(changes);
-        let written = crate::code::history::changed(&changes)?;
-        let code = match written {
-            Some(written) => written,
-            None => parent.flat().code_hash()?,
-        };
+        let previous = parent.flat().code_hash()?;
+        let code = crate::code::history::changed(&changes)?.unwrap_or(previous);
         if let Some(identity) = &code
-            && code != parent.flat().code_hash()?
+            && code != previous
         {
             parent.prepare_written(&changes, identity)?;
         }
@@ -465,25 +462,20 @@ impl TreeUpdate {
                     .map(|(engine, proof)| (*engine, proof.as_slice())),
                 crate::block::FINALIZED,
             )?;
-            let _ = write.open_table(crate::changes::ORDER)?.insert(
-                crate::block::Key { number: block.header.number, hash: block.hash.0 },
-                block.order,
-            )?;
+            let _ = write.open_table(crate::changes::ORDER)?.insert(block.key(), block.order)?;
         }
         if let Some(block) = &self.changes {
-            let key = crate::block::Key { number: block.header.number, hash: block.hash.0 };
             let state = block.state.as_ref().map(|(held, version)| (*version, &*held.changes));
-            crate::changes::insert(changes, &key, state)?;
+            crate::changes::insert(changes, &block.key(), state)?;
         }
         for block in self.removed.iter().chain(&self.reverted).chain(&self.displaced) {
-            let key = crate::block::Key { number: block.header.number, hash: block.hash.0 };
+            let key = block.key();
             crate::block::remove(rows, bodies, &key)?;
             let _ = changes.remove(key)?;
             let _ = write.open_table(crate::changes::ORDER)?.remove(key)?;
         }
         for block in &self.finalized {
-            let key = crate::block::Key { number: block.header.number, hash: block.hash.0 };
-            let _ = write.open_table(crate::changes::ORDER)?.remove(key)?;
+            let _ = write.open_table(crate::changes::ORDER)?.remove(block.key())?;
         }
         let mut headers = write.open_table(DISPLACED)?;
         for block in self.reverted.iter().chain(&self.displaced) {

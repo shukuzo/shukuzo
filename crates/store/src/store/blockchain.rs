@@ -19,7 +19,6 @@ use crate::{Store, StoreError, finality};
 /// voter state.
 pub(crate) const AUX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("aux");
 
-/// Length of a block hash in bytes.
 /// The width of a block hash and of a code identity, in bytes.
 pub(crate) const HASH_BYTES: usize = size_of::<H256>();
 
@@ -90,25 +89,16 @@ impl HeaderCache {
     reason = "the SDK's blockchain reads are one concern, kept in the file that adapts them"
 )]
 impl Store {
-    /// Each extrinsic of block `hash`'s kept body through `each`, in order, given its SCALE
-    /// encoding as a slice of the body the network encoded, without decoding it; `None` where the
-    /// store keeps no body for `hash`.
-    pub fn extrinsics<T, F: FnMut(&[u8]) -> T>(
-        &self,
-        hash: &H256,
-        mut each: F,
-    ) -> Result<Option<Vec<T>>, StoreError> {
+    /// Whether the store keeps a valid body for block `hash`.
+    pub fn has_body(&self, hash: &H256) -> Result<bool, StoreError> {
         let files = self.core.files.read();
-        Read::new(self, files).encoded_body(hash, |encoded, refuse| {
-            let extrinsics = crate::block::extrinsics(encoded, refuse)?;
-            let mut mapped = Vec::with_capacity(
-                usize::try_from(extrinsics.left()).expect("a body's extrinsic count fits in usize"),
-            );
-            for extrinsic in extrinsics {
-                mapped.push(each(extrinsic?.0));
+        let present = Read::new(self, files).encoded_body(hash, |encoded, refuse| {
+            for extrinsic in crate::block::extrinsics(encoded, refuse)? {
+                let _ = extrinsic?;
             }
-            Ok(mapped)
-        })
+            Ok(())
+        })?;
+        Ok(present.is_some())
     }
 
     /// `chain_info`'s answer from `tree`, read under its guard.
@@ -700,7 +690,7 @@ impl sp_blockchain::Backend<Block> for Store {
     fn leaves(&self) -> sp_blockchain::Result<Vec<H256>> {
         let tree = self.tree.read();
         let published = self.core.published.load();
-        if self.info_in(&tree, &published).number_leaves == 0 {
+        if !Self::holds_genesis(&tree, &published) {
             return Ok(Vec::new());
         }
         Ok(tree.leaves().hashes())
@@ -756,9 +746,7 @@ impl AuxStore for Store {
 
     // plainstyle-allow(accessor-prefix): `AuxStore` declares the method as `get_aux`.
     fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
-        let published = self.core.published.load();
-        let table = published.read.open_table(AUX).map_err(StoreError::from)?;
-        Ok(table.get(key).map_err(StoreError::from)?.map(|value| Vec::from(value.value())))
+        Ok(self.aux_charged(key, &mut shukuzo_core::memory::Charge::default())?)
     }
 }
 

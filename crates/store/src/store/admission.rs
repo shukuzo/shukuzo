@@ -283,8 +283,9 @@ fn existing(
     state_identity(&read, &state_read)?;
     let applied = check_applied(&read, &state_read)?;
     drop(state_read);
-    let files = kept_files(directory, &read, &chain, applied.unwrap_or(0))?;
-    if let Some(block) = applied {
+    let (applied_block, drained) = applied.unwrap_or((0, 0));
+    let files = kept_files(directory, &read, &chain, applied_block, drained)?;
+    if let Some((block, _)) = applied {
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
     crate::execution::admit_directory(directory, roots)?;
@@ -299,11 +300,8 @@ const OWNED: [&str; 2] = ["pending", "executions"];
 fn owned_directories(directory: &Path) -> Result<(), StoreError> {
     for name in OWNED {
         let path = directory.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(StoreError::MistypedEntry { name: store::named(&path) }),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(crate::error::access(&path)(error)),
+        if entry_metadata(&path)?.is_some_and(|metadata| !metadata.is_dir()) {
+            return Err(StoreError::MistypedEntry { name: store::named(&path) });
         }
     }
     Ok(())
@@ -335,7 +333,7 @@ fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<()
 fn check_applied(
     chain: &ReadTransaction,
     state: &ReadTransaction,
-) -> Result<Option<u32>, StoreError> {
+) -> Result<Option<(u32, u32)>, StoreError> {
     let drained = chain.open_table(store::DRAINED)?.get(())?.map(|row| row.value().0);
     let head = store::resume(chain)?.committed;
     let frontier = state.open_table(view::APPLIED)?.get(())?.map(|row| row.value());
@@ -356,7 +354,7 @@ fn check_applied(
     if !canonical {
         return Err(StoreError::RecordMismatch);
     }
-    Ok(Some(number))
+    Ok(Some((number, drained)))
 }
 
 /// The applied block can be one interrupted close ahead of the chain's closing frontier.
@@ -381,14 +379,11 @@ fn kept_files(
     read: &ReadTransaction,
     chain: &Persisted,
     applied: u32,
+    drained: u32,
 ) -> Result<Files, StoreError> {
     let mut files = Files::default();
     let mut packed = BTreeMap::new();
     let mut journals = BTreeMap::new();
-    let drained = match read.open_table(store::DRAINED)?.get(())? {
-        Some(row) => row.value().0,
-        None => 0,
-    };
     for row in read.open_table(store::RAW_FILES)?.iter()? {
         let (key, record) = row?;
         let (encoded, first) = key.value();
@@ -510,12 +505,8 @@ fn catalogue_kind(encoded: &[u8]) -> Result<Kind, StoreError> {
 }
 
 fn read_only(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadOnlyDatabase, StoreError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(StoreError::MissingEntry { name: store::named(path) });
-        }
-        Err(error) => return Err(crate::error::access(path)(error)),
+    let Some(metadata) = entry_metadata(path)? else {
+        return Err(StoreError::MissingEntry { name: store::named(path) });
     };
     if !metadata.is_file() {
         return Err(StoreError::MistypedEntry { name: store::named(path) });
@@ -543,8 +534,7 @@ fn only(directory: &Path, directories: &[&str], files: &[&str]) -> Result<(), St
         };
         if !name.to_str().is_some_and(|name| allowed.contains(&name)) {
             let path = store::named(&entry_path);
-            let declared = entry
-                .file_name()
+            let declared = name
                 .to_str()
                 .is_some_and(|held| directories.contains(&held) || files.contains(&held));
             return Err(if declared {

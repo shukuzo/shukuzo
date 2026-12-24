@@ -49,14 +49,14 @@ impl Results {
         }
         let previous = value.take().map(|(_, update)| update);
         drop(value);
-        self.core.report(&crate::sync::Event::ResultReleased);
+        self.core.report(crate::sync::Event::ResultReleased);
         previous
     }
     fn record(&self, key: &Key, update: TrieUpdate) -> (H256, BackendTransaction<BlakeTwo256>) {
         let returned = (update.root, BackendTransaction::default());
         let previous = self.value.lock().replace((*key, update));
         if previous.is_none() {
-            self.core.report(&crate::sync::Event::ResultHeld);
+            self.core.report(crate::sync::Event::ResultHeld);
         }
         drop(previous);
         returned
@@ -64,7 +64,7 @@ impl Results {
     fn take(&self) -> Option<(Key, TrieUpdate)> {
         let result = self.value.lock().take();
         if result.is_some() {
-            self.core.report(&crate::sync::Event::ResultReleased);
+            self.core.report(crate::sync::Event::ResultReleased);
         }
         result
     }
@@ -123,7 +123,7 @@ impl<'active> Scope<'active> {
         assert!(attached.is_none(), "one active preparation per importer");
         *attached = Some(Arc::clone(&results));
         drop(attached);
-        core.report(&crate::sync::Event::PreparationBegun);
+        core.report(crate::sync::Event::PreparationBegun);
         Self { active, results }
     }
     /// Takes the result of the execution's last root request: the SDK drains its changes over
@@ -138,7 +138,7 @@ impl<'active> Scope<'active> {
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
         let _ = self.active.lock().take();
-        self.results.core.report(&crate::sync::Event::PreparationEnded);
+        self.results.core.report(crate::sync::Event::PreparationEnded);
         let _ = self.results.take();
     }
 }
@@ -275,7 +275,7 @@ impl<'store> Permit<'store> {
         let core = self.store.core();
         *core.prepared.0.lock() = Some((*hash, handoff));
         let handed = Handed(self);
-        core.report(&crate::sync::Event::ResultHeld);
+        core.report(crate::sync::Event::ResultHeld);
         handed
     }
 }
@@ -290,7 +290,7 @@ impl Drop for Handed<'_> {
         let core = self.0.store.core();
         let taken = core.prepared.0.lock().take();
         if taken.is_some() {
-            core.report(&crate::sync::Event::ResultReleased);
+            core.report(crate::sync::Event::ResultReleased);
         }
     }
 }

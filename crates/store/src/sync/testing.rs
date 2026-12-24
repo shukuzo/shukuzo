@@ -2,12 +2,9 @@
 //! register, and the counts of each store's events.
 
 use core::panic::Location;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
-
-use sp_core::H256;
 
 use crate::sync::{Effect, Event};
 
@@ -41,17 +38,9 @@ pub struct Counts {
     pub root_results_held: usize,
     /// The prepared runtimes its reads looked up.
     pub runtime_lookups: usize,
-    /// The SDK's state requests, by block hash.
-    states: BTreeMap<H256, usize>,
 }
 
 impl Counts {
-    /// The SDK's state requests for block `hash`.
-    #[must_use]
-    pub fn states(&self, hash: &H256) -> usize {
-        self.states.get(hash).copied().unwrap_or(0)
-    }
-
     fn add(&mut self, event: Event) {
         match event {
             Event::RootRequested => self.root_requests += 1,
@@ -60,7 +49,6 @@ impl Counts {
             Event::PreparationEnded => self.active_preparations -= 1,
             Event::ResultHeld => self.root_results_held += 1,
             Event::ResultReleased => self.root_results_held -= 1,
-            Event::StateAt(hash) => *self.states.entry(hash).or_insert(0) += 1,
             Event::RuntimeLookup => self.runtime_lookups += 1,
         }
     }

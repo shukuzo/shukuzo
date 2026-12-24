@@ -1380,9 +1380,7 @@ impl Closed {
     /// Whether the database has closed, waiting at most `timeout` for it.
     pub fn wait(&self, timeout: core::time::Duration) -> bool {
         let mut closed = self.signal.0.lock();
-        if closed.is_none() {
-            let _ = self.signal.1.wait_for(&mut closed, timeout);
-        }
+        let _ = self.signal.1.wait_while_for(&mut closed, |head| head.is_none(), timeout);
         closed.is_some()
     }
 
@@ -1446,7 +1444,7 @@ impl Core {
     }
 
     /// Reports `event` of this store through the effects it was opened with.
-    pub(crate) fn report(&self, event: &crate::sync::Event) {
+    pub(crate) fn report(&self, event: crate::sync::Event) {
         crate::sync::report(self.writes.effects, &self.shared.directory, event);
     }
 
@@ -1650,7 +1648,7 @@ impl Core {
     ) -> Result<(), StoreError> {
         published.appended = self::metadata(metadata, APPENDED)?;
         published.complete = metadata_row(metadata, COMPLETE)?;
-        published.lowest = metadata.get(LOWEST)?.map(|row| row.value());
+        published.lowest = metadata_row(metadata, LOWEST)?;
         published.requested_first =
             published.finalized().map(|head| prune::first(&head, self.pruning.states, 0));
         published.first_kept = self::metadata(metadata, FIRST_KEPT)?;
@@ -2853,11 +2851,9 @@ fn missing(
     }
 }
 
-/// The transaction's four native write tables, which a state import fills together.
+/// The transaction's native write tables that a state import fills together.
 struct StateTables<'tables, 'write> {
     next: &'tables mut Published,
-    blocks: &'tables mut Table<'write, crate::block::Key, crate::block::Row<'static>>,
-    bodies: &'tables mut Table<'write, crate::block::Key, &'static [u8]>,
     resume: &'tables mut Table<'write, u8, (u32, [u8; blockchain::HASH_BYTES])>,
     metadata: &'tables mut Table<'write, u8, u32>,
 }
@@ -3433,23 +3429,17 @@ impl Store {
         let write = self.core.db.begin_write()?;
         let ((proven, head), authorities, recorder) =
             self.write_imported(&write, &mut update, rows, import, &mut next, body.as_ref())?;
-        // reason: write_state verifies exactly one header and keeps its merkle values.
+        // reason: write_state verifies exactly one header and keeps its merkle values, and
+        // requires an empty store so no drained segments lie above the imported state.
         next.merkle = proven.values().clone();
         let at = crate::block::Key { number, hash: hash.0 };
-        next.held = HeldBlocks::new(&at, None);
         next.view = Arc::new(view::View::try_new(&self.core.state)?);
         next.generations = Arc::default();
-        let (tries, merkle) = crate::state::tries::drained(
-            head,
-            &next,
-            &self.chain.genesis_hash(),
-            finalized.header().number,
-        )?;
-        if *tries.main.root() != finalized.header().state_root {
+        if *head.main.root() != finalized.header().state_root {
             return Err(StoreError::RecordMismatch);
         }
-        next.drained_merkle = merkle;
-        next.held = HeldBlocks::new(&at, Some(tries));
+        next.drained_merkle = next.merkle.clone();
+        next.held = HeldBlocks::new(&at, Some(head));
         // reason: the state database already holds the imported state, so the block's BABE
         // epochs derive from it before the chain database records the block.
         let produced =
@@ -4628,13 +4618,7 @@ impl Store {
         });
         let written = self.write_state(
             write,
-            StateTables {
-                next,
-                blocks: &mut blocks,
-                bodies: &mut bodies,
-                resume: &mut resume,
-                metadata: &mut metadata,
-            },
+            StateTables { next, resume: &mut resume, metadata: &mut metadata },
             rows,
             finalized,
             floor,
@@ -4957,19 +4941,19 @@ impl Store {
                     crate::block::Key { number: held.header.number, hash: finalized.hash().0 };
                 crate::changes::insert(&mut changes, &key, Some((*version, &held.changes)))?;
             }
-            record_committed(
-                &mut resume,
-                &CommittedHead::new(held.header.number, &finalized.hash()),
-            )?;
         }
+        record_committed(
+            &mut resume,
+            &CommittedHead::new(blocks.last.held.header.number, &blocks.last.finalized.hash()),
+        )?;
         blockchain::aux(write, aux)?;
         update.write(write, &mut rows, &mut bodies, &mut changes)?;
         if let Some(records) = records {
             finality::record_changes(write, records.recorded.iter().copied())?;
         }
         let mut metadata = write.open_table(METADATA)?;
-        let previous = metadata.get(JUSTIFICATION_FLOOR)?.map(|value| value.value());
-        let lowest = metadata.get(LOWEST)?.map(|value| value.value());
+        let previous = metadata_row(&metadata, JUSTIFICATION_FLOOR)?;
+        let lowest = metadata_row(&metadata, LOWEST)?;
         let anchor = match records {
             Some(records) => FinalHead::of(&records.authorities),
             None => self.core.published.load().published.finalized(),
@@ -5325,7 +5309,7 @@ impl Store {
         floor: Option<u32>,
         body: Option<&[u8]>,
     ) -> Result<(Proven, crate::nodes::head::Head), StoreError> {
-        let StateTables { next, blocks, bodies, resume, metadata } = tables;
+        let StateTables { next, resume, metadata } = tables;
         if !resume.is_empty()? {
             return Err(StoreError::UnexpectedState);
         }
@@ -5378,15 +5362,6 @@ impl Store {
                 &mut write.open_table(HeapPages::TABLE)?,
                 header.number,
                 heap_pages,
-            )?;
-            crate::block::insert(
-                blocks,
-                bodies,
-                &finalized.hash(),
-                header,
-                None,
-                finalized.justifications(),
-                crate::block::FINALIZED,
             )?;
             record_committed(resume, &CommittedHead::new(header.number, &finalized.hash()))?;
             begin(metadata, header.number, floor)?;
@@ -5456,6 +5431,7 @@ impl Store {
         };
         let mut state = self.drained_state(published, &merkle, &base, &held)?;
         let occurrences = reopened.read.open_table(import::index::OCCURRENCES)?;
+        let mut overlays = Vec::new();
         for row in iter::once(Ok(first)).chain(rows) {
             let (header, row_changes) = row?;
             let number = header.number;
@@ -5465,12 +5441,11 @@ impl Store {
             block.overlay.finalize(shukuzo_core::scale::decode_all(recorded.value())?);
             held = block.committed(&held);
             state = state.held_above(&[&block], &held)?;
-            let next = merkle.apply(block.changes.merkle_delta(), |key, _| key.len() * 2)?;
-            let _ = overlay.admitted(1)?;
-            let (next_overlay, replacement) = overlay.prepare(&[block.overlay])?;
-            overlay.install(next_overlay, replacement);
-            merkle = next;
+            merkle = crate::state::successor(&merkle, block.changes.merkle_delta())?;
+            overlays.push(block.overlay);
         }
+        let (next_overlay, replacement) = overlay.prepare(&overlays)?;
+        overlay.install(next_overlay, replacement);
         Ok(Undrained { overlay, drained: drained_merkle, merkle, held })
     }
 
@@ -5724,25 +5699,12 @@ fn index_blocks<'blocks, Blocks: IntoIterator<Item = &'blocks Finalized>>(
     Ok(())
 }
 
-fn region_sort_key(region: &shukuzo_core::merkle::Key<Box<[u8]>>) -> &[u8] {
-    match region {
-        shukuzo_core::merkle::Key::Prefix(prefix) => prefix,
-        shukuzo_core::merkle::Key::Short(key) => key,
-        shukuzo_core::merkle::Key::ChildRoots => {
-            sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX
-        }
-    }
-}
-
 fn region_at_or_before(region: &shukuzo_core::merkle::Key<Box<[u8]>>, after: &[u8]) -> bool {
+    let bytes = region.bytes();
     match region {
-        shukuzo_core::merkle::Key::Short(key) => key.as_ref() <= after,
-        shukuzo_core::merkle::Key::Prefix(prefix) => {
-            prefix.as_ref() < after && !after.starts_with(prefix)
-        }
-        shukuzo_core::merkle::Key::ChildRoots => {
-            let prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-            prefix < after && !after.starts_with(prefix)
+        shukuzo_core::merkle::Key::Short(_) => bytes <= after,
+        shukuzo_core::merkle::Key::Prefix(_) | shukuzo_core::merkle::Key::ChildRoots => {
+            bytes < after && !after.starts_with(bytes)
         }
     }
 }
@@ -5832,7 +5794,7 @@ fn collect_packed_changes_page<F: FnMut(Option<&[u8]>, &[u8], Option<&[u8]>)>(
             Kind::Chain(_) | Kind::Storage(_) => {}
         }
     }
-    main_kinds.sort_unstable_by_key(|(_, region)| region_sort_key(region));
+    main_kinds.sort_unstable_by_key(|(_, region)| region.bytes());
     child_kinds.sort_unstable_by_key(|(_, child_key)| *child_key);
 
     let mut page = ChangesPage::new(max_bytes);

@@ -246,7 +246,6 @@ impl Store {
     /// itself, or, for a store whose state import is not a warp target's, its first complete
     /// block. None before the store holds a complete state.
     pub fn lowest_block(&self) -> Result<Option<Header>, StoreError> {
-        let files_guard = self.core.files.read();
         let read = self.core.db.begin_read()?;
         let lowest = crate::store::metadata_row(
             &read.open_table(crate::store::METADATA)?,
@@ -256,7 +255,7 @@ impl Store {
         if lowest == 0 {
             return Ok(Some(self.chain().genesis().clone()));
         }
-        drop((read, files_guard));
+        drop(read);
         Ok(crate::finality::read_at(self, lowest, None)?
             .map(|crate::finality::Row { header, proof: _, encoded: _ }| header))
     }

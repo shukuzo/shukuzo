@@ -352,10 +352,10 @@ fn body_reads_allocate_only_the_returned_extrinsics() {
             Vec::<OpaqueExtrinsic>::decode_all(&mut encoded_body.as_slice()).unwrap()
         });
         assert_eq!(sdk, expected_body);
-        let (walked, read_bytes) = crate::tests::allocated_bytes(|| {
-            store.extrinsics(&hash,|_| ()).unwrap().unwrap()
+        let (present, read_bytes) = crate::tests::allocated_bytes(|| {
+            store.has_body(&hash).unwrap()
         });
-        assert_eq!(walked.len(), count);
+        assert!(present);
         let (body, allocated_bytes) = crate::tests::allocated_bytes(read);
         assert_eq!(body, expected_body);
         assert_eq!(allocated_bytes, output_bytes + read_bytes, "count={count}, length={length}");

@@ -41,7 +41,7 @@ struct Submission {
 #[derive(Default)]
 pub struct BlockImportOperation {
     parent: Option<BlockTrie>,
-    transaction: BackendTransaction<BlakeTwo256>,
+    has_db_storage: bool,
     block: Option<Submission>,
     changes: Option<(StorageCollection, ChildStorageCollection)>,
     storage: Option<Reset>,
@@ -65,11 +65,11 @@ enum Reset {
     Target(crate::prepare::Target),
 }
 
-/// What an operation hands to the import of its block: the parent's state, the SDK's transaction
-/// and logical changes, and the state the block replaces the store's with.
+/// What an operation hands to the import of its block: the parent's state, whether the SDK
+/// supplied trie-node writes, logical changes, and the state the block replaces the store's with.
 struct Parts<'parent> {
     parent: &'parent mut Option<BlockTrie>,
-    transaction: BackendTransaction<BlakeTwo256>,
+    has_db_storage: bool,
     changes: Option<(StorageCollection, ChildStorageCollection)>,
     storage: Option<Reset>,
 }
@@ -349,12 +349,12 @@ impl backend::BlockImportOperation<Block> for BlockImportOperation {
         Ok(())
     }
 
-    /// Moves the SDK transaction into the block that owns its node records.
+    /// Notes whether the SDK supplied trie-node writes; logical changes rebuild our own trie rows.
     fn update_db_storage(
         &mut self,
-        update: BackendTransaction<BlakeTwo256>,
+        mut update: BackendTransaction<BlakeTwo256>,
     ) -> sp_blockchain::Result<()> {
-        self.transaction.consolidate(update);
+        self.has_db_storage |= !update.drain().is_empty();
         Ok(())
     }
 
@@ -1321,7 +1321,6 @@ impl Store {
         body: Option<Vec<u8>>,
         justifications: Option<Justifications>,
         changes: Option<(StorageCollection, ChildStorageCollection)>,
-        transaction: BackendTransaction<BlakeTwo256>,
     ) -> Result<Imported, StoreError> {
         let hash = header.hash();
         let state = match (changes, parent) {
@@ -1329,16 +1328,15 @@ impl Store {
                 let (version, extrinsics) = parent.execution_version()?;
                 let built = match self.core.prepared.take(&hash) {
                     Some(result) => {
-                        self.core.report(&crate::sync::Event::ResultReleased);
+                        self.core.report(crate::sync::Event::ResultReleased);
                         // reason: the prepared update owns the rows its root was computed over.
-                        drop((transaction, main, child));
+                        drop((main, child));
                         // reason: the prepared execution stands in for the SDK client's, which
                         // refuses a block whose root differs from its header's as this error.
                         Materialized::prepared(parent, header.clone(), &hash, result)
                             .map_err(client_refusal)
                     }
                     None => {
-                        drop(transaction);
                         let unfinalized = Unfinalized::new(header.clone(), main, child, version);
                         Materialized::try_new(parent, unfinalized)
                     }
@@ -1370,7 +1368,7 @@ impl Store {
     fn operate(&self, operation: BlockImportOperation) -> Result<(), StoreError> {
         let BlockImportOperation {
             mut parent,
-            transaction,
+            has_db_storage,
             block,
             changes,
             storage,
@@ -1383,7 +1381,7 @@ impl Store {
         if let Some(submission) = block {
             self.import_block(
                 submission,
-                Parts { parent: &mut parent, transaction, changes, storage },
+                Parts { parent: &mut parent, has_db_storage, changes, storage },
                 &mut aux,
                 &mut imports,
             )?;
@@ -1688,7 +1686,7 @@ impl Store {
         aux: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
         imports: &mut Imports,
     ) -> Result<(), StoreError> {
-        let Parts { parent, mut transaction, changes, storage } = parts;
+        let Parts { parent, has_db_storage, changes, storage } = parts;
         let Submission { header, body, justifications, leaf } = submission;
         let hash = header.hash();
         let justification = justifications
@@ -1709,7 +1707,7 @@ impl Store {
         } else if self.is_closed_import(header.number, &hash)? {
             // KEY_LOOKUP contains authenticated finalized hashes, including closed blocks.
             // SDK db/lib.rs:1530-1550 records their facts in place, never as a new leaf.
-            if changes.is_some() || !transaction.drain().is_empty() {
+            if changes.is_some() || has_db_storage {
                 return Err(StoreError::UnsupportedRequest);
             }
             imports.recording =
@@ -1724,8 +1722,7 @@ impl Store {
             if !leaf.is_final() {
                 self.held_admission()?;
             }
-            let admitted =
-                self.hold(parent.as_ref(), header, body, justifications, changes, transaction)?;
+            let admitted = self.hold(parent.as_ref(), header, body, justifications, changes)?;
             drop(parent.take());
             // reason: a marked head wins over the block's own leaf state, as
             // `sc-client-db` sets it (`lib.rs:1815-1839`).
@@ -1748,8 +1745,7 @@ impl Store {
         if published.published.committed.is_none_or(|head| number > head.number()) {
             return Ok(false);
         }
-        let found = published.key_lookup()?.get(hash.0)?.map(|found| found.value());
-        Ok(found == Some(number))
+        Ok(published.finalized_number(hash)? == Some(number))
     }
 
     /// The finality an operation marks: the last committed block its marks finalize, whose
@@ -2078,13 +2074,12 @@ impl backend::Backend<Block> for Store {
     /// by its header metadata (`substrate/client/db/src/lib.rs:2496-2544`).
     /// A state for `TrieCacheContext::Trusted`, which the client asks for only to execute an
     /// imported block and derive its changes (`client.rs:833-849`), times that execution and
-    /// uses its SDK transaction records for the commit.
+    /// samples flat reads.
     fn state_at(
         &self,
         hash: H256,
         trie_cache_context: TrieCacheContext,
     ) -> sp_blockchain::Result<BlockTrie> {
-        self.core.report(&crate::sync::Event::StateAt(hash));
         let held = self.state_of(&hash)?;
         if let Some(state) = held {
             return Ok(match trie_cache_context {
@@ -5722,7 +5717,7 @@ pub(crate) mod tests {
                 .unwrap_err();
             assert_eq!(refused.kind(), crate::ErrorKind::Source, "{bytes:?}");
             assert_eq!(file(&store), before, "{bytes:?}");
-            assert_eq!(store.extrinsics(&first.hash(), <[u8]>::to_vec).unwrap(), None);
+            assert!(!store.has_body(&first.hash()).unwrap());
             assert_eq!(sp_blockchain::Backend::body(&*store, first.hash()).unwrap(), None);
         }
     }

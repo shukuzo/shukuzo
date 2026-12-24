@@ -516,7 +516,7 @@ impl ReadView {
 
     /// The connected intervals of writes in this publication.
     pub fn write_ranges(&self, head: &Finalized) -> Vec<RangeInclusive<u32>> {
-        retained_writes(&self.published, head)
+        self.published.published.writes(head.header().number).into_iter().collect()
     }
 
     /// Refuses the first state in `blocks` that this publication does not hold through `head`.
@@ -733,8 +733,4 @@ pub(crate) fn selected_runtime_through(
         },
     )?;
     selected.ok_or(StoreError::MissingHistory { block })
-}
-
-fn retained_writes(published: &Committed, head: &Finalized) -> Vec<RangeInclusive<u32>> {
-    published.published.writes(head.header().number).into_iter().collect()
 }

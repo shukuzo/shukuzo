@@ -643,7 +643,7 @@ fn preparation<F: FnOnce() -> Result<Option<Arc<Prepared>>, StoreError>>(
     hash: &[u8; DIGEST_BYTES],
     load: F,
 ) -> Result<Option<Arc<Prepared>>, StoreError> {
-    store.core().report(&crate::sync::Event::RuntimeLookup);
+    store.core().report(crate::sync::Event::RuntimeLookup);
     let cache = store.runtimes();
     if let Some(facts) = cache.prepared(hash) {
         return Ok(Some(facts));
@@ -826,7 +826,7 @@ impl Cache {
         hash: &[u8; DIGEST_BYTES],
     ) -> Result<Option<RuntimeVersion>, StoreError> {
         let Some(store) = self.store.upgrade() else { return Ok(None) };
-        store.core().report(&crate::sync::Event::RuntimeLookup);
+        store.core().report(crate::sync::Event::RuntimeLookup);
         if let Some(facts) = self.prepared(hash) {
             return Ok(Some(facts.version.clone()));
         }

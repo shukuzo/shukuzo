@@ -147,7 +147,7 @@ impl BlockTrie {
         children: sp_state_machine::ChildStorageCollection,
         version: StateVersion,
     ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
-        self.flat().core().report(&crate::sync::Event::RootUpdated);
+        self.flat().core().report(crate::sync::Event::RootUpdated);
         if let Some(head) = self.flat().head() {
             return crate::nodes::update::TrieUpdate::over(
                 head,
@@ -426,7 +426,7 @@ impl Backend<BlakeTwo256> for BlockTrie {
         >,
         state_version: StateVersion,
     ) -> (H256, BackendTransaction<BlakeTwo256>) {
-        self.flat().core().report(&crate::sync::Event::RootRequested);
+        self.flat().core().report(crate::sync::Event::RootRequested);
         let (main, children) = crate::nodes::update::normalized(
             delta.map(|(key, value)| (Vec::from(key), value.map(Vec::from))).collect(),
             child_deltas
