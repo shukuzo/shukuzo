@@ -1,17 +1,6 @@
-//! Complete single-batch scalar answers through Flight's public service, beside the same SQL
-//! answer and Arrow Flight encoder directly. Both paths plan and consume the same statement;
-//! the direct path holds its one batch before encoding. Set-up shares one generated three-key
-//! state, declaration owner, server, connection and one-worker Tokio runtime.
-//! No socket is opened, and scalar rows have no storage place.
-//! A range supplies the rows without growing the statement beyond its token limit.
-use std::sync::Arc;
-
-use arrow::ipc::writer::IpcWriteOptions;
-use arrow_flight::FlightDescriptor;
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
-use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
-use futures::{TryStreamExt as _, stream};
-use prost::Message as _;
+//! Complete single-batch scalar answers through Flight's public service, beside the Arrow Flight
+//! encoder over the same batches, read once. No socket is opened, and scalar rows have no storage
+//! place. A range supplies the rows without growing the statement beyond its token limit.
 use tonic::Request;
 
 use crate::query::{self, Head};
@@ -22,49 +11,22 @@ const ITERATIONS: u32 = 16;
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(Head::new(store));
-    let runtime = query::runtime();
-    let server = owner.server();
-    let served = |sql: &str| {
-        runtime.block_on(async {
-            let descriptor = FlightDescriptor::new_cmd(
-                CommandStatementQuery { query: sql.into(), transaction_id: None }
-                    .as_any()
-                    .encode_to_vec(),
-            );
-            query::data(&server, Request::new(descriptor))
-                .await
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-        })
-    };
-    let direct = |sql: &str| {
-        let (schema, batches) = query::batches(&owner, &head, sql);
-        runtime
-            .block_on(
-                FlightDataEncoderBuilder::new()
-                    .with_schema(schema)
-                    .with_options(IpcWriteOptions::default())
-                    .with_dictionary_handling(DictionaryHandling::Resend)
-                    .build(stream::iter(batches.into_iter().map(Ok)))
-                    .try_collect::<Vec<_>>(),
-            )
-            .unwrap()
-    };
+    let owner = Head::new(store);
     for rows in [1, 16, 256] {
         let sql = format!("SELECT value FROM range(0, {rows})");
-        assert_eq!(served(&sql), direct(&sql));
+        let served = || query::served(&owner, Request::new(query::descriptor(&sql)));
+        let (schema, batches) = query::batches(&owner, &head, &sql);
+        let encoded = || query::encoded(&owner, &schema, batches.clone());
+        assert_eq!(served(), encoded());
         shukuzo_test_utils::bench::bench(
             &format!("answer {rows} scalar rows through Flight"),
             ITERATIONS,
-            || served(&sql),
+            served,
         );
         shukuzo_test_utils::bench::bench(
-            &format!("serve {rows} scalar rows with the Arrow Flight encoder"),
+            &format!("encode {rows} scalar rows with the Arrow Flight encoder"),
             ITERATIONS,
-            || direct(&sql),
+            encoded,
         );
     }
 }

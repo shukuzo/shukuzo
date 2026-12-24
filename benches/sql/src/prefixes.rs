@@ -16,6 +16,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionConfig;
 use parity_scale_codec::{Decode as _, DecodeAll as _, Encode as _};
 use shukuzo_core::merkle::Entry;
+use shukuzo_core::storage;
 use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::Row;
@@ -106,7 +107,7 @@ fn direct(
                 entries: BTreeSet::from([entry.clone()]),
                 blocks: AT..=AT,
             }],
-            Some(&memory::budget(&pool)),
+            Some(&memory::budget("captured sources", &pool)),
         )
         .unwrap();
     admit.grow(base.len() + 128).unwrap();
@@ -114,14 +115,14 @@ fn direct(
     if !full {
         for (root, value) in [selected.left, selected.right].into_iter().enumerate() {
             let Some(value) = value else { break };
-            let suffix = small::hash_suffix(&storage.hashers()[root], &value.encode());
-            prefix.extend_from_slice(&suffix);
+            storage::append_reversible_key(storage.hashers()[root], &value.encode(), &mut prefix)
+                .unwrap();
         }
     }
     let mut rows = Vec::new();
     if !full && selected.left.is_some() && selected.right.is_some() {
         let (row, _) = captured.point_row(&entry, AT, &prefix, Provenance::Applied, &mut admit);
-        if let Some(row) = row.unwrap().filter(|row| row.payload() != [0]) {
+        if let Some(row) = row.unwrap().filter(|row| row.version().unwrap().value.is_some()) {
             admit.grow(size_of::<Row>()).unwrap();
             rows.push(row);
         }
@@ -140,7 +141,7 @@ fn direct(
         {
             let batch = batch.unwrap();
             admit.grow(batch.len() * size_of::<Row>() * 2).unwrap();
-            rows.extend(batch.into_iter().filter(|row| row.payload() != [0]));
+            rows.extend(batch.into_iter().filter(|row| row.version().unwrap().value.is_some()));
         }
     }
     let mut decoding = memory::admission("prefix output columns", &pool);
@@ -188,24 +189,18 @@ pub(crate) fn run() {
             let right = anchor % side;
             let mut cases = Vec::new();
             for (name, selected) in [
-                ("no key parts", Selected { left: None, right: None }),
                 ("leading key", Selected { left: Some(left), right: None }),
                 ("second key", Selected { left: None, right: Some(right) }),
                 ("both keys", Selected { left: Some(left), right: Some(right) }),
                 ("missing prefix", Selected { left: Some(side), right: None }),
             ] {
-                let predicate = match selected {
-                    Selected { left: None, right: None } => String::new(),
-                    Selected { left: Some(left), right: None } => format!(" WHERE key_0 = {left}"),
-                    Selected { left: None, right: Some(right) } => {
-                        format!(" WHERE key_1 = {right}")
-                    }
-                    Selected { left: Some(left), right: Some(right) } => {
-                        format!(" WHERE key_0 = {left} AND key_1 = {right}")
-                    }
-                };
+                let predicate = [("key_0", selected.left), ("key_1", selected.right)]
+                    .into_iter()
+                    .filter_map(|(key, value)| Some(format!("{key} = {}", value?)))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
                 let sql = format!(
-                    "SELECT key_0, key_1, value FROM \"Measure\".\"Map\" VERSION AS OF {AT}{predicate} ORDER BY key_0, key_1"
+                    "SELECT key_0, key_1, value FROM \"Measure\".\"Map\" VERSION AS OF {AT} WHERE {predicate} ORDER BY key_0, key_1"
                 );
                 cases.push((name, selected, sql, expected(&storage, &input, concat, selected)));
             }

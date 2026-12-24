@@ -1,40 +1,23 @@
-//! Starts sessions and answers the statements a client writes against each relation, over a store
-//! built from the committed slice of recorded Finney blocks, as series on one input: a session at
-//! the head, at the other kept places and on a new head owner, whose first statement declares
-//! the head's relations; a head table at 1, 100 and all its rows and by one key; history over 1,
-//! 16 and 128 blocks and historical points; the newest and the filtered extrinsics and
-//! event writes; an account's index; blocks; counts; and the shell's catalogue statements. Each answer
-//! starts a session at the head from the one owner of its declarations, plans the statement and
-//! reads every batch.
+//! Answers the statements a client writes against each relation, over a store built from the
+//! committed slice of recorded Finney blocks, as series on one input: a head table at 1, 100 and
+//! all its rows and by one key; history over 1, 16 and 128 blocks and historical points; the
+//! newest and the filtered extrinsics and event writes; an account's index; blocks; counts; and
+//! the shell's catalogue statements. Each answer plans the statement at the head and reads every
+//! batch.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use parity_scale_codec::{Decode as _, Encode as _};
 
-use crate::query::{self, Head};
-use crate::slice;
-
-/// The slice's file width: closed ranges and an open range above them.
-const BLOCKS_PER_FILE: u32 = 32;
+use crate::{query, recorded};
 
 pub(crate) fn run() {
-    let built = slice::build(BLOCKS_PER_FILE);
-    let store = built.store;
-    let head = store.finalized(None).unwrap().unwrap();
+    let (built, head, owner) = recorded::whole();
     let slice = shukuzo_test_support::slice::slice();
     let first = slice.first.0.number;
     let last = head.header().number;
-    let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
-    // System.Account's prefix: an account's key follows it with its hash and the account.
-    let accounts =
-        hex::decode("26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9").unwrap();
-    // The slice's first account by key: an account its first state holds.
-    let account = slice.state[&None]
-        .range(accounts.clone()..)
-        .next()
-        .map(|(key, _)| hex::encode(&key[48..]))
-        .unwrap();
-    let keys = shukuzo_store::import::keys_after(store.first_history_point().unwrap());
+    let accounts = hex::decode(recorded::ACCOUNT).unwrap();
+    let account = recorded::account();
+    let keys = shukuzo_store::import::keys_after(built.store.first_history_point().unwrap());
     // An account the slice creates from `keys` on: an index's keys are presence changes, so its
     // lookup answers the creation.
     let mut written = BTreeSet::new();
@@ -61,23 +44,6 @@ pub(crate) fn run() {
     }
     let (signer, _) = signed.iter().max_by_key(|(_, count)| **count).unwrap();
     let signer = hex::encode(signer);
-    // reason: the node holds one owner of the head's declarations for every statement it serves.
-    let owner = Head::new(Arc::clone(&store));
-    let new_owner = || Head::new(Arc::clone(&store));
-    let rows = |owner: &Head, sql: &str| -> usize {
-        let reader = query::plan(owner, &head, sql);
-        query::rows(reader)
-    };
-
-    shukuzo_test_utils::bench::bench("start a session", 200, || {
-        owner.session(Some(head.header().number))
-    });
-    shukuzo_test_utils::bench::bench("start a session on a new head owner", 10, || {
-        new_owner().session(Some(head.header().number))
-    });
-    shukuzo_test_utils::bench::bench("answer SELECT 1 on a new head owner", 10, || {
-        rows(&new_owner(), "SELECT 1")
-    });
 
     let start = first + 1;
     let statements = [
@@ -92,7 +58,7 @@ pub(crate) fn run() {
         ("answer System.Account", r#"SELECT key_0, value FROM "System"."Account""#.to_owned()),
         (
             "answer System.Account by key",
-            format!(r#"SELECT key_0, value FROM "System"."Account" WHERE key_0 = X'{account}'"#),
+            format!(r#"SELECT key_0, value FROM "System"."Account" WHERE key_0 = '{account}'"#),
         ),
         (
             "answer System.Number changes of 1 block",
@@ -126,15 +92,15 @@ pub(crate) fn run() {
         ),
         (
             "answer System.Number version at last block",
-            format!("SELECT * FROM System.Number VERSION AS OF {last}"),
+            format!("SELECT block, value FROM System.Number VERSION AS OF {last}"),
         ),
         (
             "answer System.Number version 15 blocks before last",
-            format!("SELECT * FROM System.Number VERSION AS OF {}", last - 15),
+            format!("SELECT block, value FROM System.Number VERSION AS OF {}", last - 15),
         ),
         (
             "answer System.Number version at start of the slice",
-            format!("SELECT * FROM System.Number VERSION AS OF {start}"),
+            format!("SELECT block, value FROM System.Number VERSION AS OF {start}"),
         ),
         (
             "answer extrinsics newest 200",
@@ -194,19 +160,7 @@ pub(crate) fn run() {
     // reason: the newest extrinsics take a third of a second, so each statement runs twice after
     // its first answer, which warms it.
     for (name, sql) in statements {
-        let count = rows(&owner, &sql);
-        assert!(count > 0, "{sql}");
-        println!("{name} yielded {count} rows");
-        shukuzo_test_utils::bench::bench(name, 2, || rows(&owner, &sql));
-    }
-    for (place, block) in [
-        ("open", open),
-        ("closed", open - BLOCKS_PER_FILE / 2),
-        ("oldest", first + 1),
-        ("first", first),
-    ] {
-        shukuzo_test_utils::bench::bench(&format!("start a session {place}"), 50, || {
-            owner.session(Some(block))
-        });
+        assert!(query::rows(&owner, &head, &sql) > 0, "{sql}");
+        shukuzo_test_utils::bench::bench(name, 2, || query::rows(&owner, &head, &sql));
     }
 }

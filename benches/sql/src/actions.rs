@@ -1,20 +1,18 @@
-//! Flight action discovery and refusals through public service methods, beside direct message
-//! construction, upstream protobuf decoding and Tonic status construction. Request bodies and
-//! transport extensions are prepared outside each count; the service consumes those requests,
-//! while codec references borrow the identical bytes. One connection, server and Tokio worker
-//! are shared, with metrics disabled. These paths read no relation and have no storage place.
+//! Flight action discovery and refusals through public service methods, beside upstream protobuf
+//! decoding of the same bytes. Request bodies and transport extensions are prepared outside each
+//! count, and the service consumes them. These paths read no relation and have no storage place.
 //! Rejected transaction queries are decoded but never parsed as SQL. Varying opaque bodies of
 //! unknown actions and malformed protobufs also checks paths that need not read every byte.
 use arrow::datatypes::Schema;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{
-    ActionClosePreparedStatementRequest, Any, Command, CommandGetCatalogs, CommandStatementQuery,
-    ProstMessageExt as _,
+    Any, Command, CommandGetCatalogs, CommandStatementQuery, ProstMessageExt as _,
 };
-use arrow_flight::{Action, ActionType, Criteria, Empty, FlightDescriptor, Ticket};
+use arrow_flight::{Action, Criteria, Empty, FlightDescriptor, Ticket};
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_sql::flight::Server;
+use tokio::runtime::Runtime;
 use tonic::{Code, Request, Response, Status};
 
 use crate::query::{self, Head};
@@ -22,107 +20,60 @@ use crate::small;
 
 const ITERATIONS: u32 = 64;
 
-struct Calls {
+struct Calls<'owner> {
     server: Server,
-    runtime: tokio::runtime::Runtime,
+    runtime: &'owner Runtime,
 }
 
-fn decoded(bytes: &[u8]) -> Command {
-    Command::try_from(Any::decode(bytes).unwrap()).unwrap()
-}
-
-impl Calls {
-    fn request<T>(&self, body: T) -> Request<T> {
-        Request::new(body)
-    }
-
+impl Calls<'_> {
     fn refusal<
         T: Clone,
         R,
         F: Fn(Request<T>) -> Fut,
         Fut: Future<Output = Result<Response<R>, Status>>,
-        G: Fn() -> Status,
     >(
         &self,
         name: &str,
         body: T,
         operation: F,
         code: Code,
-        floor: G,
     ) {
-        let actual = self.runtime.block_on(operation(self.request(body.clone()))).err().unwrap();
-        assert_eq!(actual.code(), code);
-        let mut requests =
-            (0..=ITERATIONS).map(|_| self.request(body.clone())).collect::<Vec<_>>().into_iter();
-        shukuzo_test_utils::bench::bench(&format!("refuse Flight {name}"), ITERATIONS, || {
-            self.runtime.block_on(operation(requests.next().unwrap())).err().unwrap()
+        let refused = |request| self.runtime.block_on(operation(request)).err().unwrap();
+        assert_eq!(refused(Request::new(body.clone())).code(), code);
+        let mut requests = vec![body; ITERATIONS as usize + 1].into_iter().map(Request::new);
+        shukuzo_test_utils::bench::bench(&format!("refuse {name}"), ITERATIONS, || {
+            refused(requests.next().unwrap())
         });
-        shukuzo_test_utils::bench::bench(
-            &format!("construct {name} refusal with Tonic and its codec"),
-            ITERATIONS,
-            || self.runtime.block_on(async { floor() }),
-        );
     }
 }
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let owner = Head::new(store);
-    let runtime = query::runtime();
-    let calls = Calls { server: owner.server(), runtime };
-    let listed = |request| {
-        calls.runtime.block_on(async {
-            calls
-                .server
-                .list_actions(request)
-                .await
-                .unwrap()
-                .into_inner()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-        })
-    };
-    let actions = listed(calls.request(Empty {}));
-    let direct = || {
-        calls.runtime.block_on(async {
-            futures::stream::iter(actions.iter().cloned().map(Ok::<ActionType, Status>))
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-        })
-    };
-    let mut requests =
-        (0..=ITERATIONS).map(|_| calls.request(Empty {})).collect::<Vec<_>>().into_iter();
+    let calls = Calls { server: owner.server(), runtime: &owner.runtime };
     shukuzo_test_utils::bench::bench("list three Flight actions", ITERATIONS, || {
-        listed(requests.next().unwrap())
+        calls.runtime.block_on(async {
+            let actions = calls.server.list_actions(Request::new(Empty {})).await.unwrap();
+            actions.into_inner().try_collect::<Vec<_>>().await.unwrap()
+        })
     });
-    shukuzo_test_utils::bench::bench(
-        "construct and collect three Flight action messages",
-        ITERATIONS,
-        direct,
-    );
-
     calls.refusal(
         "flight listing",
         Criteria::default(),
         |request| calls.server.list_flights(request),
         Code::Unimplemented,
-        || Status::unimplemented("This node does not implement ListFlights."),
     );
     calls.refusal(
         "query polling",
         FlightDescriptor::new_cmd(Vec::new()),
         |request| calls.server.poll_flight_info(request),
         Code::Unimplemented,
-        || Status::unimplemented("This node does not implement PollFlightInfo."),
     );
     calls.refusal(
         "path descriptor",
         FlightDescriptor::new_path(vec!["query".to_owned()]),
         |request| calls.server.get_schema(request),
         Code::InvalidArgument,
-        || Status::invalid_argument("Flight SQL requires a command descriptor"),
     );
     let catalogs = CommandGetCatalogs {}.as_any().encode_to_vec();
     calls.refusal(
@@ -130,22 +81,12 @@ pub(crate) fn run() {
         Action::new("CreatePreparedStatement", catalogs.clone()),
         |request| calls.server.do_action(request),
         Code::InvalidArgument,
-        || {
-            let command = decoded(&catalogs);
-            assert!(matches!(command, Command::CommandGetCatalogs(_)));
-            Status::invalid_argument("expected CreatePreparedStatement request")
-        },
     );
     calls.refusal(
         "non-ticket command",
-        Ticket::new(catalogs.clone()),
+        Ticket::new(catalogs),
         |request| calls.server.do_get(request),
         Code::InvalidArgument,
-        || {
-            let command = decoded(&catalogs);
-            assert!(matches!(command, Command::CommandGetCatalogs(_)));
-            Status::invalid_argument("expected a result ticket")
-        },
     );
     for bytes in [16, 256, 4096] {
         calls.refusal(
@@ -153,7 +94,6 @@ pub(crate) fn run() {
             Action::new("Unknown", vec![0xAA; bytes]),
             |request| calls.server.do_action(request),
             Code::Unimplemented,
-            || Status::unimplemented("unsupported Flight action"),
         );
         let malformed = vec![0xFF; bytes];
         calls.refusal(
@@ -161,7 +101,6 @@ pub(crate) fn run() {
             Action::new("CreatePreparedStatement", malformed.clone()),
             |request| calls.server.do_action(request),
             Code::InvalidArgument,
-            || Status::invalid_argument(Any::decode(malformed.as_slice()).unwrap_err().to_string()),
         );
         shukuzo_test_utils::bench::bench(
             &format!("decode malformed {bytes}-byte envelope with prost"),
@@ -169,58 +108,23 @@ pub(crate) fn run() {
             || Any::decode(malformed.as_slice()).unwrap_err(),
         );
         let query = format!("SELECT 1{}", " ".repeat(bytes - 8));
-        let transaction =
-            CommandStatementQuery { query: query.clone(), transaction_id: Some(vec![1].into()) }
-                .as_any()
-                .encode_to_vec();
+        let transaction = CommandStatementQuery { query, transaction_id: Some(vec![1].into()) }
+            .as_any()
+            .encode_to_vec();
         calls.refusal(
             &format!("transaction query of {bytes} SQL bytes"),
             FlightDescriptor::new_cmd(transaction.clone()),
             |request| calls.server.get_schema(request),
             Code::Unimplemented,
-            || {
-                let Command::CommandStatementQuery(statement) = decoded(&transaction) else {
-                    panic!("a statement query command");
-                };
-                assert!(statement.transaction_id.is_some());
-                Status::unimplemented("the node's tables are read-only; there are no transactions.")
-            },
         );
         shukuzo_test_utils::bench::bench(
             &format!("decode a {bytes}-SQL-byte Flight command with prost"),
             ITERATIONS,
-            || decoded(&transaction),
-        );
-    }
-    for bytes in [0, 7, 9] {
-        let command = ActionClosePreparedStatementRequest {
-            prepared_statement_handle: vec![0; bytes].into(),
-        }
-        .as_any()
-        .encode_to_vec();
-        calls.refusal(
-            &format!("prepared handle of {bytes} bytes"),
-            Action::new("ClosePreparedStatement", command.clone()),
-            |request| calls.server.do_action(request),
-            Code::InvalidArgument,
-            || {
-                let Command::ActionClosePreparedStatementRequest(statement) = decoded(&command)
-                else {
-                    panic!("a prepared statement close command");
-                };
-                let handle: Result<[u8; 8], _> =
-                    statement.prepared_statement_handle.as_ref().try_into();
-                let _ = handle.unwrap_err();
-                Status::invalid_argument("Flight handle must contain eight bytes")
-            },
+            || Command::try_from(Any::decode(transaction.as_slice()).unwrap()).unwrap(),
         );
     }
     // reason: refusal paths must release admission before the next valid request uses it.
-    let request = calls.request(FlightDescriptor::new_cmd(
-        CommandStatementQuery { query: "SELECT 1 AS ok".to_owned(), transaction_id: None }
-            .as_any()
-            .encode_to_vec(),
-    ));
+    let request = Request::new(query::descriptor("SELECT 1 AS ok"));
     let result = calls.runtime.block_on(calls.server.get_schema(request)).unwrap().into_inner();
     let schema = Schema::try_from(&result).unwrap();
     assert_eq!(schema.fields().len(), 1);

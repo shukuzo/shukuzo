@@ -20,10 +20,9 @@ frame-decode.workspace = true
 frame-metadata = { workspace = true, features = ["current"] }
 futures = { workspace = true, features = ["executor", "std"] }
 hex = { workspace = true, features = ["std"] }
-parity-scale-codec = { workspace = true, features = ["derive"] }
-parking_lot.workspace = true
+parity-scale-codec.workspace = true
 prost.workspace = true
-scale-info = { workspace = true, features = ["derive"] }
+scale-info.workspace = true
 serde_json.workspace = true
 shukuzo-allocator.workspace = true
 shukuzo-core.workspace = true

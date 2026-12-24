@@ -230,7 +230,7 @@ fn direct(
                 entries: BTreeSet::from([entry.clone()]),
                 blocks: AT..=AT,
             }],
-            Some(&memory::budget(&pool)),
+            Some(&memory::budget("captured sources", &pool)),
         )
         .unwrap();
     let admit = memory::admission("map reading", &pool);
@@ -250,7 +250,7 @@ fn direct(
         .unwrap()
     {
         let mut rows = read.unwrap();
-        rows.retain(|row| row.payload() != [0]);
+        rows.retain(|row| row.version().unwrap().value.is_some());
         let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
         let mut batch_admit = decoding.split(0);
         let batch = storage.decode_versions(&versions, columns, &mut batch_admit);

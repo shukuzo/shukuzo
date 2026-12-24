@@ -1,23 +1,20 @@
 use core::time::Duration;
 use std::sync::{Arc, Barrier};
 
-use arrow::array::{RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
+use arrow_flight::decode::FlightRecordBatchStream;
+use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
-use arrow_flight::{FlightData, FlightDescriptor};
-use datafusion::common::DataFusionError;
-use futures::{Stream, StreamExt as _, TryStreamExt as _};
+use arrow_flight::{FlightData, FlightDescriptor, FlightInfo};
+use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
 use shukuzo_sql::flight::Server;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use tokio::runtime::Runtime;
 use tonic::{Code, Request, Status};
-
-pub(crate) type Reader = Box<dyn RecordBatchReader + Send>;
 
 /// Blocking threads started with the runtime, more than any statement here holds at once.
 const BLOCKING_THREADS: usize = 8;
@@ -27,7 +24,7 @@ const BLOCKING_THREADS: usize = 8;
 /// start is the pool's growth, not the measured statement's work. Each thread has also made its first
 /// blocking wait, which allocates its Tokio parker, so the threads a statement happens to land on
 /// all cost the same.
-pub(crate) fn runtime() -> Runtime {
+fn runtime() -> Runtime {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_keep_alive(Duration::MAX)
@@ -52,15 +49,16 @@ pub(crate) fn runtime() -> Runtime {
     runtime
 }
 
-/// Worker-pool Flight SQL owner for SQL benchmarks.
+/// The Flight SQL server over one store, its query workers and the runtime they are served on.
 pub(crate) struct Head {
     loopback: crate::loopback::Loopback,
-    runtime: Arc<Runtime>,
+    /// The runtime the server's own tasks run on.
+    pub runtime: Runtime,
 }
 
 impl Head {
     pub(crate) fn new(store: Arc<Store>) -> Self {
-        let runtime = Arc::new(runtime());
+        let runtime = runtime();
         let loopback = crate::loopback::Loopback::new(store, &runtime, std::io::stderr());
         Self { loopback, runtime }
     }
@@ -68,22 +66,24 @@ impl Head {
     pub(crate) fn server(&self) -> Server {
         self.loopback.server()
     }
-
-    pub(crate) fn session(&self, at: Option<u32>) -> Session {
-        Session {
-            runtime: Arc::clone(&self.runtime),
-            server: self.server(),
-            at_header: at.map(|number| number.to_string()),
-        }
-    }
 }
 
-pub(crate) struct Session {
-    runtime: Arc<Runtime>,
-    server: Server,
-    at_header: Option<String>,
+/// The command of the statement `sql`.
+pub(crate) fn descriptor(sql: &str) -> FlightDescriptor {
+    FlightDescriptor::new_cmd(
+        CommandStatementQuery { query: sql.to_owned(), transaction_id: None }
+            .as_any()
+            .encode_to_vec(),
+    )
 }
 
+fn request(head: &Finalized, sql: &str) -> Request<FlightDescriptor> {
+    let mut request = Request::new(descriptor(sql));
+    let _ = request.metadata_mut().insert("shukuzo-at", head.header().number.into());
+    request
+}
+
+/// The messages that answer one command, described and then fetched as a client does.
 pub(crate) async fn data(
     server: &Server,
     request: Request<FlightDescriptor>,
@@ -97,57 +97,51 @@ pub(crate) async fn data(
     }))
 }
 
-impl Session {
-    pub(crate) fn execute(&self, sql: &str) -> Result<Reader, DataFusionError> {
-        let descriptor = FlightDescriptor::new_cmd(
-            CommandStatementQuery { query: sql.to_owned(), transaction_id: None }
-                .as_any()
-                .encode_to_vec(),
-        );
-        let mut request = Request::new(descriptor);
-        if let Some(header) = &self.at_header {
-            let _ = request.metadata_mut().insert("shukuzo-at", header.parse().unwrap());
-        }
-        let (schema, batches) = self.runtime.block_on(async {
-            let stream = data(&self.server, request)
-                .await
-                .map_err(|status| DataFusionError::Execution(status.message().to_owned()))?;
-            let mut decoder = FlightDataDecoder::new(stream.map_err(Into::into));
-            let mut schema = None;
-            let mut batches = Vec::new();
-            while let Some(item) = decoder
-                .try_next()
-                .await
-                .map_err(|error| DataFusionError::Execution(format!("{error}")))?
-            {
-                match item.payload {
-                    DecodedPayload::Schema(found) => schema = Some(found),
-                    DecodedPayload::RecordBatch(batch) => batches.push(batch),
-                    DecodedPayload::None => {}
-                }
-            }
-            Ok::<_, DataFusionError>((schema.expect("Flight stream yields a schema"), batches))
-        })?;
-        Ok(Box::new(RecordBatchIterator::new(batches.into_iter().map(Ok), schema)))
-    }
+/// Plans `sql` at `head` without running it.
+pub(crate) fn plan(owner: &Head, head: &Finalized, sql: &str) -> FlightInfo {
+    owner.runtime.block_on(owner.server().get_flight_info(request(head, sql))).unwrap().into_inner()
 }
 
-pub(crate) fn plan(owner: &Head, head: &Finalized, sql: &str) -> Reader {
-    owner.session(Some(head.header().number)).execute(sql).unwrap()
+/// Every message that answers `request`.
+pub(crate) fn served(owner: &Head, request: Request<FlightDescriptor>) -> Vec<FlightData> {
+    owner.runtime.block_on(async {
+        data(&owner.server(), request).await.unwrap().try_collect().await.unwrap()
+    })
 }
 
-pub(crate) fn collect(reader: Reader) -> Vec<RecordBatch> {
-    reader.collect::<Result<Vec<_>, _>>().unwrap()
+/// The messages the Arrow Flight encoder makes of `batches` under the server's options.
+pub(crate) fn encoded(
+    owner: &Head,
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> Vec<FlightData> {
+    let encoder = FlightDataEncoderBuilder::new()
+        .with_schema(Arc::clone(schema))
+        .with_dictionary_handling(DictionaryHandling::Resend)
+        .build(stream::iter(batches.into_iter().map(Ok)));
+    owner.runtime.block_on(encoder.try_collect()).unwrap()
+}
+
+/// The schema and every batch of the answer to `sql` at `head`.
+pub(crate) fn batches(owner: &Head, head: &Finalized, sql: &str) -> (SchemaRef, Vec<RecordBatch>) {
+    read(owner, request(head, sql))
+}
+
+/// The schema and every batch of the answer to `request`.
+pub(crate) fn read(
+    owner: &Head,
+    request: Request<FlightDescriptor>,
+) -> (SchemaRef, Vec<RecordBatch>) {
+    owner.runtime.block_on(async {
+        let data = data(&owner.server(), request).await.unwrap();
+        let mut stream = FlightRecordBatchStream::new_from_flight_data(data.map_err(Into::into));
+        let batches = (&mut stream).try_collect().await.unwrap();
+        (Arc::clone(stream.schema().unwrap()), batches)
+    })
 }
 
 pub(crate) fn answer(owner: &Head, head: &Finalized, sql: &str) -> Vec<RecordBatch> {
-    collect(plan(owner, head, sql))
-}
-
-pub(crate) fn batches(owner: &Head, head: &Finalized, sql: &str) -> (SchemaRef, Vec<RecordBatch>) {
-    let reader = plan(owner, head, sql);
-    let schema = reader.schema();
-    (schema, collect(reader))
+    batches(owner, head, sql).1
 }
 
 pub(crate) fn batch(owner: &Head, head: &Finalized, sql: &str) -> RecordBatch {
@@ -155,6 +149,6 @@ pub(crate) fn batch(owner: &Head, head: &Finalized, sql: &str) -> RecordBatch {
     arrow::compute::concat_batches(&schema, &batches).unwrap()
 }
 
-pub(crate) fn rows(reader: Reader) -> usize {
-    reader.map(|batch| batch.unwrap().num_rows()).sum()
+pub(crate) fn rows(owner: &Head, head: &Finalized, sql: &str) -> usize {
+    answer(owner, head, sql).iter().map(RecordBatch::num_rows).sum()
 }

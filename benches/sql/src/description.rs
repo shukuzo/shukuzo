@@ -1,40 +1,22 @@
 //! Flight schema requests beside `DataFusion` physical planning and Arrow IPC encoding of the
 //! same statement, plus encoding alone. Scalar expressions have no storage place. Set-up shares
-//! one generated three-key state, declaration owner, connection, runtime and function-filtered
-//! engine template. Descriptors and their transport extensions are prepared outside each count.
-use std::sync::Arc;
-
+//! one generated three-key state, declaration owner, connection, runtime and engine template. Descriptors and their transport extensions are prepared outside each count.
 use arrow::datatypes::Schema;
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::flight_service_server::FlightService as _;
-use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
-use arrow_flight::{FlightDescriptor, SchemaAsIpc, SchemaResult};
-use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::prelude::SessionConfig;
-use prost::Message as _;
+use arrow_flight::{SchemaAsIpc, SchemaResult};
 use tonic::Request;
 
 use crate::query::{self, Head};
-use crate::{functions, small};
+use crate::{engine, small};
 
 const ITERATIONS: u32 = 32;
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
-    let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(Head::new(store));
-    let runtime = query::runtime();
-    let declared = query::plan(&owner, &head, functions::SQL);
-    let enabled = functions::names(&query::collect(declared));
-    let mut config = SessionConfig::new()
-        .with_information_schema(false)
-        .with_create_default_catalog_and_schema(false);
-    config.options_mut().sql_parser.parse_float_as_decimal = true;
-    let mut template = SessionStateBuilder::new_with_default_features().with_config(config);
-    functions::retain(&mut template, &enabled);
-    let engine =
-        || functions::context(|| template.clone().with_session_id(format!("{:x}", head.hash())));
-    functions::assert_matching(&engine(), &enabled);
+    let owner = Head::new(store);
+    let runtime = &owner.runtime;
+    let engine = engine::sessions();
     let direct = |sql: &str| {
         let schema = runtime.block_on(async {
             engine().sql(sql).await.unwrap().create_physical_plan().await.unwrap().schema()
@@ -48,12 +30,7 @@ pub(crate) fn run() {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!("SELECT {columns}");
-        let descriptor = FlightDescriptor::new_cmd(
-            CommandStatementQuery { query: sql.clone(), transaction_id: None }
-                .as_any()
-                .encode_to_vec(),
-        );
-        let request = || Request::new(descriptor.clone());
+        let request = || Request::new(query::descriptor(&sql));
         let expected = direct(&sql);
         let actual = runtime.block_on(server.get_schema(request())).unwrap().into_inner();
         assert_eq!(actual, expected);

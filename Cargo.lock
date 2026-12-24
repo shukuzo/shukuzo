@@ -9905,7 +9905,6 @@ dependencies = [
  "futures",
  "hex",
  "parity-scale-codec",
- "parking_lot 0.12.5",
  "prost 0.14.4",
  "scale-info",
  "serde_json",

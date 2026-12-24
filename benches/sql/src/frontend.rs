@@ -1,59 +1,22 @@
-//! Session construction, unread preparation and complete single-row answers, followed by
-//! isolated native parser, binder, analyzer, optimizer and physical-planner costs. Native
-//! inputs and services are prepared outside each window; those component lines are not additive
-//! replacements for the complete SQL preparation line.
+//! Plans and complete single-row answers, followed by isolated `DataFusion` parser, binder,
+//! analyzer, optimizer and physical-planner costs. Native inputs and services are prepared
+//! outside each window; those component lines are not additive replacements for the complete
+//! SQL plan line.
 
 use arrow::array::RecordBatch;
-use datafusion::execution::context::SessionConfig;
-use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::session_state::SessionStateBuilder;
 
 use crate::query::{self, Head};
-use crate::{memory, small};
+use crate::{engine, small};
 
 const ITERATIONS: u32 = 32;
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
+    let head = store.finalized(None).unwrap().unwrap();
     let owner = Head::new(store);
-    let runtime = query::runtime();
-    let session = || owner.session(None);
-    shukuzo_test_utils::bench::bench(
-        "construct a SQL session and register its catalog",
-        ITERATIONS,
-        session,
-    );
-    let prepare = |sql: &str| {
-        let session = session();
-        session.execute(sql).unwrap()
-    };
-    let answer = |sql: &str| prepare(sql).collect::<Result<Vec<RecordBatch>, _>>().unwrap();
-
-    let mut config = SessionConfig::new()
-        .with_information_schema(false)
-        .with_create_default_catalog_and_schema(false);
-    config.options_mut().sql_parser.parse_float_as_decimal = true;
-    config.options_mut().optimizer.prefer_existing_sort = true;
-    config.options_mut().optimizer.enable_round_robin_repartition = false;
-    config.options_mut().optimizer.repartition_joins = false;
-    config.options_mut().optimizer.repartition_aggregations = false;
-    config.options_mut().optimizer.repartition_windows = false;
-    config.options_mut().optimizer.repartition_sorts = false;
-    let environment = RuntimeEnvBuilder::new()
-        .with_memory_pool(memory::pool())
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        )
-        .with_metadata_cache_limit(0)
-        .with_object_list_cache_limit(0)
-        .with_file_statistics_cache_limit(0)
-        .build_arc()
-        .unwrap();
-    let state = SessionStateBuilder::new_with_default_features()
-        .with_config(config)
-        .with_runtime_env(environment)
-        .build();
+    let runtime = &owner.runtime;
+    let answer = |sql: &str| query::answer(&owner, &head, sql);
+    let state = engine::sessions()().state();
 
     for (name, sql) in [
         ("constant", "SELECT 1 AS value"),
@@ -61,11 +24,9 @@ pub(crate) fn run() {
     ] {
         let actual = answer(sql);
         assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-        shukuzo_test_utils::bench::bench(
-            &format!("prepare {name} to an unread SQL stream"),
-            ITERATIONS,
-            || prepare(sql),
-        );
+        shukuzo_test_utils::bench::bench(&format!("plan {name} through SQL"), ITERATIONS, || {
+            query::plan(&owner, &head, sql)
+        });
         shukuzo_test_utils::bench::bench(&format!("answer {name} through SQL"), ITERATIONS, || {
             answer(sql)
         });

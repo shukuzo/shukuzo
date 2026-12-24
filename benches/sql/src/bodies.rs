@@ -8,51 +8,35 @@ use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryBuilder, ListBuilder, UInt32Array};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{ArrayRef, UInt32Array};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, HeaderProof};
 
-use crate::query::{self, Head};
-use crate::{memory, slice, small};
+use crate::{memory, query, recorded, small};
 
-const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
 
 fn batch(bodies: &BTreeMap<u32, Vec<Vec<u8>>>) -> RecordBatch {
-    let items = bodies.values().map(Vec::len).sum();
-    let bytes = bodies.values().flatten().map(Vec::len).sum();
-    let item = Arc::new(Field::new("item", DataType::Binary, false));
-    let mut values =
-        ListBuilder::with_capacity(BinaryBuilder::with_capacity(items, bytes), bodies.len())
-            .with_field(Arc::clone(&item));
-    for body in bodies.values() {
-        for extrinsic in body {
-            values.values().append_value(extrinsic);
-        }
-        values.append(true);
-    }
-    let columns: Vec<ArrayRef> = vec![
-        Arc::new(UInt32Array::from_iter_values(bodies.keys().copied())),
-        Arc::new(values.finish()),
-    ];
-    RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("block", DataType::UInt32, false),
-            Field::new("body", DataType::List(item), true),
-        ])),
-        columns,
-    )
-    .unwrap()
+    let positions = || {
+        bodies.iter().flat_map(|(block, body)| {
+            (0_u32..).zip(body).map(move |(extrinsic, _)| (*block, extrinsic))
+        })
+    };
+    let blocks: ArrayRef =
+        Arc::new(UInt32Array::from_iter_values(positions().map(|(block, _)| block)));
+    let extrinsics: ArrayRef =
+        Arc::new(UInt32Array::from_iter_values(positions().map(|(_, extrinsic)| extrinsic)));
+    RecordBatch::try_from_iter([("block", blocks), ("extrinsic", extrinsics)]).unwrap()
 }
 
 fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> RecordBatch {
     let pool = memory::pool();
-    let captured =
-        store.blocks(head, 0..=head.header().number, Some(&memory::budget(&pool))).unwrap();
+    let captured = store
+        .blocks(head, 0..=head.header().number, Some(&memory::budget("captured sources", &pool)))
+        .unwrap();
     let mut admit = memory::admission("body reading", &pool);
     let (headers, held): (Vec<_>, Vec<_>) = captured
         .headers(range.clone(), Direction::Forward, HeaderProof::Held, None)
@@ -81,44 +65,35 @@ fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> R
         from = *covered.end() + 1;
     }
     let items = bodies.values().map(Vec::len).sum::<usize>();
-    let bytes = bodies.values().flatten().map(Vec::len).sum::<usize>();
-    let output = MemoryConsumer::new("body columns").register(&pool);
-    output.try_grow(bytes + items * 4 + bodies.len() * 12 + 1024).unwrap();
+    let output = MemoryConsumer::new("position columns").register(&pool);
+    output.try_grow(items * 8 + 1024).unwrap();
     batch(&bodies)
 }
 
 pub(crate) fn run() {
-    let last = shukuzo_test_support::slice::slice().blocks.last().unwrap().header.number;
-    let end = last - (last + 1) % BLOCKS_PER_FILE;
-    let built = slice::imported(BLOCKS_PER_FILE, Some(end));
+    let (built, head, owner, unclosed) = recorded::unclosed();
     let store = built.store;
-    let head = store.finalized(None).unwrap().unwrap();
-    let last = head.header().number;
-    let unclosed = store.unclosed().unwrap().unwrap();
-    assert_eq!(*unclosed.start() + BLOCKS_PER_FILE - 1, last);
-    let owner = Head::new(Arc::clone(&store));
-    let answer = |sql: &str| query::answer(&owner, &head, sql);
+    let last = *unclosed.end();
+    let answer = |sql: &str| query::batch(&owner, &head, sql);
     let run = |place: &str| {
-        for count in [1, 8, BLOCKS_PER_FILE] {
+        for count in [1, 8, recorded::BLOCKS_PER_FILE] {
             let from = last + 1 - count;
             let range = from..=last;
             let sql = format!(
                 "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN {from} AND {last} ORDER BY block, extrinsic"
             );
-            let batches = answer(&sql);
-            let actual = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-            assert_eq!(actual.num_rows(), count as usize);
+            assert_eq!(answer(&sql).columns(), direct(&store, &head, range.clone()).columns());
             shukuzo_test_utils::bench::bench(
                 &format!("answer extrinsic positions in {count} blocks {place}"),
                 ITERATIONS,
                 || answer(&sql),
             );
             shukuzo_test_utils::bench::bench(
-                &format!("read {count} native bodies into Arrow {place}"),
+                &format!("read positions from {count} native bodies {place}"),
                 ITERATIONS,
                 || direct(&store, &head, range.clone()),
             );
         }
     };
-    small::places(&store, unclosed.clone(), run);
+    small::places(&store, unclosed, run);
 }

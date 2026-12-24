@@ -1,6 +1,6 @@
 //! Complete integer-range sorts across the native sort threshold. Construction of the store
-//! and declaration owner is outside counts. Each operation constructs a session,
-//! plans and consumes its complete descending answer.
+//! and declaration owner is outside counts. Each operation plans and
+//! consumes its complete descending answer.
 //! Every size is checked against its independently generated descending integers before timing.
 
 use arrow::array::AsArray as _;
@@ -13,11 +13,9 @@ const ITERATIONS: u32 = 16;
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
+    let head = store.finalized(None).unwrap().unwrap();
     let owner = Head::new(store);
-    let answer = |sql: &str| {
-        let session = owner.session(None);
-        query::collect(session.execute(sql).unwrap())
-    };
+    let answer = |sql: &str| query::answer(&owner, &head, sql);
     for rows in [1_i64, 8, 32, 8192, 65_536, 131_072, 200_000, 1_000_000] {
         let sql = format!("SELECT i FROM generate_series(1,{rows}) AS g(i) ORDER BY i DESC");
         let actual = answer(&sql);

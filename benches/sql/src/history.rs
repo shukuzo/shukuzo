@@ -15,14 +15,12 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Store, file};
 
-use crate::query::{self, Head};
 use crate::small::{self, DeclaredStorage};
-use crate::{memory, slice};
+use crate::{memory, query, recorded};
 
-const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
 
-fn recorded(prefix: &[u8], blocks: &RangeInclusive<u32>) -> Vec<(u32, Option<Vec<u8>>)> {
+fn changes(prefix: &[u8], blocks: &RangeInclusive<u32>) -> Vec<(u32, Option<Vec<u8>>)> {
     let recorded = shukuzo_test_support::slice::slice();
     recorded
         .blocks
@@ -81,7 +79,7 @@ fn direct(
                 entries: BTreeSet::from([entry.clone()]),
                 blocks: blocks.clone(),
             }],
-            Some(&memory::budget(&pool)),
+            Some(&memory::budget("captured sources", &pool)),
         )
         .unwrap();
     let kind = file::Kind::Storage(file::Storage::Changes(entry.clone()));
@@ -129,14 +127,9 @@ fn direct(
 }
 
 pub(crate) fn run() {
-    let last = shukuzo_test_support::slice::slice().blocks.last().unwrap().header.number;
-    let end = last - (last + 1) % BLOCKS_PER_FILE;
-    let built = slice::imported(BLOCKS_PER_FILE, Some(end));
+    let (built, head, owner, range) = recorded::unclosed();
     let store = built.store;
-    let head = store.finalized(None).unwrap().unwrap();
-    let range = store.unclosed().unwrap().unwrap();
-    assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
-    let owner = Head::new(Arc::clone(&store));
+    let end = *range.end();
     let answer = |sql: &str| query::answer(&owner, &head, sql);
     let mut declarations = Vec::new();
     for (name, sequence, names) in
@@ -151,15 +144,11 @@ pub(crate) fn run() {
     }
     let run = |place: &str| {
         for (name, sequence, prefix, typed, columns, fields) in &declarations {
-            for blocks in [1, 8, BLOCKS_PER_FILE] {
+            for blocks in [1, 8, recorded::BLOCKS_PER_FILE] {
                 let from = end + 1 - blocks;
                 let blocks_range = from..=end;
                 let reference =
-                    expected(&recorded(prefix, &blocks_range), Arc::clone(fields), *sequence);
-                println!(
-                    "System.{name} {blocks} blocks {place} yielded {} rows",
-                    reference.num_rows()
-                );
+                    expected(&changes(prefix, &blocks_range), Arc::clone(fields), *sequence);
                 let selection = if *sequence { "block" } else { "block, value" };
                 for count_only in [false, true] {
                     let sql = format!(
@@ -167,7 +156,7 @@ pub(crate) fn run() {
                         if count_only { "COUNT(*) AS count" } else { selection },
                         if count_only { String::new() } else { String::from(" ORDER BY block") },
                     );
-                    let selected = if !count_only { Some(Arc::clone(columns)) } else { None };
+                    let selected = if count_only { None } else { Some(Arc::clone(columns)) };
                     let native = || {
                         direct(&store, &head, blocks_range.clone(), prefix, typed, selected.clone())
                     };
@@ -193,5 +182,5 @@ pub(crate) fn run() {
             }
         }
     };
-    small::places(&store, range.clone(), run);
+    small::places(&store, range, run);
 }

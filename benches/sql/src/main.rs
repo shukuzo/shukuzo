@@ -10,13 +10,12 @@ mod bodies;
 mod catalog;
 #[path = "../../command.rs"]
 mod command;
-mod defaults;
 mod description;
 mod discovery;
+mod engine;
 mod exports;
 mod flight;
 mod frontend;
-mod functions;
 mod history;
 mod in_memory;
 mod inventory;
@@ -28,8 +27,8 @@ mod memory;
 mod ordering;
 mod point;
 mod prefixes;
-mod prepared;
 mod query;
+mod recorded;
 mod relations;
 mod scalars;
 #[path = "../../../crates/sql/tests/sql/slice.rs"]
@@ -37,11 +36,6 @@ mod slice;
 mod small;
 mod sorting;
 mod statements;
-mod validation;
-
-/// The `System.Account` entries at the committed slice's final block: the accounts of its first
-/// state with every block's recorded changes applied.
-const ACCOUNTS: usize = 999;
 
 fn main() -> std::process::ExitCode {
     #[expect(
@@ -58,11 +52,11 @@ fn main() -> std::process::ExitCode {
         };
     }
     let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
+        &[],
         &[
             ("actions", actions::run),
             ("prefixes", prefixes::run),
             ("addresses", addresses::run),
-            ("defaults", defaults::run),
             ("point", point::run),
             ("frontend", frontend::run),
             ("statements", statements::run),
@@ -82,11 +76,7 @@ fn main() -> std::process::ExitCode {
             ("catalog", catalog::run),
             ("description", description::run),
             ("discovery", discovery::run),
-            ("prepared", prepared::run),
-            ("validation", validation::run),
-            ("validation_budget", validation::budget),
         ],
-        &[],
     );
     command::run(&catalogue)
 }

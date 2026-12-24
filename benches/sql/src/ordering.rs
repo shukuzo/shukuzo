@@ -24,10 +24,8 @@ use shukuzo_store::Store;
 use shukuzo_store::finality::{Finalized, Row};
 use shukuzo_store::import::{Direction, HeaderProof};
 
-use crate::query::{self, Head};
-use crate::{functions, memory, slice, small};
+use crate::{engine, memory, query, recorded, small};
 
-const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
 
 pub(crate) fn batch(rows: &[Row], headers: bool) -> RecordBatch {
@@ -54,8 +52,9 @@ fn read(
     headers: bool,
     pool: &Arc<dyn MemoryPool>,
 ) -> RecordBatch {
-    let captured =
-        store.blocks(head, 0..=head.header().number, Some(&memory::budget(pool))).unwrap();
+    let captured = store
+        .blocks(head, 0..=head.header().number, Some(&memory::budget("captured sources", pool)))
+        .unwrap();
     let mut admit = memory::admission("ordered header reading", pool);
     let (rows, held): (Vec<_>, Vec<_>) = captured
         .headers(
@@ -77,14 +76,9 @@ fn read(
 }
 
 pub(crate) fn run() {
-    let last = shukuzo_test_support::slice::slice().blocks.last().unwrap().header.number;
-    let end = last - (last + 1) % BLOCKS_PER_FILE;
-    let built = slice::imported(BLOCKS_PER_FILE, Some(end));
+    let (built, head, owner, range) = recorded::unclosed();
     let store = built.store;
-    let head = store.finalized(None).unwrap().unwrap();
-    let range = store.unclosed().unwrap().unwrap();
-    assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
-    let mut recorded = shukuzo_test_support::slice::slice()
+    let mut headers = shukuzo_test_support::slice::slice()
         .blocks
         .iter()
         .filter(|block| range.contains(&block.header.number))
@@ -94,9 +88,7 @@ pub(crate) fn run() {
             encoded: block.header.encode(),
         })
         .collect::<Vec<_>>();
-    recorded.sort_by_key(|row| row.header.number);
-    let owner = Head::new(Arc::clone(&store));
-    let runtime = query::runtime();
+    headers.sort_by_key(|row| row.header.number);
     let answer = |sql: &str| query::answer(&owner, &head, sql);
     let directional = |reverse, count, headers| {
         read(&store, &head, range.clone(), reverse, count, headers, &memory::pool())
@@ -106,10 +98,10 @@ pub(crate) fn run() {
         let input = read(&store, &head, range.clone(), false, usize::MAX, headers, &pool);
         let memory = MemoryConsumer::new("sort input").register(&pool);
         memory.try_grow(input.get_array_memory_size()).unwrap();
-        let environment = functions::environment(pool);
+        let environment = engine::environment(pool);
         let state = SessionStateBuilder::new().with_runtime_env(environment).build();
         let table = MemTable::try_new(input.schema(), vec![vec![input]]).unwrap();
-        runtime.block_on(async {
+        owner.runtime.block_on(async {
             // No ordering is declared on this table and no optimizer rewrites these operators:
             // sorting consumes the complete native batch before the limit slices its result.
             let scan = table.scan(&state, None, &[], None).await.unwrap();
@@ -125,18 +117,19 @@ pub(crate) fn run() {
     };
     let run = |place: &str| {
         for (direction, order, reverse) in [("first", "ASC", false), ("latest", "DESC", true)] {
-            let mut rows = recorded.clone();
+            let mut rows = headers.clone();
             if reverse {
                 rows.reverse();
             }
-            for count in [1, 8, BLOCKS_PER_FILE as usize] {
+            for count in [1, 8, recorded::BLOCKS_PER_FILE as usize] {
                 for (projection, selection, headers) in
                     [("numbers", "block", false), ("hashes", "block, hash", true)]
                 {
                     let sql = format!(
-                        "SELECT {selection} FROM blocks WHERE block BETWEEN {} AND {end} \
+                        "SELECT {selection} FROM blocks WHERE block BETWEEN {} AND {} \
                          ORDER BY block {order} LIMIT {count}",
-                        range.start()
+                        range.start(),
+                        range.end()
                     );
                     let expected = batch(&rows[..count], headers);
                     for batches in [answer(&sql), sorted(reverse, count, headers)] {

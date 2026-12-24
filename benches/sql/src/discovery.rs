@@ -1,26 +1,13 @@
-//! Complete Flight discovery answers beside Arrow Flight SQL builders and IPC encoding.
-//! Declarations are read once through `information_schema` and per-table schema requests before
-//! counting; both paths use those same names and fields. The direct path excludes declaration
-//! lookup, result status, admission and tickets. One generated state, warmed declaration set,
-//! server, connection and Tokio worker are shared. No storage place varies.
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use arrow::datatypes::{Schema, SchemaRef};
-use arrow::ipc::writer::IpcWriteOptions;
+//! Complete Flight discovery answers, beside the Arrow Flight encoder over the same batches, read
+//! once. The encoder excludes the declaration lookup, result status, admission and tickets. One
+//! generated state, warmed declaration set, server, connection and Tokio worker are shared. No
+//! storage place varies.
 use arrow::record_batch::RecordBatch;
-use arrow::util::display;
-use arrow_flight::decode::FlightRecordBatchStream;
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
-use arrow_flight::flight_service_server::FlightService as _;
-use arrow_flight::sql::metadata::SqlInfoDataBuilder;
+use arrow_flight::FlightDescriptor;
 use arrow_flight::sql::{
-    Any, Command, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes,
-    CommandGetTables, CommandStatementQuery, ProstMessageExt as _, SqlInfo,
-    SqlSupportedTransaction,
+    Command, CommandGetCatalogs, CommandGetDbSchemas, CommandGetSqlInfo, CommandGetTableTypes,
+    CommandGetTables, SqlInfo,
 };
-use arrow_flight::{FlightData, FlightDescriptor};
-use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
 use tonic::Request;
 
@@ -29,113 +16,9 @@ use crate::small;
 
 const ITERATIONS: u32 = 16;
 
-type Declarations = BTreeMap<String, BTreeMap<String, SchemaRef>>;
-
-#[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-fn build(descriptor: FlightDescriptor, catalog: &str, declarations: &Declarations) -> RecordBatch {
-    match Command::try_from(Any::decode(descriptor.cmd.as_ref()).unwrap()).unwrap() {
-        Command::CommandGetCatalogs(command) => {
-            let mut builder = command.into_builder();
-            builder.append(catalog);
-            builder.build().unwrap()
-        }
-        Command::CommandGetDbSchemas(command) => {
-            let mut builder = command.into_builder();
-            for name in declarations.keys() {
-                builder.append(catalog, name);
-            }
-            builder.build().unwrap()
-        }
-        Command::CommandGetTables(command) => {
-            let mut builder = command.into_builder();
-            for (schema, tables) in declarations {
-                for (name, fields) in tables {
-                    builder.append(catalog, schema, name, "VIEW", fields).unwrap();
-                }
-            }
-            builder.build().unwrap()
-        }
-        Command::CommandGetTableTypes(command) => {
-            let mut builder = command.into_builder();
-            builder.append("VIEW");
-            builder.build().unwrap()
-        }
-        Command::CommandGetSqlInfo(command) => {
-            let mut builder = SqlInfoDataBuilder::new();
-            builder.append(SqlInfo::FlightSqlServerName, "Shukuzo");
-            builder.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
-            builder.append(SqlInfo::FlightSqlServerArrowVersion, arrow::ARROW_VERSION);
-            builder.append(SqlInfo::FlightSqlServerReadOnly, true);
-            builder.append(SqlInfo::FlightSqlServerSql, true);
-            builder.append(SqlInfo::FlightSqlServerSubstrait, false);
-            builder
-                .append(SqlInfo::FlightSqlServerTransaction, SqlSupportedTransaction::None as i32);
-            builder.append(SqlInfo::FlightSqlServerBulkIngestion, false);
-            let data = builder.build().unwrap();
-            command.into_builder(&data).build().unwrap()
-        }
-        _ => panic!("a discovery command"),
-    }
-}
-
 pub(crate) fn run() {
     let (_directory, store) = small::store();
-    let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(Head::new(store));
-    let runtime = query::runtime();
-    let server = owner.server();
-    let names = query::answer(
-        &owner,
-        &head,
-        "SELECT table_catalog, table_schema, table_name FROM information_schema.tables \
-         WHERE table_schema <> 'information_schema' ORDER BY 1, 2, 3",
-    );
-    let mut catalog = None;
-    let mut declarations = Declarations::new();
-    for batch in names {
-        for row in 0..batch.num_rows() {
-            let name = display::array_value_to_string(batch.column(0), row).unwrap();
-            assert_eq!(catalog.get_or_insert(name.clone()).as_str(), name.as_str());
-            let schema = display::array_value_to_string(batch.column(1), row).unwrap();
-            let table = display::array_value_to_string(batch.column(2), row).unwrap();
-            let descriptor = FlightDescriptor::new_cmd(
-                CommandStatementQuery {
-                    query: format!(
-                        "SELECT * FROM \"{}\".\"{}\" LIMIT 0",
-                        schema.replace('"', "\"\""),
-                        table.replace('"', "\"\"")
-                    ),
-                    transaction_id: None,
-                }
-                .as_any()
-                .encode_to_vec(),
-            );
-            let response =
-                runtime.block_on(server.get_schema(Request::new(descriptor))).unwrap().into_inner();
-            let fields = Arc::new(Schema::try_from(&response).unwrap());
-            let _ = declarations.entry(schema).or_default().insert(table, fields);
-        }
-    }
-    let catalog = catalog.unwrap();
-    assert!(!declarations.is_empty());
-    let served = |descriptor| {
-        runtime.block_on(async {
-            query::data(&server, descriptor).await.unwrap().try_collect::<Vec<_>>().await.unwrap()
-        })
-    };
-    let direct = |descriptor| {
-        let batch = build(descriptor, &catalog, &declarations);
-        runtime
-            .block_on(
-                FlightDataEncoderBuilder::new()
-                    .with_schema(batch.schema())
-                    .with_options(IpcWriteOptions::default())
-                    .with_dictionary_handling(DictionaryHandling::Resend)
-                    .build(stream::iter([Ok(batch)]))
-                    .try_collect::<Vec<_>>(),
-            )
-            .unwrap()
-    };
+    let owner = Head::new(store);
     let mut commands = vec![
         ("catalogs", Command::CommandGetCatalogs(CommandGetCatalogs {})),
         (
@@ -166,37 +49,21 @@ pub(crate) fn run() {
     }
     for (name, command) in commands {
         let descriptor = FlightDescriptor::new_cmd(command.into_any().encode_to_vec());
-        let expected = build(descriptor.clone(), &catalog, &declarations);
-        let decode = |messages: Vec<FlightData>| {
-            runtime
-                .block_on(
-                    FlightRecordBatchStream::new_from_flight_data(stream::iter(
-                        messages.into_iter().map(Ok),
-                    ))
-                    .try_collect::<Vec<_>>(),
-                )
-                .unwrap()
-        };
-        for messages in [served(Request::new(descriptor.clone())), direct(descriptor.clone())] {
-            let batches = decode(messages);
-            assert_eq!(batches[0].columns(), expected.columns());
-        }
-        let rows = expected.num_rows();
-        let mut requests = (0..=ITERATIONS)
-            .map(|_| Request::new(descriptor.clone()))
-            .collect::<Vec<_>>()
-            .into_iter();
+        let request = || Request::new(descriptor.clone());
+        let (schema, batches) = query::read(&owner, request());
+        let encoded = || query::encoded(&owner, &schema, batches.clone());
+        assert_eq!(query::served(&owner, request()), encoded());
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let mut requests = (0..=ITERATIONS).map(|_| request()).collect::<Vec<_>>().into_iter();
         shukuzo_test_utils::bench::bench(
             &format!("discover {rows} Flight {name}"),
             ITERATIONS,
-            || served(requests.next().unwrap()),
+            || query::served(&owner, requests.next().unwrap()),
         );
-        let mut descriptors =
-            (0..=ITERATIONS).map(|_| descriptor.clone()).collect::<Vec<_>>().into_iter();
         shukuzo_test_utils::bench::bench(
-            &format!("build and encode {rows} {name} with Arrow"),
+            &format!("encode {rows} {name} with the Arrow Flight encoder"),
             ITERATIONS,
-            || direct(descriptors.next().unwrap()),
+            encoded,
         );
     }
 }

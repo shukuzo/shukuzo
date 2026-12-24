@@ -7,12 +7,10 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, FixedSizeBinaryBuilder, RecordBatch, StringArray};
-use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::prelude::SessionConfig;
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 
 use crate::query::{self, Head};
-use crate::{functions, small};
+use crate::{engine, small};
 
 const ITERATIONS: u32 = 16;
 
@@ -41,20 +39,12 @@ pub(crate) fn run() {
     let head = store.finalized(None).unwrap().unwrap();
     let format = store.chain().ss58_format().unwrap();
     let owner = Head::new(store);
-    let runtime = query::runtime();
     let answer = |sql: &str| query::batch(&owner, &head, sql);
-    let enabled = functions::names(&[answer(functions::SQL)]);
-    let mut config = SessionConfig::new()
-        .with_information_schema(false)
-        .with_create_default_catalog_and_schema(false);
-    config.options_mut().sql_parser.parse_float_as_decimal = true;
-    let mut template = SessionStateBuilder::new_with_default_features().with_config(config);
-    functions::retain(&mut template, &enabled);
-    let engine = || functions::context(|| template.clone());
-    functions::assert_matching(&engine(), &enabled);
+    let engine = engine::sessions();
     let identity = |sql: &str| {
-        let batches: Vec<RecordBatch> =
-            runtime.block_on(async { engine().sql(sql).await.unwrap().collect().await.unwrap() });
+        let batches: Vec<RecordBatch> = owner
+            .runtime
+            .block_on(async { engine().sql(sql).await.unwrap().collect().await.unwrap() });
         arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
     };
     for count in [1, 16, 128] {

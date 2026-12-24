@@ -11,10 +11,8 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Store, code};
 use sp_runtime::generic::BlockId;
 
-use crate::query::{self, Head};
-use crate::{memory, slice};
+use crate::{memory, query, recorded};
 
-const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
 
 fn runs(
@@ -23,20 +21,17 @@ fn runs(
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Vec<code::declared::Execution> {
     let view = store.read_view();
+    let start = view.starting_state().unwrap();
+    let head = at.header().number;
     let captured = view
-        .code_history(
-            at,
-            view.starting_state().unwrap()..=at.header().number,
-            sp_core::traits::CallContext::Offchain,
-            charge.budget(),
-        )
+        .code_history(at, start..=head, sp_core::traits::CallContext::Offchain, charge.budget())
         .unwrap();
-    code::declared::executed_codes(&view, &captured, &(0..=at.header().number), charge).unwrap()
+    code::declared::executed_codes(&view, &captured, &(start + 1..=head), charge).unwrap()
 }
 
 fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> RecordBatch {
     let pool = memory::pool();
-    let budget = memory::budget(&pool);
+    let budget = memory::budget("captured sources", &pool);
     let mut charge = budget.charge(0).unwrap();
     let mut held = runs(store, at, &mut charge);
     held.truncate(count);
@@ -81,23 +76,12 @@ fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> 
 }
 
 pub(crate) fn run() {
-    let built = slice::build(BLOCKS_PER_FILE);
+    let (built, head, owner) = recorded::whole();
     let store = built.store;
-    let head = store.finalized(None).unwrap().unwrap();
-    let last = head.header().number;
-    let first = shukuzo_test_support::slice::slice().first.0.number;
-    let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
-    let owner = Head::new(Arc::clone(&store));
-    let answer = |at: &Finalized, sql: &str| query::answer(&owner, at, sql);
-    for (place, block) in [
-        ("head", last),
-        ("open", open),
-        ("closed", open - BLOCKS_PER_FILE),
-        ("oldest", first + 1),
-        ("first", first),
-    ] {
+    let answer = |at: &Finalized, sql: &str| query::batch(&owner, at, sql);
+    for (place, block) in recorded::places(&head) {
         let at = store.finalized(Some(&BlockId::Number(block))).unwrap().unwrap();
-        let budget = memory::budget(&memory::pool());
+        let budget = memory::budget("captured sources", &memory::pool());
         let total = runs(&store, &at, &mut budget.charge(0).unwrap()).len();
         let mut counts = vec![1, total.max(1)];
         counts.sort_unstable();
@@ -110,10 +94,8 @@ pub(crate) fn run() {
             ] {
                 let sql =
                     format!("SELECT {columns} FROM runtimes ORDER BY first_block LIMIT {count}");
-                let batches = answer(&at, &sql);
                 let expected = direct(&store, &at, count, selection);
-                let actual = arrow::compute::concat_batches(&expected.schema(), &batches).unwrap();
-                assert_eq!(actual.columns(), expected.columns());
+                assert_eq!(answer(&at, &sql).columns(), expected.columns());
                 shukuzo_test_utils::bench::bench(
                     &format!("answer {count} runtimes selecting {selection} {place}"),
                     ITERATIONS,

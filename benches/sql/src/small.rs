@@ -2,18 +2,21 @@ use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, FixedSizeBinaryBuilder, UInt32Array};
+use arrow::array::{ArrayRef, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use frame_metadata::v14::StorageHasher;
+use frame_decode::storage::StorageHasher;
 use shukuzo_core::block::Header;
 use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::code::declared::{self, Held};
+use shukuzo_store::file::Version;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
@@ -74,10 +77,12 @@ pub(crate) fn places<F: Fn(&str)>(store: &Arc<Store>, range: RangeInclusive<u32>
     run("closed");
 }
 
+/// One storage entry's declared key and value programs. Its columns are the key's parts, then
+/// `block` and `value`.
 pub(crate) struct DeclaredStorage {
     fields: SchemaRef,
     hashers: Vec<StorageHasher>,
-    keys: Vec<Option<Program>>,
+    keys: Vec<Program>,
     value: Program,
 }
 
@@ -100,54 +105,33 @@ impl DeclaredStorage {
         else {
             panic!("expected storage entry for {pallet}.{name}");
         };
-        let mut fields = Vec::new();
-        let mut keys = Vec::new();
-        for (position, hasher) in storage.root.hashers.iter().enumerate() {
-            let key_name = format!("key_{position}");
-            let (hash_len, reversible) = hasher_shape(hasher);
-            if reversible {
-                let key_tree = &storage.root.keys[position];
-                let (_, outers) =
-                    view.outers_at(state, &[key_tree], &storage.definitions, &mut charge).unwrap();
-                let binding = shukuzo_core::decode::program::declared::Binding {
-                    tree: key_tree,
-                    definitions: &storage.definitions,
-                    outer: outers.each_ref().map(Option::as_ref),
-                };
-                let decl = Declaration::bound(&key_name, &binding, &mut charge).unwrap();
-                let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
-                let program =
-                    Program::declared(&binding, &domain.selection().with_ss58(ss58), &mut charge)
-                        .unwrap();
-                fields.push(domain.field().as_ref().clone());
-                keys.push(Some(program));
-            } else {
-                fields.push(Field::new(
-                    key_name,
-                    DataType::FixedSizeBinary(i32::try_from(hash_len).unwrap()),
-                    false,
-                ));
-                keys.push(None);
-            }
-        }
-        fields.push(Field::new("block", DataType::UInt32, false));
-        fields.push(Field::new("hashed", DataType::Boolean, true));
-        let (_, outers) = view
-            .outers_at(state, &[&storage.root.value], &storage.definitions, &mut charge)
-            .unwrap();
-        let binding = shukuzo_core::decode::program::declared::Binding {
-            tree: &storage.root.value,
-            definitions: &storage.definitions,
-            outer: outers.each_ref().map(Option::as_ref),
+        let mut compile = |name: &str, tree| {
+            let (_, outers) =
+                view.outers_at(state, &[tree], &storage.definitions, &mut charge).unwrap();
+            let binding = Binding {
+                tree,
+                definitions: &storage.definitions,
+                outer: outers.each_ref().map(Option::as_ref),
+            };
+            let declaration = Declaration::bound(name, &binding, &mut charge).unwrap();
+            let domain = Domain::new_charged(&[declaration], &mut charge).unwrap();
+            let selection = domain.selection().with_ss58(ss58);
+            let program = Program::declared(&binding, &selection, &mut charge).unwrap();
+            (domain.field().as_ref().clone(), program)
         };
-        let decl = Declaration::bound("value", &binding, &mut charge).unwrap();
-        let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
-        let value =
-            Program::declared(&binding, &domain.selection().with_ss58(ss58), &mut charge).unwrap();
-        fields.push(domain.field().as_ref().clone().with_nullable(true));
+        let (mut fields, keys): (Vec<_>, Vec<_>) = storage
+            .root
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(part, tree)| compile(&format!("key_{part}"), tree))
+            .unzip();
+        let (field, value) = compile("value", &storage.root.value);
+        fields.push(Field::new("block", DataType::UInt32, false));
+        fields.push(field.with_nullable(true));
         Self {
             fields: Arc::new(Schema::new(fields)),
-            hashers: storage.root.hashers.clone(),
+            hashers: storage.root.hashers().collect(),
             keys,
             value,
         }
@@ -167,61 +151,33 @@ impl DeclaredStorage {
 
     pub(crate) fn decode_versions(
         &self,
-        versions: &[shukuzo_store::file::Version<'_>],
+        versions: &[Version<'_>],
         columns: &[usize],
         admit: &mut Charge,
     ) -> RecordBatch {
-        let key_count = self.hashers.len();
-        let block_col = key_count;
-        let hashed_col = key_count + 1;
-        let value_col = key_count + 2;
-        let count = versions.len();
-        let mut decoded_keys: Vec<Option<ArrayRef>> = vec![None; key_count];
-        if columns.iter().any(|&col| col < key_count) {
-            let mut slices: Vec<&[u8]> = versions.iter().map(|row| &row.key[32..]).collect();
-            for (position, hasher) in self.hashers.iter().enumerate() {
-                let (hash_len, reversible) = hasher_shape(hasher);
-                if reversible {
-                    let program = self.keys[position].as_ref().unwrap();
-                    let mut decoder = program.decoder(count, admit).unwrap();
-                    for slice in &mut slices {
-                        let (_, tail) = slice.split_at(hash_len);
-                        let (next, rest) = decoder.append(tail, admit).unwrap();
-                        *slice = rest;
-                        decoder = next;
-                    }
-                    let col = decoder.finish(admit).unwrap();
-                    decoded_keys[position] = Some(Arc::clone(col.value()));
-                } else {
-                    let mut builder = FixedSizeBinaryBuilder::with_capacity(
-                        count,
-                        i32::try_from(hash_len).unwrap(),
-                    );
-                    for slice in &mut slices {
-                        let (head, tail) = slice.split_at(hash_len);
-                        builder.append_value(head).unwrap();
-                        *slice = tail;
-                    }
-                    decoded_keys[position] = Some(Arc::new(builder.finish()));
+        let parts = self.keys.len();
+        let selected = (0..parts).map(|part| columns.contains(&part)).collect::<Vec<_>>();
+        let suffixes = versions.iter().map(|row| &row.key[32..]).collect::<Vec<_>>();
+        let keys = KeyBatch::selected_with(
+            &self.keys,
+            &self.hashers,
+            &suffixes,
+            Some(&selected),
+            None,
+            admit,
+        )
+        .unwrap();
+        let arrays = columns
+            .iter()
+            .map(|&column| -> ArrayRef {
+                if column < parts {
+                    return Arc::clone(keys.column(column).unwrap());
                 }
-            }
-        }
-        let mut selected_fields = Vec::with_capacity(columns.len());
-        let mut selected_arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
-        for &col in columns {
-            selected_fields.push(self.fields.field(col).clone());
-            if col < key_count {
-                selected_arrays.push(Arc::clone(decoded_keys[col].as_ref().unwrap()));
-            } else if col == block_col {
-                selected_arrays.push(Arc::new(UInt32Array::from_iter_values(
-                    versions.iter().map(|row| row.block),
-                )));
-            } else if col == hashed_col {
-                selected_arrays.push(Arc::new(BooleanArray::from_iter(
-                    versions.iter().map(|row| row.value.as_ref().map(|value| value.hashed)),
-                )));
-            } else if col == value_col {
-                let mut decoder = self.value.decoder(count, admit).unwrap();
+                if column == parts {
+                    let blocks = versions.iter().map(|row| row.block);
+                    return Arc::new(UInt32Array::from_iter_values(blocks));
+                }
+                let mut decoder = self.value.decoder(versions.len(), admit).unwrap();
                 for row in versions {
                     match &row.value {
                         Some(value) => {
@@ -232,38 +188,9 @@ impl DeclaredStorage {
                         None => decoder.append_null(admit).unwrap(),
                     }
                 }
-                let col = decoder.finish(admit).unwrap();
-                selected_arrays.push(Arc::clone(col.value()));
-            } else {
-                panic!("column index {col} out of range");
-            }
-        }
-        RecordBatch::try_new(Arc::new(Schema::new(selected_fields)), selected_arrays).unwrap()
-    }
-}
-
-pub(crate) fn hash_suffix(hasher: &StorageHasher, encoded: &[u8]) -> Vec<u8> {
-    match hasher {
-        StorageHasher::Identity => encoded.to_vec(),
-        StorageHasher::Twox64Concat => {
-            [sp_crypto_hashing::twox_64(encoded).as_slice(), encoded].concat()
-        }
-        StorageHasher::Blake2_128Concat => {
-            [sp_crypto_hashing::blake2_128(encoded).as_slice(), encoded].concat()
-        }
-        StorageHasher::Blake2_128 => sp_crypto_hashing::blake2_128(encoded).to_vec(),
-        StorageHasher::Blake2_256 => sp_crypto_hashing::blake2_256(encoded).to_vec(),
-        StorageHasher::Twox128 => sp_crypto_hashing::twox_128(encoded).to_vec(),
-        StorageHasher::Twox256 => sp_crypto_hashing::twox_256(encoded).to_vec(),
-    }
-}
-
-fn hasher_shape(hasher: &StorageHasher) -> (usize, bool) {
-    match hasher {
-        StorageHasher::Identity => (0, true),
-        StorageHasher::Twox64Concat => (8, true),
-        StorageHasher::Blake2_128Concat => (16, true),
-        StorageHasher::Blake2_128 | StorageHasher::Twox128 => (16, false),
-        StorageHasher::Blake2_256 | StorageHasher::Twox256 => (32, false),
+                Arc::clone(decoder.finish(admit).unwrap().value())
+            })
+            .collect();
+        RecordBatch::try_new(Arc::new(self.fields.project(columns).unwrap()), arrays).unwrap()
     }
 }
