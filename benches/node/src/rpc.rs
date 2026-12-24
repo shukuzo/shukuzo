@@ -194,10 +194,6 @@ pub(crate) fn run() {
     shukuzo_test_utils::bench::bench("chain_getFinalizedHead", 2_000, || {
         ws("chain_getFinalizedHead", rpc_params![])
     });
-    shukuzo_test_utils::bench::bench("chain_getHead", 2_000, || ws("chain_getHead", rpc_params![]));
-    shukuzo_test_utils::bench::bench("state_getStorageAt", 2_000, || {
-        ws("state_getStorageAt", rpc_params![&key, &at])
-    });
     shukuzo_test_utils::bench::bench("system_health", 2_000, || ws("system_health", rpc_params![]));
     shukuzo_test_utils::bench::bench("rpc_methods", 500, || ws("rpc_methods", rpc_params![]));
     let head = format!("{:?}", hash(last));
@@ -289,7 +285,7 @@ pub(crate) fn run() {
 }
 
 /// A new WebSocket to the server at `authority`, served by a task on the runtime.
-async fn websocket(authority: &str) -> jsonrpsee::core::client::Client {
+pub(crate) async fn websocket(authority: &str) -> jsonrpsee::core::client::Client {
     let (sender, receiver) = jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
         .build(format!("ws://{authority}").parse().unwrap())
         .await
@@ -298,7 +294,7 @@ async fn websocket(authority: &str) -> jsonrpsee::core::client::Client {
 }
 
 /// A new HTTP/1.1 connection to the server at `authority`, served by a task on the runtime.
-async fn connect(authority: &str) -> SendRequest<Full<Bytes>> {
+pub(crate) async fn connect(authority: &str) -> SendRequest<Full<Bytes>> {
     let stream = TcpStream::connect(authority).await.unwrap();
     let (sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
@@ -307,7 +303,11 @@ async fn connect(authority: &str) -> SendRequest<Full<Bytes>> {
 }
 
 /// The answer the server at `authority` gives to a JSON-RPC request `body` over `sender`.
-async fn post(sender: &mut SendRequest<Full<Bytes>>, authority: &str, body: Bytes) -> Bytes {
+pub(crate) async fn post(
+    sender: &mut SendRequest<Full<Bytes>>,
+    authority: &str,
+    body: Bytes,
+) -> Bytes {
     let request = http::Request::post("/")
         .header(http::header::HOST, authority)
         .header(http::header::CONTENT_TYPE, "application/json")

@@ -9,15 +9,15 @@ use sc_network::request_responses::IncomingRequest;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_node::{cli, service};
-use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
+use shukuzo_store::{Store, testing};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
 use sp_consensus_grandpa::AuthorityPair;
-use sp_core::Pair as _;
+use sp_core::{H256, Pair as _};
+use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_runtime::{DigestItem, OpaqueExtrinsic};
 use sp_storage::{ChildInfo, StateVersion};
 use tokio::runtime::Runtime;
 
@@ -37,7 +37,6 @@ pub(crate) struct Serving {
 
 pub(crate) struct Fixture<'a> {
     pub sizes: &'a [usize],
-    pub digest: usize,
     pub codes: Option<&'a [Vec<u8>; CODES]>,
     pub key: fn(u32, u32) -> Vec<u8>,
     pub value: fn(u32) -> Option<Vec<u8>>,
@@ -46,34 +45,12 @@ pub(crate) struct Fixture<'a> {
 
 impl Default for Fixture<'_> {
     fn default() -> Self {
-        Self {
-            sizes: &[1, 16, 256],
-            digest: 0,
-            codes: None,
-            key: |index, _| key(index),
-            value,
-            child: None,
-        }
+        Self { sizes: &[1, 16, 256], codes: None, key: |index, _| key(index), value, child: None }
     }
 }
 
-pub(crate) fn prepare(fixture: Fixture<'_>) -> Serving {
-    let Fixture { codes, digest, .. } = fixture;
-    let mut prepared = Vec::new();
-    let name = if let Some(codes) = codes {
-        let bytes: usize = codes.iter().map(Vec::len).sum();
-        format!("prepare {} blocks with {CODES} runtimes of {bytes} bytes", LAST + 1)
-    } else if digest == 0 {
-        format!("prepare network serving of {} blocks", LAST + 1)
-    } else {
-        format!("prepare {} blocks with {digest} digest bytes", LAST + 1)
-    };
-    shukuzo_test_utils::bench::bench(&name, 1, || prepared.push(build(&fixture)));
-    prepared.pop().unwrap()
-}
-
-fn build(fixture: &Fixture<'_>) -> Serving {
-    let Fixture { sizes, digest, codes, key, value, child } = *fixture;
+pub(crate) fn build(fixture: Fixture<'_>) -> Serving {
+    let Fixture { sizes, codes, key, value, child } = fixture;
     let mut top: BTreeMap<_, _> = (0..KEYS).map(|index| (key(index, 0), vec![9; 64])).collect();
     for (index, size) in sizes.iter().enumerate() {
         let _ = top.insert(key(index as u32, 0), vec![9; *size]);
@@ -94,11 +71,7 @@ fn build(fixture: &Fixture<'_>) -> Serving {
             let _ = rows.insert(key(index as u32, 0), vec![8; *size]);
         }
         let _ = rows.insert(key(KEYS - 1, 0), child_value(0).unwrap());
-        let root = BlakeTwo256::trie_root(
-            rows.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
-            StateVersion::V1,
-        );
-        let _ = top.insert(child.prefixed_storage_key().into_inner(), root.encode());
+        let _ = top.insert(child.prefixed_storage_key().into_inner(), root(&rows).encode());
         rows
     });
     let bodies: Vec<Vec<OpaqueExtrinsic>> = (0..=LAST)
@@ -114,45 +87,34 @@ fn build(fixture: &Fixture<'_>) -> Serving {
     let mut state = top.clone();
     let mut child_state = child_top.clone();
     let mut parent = Default::default();
-    let headers: Vec<_> = bodies
+    // reason: the store refuses received rows that repeat what the parent holds.
+    let (headers, changes): (Vec<_>, Vec<_>) = bodies
         .iter()
         .zip(0..=LAST)
         .map(|(body, number)| {
-            for (key, value) in writes(number, codes, key, value) {
-                let _previous = match value {
-                    Some(value) => state.insert(key, value),
-                    None => state.remove(&key),
-                };
-            }
-            if let Some((child, rows)) = child.zip(child_state.as_mut()) {
-                for (key, value) in writes(number, None, key, child_value) {
-                    let _previous = match value {
-                        Some(value) => rows.insert(key, value),
-                        None => rows.remove(&key),
-                    };
-                }
-                let root = BlakeTwo256::trie_root(
-                    rows.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
-                    StateVersion::V1,
-                );
-                let _ = state.insert(child.prefixed_storage_key().into_inner(), root.encode());
-            }
-            let root = BlakeTwo256::trie_root(
-                state.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
-                StateVersion::V1,
-            );
-            let mut header = history::header(number, parent, root);
+            let mut main = changed(&mut state, writes(number, codes, key, value));
+            let children: Vec<_> = child
+                .zip(child_state.as_mut())
+                .map(|(child, rows)| {
+                    let changes = changed(rows, writes(number, None, key, child_value));
+                    let root = root(rows).encode();
+                    let entry = (child.prefixed_storage_key().into_inner(), Some(root));
+                    main.extend(changed(&mut state, [entry]));
+                    (child.storage_key().to_vec(), changes)
+                })
+                .into_iter()
+                .collect();
+            main.sort_unstable();
+            let mut header = history::header(number, parent, root(&state));
+            // reason: system version 1 roots a block's extrinsics under state version 0.
             header.extrinsics_root = BlakeTwo256::ordered_trie_root(
                 body.iter().map(Encode::encode).collect(),
-                StateVersion::V1,
+                StateVersion::V0,
             );
-            if number != 0 && digest != 0 {
-                header.digest.push(DigestItem::Other(vec![number as u8; digest]));
-            }
             parent = header.hash();
-            header
+            (header, (main, children))
         })
-        .collect();
+        .unzip();
     let signer = AuthorityPair::from_seed(&[7; 32]);
     let mut fork = spec::fork(0, (headers[0].hash(), 0));
     fork.authorities = vec![(signer.public().into(), 1)];
@@ -194,11 +156,16 @@ fn build(fixture: &Fixture<'_>) -> Serving {
             budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,
-        &shukuzo_store::testing::RANDOMNESS,
+        &testing::RANDOMNESS,
     )
     .unwrap();
     let mut authorities = store.authority_set();
-    for (header, body) in headers.iter().zip(&bodies) {
+    let row = |child: Option<&ChildInfo>, (key, value): (&Vec<u8>, &Vec<u8>)| shukuzo_store::Row {
+        child: child.cloned(),
+        key: key.clone(),
+        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+    };
+    for ((header, body), (main, children)) in headers.iter().zip(&bodies).zip(changes) {
         let proof = shukuzo_test_support::justification::justification(
             header,
             core::slice::from_ref(&signer),
@@ -209,60 +176,15 @@ fn build(fixture: &Fixture<'_>) -> Serving {
         store.close_all().unwrap();
         let finalized =
             authorities.advance(core::slice::from_ref(header), Some(&proof)).unwrap().unwrap();
-        let _import = store.import_lock().write();
         if header.number == 0 {
-            let _ = store
-                .bootstrap(
-                    top.iter()
-                        .map(|(key, value)| {
-                            Ok(shukuzo_store::Row {
-                                child: None,
-                                key: key.clone(),
-                                value: StorageBytes {
-                                    hashed: value.len() >= 33,
-                                    bytes: value.clone(),
-                                },
-                            })
-                        })
-                        .chain(child.zip(child_top.as_ref()).into_iter().flat_map(
-                            |(child, rows)| {
-                                rows.iter().map(move |(key, value)| {
-                                    Ok(shukuzo_store::Row {
-                                        child: Some(child.clone()),
-                                        key: key.clone(),
-                                        value: StorageBytes {
-                                            hashed: value.len() >= 33,
-                                            bytes: value.clone(),
-                                        },
-                                    })
-                                })
-                            },
-                        )),
-                    finalized.header(),
-                    None,
-                )
-                .unwrap();
+            let children = child_top.iter().flatten().map(|entry| row(child, entry));
+            testing::bootstrap(
+                &store,
+                top.iter().map(|entry| row(None, entry)).chain(children),
+                &finalized,
+            );
         } else {
-            store
-                .commit(
-                    shukuzo_store::Materialized::received(
-                        &store.state().unwrap(),
-                        header.clone(),
-                        writes(header.number, codes, key, value).collect(),
-                        child
-                            .map(|child| {
-                                (
-                                    child.storage_key().to_vec(),
-                                    writes(header.number, None, key, child_value).collect(),
-                                )
-                            })
-                            .into_iter()
-                            .collect(),
-                    )
-                    .unwrap(),
-                    body.encode(),
-                    finalized.justification(),
-                )
+            testing::commit(&store, header.clone(), main, children, body.encode(), &finalized)
                 .unwrap();
         }
     }
@@ -325,16 +247,17 @@ pub(crate) fn places() -> [(&'static str, u32); 6] {
     ]
 }
 
+/// The places whose state the store keeps.
+pub(crate) fn kept() -> impl Iterator<Item = (&'static str, u32)> {
+    places().into_iter().filter(|(_, number)| *number >= FIRST)
+}
+
 pub(crate) fn key(index: u32) -> Vec<u8> {
     [&[77; 32][..], &index.to_be_bytes()].concat()
 }
 
 pub(crate) fn runtime_places() -> Vec<(String, u32)> {
-    let mut places: Vec<_> = places()
-        .into_iter()
-        .filter(|(_, number)| *number >= FIRST)
-        .map(|(place, number)| (place.to_owned(), number))
-        .collect();
+    let mut places: Vec<_> = kept().map(|(place, number)| (place.to_owned(), number)).collect();
     for number in
         (FIRST / BLOCKS_PER_FILE + 1..=LAST / BLOCKS_PER_FILE).map(|index| index * BLOCKS_PER_FILE)
     {
@@ -357,6 +280,30 @@ fn child_value(number: u32) -> Option<Vec<u8>> {
     let mut value = vec![8; 64];
     value[..4].copy_from_slice(&number.to_le_bytes());
     Some(value)
+}
+
+fn root(state: &BTreeMap<Vec<u8>, Vec<u8>>) -> H256 {
+    BlakeTwo256::trie_root(
+        state.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+        StateVersion::V1,
+    )
+}
+
+/// Applies `writes` to `state`, returning those that change it.
+fn changed(
+    state: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    writes: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    writes
+        .into_iter()
+        .filter(|(key, value)| {
+            let previous = match value {
+                Some(value) => state.insert(key.clone(), value.clone()),
+                None => state.remove(key),
+            };
+            previous != *value
+        })
+        .collect()
 }
 
 fn writes(

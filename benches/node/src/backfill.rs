@@ -1,6 +1,7 @@
 //! One completed backfill window through the node's downloader boundary, beside the same
 //! ancestry verification, recording and settlement without scheduling, and response decoding.
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
@@ -64,18 +65,6 @@ pub(crate) fn run() {
         None,
     )
     .unwrap();
-    let (sender, _requests) = async_channel::bounded(1);
-    let timeout = sc_network_sync::block_request_handler::generate_protocol_config::<
-        _,
-        Block,
-        sc_network::Litep2pNetworkBackend,
-    >(
-        &sc_network::config::ProtocolId::from("backfill-bench"),
-        chain.genesis_hash(),
-        None,
-        sender,
-    )
-    .request_timeout;
     let headers = history::chain(
         0,
         Default::default(),
@@ -95,8 +84,7 @@ pub(crate) fn run() {
             ),
         )];
         let proof = (fragments.as_slice(), true).encode();
-        let mut stores = Vec::new();
-        bench::bench(&format!("prepare backfill at block {count}"), 4, || {
+        let stores: [_; 5] = core::array::from_fn(|_| {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = Store::open(
                 directory.path(),
@@ -127,19 +115,16 @@ pub(crate) fn run() {
                     .unwrap();
                 store.commit_operation(operation).unwrap();
             }
-            stores.push((store, directory));
+            (store, directory)
         });
-        let mut inputs = stores[..2].iter();
-        let mut requests = Vec::with_capacity(2);
-        bench::bench(&format!("prepare downloader request counts at block {count}"), 1, || {
-            let (store, _) = inputs.next().unwrap();
-            requests.push(Arc::new(
+        let requests = stores.each_ref().map(|(store, _)| {
+            Arc::new(
                 shukuzo_store::execution::Requests::open(
                     Arc::clone(store),
                     service::STATE_REQUEST_CACHE_BYTES,
                 )
                 .unwrap(),
-            ));
+            )
         });
         let blocks: Vec<_> = headers[..count as usize]
             .iter()
@@ -181,7 +166,7 @@ pub(crate) fn run() {
                     shukuzo_node::backfill::Limits {
                         blocks_per_request: count,
                         justifications: shukuzo_node::backfill::MAX_HELD_JUSTIFICATIONS,
-                        timeout,
+                        timeout: Duration::from_secs(20),
                     },
                     shukuzo_node::backfill::Handlers {
                         report: |peer, change| panic!("peer {peer} reported: {change:?}"),
@@ -191,7 +176,6 @@ pub(crate) fn run() {
                 .unwrap();
             assert_eq!(received.borrow().requested, 1);
         });
-        drop(requests);
         let mut direct = stores[2..4].iter();
         bench::bench(&format!("record and settle {count} ancestors directly"), 1, || {
             let (store, _) = direct.next().unwrap();

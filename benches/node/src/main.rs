@@ -3,7 +3,6 @@
 
 #[path = "../../allocator.rs"]
 mod allocator;
-mod announcement;
 mod backfill;
 mod blocks;
 mod calls;
@@ -13,23 +12,15 @@ mod childkeys;
 mod childproof;
 #[path = "../../command.rs"]
 mod command;
-mod cursors;
-mod defaults;
 mod entries;
 mod enumeration;
 mod flight;
-mod headers;
 mod heights;
-mod history;
-mod keysets;
 mod lifecycle;
 #[path = "../../loopback.rs"]
 mod loopback;
 mod metadata;
-mod namedchild;
 mod network;
-mod objects;
-mod pageedges;
 mod proofs;
 mod queries;
 mod rpc;
@@ -37,7 +28,6 @@ mod rpc;
 mod slice;
 mod sparse;
 mod state;
-mod transports;
 mod versions;
 
 fn rpc_listeners(config: &sc_service::Configuration) -> shukuzo_node::service::Listeners {
@@ -81,7 +71,7 @@ fn main() -> std::process::ExitCode {
         };
     }
     let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
-        &[("announcement", announcement::run)],
+        &[],
         // Serving fixtures retain an assembled service.
         &[
             ("rpc", rpc::run),
@@ -89,10 +79,7 @@ fn main() -> std::process::ExitCode {
             ("flight", flight::run),
             ("state", state::run),
             ("backfill", backfill::run),
-            ("history", history::run),
             ("lifecycle", lifecycle::run),
-            ("transports", transports::run),
-            ("headers", headers::run),
             ("heights", heights::run),
             ("versions", versions::run),
             ("metadata", metadata::run),
@@ -100,16 +87,10 @@ fn main() -> std::process::ExitCode {
             ("changes", changes::run),
             ("enumeration", enumeration::run),
             ("proofs", proofs::run),
-            ("objects", objects::run),
             ("sparse", sparse::run),
-            ("cursors", cursors::run),
             ("entries", entries::run),
             ("childkeys", childkeys::run),
             ("childproof", childproof::run),
-            ("namedchild", namedchild::run),
-            ("defaults", defaults::run),
-            ("keysets", keysets::run),
-            ("pageedges", pageedges::run),
         ],
     );
     command::run(&catalogue)

@@ -17,9 +17,7 @@ pub(crate) fn run() {
             for count in [1, 16, 256] {
                 inputs.extend(cases::indices(count, "present"));
             }
-            for (place, number) in
-                network::places().into_iter().filter(|(_, number)| *number >= network::FIRST)
-            {
+            for (place, number) in network::kept() {
                 let hash = calls.headers[number as usize].hash();
                 let mut requests: Vec<_> = inputs
                     .iter()

@@ -17,9 +17,7 @@ pub(crate) fn run() {
             }
             inputs.extend(group);
         }
-        for (place, number) in
-            network::places().into_iter().filter(|(_, number)| *number >= network::FIRST)
-        {
+        for (place, number) in network::kept() {
             let hash = calls.headers[number as usize].hash();
             for (shape, indices) in &inputs {
                 let keys: Vec<_> =

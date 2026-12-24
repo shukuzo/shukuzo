@@ -1,21 +1,20 @@
 use jsonrpsee::rpc_params;
+use shukuzo_test_utils::bench;
 use sp_core::storage::StorageKey;
 
 use crate::{calls, network};
 
 pub(crate) fn run() {
     calls::run(network::Fixture { key, ..Default::default() }, |calls| {
-        for (place, number) in
-            network::places().into_iter().filter(|(_, number)| *number >= network::FIRST)
-        {
+        for (place, number) in network::kept() {
             let hash = calls.headers[number as usize].hash();
             for (count, prefix, expected_keys) in pages(number) {
                 let shape = format!("{count} keys {place}");
-                calls::positional(&["state_getKeys"], &shape, |method: &str| {
-                    calls.call(method, rpc_params![&prefix, hash])
+                bench::bench(&format!("state_getKeys of {shape}"), 200, || {
+                    calls.call("state_getKeys", rpc_params![&prefix, hash])
                 });
-                calls::positional(&["state_getPairs"], &shape, |method: &str| {
-                    calls.call(method, rpc_params![&prefix, hash])
+                bench::bench(&format!("state_getPairs of {shape}"), 200, || {
+                    calls.call("state_getPairs", rpc_params![&prefix, hash])
                 });
                 for (position, start) in [
                     ("from the beginning", None),
@@ -31,13 +30,9 @@ pub(crate) fn run() {
                             None => expected_keys.len(),
                         }
                     );
-                    calls::positional(
-                        &["state_getKeysPaged", "state_getKeysPagedAt"],
-                        &shape,
-                        |method: &str| {
-                            calls.call(method, rpc_params![&prefix, count, &start, hash])
-                        },
-                    );
+                    bench::bench(&format!("state_getKeysPaged of {shape}"), 200, || {
+                        calls.call("state_getKeysPaged", rpc_params![&prefix, count, &start, hash])
+                    });
                 }
             }
         }

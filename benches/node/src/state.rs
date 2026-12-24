@@ -17,7 +17,7 @@ const RESPONSE_BYTES: usize = 2 << 20;
 pub(crate) fn run() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _entered = runtime.enter();
-    let built = network::prepare(network::Fixture { sizes: &[], ..Default::default() });
+    let built = network::build(network::Fixture { sizes: &[], ..Default::default() });
     let client = network::client(&built);
     let (handler, config) = StateRequestHandler::<Block, _>::new::<Litep2pNetworkBackend>(
         &ProtocolId::from("bench"),
@@ -33,9 +33,7 @@ pub(crate) fn run() {
     let mut peers = peers.iter().cycle();
     let mut answer =
         |payload: &[u8]| network::request(&runtime, &inbound, payload, *peers.next().unwrap());
-    for (place, number) in
-        network::places().into_iter().filter(|(_, number)| *number >= network::FIRST)
-    {
+    for (place, number) in network::kept() {
         let header = &built.headers[number as usize];
         let hash = header.hash();
         for count in [1, 16, network::KEYS, network::KEYS + 1] {

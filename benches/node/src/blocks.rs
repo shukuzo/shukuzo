@@ -14,7 +14,7 @@ use crate::network;
 pub(crate) fn run() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _entered = runtime.enter();
-    let built = network::prepare(network::Fixture { sizes: &[], ..Default::default() });
+    let built = network::build(network::Fixture { sizes: &[], ..Default::default() });
     let handler = BlockRequestHandler::<Block, _>::new::<Litep2pNetworkBackend>(
         NetworkServiceProvider::new().handle(),
         &ProtocolId::from("bench"),

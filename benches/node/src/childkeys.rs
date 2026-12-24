@@ -1,4 +1,5 @@
 use jsonrpsee::rpc_params;
+use shukuzo_test_utils::bench;
 use sp_core::storage::StorageKey;
 use sp_storage::ChildInfo;
 
@@ -10,9 +11,7 @@ pub(crate) fn run() {
     calls::run(
         network::Fixture { key: enumeration::key, child: Some(&child), ..Default::default() },
         |calls| {
-            for (place, number) in
-                network::places().into_iter().filter(|(_, number)| *number >= network::FIRST)
-            {
+            for (place, number) in network::kept() {
                 let hash = calls.headers[number as usize].hash();
                 for (count, prefix, matching) in enumeration::pages(number) {
                     for (child_name, selected) in
@@ -24,8 +23,11 @@ pub(crate) fn run() {
                             "a prefix for {count} keys, {} returned in {child_name} {place}",
                             expected.len()
                         );
-                        calls::positional(&["childstate_getKeys"], &shape, |method: &str| {
-                            calls.call(method, rpc_params![&storage_key, &prefix, hash])
+                        bench::bench(&format!("childstate_getKeys of {shape}"), 200, || {
+                            calls.call(
+                                "childstate_getKeys",
+                                rpc_params![&storage_key, &prefix, hash],
+                            )
                         });
                         for (position, start) in [
                             ("from the beginning", None),
@@ -48,12 +50,12 @@ pub(crate) fn run() {
                                 let shape = format!(
                                     "limit {limit}, {returned} keys {position} from a prefix for {count} keys in {child_name} {place}"
                                 );
-                                calls::positional(
-                                    &["childstate_getKeysPaged", "childstate_getKeysPagedAt"],
-                                    &shape,
-                                    |method: &str| {
+                                bench::bench(
+                                    &format!("childstate_getKeysPaged of {shape}"),
+                                    200,
+                                    || {
                                         calls.call(
-                                            method,
+                                            "childstate_getKeysPaged",
                                             rpc_params![&storage_key, &prefix, limit, &start, hash],
                                         )
                                     },

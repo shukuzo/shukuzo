@@ -22,7 +22,7 @@ hex.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 jsonrpsee = { workspace = true, features = ["async-client", "client-core", "client-ws-transport-no-tls", "jsonrpsee-types", "macros", "server", "server-core"] }
 parity-scale-codec.workspace = true
 prost.workspace = true
@@ -45,20 +45,14 @@ shukuzo-store = { workspace = true, features = ["testing"] }
 shukuzo-workers.workspace = true
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
-soketto.workspace = true
-sp-consensus.workspace = true
-sp-consensus-aura = { workspace = true, features = ["std"] }
 sp-consensus-grandpa = { workspace = true, features = ["std"] }
 sp-core = { workspace = true, features = ["serde", "std"] }
 sp-crypto-hashing.workspace = true
-sp-inherents = { workspace = true, features = ["std"] }
 sp-rpc.workspace = true
 sp-runtime = { workspace = true, features = ["std"] }
-sp-runtime-interface.workspace = true
 sp-storage.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync"] }
 tonic.workspace = true
-wat.workspace = true
 
 [lints]
 workspace = true

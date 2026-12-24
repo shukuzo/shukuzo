@@ -35,13 +35,11 @@ pub(crate) fn run() {
                     }
                     params
                 };
-                for method in ["chain_getBlockHash", "chain_getHead"] {
-                    shukuzo_test_utils::bench::bench(
-                        &format!("{method} {shape} {place}"),
-                        200,
-                        || calls.call(method, params()),
-                    );
-                }
+                shukuzo_test_utils::bench::bench(
+                    &format!("chain_getBlockHash {shape} {place}"),
+                    200,
+                    || calls.call("chain_getBlockHash", params()),
+                );
             }
         }
     });

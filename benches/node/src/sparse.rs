@@ -11,9 +11,7 @@ pub(crate) fn run() {
             headers[(phase + 3) as usize].state_root,
             headers[(phase + 4) as usize].state_root
         );
-        let places: Vec<_> = network::places()
-            .into_iter()
-            .filter(|(_, number)| *number >= network::FIRST)
+        let places: Vec<_> = network::kept()
             .chain([
                 ("at deletion", phase + 4),
                 ("after repeated deletion", phase + 5),

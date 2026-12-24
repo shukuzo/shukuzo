@@ -5,9 +5,7 @@ use crate::{calls, network};
 
 pub(crate) fn run() {
     calls::run(network::Fixture::default(), |calls| {
-        for (place, number) in
-            network::places().into_iter().filter(|(_, number)| *number >= network::FIRST)
-        {
+        for (place, number) in network::kept() {
             let mut spans = vec![1, 16, 128];
             if number == network::LAST {
                 spans.push(network::LAST - network::FIRST + 1);

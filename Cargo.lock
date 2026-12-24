@@ -9800,20 +9800,14 @@ dependencies = [
  "shukuzo-test-support",
  "shukuzo-test-utils",
  "shukuzo-workers",
- "soketto",
- "sp-consensus",
- "sp-consensus-aura",
  "sp-consensus-grandpa",
  "sp-core",
  "sp-crypto-hashing",
- "sp-inherents",
  "sp-rpc",
  "sp-runtime",
- "sp-runtime-interface",
  "sp-storage",
  "tokio",
  "tonic",
- "wat",
 ]
 
 [[package]]
