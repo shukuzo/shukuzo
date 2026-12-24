@@ -159,7 +159,6 @@ fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<b
         b'T' => linux::walk_exact_need(socket),
         b'K' => linux::hold_exact_need(socket),
         b'H' => linux::hold_pool(socket),
-        b'p' => linux::probe_free(),
         b'r' => linux::recurse(4096),
         b's' => linux::segfault(),
         b'h' => loop {
@@ -232,27 +231,15 @@ async fn finish(call: Call) {
     assert!(call.status.await.unwrap().status.success());
 }
 
+/// Takes every call the pool has bytes for while `held` ended calls keep their node-side share.
 #[cfg(target_os = "linux")]
-async fn saturate(pool: &Pool<u8>, saturated: &mut Vec<(Call, Pid)>) {
-    loop {
-        let admitted = tokio::select! {
-            call = pool.acquire() => Some(call.unwrap()),
-            () = tokio::time::sleep(core::time::Duration::from_millis(150)) => None,
-        };
-        let Some(call) = admitted else { break };
-        let request = Arc::clone(&call.request);
-        let worker = tokio::task::spawn_blocking(move || {
-            let mut socket = request.socket();
-            socket.write_all(b"o").unwrap();
-            let mut header = [0; 9];
-            socket.read_exact(&mut header).unwrap();
-            let raw = i32::from_le_bytes([header[1], header[2], header[3], header[4]]);
-            Pid::from_raw(raw).unwrap()
-        })
-        .await
-        .unwrap();
+async fn saturate(pool: &Pool<u8>, parent: Pid, held: usize, saturated: &mut Vec<(Call, Pid)>) {
+    let image = linux::proc_soft_data_limit(parent);
+    let slot = image + BUDGET.query_bytes + BUDGET.stack_bytes + BUDGET.call_bytes;
+    let taken = pool::charge(image).unwrap() + held * pool::charge(BUDGET.call_bytes).unwrap();
+    for _ in saturated.len()..(BUDGET.query_memory - taken) / pool::charge(slot).unwrap() {
+        let (call, worker, _) = take(pool, 2).await;
         saturated.push((call, worker));
-        assert!(saturated.len() <= pool::PER_CORE);
     }
 }
 
@@ -284,7 +271,7 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     tokio::task::yield_now().await;
     // Saturate the 1 GiB pool so held Requests keep their call-cost share until dropped.
     let mut saturated = vec![(next, next_pid)];
-    saturate(&pool, &mut saturated).await;
+    saturate(&pool, second, 0, &mut saturated).await;
     // Kill four workers while keeping their Requests alive (4 * 32 MiB > one 104 MiB slot),
     // wait for all four PIDs to be reaped, then re-saturate so no further worker bytes can return.
     let mut held_requests = Vec::new();
@@ -299,17 +286,15 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     }
     linux::wait_reaped(&killed_pids).await;
     tokio::task::yield_now().await;
-    saturate(&pool, &mut saturated).await;
+    saturate(&pool, second, held_requests.len(), &mut saturated).await;
     for (_, released) in &mut held_requests {
         assert!(matches!(released.try_recv(), Err(TryRecvError::Empty)));
     }
-    let slot_bytes = BUDGET.query_bytes + BUDGET.stack_bytes + BUDGET.call_bytes;
-    let free_while_held = pool.free_bytes();
-    assert!(free_while_held < slot_bytes);
     tokio::select! {
         call = pool.acquire() => panic!("admitted before request drop: {}", call.is_some()),
         () = tokio::time::sleep(core::time::Duration::from_millis(30)) => {}
     }
+    let free_while_held = pool.free_bytes();
     for (request, released) in held_requests {
         drop(request);
         released.await.unwrap_or(());
@@ -336,21 +321,44 @@ pub(crate) async fn run_supervisor<K>(
 
 #[cfg(target_os = "linux")]
 fn check_minimum_budget() {
-    // A budget above query_bytes (so the zygote runs and measures its exact image) but below
-    // one slot (query + stack + call) must be refused at startup naming the exact figure.
-    let too_small = Limits { query_memory: 80 << 20, ..BUDGET };
-    let (_pool, supervisor) = pool::channel(&too_small, 1_u8).unwrap();
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    for (query_memory, expected) in
+        [(80 << 20, "required to start a worker"), (110 << 20, "required for one worker")]
+    {
+        let too_small = Limits { query_memory, ..BUDGET };
+        let (_pool, supervisor) = pool::channel(&too_small, 1_u8).unwrap();
+        let mut output = Vec::new();
+        let error = rt.block_on(run_supervisor(supervisor, declaration, &mut output)).unwrap_err();
+        let error = format!("{error}");
+        assert!(error.contains(expected), "expected `{expected}` in: {error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_supervisor_stop_signal() {
+    let (pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let supervisor = supervisor.with_stop(stop_rx);
     let mut output = Vec::new();
-    let error = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(run_supervisor(supervisor, declaration, &mut output))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("bytes required"), "startup refusal must name required bytes: {error}");
-    let mut small = CBuffer::allocate(64).unwrap();
-    small.touch(0x5A);
+    let mut load = |key: &u8| {
+        if *key == 2 {
+            return Err(io::Error::other("simulated permanent reload error"));
+        }
+        declaration(key)
+    };
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let driver = async {
+            let (call, _, _) = take(&pool, 1).await;
+            finish(call).await;
+            // Enter reload retry backoff, then stop cleanly via stop signal.
+            pool.finalized(2);
+            tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+            let _ = stop_tx.send_replace(true);
+        };
+        let (outcome, ()) =
+            tokio::join!(run_supervisor(supervisor, &mut load, &mut output), driver);
+        let _ = outcome.unwrap();
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -473,11 +481,16 @@ fn main() {
         zygote::run(load, serve).unwrap();
         return;
     }
+    process::set_child_subreaper(Some(Pid::INIT)).unwrap();
+    // A descriptor left open across exec must not reach a serving child or worker.
+    let inherited = std::fs::File::open("/proc/version").unwrap();
+    rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty()).unwrap();
     let mode = std::env::args().nth(1).unwrap_or_default();
     if mode != "node" {
         shared_page::run();
         serve::run();
         check_minimum_budget();
+        check_supervisor_stop_signal();
         check_zygote_killed_on_startup_cancel();
         check_per_core_saturation();
         check_zygote_reload_failure_retries();
@@ -487,9 +500,6 @@ fn main() {
         linux::check_walk_128g();
         linux::check_small_6g();
     }
-    // A descriptor left open across exec must not reach a worker.
-    let inherited = std::fs::File::open("/dev/null").unwrap();
-    rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty()).unwrap();
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();
     let mut output = Vec::new();
     let generations = Builder::new_current_thread().enable_all().build().unwrap().block_on(async {

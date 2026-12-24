@@ -102,16 +102,15 @@ async fn server_over(
     (server, supervisor, loopback)
 }
 
-async fn server_with_budget(
-    store: Arc<Store>,
+async fn start_pool(
+    store: &Arc<Store>,
     query_memory: usize,
-    metrics: Option<Metrics>,
 ) -> (
-    Server,
-    tokio::task::JoinHandle<()>,
-    shukuzo_flight::flight::LocalFlight,
     shukuzo_workers::pool::Pool<DeclarationKey>,
     shukuzo_workers::pool::Started,
+    tokio::task::JoinHandle<()>,
+    ReadGate,
+    tokio::runtime::Handle,
 ) {
     let cpus = core::num::NonZeroUsize::new(2).unwrap();
     let reads = ReadGate::new(cpus);
@@ -124,14 +123,28 @@ async fn server_with_budget(
         cpus,
         pre_fork: 2,
     };
-    let key: DeclarationKey = flight::declaration_key(&store).unwrap();
+    let key: DeclarationKey = flight::declaration_key(store).unwrap();
     let (pool, supervisor): (_, Supervisor<DeclarationKey>) = channel(&limits, key).unwrap();
-    let loader =
-        flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
+    let loader = flight::DeclarationLoader::new(Arc::clone(store), reads.clone(), blocking.clone());
     let (started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
     let task = tokio::spawn(async move {
         let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
     });
+    (pool, started, task, reads, blocking)
+}
+
+async fn server_with_budget(
+    store: Arc<Store>,
+    query_memory: usize,
+    metrics: Option<Metrics>,
+) -> (
+    Server,
+    tokio::task::JoinHandle<()>,
+    shukuzo_flight::flight::LocalFlight,
+    shukuzo_workers::pool::Pool<DeclarationKey>,
+    shukuzo_workers::pool::Started,
+) {
+    let (pool, started, task, reads, blocking) = start_pool(&store, query_memory).await;
     let (server, loopback) =
         shukuzo_flight::flight::loopback_server(store, pool.clone(), reads, blocking, 4, metrics);
     (server, task, loopback, pool, started)
@@ -227,14 +240,7 @@ fn messages<M: prost::Message + Default>(mut bytes: &[u8]) -> Vec<M> {
 }
 
 fn series(rows: usize) -> FlightDescriptor {
-    FlightDescriptor::new_cmd(
-        CommandStatementQuery {
-            query: format!("SELECT i FROM generate_series(1, {rows}) AS series(i)"),
-            transaction_id: None,
-        }
-        .as_any()
-        .encode_to_vec(),
-    )
+    sql_descriptor(&format!("SELECT i FROM generate_series(1, {rows}) AS series(i)"))
 }
 
 async fn row_count(received: &[u8]) -> usize {
@@ -486,12 +492,7 @@ async fn answered_streams_keep_the_connection_for_a_later_request() {
         closed(&mut incomplete).await;
         ping(&mut socket).await;
 
-        headers(&mut socket, "GetSchema", 3).await;
-        let payload = descriptor.encode_to_vec();
-        let mut message = vec![0];
-        message.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-        message.extend_from_slice(&payload);
-        write_frame(&mut socket, 0, 1, 3, &message).await;
+        call(&mut socket, "GetSchema", 3, &descriptor).await;
         let received =
             tokio::time::timeout(Duration::from_secs(3), response(&mut socket, Vec::new()))
                 .await
@@ -591,26 +592,8 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     let _ = supervisor.await;
 
     // Part 2: cancelling an active Flight lease releases the worker and grant before Reply 2.
-    let cpus = core::num::NonZeroUsize::new(2).unwrap();
-    let reads = ReadGate::new(cpus);
-    let blocking = tokio::runtime::Handle::current();
-    let limits = Limits {
-        query_memory: budget,
-        query_bytes: flight::QUERY_BYTES,
-        stack_bytes: flight::STACK_BYTES,
-        call_bytes: shukuzo_sql::boundary::CALL_BYTES,
-        cpus,
-        pre_fork: 2,
-    };
-    let key: DeclarationKey = flight::declaration_key(&store).unwrap();
-    let (pool, supervisor): (_, Supervisor<DeclarationKey>) = channel(&limits, key).unwrap();
-    let loader =
-        flight::DeclarationLoader::new(Arc::clone(&store), reads.clone(), blocking.clone());
-    let (started, running) = supervisor.start(|key| loader.load(key)).await.unwrap();
+    let (pool, started, supervisor_task, reads, blocking) = start_pool(&store, budget).await;
     let cancel_idle_free = started.pool - 2 * shukuzo_workers::pool::charge(started.image).unwrap();
-    let supervisor_task = tokio::spawn(async move {
-        let _ = running.run(|key| loader.load(key), |_| {}, &mut io::sink()).await;
-    });
     let pool_check = pool.clone();
     let admit = shukuzo_flight::flight::admitter(Arc::clone(&store), pool, reads, blocking);
     let (fast_c, fast_s) = UnixStream::pair().unwrap();

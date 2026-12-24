@@ -940,6 +940,14 @@ pub async fn supervise<
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
+    use std::os::fd::AsFd as _;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::process::ExitStatusExt as _;
+
+    #[cfg(target_os = "linux")]
+    use tokio::io::AsyncWriteExt as _;
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn bootstrap_accepts_all_flight_lanes_on_a_large_host() {
         let counts = crate::serve::GroupCounts {
@@ -961,10 +969,30 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn send_fd_chunk_returns_broken_pipe_on_closed_peer() {
-        use std::os::fd::AsFd as _;
         let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
         drop(receiver);
         let error = crate::serve::send_fd_chunk(&sender, &[sender.as_fd()]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn finish_exit_recognizes_buffered_ready_byte() {
+        let status = std::process::ExitStatus::from_raw(0);
+        let (node, mut child) = tokio::net::UnixStream::pair().unwrap();
+        child.write_all(&[crate::serve::READY_BYTE]).await.unwrap();
+        node.readable().await.unwrap();
+        let waiting = crate::serve::Readiness::Waiting(Box::new(crate::serve::PendingReady {
+            bootstrap: node,
+            boundary: crate::serve::BoundaryEnds {
+                fast: Vec::new(),
+                control: Vec::new(),
+                flight: Vec::new(),
+            },
+        }));
+        assert!(matches!(
+            crate::serve::finish_exit(status, &waiting),
+            Ok(crate::serve::DriveOutcome::Exited(exit)) if exit == status
+        ));
     }
 }

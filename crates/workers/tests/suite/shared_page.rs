@@ -1,12 +1,13 @@
 //! Tests for the shared status page seqlock and wakeup descriptor.
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::sync::Arc;
 use std::thread;
 
-use rustix::fs::{self, Mode, OFlags};
+use rustix::event::{self, EventfdFlags};
+use rustix::fs::{self, MemfdFlags, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
-use shukuzo_workers::shared_page::{self, SharedPageWriter, Snapshot};
+use shukuzo_workers::shared_page::{self, SharedPageReader, SharedPageWriter, Snapshot};
 
 fn pattern_hash(seed: u32) -> [u8; shared_page::HASH_BYTES] {
     let bytes = seed.to_le_bytes();
@@ -20,24 +21,20 @@ fn pattern_hash(seed: u32) -> [u8; shared_page::HASH_BYTES] {
 }
 
 pub(crate) fn run() {
-    initial_snapshot_flags();
     round_trip_and_flags();
-    wakeup_drain_and_rearm();
     concurrent_seqlock_consistency();
     readonly_descriptor_rejects_write_mapping();
 }
 
-fn initial_snapshot_flags() {
-    assert_eq!(shared_page::PAGE_BYTES, 4096);
+fn round_trip_and_flags() {
     let genesis = pattern_hash(1);
-    let initial =
-        Snapshot::initial(&genesis, shared_page::IS_BABE | shared_page::SHOULD_HAVE_PEERS);
+    let initial = Snapshot::initial(&genesis, shared_page::SHOULD_HAVE_PEERS);
     assert_eq!(initial.genesis_hash, genesis);
     assert_eq!(initial.best_hash, genesis);
     assert_eq!(initial.finalized_hash, genesis);
     assert_eq!(initial.number_leaves, 1);
-    assert!(initial.is_babe());
     assert!(initial.should_have_peers());
+    assert!(!initial.is_babe());
     assert!(!initial.is_major_syncing());
     assert!(!initial.has_finalized_state());
     assert!(!initial.is_listening());
@@ -45,14 +42,9 @@ fn initial_snapshot_flags() {
     assert_eq!(initial.first_kept_state(), None);
     assert_eq!(initial.pool_maintained(), None);
     assert_eq!(initial.block_gap(), None);
-}
-fn round_trip_and_flags() {
-    let genesis = pattern_hash(1);
-    let initial = Snapshot::initial(&genesis, shared_page::SHOULD_HAVE_PEERS);
     let writer = SharedPageWriter::try_new(&initial).unwrap();
     let reader = writer.reader().unwrap();
     assert_eq!(reader.snapshot(), initial);
-    assert!(!reader.snapshot().is_babe());
 
     // Publish synchronous store state (including a block gap and state floor) and Aura -> BABE
     // chain-event metadata independently without either path clobbering the other.
@@ -158,33 +150,44 @@ fn round_trip_and_flags() {
     assert_eq!(synced.first_kept_state, 12);
     assert_eq!(synced.first_kept_state(), Some(12));
     assert!(!synced.is_babe());
-    assert_eq!(synced.block_gap(), None);
-}
-fn wakeup_drain_and_rearm() {
-    let writer = SharedPageWriter::try_new(&Snapshot::initial(&pattern_hash(7), 0)).unwrap();
-    let reader = writer.reader().unwrap();
-    let _ = reader.wakeup_fd();
-
+    // Drain clears wakeup; a subsequent publish re-arms it, and flag-clear transitions stick.
     reader.drain_wakeup().unwrap();
-    let pool_update = shared_page::PoolUpdate {
-        seq: 1,
-        status_seq: 1,
-        ready_revision: 1,
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap_err(), Errno::AGAIN);
+    writer.publish_pool(&shared_page::PoolUpdate {
+        seq: 8,
+        status_seq: 12,
+        ready_revision: 4,
         maintained: None,
-        ready: 1,
-        ready_bytes: 64,
+        ready: 0,
+        ready_bytes: 0,
         future: 0,
         future_bytes: 0,
-    };
-    writer.publish_pool(&pool_update);
-    writer.publish_pool(&shared_page::PoolUpdate {
-        seq: 2,
-        status_seq: 2,
-        ready_revision: 2,
-        ..pool_update
     });
-    reader.drain_wakeup().unwrap();
-    reader.drain_wakeup().unwrap();
+    assert_eq!(rustix::io::read(reader.wakeup_fd(), &mut counter).unwrap(), 8);
+    writer.publish_store_state(&shared_page::StoreStateUpdate {
+        first_kept_state: None,
+        has_finalized_state: false,
+        ..closed_gap
+    });
+    writer.publish_sync(shared_page::SyncUpdate {
+        is_major_syncing: false,
+        is_listening: false,
+        connected_peers: 0,
+    });
+    let cleared = reader.snapshot();
+    assert_eq!(cleared.pool_maintained(), None);
+    assert_eq!(cleared.first_kept_state(), None);
+    assert!(!cleared.has_state_floor());
+    assert!(!cleared.has_finalized_state());
+    assert!(!cleared.is_major_syncing());
+    assert!(!cleared.is_listening());
+    assert_eq!(cleared.connected_peers, 0);
+    assert_eq!(cleared.sync_seq, 2);
+
+    // An undersized memfd must be rejected with EINVAL.
+    let small = fs::memfd_create(c"shukuzo-small", MemfdFlags::CLOEXEC).unwrap();
+    let wakeup = event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap();
+    assert_eq!(SharedPageReader::try_from_fds(small.as_fd(), wakeup).unwrap_err(), Errno::INVAL);
 }
 fn concurrent_seqlock_consistency() {
     let genesis = pattern_hash(99);

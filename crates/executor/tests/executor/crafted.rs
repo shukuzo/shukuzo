@@ -822,7 +822,15 @@ fn instance_size_is_bounded_as_the_sdk() {
     let pair = Pair::new();
     let with =
         |imports: usize| wasm::runtime(&[&imported(imports), wasm::MEMORY, wasm::HEAP_BASE, ECHO]);
-    let sdk_accepts = |imports| pair.onchain(&with(imports), "echo", b"ok")[0].is_ok();
+    let sdk_accepts = |imports| {
+        let wasm = with(imports);
+        let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+        let mut ext = BasicExternalities::default();
+        pair.sdk
+            .call(&mut ext, &wasm::code(&fetcher, None), "echo", b"ok", CallContext::Onchain)
+            .0
+            .is_ok()
+    };
     // 8,192 imported functions take 128 KiB alone.
     let (mut fits, mut over) = (0, 8_192);
     assert!(sdk_accepts(fits) && !sdk_accepts(over));

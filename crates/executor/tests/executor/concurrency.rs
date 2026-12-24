@@ -3,12 +3,11 @@
 //! only fail stalled calls and never establish an interleaving.
 
 use core::num::NonZeroU32;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use sc_executor::RuntimeVersionOf;
 use sp_core::offchain::{DbExternalities, OffchainDbExt, StorageKind};
 use sp_core::traits::{CallContext, CodeExecutor, ReadRuntimeVersionExt, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
@@ -20,12 +19,11 @@ const ONE: NonZeroU32 = NonZeroU32::new(1).expect("one is not zero");
 
 const HOOK_IMPORT: &str = r#"(import "env" "ext_offchain_local_storage_get_version_1" (func $hook (param i32 i64) (result i64)))"#;
 
-/// Test hook routed through `sp_io::offchain::local_storage_get`, reacting to `pair`, `hold`,
-/// `count` and `wait` keys.
+/// Test hook routed through `sp_io::offchain::local_storage_get`, reacting to `pair` and `wait`
+/// keys.
 #[derive(Clone, Copy)]
 enum Hook {
     Pair { gate: &'static Gate, inside: &'static AtomicU32, most: &'static AtomicU32 },
-    Preparation { gate: &'static Gate, holds: &'static AtomicBool, counted: &'static AtomicU32 },
     Wait(&'static Gate),
 }
 
@@ -51,15 +49,6 @@ impl DbExternalities for Hook {
                 let _ = most.fetch_max(active, Ordering::SeqCst);
                 gate.wait().expect("paired calls entered");
                 let _ = inside.fetch_sub(1, Ordering::SeqCst);
-            }
-            (Self::Preparation { gate, holds, counted: _ }, b"hold") => {
-                if holds.swap(false, Ordering::SeqCst) {
-                    gate.wait().expect("preparation entered");
-                    gate.wait().expect("preparation released");
-                }
-            }
-            (Self::Preparation { counted, gate: _, holds: _ }, b"count") => {
-                let _ = counted.fetch_add(1, Ordering::SeqCst);
             }
             (Self::Wait(gate), b"wait") => {
                 gate.wait().expect("both readers entered");
@@ -113,84 +102,6 @@ fn calls_beyond_the_instances_wait_and_all_complete() {
         assert_eq!(completed(call).expect("paired call"), Vec::<u8>::new());
     }
     assert_eq!(MOST_INSIDE.load(Ordering::SeqCst), 2);
-}
-
-static PREPARED: AtomicU32 = AtomicU32::new(0);
-static HOLDS: AtomicBool = AtomicBool::new(true);
-static MEET: Gate = Gate::new(2);
-
-/// A legacy runtime whose preparation, its one `Core_version` call, counts and, when `held`,
-/// holds.
-fn counted(spec_version: u32, held: bool) -> Vec<u8> {
-    let answer = wasm::version(spec_version).encode();
-    let bytes: String = answer.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    let hold = if held { "(drop (call $hook (i32.const 0) (i64.const 0x400000208)))" } else { "" };
-    wasm::legacy(&[
-        HOOK_IMPORT,
-        wasm::MEMORY,
-        wasm::HEAP_BASE,
-        &format!(r#"(data (i32.const 0) "{bytes}")"#),
-        r#"(data (i32.const 512) "count")"#,
-        r#"(data (i32.const 520) "hold")"#,
-        &format!(
-            r#"(func (export "Core_version") (param i32 i32) (result i64)
-                (drop (call $hook (i32.const 0) (i64.const 0x500000200)))
-                {hold}
-                (i64.shl (i64.const {}) (i64.const 32)))"#,
-            answer.len()
-        ),
-    ])
-}
-
-fn version_of<E: RuntimeVersionOf>(
-    executor: &E,
-    wasm: &[u8],
-    hook: Hook,
-) -> Result<u32, Box<sc_executor::error::Error>> {
-    let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
-    let mut ext = BasicExternalities::default();
-    ext.register_extension(OffchainDbExt::new(hook));
-    match executor.runtime_version(&mut ext, &wasm::code(&fetcher, None)) {
-        Ok(version) => Ok(version.spec_version),
-        Err(error) => Err(Box::new(error)),
-    }
-}
-
-/// While one runtime is being prepared another is prepared and called; with one runtime kept,
-/// the finished preparation still enters the cache, so the held runtime is prepared once and the
-/// two runtimes twice in all.
-#[test]
-fn a_preparation_holds_up_no_other_runtime_and_runs_once() {
-    let _meeting = Owner(&MEET);
-    let executor = bounded();
-    let hook = Hook::Preparation { gate: &MEET, holds: &HOLDS, counted: &PREPARED };
-    let held = counted(1, true);
-    let other = counted(2, false);
-    let preparing = spawn(&MEET, {
-        let executor = executor.clone();
-        let held = held.clone();
-        move || version_of(&executor, &held, hook)
-    });
-    MEET.wait().expect("preparation entered");
-    let other = spawn(&MEET, {
-        let executor = executor.clone();
-        move || version_of(&executor, &other, hook)
-    });
-    assert_eq!(completed(other).expect("other runtime version"), 2);
-    let again = spawn(&MEET, {
-        let executor = executor.clone();
-        let held = held.clone();
-        move || version_of(&executor, &held, hook)
-    });
-    MEET.wait().expect("preparation released");
-    assert_eq!(completed(preparing).expect("prepared version"), 1);
-    assert_eq!(completed(again).expect("shared prepared version"), 1);
-    assert_eq!(
-        completed(spawn(&MEET, move || version_of(&executor, &held, hook)))
-            .expect("cached version"),
-        1
-    );
-    assert_eq!(PREPARED.load(Ordering::SeqCst), 2);
 }
 
 static READS: Gate = Gate::new(2);

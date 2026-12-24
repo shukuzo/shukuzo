@@ -2291,4 +2291,19 @@ mod tests {
         drop(sql_guard);
         assert_eq!(hold.try_up(60 << 20, 60 << 20), 60 << 20);
     }
+
+    #[tokio::test]
+    async fn limits_max_workers_and_serving_reserve_initial_bounds() {
+        for (query_memory, workers) in
+            [(0, 0), (1, 1), (128 << 20, 2), (1 << 40, 2 * crate::pool::PER_CORE)]
+        {
+            assert_eq!(test_limits(query_memory).max_workers().unwrap(), workers);
+        }
+        // Zero turns the pool off, and the serving process then starts without a reservation.
+        let off = crate::pool::ServingPool::try_standalone(&test_limits(0)).unwrap();
+        drop(off.reserve_initial().await.unwrap());
+        let small = crate::pool::ServingPool::try_standalone(&test_limits(8 << 20)).unwrap();
+        let Err(error) = small.reserve_initial().await else { panic!("no memory to reserve") };
+        assert!(format!("{error}").contains("required to start serving"), "{error}");
+    }
 }

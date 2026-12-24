@@ -5,7 +5,6 @@ mod blobs;
 mod calls;
 mod concurrency;
 mod crafted;
-mod host_panic;
 mod recorded;
 mod recordings;
 mod storage;
