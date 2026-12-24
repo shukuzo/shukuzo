@@ -416,7 +416,14 @@ impl Account {
                 return Err(cancelled());
             }
             let holds_permits = holds_permits();
-            let extra = if holds_permits { self.allowance().max(extra) } else { extra };
+            let extra = if holds_permits {
+                SMALL_BYTES
+                    .saturating_add(self.allowance())
+                    .saturating_sub(credit.charge.bytes())
+                    .max(extra)
+            } else {
+                extra
+            };
             if credit.charge.try_grow(extra).is_ok() {
                 return Ok(());
             }
@@ -1699,6 +1706,22 @@ pub(crate) mod tests {
         batch.append_wait(&payload).await.unwrap();
         releaser.await.unwrap();
         assert_eq!(batch.into_bytes().as_ref(), payload.as_slice());
+        drop((first, request));
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_native_batch_element_admits_within_allowance() {
+        let maximum = 64 << 10;
+        let allowance = Request::allowance(maximum, 0, Rendering::Native);
+        let root = Arc::new(Budget::try_new(SMALL_BYTES + allowance).unwrap());
+        let connection = Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
+        let request = Request::admitted(maximum, 0, connection, &root).await.unwrap();
+        let half = maximum / 2;
+        let first = request.answer_async(half, |output| output.resize(half, b'a')).await.unwrap();
+        request.trim().await.unwrap();
+        request.budget.admit_with(SMALL_BYTES, || true).await.unwrap();
+        assert_eq!(root.remaining(), 0);
         drop((first, request));
         assert_eq!(root.remaining(), root.limit());
     }
