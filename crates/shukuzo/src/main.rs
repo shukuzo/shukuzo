@@ -2916,12 +2916,10 @@ mod tests {
             let request = shukuzo_node::boundary::read_request(&socket, &mut charge)
                 .unwrap()
                 .expect("expected MetricsGatherRequest");
-            let shukuzo_node::boundary::wire::Request::MetricsGather(operation) = request else {
-                panic!("expected MetricsGatherRequest, got {request:?}");
-            };
+            assert!(matches!(request, shukuzo_node::boundary::wire::Request::MetricsGather(_)));
             let node_text =
                 b"# HELP node_height Height\n# TYPE node_height counter\nnode_height 9\n".to_vec();
-            shukuzo_node::boundary::reply_op(&operation, &mut frames, Ok(&node_text)).unwrap();
+            frames.reply::<_, shukuzo_node::boundary::wire::WireError>(Ok(&node_text)).unwrap();
             drop(frames);
             drop(socket);
         });

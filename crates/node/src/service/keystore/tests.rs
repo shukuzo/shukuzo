@@ -80,7 +80,7 @@ async fn request(keys: &Arc<Keys>, policy: DenyUnsafe, params: Value) -> Value {
                 &runtime,
                 &mut charge,
             );
-            let _ = crate::boundary::reply_op(&op, &mut frames, reply.as_ref());
+            let _ = frames.reply(reply.as_ref());
         }
         drop(fast_n);
     });

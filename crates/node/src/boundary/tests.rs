@@ -137,16 +137,16 @@ fn lane_routing_unsafe_gate_and_source_invariants() {
     let (client, fast_servers, control_servers, _flight) =
         make_pool_pairs(LaneCounts::from_cpus(NonZero::new(1).unwrap(), 0));
     let fast_threads = serve_lane(fast_servers, move |request, frames| match &request {
-        Request::StateGet(op) => boundary::reply_op(op, frames, Ok(&Some(vec![1, 2]))).unwrap(),
+        Request::StateGet(_) => frames.reply::<_, WireError>(Ok(&Some(vec![1_u8, 2]))).unwrap(),
         other => panic!("unexpected op on fast lane: {other:?}"),
     });
     let control_threads = serve_lane(control_servers, move |request, frames| match &request {
-        Request::PoolSubmit(op) => {
-            boundary::reply_op(op, frames, Ok(&PoolSubmitReply { hash, start_index: 0 })).unwrap();
+        Request::PoolSubmit(_) => {
+            frames.reply::<_, WireError>(Ok(&PoolSubmitReply { hash, start_index: 0 })).unwrap();
         }
-        Request::ServiceCall(op) => {
-            boundary::reply_op(op, frames, Ok(&ServiceCallReply::Result(String::from("\"12D3\""))))
-                .unwrap()
+        Request::ServiceCall(_) => {
+            let reply = ServiceCallReply::Result(String::from("\"12D3\""));
+            frames.reply::<_, WireError>(Ok(&reply)).unwrap();
         }
         other => panic!("unexpected op on control lane: {other:?}"),
     });
@@ -292,8 +292,8 @@ fn oversized_request_preserves_lane_and_frame_error_triggers_fatal_closure() {
         let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
         // First call succeeds cleanly (proving the earlier Oversized rejection never touched the wire).
         let mut charge = call_charge();
-        if let Ok(Some(Request::AuxGet(op))) = boundary::read_request(&socket, &mut charge) {
-            boundary::reply_op(&op, &mut frames, Ok(&Some(b"ok".to_vec()))).unwrap();
+        if let Ok(Some(Request::AuxGet(_))) = boundary::read_request(&socket, &mut charge) {
+            frames.reply::<_, WireError>(Ok(&Some(b"ok".to_vec()))).unwrap();
         }
         // Second call writes a malformed frame header to trigger fatal transport closure.
         let mut charge = call_charge();
@@ -356,7 +356,7 @@ fn lane_release_hands_off_fifo_without_barging() {
                 gate_server.1.wait(&mut open);
             }
         }
-        boundary::reply_op(op, frames, Ok(&Some(vec![tag]))).unwrap();
+        frames.reply::<_, WireError>(Ok(&Some(vec![tag]))).unwrap();
     });
 
     // Holder acquires the sole Fast socket and then tries to barge immediately upon release.

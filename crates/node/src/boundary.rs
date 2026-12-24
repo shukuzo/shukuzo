@@ -172,15 +172,6 @@ pub fn read_request(
     frame::read_request(socket, MAX_REQUEST_BYTES, charge)
 }
 
-/// Encodes and writes the typed reply (or `WireError`) for one non-descriptor `Operation`.
-pub fn reply_op<Op: wire::Operation, S: Write>(
-    _op: &Op,
-    frames: &mut Frames<S>,
-    outcome: Result<&Op::Reply, &wire::WireError>,
-) -> Result<(), FrameError> {
-    frames.reply(outcome)
-}
-
 /// Writes Reply 1 of a leased `FlightExec` call: `FlightExecReply` + worker `UnixStream` FD on `Ok`,
 /// or an error frame with no FD (e.g. `WireError::EmptyPublication` or `WireError::FlightCancelled`).
 pub fn reply_flight_open<S: Write + std::os::fd::AsFd>(
