@@ -24,7 +24,6 @@ use crate::rpc::concurrency::{self, Connection, Subscription};
 use crate::rpc::eth::filters::route::{self, Head, Route};
 use crate::rpc::eth::logs::{self, Filter, RawFilter};
 use crate::rpc::eth::receipt::{self, BlockMeta, LogInclusion};
-use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, block, submit};
 use crate::rpc::remote::services::{ReadyEvent, RemotePool, RemoteSystem};
 use crate::rpc::server::{NotificationGate, call};
@@ -879,19 +878,9 @@ impl Subscriptions {
         log_filter: &Arc<Filter>,
         created: u32,
     ) -> Result<(u32, Option<u32>), RpcError> {
-        let fixed_first = match log_filter.lower_bound() {
-            None | Some(BlockNumberOrHash::Earliest) => Some(0),
-            Some(
-                BlockNumberOrHash::Latest
-                | BlockNumberOrHash::Pending
-                | BlockNumberOrHash::Finalized
-                | BlockNumberOrHash::Safe,
-            ) => Some(created),
-            Some(
-                BlockNumberOrHash::Number(_) | BlockNumberOrHash::Hash { hash: _, canonical: _ },
-            ) => None,
-        };
-        if let (Some(first), None) = (fixed_first, log_filter.upper_bound()) {
+        if log_filter.upper_bound().is_none()
+            && let Some(first) = logs::pinned(log_filter.lower_bound(), created)
+        {
             return Ok((first, None));
         }
         let bounds_calls = self.calls.clone();

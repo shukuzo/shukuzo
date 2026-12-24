@@ -301,15 +301,15 @@ async fn log_changes(
     filter: &Arc<Filter>,
     clock: fn() -> Instant,
 ) -> Result<Box<RawValue>, RpcError> {
-    let maximum = logs::limit(ext).maximum();
-    let last_head = *previous;
-    let filter_for_route = Arc::clone(filter);
-    let (upper, exact, route) = calls
+    let response = logs::limit(ext);
+    let (last_head, first_delivered) = (*previous, *delivered);
+    let filter = Arc::clone(filter);
+    let (upper, next_floor, rows) = calls
         .read(ext, move |calls| {
             let tip = calls.client.info();
-            let floor = logs::lower_bound(&calls, &tip, filter_for_route.lower_bound(), created)?;
+            let floor = logs::lower_bound(&calls, &tip, filter.lower_bound(), created)?;
             let floor = if last_head.is_none() { floor.max(created) } else { floor };
-            let (number, selected) = logs::upper(&calls, &tip, &filter_for_route)?;
+            let (number, selected) = logs::upper(&calls, &tip, &filter)?;
             let hash = match selected {
                 Some(hash) => hash,
                 None => calls
@@ -322,7 +322,7 @@ async fn log_changes(
                     .ok_or(EthError::MissingHeader)?,
             };
             let upper = Head { number, hash };
-            let exact = if let Some(ethereum_hash) = filter_for_route.block_hash() {
+            let exact = if let Some(ethereum_hash) = filter.block_hash() {
                 Some(
                     block::occurrence(&calls, Target::Block, ethereum_hash, Scope::Retained)?
                         .map(|(native, _)| native),
@@ -330,25 +330,23 @@ async fn log_changes(
             } else {
                 None
             };
-            let route = route::to(&calls, last_head.as_ref(), &upper, floor, maximum, clock)?;
-            Ok((upper, exact, route))
+            let route =
+                route::to(&calls, last_head.as_ref(), &upper, floor, response.maximum(), clock)?;
+            let mut output = logs::Output::started(clock);
+            let retracted = route
+                .retracted
+                .iter()
+                .filter(|head| first_delivered.is_some_and(|first| head.number >= first))
+                .map(|head| (head, LogInclusion::Removed));
+            let enacted = route.enacted.iter().map(|head| (head, LogInclusion::Included));
+            for (head, presence) in retracted.chain(enacted) {
+                if exact.is_none_or(|expected| expected == Some(head.hash)) {
+                    let _ = output.block(&calls, response, &filter, &head.hash, presence)?;
+                }
+            }
+            Ok((upper, route.delivered(first_delivered), output.into_rows()))
         })
         .await?;
-    let next_floor = route.delivered(*delivered);
-    let mut output = logs::Output::started(clock);
-    for (presence, heads) in
-        [(LogInclusion::Removed, route.retracted), (LogInclusion::Included, route.enacted)]
-    {
-        for head in heads {
-            if presence.removed() && delivered.is_none_or(|first| head.number < first) {
-                continue;
-            }
-            if exact.is_none_or(|expected| expected == Some(head.hash)) {
-                output.append(calls, ext, filter, &head.hash, presence).await?;
-            }
-        }
-    }
-    let rows = output.into_rows();
     let raw = encode(ext, &rows)?;
     *previous = Some(upper);
     *delivered = next_floor;

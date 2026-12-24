@@ -85,22 +85,32 @@ pub(crate) fn bound(
     }
 }
 
-/// Resolves a live filter or subscription lower bound, pinning symbolic tags to `created`.
+/// The first height of a live filter or subscription where the selector fixes it without a read;
+/// a symbolic tag stays at the height `created` it was opened at.
+pub(crate) fn pinned(selector: Option<&BlockNumberOrHash>, created: u32) -> Option<u32> {
+    match selector {
+        None | Some(BlockNumberOrHash::Earliest) => Some(0),
+        Some(
+            BlockNumberOrHash::Latest
+            | BlockNumberOrHash::Pending
+            | BlockNumberOrHash::Finalized
+            | BlockNumberOrHash::Safe,
+        ) => Some(created),
+        Some(BlockNumberOrHash::Number(_) | BlockNumberOrHash::Hash { hash: _, canonical: _ }) => {
+            None
+        }
+    }
+}
+
 pub(crate) fn lower_bound(
     calls: &RuntimeCalls,
     tip: &Info<Block>,
     selector: Option<&BlockNumberOrHash>,
     created: u32,
 ) -> Result<u32, RpcError> {
-    match selector {
-        None | Some(BlockNumberOrHash::Earliest) => Ok(0),
-        Some(
-            BlockNumberOrHash::Latest
-            | BlockNumberOrHash::Pending
-            | BlockNumberOrHash::Finalized
-            | BlockNumberOrHash::Safe,
-        ) => Ok(created),
-        Some(selector) => Ok(bound(calls, tip, Some(selector))?.0),
+    match pinned(selector, created) {
+        Some(first) => Ok(first),
+        None => Ok(bound(calls, tip, selector)?.0),
     }
 }
 
@@ -163,7 +173,6 @@ pub(crate) fn query(
     let response = limit(extensions);
     let mut native = range.tip;
     for remaining in (1..=range.blocks).rev() {
-        timed(output.start, clock())?;
         if remaining == 1 && range.first.is_some_and(|hash| hash != native) {
             return Err(RpcError::from(EthError::Internal(
                 "log range endpoints have different ancestry",
@@ -188,7 +197,7 @@ pub(crate) fn limit(extensions: &Extensions) -> ResponseLimit {
     }
 }
 
-/// Elapsed-time guard shared by log queries, filter polls, and log subscriptions.
+/// The time limit of one log subscription update, without its waits for admission.
 pub(crate) struct Deadline {
     start: Instant,
     clock: fn() -> Instant,
@@ -221,36 +230,8 @@ impl Output {
         Self { rows: Vec::new(), bytes: 2, start: clock(), clock }
     }
 
-    /// Appends the logs of block `native` that `filter` matches, admitted as a blocking read.
-    pub(crate) async fn append(
-        &mut self,
-        calls: &RuntimeCalls,
-        extensions: &Extensions,
-        filter: &Arc<Filter>,
-        native: &H256,
-        presence: LogInclusion,
-    ) -> Result<(), RpcError> {
-        let calls = calls.clone();
-        let filter = Arc::clone(filter);
-        let target = *native;
-        let response = limit(extensions);
-        let placeholder = Self::started(self.clock);
-        let mut output = core::mem::replace(self, placeholder);
-        let updated = crate::rpc::concurrency::read(extensions, move || {
-            let _ = output.block(&calls, response, &filter, &target, presence)?;
-            Ok(output)
-        })
-        .await?;
-        *self = updated;
-        Ok(())
-    }
-
-    pub(crate) fn into_rows(self) -> Vec<Box<RawValue>> {
-        self.rows
-    }
-
     /// Appends the logs of block `native` that `filter` matches and answers its parent.
-    fn block(
+    pub(crate) fn block(
         &mut self,
         calls: &RuntimeCalls,
         response: ResponseLimit,
@@ -260,6 +241,7 @@ impl Output {
     ) -> Result<H256, RpcError> {
         let maximum = response.maximum();
         let Self { rows, bytes, start, clock } = self;
+        timed(*start, clock())?;
         let header = block::read_header(calls, native, "Fetch log range header failed")?;
         receipt::logs(calls, native, &header, filter.bloom(), |log| {
             timed(*start, clock())?;
@@ -293,5 +275,9 @@ impl Output {
             Ok(())
         })?;
         Ok(header.parent_hash)
+    }
+
+    pub(crate) fn into_rows(self) -> Vec<Box<RawValue>> {
+        self.rows
     }
 }
