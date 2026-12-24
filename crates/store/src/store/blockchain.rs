@@ -186,27 +186,6 @@ impl Store {
         if held { Some(self.chain().genesis()) } else { None }
     }
 
-    /// The number of block `hash`, finalized or unfinalized.
-    fn number_of(&self, published: &Committed, hash: &H256) -> Result<Option<u32>, StoreError> {
-        let unfinalized = self.unfinalized_number(&self.tree.read(), published, hash);
-        if let Some(number) = unfinalized {
-            return Ok(Some(number));
-        }
-        published.finalized_number(hash)
-    }
-
-    /// The number of the unfinalized block `hash`, or genesis's, which no `KEY_LOOKUP` row names.
-    fn unfinalized_number(&self, tree: &Tree, published: &Committed, hash: &H256) -> Option<u32> {
-        if let Some(block) = tree.unfinalized(hash) {
-            return Some(block.header.number);
-        }
-        if self.chain().genesis_hash() == *hash && Self::holds_genesis(tree, published) {
-            Some(0)
-        } else {
-            None
-        }
-    }
-
     /// The decoded finalized block `hash`, shared; the map's guard is released on return.
     fn decoded(&self, hash: &H256) -> Option<Arc<Decoded>> {
         self.headers.lock().get(hash).cloned()
@@ -496,11 +475,15 @@ impl Read<'_> {
                 .finalized_header(&published, number, hash)?
                 .map(|header| Header::clone(&header)));
         }
-        let unfinalized = self.store.unfinalized_number(&self.store.tree.read(), &published, hash);
-        let Some(unfinalized) = unfinalized else {
-            return Store::displaced(&published.read, hash);
-        };
-        self.header_at(&published, unfinalized)
+        let tree = self.store.tree.read();
+        if let Some(block) = tree.get(hash) {
+            return Ok(Some(block.header.clone()));
+        }
+        if self.store.chain().genesis_hash() == *hash && Store::holds_genesis(&tree, &published) {
+            return Ok(Some(self.store.chain().genesis().clone()));
+        }
+        drop(tree);
+        Store::displaced(&published.read, hash)
     }
 
     /// The justifications of `hash` past the tree, which the caller checked.
@@ -523,9 +506,14 @@ impl Read<'_> {
     /// The kept child of `parent_hash`, which has no unfinalized child.
     fn stored_children(&self, parent_hash: &H256) -> Result<Vec<H256>, StoreError> {
         let published = self.store.core.published.load_full();
-        let Some(child) =
-            self.store.number_of(&published, parent_hash)?.and_then(|number| number.checked_add(1))
-        else {
+        let number = if self.store.chain().genesis_hash() == *parent_hash
+            && Store::holds_genesis(&self.store.tree.read(), &published)
+        {
+            Some(0)
+        } else {
+            published.finalized_number(parent_hash)?
+        };
+        let Some(child) = number.and_then(|number| number.checked_add(1)) else {
             return Ok(Vec::new());
         };
         Ok(self.header_at(&published, child)?.map(|header| header.hash()).into_iter().collect())
@@ -585,7 +573,9 @@ impl HeaderMetadata<Block> for Read<'_> {
 
 impl sp_blockchain::Backend<Block> for Read<'_> {
     fn body(&self, hash: H256) -> sp_blockchain::Result<Option<Vec<OpaqueExtrinsic>>> {
-        Ok(self.encoded_body(&hash, |encoded, _| Ok(shukuzo_core::scale::decode_all(encoded)?))?)
+        Ok(self.encoded_body(&hash, |encoded, refuse| {
+            shukuzo_core::scale::decode_all(encoded).map_err(|_decode| refuse())
+        })?)
     }
 
     fn justifications(&self, hash: H256) -> sp_blockchain::Result<Option<Justifications>> {
@@ -1079,5 +1069,56 @@ mod tests {
         cache.clear();
         assert_eq!(cache.hash_by_number(last_number), None);
         assert!(cache.get(&last_hash).is_none());
+    }
+
+    #[test]
+    fn stored_header_returns_unfinalized_header_from_tree() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let (child, changes) =
+            chain.child(&store, &chain.headers[0], (b"unfinalized", vec![1; 40]), &[]);
+        tests::import(
+            &store,
+            &child,
+            changes,
+            Vec::new(),
+            sc_client_api::backend::NewBlockState::Best,
+        )
+        .unwrap();
+        let read = crate::store::blockchain::Read::new(&store, store.core.files.read());
+        assert_eq!(read.stored_header(&child.hash()).unwrap(), Some(child));
+    }
+
+    #[test]
+    fn body_maps_corrupt_open_row_through_refuse() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let (child, changes) = chain.child(&store, &chain.headers[0], (b"body", vec![1; 40]), &[]);
+        tests::import(
+            &store,
+            &child,
+            changes,
+            Vec::new(),
+            sc_client_api::backend::NewBlockState::Best,
+        )
+        .unwrap();
+        tests::finalize(&store, &[&child], chain.justify(&child), Vec::new()).unwrap();
+        let write = store.core.db.begin_write().unwrap();
+        let _ = write
+            .open_table(crate::block::BODIES)
+            .unwrap()
+            .insert(
+                crate::block::Key { number: child.number, hash: child.hash().0 },
+                [4_u8].as_slice(),
+            )
+            .unwrap();
+        store.commit_flushed(write, store.core.facts()).unwrap();
+        let error = sp_blockchain::Backend::body(&*store, child.hash()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            sp_blockchain::Error::from(crate::StoreError::MalformedRecord).to_string()
+        );
     }
 }
