@@ -192,3 +192,16 @@ fn an_older_request_ledger_requires_a_new_base_path() {
          keep it and sync into a new base path"
     );
 }
+
+#[test]
+fn invalid_index_input_reports_its_cause_once() {
+    let error = StoreError::InvalidIndexInput {
+        block: 10,
+        input: crate::IndexInput::Event(Some(0)),
+        cause: std::sync::Arc::new(StoreError::Read(io::Error::other("disk"))),
+    };
+    assert_eq!(
+        shukuzo_core::error::report(&error),
+        "event 0 at block 10 cannot be indexed: file read failed: disk"
+    );
+}

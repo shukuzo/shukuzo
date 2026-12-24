@@ -1107,15 +1107,8 @@ impl StoreError {
             Self::IndexSources { blocks, cause: _ } => write!(
                 output, "cannot determine index sources over blocks {} to {}", blocks.start(), blocks.end()
             ),
-            Self::InvalidIndexInput { block, input, cause } => {
-                write!(output, "{input} at block {block} cannot be indexed because {cause}")?;
-                let mut source = error::Error::source(cause.as_ref());
-                // Bound: each pass advances one link in the reported cause chain until no source remains.
-                while let Some(inner) = source {
-                    write!(output, " ({inner})")?;
-                    source = inner.source();
-                }
-                Ok(())
+            Self::InvalidIndexInput { block, input, cause: _ } => {
+                write!(output, "{input} at block {block} cannot be indexed")
             }
             Self::KeyTooLong => output.write_str("key exceeds its encoded length"),
             Self::MalformedBody => output.write_str("block body does not decode"),
