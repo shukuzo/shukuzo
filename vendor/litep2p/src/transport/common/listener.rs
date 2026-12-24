@@ -472,7 +472,25 @@ fn configure_accepted_socket(stream: &TcpStream) -> io::Result<()> {
 
 /// Upper bound spent waiting for peer EOF and send-queue ACK on a clean disconnect before
 /// dropping the socket (which triggers `SO_LINGER { 1, 0 }` RST with zero TCP orphans).
-pub(crate) const CLEAN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const CLEAN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn graceful_shutdown<
+    T: futures::AsyncRead + futures::AsyncWrite + Send + Unpin + 'static,
+>(
+    control: &crate::yamux::Control,
+    connection: &mut crate::yamux::ControlledConnection<T>,
+) {
+    let mut control = control.clone();
+    let _ = tokio::time::timeout(CLEAN_SHUTDOWN_TIMEOUT, async {
+        let close = control.close();
+        let drive = async {
+            while let Some(Ok(_)) = futures::StreamExt::next(connection).await {}
+        };
+        futures::pin_mut!(close, drive);
+        let _ = futures::future::select(close, drive).await;
+    })
+    .await;
+}
 
 const CLEAN_CLOSE_DRAIN_CAP: usize = ACCEPTED_RECV_BUFFER_BYTES;
 const CLEAN_CLOSE_SCRATCH_BYTES: usize = 256;
@@ -719,6 +737,73 @@ impl Stream for SocketListener {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn assert_slot_released_on_substream_without_permit<T, F>(
+    connection_id: crate::types::ConnectionId,
+    mut dialer_control: crate::yamux::Control,
+    mut dialer_stream: crate::yamux::ControlledConnection<T>,
+    start: impl FnOnce(crate::protocol::ProtocolSet) -> F,
+) where
+    T: futures::AsyncRead + futures::AsyncWrite + Send + Unpin + 'static,
+    F: Future<Output = crate::Result<()>> + Send + 'static,
+{
+    use crate::{
+        codec::ProtocolCodec,
+        protocol::{InnerTransportEvent, ProtocolSet},
+        transport::manager::{ProtocolContext, TransportManagerEvent},
+        types::protocol::ProtocolName,
+    };
+    use futures::StreamExt;
+    use std::{collections::HashMap, sync::atomic::AtomicUsize};
+    use tokio::sync::mpsc::channel;
+
+    let (mgr_tx, mut mgr_rx) = channel(16);
+    let (proto_tx, mut proto_rx) = channel(16);
+    let mut protocols = HashMap::new();
+    protocols.insert(
+        ProtocolName::from("/test/1"),
+        ProtocolContext {
+            tx: proto_tx,
+            codec: ProtocolCodec::Unspecified,
+            fallback_names: Vec::new(),
+        },
+    );
+    let protocol_set = ProtocolSet::new(connection_id, mgr_tx, Arc::new(AtomicUsize::new(0)), protocols);
+    let task = tokio::spawn(start(protocol_set));
+
+    // Drop the protocol handle so `try_get_permit()` returns `None` on the next inbound substream.
+    match proto_rx.recv().await {
+        Some(InnerTransportEvent::ConnectionEstablished { sender, .. }) => drop(sender),
+        other => panic!("expected ConnectionEstablished, got {other:?}"),
+    }
+
+    let dialer_drive = tokio::spawn(async move {
+        let open = async move {
+            let _ = dialer_control.open_stream().await;
+        };
+        let poll = async move {
+            while dialer_stream.next().await.is_some() {}
+        };
+        tokio::join!(open, poll);
+    });
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("connection task must exit")
+        .unwrap();
+    dialer_drive.abort();
+
+    let event = tokio::time::timeout(Duration::from_secs(2), mgr_rx.recv())
+        .await
+        .expect("ConnectionClosed must be reported")
+        .expect("mgr channel open");
+    assert!(matches!(
+        event,
+        TransportManagerEvent::ConnectionClosed { connection, .. } if connection == connection_id
+    ));
+    assert!(mgr_rx.try_recv().is_err(), "ConnectionClosed must be reported at most once");
 }
 
 #[cfg(test)]

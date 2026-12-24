@@ -195,3 +195,47 @@ impl SecretKey {
         self.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ed25519_signature() {
+        let kp = Keypair::generate();
+        let pk = kp.public();
+
+        let msg = "hello world".as_bytes();
+        let sig = kp.sign(msg);
+        assert!(pk.verify(msg, &sig));
+
+        let mut invalid_sig = sig.clone();
+        invalid_sig[3..6].copy_from_slice(&[10, 23, 42]);
+        assert!(!pk.verify(msg, &invalid_sig));
+
+        let invalid_msg = "h3ll0 w0rld".as_bytes();
+        assert!(!pk.verify(invalid_msg, &sig));
+    }
+
+    #[test]
+    fn secret_key() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+
+        let key = Keypair::generate();
+        tracing::trace!("keypair: {:?}", key);
+        tracing::trace!("secret: {:?}", key.secret());
+        tracing::trace!("public: {:?}", key.public());
+
+        let new_key = Keypair::from(key.secret());
+        assert_eq!(new_key.secret().as_ref(), key.secret().as_ref());
+        assert_eq!(new_key.public(), key.public());
+
+        let new_secret = SecretKey::from(new_key.clone());
+        assert_eq!(new_secret.as_ref(), new_key.secret().as_ref());
+
+        let cloned_secret = new_secret.clone();
+        assert_eq!(cloned_secret.as_ref(), new_secret.as_ref());
+    }
+}

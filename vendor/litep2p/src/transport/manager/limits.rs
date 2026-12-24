@@ -25,7 +25,7 @@ use crate::types::ConnectionId;
 use std::collections::HashSet;
 
 /// Hard ceiling on incoming P2P connections (both negotiating and established).
-pub const MAX_INCOMING_CONNECTIONS_CAP: usize = 256;
+const MAX_INCOMING_CONNECTIONS_CAP: usize = 256;
 
 /// Configuration for the connection limits.
 #[derive(Debug, Clone, Default)]
@@ -75,19 +75,9 @@ impl ConnectionLimits {
     /// Creates a new connection limits instance, clamping incoming connections at
     /// [`MAX_INCOMING_CONNECTIONS_CAP`].
     pub fn new(mut config: ConnectionLimitsConfig) -> Self {
-        let requested = config.max_incoming_connections;
-        let max_incoming_connections =
-            requested.map_or(MAX_INCOMING_CONNECTIONS_CAP, |n| n.min(MAX_INCOMING_CONNECTIONS_CAP));
-        if let Some(requested) = requested.filter(|&n| n > MAX_INCOMING_CONNECTIONS_CAP) {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                tracing::warn!(
-                    requested,
-                    cap = MAX_INCOMING_CONNECTIONS_CAP,
-                    "clamping incoming P2P connection limit to cap",
-                );
-            });
-        }
+        let max_incoming_connections = config
+            .max_incoming_connections
+            .map_or(MAX_INCOMING_CONNECTIONS_CAP, |n| n.min(MAX_INCOMING_CONNECTIONS_CAP));
         config.max_incoming_connections = Some(max_incoming_connections);
         let max_outgoing_connections = config.max_outgoing_connections.unwrap_or(0);
 
@@ -96,18 +86,6 @@ impl ConnectionLimits {
             incoming_connections: HashSet::with_capacity(max_incoming_connections),
             outgoing_connections: HashSet::with_capacity(max_outgoing_connections),
         }
-    }
-
-    /// Total incoming connections currently counted (negotiating plus established).
-    #[cfg(test)]
-    pub fn incoming_count(&self) -> usize {
-        self.incoming_connections.len()
-    }
-
-    /// Effective incoming connection limit.
-    #[cfg(test)]
-    pub fn max_incoming(&self) -> usize {
-        self.config.max_incoming_connections.unwrap_or(MAX_INCOMING_CONNECTIONS_CAP)
     }
 
     /// Called when dialing an address.
@@ -269,8 +247,8 @@ mod tests {
         let capped = ConnectionLimits::new(
             ConnectionLimitsConfig::default().max_incoming_connections(Some(10_000)),
         );
-        assert_eq!(capped.max_incoming(), MAX_INCOMING_CONNECTIONS_CAP);
-        assert_eq!(capped.max_incoming(), 256);
+        assert_eq!(capped.config.max_incoming_connections, Some(MAX_INCOMING_CONNECTIONS_CAP));
+        assert_eq!(capped.config.max_incoming_connections, Some(256));
 
         let mut limits =
             ConnectionLimits::new(ConnectionLimitsConfig::default().max_incoming_connections(Some(2)));
@@ -284,16 +262,16 @@ mod tests {
             limits.on_incoming(pending_3),
             Err(ConnectionLimitsError::MaxIncomingConnectionsExceeded),
         );
-        assert_eq!(limits.incoming_count(), 2);
+        assert_eq!(limits.incoming_connections.len(), 2);
 
         // Promotion from pending to established keeps count at 2.
         assert!(limits.can_accept_connection(pending_1, true).is_ok());
         limits.accept_established_connection(pending_1, true);
-        assert_eq!(limits.incoming_count(), 2);
+        assert_eq!(limits.incoming_connections.len(), 2);
 
         // Failed negotiation releases its slot immediately.
         limits.on_connection_closed(pending_2);
-        assert_eq!(limits.incoming_count(), 1);
+        assert_eq!(limits.incoming_connections.len(), 1);
         assert!(limits.on_incoming(pending_3).is_ok());
     }
 }

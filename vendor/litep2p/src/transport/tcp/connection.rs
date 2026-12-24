@@ -29,7 +29,7 @@ use crate::{
     protocol::{Direction, Permit, ProtocolCommand, ProtocolSet},
     substream,
     transport::{
-        common::listener::{AddressType, CleanCloseTcp, DnsType, CLEAN_SHUTDOWN_TIMEOUT},
+        common::listener::{graceful_shutdown, AddressType, CleanCloseTcp, DnsType},
         tcp::substream::Substream,
         Endpoint,
     },
@@ -642,10 +642,7 @@ impl TcpConnection {
     /// Handles protocol command.
     ///
     /// Returns `Some(clean_close)` if the connection handler should exit.
-    async fn handle_protocol_command(
-        &mut self,
-        command: Option<ProtocolCommand>,
-    ) -> crate::Result<Option<bool>> {
+    async fn handle_protocol_command(&mut self, command: Option<ProtocolCommand>) -> Option<bool> {
         match command {
             Some(ProtocolCommand::OpenSubstream {
                 protocol,
@@ -692,7 +689,7 @@ impl TcpConnection {
                     }
                 }));
 
-                Ok(None)
+                None
             }
             Some(ProtocolCommand::ForceClose) => {
                 tracing::debug!(
@@ -702,11 +699,11 @@ impl TcpConnection {
                     "force closing connection",
                 );
 
-                Ok(Some(false))
+                Some(false)
             }
             None => {
                 tracing::debug!(target: LOG_TARGET, "protocols have disconnected, closing connection");
-                Ok(Some(true))
+                Some(true)
             }
         }
     }
@@ -722,26 +719,13 @@ impl TcpConnection {
                 substream = self.pending_substreams.select_next_some(), if !self.pending_substreams.is_empty() => {
                    self.handle_negotiated_substream(substream).await;
                 }
-                protocol = self.protocol_set.next() => match self.handle_protocol_command(protocol).await {
-                    Ok(Some(clean_close)) => return (Ok(()), clean_close),
-                    Ok(None) => {}
-                    Err(error) => return (Err(error), false),
+                protocol = self.protocol_set.next() => {
+                    if let Some(clean_close) = self.handle_protocol_command(protocol).await {
+                        return (Ok(()), clean_close);
+                    }
                 }
             }
         }
-    }
-
-    async fn graceful_shutdown(&mut self) {
-        let mut control = self.control.clone();
-        let _ = tokio::time::timeout(CLEAN_SHUTDOWN_TIMEOUT, async {
-            let close = control.close();
-            let drive = async {
-                while let Some(Ok(_)) = self.connection.next().await {}
-            };
-            futures::pin_mut!(close, drive);
-            let _ = futures::future::select(close, drive).await;
-        })
-        .await;
     }
 
     /// Start connection event loop.
@@ -761,7 +745,7 @@ impl TcpConnection {
         let (result, clean_close) = self.run().await;
 
         if clean_close {
-            self.graceful_shutdown().await;
+            graceful_shutdown(&self.control, &mut self.connection).await;
         }
 
         let report = self
@@ -1412,34 +1396,17 @@ mod tests {
 
     #[tokio::test]
     async fn inbound_slot_released_when_try_get_permit_fails_on_substream() {
-        use crate::{
-            codec::ProtocolCodec,
-            protocol::{InnerTransportEvent, ProtocolSet},
-            transport::manager::{ProtocolContext, TransportManagerEvent},
-            types::protocol::ProtocolName,
-        };
-        use std::collections::HashMap;
-        use tokio::sync::mpsc::channel;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-
-        let dialer_keypair = Keypair::generate();
-        let listener_keypair = Keypair::generate();
         let connection_id = ConnectionId::from(7usize);
 
-        let (dial_res, accept_res) = tokio::join!(
-            TcpStream::connect(address),
-            listener.accept(),
-        );
-        let dial_stream = dial_res.unwrap();
+        let (dial_res, accept_res) = tokio::join!(TcpStream::connect(address), listener.accept());
         let (accept_stream, peer_addr) = accept_res.unwrap();
-
         let (dialer_conn, listener_conn) = tokio::join!(
             TcpConnection::open_connection(
                 ConnectionId::from(1usize),
-                dialer_keypair,
-                dial_stream,
+                Keypair::generate(),
+                dial_res.unwrap(),
                 AddressType::Socket(address),
                 None,
                 Default::default(),
@@ -1451,7 +1418,7 @@ mod tests {
             TcpConnection::accept_connection(
                 accept_stream,
                 connection_id,
-                listener_keypair,
+                Keypair::generate(),
                 peer_addr,
                 Default::default(),
                 5,
@@ -1463,72 +1430,20 @@ mod tests {
         let dialer_conn = dialer_conn.unwrap();
         let listener_conn = listener_conn.unwrap();
 
-        let (mgr_tx, mut mgr_rx) = channel(16);
-        let (proto_tx, mut proto_rx) = channel(16);
-        let mut protocols = HashMap::new();
-        protocols.insert(
-            ProtocolName::from("/test/1"),
-            ProtocolContext {
-                tx: proto_tx,
-                codec: ProtocolCodec::Unspecified,
-                fallback_names: Vec::new(),
-            },
-        );
-        let protocol_set = ProtocolSet::new(
+        crate::transport::common::listener::assert_slot_released_on_substream_without_permit(
             connection_id,
-            mgr_tx,
-            Arc::new(AtomicUsize::new(0)),
-            protocols,
-        );
-        let tcp_conn = TcpConnection::new(
-            listener_conn,
-            protocol_set,
-            BandwidthSink::new(),
-            Arc::new(AtomicUsize::new(0)),
-        );
-
-        let task = tokio::spawn(async move { tcp_conn.start().await });
-
-        // Receive `ConnectionEstablished` and immediately drop its handle so `try_get_permit()`
-        // returns `None` when the dialer opens a new substream.
-        match proto_rx.recv().await {
-            Some(InnerTransportEvent::ConnectionEstablished { sender, .. }) => {
-                drop(sender);
-            }
-            other => panic!("expected ConnectionEstablished, got {other:?}"),
-        }
-
-        // Open an inbound substream from the dialer while keeping the dialer connection driven.
-        let mut dialer_control = dialer_conn.control;
-        let mut dialer_stream = dialer_conn.connection;
-        let dialer_drive = tokio::spawn(async move {
-            let open = async move {
-                let _ = dialer_control.open_stream().await;
-            };
-            let poll = async move {
-                while dialer_stream.next().await.is_some() {}
-            };
-            tokio::join!(open, poll);
-        });
-
-        let _ = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("connection task must exit")
-            .unwrap();
-        dialer_drive.abort();
-
-        // `TransportManager` MUST receive exactly one `ConnectionClosed` event to release the slot.
-        let event = tokio::time::timeout(Duration::from_secs(2), mgr_rx.recv())
-            .await
-            .expect("ConnectionClosed must be reported")
-            .expect("mgr channel open");
-        assert!(matches!(
-            event,
-            TransportManagerEvent::ConnectionClosed { connection, .. } if connection == connection_id
-        ));
-        assert!(
-            mgr_rx.try_recv().is_err(),
-            "ConnectionClosed must be reported at most once"
-        );
+            dialer_conn.control,
+            dialer_conn.connection,
+            |protocol_set| {
+                TcpConnection::new(
+                    listener_conn,
+                    protocol_set,
+                    BandwidthSink::new(),
+                    Arc::new(AtomicUsize::new(0)),
+                )
+                .start()
+            },
+        )
+        .await;
     }
 }

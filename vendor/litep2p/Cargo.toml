@@ -184,7 +184,7 @@ features = ["env-filter"]
 version = "0.13"
 
 [lints.rust]
-dead_code = "allow"
+warnings = "allow"
 
 [profile.release]
 debug = 2
