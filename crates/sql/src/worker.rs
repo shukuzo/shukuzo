@@ -109,18 +109,14 @@ impl fmt::Debug for Loaded {
 /// Drops the temporary declaration client before returning so the frozen zygote holds no open
 /// connections and no head facts.
 pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
-    let loaded = load_with(socket, Worker::try_new)?;
+    let loaded = load_with(socket, Worker::try_new()?)?;
     warmup(&loaded.state)?;
     Ok(loaded)
 }
 
-fn load_with<F: FnOnce() -> Result<Worker, sc_executor_common::error::WasmError>>(
-    socket: UnixStream,
-    build_worker: F,
-) -> Result<Loaded, WorkerError> {
+fn load_with(socket: UnixStream, executor: Worker) -> Result<Loaded, WorkerError> {
     session::control::install_tracer();
     let DeclarationInit { ss58_format, client } = Client::connect_declaration(socket)?;
-    let executor = build_worker()?;
     let control = Arc::new(StatementControl::default());
     let versions = Arc::new(VersionPlanner::default());
     let mut state = session::template(ss58_format, &control, &versions)?;
@@ -143,17 +139,13 @@ fn load_with<F: FnOnce() -> Result<Worker, sc_executor_common::error::WasmError>
 }
 
 fn warmup(state: &SessionState) -> Result<(), WorkerError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .event_interval(1)
-        .build()
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let rt = runtime().map_err(|error| DataFusionError::External(Box::new(error)))?;
     rt.block_on(async {
         let logical = state.create_logical_plan("SELECT 1 AS n").await?;
         let physical = state.create_physical_plan(&logical).await?;
         let stream = datafusion::physical_plan::execute_stream(physical, state.task_ctx())?;
         let schema = stream.schema();
         let mut encoded = FlightDataEncoderBuilder::new()
-            .with_options(IpcWriteOptions::default())
             .with_schema(schema)
             .with_dictionary_handling(DictionaryHandling::Resend)
             .build(stream.map_err(|error| FlightError::from(sql_error(&error))));
@@ -231,11 +223,8 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
     Ok(statement_ok && state_clean)
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, Status> {
-    tokio::runtime::Builder::new_current_thread()
-        .event_interval(1)
-        .build()
-        .map_err(|error| Status::internal(format!("{error}")))
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread().event_interval(1).build()
 }
 
 fn select_declared(loaded: &Loaded, client: &Arc<Client>) -> Result<Arc<Declared>, Status> {
@@ -323,7 +312,6 @@ fn send_batches<
     batches: Batches,
 ) -> Result<(), Status> {
     let mut encoded = FlightDataEncoderBuilder::new()
-        .with_options(IpcWriteOptions::default())
         .with_schema(schema)
         .with_dictionary_handling(DictionaryHandling::Resend)
         .build(batches);
@@ -373,7 +361,7 @@ fn run_execute(
 
 fn run_task(loaded: &Loaded, client: &Arc<Client>, task: Task) -> Result<Terminal, Status> {
     let declared = select_declared(loaded, client)?;
-    let rt = runtime()?;
+    let rt = runtime().map_err(|error| Status::internal(format!("{error}")))?;
     match task {
         Task::Prepare { sql } => run_prepare(loaded, declared, client, &rt, &sql),
         Task::Describe { query } => run_describe(loaded, declared, client, &rt, query),
@@ -824,6 +812,6 @@ pub(crate) mod tests {
     use crate::worker::{Loaded, WorkerError, load_with};
 
     pub(crate) fn load_in_process(socket: UnixStream) -> Result<Loaded, WorkerError> {
-        load_with(socket, Worker::in_process)
+        load_with(socket, Worker::in_process()?)
     }
 }
