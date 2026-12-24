@@ -418,6 +418,7 @@ impl SyncingStrategy<Block> for Strategy {
         self.sdk.on_generic_response(peer_id, key, protocol_name, response);
         if failed
             && !self.warping
+            && !self.budgeted.contains(peer_id)
             && let Some(&(hash, number)) = self.peers.get(peer_id)
         {
             // A conversion error returns before SDK chain sync clears its download. A reserved

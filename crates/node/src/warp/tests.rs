@@ -3365,3 +3365,57 @@ async fn warp_follow_wakes_on_peer_connected_without_waiting_for_poll_interval()
     assert!(woken.has_changed().unwrap());
     drop(woken.borrow_and_update());
 }
+
+#[tokio::test]
+async fn failed_block_response_does_not_readd_budgeted_peer() {
+    let (_directory, store, _) = crate::execution::state::tests::starting();
+    let client = Warped::new();
+    client.imported.store(true, Ordering::Relaxed);
+    let responses = BlockResponses::new(&client);
+    let counts = shukuzo_store::execution::Requests::open(
+        Arc::clone(&store),
+        crate::service::STATE_REQUEST_CACHE_BYTES,
+    )
+    .unwrap();
+    let downloader =
+        crate::request::Downloader::new(responses.clone(), Arc::clone(&store), Arc::new(counts));
+    let next = header(client.target.number + 1, client.target.hash());
+    let peer = PeerId::random();
+    let chain = ChainSync::new(
+        ChainSyncMode::Full,
+        Arc::clone(&client),
+        1,
+        128,
+        "/state/2".into(),
+        downloader.clone(),
+        None,
+        core::iter::empty(),
+    )
+    .unwrap();
+    let mut strategy =
+        Strategy::new(Box::new(chain), Arc::clone(&store), downloader.clone(), Mode::Full);
+    let handle = NetworkServiceProvider::new().handle();
+    strategy.add_peer(peer, next.hash(), next.number);
+    *responses.response.lock() = block_response(core::slice::from_ref(&client.target));
+    let ancestry = one_block_request(strategy.actions(&handle).unwrap());
+    answer_block_request(&mut strategy, ancestry).await;
+    let SyncingAction::StartRequest { peer_id, key, request, remove_obsolete: _ } =
+        one_block_request(strategy.actions(&handle).unwrap())
+    else {
+        panic!("expected the body request");
+    };
+    assert_eq!(peer_id, peer);
+    *responses.response.lock() = block_response(&[next.clone(), client.target.clone()]);
+    let (rejected, protocol) = request.await.unwrap().unwrap();
+    let spent = responses.requested.lock().last().unwrap().1.clone();
+    while downloader.download_blocks(peer, spent.clone()).await.is_ok() {}
+    let _ = strategy.actions(&handle).unwrap();
+    assert_eq!(strategy.num_peers(), 0);
+
+    strategy.on_generic_response(&peer, key, protocol, rejected);
+    assert_eq!(strategy.num_peers(), 0);
+    assert!(!strategy.actions(&handle).unwrap().iter().any(|action| matches!(
+        action,
+        SyncingAction::StartRequest { peer_id: _, key: _, request: _, remove_obsolete: _ }
+    )));
+}
