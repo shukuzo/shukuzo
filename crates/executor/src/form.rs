@@ -274,15 +274,6 @@ impl Queue {
         self.ready.wait_while(&mut jobs, |jobs| jobs.as_ref().is_some_and(VecDeque::is_empty));
         jobs.as_mut()?.pop_front()
     }
-
-    fn stop(&self) {
-        let jobs = self.jobs.lock().take();
-        let _ = self.ready.notify_one();
-        let stopped = Arc::new(WasmError::Other(String::from("runtime compiler stopped")));
-        for job in jobs.into_iter().flatten() {
-            job.form.finish(Outcome::Failed(Arc::clone(&stopped)));
-        }
-    }
 }
 
 /// The first form of either heap announces the code. A fixed form needs no worker handle.
@@ -350,7 +341,6 @@ impl Forms {
 struct Compiler {
     directory: Arc<Directory>,
     queue: Arc<Queue>,
-    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Compiler {
@@ -367,25 +357,23 @@ impl Compiler {
         let engine = shared.worker.clone();
         #[expect(
             clippy::disallowed_methods,
-            reason = "the executor owns and joins its compiler across calls"
+            reason = "no stop waits for a compile: its form is installed whole or not at all"
         )]
-        let thread = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name(String::from("runtime-forms"))
             .spawn(move || compile(&jobs, &engine, pages, background))
             .map_err(access)?;
-        Ok(Self { directory, queue, thread: Some(thread) })
+        Ok(Self { directory, queue })
     }
 }
 
 impl Drop for Compiler {
     fn drop(&mut self) {
-        self.queue.stop();
-        // A read can release the last store and its executor on the compiler thread.
-        if let Some(thread) = self.thread.take()
-            && thread.thread().id() != thread::current().id()
-            && thread.join().is_err()
-        {
-            tracing::error!(target: "shukuzo::executor", "Runtime compiler panicked");
+        let jobs = self.queue.jobs.lock().take();
+        let _ = self.queue.ready.notify_one();
+        let stopped = Arc::new(WasmError::Other(String::from("runtime compiler stopped")));
+        for job in jobs.into_iter().flatten() {
+            job.form.finish(Outcome::Failed(Arc::clone(&stopped)));
         }
     }
 }

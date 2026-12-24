@@ -1105,7 +1105,7 @@ fn worker_memory_ceiling_fits_the_reservation() {
 }
 
 #[test]
-fn stopping_only_finishes_the_running_compile() {
+fn stopping_leaves_the_running_compile() {
     let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();
     let (started, running) = mpsc::sync_channel(1);
     let (release, wait) = mpsc::sync_channel(1);
@@ -1121,16 +1121,12 @@ fn stopping_only_finishes_the_running_compile() {
     drop(client);
     assert!(first.wait(Some(&peer)).is_err());
     let queued = executor.worker_form(&[2; 32], || panic!("loaded queued code")).unwrap();
-    std::thread::scope(|scope| {
-        let stop = std::thread::Builder::new().spawn_scoped(scope, move || drop(executor)).unwrap();
-        let Err(error) = queued.wait(None) else { panic!("compiled queued code") };
-        assert!(
-            matches!(&*error, sc_executor::error::WasmError::Other(message) if message == "runtime compiler stopped")
-        );
-        assert!(!stop.is_finished());
-        release.send(()).unwrap();
-        stop.join().unwrap();
-    });
+    drop(executor);
+    let Err(error) = queued.wait(None) else { panic!("compiled queued code") };
+    assert!(
+        matches!(&*error, sc_executor::error::WasmError::Other(message) if message == "runtime compiler stopped")
+    );
+    release.send(()).unwrap();
     drop(first.wait(None).unwrap());
 }
 
