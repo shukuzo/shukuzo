@@ -1162,8 +1162,9 @@ fn bind_errors_name_the_listener() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port().to_string();
     // reason: the IPv6 loopback held alone, at a port free on IPv4, refuses a listener whose IPv4
-    // address binds.
-    let held6 = core::iter::repeat_with(|| std::net::TcpListener::bind("[::1]:0").unwrap())
+    // address binds. Below the ephemeral range no other test is handed that port meanwhile.
+    let held6 = (20_000_u16..32_768)
+        .filter_map(|port| std::net::TcpListener::bind(("::1", port)).ok())
         .find(|held6| {
             std::net::TcpListener::bind(("127.0.0.1", held6.local_addr().unwrap().port())).is_ok()
         })
