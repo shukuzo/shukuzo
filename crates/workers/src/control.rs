@@ -17,12 +17,16 @@ const fn send_flags() -> SendFlags {
     }
 }
 
-fn send_bytes<F: AsFd>(pipe: &F, payload: &[u8], rights: &[BorrowedFd<'_>]) -> io::Result<()> {
+pub(crate) fn send_bytes<const N: usize, F: AsFd>(
+    pipe: &F,
+    payload: &[u8],
+    rights: &[BorrowedFd<'_>],
+) -> io::Result<()> {
     #[expect(
         clippy::disallowed_types,
         reason = "rustix takes ancillary storage as MaybeUninit bytes"
     )]
-    let mut space = [mem::MaybeUninit::uninit(); SPACE];
+    let mut space = [mem::MaybeUninit::uninit(); N];
     let mut control = SendAncillaryBuffer::new(&mut space);
     assert!(control.push(SendAncillaryMessage::ScmRights(rights)), "space for worker descriptors");
     let sent = net::sendmsg(pipe, &[IoSlice::new(payload)], &mut control, send_flags())?;
@@ -33,11 +37,11 @@ fn send_bytes<F: AsFd>(pipe: &F, payload: &[u8], rights: &[BorrowedFd<'_>]) -> i
 }
 
 pub(crate) fn send<F: AsFd>(pipe: &F, value: u32, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
-    send_bytes(pipe, &value.to_le_bytes(), rights)
+    send_bytes::<SPACE, _>(pipe, &value.to_le_bytes(), rights)
 }
 
 pub(crate) fn send_fd<F: AsFd>(pipe: &F, byte: u8, fd: BorrowedFd<'_>) -> io::Result<()> {
-    send_bytes(pipe, &[byte], &[fd])
+    send_bytes::<SPACE, _>(pipe, &[byte], &[fd])
 }
 
 #[cfg(target_os = "linux")]

@@ -16,7 +16,7 @@ use std::io::Write;
 #[cfg(not(target_os = "linux"))]
 use std::io::Write as _;
 #[cfg(target_os = "linux")]
-use std::io::{Error, ErrorKind, IoSlice, IoSliceMut, Read as _};
+use std::io::{Error, ErrorKind, IoSliceMut, Read as _};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
@@ -27,10 +27,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
-use rustix::net::{
-    self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
-};
+use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
 #[cfg(target_os = "linux")]
 use rustix::process::{self, Pid, Resource};
 #[cfg(target_os = "linux")]
@@ -43,6 +40,8 @@ use tokio::process::{Child, Command};
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 
+#[cfg(target_os = "linux")]
+use crate::control;
 #[cfg(target_os = "linux")]
 use crate::pool::{self, ServingPool, ServingReservation};
 #[cfg(target_os = "linux")]
@@ -202,21 +201,8 @@ impl GroupCounts {
 
 #[cfg(target_os = "linux")]
 fn send_fd_chunk(pipe: &tokio::net::UnixStream, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "rustix takes ancillary storage as MaybeUninit bytes"
-    )]
-    let mut space = [mem::MaybeUninit::uninit(); CMSG_SPACE];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    if !control.push(SendAncillaryMessage::ScmRights(rights)) {
-        return Err(Error::from(ErrorKind::InvalidInput));
-    }
     let marker = [u8::try_from(rights.len()).map_err(Error::other)?];
-    let sent = net::sendmsg(pipe, &[IoSlice::new(&marker)], &mut control, SendFlags::empty())?;
-    if sent != marker.len() {
-        return Err(Error::from(ErrorKind::WriteZero));
-    }
-    Ok(())
+    control::send_bytes::<CMSG_SPACE, _>(pipe, &marker, rights)
 }
 
 #[cfg(target_os = "linux")]
@@ -1000,5 +986,15 @@ mod tests {
             crate::serve::decode_header(&header).unwrap().counts.flight_lane,
             counts.flight_lane
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn send_fd_chunk_returns_broken_pipe_on_closed_peer() {
+        use std::os::fd::AsFd as _;
+        let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
+        drop(receiver);
+        let error = crate::serve::send_fd_chunk(&sender, &[sender.as_fd()]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }
