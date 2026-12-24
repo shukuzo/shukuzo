@@ -1823,13 +1823,16 @@ impl<'file> Pages<'file> {
     }
 
     /// The blocks the array at `place` holds versions at, a bitmap over its segment, from its
-    /// array page alone.
+    /// array page alone, or for a full array from its place.
     pub(crate) fn array_blocks(
         &mut self,
         decoding: &mut Decoding,
         place: Place,
     ) -> Result<u32, StoreError> {
-        self.checked(|pages| pages.direct(decoding, place)).map(|(_, _, layout)| layout.bitmap)
+        self.checked(|pages| match pages.arrays.as_ref() {
+            Some(arrays) if place.full => arrays.page(place).map(|_| u32::MAX),
+            _ => pages.direct(decoding, place).map(|(_, _, layout)| layout.bitmap),
+        })
     }
 
     /// The row of `key` holding the version [`Pages::select`] chose, its native payload written

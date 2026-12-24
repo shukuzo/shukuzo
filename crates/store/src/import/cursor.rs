@@ -141,7 +141,7 @@ pub(crate) enum Source<'published> {
 
 /// What one source did.
 enum Turn {
-    /// It has no more rows.
+    /// It has no more rows, or was counted whole.
     Again,
     /// It answered the visit.
     Visited,
@@ -154,7 +154,8 @@ pub(crate) type Receive<'call> =
     dyn for<'row> FnMut(&mut Versions<'row>, usize) -> Result<(), StoreError> + 'call;
 
 enum Consumer<'call> {
-    Count(&'call mut usize),
+    /// The versions counted so far, once a source was counted.
+    Count(&'call mut Option<usize>),
     Versions(&'call mut Receive<'call>),
 }
 
@@ -162,15 +163,26 @@ impl Consumer<'_> {
     fn receive(&mut self, versions: &mut Versions<'_>, retained: usize) -> Result<(), StoreError> {
         match self {
             Self::Count(count) => {
+                let mut added = 0;
                 for version in versions {
                     let _ = version?;
-                    **count += 1;
+                    added += 1;
                 }
-                Ok(())
+                add_count(count, added).map(drop)
             }
             Self::Versions(visit) => visit(versions, retained),
         }
     }
+}
+
+/// Adds `added` versions to `count` and returns their sum.
+fn add_count(count: &mut Option<usize>, added: usize) -> Result<usize, StoreError> {
+    let total = match *count {
+        Some(count) => count.checked_add(added).ok_or(StoreError::CountOverflow)?,
+        None => added,
+    };
+    *count = Some(total);
+    Ok(total)
 }
 
 struct Visit<'call> {
@@ -323,8 +335,9 @@ impl Rows {
         self.copied(workspace, output, active, NonZeroUsize::MIN)
     }
 
-    /// Counts one selection of captured storage from its runs' headers, without reading or owning
-    /// its rows; clipped regions and deletions count by their selected versions.
+    /// Counts the next files of captured storage until their pages held `rows` versions, or the
+    /// next open versions, without reading or owning a value: a whole region from its descriptor,
+    /// a clipped one from its runs' headers. Deletions count. None past the last row.
     pub fn count_storage(
         &mut self,
         workspace: &mut Charge,
@@ -335,10 +348,10 @@ impl Rows {
         if !matches!(self.entry(), Entry::Main(_) | Entry::Child(_)) {
             return Err(StoreError::InvalidCursor);
         }
-        let mut count = 0;
+        let mut count = None;
         let visit = Visit { rows, consumer: Consumer::Count(&mut count) };
-        let visited = self.step(workspace, output, active, visit)?;
-        Ok(if visited { Some(count) } else { None })
+        let _ = self.step(workspace, output, active, visit)?;
+        Ok(count)
     }
 
     /// Consumes the cursor and returns its stateless logical position without cloning the key.
@@ -646,6 +659,22 @@ impl Rows {
         self.reserve_reads(call, &file)?;
         let pin = record.held(&self.chain, kind);
         let (region, opening) = pin.region()?;
+        if let Consumer::Count(count) = &mut call.visit.consumer
+            && self.prefix.is_none()
+            && self.exact_key().is_none()
+            && self.after.is_none()
+        {
+            let descriptor = region.region().descriptor()?;
+            if *blocks.start() <= descriptor.domain.first && *blocks.end() >= descriptor.domain.last
+            {
+                let _ = add_count(count, crate::file::raw::host_len(descriptor.counts.rows)?)?;
+                self.record_reads(
+                    &file,
+                    &[opening.requested_bytes, opening.unit_decodes, 0, opening.cache_hits],
+                );
+                return Ok(self.pass(call, &blocks));
+            }
+        }
         let region_bytes = pin.region_bytes(&region)?;
         let prefix_bytes = self.prefix.as_ref().map(Vec::len).unwrap_or(0);
         let workspace = region_bytes.checked_add(prefix_bytes).ok_or(StoreError::SizeOverflow)?;
@@ -731,9 +760,9 @@ impl Rows {
                 call.chronological_read = true;
                 let checked = cursor.rows.count_storage(self.exact_key(), active);
                 self.record_file_reads(cursor);
-                **count = checked?;
-                self.advance_past(call, &cursor.position.blocks);
-                Ok(Turn::Visited)
+                let answered = add_count(count, checked?)? >= call.visit.rows.get();
+                let passed = self.pass(call, &cursor.position.blocks);
+                Ok(if answered { Turn::Visited } else { passed })
             }
             Consumer::Versions(receive) => {
                 let next = cursor.rows.next_bytes(&|| active.is_some_and(|active| !active()));
@@ -1100,6 +1129,7 @@ mod tests {
     use std::sync::Arc;
 
     use shukuzo_core::merkle::{Entry, StorageBytes};
+    use shukuzo_test_utils::random::SplitMix64;
 
     use crate::file::{Kind, Storage};
     use crate::import::cursor::{Direction, Rows, Source};
@@ -1833,7 +1863,7 @@ mod tests {
         let active = || {
             let mut called = calls.lock();
             *called += 1;
-            *called < 10
+            *called < 2
         };
         let cancelled = counter.count_storage(workspace, &|_| Ok(()), Some(&active), bound);
         assert!(matches!(cancelled, Err(crate::StoreError::QueryClosed)));
@@ -1924,6 +1954,131 @@ mod tests {
                 want.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
             }
             assert_eq!(found, want);
+        }
+    }
+
+    /// Random versions of plain, mapped, short and child keys over closed files and open blocks,
+    /// and the block, key and whether it lies in the child of each write that changes a value.
+    fn versioned(
+        random: &mut SplitMix64,
+    ) -> (crate::store::drain::tests::History, Vec<(u32, Vec<u8>, bool)>) {
+        let (mut written, mut held) = (Vec::new(), std::collections::BTreeMap::new());
+        let mut history = crate::store::drain::tests::History::new(64, Vec::new());
+        let child = sp_core::storage::ChildInfo::new_default(b"child");
+        let map = [83_u8; 32];
+        let main = [
+            map.to_vec(),
+            [&map[..], b"a"].concat(),
+            [&map[..], b"ab"].concat(),
+            [&map[..], b"b"].concat(),
+            b"short".to_vec(),
+        ];
+        let below = [b"x".to_vec(), b"xy".to_vec()];
+        let kinds: Vec<_> = (0..main.len() + below.len())
+            .map(|_| (*random.pick(&[100, 75, 50, 5]), *random.pick(&[0, 9, 40, 700, 3_000])))
+            .collect();
+        for block in 0..150_u32 {
+            let writes =
+                main.iter().chain(&below).zip(&kinds).filter_map(|(key, (often, size))| {
+                    let value = vec![u8::try_from(random.below(251)).unwrap(); *size];
+                    let value = if random.chance(10) { None } else { Some(value) };
+                    random.chance(*often).then(|| (key.clone(), value))
+                });
+            let (under, top): (Vec<_>, Vec<_>) = writes.partition(|(key, _)| below.contains(key));
+            for (writes, child) in [(&top, false), (&under, true)] {
+                for (key, value) in writes {
+                    if held.insert(key.clone(), value.clone()).unwrap_or(None) != *value {
+                        written.push((64 + block, key.clone(), child));
+                    }
+                }
+            }
+            let _ = history.commit(top, vec![(child.clone(), under)]);
+            if block < 140 {
+                history.store.close_all().unwrap();
+            }
+        }
+        written.sort();
+        (history, written)
+    }
+
+    #[test]
+    fn counts_equal_the_delivered_rows() {
+        for seed in 0..2 {
+            let mut random = SplitMix64(seed);
+            let (history, written) = versioned(&mut random);
+            let store = &history.store;
+            let entries = [
+                (Entry::Main(Entry::of(&[83; 32]).into_owned()), [&[83; 32][..], b"a"].concat()),
+                (Entry::Main(Entry::of(b"short").into_owned()), b"short".to_vec()),
+                (Entry::Child(Box::from(&b"child"[..])), b"xy".to_vec()),
+            ];
+            for _ in 0..60 {
+                let (entry, prefix) = random.pick(&entries);
+                let edge = |random: &mut SplitMix64| {
+                    if random.chance(30) {
+                        *random.pick(&[64, 127, 128, 191, 192, 213])
+                    } else {
+                        64 + u32::try_from(random.below(150)).unwrap()
+                    }
+                };
+                let (one, other) = (edge(&mut random), edge(&mut random));
+                let blocks = one.min(other)..=one.max(other);
+                let direction = *random.pick(&[Direction::Forward, Direction::Reverse]);
+                let restricted = random.chance(25);
+                let limit = core::num::NonZeroUsize::new(1 + random.below(90)).unwrap();
+                let opened = || {
+                    let mut rows = Rows::try_new(
+                        store.core().published.load_full(),
+                        &store.chain().genesis_hash(),
+                        Storage::Changes(entry.clone()),
+                        blocks.clone(),
+                        crate::store::Hold::Captured(*blocks.start()),
+                    )
+                    .unwrap();
+                    rows.select_reverse(direction).unwrap();
+                    if restricted {
+                        rows.restrict_prefix(prefix.clone()).unwrap();
+                    }
+                    rows
+                };
+                let mut workspace = shukuzo_core::memory::Charge::default();
+                let (mut rows, mut delivered) = (opened(), Vec::new());
+                while let Some(page) =
+                    rows.copied(&mut workspace, &|_| Ok(()), None, limit).unwrap()
+                {
+                    delivered.extend(page.iter().map(|row| (row.block, row.key().to_vec())));
+                }
+                if direction == Direction::Reverse {
+                    delivered.reverse();
+                }
+                let base = match entry {
+                    Entry::Main(key) if !restricted => key.bytes(),
+                    _ if restricted => prefix,
+                    _ => &[],
+                };
+                let child = matches!(entry, Entry::Child(_));
+                let expected: Vec<_> = written
+                    .iter()
+                    .filter(|(block, key, under)| {
+                        *under == child
+                            && blocks.contains(block)
+                            && if base == b"short" { key == base } else { key.starts_with(base) }
+                    })
+                    .map(|(block, key, _)| (*block, key.clone()))
+                    .collect();
+                assert_eq!(delivered, expected, "seed {seed} {entry:?} {blocks:?} {direction:?}");
+                let (mut counter, mut counted) = (opened(), 0);
+                while let Some(count) =
+                    counter.count_storage(&mut workspace, &|_| Ok(()), None, limit).unwrap()
+                {
+                    counted += count;
+                }
+                assert_eq!(
+                    counted,
+                    delivered.len(),
+                    "seed {seed} {entry:?} {blocks:?} {direction:?} {restricted}"
+                );
+            }
         }
     }
 

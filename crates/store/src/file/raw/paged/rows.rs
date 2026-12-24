@@ -204,10 +204,8 @@ impl Counting<'_> {
         self.exact.is_some_and(|exact| exact != key)
     }
 
-    /// Counts one selected version, refusing once the count's caller is no longer active.
-    fn version(&mut self) -> Result<(), StoreError> {
-        crate::import::require_active(self.active)?;
-        *self.count = self.count.checked_add(1).ok_or(StoreError::CountOverflow)?;
+    fn add(&mut self, versions: usize) -> Result<(), StoreError> {
+        *self.count = self.count.checked_add(versions).ok_or(StoreError::CountOverflow)?;
         Ok(())
     }
 }
@@ -362,38 +360,11 @@ impl fmt::Debug for BlockRows<'_> {
     }
 }
 
-/// The block of version `version` of `loaded`, from `base`, the first block of its array's
-/// segment or of the region.
-fn block_at(loaded: &Loaded, array: Option<usize>, base: u32, version: usize) -> u32 {
-    match array {
-        Some(array) => base + loaded.resolved(array).layout.offset(raw::paged::narrow(version)),
-        None => base + loaded.header.block(loaded.held.bytes(), version),
-    }
-}
-
-/// The first version of `loaded` whose block `before` does not hold for.
-fn first_version<F: Fn(u32) -> bool>(
-    loaded: &Loaded,
-    array: Option<usize>,
-    base: u32,
-    versions: usize,
-    before: F,
-) -> usize {
-    raw::paged::partition(versions, |version| before(block_at(loaded, array, base, version)))
-}
-
 fn before(key: &[u8], bound: &Bound<&[u8]>) -> bool {
     match *bound {
         Bound::Unbounded => false,
         Bound::Included(from) => key < from,
         Bound::Excluded(from) => key <= from,
-    }
-}
-
-fn version_of(array: Option<usize>, version: usize) -> Version {
-    match array {
-        Some(array) => Version::Array { array, index: raw::paged::narrow(version) },
-        None => Version::Inline(version),
     }
 }
 
@@ -1172,60 +1143,69 @@ impl<'file> BlockRows<'file> {
 
     /// Keeps the versions of one run within the pass: its inline versions, then its array in
     /// each segment the pass's blocks meet. An entry with an array in a segment holds no inline
-    /// version there.
+    /// version there. A count adds them from the run's header, and from the blocks of an array
+    /// that is not full.
     fn keep_run(&mut self, pass: &mut Pass<'_>, mut loaded: Loaded) -> Result<(), StoreError> {
         if pass.counted.as_ref().is_some_and(|counted| counted.excludes(loaded.key())) {
             return Ok(());
         }
         pass.head = None;
         let domain = self.pages.descriptor().domain;
+        let direction = if pass.window.reverse { Direction::Reverse } else { Direction::Forward };
         let Some((start, end)) = pass.bounds() else { return Ok(()) };
-        self.keep_versions(pass, &loaded, None, domain.first, start, end)?;
-        for array in 0..loaded.arrays.len() {
-            let from = raw::paged::segment_start(domain, loaded.array(array).place.segment);
+        let bytes = loaded.held.bytes();
+        let inline = loaded.header.from(bytes, start - domain.first)
+            ..loaded.header.from(bytes, end - domain.first + 1);
+        if let Some(counted) = &mut pass.counted {
+            counted.add(inline.len())?;
+        } else {
+            let versions = crate::import::cursor::ordered(inline, direction).map(|version| {
+                (domain.first + loaded.header.block(bytes, version), Version::Inline(version))
+            });
+            self.keep_versions(pass, &loaded, versions)?;
+        }
+        for array in crate::import::cursor::ordered(0..loaded.arrays.len(), direction) {
+            let place = loaded.array(array).place;
+            let from = raw::paged::segment_start(domain, place.segment);
             let Some((low, high)) = pass.bounds() else { break };
-            let (first, last) = (low.max(from), high.min(from + (raw::paged::SEGMENT - 1)));
+            let (first, last) =
+                (low.max(from + u32::from(place.first)), high.min(from + u32::from(place.last)));
             if first > last {
+                continue;
+            }
+            if let Some(counted) = &mut pass.counted {
+                let blocks = self.pages.array_blocks(&mut self.decoding, place)?;
+                let selected = u32::MAX.unbounded_shl(first - from)
+                    & u32::MAX.unbounded_shr(raw::paged::SEGMENT - 1 - (last - from));
+                counted.add(cast::widen_u32_to_usize((blocks & selected).count_ones()))?;
                 continue;
             }
             self.pages
                 .checked(|pages| pages.resolve_one(&mut self.decoding, &mut loaded, array))?;
-            self.keep_versions(pass, &loaded, Some(array), from, first, last)?;
+            let blocks = loaded.resolved(array).layout.bitmap;
+            let versions = crate::import::cursor::ordered(first..=last, direction)
+                .filter(|block| blocks.unbounded_shr(*block - from) & 1 != 0)
+                .map(|block| (block, blocks & !u32::MAX.unbounded_shl(block - from)))
+                .map(|(block, earlier)| {
+                    (block, Version::Array { array, index: earlier.count_ones() })
+                });
+            self.keep_versions(pass, &loaded, versions)?;
         }
         Ok(())
     }
 
-    /// Keeps the versions of `loaded`'s inline run, or of its array `array`, whose blocks count
-    /// from `base` and lie inside `low` to `high`, in delivery order, until the pass is full.
-    fn keep_versions(
+    /// Keeps `versions` of `loaded`, each with its block, in delivery order until the pass is
+    /// full.
+    fn keep_versions<I: Iterator<Item = (u32, Version)>>(
         &mut self,
         pass: &mut Pass<'_>,
         loaded: &Loaded,
-        array: Option<usize>,
-        base: u32,
-        low: u32,
-        high: u32,
+        versions: I,
     ) -> Result<(), StoreError> {
         let key = loaded.key();
-        let versions = match array {
-            Some(array) => raw::host_len(u64::from(loaded.resolved(array).layout.versions()))?,
-            None => loaded.header.count(),
-        };
-        // The first version in delivery order at or past `low` (`high` in reverse).
-        let lower = first_version(loaded, array, base, versions, |block| {
-            if pass.window.reverse { block <= high } else { block < low }
-        });
-        let mut order = if pass.window.reverse { 0..lower } else { lower..versions };
         // The side of the last delivered key on which rows of its block are still to come.
         let onward = if pass.window.reverse { Ordering::Less } else { Ordering::Greater };
-        // Bound: take one version from the delivery end until the range or pass ends.
-        loop {
-            let version = if pass.window.reverse { order.next_back() } else { order.next() };
-            let Some(version) = version else { break };
-            let block = block_at(loaded, array, base, version);
-            if block < low || block > high {
-                break;
-            }
+        for (block, version) in versions {
             if let Some((after, last)) = &pass.scan.after
                 && block == *after
                 && key.cmp(last.as_slice()) != onward
@@ -1236,11 +1216,6 @@ impl<'file> BlockRows<'file> {
             if pass.excludes(rank) {
                 break;
             }
-            if let Some(counted) = &mut pass.counted {
-                counted.version()?;
-                continue;
-            }
-            let version = version_of(array, version);
             let len = raw::host_len(raw::paged::native_len(
                 self.pages.descriptor().kind,
                 loaded.len(version),
@@ -1524,5 +1499,31 @@ mod tests {
         let batch = rows.read(scan + 2 * one).unwrap().unwrap();
         assert_eq!(batch.len(), 2);
         assert!(rows.read(usize::MAX).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_full_array_counts_without_its_pages() {
+        let value = vec![7; 3_000];
+        let source: Vec<_> = (32..64)
+            .map(|block| {
+                let value = Some(StorageBytes::inline(value.as_slice()));
+                crate::file::raw::storage(b"key", block, value, 8_192).unwrap()
+            })
+            .collect();
+        let (file, descriptor) = crate::file::raw::paged::tests::segment(
+            &source,
+            crate::file::Domain { first: 32, last: 63 },
+        );
+        assert_eq!(descriptor.counts.arrays, 1);
+        for blocks in [32..=63, 32..=32, 33..=39, 60..=63] {
+            let mut rows = crate::file::raw::paged::rows::BlockRows::new(
+                crate::file::raw::paged::tests::open(&file, &descriptor),
+                blocks.clone(),
+                None,
+                crate::generation::Direction::Forward,
+            );
+            assert_eq!(rows.count_storage(None, None).unwrap(), blocks.count());
+            assert_eq!(rows.reads().unit_decodes, 1, "the run's page alone is read");
+        }
     }
 }

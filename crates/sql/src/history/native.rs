@@ -624,7 +624,9 @@ fn file_rows(
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
     let direction = scan.reverse;
-    let prefix = typed.map(|typed| history::slot(entry, &typed.prefix));
+    let prefix = typed
+        .filter(|typed| !typed.prefix.is_empty())
+        .map(|typed| history::slot(entry, &typed.prefix));
     let cursor = view.scan(kind.clone(), blocks.clone(), direction, prefix, relation)?;
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {

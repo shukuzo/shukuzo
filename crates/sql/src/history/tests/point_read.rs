@@ -604,7 +604,7 @@ async fn changes_key_lookup_decodes_only_located_pages() {
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store).await;
     let table = "(SELECT * FROM changes.Measure.Map WHERE block BETWEEN 0 AND 2)";
-    let full_sql = format!("SELECT count(*) FROM {table}");
+    let full_sql = format!("SELECT count(value) FROM {table}");
     let full = tests::metric(&tests::measured(&session, &full_sql).await, "payloads_read");
     assert!(!full.is_empty(), "history scan must expose native counters");
     let full: usize = full.iter().sum();
