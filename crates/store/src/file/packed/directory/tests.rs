@@ -35,7 +35,8 @@ impl Directory {
         footer_crc: u32,
         budget: usize,
     ) -> Result<(Self, Vec<u8>), StoreError> {
-        let (mut directory, binding) = Self::read_declaration(file, identity, footer_crc, budget)?;
+        let (mut directory, binding) =
+            Self::read_declaration(file, identity.bytes(), footer_crc, budget)?;
         directory.visit(file, |_| Ok(()))?;
         Ok((directory, binding))
     }

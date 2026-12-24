@@ -728,7 +728,9 @@ fn keyed(
         None => {
             let (read_directory, bytes) = input
                 .file()
-                .and_then(|input| Directory::read_declaration(input, &file, *footer_crc, budget))
+                .and_then(|input| {
+                    Directory::read_declaration(input, file.bytes(), *footer_crc, budget)
+                })
                 .map_err(|error| crate::file::raw::local_error(&file, Some(&checked), error))?;
             opening = read_directory.reads;
             let declaration: Arc<[u8]> = Arc::from(bytes);

@@ -525,26 +525,18 @@ impl Directory {
         blocks_per_file: u32,
     ) -> Result<crate::file::packed::Binding, StoreError> {
         let (_, bytes) =
-            Self::read_declaration(file, identity, footer_crc, crate::file::READ_BYTES)?;
+            Self::read_declaration(file, identity.bytes(), footer_crc, crate::file::READ_BYTES)?;
         crate::file::packed::Binding::read(&bytes, chain, blocks_per_file)
     }
 
     pub(crate) fn read_declaration(
         file: &File,
-        identity: &crate::File,
+        bytes: u64,
         footer_crc: u32,
         budget: usize,
     ) -> Result<(Self, Vec<u8>), StoreError> {
-        let bytes = identity.bytes();
         if bytes < cast::widen_usize_to_u64(PACKED_FOOTER)
-            || file
-                .metadata()
-                .map_err(|source| StoreError::AccessPath {
-                    path: std::path::PathBuf::from(identity.name()),
-                    source,
-                })?
-                .len()
-                != bytes
+            || file.metadata().map_err(StoreError::Read)?.len() != bytes
         {
             return Err(StoreError::InvalidExtent);
         }

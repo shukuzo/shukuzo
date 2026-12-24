@@ -17,17 +17,15 @@ use crate::{Store, StoreError};
 /// The blocks of the first file of a chain of 32 blocks per file.
 const BLOCKS: RangeInclusive<u32> = 0..=31;
 
-/// The file [`crate::testing::region_file`] makes of `binding` and `descriptor`, and its
-/// identity.
+/// The file [`crate::testing::region_file`] makes of `binding` and `descriptor`.
 fn crafted(
     binding: &packed::Binding,
     blocks_per_file: u32,
     descriptor: Descriptor,
-) -> (std::fs::File, crate::File) {
-    let bytes = crate::testing::region_file(binding, blocks_per_file, descriptor);
+) -> std::fs::File {
     let mut file = tempfile::tempfile().unwrap();
-    file.write_all(&bytes).unwrap();
-    (file, crate::File::import(&mut bytes.as_slice()).unwrap())
+    file.write_all(&crate::testing::region_file(binding, blocks_per_file, descriptor)).unwrap();
+    file
 }
 
 /// A region whose row header passes the reader budget refuses at the open, before any of its
@@ -43,12 +41,12 @@ fn received_open_bounds_its_readers_before_reading() {
         range: Range::Changes(BLOCKS),
     };
     let open = |header| {
-        let (file, identity) = crafted(
+        let file = crafted(
             &binding,
             chain.blocks_per_file(),
             crate::testing::declared(&BLOCKS, Some(header)),
         );
-        Received::open(file, &identity, BLOCKS, chain)
+        Received::open(file, BLOCKS, chain)
     };
     let past = open(replay::REPLAY_BYTES as u64 + 1);
     assert!(matches!(past, Err(StoreError::InsufficientMemory)), "{past:?}");
@@ -65,9 +63,9 @@ fn received_open_refuses_another_binding() {
     let chain = store.chain();
     let bound = |hash, kind| packed::Binding { chain: hash, kind, range: Range::Changes(BLOCKS) };
     let open = |binding: &packed::Binding, range| {
-        let (file, identity) =
+        let file =
             crafted(binding, chain.blocks_per_file(), crate::testing::declared(&BLOCKS, None));
-        Received::open(file, &identity, range, chain)
+        Received::open(file, range, chain)
     };
     let own = bound(chain.genesis_hash(), packed::Kind::Changes);
     for (case, refused) in [
@@ -137,7 +135,6 @@ fn a_replayed_changes_file_closes_to_the_same_file() {
     let range = blocks[0].header().number..=parent.number;
     let mut received = Received::open(
         std::fs::File::open(source.core().shared.directory.join(file.name())).unwrap(),
-        &file,
         range,
         replica.chain(),
     )
@@ -190,7 +187,6 @@ fn a_replay_decodes_each_page_once() {
         let counts = pin.sized().unwrap().descriptor().counts;
         let mut received = Received::open(
             std::fs::File::open(store.core().shared.directory.join(pin.file().name())).unwrap(),
-            &pin.file(),
             range,
             store.chain(),
         )
@@ -289,8 +285,8 @@ fn received_multi_child_file_decodes_with_trained_keys_dictionary() {
         let key = RegionKey { entry, role: RegionRole::Changes, from: domain.first };
         writer = writer.push(key, domain, rows).unwrap();
     }
-    let (claim, _, _) = writer.finish().unwrap();
-    let mut received = Received::open(output, &claim.file, BLOCKS, chain).unwrap();
+    let _ = writer.finish().unwrap();
+    let mut received = Received::open(output, BLOCKS, chain).unwrap();
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     let expected: Vec<_> = (0_u8..)
         .zip(children)
@@ -332,15 +328,14 @@ fn a_received_block_past_the_bound_is_refused() {
     };
     let mut output = tempfile::tempfile().unwrap();
     let bound = binding.bytes(chain.blocks_per_file());
-    let (claim, _, _) =
-        Packed::try_new(directory.path(), &bound, domain, replay::REPLAY_BYTES, &mut output)
-            .unwrap()
-            .push(key, domain, &rows)
-            .unwrap()
-            .finish()
-            .unwrap();
+    let _ = Packed::try_new(directory.path(), &bound, domain, replay::REPLAY_BYTES, &mut output)
+        .unwrap()
+        .push(key, domain, &rows)
+        .unwrap()
+        .finish()
+        .unwrap();
     drop(rows);
-    let mut received = Received::open(output, &claim.file, BLOCKS, chain).unwrap();
+    let mut received = Received::open(output, BLOCKS, chain).unwrap();
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     let refused = received.rows(1).map(|(main, children)| (main.len(), children.len()));
     assert!(

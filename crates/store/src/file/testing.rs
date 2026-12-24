@@ -189,7 +189,7 @@ pub(crate) fn native_at(
         None => usize::MAX,
     };
     let (mut directory, declared, crc) =
-        crate::replay::declared(&input, identity, chain, blocks_per_file, allowance)?;
+        crate::replay::declared(&input, identity.bytes(), chain, blocks_per_file, allowance)?;
     let mut selected = None;
     let mut dictionary = None;
     let mut catalogued: u32 = 0;

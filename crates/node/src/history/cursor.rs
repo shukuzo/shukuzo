@@ -56,8 +56,7 @@ struct Committing {
     /// The last block committed.
     head: u32,
     /// The reader of the received file of the range the last window was in, with its range and
-    /// provider, kept while that file is its range's complete file and released at the range's
-    /// last block.
+    /// provider, kept while that file is its range's complete file.
     reader: Option<(u32, PeerId, Received)>,
     /// The blocks committed with a received file's rows.
     received: u64,
@@ -65,12 +64,10 @@ struct Committing {
     executed: u64,
 }
 
-/// How a job's window ended, with the provider of a file refused on the way and why, and the
-/// provider whose file's rows committed a range's last block.
+/// How a job's window ended, with the provider of a file refused on the way and why.
 struct Done {
     end: End,
     refused: Option<(u32, PeerId, WarpError)>,
-    replayed: Option<(u32, PeerId)>,
 }
 
 enum Opened {
@@ -139,7 +136,7 @@ pub(crate) async fn climb(
     // Bound: each pass takes one answer, sync event, lapsed hold, file step or job end, and the
     // job that materializes the warp target ends the climb.
     loop {
-        files.follow((committed + 1) / per_file, top.number / per_file, &fetch.connected)?;
+        files.follow((committed + 1) / per_file, top.number / per_file)?;
         advance_work(
             &mut committing,
             &mut job,
@@ -287,12 +284,9 @@ fn ended(
     next: &mut u32,
     per_file: u32,
 ) -> Result<Option<Top>, WarpError> {
-    let Done { end, refused, replayed } = done;
+    let Done { end, refused } = done;
     if let Some((range, provider, reason)) = refused {
-        files.refuse(range, &provider, &reason)?;
-    }
-    if let Some((range, provider)) = replayed {
-        files.replayed(range, &provider);
+        files.refuse(range, provider, &reason)?;
     }
     match end {
         End::Committed => Ok(None),
@@ -404,7 +398,6 @@ impl Committing {
                 }
             }
         }
-        let mut replayed = None;
         for Fetched { header, body, justification } in blocks {
             let number = header.number;
             let _import_guard = store.import_lock().write();
@@ -412,27 +405,24 @@ impl Committing {
             let (block, rows) = self.materialize(&state, header, &body, &mut refused)?;
             if number == top {
                 let end = End::Top(Box::new(Top { block, body, justification }));
-                return Ok(Done { end, refused, replayed });
+                return Ok(Done { end, refused });
             }
             match store.commit(block, body.encode(), justification.as_deref()) {
                 Ok(()) => {
                     self.head = number;
                     *if rows { &mut self.received } else { &mut self.executed } += 1;
-                    if chain.is_file_range_end(number) {
-                        replayed = self.reader.take().map(|(range, provider, _)| (range, provider));
-                    }
                 }
                 Err(reason) if reason.kind() == ErrorKind::Source => {
                     // The block's rows were read; its next attempt reads the file again.
                     self.reader = None;
                     let end =
                         End::Refused { number, peer: Box::new(*peer), reason: Box::new(reason) };
-                    return Ok(Done { end, refused, replayed });
+                    return Ok(Done { end, refused });
                 }
                 Err(error) => return Err(WarpError::Store(Box::new(error))),
             }
         }
-        Ok(Done { end: End::Committed, refused, replayed })
+        Ok(Done { end: End::Committed, refused })
     }
 
     /// Block `header` with its `body` materialized over the committed head's `state`, and whether
@@ -468,13 +458,11 @@ impl Committing {
     }
 
     /// The reader of the received `file` of range `range`, at block `number`: the rows of the
-    /// blocks before it are read and dropped, as a reader reads blocks in order. Reading the file
-    /// from disk fails the call; reading it as the range's changes refuses the reader.
-    fn open(&self, range: u32, number: u32, mut file: fs::File) -> Result<Opened, WarpError> {
+    /// blocks before it are read and dropped, as a reader reads blocks in order.
+    fn open(&self, range: u32, number: u32, file: fs::File) -> Result<Opened, WarpError> {
         let chain = self.store.chain();
         let blocks = chain.changes_range(range).expect("a block's file range ends below u32::MAX");
-        let identity = shukuzo_store::File::import(&mut file)?;
-        let mut read = match Received::open(file, &identity, blocks.clone(), chain) {
+        let mut read = match Received::open(file, blocks.clone(), chain) {
             Ok(read) => read,
             Err(error) => return Ok(Opened::Refused(refusal(error)?)),
         };

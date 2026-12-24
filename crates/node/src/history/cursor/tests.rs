@@ -20,7 +20,6 @@ use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 
-use crate::backfill::{Handlers, Reporting};
 use crate::fetch::{Fetch, Latencies};
 use crate::history::cursor::{Blocks, Committing, Done, End, Fetched, Job};
 use crate::history::files::Files;
@@ -149,10 +148,6 @@ async fn receiver(directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
     (files.await.unwrap(), peer)
 }
 
-fn connected(peers: &[PeerId]) -> Latencies {
-    peers.iter().map(|peer| (*peer, None)).collect()
-}
-
 /// Applies answers until `range`'s file is complete.
 async fn complete(files: &mut Files, range: u32) {
     while files.complete(range).is_none() {
@@ -163,9 +158,9 @@ async fn complete(files: &mut Files, range: u32) {
 /// Starts `provider`'s fetch of file range 1 and refuses it there, as an answer of the wrong size
 /// does.
 fn refuse(files: &mut Files, provider: PeerId) {
-    files.follow(0, 1, &connected(&[provider])).unwrap();
+    files.follow(0, 1).unwrap();
     let reason = io::Error::other("an answer of 7 bytes where 104 were due");
-    files.refuse(1, &provider, &reason).unwrap();
+    files.refuse(1, provider, &reason).unwrap();
 }
 
 /// The blocks `numbers` of `headers` as a peer serves them, with empty bodies.
@@ -227,9 +222,7 @@ async fn a_file_past_the_reader_budget_refuses_its_provider() {
     let header = history::child(&genesis, genesis.state_root);
     let fetched = Fetched { header, body: Vec::new(), justification: None };
     let (committing, done) = job(committing, file, vec![fetched]).await.unwrap();
-    let Done { end: End::Committed, refused: Some((range, peer, reason)), replayed: None } =
-        done.unwrap()
-    else {
+    let Done { end: End::Committed, refused: Some((range, peer, reason)) } = done.unwrap() else {
         panic!("the block commits by execution, the file refused")
     };
     assert_eq!((range, peer), (0, provider));
@@ -264,7 +257,8 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
     let peer = serving(&archive(&directory.path().join("archive"), agreeing, PER_FILE - 1));
     let (mut files, _receiver) = receiver(&directory.path().join("received"), &[&peer]).await;
     let provider = id(&peer);
-    files.follow(0, 0, &connected(&[provider])).unwrap();
+    files.find(&[provider]);
+    files.follow(0, 0).unwrap();
     complete(&mut files, 0).await;
     let path = files.complete(0).unwrap().0.clone();
 
@@ -280,7 +274,7 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
     drop(held);
 
     let (mut committing, done) = pending.await.unwrap().unwrap();
-    let Done { end: End::Committed, refused: None, replayed: None } = done.unwrap() else {
+    let Done { end: End::Committed, refused: None } = done.unwrap() else {
         panic!("the window commits from the handed file")
     };
     assert_eq!(counts(&committing), (8, 8, 0));
@@ -303,23 +297,25 @@ async fn a_replacement_is_read_from_the_window_it_is_handed_to() {
     let (mut files, _receiver) = receiver(&received, &[&first, &second]).await;
     let headers = chain(agreeing);
     let (refused, replacement) = (id(&first), id(&second));
-    files.follow(0, 0, &connected(&[refused])).unwrap();
+    files.find(&[refused]);
+    files.follow(0, 0).unwrap();
     complete(&mut files, 0).await;
     let (mut committing, done) = commit(&files, committing, window(&headers, 1..=8)).await;
-    let Done { end: End::Committed, refused: None, replayed: None } = done else {
+    let Done { end: End::Committed, refused: None } = done else {
         panic!("the window commits from the first file")
     };
     assert_eq!(reading(&committing), Some((0, refused)));
 
     refuse(&mut files, refused);
-    files.follow(0, 1, &connected(&[refused, replacement])).unwrap();
+    files.find(&[refused, replacement]);
+    files.follow(0, 1).unwrap();
     complete(&mut files, 0).await;
     committing.release(0, files.complete(0));
     assert!(committing.reader.is_none());
     let file = committing.handed(files.complete(0)).unwrap();
     assert_eq!(file.as_ref().map(|(provider, _)| *provider), Some(replacement));
     let (committing, done) = job(committing, file, window(&headers, 9..=16)).await.unwrap();
-    let Done { end: End::Committed, refused: None, replayed: None } = done.unwrap() else {
+    let Done { end: End::Committed, refused: None } = done.unwrap() else {
         panic!("the window commits from the replacement")
     };
     assert_eq!(counts(&committing), (16, 16, 0));
@@ -338,77 +334,28 @@ async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     let (mut files, _receiver) = receiver(&received, &[&first, &second]).await;
     let headers = chain(agreeing);
     let (refused, replacement) = (id(&first), id(&second));
-    files.follow(0, 0, &connected(&[refused])).unwrap();
+    files.find(&[refused]);
+    files.follow(0, 0).unwrap();
     complete(&mut files, 0).await;
     let (committing, _) = commit(&files, committing, window(&headers, 1..=8)).await;
 
     refuse(&mut files, refused);
     let (committing, done) = commit(&files, committing, window(&headers, 9..=16)).await;
-    let Done { end: End::Committed, refused: None, replayed: None } = done else {
+    let Done { end: End::Committed, refused: None } = done else {
         panic!("the window commits by execution")
     };
     assert_eq!(counts(&committing), (16, 8, 8));
     assert!(committing.reader.is_none());
 
-    files.follow(0, 1, &connected(&[refused, replacement])).unwrap();
+    files.find(&[refused, replacement]);
+    files.follow(0, 1).unwrap();
     complete(&mut files, 0).await;
     let (committing, done) = commit(&files, committing, window(&headers, 17..=24)).await;
-    let Done { end: End::Committed, refused: None, replayed: None } = done else {
+    let Done { end: End::Committed, refused: None } = done else {
         panic!("the window commits from the replacement")
     };
     assert_eq!(counts(&committing), (24, 16, 8));
     assert_eq!(reading(&committing), Some((0, replacement)));
-}
-
-/// Standing comes only from a file whose rows commit its range's last block: such a provider is
-/// asked for the next range though no peer is connected, and its reader is released, while one
-/// whose file completes after its range's last window is handed is not asked.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standing_comes_from_rows_that_commit_a_range_end() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, committing) = receiving(directory.path());
-    let first = serving(&archive(&directory.path().join("agreeing"), agreeing, PER_FILE - 1));
-    let second =
-        serving(&archive(&directory.path().join("diverging"), diverging, 2 * PER_FILE - 1));
-    let (replayed, late) = (id(&first), id(&second));
-    let headers = chain(agreeing);
-    let report = |_: PeerId, _: sc_network::ReputationChange| {};
-    let disconnect = |_: PeerId| {};
-    let handlers: Reporting<'_> = Handlers { report: &report, disconnect: &disconnect };
-    let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Latencies::new());
-
-    let (mut files, _receiver) = receiver(&directory.path().join("received"), &[&first]).await;
-    files.follow(0, 0, &connected(&[replayed])).unwrap();
-    complete(&mut files, 0).await;
-    let (committing, done) = commit(&files, committing, window(&headers, 1..=PER_FILE - 1)).await;
-    assert_eq!(done.replayed, Some((0, replayed)));
-    assert!(committing.reader.is_none());
-    let mut next = committing.head + 1;
-    let ended =
-        crate::history::cursor::ended(done, &mut fetch, &mut files, &handlers, &mut next, PER_FILE);
-    assert!(ended.unwrap().is_none());
-    files.follow(1, 1, &Latencies::new()).unwrap();
-    assert_eq!(files.sending(), 1);
-    store.close_all().unwrap();
-
-    let (mut files, _later) = receiver(&directory.path().join("later"), &[&second]).await;
-    files.follow(1, 1, &connected(&[late])).unwrap();
-    let file = committing.handed(files.complete(1)).unwrap();
-    assert!(file.is_none());
-    let pending =
-        tokio::spawn(job(committing, file, window(&headers, PER_FILE..=2 * PER_FILE - 1)));
-    complete(&mut files, 1).await;
-    let (committing, done) = pending.await.unwrap().unwrap();
-    let done = done.unwrap();
-    assert_eq!(done.replayed, None);
-    let blocks = u64::from(PER_FILE);
-    assert_eq!(counts(&committing), (2 * PER_FILE - 1, blocks - 1, blocks));
-    let mut next = committing.head + 1;
-    let ended =
-        crate::history::cursor::ended(done, &mut fetch, &mut files, &handlers, &mut next, PER_FILE);
-    assert!(ended.unwrap().is_none());
-    files.follow(2, 2, &Latencies::new()).unwrap();
-    assert_eq!(files.sending(), 0);
 }
 
 #[tokio::test]
@@ -479,10 +426,7 @@ async fn sealed_header(missing_method: bool) {
         assert_eq!(store.head(), head);
         assert_eq!(counts(&committing), (0, 0, 0));
     } else {
-        assert!(matches!(
-            result.unwrap(),
-            Done { end: End::Committed, refused: None, replayed: None }
-        ));
+        assert!(matches!(result.unwrap(), Done { end: End::Committed, refused: None }));
         assert_eq!(store.head(), Some((1, hash)));
         assert_eq!(counts(&committing), (1, 0, 1));
     }

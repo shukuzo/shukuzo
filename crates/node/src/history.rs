@@ -18,9 +18,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use futures::channel::oneshot;
 use futures::stream::{BoxStream, FuturesUnordered};
-use futures::{FutureExt as _, StreamExt as _};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_network::config::SyncMode;
 use sc_network::request_responses::{IncomingRequest, OutgoingResponse};
@@ -30,7 +30,7 @@ use sc_network_sync::strategy::warp::WarpSyncResult;
 use sc_network_sync::{SyncEvent, SyncEventStream as _};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::chain::Chain;
-use shukuzo_store::{Pin, Store, StoreError, prepare};
+use shukuzo_store::{Store, StoreError, prepare};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_runtime::Justifications;
@@ -190,6 +190,12 @@ pub(crate) async fn receive(
     };
     Receiving::Started { from, to: top.number }.emit();
     let directory = directory(data);
+    let mut files = files::Files::open(
+        Arc::clone(&network.service),
+        &network.history,
+        directory.join(RECEIVED),
+    )
+    .await?;
     let (blocks_per_request, timeout) = network.fetch;
     let mut peers = Peers {
         downloader: &network.blocks,
@@ -225,12 +231,6 @@ pub(crate) async fn receive(
     if complete.is_none() {
         bootstrap(store, &mut peers, &hashes, from, network, status).await?;
     }
-    let mut files = files::Files::open(
-        Arc::clone(&network.service),
-        &network.history,
-        directory.join(RECEIVED),
-    )
-    .await?;
     let cursor::Top { block, body, justification } =
         cursor::climb(store, calls, from, &hashes, &mut peers, &mut files, top).await?;
     let target = prepare::Target::Committed { block: Arc::new(block), body: body.encode() };
@@ -405,17 +405,17 @@ pub(crate) fn config(
     (config, requests)
 }
 
-/// Answers requests until the network ends. A peer has at most one answer in flight: its next
-/// request is refused until the network reports that answer written or dropped.
+/// Answers requests until the network ends, each read off the runtime. A peer has at most one
+/// answer in flight: its next request is refused until the network reports that answer written or
+/// dropped.
 pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<IncomingRequest>) {
     let mut busy = HashSet::with_hasher(BuildHasherDefault::<DefaultHasher>::new());
-    let mut written = FuturesUnordered::new();
-    let mut warned = false;
+    let mut answering = FuturesUnordered::new();
     // Bound: take a completion first or one request until the request channel closes and drains.
     loop {
         tokio::select! {
             biased;
-            Some(peer) = written.next() => {
+            Some(peer) = answering.next() => {
                 let _ = busy.remove(&peer);
             }
             request = requests.recv() => {
@@ -424,44 +424,52 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
                 };
                 // reason: a dropped response refuses the request (sc-network
                 // request_responses.rs:226-232).
-                if busy.contains(&peer) {
-                    continue;
-                }
                 let Ok((range, offset)) = <(u32, u32)>::decode_all(&mut payload.as_slice()) else {
                     continue;
                 };
-                let (result, sent_feedback) = match answer(&store, range, offset, &mut warned) {
-                    Ok(answer) => {
-                        let (sent, place) = oneshot::channel();
-                        let _ = busy.insert(peer);
-                        written.push(place.map(move |_| peer));
-                        (Ok(answer), Some(sent))
+                if !busy.insert(peer) {
+                    continue;
+                }
+                let store = Arc::clone(&store);
+                answering.push(async move {
+                    let read = crate::blocking::run(move || answer(&store, range, offset)).await;
+                    let (result, sent_feedback, written) = match read {
+                        Ok(Ok(answer)) => {
+                            let (sent, written) = oneshot::channel();
+                            (Ok(answer), Some(sent), Some(written))
+                        }
+                        Ok(Err(error)) => {
+                            tracing::debug!(
+                                target: "shukuzo::serve", %peer, range, offset, %error, "History refused"
+                            );
+                            (Err(()), None, None)
+                        }
+                        // reason: the runtime is shutting down, and a dropped response refuses.
+                        Err(_) => return peer,
+                    };
+                    let response =
+                        OutgoingResponse { result, reputation_changes: Vec::new(), sent_feedback };
+                    // reason: a requester that left no longer waits, and the dropped feedback ends
+                    // the wait for it.
+                    pending_response.send(response).unwrap_or(());
+                    if let Some(written) = written {
+                        let _ = written.await;
                     }
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "shukuzo::serve", %peer, range, offset, %error, "History refused"
-                        );
-                        (Err(()), None)
-                    }
-                };
-                let response = OutgoingResponse { result, reputation_changes: Vec::new(), sent_feedback };
-                // reason: a requester that left no longer waits, and the dropped feedback frees
-                // its place.
-                pending_response.send(response).unwrap_or(());
+                    peer
+                });
             }
         }
     }
 }
 
 /// The answer to `(range, offset)`: the length of the range's changes file, then its bytes from
-/// `offset`, as many as [`count`] gives.
-fn answer(
-    store: &Store,
-    range: u32,
-    offset: u32,
-    warned: &mut bool,
-) -> Result<Vec<u8>, StoreError> {
-    let Some((file, length)) = held(store, range, warned) else {
+/// `offset`, as many as [`count`] gives. A file this store does not hold whole, or whose length
+/// passes the answer's `u32`, has the length 0.
+fn answer(store: &Store, range: u32, offset: u32) -> Result<Vec<u8>, StoreError> {
+    let held = store.history_file(range);
+    let Some((length, file)) =
+        held.and_then(|file| Some((u32::try_from(file.file().bytes()).ok()?, file)))
+    else {
         return Ok(Vec::from(0_u32.to_le_bytes()));
     };
     let part = crate::cast::widen_u32_to_usize(count(length, offset));
@@ -477,22 +485,6 @@ fn answer(
 /// The file bytes an answer from `offset` carries of a file of `length` bytes.
 fn count(length: u32, offset: u32) -> u32 {
     length.saturating_sub(offset).min(FILE_BYTES)
-}
-
-/// The range's changes file and its length, when this store holds it whole and the length fits
-/// the answer's `u32`; a longer file is warned of once and answered as not held.
-fn held(store: &Store, range: u32, warned: &mut bool) -> Option<(Pin<'static>, u32)> {
-    let file = store.history_file(range)?;
-    match u32::try_from(file.file().bytes()) {
-        Ok(length) => Some((file, length)),
-        Err(_) => {
-            if !core::mem::replace(warned, true) {
-                crate::cli::logging::event::Serving::Unserved { range, bytes: file.file().bytes() }
-                    .emit();
-            }
-            None
-        }
-    }
 }
 
 #[cfg(test)]

@@ -36,21 +36,21 @@ const ROW_BYTES: usize = size_of::<(Vec<u8>, Option<Vec<u8>>)>();
 /// The bytes of the footer checksum that ends a file.
 const CRC_BYTES: u64 = 4;
 
-/// The directory of the packed file `file`, whose bytes `identity` names, read within `budget`,
-/// and its binding, which names `chain` at `blocks_per_file` and covers the directory's domain;
-/// with the footer's CRC32C.
+/// The directory of the packed file `file` of `bytes` bytes, read within `budget`, and its
+/// binding, which names `chain` at `blocks_per_file` and covers the directory's domain; with the
+/// footer's CRC32C.
 pub(crate) fn declared(
     file: &fs::File,
-    identity: &crate::File,
+    bytes: u64,
     chain: &H256,
     blocks_per_file: u32,
     budget: usize,
 ) -> Result<(Directory, packed::Binding, u32), StoreError> {
-    let at = identity.bytes().checked_sub(CRC_BYTES).ok_or(StoreError::InvalidExtent)?;
+    let at = bytes.checked_sub(CRC_BYTES).ok_or(StoreError::InvalidExtent)?;
     let mut crc = [0; size_of::<u32>()];
     file.read_exact_at(&mut crc, at).map_err(StoreError::Read)?;
     let crc = u32::from_le_bytes(crc);
-    let (directory, binding) = Directory::read_declaration(file, identity, crc, budget)?;
+    let (directory, binding) = Directory::read_declaration(file, bytes, crc, budget)?;
     let binding = packed::Binding::read(&binding, chain, blocks_per_file)?;
     if directory.footer.domain != binding.domain() {
         return Err(StoreError::BindingMismatch);
@@ -76,20 +76,18 @@ struct Region {
 const _: () = assert!(size_of::<Region>() == 720, "a region holds its block reader inline");
 
 impl Received {
-    /// Opens `file`, whose bytes `identity` names, as `chain`'s Changes file over `range`. Its
-    /// regions' readers together hold at most [`REPLAY_BYTES`], the file's Keys dictionary counted
+    /// Opens `file` as `chain`'s Changes file over `range`. Its regions' readers together hold at most [`REPLAY_BYTES`], the file's Keys dictionary counted
     /// once: each region's reader takes what it holds at least and a share of the rest in
     /// proportion to what a pass of all its rows holds, all bound by the descriptors before any
     /// page is read. A region whose rows fit its share is read once.
     pub fn open(
         file: fs::File,
-        identity: &crate::File,
         range: RangeInclusive<u32>,
         chain: &Chain,
     ) -> Result<Self, StoreError> {
         let (mut directory, binding, _) = declared(
             &file,
-            identity,
+            file.metadata().map_err(StoreError::Read)?.len(),
             &chain.genesis_hash(),
             chain.blocks_per_file(),
             REPLAY_BYTES,

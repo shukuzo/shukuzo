@@ -188,12 +188,6 @@ pub enum Serving<'text> {
         from: u32,
         to: u32,
     },
-    /// The first changes file a peer asks for whose length, 4 GiB or more, does not fit the
-    /// answer's `u32`: the node answers that range as not held.
-    Unserved {
-        range: u32,
-        bytes: u64,
-    },
 }
 
 impl Serving<'_> {
@@ -242,9 +236,6 @@ impl Serving<'_> {
             Self::History { from, to } => {
                 tracing::info!(target: "shukuzo::serve", "Serving history from #{from} to #{to}")
             }
-            Self::Unserved { range, bytes } => tracing::warn!(
-                target: "shukuzo::serve", "Cannot serve history range {range} ({} exceeds the protocol limit)", logging::size(*bytes)
-            ),
         }
     }
 }

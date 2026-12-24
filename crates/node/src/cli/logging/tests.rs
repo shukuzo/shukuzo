@@ -257,7 +257,6 @@ fn operator_messages_use_the_documented_vocabulary() {
         event::Serving::Public { addresses: "0.0.0.0:8815" }.emit();
         event::Ending::Crossed { set: 7, block: 2 }.emit();
         event::Serving::History { from: 0, to: 9_691_135 }.emit();
-        event::Serving::Unserved { range: 2, bytes: 4_294_967_296 }.emit();
         event::Warp::Proof { block: 9, ms: 4800 }.emit();
         event::Warp::State { block: 9, bytes: 3_435_973_837, ms: 343_000 }.emit();
         event::Blocks::Imported { block: 12 }.emit();
@@ -292,7 +291,6 @@ fn operator_messages_use_the_documented_vocabulary() {
             "    Warning Public listeners without authentication or encryption: 0.0.0.0:8815. Use a proxy",
             "    Crossed into authority set 7 at #2. Restart the node to continue",
             "    Serving history from #0 to #9691135",
-            "    Warning Cannot serve history range 2 (4.0 GiB exceeds the protocol limit)",
             "   Verified finality to #9 in 4.8 s",
             "   Imported state of #9, 3.2 GiB in 5m43s",
             "   Imported #12",
