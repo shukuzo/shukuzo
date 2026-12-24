@@ -2711,7 +2711,7 @@ pub(crate) fn key_write_ranges(
     let child = StorageEntry::try_from_entry(entry)?.child();
     let branch = published.branch_at(*clipped.end());
     if let Some(place) = branch.get(Trie::of(child), key) {
-        let open_start = facts.view.applied.saturating_add(1).max(*clipped.start());
+        let open_start = facts.drained().saturating_add(1).max(*clipped.start());
         let open_end = place.number().min(*clipped.end());
         if open_start <= open_end {
             ranges.push(open_start..=open_end)?;
@@ -5154,6 +5154,35 @@ pub(crate) mod tests {
             view.key_write_ranges(&head, &entry, &key2, &(0..=HEAD_BLOCK), &mut admit).unwrap();
         assert!(!ranges2.iter().any(|range| range.contains(&FIRST_WRITE_BLOCK)), "{ranges2:?}");
         assert!(ranges2.iter().any(|range| range.contains(&SECOND_WRITE_BLOCK)), "{ranges2:?}");
+    }
+
+    #[test]
+    fn key_write_ranges_of_held_blocks_start_after_the_drained_ones() {
+        let key = [&[0x42_u8; 32], b"key".as_slice()].concat();
+        let mut history = crate::store::drain::tests::History::new(
+            HISTORY_BLOCKS_PER_FILE,
+            vec![(None, vec![(b"other".to_vec(), Some(vec![0]))])],
+        );
+        for _ in 0..limits::SEGMENT_BLOCKS {
+            let _ = history.commit(Vec::new(), Vec::new());
+        }
+        crate::store::drain::tests::drain_frozen(&history.store);
+        let _ = history.commit(vec![(key.clone(), Some(vec![1]))], Vec::new());
+
+        let head = history.store.authority_set().head().unwrap().clone();
+        let number = head.header().number;
+        let ranges = history
+            .store
+            .read_view()
+            .key_write_ranges(
+                &head,
+                &Entry::Main(Entry::of(&key).into_owned()),
+                &key,
+                &(0..=number),
+                &mut shukuzo_core::memory::Charge::default(),
+            )
+            .unwrap();
+        assert_eq!(ranges, core::slice::from_ref(&(number..=number)));
     }
 
     #[test]
