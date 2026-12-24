@@ -1,4 +1,4 @@
-use ethereum::{BlockV3, ReceiptV4, TransactionV3};
+use ethereum::{BlockV3, PartialHeader, ReceiptV4, TransactionV3};
 use parity_scale_codec::Encode as _;
 use serde_json::{Value, json};
 use shukuzo_core::block;
@@ -89,7 +89,7 @@ fn code(spec: u32, base: u64, block: &BlockV3, seed: u8) -> StorageCollection {
 
 #[tokio::test]
 async fn mined_prices_and_fee_history_follow_the_parent_across_the_tip_boundary() {
-    let node = tests::native(false);
+    let node = tests::native();
     let mut block = raw::typed(1);
     block.header.gas_used = sp_core::U256::from(84_000);
     let _ = read::import_storage(&node, code(372, 7, &block, 1));
@@ -141,7 +141,7 @@ async fn mined_prices_and_fee_history_follow_the_parent_across_the_tip_boundary(
 
 #[tokio::test]
 async fn a_failed_parent_quote_makes_the_mined_fee_unavailable() {
-    let node = tests::native(false);
+    let node = tests::native();
     let block = raw::typed(1);
     let parent = runtime::checking(
         &[
@@ -169,7 +169,7 @@ async fn a_failed_parent_quote_makes_the_mined_fee_unavailable() {
 
 #[tokio::test]
 async fn max_priority_fee_uses_the_lowest_paid_percentile_in_twenty_blocks() {
-    let node = tests::native(false);
+    let node = tests::native();
     let mut block = raw::typed(1);
     block.header.gas_used = sp_core::U256::from(84_000);
     let _ = read::import_storage(&node, code(372, 9, &block, 1));
@@ -180,4 +180,102 @@ async fn max_priority_fee_uses_the_lowest_paid_percentile_in_twenty_blocks() {
     assert_eq!(tests::result(&node.module, "eth_maxPriorityFeePerGas", json!([])).await, "0x2");
     let _ = read::import_storage(&node, common);
     assert_eq!(tests::result(&node.module, "eth_maxPriorityFeePerGas", json!([])).await, "0x3");
+}
+
+#[tokio::test]
+async fn fee_history_rejects_non_canonical_blocks_oversized_preflight_and_bad_gas_ratios() {
+    let node = tests::native();
+    let make_block = |number: u8, gas_used: u64, gas_limit: u64| {
+        BlockV3::new(
+            PartialHeader {
+                parent_hash: sp_core::H256::repeat_byte(number),
+                beneficiary: sp_core::H160::zero(),
+                state_root: sp_core::H256::zero(),
+                receipts_root: sp_core::H256::zero(),
+                logs_bloom: Default::default(),
+                difficulty: sp_core::U256::zero(),
+                number: sp_core::U256::from(number),
+                gas_limit: sp_core::U256::from(gas_limit),
+                gas_used: sp_core::U256::from(gas_used),
+                timestamp: u64::from(number) * 12_000,
+                extra_data: Vec::new(),
+                mix_hash: sp_core::H256::zero(),
+                nonce: Default::default(),
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let runtime_code = runtime::checking(
+        &read::exports(1, 6),
+        &[("EthereumRuntimeRPCApi_gas_price", Vec::new(), sp_core::U256::from(10).encode())],
+    );
+    let common = read::import_storage(
+        &node,
+        read::committing(
+            runtime_code.clone(),
+            &[(block::ethereum::CURRENT_BLOCK, Some(make_block(1, 0, 30_000_000).encode()))],
+        ),
+    );
+
+    // Build a 2-block canonical branch and a 1-block non-canonical side fork off `common`.
+    let side_eth = make_block(2, 0, 30_000_000);
+    let side_digest = sp_runtime::DigestItem::Consensus(
+        *b"fron",
+        (1_u8, side_eth.header.hash(), Vec::<sp_core::H256>::new()).encode(),
+    );
+    let _side = read::import_storage_at(
+        &node,
+        &common,
+        read::committing(
+            runtime_code.clone(),
+            &[(block::ethereum::CURRENT_BLOCK, Some(side_eth.encode()))],
+        ),
+        vec![side_digest],
+    );
+    let canon1 = read::import_storage_at(
+        &node,
+        &common,
+        read::committing(
+            runtime_code.clone(),
+            &[(block::ethereum::CURRENT_BLOCK, Some(make_block(3, 0, 30_000_000).encode()))],
+        ),
+        Vec::new(),
+    );
+    let _canon2 = read::import_storage_at(
+        &node,
+        &canon1,
+        read::committing(
+            runtime_code,
+            &[(block::ethereum::CURRENT_BLOCK, Some(make_block(4, 100, 50).encode()))],
+        ),
+        Vec::new(),
+    );
+
+    // Non-canonical block hash is refused before sampling.
+    let non_canon = tests::response(
+        &node.module,
+        "eth_feeHistory",
+        json!([1, {"blockHash": side_eth.header.hash(), "requireCanonical": false}]),
+    )
+    .await;
+    assert_eq!(
+        non_canon["error"],
+        json!({"code": -32603, "message": "fee history requires a canonical block"})
+    );
+
+    // `gas_used > gas_limit` is refused with an invalid gas ratio error.
+    let bad_ratio = tests::response(&node.module, "eth_feeHistory", json!([1, "latest"])).await;
+    assert_eq!(
+        bad_ratio["error"],
+        json!({"code": -32603, "message": "invalid Ethereum block gas ratio"})
+    );
+
+    // ResponseLimit preflight rejects before reading blocks when `count * percentiles * 5 > max`.
+    let mut small = node.module.clone();
+    let _ = small.extensions_mut().insert(crate::rpc::answer::ResponseLimit::new(64, 0));
+    let percentiles: Vec<f64> = (0..20).map(f64::from).collect();
+    let oversized =
+        tests::response(&small, "eth_feeHistory", json!([2, "latest", percentiles])).await;
+    assert_eq!(oversized["error"]["code"], -32008, "{oversized}");
 }

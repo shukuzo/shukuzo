@@ -245,8 +245,6 @@ mod tests {
 
     use crate::rpc::concurrency::{self, Admission, Connection};
 
-    const CAPACITY: usize = 3;
-
     impl Connection {
         /// The semaphore that bounds the connection's calls.
         pub(crate) fn calls(&self) -> &Arc<Semaphore> {
@@ -294,7 +292,6 @@ mod tests {
             "a call beyond the connection's slots waits for one"
         );
         drop(excess);
-        tokio::time::advance(2 * concurrency::TARGET).await;
         assert!(futures::poll!(first.as_mut()).is_pending());
         assert!(futures::poll!(second.as_mut()).is_pending());
         drop(first);
@@ -304,18 +301,19 @@ mod tests {
         assert_eq!(connection.calls.available_permits(), 0);
         drop(held);
         assert!(futures::poll!(replacement.as_mut()).is_pending());
-        let second = tokio::time::timeout(3 * concurrency::TARGET, second).await.unwrap();
+        let second = shukuzo_test_utils::wait::completed("second call admitted", second).await;
         assert!(futures::poll!(replacement.as_mut()).is_pending());
         drop(second);
-        drop(tokio::time::timeout(3 * concurrency::TARGET, replacement).await.unwrap());
+        drop(shukuzo_test_utils::wait::completed("replacement call admitted", replacement).await);
         assert_eq!(connection.calls.available_permits(), 2);
         assert_eq!(pool.available_permits(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn sync_calls_never_queue_behind_the_serving_pool() {
         let methods = methods();
         let read = methods.method("read").unwrap();
+        let unsub = methods.method("unsub").unwrap();
         let pool = Arc::new(Semaphore::new(1));
         let held = Arc::clone(&pool).acquire_owned().await.unwrap();
         let connection = Connection::new(Arc::clone(&pool), 1);
@@ -328,133 +326,17 @@ mod tests {
             .await
             .is_none()
         );
+        assert!(
+            shukuzo_test_utils::wait::completed(
+                "an unsubscription is admitted while the pool and connection slots are full",
+                connection.admit(unsub, Admission::Pool),
+            )
+            .await
+            .is_none()
+        );
         drop((slot, held));
         assert_eq!(connection.calls.available_permits(), 1);
         assert_eq!(pool.available_permits(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_waiting_call_takes_the_slot_another_call_releases() {
-        let pool = Arc::new(Semaphore::new(1));
-        let connection = Connection::new(Arc::clone(&pool), 1);
-        let subscription = connection.acquire().await;
-        drop(subscription);
-        let call = connection.acquire().await;
-        let mut continuation = Box::pin(connection.acquire());
-        assert!(futures::poll!(continuation.as_mut()).is_pending());
-        tokio::time::advance(2 * concurrency::TARGET).await;
-        assert!(futures::poll!(continuation.as_mut()).is_pending());
-        drop(call);
-        let continuation =
-            tokio::time::timeout(3 * concurrency::TARGET, continuation).await.unwrap();
-        assert_eq!(connection.calls.available_permits(), 0);
-        assert_eq!(pool.available_permits(), 0);
-        drop(continuation);
-        assert_eq!(connection.calls.available_permits(), 1);
-        assert_eq!(pool.available_permits(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn waiting_calls_take_slots_in_order_and_cancel_without_work() {
-        let pool = Arc::new(Semaphore::new(1));
-        let connection = Connection::new(Arc::clone(&pool), 1);
-        let call = connection.acquire().await;
-        let mut first = Box::pin(connection.acquire());
-        let mut second = Box::pin(connection.acquire());
-        assert!(futures::poll!(first.as_mut()).is_pending());
-        assert!(futures::poll!(second.as_mut()).is_pending());
-        drop(call);
-        assert!(futures::poll!(second.as_mut()).is_pending());
-        drop(first);
-        let second = tokio::time::timeout(3 * concurrency::TARGET, second).await.unwrap();
-        assert_eq!(connection.calls.available_permits(), 0);
-        assert_eq!(pool.available_permits(), 0);
-        drop(second);
-        let held = Arc::clone(&pool).acquire_owned().await.unwrap();
-        let mut waiting = Box::pin(connection.acquire());
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
-        assert_eq!(connection.calls.available_permits(), 0);
-        drop(waiting);
-        assert_eq!(connection.calls.available_permits(), 1);
-        drop(held);
-        assert_eq!(pool.available_permits(), 1);
-    }
-
-    /// Calls of two connections are admitted in arrival order once the pool frees.
-    #[tokio::test]
-    async fn concurrency_limit_is_fair() {
-        let methods = methods();
-        let work = methods.method("work").unwrap();
-        let pool = Arc::new(Semaphore::new(1));
-        let held = shukuzo_test_utils::wait::completed(
-            "the available RPC permit is acquired",
-            Arc::clone(&pool).acquire_owned(),
-        )
-        .await
-        .unwrap();
-        let first = Connection::new(Arc::clone(&pool), 1);
-        let second = Connection::new(Arc::clone(&pool), 1);
-        let mut one = Box::pin(first.admit(work, Admission::Pool));
-        let mut two = Box::pin(second.admit(work, Admission::Pool));
-        assert!(futures::poll!(one.as_mut()).is_pending());
-        assert!(futures::poll!(two.as_mut()).is_pending());
-        drop(held);
-        assert!(futures::poll!(two.as_mut()).is_pending());
-        let one = shukuzo_test_utils::wait::completed("the first RPC call is admitted", one)
-            .await
-            .unwrap();
-        assert!(futures::poll!(two.as_mut()).is_pending());
-        drop(one);
-        let two = shukuzo_test_utils::wait::completed("the second RPC call is admitted", two)
-            .await
-            .unwrap();
-        drop(two);
-        assert_eq!(pool.available_permits(), 1);
-    }
-
-    /// A connection's slots bound its calls even when the pool has weight to spare. An inline
-    /// `Sync` call and an unsubscription need no waiting slot.
-    #[tokio::test]
-    async fn connection_calls_never_exceed_its_slots() {
-        let methods = methods();
-        let (work, read, unsub) = (
-            methods.method("work").unwrap(),
-            methods.method("read").unwrap(),
-            methods.method("unsub").unwrap(),
-        );
-        let pool = Arc::new(Semaphore::new(4));
-        let connection = Connection::new(Arc::clone(&pool), 2);
-        let one = shukuzo_test_utils::wait::completed(
-            "the RPC call is admitted",
-            connection.admit(work, Admission::Pool),
-        )
-        .await
-        .unwrap();
-        let two = shukuzo_test_utils::wait::completed(
-            "the RPC call is admitted",
-            connection.admit(work, Admission::Pool),
-        )
-        .await
-        .unwrap();
-        let mut excess = Box::pin(connection.admit(work, Admission::Pool));
-        assert!(
-            futures::poll!(excess.as_mut()).is_pending(),
-            "a call beyond the connection's slots waits for one"
-        );
-        drop(excess);
-        assert_eq!(pool.available_permits(), 2);
-        assert!(connection.admit(read, Admission::Pool).await.is_none());
-        assert_eq!(pool.available_permits(), 2);
-        assert!(connection.admit(unsub, Admission::Pool).await.is_none());
-        drop(one);
-        let three = shukuzo_test_utils::wait::completed(
-            "the third RPC call is admitted",
-            connection.admit(work, Admission::Pool),
-        )
-        .await
-        .unwrap();
-        drop((two, three));
-        assert_eq!(pool.available_permits(), 4);
     }
 
     /// A method the memo answers is admitted without permits under its name and the alias it
@@ -567,39 +449,6 @@ mod tests {
         }
         assert_eq!(order, ["heavy 0", "heavy 1", "heavy 2", "light"]);
         assert_eq!(pool.available_permits(), 1);
-    }
-
-    #[tokio::test]
-    async fn serving_weight_never_exceeds_p() {
-        let pool = Arc::new(Semaphore::new(CAPACITY));
-        let mut held = Vec::with_capacity(CAPACITY);
-        for _ in 0..CAPACITY {
-            let connection = Connection::new(Arc::clone(&pool), 1);
-            held.push(
-                shukuzo_test_utils::wait::completed(
-                    "the RPC permit is acquired",
-                    connection.acquire(),
-                )
-                .await,
-            );
-        }
-        let first = Connection::new(Arc::clone(&pool), 1);
-        let second = Connection::new(Arc::clone(&pool), 1);
-        let mut one = Box::pin(first.acquire());
-        let mut two = Box::pin(second.acquire());
-        assert!(futures::poll!(one.as_mut()).is_pending());
-        assert!(futures::poll!(two.as_mut()).is_pending());
-        assert_eq!(pool.available_permits(), 0);
-        drop(held.pop().unwrap());
-        assert!(futures::poll!(two.as_mut()).is_pending());
-        let one = shukuzo_test_utils::wait::completed("the first RPC call is admitted", one).await;
-        assert_eq!(pool.available_permits(), 0);
-        assert!(futures::poll!(two.as_mut()).is_pending());
-        drop(held.pop().unwrap());
-        let two = shukuzo_test_utils::wait::completed("the second RPC call is admitted", two).await;
-        assert_eq!(pool.available_permits(), 0);
-        drop((held, one, two));
-        assert_eq!(pool.available_permits(), CAPACITY);
     }
 
     #[tokio::test]

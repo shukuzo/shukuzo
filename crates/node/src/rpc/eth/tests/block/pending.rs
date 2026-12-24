@@ -12,7 +12,7 @@ use sp_runtime::{ApplyExtrinsicResult, ExtrinsicInclusionMode, OpaqueExtrinsic};
 
 use crate::rpc::eth::tests::{self, Native};
 
-pub(crate) fn recorded() -> Value {
+fn recorded() -> Value {
     serde_json::from_str(include_str!(
         "../../../../../../../vectors/finney/ethereum-pending-block.json"
     ))
@@ -76,7 +76,7 @@ fn stock_block(vector: &Value) -> BlockV3 {
 }
 
 async fn load(vector: &Value) -> (Native, RpcModule<()>) {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let extrinsic = shukuzo_test_support::generated::development::extrinsic(37);
     let block = stock_block(vector);
@@ -157,7 +157,7 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
 
 #[tokio::test]
 async fn block_passes_all_ready_extrinsics_before_the_futures() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let native = shukuzo_test_support::generated::development::extrinsic;
     let ethereum = |seed| {

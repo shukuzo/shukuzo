@@ -4,11 +4,14 @@ use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::{Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_test_support::runtime;
-use sp_core::H256;
+use sp_core::{H160, H256};
 use sp_runtime::DigestItem;
 use sp_state_machine::StorageCollection;
 
 use crate::rpc::eth::tests::{self, Native, read};
+
+pub(crate) type Status =
+    (H256, u32, H160, Option<H160>, Option<H160>, Vec<ethereum::Log>, [u8; 256]);
 
 mod fees;
 mod logs;
@@ -21,12 +24,12 @@ mod receipts;
 mod simulation;
 mod transactions;
 
-pub(super) fn transaction(nonce: u64) -> LegacyTransaction {
+pub(crate) fn transaction(nonce: u64) -> LegacyTransaction {
     LegacyTransaction {
         nonce: nonce.into(),
         gas_price: 10.into(),
         gas_limit: 21_000.into(),
-        action: TransactionAction::Call(sp_core::H160::repeat_byte(4)),
+        action: TransactionAction::Call(H160::repeat_byte(4)),
         value: 0.into(),
         input: vec![1, 2, 3],
         signature: TransactionSignature::new(
@@ -42,7 +45,7 @@ fn block(seed: u8) -> BlockV3 {
     BlockV3::new(
         PartialHeader {
             parent_hash: H256::repeat_byte(seed),
-            beneficiary: sp_core::H160::repeat_byte(seed),
+            beneficiary: H160::repeat_byte(seed),
             state_root: H256::repeat_byte(seed ^ 0x11),
             receipts_root: H256::repeat_byte(seed ^ 0x22),
             logs_bloom: Default::default(),
@@ -62,8 +65,7 @@ fn block(seed: u8) -> BlockV3 {
 
 /// A block whose Ethereum pallet holds `block`, under a runtime with an author of its own.
 fn code(seed: u8, block: Option<Vec<u8>>) -> StorageCollection {
-    let author =
-        ("EthereumRuntimeRPCApi_author", Vec::new(), sp_core::H160::repeat_byte(0xFE).encode());
+    let author = ("EthereumRuntimeRPCApi_author", Vec::new(), H160::repeat_byte(0xFE).encode());
     read::committing(
         runtime::checking(&read::exports(seed, 6), &[author]),
         &[(shukuzo_core::block::ethereum::CURRENT_BLOCK, block)],
@@ -78,7 +80,7 @@ fn beneficiary(node: &Native, hash: H256) -> Value {
 
 #[tokio::test]
 async fn coinbase_matches_the_committed_block_at_each_best_head() {
-    let node = tests::native(false);
+    let node = tests::native();
     let older = read::import_storage(&node, code(1, Some(block(1).encode())));
     let earlier = beneficiary(&node, older.hash());
     let first_author = read::plain(&node, "EthereumRuntimeRPCApi_author", &[], older.hash());
@@ -93,7 +95,7 @@ async fn coinbase_matches_the_committed_block_at_each_best_head() {
     let latest = beneficiary(&node, head.hash());
     assert_ne!(earlier, latest);
     assert_eq!(beneficiary(&node, older.hash()), earlier);
-    let author = sp_core::H160::decode_all(
+    let author = H160::decode_all(
         &mut &read::plain(&node, "EthereumRuntimeRPCApi_author", &[], head.hash())[..],
     )
     .unwrap();
@@ -105,7 +107,7 @@ async fn coinbase_matches_the_committed_block_at_each_best_head() {
 
 #[tokio::test]
 async fn coinbase_refuses_missing_or_malformed_blocks_and_preserves_zero() {
-    let node = tests::native(false);
+    let node = tests::native();
     let answer = tests::response(&node.module, "eth_coinbase", json!([])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
     let valid = block(0).encode();
@@ -126,13 +128,13 @@ async fn coinbase_refuses_missing_or_malformed_blocks_and_preserves_zero() {
     let _ = read::import_storage(&node, code(0, Some(valid)));
     assert_eq!(
         tests::result(&node.module, "eth_coinbase", json!([])).await,
-        json!(format!("0x{}", hex::encode(sp_core::H160::zero().as_bytes())))
+        json!(format!("0x{}", hex::encode(H160::zero().as_bytes())))
     );
 }
 
 #[tokio::test]
 async fn empty_fee_history_preserves_full_width_parent_and_next_quotes() {
-    let node = tests::native(false);
+    let node = tests::native();
     let block = block(4);
     let price = (sp_core::U256::one() << 127) + sp_core::U256::from(17);
     let code = runtime::checking(
@@ -172,7 +174,7 @@ async fn empty_fee_history_preserves_full_width_parent_and_next_quotes() {
 
 #[tokio::test]
 async fn raw_transaction_uses_the_original_digested_envelope_without_execution_or_receipts() {
-    let node = tests::native(false);
+    let node = tests::native();
     let block = raw::typed(2);
     let _ = number::append(&node, vec![DigestItem::Consensus(*b"fron", (2_u8, &block).encode())]);
     for tx in &block.transactions {

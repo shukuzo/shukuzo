@@ -1,20 +1,18 @@
 use ethereum::legacy::TransactionSignature;
-use ethereum::{BlockV3, Log, PartialHeader, TransactionAction, TransactionV3};
+use ethereum::{BlockV3, PartialHeader, TransactionAction, TransactionV3};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::{BlockBackend as _, Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_store::ethereum::{Lookup, Scope, Target, lookup};
 use shukuzo_test_support::runtime;
-use sp_core::{Bytes, H160, H256, Pair as _};
+use sp_core::{Bytes, H256, Pair as _};
 use sp_runtime::DigestItem;
 use sp_state_machine::StorageCollection;
 
-use crate::rpc::eth::tests::block::{self, number, raw};
+use crate::rpc::eth::tests::block::{self, Status, number, raw};
 use crate::rpc::eth::tests::{self, Native, read};
 
 pub(crate) const METHOD: &str = "eth_getTransactionByBlockNumberAndIndex";
-
-type Status = (H256, u32, H160, Option<H160>, Option<H160>, Vec<Log>, [u8; 256]);
 
 fn code(seed: u8, block: Option<Vec<u8>>, statuses: Option<Vec<u8>>) -> StorageCollection {
     read::committing(
@@ -44,12 +42,12 @@ pub(crate) fn statuses(seed: u8, block: &BlockV3) -> Vec<Status> {
             };
             let (to, created) = match action {
                 TransactionAction::Call(to) => (Some(to), None),
-                TransactionAction::Create => (None, Some(H160::repeat_byte(seed ^ 0x55))),
+                TransactionAction::Create => (None, Some(sp_core::H160::repeat_byte(seed ^ 0x55))),
             };
             (
                 transaction.hash(),
                 index as u32,
-                H160::repeat_byte(seed ^ 0x80),
+                sp_core::H160::repeat_byte(seed ^ 0x80),
                 to,
                 created,
                 Vec::new(),
@@ -113,34 +111,21 @@ pub(crate) fn current(node: &Native, at: H256) -> (BlockV3, Vec<Status>) {
 
 #[tokio::test]
 async fn transaction_by_number_matches_stored_blocks_and_statuses_at_the_head_and_an_older_block() {
-    let node = tests::native(false);
+    let node = tests::native();
     let older = read::import_storage(&node, holding(1, &raw::typed(1)));
     let head = read::import_storage(&node, holding(2, &raw::typed(2)));
     node.client.finalize_block(older.hash(), None, true).unwrap();
     for (hash, selectors) in [
-        (
-            head.hash(),
-            vec![
-                json!("latest"),
-                json!(head.number),
-                json!(head.number.to_string()),
-                json!(format!("0x{:x}", head.number)),
-                json!({"blockNumber":format!("0x{:x}",head.number)}),
-            ],
-        ),
+        (head.hash(), vec![json!("latest"), json!(head.number)]),
         (older.hash(), vec![json!(older.number), json!("safe"), json!("finalized")]),
     ] {
         let (block, statuses) = current(&node, hash);
         for selector in selectors {
             for index in 0..2 {
-                for position in
-                    [json!(index), json!(index.to_string()), json!(format!("0x{index:x}"))]
-                {
-                    assert_eq!(
-                        tests::result(&node.module, METHOD, json!([selector, position])).await,
-                        expected(&block, &statuses, index)
-                    );
-                }
+                assert_eq!(
+                    tests::result(&node.module, METHOD, json!([selector, index])).await,
+                    expected(&block, &statuses, index)
+                );
             }
         }
     }
@@ -154,7 +139,7 @@ async fn transaction_by_number_matches_stored_blocks_and_statuses_at_the_head_an
 
 #[tokio::test]
 async fn transaction_by_number_decodes_protected_legacy_signatures() {
-    let node = tests::native(false);
+    let node = tests::native();
     let mut signed = block::transaction(9);
     signed.signature =
         TransactionSignature::new(1925, H256::from_low_u64_be(1), H256::from_low_u64_be(2))
@@ -174,7 +159,7 @@ async fn transaction_by_number_decodes_protected_legacy_signatures() {
 
 #[tokio::test]
 async fn transaction_by_number_uses_finalized_coordinates_for_pre_block() {
-    let node = tests::native(false);
+    let node = tests::native();
     let mut committed = raw::typed(1);
     committed.header.number = (node.client.info().best_number + 2).into();
     let mut supplied = committed.clone();
@@ -214,7 +199,7 @@ async fn transaction_by_number_uses_finalized_coordinates_for_pre_block() {
 
 #[tokio::test]
 async fn transaction_by_number_returns_null_for_absent_positions_without_reading_statuses() {
-    let node = tests::native(false);
+    let node = tests::native();
     let _ = read::import_storage(&node, code(1, Some(raw::typed(1).encode()), Some(vec![2])));
     for index in [json!(4), json!(100), json!(u64::MAX), json!("0xffffffffffffffff")] {
         assert_eq!(
@@ -229,7 +214,7 @@ async fn transaction_by_number_returns_null_for_absent_positions_without_reading
 
 #[tokio::test]
 async fn transaction_by_number_refuses_missing_fee_sources() {
-    let node = tests::native(false);
+    let node = tests::native();
     let _ = read::import_storage(&node, code(1, Some(raw::typed(1).encode()), Some(vec![2])));
     for index in [2, 3] {
         let answer = tests::response(&node.module, METHOD, json!(["latest", index])).await;
@@ -241,7 +226,7 @@ async fn transaction_by_number_refuses_missing_fee_sources() {
 
 #[tokio::test]
 async fn transaction_by_number_refuses_missing_or_malformed_statuses() {
-    let node = tests::native(false);
+    let node = tests::native();
     let block = raw::typed(1);
     let valid = statuses(1, &block).encode();
     let mut trailing = valid.clone();
@@ -262,7 +247,7 @@ async fn transaction_by_number_refuses_missing_or_malformed_statuses() {
 
 #[tokio::test]
 async fn transaction_by_number_cannot_reuse_statuses_below_the_state_window() {
-    let node = tests::native(false);
+    let node = tests::native();
     let committed = raw::typed(1);
     let _ = read::import_storage(&node, holding(1, &committed));
     let selected =
@@ -341,7 +326,7 @@ fn pending_recovers_each_signed_envelope_and_has_no_inclusion_coordinates() {
 
 #[tokio::test]
 async fn unknown_hashes_answer_null_where_frontier_does_and_coverage_errors_elsewhere() {
-    let node = tests::native(false);
+    let node = tests::native();
     let unknown = H256::repeat_byte(0xAB);
     let nulls = [
         ("eth_getTransactionByHash", json!([unknown])),
@@ -389,7 +374,7 @@ async fn unknown_hashes_answer_null_where_frontier_does_and_coverage_errors_else
     }
     for (method, params) in [
         ("eth_getLogs", json!([{"blockHash":unknown}])),
-        ("eth_getBalance", json!([H160::zero(), {"blockHash":unknown}])),
+        ("eth_getBalance", json!([sp_core::H160::zero(), {"blockHash":unknown}])),
         ("eth_feeHistory", json!(["0x1", {"blockHash":unknown}, []])),
     ] {
         let answer = tests::response(&node.module, method, params).await;

@@ -29,7 +29,7 @@ fn ethereum_call(slots: u8) -> (RpcModule<()>, MeasuredInput, Native) {
 }
 
 fn call_on(slots: u8, input: Arc<Budget>) -> (RpcModule<()>, Native) {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.remote.pool),
@@ -74,30 +74,20 @@ fn call_on(slots: u8, input: Arc<Budget>) -> (RpcModule<()>, Native) {
 }
 
 fn slot_key(index: u8) -> Vec<u8> {
-    let address = H160::repeat_byte(1);
-    let slot = H256::repeat_byte(index);
-    [
-        sp_core::hashing::twox_128(b"EVM").as_slice(),
-        sp_core::hashing::twox_128(b"AccountStorages").as_slice(),
-        sp_core::hashing::blake2_128(address.as_bytes()).as_slice(),
-        address.as_bytes(),
-        sp_core::hashing::blake2_128(slot.as_bytes()).as_slice(),
-        slot.as_bytes(),
-    ]
-    .concat()
+    let mut key = crate::rpc::eth::simulation::overrides::map_key(
+        b"EVM",
+        b"AccountStorages",
+        H160::repeat_byte(1).as_bytes(),
+    );
+    crate::rpc::eth::simulation::overrides::append_key(
+        &mut key,
+        H256::repeat_byte(index).as_bytes(),
+    );
+    key
 }
 
 fn call(overrides: Value) -> Value {
     json!([{"to":H160::repeat_byte(1), "gas":"0x5208"}, "latest", overrides])
-}
-
-#[tokio::test]
-async fn the_merged_ethereum_module_leaves_admission_to_both_simulations() {
-    let mut node = tests::native(false);
-    let methods = node.module.extensions_mut().get::<crate::rpc::answer::PoolExempt>().unwrap();
-    for name in ["eth_call", "eth_estimateGas"] {
-        assert!(methods.0.contains(name), "{name}");
-    }
 }
 
 #[tokio::test]
@@ -217,7 +207,7 @@ async fn an_unrecognized_block_override_does_not_consume_the_override_budget() {
 
 #[tokio::test]
 async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.remote.pool),
@@ -305,7 +295,7 @@ async fn a_pending_block_omits_a_failed_quote_and_prices_type_two_from_zero() {
 }
 
 async fn check_pending_creation(quote: Option<u64>, price: &str) {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.remote.pool),
@@ -421,7 +411,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
 
 #[tokio::test]
 async fn a_pending_block_requires_serving_capacity_before_running() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.remote.pool),

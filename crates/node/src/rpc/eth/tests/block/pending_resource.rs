@@ -25,9 +25,9 @@ const WALL: u64 = UNROUNDED - SLOT_MILLIS;
 
 #[tokio::test]
 async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
-    let best = import_parent(&node, &simulation, 6_000).await;
+    let best = import_parent(&node, 6_000).await;
     let old = Arc::downgrade(&node.remote.local_pool.snapshot());
     let _permit_guard = simulation.serving.try_acquire().unwrap();
     let mut extensions = Extensions::new();
@@ -54,7 +54,7 @@ async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication()
 
 #[tokio::test]
 async fn a_pending_call_waiting_for_the_pool_view_holds_only_its_connection_slot() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let _ = tests::read::import(&node, runtime_code());
     let mut rpc = pending_module(&simulation, || WALL);
@@ -68,9 +68,9 @@ async fn a_pending_call_waiting_for_the_pool_view_holds_only_its_connection_slot
 
 #[tokio::test]
 async fn a_paused_connection_yields_the_pending_prefix_to_another_connection() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
-    let best = import_parent(&node, &simulation, 6_000).await;
+    let best = import_parent(&node, 6_000).await;
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
     let _ = simulation.pool.submit_one(best, TransactionSource::Local, transaction).await.unwrap();
     let _ = simulation.pool.ready_for_block(&best, None).await.unwrap();
@@ -98,9 +98,9 @@ async fn a_paused_connection_yields_the_pending_prefix_to_another_connection() {
 
 #[tokio::test]
 async fn a_pending_prefix_waiter_leaves_the_other_serving_permit_free() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
-    let best = import_parent(&node, &simulation, 6_000).await;
+    let best = import_parent(&node, 6_000).await;
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
     let _ = simulation.pool.submit_one(best, TransactionSource::Local, transaction).await.unwrap();
     let _ = simulation.pool.ready_for_block(&best, None).await.unwrap();
@@ -125,9 +125,9 @@ async fn a_pending_prefix_waiter_leaves_the_other_serving_permit_free() {
 
 #[tokio::test]
 async fn a_failed_pending_prefix_is_built_again_by_the_next_call() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
-    let _ = import_parent(&node, &simulation, 6_000).await;
+    let _ = import_parent(&node, 6_000).await;
     // The fixture traps when asked for inherents beyond its last slot.
     let rpc = pending_module(&simulation, || SECOND);
     for attempts in 1..=2 {
@@ -140,9 +140,9 @@ async fn a_failed_pending_prefix_is_built_again_by_the_next_call() {
 
 #[tokio::test]
 async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_changes() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
-    let best = import_parent(&node, &simulation, 6_000).await;
+    let best = import_parent(&node, 6_000).await;
     let within = pending_module(&simulation, || WALL);
     let later_in_slot = pending_module(&simulation, || 17_999);
     let next_slot = pending_module(&simulation, || 18_000);
@@ -165,7 +165,7 @@ async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_c
     assert_eq!(pending_balance(&next_slot).await, "0x18");
     assert_eq!(node.memo.executions(), 3);
 
-    let new_best = import_parent(&node, &simulation, 12_000).await;
+    let new_best = import_parent(&node, 12_000).await;
     assert_ne!(new_best, best);
     assert_eq!(pending_balance(&next_slot).await, "0x18");
     assert_eq!(node.memo.executions(), 4);
@@ -173,9 +173,9 @@ async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_c
 
 #[tokio::test]
 async fn pending_transaction_count_includes_ready_native_extrinsics() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
-    let best = import_parent(&node, &simulation, 6_000).await;
+    let best = import_parent(&node, 6_000).await;
     let rpc = pending_module(&simulation, || WALL);
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
     let hash = simulation.pool.hash_of(&transaction);
@@ -195,9 +195,9 @@ async fn pending_transaction_count_includes_ready_native_extrinsics() {
 
 #[tokio::test]
 async fn pending_requests_keep_the_original_timestamp_when_slot_start_is_too_early() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
-    let _ = import_parent(&node, &simulation, 15_500).await;
+    let _ = import_parent(&node, 15_500).await;
     let rpc = pending_module(&simulation, || WALL);
 
     assert_eq!(pending_balance(&rpc).await, "0x13");
@@ -225,7 +225,7 @@ async fn pending_balance(rpc: &RpcModule<()>) -> Value {
     tests::result(rpc, "eth_getBalance", json!([sp_core::H160::zero(), "pending"])).await
 }
 
-async fn import_parent(node: &Native, _simulation: &Simulation, timestamp: u64) -> H256 {
+async fn import_parent(node: &Native, timestamp: u64) -> H256 {
     let mut key = sp_core::hashing::twox_128(b"Timestamp").to_vec();
     key.extend(sp_core::hashing::twox_128(b"Now"));
     let best = tests::read::import_storage(

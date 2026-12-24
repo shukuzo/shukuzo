@@ -42,7 +42,7 @@ pub(crate) fn append(node: &Native, logs: Vec<DigestItem>) -> Header {
 
 #[tokio::test]
 async fn count_matches_runtime_at_the_head_and_an_older_kept_block() {
-    let node = tests::native(false);
+    let node = tests::native();
     let older = read::import_storage(&node, block::code(1, Some(populated(1, 4).encode())));
     let head = read::import_storage(&node, block::code(2, Some(populated(2, 17).encode())));
     node.client.finalize_block(older.hash(), None, true).unwrap();
@@ -50,21 +50,10 @@ async fn count_matches_runtime_at_the_head_and_an_older_kept_block() {
     let latest = expected(&node, head.hash());
     assert_eq!(earlier, "0x4");
     assert_eq!(latest, "0x11");
-    for selector in [
-        json!("latest"),
-        json!(head.number),
-        json!(head.number.to_string()),
-        json!(format!("0x{:x}", head.number)),
-        json!({"blockNumber":format!("0x{:x}",head.number)}),
-    ] {
+    for selector in [json!("latest"), json!(head.number)] {
         assert_eq!(tests::result(&node.module, METHOD, json!([selector])).await, latest);
     }
-    for selector in [
-        json!(older.number),
-        json!(format!("0x{:x}", older.number)),
-        json!("safe"),
-        json!("finalized"),
-    ] {
+    for selector in [json!(older.number), json!("safe"), json!("finalized")] {
         assert_eq!(tests::result(&node.module, METHOD, json!([selector])).await, earlier);
     }
     assert_eq!(
@@ -76,7 +65,7 @@ async fn count_matches_runtime_at_the_head_and_an_older_kept_block() {
 
 #[tokio::test]
 async fn count_distinguishes_absent_empty_and_malformed_runtime_blocks() {
-    let node = tests::native(false);
+    let node = tests::native();
     let _ = read::import_storage(&node, block::code(1, None));
     assert_eq!(tests::result(&node.module, METHOD, json!(["latest"])).await, Value::Null);
     let valid = populated(2, 0).encode();
@@ -94,7 +83,7 @@ async fn count_distinguishes_absent_empty_and_malformed_runtime_blocks() {
 
 #[tokio::test]
 async fn count_uses_complete_digests_below_the_state_window_without_runtime_calls() {
-    let node = tests::native(false);
+    let node = tests::native();
     let block = populated(1, 17);
     let _ = read::import_storage(&node, block::code(1, Some(block.encode())));
     for (log, count) in [
@@ -127,7 +116,7 @@ async fn count_uses_complete_digests_below_the_state_window_without_runtime_call
 
 #[tokio::test]
 async fn count_requires_kept_state_for_a_hash_only_digest() {
-    let node = tests::native(false);
+    let node = tests::native();
     let _ = read::import_storage(&node, block::code(1, Some(populated(1, 17).encode())));
     let selected =
         append(&node, vec![DigestItem::Consensus(*b"fron", (3_u8, H256::repeat_byte(7)).encode())]);
@@ -143,7 +132,7 @@ async fn count_requires_kept_state_for_a_hash_only_digest() {
 
 #[tokio::test]
 async fn hash_lookup_verifies_candidates_across_finality_and_refuses_duplicate_occurrences() {
-    let node = tests::native(false);
+    let node = tests::native();
     let first_hash = H256::from_low_u64_be(1);
     let collision = H256::from_low_u64_be(2);
     let log = |hash: H256, count: usize| {
@@ -174,7 +163,7 @@ async fn hash_lookup_verifies_candidates_across_finality_and_refuses_duplicate_o
 
 #[tokio::test]
 async fn block_base_fee_uses_the_parent_for_both_selectors() {
-    let node = tests::native(false);
+    let node = tests::native();
     let block = block::block(1);
     let code = |quote: u64| {
         let price =

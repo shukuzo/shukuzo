@@ -44,7 +44,7 @@ impl<'de> Deserialize<'de> for H64 {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum BlockNumberOrHash {
     Number(u64),
     Hash {
@@ -250,4 +250,110 @@ pub(crate) struct AuthorizationListItem {
     signature_r: H256,
     #[serde(rename = "s")]
     signature_s: H256,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_selector_parses_all_valid_spellings_and_rejects_malformed_inputs() {
+        let hash = H256::repeat_byte(7);
+        let hash_hex = format!("{hash:#x}");
+        for (input, expected) in [
+            (r#""latest""#.to_owned(), BlockNumberOrHash::Latest),
+            (r#""earliest""#.to_owned(), BlockNumberOrHash::Earliest),
+            (r#""pending""#.to_owned(), BlockNumberOrHash::Pending),
+            (r#""safe""#.to_owned(), BlockNumberOrHash::Safe),
+            (r#""finalized""#.to_owned(), BlockNumberOrHash::Finalized),
+            ("0".to_owned(), BlockNumberOrHash::Number(0)),
+            (u64::MAX.to_string(), BlockNumberOrHash::Number(u64::MAX)),
+            (r#""42""#.to_owned(), BlockNumberOrHash::Number(42)),
+            (r#""0x2a""#.to_owned(), BlockNumberOrHash::Number(42)),
+            (r#"{"blockNumber":"0x2a"}"#.to_owned(), BlockNumberOrHash::Number(42)),
+            (
+                r#"{"blockNumber":"0x2a","requireCanonical":true}"#.to_owned(),
+                BlockNumberOrHash::Number(42),
+            ),
+            (
+                format!(r#"{{"blockHash":"{hash_hex}"}}"#),
+                BlockNumberOrHash::Hash { hash, canonical: false },
+            ),
+            (
+                format!(r#"{{"blockHash":"{hash_hex}","requireCanonical":true}}"#),
+                BlockNumberOrHash::Hash { hash, canonical: true },
+            ),
+            (
+                format!(r#"{{"requireCanonical":true,"blockHash":"{hash_hex}"}}"#),
+                BlockNumberOrHash::Hash { hash, canonical: true },
+            ),
+        ] {
+            let parsed: BlockNumberOrHash = serde_json::from_str(&input).unwrap();
+            assert_eq!(parsed, expected, "{input}");
+        }
+
+        for (input, prefix) in [
+            ("null", ""),
+            ("-1", ""),
+            ("1.5", ""),
+            (r#""unknown""#, "Invalid block number"),
+            ("{}", "Invalid block selector"),
+            (r#"{"blockNumber":"42"}"#, "Invalid block number: missing 0x prefix"),
+            (r#"{"unknown":"0x1"}"#, "unknown field `unknown`"),
+            (r#"{"$serde_json::private::Number":"2"}"#, "unknown field"),
+            (
+                &format!(r#"{{"blockHash":"{hash_hex}","blockNumber":"0x1"}}"#),
+                "Invalid block selector",
+            ),
+            (
+                &format!(r#"{{"blockNumber":"0x1","blockHash":"{hash_hex}"}}"#),
+                "Invalid block selector",
+            ),
+            (&format!(r#"{{"blockHash":"{hash_hex}","requireCanonical":"true"}}"#), "invalid type"),
+            (r#"{"blockNumber":"0x1","blockNumber":"0x2"}"#, "duplicate field `blockNumber`"),
+            (
+                &format!(r#"{{"blockHash":"{hash_hex}","blockHash":"{hash_hex}"}}"#),
+                "duplicate field `blockHash`",
+            ),
+            (
+                &format!(
+                    r#"{{"blockHash":"{hash_hex}","requireCanonical":false,"requireCanonical":true}}"#
+                ),
+                "duplicate field `requireCanonical`",
+            ),
+        ] {
+            let error = serde_json::from_str::<BlockNumberOrHash>(input).unwrap_err().to_string();
+            assert!(error.starts_with(prefix), "{input}: {error}");
+        }
+
+        // Invalid value on the first occurrence fails before the duplicate check runs.
+        for input in [
+            r#"{"blockNumber":"invalid","blockNumber":"0x1"}"#,
+            r#"{"blockNumber":false,"blockNumber":"0x1"}"#,
+            &format!(r#"{{"blockHash":"invalid","blockHash":"{hash_hex}"}}"#),
+            &format!(
+                r#"{{"blockHash":"{hash_hex}","requireCanonical":"invalid","requireCanonical":true}}"#
+            ),
+        ] {
+            let error = serde_json::from_str::<BlockNumberOrHash>(input).unwrap_err().to_string();
+            assert!(!error.starts_with("duplicate field"), "{input}: {error}");
+        }
+    }
+
+    #[test]
+    fn index_parses_decimal_and_hex_and_rejects_invalid_shapes() {
+        for (input, expected) in [("0", 0), (r#""0""#, 0), (r#""0x0""#, 0), (r#""0x2a""#, 42)] {
+            assert_eq!(serde_json::from_str::<Index>(input).unwrap().get(), expected, "{input}");
+        }
+        for input in [
+            "-1",
+            "1.5",
+            r#""0xg""#,
+            r#""bad""#,
+            r#""0x10000000000000000""#,
+            r#"{"$serde_json::private::Number":"1"}"#,
+        ] {
+            assert!(serde_json::from_str::<Index>(input).is_err(), "{input}");
+        }
+    }
 }

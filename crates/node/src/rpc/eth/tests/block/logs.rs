@@ -55,7 +55,7 @@ const METHOD: &str = "eth_getLogs";
 
 /// The M3:2048 bloom of `logs`, each accruing its address and topics as yellow paper section
 /// 4.3.1 defines it.
-pub(crate) fn accrued<'log>(logs: impl IntoIterator<Item = &'log ethereum::Log>) -> [u8; 256] {
+fn accrued<'log>(logs: impl IntoIterator<Item = &'log ethereum::Log>) -> [u8; 256] {
     let mut bloom = [0; 256];
     for log in logs {
         let topics = log.topics.iter().map(sp_core::H256::as_bytes);
@@ -106,7 +106,7 @@ fn installed(node: &Native, seed: u8, receipts: Option<Vec<ReceiptV4>>) -> u32 {
 
 #[tokio::test]
 async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
-    let node = tests::native(false);
+    let node = tests::native();
     let first = installed(&node, 11, Some(receipts(11)));
     let second = installed(&node, 12, Some(receipts(12)));
     let lower = format!("{first:#x}");
@@ -187,7 +187,7 @@ async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
 
 #[tokio::test]
 async fn a_missing_middle_receipt_fails_the_whole_log_range() {
-    let node = tests::native(false);
+    let node = tests::native();
     let first = installed(&node, 11, Some(receipts(11)));
     let _ = installed(&node, 12, None);
     let _ = installed(&node, 13, Some(receipts(13)));
@@ -199,7 +199,7 @@ async fn a_missing_middle_receipt_fails_the_whole_log_range() {
 
 #[tokio::test]
 async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() {
-    let node = tests::native(false);
+    let node = tests::native();
     let too_many = vec![sp_core::H256::zero(); 1025];
     for filter in [
         json!({"blockHash":sp_core::H256::zero(),"fromBlock":"latest"}),
@@ -215,7 +215,7 @@ async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() 
 
 #[tokio::test]
 async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_in_order() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let filters = crate::rpc::eth::filters::module(
         node.calls(),
@@ -277,7 +277,7 @@ async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_i
 
 #[tokio::test]
 async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open_subscriptions() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let parent = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     assert_eq!(node.client.info().best_hash, parent.hash());
     let _tasks = subscriptions(&mut node);
@@ -365,7 +365,7 @@ fn subscriptions_with(
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_block() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let height = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let held = node.pool.try_acquire().unwrap();
@@ -402,7 +402,7 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
 
 #[tokio::test]
 async fn non_log_subscriptions_ignore_log_selector_conflicts() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let _tasks = subscriptions(&mut node);
     let filter = json!({"blockHash": sp_core::H256::zero(), "fromBlock": "latest"});
     for kind in ["newHeads", "syncing", "newPendingTransactions"] {
@@ -437,7 +437,7 @@ fn gated() -> std::time::Instant {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
-    let node = tests::native(false);
+    let node = tests::native();
     let number = installed(&node, 11, Some(receipts(11)));
     let pool = Arc::new(Semaphore::new(2));
     let input = crate::rpc::server::input().unwrap();
@@ -546,7 +546,7 @@ async fn subscribe(
 
 #[tokio::test]
 async fn a_drained_subscription_reply_releases_the_request_answer_account() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let _tasks = subscriptions(&mut node);
     let mut connections = observe_connections(&mut node);
     let (server, _methods) = subscription_server(&node, 1);
@@ -568,7 +568,7 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
 
 #[tokio::test(start_paused = true)]
 async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let _ = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let rpc = sc_service::RpcHandlers::new(Arc::new(node.module.clone()), Vec::new());
@@ -595,7 +595,7 @@ async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscribed_head_waits_for_its_own_connection_slots_only() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let _ = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let mut connections = observe_connections(&mut node);
@@ -660,7 +660,7 @@ fn working() -> std::time::Instant {
 
 #[tokio::test(start_paused = true)]
 async fn one_log_update_counts_work_across_its_blocks_but_excludes_admission() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let common = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     let old = tests::read::import_storage(&node, code(12, Some(receipts(12))));
     let side =
@@ -716,7 +716,7 @@ async fn wait_slots(connection: &Connection, free: usize) {
 #[tokio::test]
 async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
     for accepted in [false, true] {
-        let mut node = tests::native(false);
+        let mut node = tests::native();
         if accepted {
             let _ = installed(&node, 11, Some(receipts(11)));
         }
@@ -767,7 +767,7 @@ async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn more_subscriptions_than_call_slots_receive_each_ethereum_head() {
     for count in [3_u32, 4] {
-        let mut node = tests::native(false);
+        let mut node = tests::native();
         let _ = installed(&node, 11, Some(receipts(11)));
         let _tasks = subscriptions(&mut node);
         let (server, _methods) = subscription_server(&node, count as usize);
@@ -799,7 +799,7 @@ async fn more_subscriptions_than_call_slots_receive_each_ethereum_head() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_subscriptions_send_their_current_items_with_two_ethereum_subscriptions_idle() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let best = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     let finalized = node.client.header(node.client.info().finalized_hash).unwrap().unwrap();
     let version = node.client.runtime_version_at(best.hash()).unwrap();
@@ -838,10 +838,9 @@ async fn native_subscriptions_send_their_current_items_with_two_ethereum_subscri
     shukuzo_test_utils::wait::completed("the RPC server stops", stopped.stopped()).await;
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn subscription_with_block_hash_delivers_only_matching_block() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let _ = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let target = mined(13).header.hash();
@@ -857,11 +856,8 @@ async fn subscription_with_block_hash_delivers_only_matching_block() {
     let _ = installed(&node, 12, Some(receipts(12)));
     let other_log = next_json("block 12 log on unfiltered feed", &mut all_logs).await;
     assert_eq!(other_log["blockNumber"], "0xc");
-    let _ = tokio::time::timeout(Duration::from_millis(50), matching.next::<Value>())
-        .await
-        .unwrap_err();
 
-    // Block 13 matches `target`, so `matching` must deliver its logs.
+    // Block 13 matches `target`, so `matching` must deliver its logs first (proving block 12 was skipped).
     let _ = installed(&node, 13, Some(receipts(13)));
     let matched_log = next_json("block 13 log on blockHash feed", &mut matching).await;
     assert_eq!(matched_log["blockNumber"], "0xd");
@@ -870,7 +866,7 @@ async fn subscription_with_block_hash_delivers_only_matching_block() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_subscribers() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let common = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     let _tasks = subscriptions(&mut node);
 
@@ -917,7 +913,7 @@ async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_sub
 
 #[tokio::test]
 async fn pool_exempt_reads_wait_for_serving_pool_permits() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let filters = crate::rpc::eth::filters::module(
         node.calls(),
@@ -957,7 +953,7 @@ async fn pool_exempt_reads_wait_for_serving_pool_permits() {
 
 #[tokio::test]
 async fn log_subscription_with_symbolic_from_block_keeps_burst_blocks() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let _ = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let mut sub = node

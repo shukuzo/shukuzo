@@ -58,7 +58,7 @@ pub(crate) fn expected(receipts: &[ReceiptV4]) -> Value {
 
 #[tokio::test]
 async fn raw_receipts_match_stored_envelopes_at_the_head_and_an_older_kept_block() {
-    let node = tests::native(false);
+    let node = tests::native();
     let older = read::import_storage(&node, code(1, Some(receipts(1).encode())));
     let head = read::import_storage(&node, code(2, Some(receipts(2).encode())));
     node.client.finalize_block(older.hash(), None, true).unwrap();
@@ -66,13 +66,7 @@ async fn raw_receipts_match_stored_envelopes_at_the_head_and_an_older_kept_block
     let committed = current(&node, head.hash());
     let latest = expected(&committed);
     assert_ne!(earlier, latest);
-    for selector in [
-        json!("latest"),
-        json!(head.number),
-        json!(head.number.to_string()),
-        json!(format!("0x{:x}", head.number)),
-        json!({"blockNumber":format!("0x{:x}",head.number)}),
-    ] {
+    for selector in [json!("latest"), json!(head.number)] {
         assert_eq!(tests::result(&node.module, METHOD, json!([selector])).await, latest);
     }
     for selector in [json!(older.number), json!("safe"), json!("finalized")] {
@@ -94,7 +88,7 @@ async fn raw_receipts_match_stored_envelopes_at_the_head_and_an_older_kept_block
 
 #[tokio::test]
 async fn raw_receipts_distinguish_an_authenticated_empty_set_from_missing_or_malformed_sources() {
-    let node = tests::native(false);
+    let node = tests::native();
     let answer = tests::response(&node.module, METHOD, json!(["latest"])).await;
     assert_eq!(
         answer["error"],
@@ -115,7 +109,7 @@ async fn raw_receipts_distinguish_an_authenticated_empty_set_from_missing_or_mal
 
 #[tokio::test]
 async fn raw_receipts_require_kept_state_even_with_a_complete_block_digest() {
-    let node = tests::native(false);
+    let node = tests::native();
     let _ = read::import_storage(&node, code(1, Some(receipts(1).encode())));
     let selected = number::append(
         &node,
@@ -137,7 +131,7 @@ async fn raw_receipts_require_kept_state_even_with_a_complete_block_digest() {
 
 #[tokio::test]
 async fn raw_receipts_do_not_read_unrelated_block_digests() {
-    let node = tests::native(false);
+    let node = tests::native();
     let _ = read::import_storage(&node, code(1, Some(receipts(1).encode())));
     let selected = number::append(&node, vec![DigestItem::Consensus(*b"fron", vec![u8::MAX])]);
     assert_eq!(

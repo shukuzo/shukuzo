@@ -20,7 +20,7 @@ use crate::rpc::eth::tests::{self, Native, read};
 
 #[tokio::test]
 async fn pending_nonce_advances_only_matching_first_ready_tags() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let account = H160::repeat_byte(1);
     let other = H160::repeat_byte(2);
@@ -205,7 +205,7 @@ async fn pending_runtime(
     best_gas: u64,
     pending_gas: u64,
 ) -> (Native, jsonrpsee::RpcModule<()>) {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let changes = execution_runtime(version, best_gas, pending_gas, false, &[]);
     let best = read::import_storage(&node, changes).hash();
@@ -279,15 +279,11 @@ fn execution_runtime(
     let provider = data.put(&validation(37, Vec::new()));
     let dependent = data.put(&validation(38, vec![vec![37]]));
     let address = H160::repeat_byte(1);
-    let override_key = data.put(
-        &[
-            sp_core::hashing::twox_128(b"EVM").as_slice(),
-            sp_core::hashing::twox_128(b"AccountCodes").as_slice(),
-            sp_core::hashing::blake2_128(address.as_bytes()).as_slice(),
-            address.as_bytes(),
-        ]
-        .concat(),
-    );
+    let override_key = data.put(&crate::rpc::eth::simulation::overrides::map_key(
+        b"EVM",
+        b"AccountCodes",
+        address.as_bytes(),
+    ));
     let override_call = data.put(&call(0x33, 29_000));
     let override_creation = data.put(&vec![0x44_u8].encode());
     let mut fixed = exports(version, 3, inherents).to_vec();
@@ -373,7 +369,7 @@ async fn pending_estimation_uses_the_best_block_gas_limit() {
 #[tokio::test]
 async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
     for inherent in [false, true] {
-        let node = tests::native(false);
+        let node = tests::native();
         let simulation = node.simulation();
         let extrinsics = [development::extrinsic(37), development::extrinsic(38)];
         let inherents = if inherent { &extrinsics[..] } else { &[] };
@@ -403,7 +399,7 @@ async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
 }
 
 fn parity_runtime(created_code: bool) -> (Native, jsonrpsee::RpcModule<()>) {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let sender = H160::repeat_byte(2);
     let to = H160::repeat_byte(1);
@@ -581,7 +577,7 @@ fn ordinary_upper_probe_keeps_its_verified_gas_when_used_gas_is_insufficient() {
                     "0x5dc0"
                 );
             }
-            let node = tests::native(false);
+            let node = tests::native();
             let code = midpoint_runtime([passed, failed], sufficient);
             let _ = read::import_storage(&node, stored_block(code));
             let simulation = node.simulation();
@@ -675,7 +671,7 @@ async fn creation_estimate_verifies_gas_without_reading_the_created_code() {
 
 #[tokio::test]
 async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in_one_call() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let waiting = [development::extrinsic(7), development::extrinsic(8)];
     let found = tests::block::raw::typed(1).transactions;
@@ -732,7 +728,7 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
 
 #[tokio::test]
 async fn pending_transaction_subscribers_share_one_filter_execution() {
-    let node = tests::native(false);
+    let node = tests::native();
     let simulation = node.simulation();
     let transaction = development::extrinsic(7);
     let found = tests::block::raw::typed(1).transactions;

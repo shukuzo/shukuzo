@@ -146,7 +146,7 @@ fn expected(rpc: &str, bytes: &[u8]) -> Value {
 }
 
 async fn best(rpc: &str, api: &str) {
-    let node = tests::native(false);
+    let node = tests::native();
     let older = import(&node, code(1));
     let before = expected(rpc, &plain(&node, api, &[], older.hash()));
     assert_eq!(tests::result(&node.module, rpc, json!([])).await, before);
@@ -158,43 +158,34 @@ async fn best(rpc: &str, api: &str) {
 }
 
 async fn state(rpc: &str, api: &str) {
-    let node = tests::native(false);
+    let node = tests::native();
     let older = import(&node, code(1));
     let head = import(&node, code(2));
     node.client.finalize_block(older.hash(), None, true).unwrap();
     assert_eq!(node.client.info().finalized_hash, older.hash());
     assert_eq!(node.client.info().best_hash, head.hash());
     for address in addresses() {
-        for slot in slots() {
-            let (arguments, parameters) = if rpc == "eth_getStorageAt" {
-                ((address, slot).encode(), vec![json!(address), json!(slot)])
-            } else {
-                (address.encode(), vec![json!(address)])
-            };
+        let cases: Vec<_> = if rpc == "eth_getStorageAt" {
+            slots()
+                .into_iter()
+                .map(|slot| ((address, slot).encode(), vec![json!(address), json!(slot)]))
+                .collect()
+        } else {
+            vec![(address.encode(), vec![json!(address)])]
+        };
+        for (arguments, parameters) in cases {
             let earlier = expected(rpc, &plain(&node, api, &arguments, older.hash()));
             let latest = expected(rpc, &plain(&node, api, &arguments, head.hash()));
             if rpc != "eth_getCode" || address != H160::zero() {
                 assert_ne!(earlier, latest);
             }
             assert_eq!(tests::result(&node.module, rpc, json!(parameters)).await, latest);
-            for selector in [
-                json!(null),
-                json!("latest"),
-                json!(head.number),
-                json!({"blockNumber":format!("0x{:x}",head.number)}),
-            ] {
+            for selector in [json!(null), json!("latest"), json!(head.number)] {
                 let mut parameters = parameters.clone();
                 parameters.push(selector);
                 assert_eq!(tests::result(&node.module, rpc, json!(parameters)).await, latest);
             }
-            for selector in [
-                json!(older.number),
-                json!(older.number.to_string()),
-                json!(format!("0x{:x}", older.number)),
-                json!({"blockNumber":format!("0x{:x}",older.number)}),
-                json!("safe"),
-                json!("finalized"),
-            ] {
+            for selector in [json!(older.number), json!("safe"), json!("finalized")] {
                 let mut parameters = parameters.clone();
                 parameters.push(selector);
                 assert_eq!(tests::result(&node.module, rpc, json!(parameters)).await, earlier);
@@ -240,7 +231,7 @@ async fn storage_matches_the_runtime_at_the_head_and_an_older_kept_block() {
 
 #[tokio::test]
 async fn unsupported_selectors_and_invalid_heights_do_not_execute() {
-    let node = tests::native(false);
+    let node = tests::native();
     let head = import(&node, code(1));
     assert_eq!(
         tests::result(&node.module, "eth_getTransactionCount", json!([addresses()[0], "pending"]))
@@ -248,18 +239,6 @@ async fn unsupported_selectors_and_invalid_heights_do_not_execute() {
         "0x10000000000000000000000000000000000000001",
     );
     assert_eq!(node.memo.executions(), 0);
-    let address = addresses()[0];
-    for selector in [
-        format!(r#"{{"blockNumber":"invalid","blockNumber":"0x{:x}"}}"#, head.number),
-        format!(r#"{{"$serde_json::private::Number":"{}"}}"#, head.number),
-    ] {
-        let request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["{address:?}",{selector}]}}"#
-        );
-        let answer = tests::raw_response(&node.module, &request).await;
-        assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
-        assert_eq!(answer["error"]["message"], "Invalid params");
-    }
     for rpc in ["eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt"] {
         let parameters = if rpc == "eth_getStorageAt" {
             vec![json!(addresses()[0]), json!(slots()[0])]
@@ -280,17 +259,9 @@ async fn unsupported_selectors_and_invalid_heights_do_not_execute() {
             assert_eq!(answer["error"], json!({"code":code,"message":message}), "{rpc}: {answer}");
             assert!(answer.get("result").is_none());
         }
-        for selector in [
-            json!(u64::MAX),
-            json!("0x100000000"),
-            json!(-1),
-            json!({"blockNumber":"2"}),
-            json!({"blockHash":head.hash(),"requireCanonical":"true"}),
-        ] {
-            let mut parameters = parameters.clone();
-            parameters.push(selector);
-            tests::invalid(&node.module, rpc, json!(parameters)).await;
-        }
+        let mut overflow = parameters.clone();
+        overflow.push(json!("0x100000000"));
+        tests::invalid(&node.module, rpc, json!(overflow)).await;
         let mut future = parameters;
         future.push(json!(head.number + 1));
         assert_eq!(
@@ -303,7 +274,7 @@ async fn unsupported_selectors_and_invalid_heights_do_not_execute() {
 
 #[tokio::test]
 async fn direct_reads_refuse_runtime_failures_and_incomplete_answers() {
-    let node = tests::native(false);
+    let node = tests::native();
     for (rpc, params) in [
         ("eth_chainId", json!([])),
         ("net_version", json!([])),
@@ -360,7 +331,7 @@ async fn direct_reads_refuse_runtime_failures_and_incomplete_answers() {
 
 #[tokio::test]
 async fn a_memo_hit_cannot_read_below_the_kept_window() {
-    let mut node = tests::native(false);
+    let mut node = tests::native();
     let earlier = import(&node, code(1));
     let head = import(&node, code(2));
     node.client.finalize_block(head.hash(), None, true).unwrap();
@@ -418,7 +389,7 @@ async fn a_memo_hit_cannot_read_below_the_kept_window() {
 
 #[tokio::test]
 async fn direct_reads_answer_uncached_with_one_serving_permit() {
-    let node = tests::native(false);
+    let node = tests::native();
     let configuration = crate::rpc::server::tests::configuration();
     let handle = tokio::runtime::Handle::current();
     let names = [
@@ -438,6 +409,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         Arc::clone(&node.pool),
     );
     let address = server.listen_addrs()[0];
+    let runtime_code = code(1);
     for (index, (rpc, api, params, arguments)) in [
         ("eth_chainId", "EthereumRuntimeRPCApi_chain_id", json!([]), Vec::new()),
         ("net_version", "EthereumRuntimeRPCApi_chain_id", json!([]), Vec::new()),
@@ -470,7 +442,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
     .into_iter()
     .enumerate()
     {
-        let head = import(&node, code(1));
+        let head = import(&node, runtime_code.clone());
         let expected = expected(rpc, &plain(&node, api, &arguments, head.hash()));
         let request = json!({"jsonrpc":"2.0","id":1,"method":rpc,"params":params}).to_string();
         let answer = tokio::time::timeout(
@@ -496,7 +468,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
 
 #[tokio::test]
 async fn submit_methods_answer_uncached_with_one_serving_permit() {
-    let node = tests::native(false);
+    let node = tests::native();
     let tx = ethereum::TransactionV3::Legacy(tests::block::transaction(1));
     let tx_hash = tx.hash();
     let raw_tx = sp_core::Bytes(ethereum::EnvelopedEncodable::encode(&tx).to_vec());

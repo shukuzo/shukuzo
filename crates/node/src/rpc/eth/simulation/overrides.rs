@@ -151,7 +151,7 @@ fn overlay_row_bytes<'entry, K: 'entry, V: 'entry, I: Iterator<Item = (&'entry K
     overlay_node_bytes(entries).div_ceil(MINIMUM_NODE_ENTRIES)
 }
 
-fn map_key(pallet: &[u8], name: &[u8], key: &[u8]) -> Vec<u8> {
+pub(crate) fn map_key(pallet: &[u8], name: &[u8], key: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(48 + key.len());
     result.extend(sp_core::hashing::twox_128(pallet));
     result.extend(sp_core::hashing::twox_128(name));
@@ -159,7 +159,7 @@ fn map_key(pallet: &[u8], name: &[u8], key: &[u8]) -> Vec<u8> {
     result
 }
 
-fn append_key(result: &mut Vec<u8>, key: &[u8]) {
+pub(crate) fn append_key(result: &mut Vec<u8>, key: &[u8]) {
     result.extend(sp_core::hashing::blake2_128(key));
     result.extend_from_slice(key);
 }

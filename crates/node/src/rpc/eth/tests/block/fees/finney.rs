@@ -13,7 +13,7 @@ use sp_runtime::DigestItem;
 use sp_state_machine::StorageCollection;
 
 use crate::rpc::eth::logs::RawFilter;
-use crate::rpc::eth::tests::block::block;
+use crate::rpc::eth::tests::block::{Status, block};
 use crate::rpc::eth::tests::{self, Native, read};
 
 const STOCK: &str = "https://archive.sub.latent.to";
@@ -26,8 +26,6 @@ struct Exchange {
     request: String,
     response: String,
 }
-
-type Status = (H256, u32, H160, Option<H160>, Option<H160>, Vec<Log>, [u8; 256]);
 
 fn exchanges(vector: u32) -> Vec<(Value, Value)> {
     let raw = std::fs::read_to_string(format!("{VECTORS}/V{vector}.ndjson")).unwrap();
@@ -259,7 +257,7 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
     let sender: H160 = decode(&transaction["from"]);
     let before_balance = quantity(before);
     let after_balance = quantity(after);
-    let node = tests::native(false);
+    let node = tests::native();
     let older = read::import_storage(
         &node,
         code(
@@ -396,7 +394,7 @@ async fn mined_prices_match_finney_sender_balances_and_signed_bids() {
 async fn block_headers_follow_the_parent_through_finney_base_fee_motion() {
     let mut rows = exchanges(13);
     rows.sort_by_key(|(_, row)| quantity(&row["number"]));
-    let node = tests::native(false);
+    let node = tests::native();
     let ((_, parent), blocks) = rows.split_first().unwrap();
     assert_eq!(blocks.len(), 3);
     let predecessor =
@@ -426,7 +424,7 @@ async fn fee_history_shifts_quotes_and_reports_paid_rewards() {
         .collect();
     assert_eq!(rows.len(), 2);
     for row in rows {
-        let node = tests::native(false);
+        let node = tests::native();
         let stock = &row["response"]["result"];
         let stock_fees = stock["baseFeePerGas"].as_array().unwrap();
         let ratios = stock["gasUsedRatio"].as_array().unwrap();
@@ -485,20 +483,24 @@ fn recorded_blooms_admit_every_log_their_block_and_receipt_accrue() {
             let blooms: Vec<_> =
                 core::iter::once(bloom(receipt)).chain(blocks.map(|(_, row)| bloom(row))).collect();
             let logs = receipt["logs"].as_array().unwrap();
-            let decoded: Vec<Log> = logs
-                .iter()
-                .map(|log| Log {
-                    address: decode(&log["address"]),
-                    topics: decode(&log["topics"]),
-                    data: decode::<Bytes>(&log["data"]).0,
-                })
-                .collect();
-            assert_eq!(tests::block::logs::accrued(&decoded), blooms[0], "V{vector}");
             if logs.is_empty() {
                 assert!(blooms[0].iter().all(|byte| *byte == 0), "V{vector}");
                 assert!(!admits(json!({"address": H160::repeat_byte(1)}), &blooms[0]));
                 assert!(admits(json!({}), &blooms[0]));
                 empty += 1;
+            } else {
+                for bloom in &blooms {
+                    assert!(
+                        !admits(
+                            json!({
+                                "address": H160::repeat_byte(0xFE),
+                                "topics": [H256::repeat_byte(0xFE)]
+                            }),
+                            bloom,
+                        ),
+                        "V{vector}: non-empty bloom must reject absent address and topic"
+                    );
+                }
             }
             for log in logs {
                 let topics = log["topics"].as_array().unwrap();

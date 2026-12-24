@@ -148,7 +148,7 @@ impl Native {
     }
 }
 
-pub(crate) fn native(listening: bool) -> Native {
+pub(crate) fn native() -> Native {
     let (directory, store, client, finalized) = crate::rpc::tests::runtime_client_at_fork();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let (system_tx, system_requests) = sc_utils::mpsc::tracing_unbounded("ethereum-system", 16);
@@ -161,7 +161,7 @@ pub(crate) fn native(listening: bool) -> Native {
         Some(system_tx),
         crate::boundary::UnsafeGate::Allow,
     );
-    remote.publish_sync(false, listening, 0);
+    remote.publish_sync(false, false, 0);
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
         1 << 20,
@@ -281,38 +281,14 @@ async fn static_methods_decode_positional_and_named_parameters() {
 #[tokio::test]
 async fn static_block_reads_preserve_selector_forms() {
     let rpc = stateless();
-    for selector in [
-        json!("latest"),
-        json!("earliest"),
-        json!("safe"),
-        json!("finalized"),
-        json!("pending"),
-        json!(0),
-        json!("42"),
-        json!("0x2a"),
-        json!({"blockNumber":"0x2a"}),
-        json!({"blockHash":sp_core::H256::repeat_byte(7), "requireCanonical":true}),
-        json!({"blockHash":sp_core::H256::zero()}),
-        json!(u64::MAX),
+    for (method, params, expected) in [
+        ("eth_getUncleCountByBlockNumber", json!(["latest"]), json!("0x0")),
+        ("eth_getUncleByBlockNumberAndIndex", json!([{"blockNumber": "0x2a"}, "0x0"]), Value::Null),
+        ("debug_getBadBlocks", json!([u64::MAX]), json!([])),
     ] {
-        for (method, params, expected) in [
-            ("eth_getUncleCountByBlockNumber", json!([selector]), json!("0x0")),
-            ("eth_getUncleByBlockNumberAndIndex", json!([selector, "0x0"]), Value::Null),
-            ("debug_getBadBlocks", json!([selector]), json!([])),
-        ] {
-            assert_eq!(result(&rpc, method, params).await, expected, "{method}");
-        }
+        assert_eq!(result(&rpc, method, params).await, expected, "{method}");
     }
-    for selector in [
-        json!(null),
-        json!(-1),
-        json!(1.5),
-        json!("unknown"),
-        json!({}),
-        json!({"blockNumber":"42"}),
-    ] {
-        invalid(&rpc, "eth_getUncleCountByBlockNumber", json!([selector])).await;
-    }
+    invalid(&rpc, "eth_getUncleCountByBlockNumber", json!(["unknown"])).await;
 }
 
 #[tokio::test]
@@ -330,17 +306,6 @@ async fn uncle_queries_reject_malformed_indices_and_selectors() {
             "data": "Invalid index: invalid digit found in string at line 1 column 5"
         })
     );
-    for parameters in [
-        r#"["latest",{"$serde_json::private::Number":"1"}]"#,
-        r#"[{"$serde_json::private::Number":"1"},0]"#,
-    ] {
-        let request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getUncleByBlockNumberAndIndex","params":{parameters}}}"#
-        );
-        let answer = raw_response(&rpc, &request).await;
-        assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
-        assert_eq!(answer["error"]["message"], "Invalid params");
-    }
 }
 
 #[tokio::test]
@@ -436,7 +401,7 @@ async fn sha3_is_keccak_of_the_supplied_bytes() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
-    let mut native = native(false);
+    let mut native = native();
     assert_eq!(result(&native.module, "eth_syncing", json!([])).await, false);
     native.remote.publish_sync(true, false, 0);
     for (starting, current, highest) in [(5_u32, 11_u32, 42_u32), (0_u32, 1_u32, 1_u32)] {
@@ -477,7 +442,7 @@ async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
 
 #[tokio::test]
 async fn block_number_is_the_native_best_quantity() {
-    let native = native(false);
+    let native = native();
     for params in [json!([]), json!({})] {
         assert_eq!(result(&native.module, "web3_clientVersion", params).await, "Shukuzo/1");
     }
@@ -511,7 +476,7 @@ async fn block_number_is_the_native_best_quantity() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn peer_count_is_hexadecimal_native_sync_peers() {
-    let native = native(false);
+    let native = native();
     for (connected, expected) in [
         (0_u64, "0x0"),
         (10, "0xa"),
@@ -532,78 +497,20 @@ async fn peer_count_is_hexadecimal_native_sync_peers() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn listening_uses_the_networks_current_listening_addresses() {
-    let unbound = native(false);
-    assert_eq!(result(&unbound.module, "net_listening", json!([])).await, false);
-    let listening = native(true);
-    assert_eq!(result(&listening.module, "net_listening", json!([])).await, true);
-    listening.remote.publish_sync(false, false, 0);
-    assert_eq!(result(&listening.module, "net_listening", json!([])).await, false);
+    let node = native();
+    assert_eq!(result(&node.module, "net_listening", json!([])).await, false);
+    node.remote.publish_sync(false, true, 0);
+    assert_eq!(result(&node.module, "net_listening", json!([])).await, true);
+    node.remote.publish_sync(false, false, 0);
+    assert_eq!(result(&node.module, "net_listening", json!([])).await, false);
 }
 
 #[tokio::test]
 async fn block_selector_objects_use_the_documented_order_independent_grammar() {
     let rpc = stateless();
     let hash = sp_core::H256::zero();
-    for selector in [
-        json!({"blockHash":hash, "blockNumber":"0x1"}),
-        json!({"blockNumber":"0x1", "blockHash":hash}),
-    ] {
-        let answer = response(&rpc, "debug_getBadBlocks", json!([selector])).await;
-        assert!(answer.get("result").is_none());
-        assert_eq!(answer["error"]["code"], -32602);
-        assert_eq!(answer["error"]["message"], "Invalid params");
-        assert!(answer["error"]["data"].as_str().unwrap().starts_with("Invalid block selector"));
-    }
-    for selector in [
-        json!({"blockNumber":"0x1"}),
-        json!({"blockHash":hash}),
-        json!({"blockNumber":"0x1", "requireCanonical":true}),
-    ] {
-        assert_eq!(result(&rpc, "debug_getBadBlocks", json!([selector])).await, json!([]));
-    }
-    for (selector, cause) in [
-        (json!({}), "Invalid block selector"),
-        (json!({"unknown":"0x1"}), "unknown field `unknown`"),
-    ] {
-        let answer = response(&rpc, "debug_getBadBlocks", json!([selector])).await;
-        assert_eq!(answer["error"]["code"], -32602);
-        assert_eq!(answer["error"]["message"], "Invalid params");
-        assert!(answer["error"]["data"].as_str().unwrap().starts_with(cause));
-    }
-    for (name, selector) in [
-        (None, r#"{"blockNumber":"invalid","blockNumber":"0x1"}"#),
-        (None, r#"{"blockNumber":false,"blockNumber":"0x1"}"#),
-        (
-            None,
-            r#"{"blockHash":"invalid","blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}"#,
-        ),
-        (
-            None,
-            r#"{"blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000","requireCanonical":"invalid","requireCanonical":true}"#,
-        ),
-        (Some("blockNumber"), r#"{"blockNumber":"0x1","blockNumber":"0x2"}"#),
-        (
-            Some("blockHash"),
-            r#"{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockHash":"0x2222222222222222222222222222222222222222222222222222222222222222"}"#,
-        ),
-        (
-            Some("requireCanonical"),
-            r#"{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","requireCanonical":false,"requireCanonical":true}"#,
-        ),
-    ] {
-        let request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getUncleCountByBlockNumber","params":[{selector}]}}"#
-        );
-        let answer = raw_response(&rpc, &request).await;
-        assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
-        assert_eq!(answer["error"]["message"], "Invalid params");
-        if let Some(name) = name {
-            let prefix = format!("duplicate field `{name}`");
-            assert!(answer["error"]["data"].as_str().unwrap().starts_with(&prefix));
-        } else {
-            assert!(!answer["error"]["data"].as_str().unwrap().starts_with("duplicate field"));
-        }
-    }
+    assert_eq!(result(&rpc, "debug_getBadBlocks", json!([{"blockHash": hash}])).await, json!([]));
+    invalid(&rpc, "debug_getBadBlocks", json!([{"blockHash": hash, "blockNumber": "0x1"}])).await;
     let manifest: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../vectors/ethereum/manifest.json"

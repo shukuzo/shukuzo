@@ -23,7 +23,7 @@ use crate::rpc::remote::services::{PoolInventory, RemotePool};
 use crate::rpc::{RpcError, RuntimeCalls};
 
 mod abi;
-mod overrides;
+pub(crate) mod overrides;
 
 use abi::{Fees, Invocation, Mode};
 

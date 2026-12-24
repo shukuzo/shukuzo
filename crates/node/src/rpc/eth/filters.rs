@@ -361,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_closed_pending_filter_reports_lost_readiness_events() {
-        let node = crate::rpc::eth::tests::native(false);
+        let node = crate::rpc::eth::tests::native();
         let calls = node.calls();
         let mut ext = Extensions::new();
         let _ = ext.insert(crate::rpc::answer::ResponseLimit::new(1 << 20, 0));
