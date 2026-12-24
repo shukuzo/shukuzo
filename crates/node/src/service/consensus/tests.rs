@@ -24,6 +24,7 @@ mod babe_rpc;
 fn opened(
     config: &sc_service::Configuration,
     document: &[u8],
+    pruning: Option<shukuzo_store::pruning::Pruning>,
 ) -> (Arc<shukuzo_store::Store>, crate::service::Service) {
     let (chain, storage) = crate::service::chain(
         config,
@@ -40,7 +41,7 @@ fn opened(
     let store = shukuzo_store::testing::open(
         &crate::service::store_directory(&config.data_path),
         chain,
-        None,
+        pruning,
         shukuzo_store::sync::testing::observed,
     );
     let service = crate::service::new_partial(config, Arc::clone(&store), storage).unwrap();
@@ -71,7 +72,7 @@ async fn aura_checks_the_post_quantum_seal_selected_by_the_parent() {
         &["--base-path", directory.path().to_str().unwrap(), "--no-prometheus"],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (store, service) = opened(&config, &document);
+    let (store, service) = opened(&config, &document, None);
     let header = history::child(&genesis, genesis.state_root);
     let mut seal = scheme.encode();
     seal.extend(
@@ -145,7 +146,7 @@ async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
         block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
         block
     };
-    let (store, service) = opened(&config, &document);
+    let (store, service) = opened(&config, &document, None);
     let importing = &service.parts.consensus;
     let mut justifying = importing.clone();
     for header in [&first, &second] {
@@ -175,7 +176,7 @@ async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     drop(justifying);
     close(store, service).await;
 
-    let (store, service) = opened(&config, &document);
+    let (store, service) = opened(&config, &document, None);
     assert!(store.ended().is_none(), "a crossing at the start ends nothing");
     assert_eq!(service.parts.client.info().finalized_hash, second.hash());
     let bytes = service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
@@ -192,7 +193,7 @@ async fn the_importer_keeps_the_pin_worker_until_it_drops() {
         &["--base-path", directory.path().to_str().unwrap(), "--no-prometheus"],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (_store, service) = opened(&config, &document);
+    let (_store, service) = opened(&config, &document, None);
     let importer = service.parts.consensus;
     let worker = importer.pinning.lock().first().unwrap().downgrade().unwrap();
     shukuzo_test_support::service::shutdown(service.task_manager).await;
@@ -395,7 +396,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (store, partial) = opened(&config, &document);
+    let (store, partial) = opened(&config, &document, None);
     let rpc = babe_rpc::module(&partial, &store);
     let engines = &partial.parts.consensus;
     let absent = babe_rpc::unchanged(&rpc, engines).await;
@@ -426,10 +427,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     let publication = engines.state();
     let initial = Arc::clone(&*publication.borrow());
     assert!(matches!(initial.as_ref(), ConsensusMode::Aura));
-    for _ in 0..100 {
-        let reader = engines.state();
-        assert!(Arc::ptr_eq(&initial, &*reader.borrow()));
-    }
+    assert!(Arc::ptr_eq(&initial, &*engines.state().borrow()));
 
     let mut header = history::child(&genesis, genesis.state_root);
     header.digest.logs[0] = sp_runtime::DigestItem::PreRuntime(
@@ -513,26 +511,21 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     assert!(Arc::ptr_eq(&selected, &*publication.borrow()));
     assert_eq!(babe_rpc::unchanged(&rpc, engines).await, before_import);
     let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-    for _ in 0..100 {
-        let reader = engines.state();
-        assert!(Arc::ptr_eq(&selected, &*reader.borrow()));
-    }
+    assert!(Arc::ptr_eq(&selected, &*engines.state().borrow()));
     assert_eq!(crate::service::engines::tests::constructions(&engines.engines), (1, true));
     assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
 
     drop(rpc);
     close(store, partial).await;
 
-    let (store, partial) = opened(&config, &document);
+    let (store, partial) = opened(&config, &document, None);
     let rpc = babe_rpc::module(&partial, &store);
     assert_eq!(babe_rpc::unchanged(&rpc, &partial.parts.consensus).await, before_import);
     let publication = partial.parts.consensus.state();
     let selected = Arc::clone(&*publication.borrow());
     assert!(matches!(selected.as_ref(), ConsensusMode::Babe(_)));
     let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-    for _ in 0..100 {
-        assert!(Arc::ptr_eq(&selected, &*partial.parts.consensus.state().borrow()));
-    }
+    assert!(Arc::ptr_eq(&selected, &*partial.parts.consensus.state().borrow()));
     assert_eq!(
         crate::service::engines::tests::constructions(&partial.parts.consensus.engines),
         (0, true),

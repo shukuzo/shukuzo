@@ -155,28 +155,11 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     );
     assert!(config.no_genesis());
     let open = || {
-        let (chain, storage) = crate::service::chain(
+        crate::service::consensus::tests::opened(
             &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        std::fs::create_dir_all(
-            std::path::Path::new(&crate::service::store_directory(&config.data_path))
-                .parent()
-                .unwrap(),
-        )
-        .unwrap();
-        let store = shukuzo_store::testing::open(
-            &crate::service::store_directory(&config.data_path),
-            chain,
+            &document,
             Some(shukuzo_store::pruning::Pruning { states: NonZeroU32::new(32), blocks: None }),
-            shukuzo_store::sync::testing::observed,
-        );
-        let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
-        (store, partial)
+        )
     };
     let (store, partial) = open();
     assert!(partial.parts.client.info().finalized_state.is_none());
@@ -295,19 +278,11 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
         "the state import constructs its consensus engine"
     );
     drop(rpc);
-    shutdown(store, partial).await;
+    crate::service::consensus::tests::close(store, partial).await;
     let (store, partial) = open();
     assert_eq!(partial.parts.client.info().best_hash, target.hash());
     let rpc = module(&partial, &store);
     assert_eq!(unchanged(&rpc, &partial.parts.consensus).await, imported);
     drop(rpc);
-    shutdown(store, partial).await;
-}
-
-async fn shutdown(store: Arc<Store>, partial: Service) {
-    let closed = store.closed();
-    drop(store);
-    drop(partial.parts);
-    shukuzo_test_support::service::shutdown(partial.task_manager).await;
-    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+    crate::service::consensus::tests::close(store, partial).await;
 }

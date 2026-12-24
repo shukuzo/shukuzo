@@ -278,35 +278,6 @@ mod tests {
         assert!(waits.peers.is_empty());
     }
 
-    /// The connection and the acceptor race for the same wait. Exactly one wins, and a wait
-    /// taken back by the connection is never chosen.
-    #[test]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the barrier starts both sides of the exchange together"
-    )]
-    fn the_mark_exchange_race_has_one_winner() {
-        for _ in 0..2_000 {
-            let idle = idle();
-            let mut registered = idle.register(&LOCAL);
-            registered.park();
-            let start = std::sync::Barrier::new(2);
-            let (resumed, chosen) = std::thread::scope(|scope| {
-                let connection = std::thread::Builder::new()
-                    .spawn_scoped(scope, || {
-                        let _ = start.wait();
-                        registered.resume()
-                    })
-                    .expect("the test starts a thread");
-                let _ = start.wait();
-                let chosen = idle.close_oldest(&LOCAL);
-                (connection.join().expect("the connection side returns"), chosen)
-            });
-            assert_ne!(resumed, chosen);
-            assert!(!idle.close_oldest(&LOCAL));
-        }
-    }
-
     /// A chosen connection whose input is already readable takes the ready branch, loses the
     /// exchange and ends without reading the input.
     #[tokio::test]

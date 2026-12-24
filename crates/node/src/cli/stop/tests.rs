@@ -67,7 +67,7 @@ fn final_status_reads_signals_delivered_after_the_wait() {
                 let tasks = TaskManager::new(Handle::current(), None).unwrap().into_task_registry();
                 for signal in [Signal::SIGINT, Signal::SIGTERM] {
                     assert_eq!(
-                        stop::wait(async { Ok(tasks.clone()) }, None, deadline(), &mut None,)
+                        stop::wait(async { Ok(tasks.clone()) }, None, deadline(), &mut None)
                             .now_or_never()
                             .unwrap()
                             .unwrap(),
@@ -92,6 +92,7 @@ fn final_status_reads_signals_delivered_after_the_wait() {
 #[tokio::test]
 async fn essential_failure_names_its_cause() {
     let (_directory, store, _finalized) = crate::tests::closing_store();
+    let changed = store.changed().unwrap();
     let mut manager = TaskManager::new(Handle::current(), None).unwrap();
     let (returned, ended) = tokio::sync::oneshot::channel();
     let failing = crate::service::supervised(Arc::downgrade(&store), "closing", async {
@@ -110,6 +111,12 @@ async fn essential_failure_names_its_cause() {
                 shukuzo_core::error::report(&*error),
                 "close the file range 0 to 3599: disk full"
             );
+            let waited = tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, changed)
+                .await
+                .expect("a wait on the store outlived the worker's failure")
+                .unwrap_err();
+            assert!(matches!(waited, shukuzo_store::StoreError::MissingWorker), "{waited:?}");
+            let _ = store.end(End::Failed(Arc::new(std::io::Error::other("a later failure"))));
             let Some(End::Failed(held)) = store.ended() else {
                 panic!("the store holds the task's failure");
             };
@@ -306,6 +313,40 @@ fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
     shukuzo_store::testing::open(directory, chain, None, shukuzo_store::sync::testing::observed)
 }
 
+/// Holds a history capture of `store` on a blocking worker until the returned sender fires or drops.
+fn hold_capture(
+    runtime: &tokio::runtime::Runtime,
+    store: &Arc<shukuzo_store::Store>,
+    finalized: &shukuzo_store::finality::Finalized,
+) -> std::sync::mpsc::SyncSender<()> {
+    let capture = store
+        .history(
+            finalized,
+            &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
+            None,
+        )
+        .unwrap();
+    let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
+    let _blocking = runtime.spawn_blocking(move || {
+        let _capture = capture;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a dropped sender also releases the capture"
+        )]
+        shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
+            .unwrap_or_default();
+    });
+    release
+}
+
+struct RestoreMode(std::path::PathBuf);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        crate::tests::store_mode(&self.0, 0o755);
+    }
+}
+
 /// A failed start's or essential failure's teardown, as a running node's ends: blocking work
 /// that never ends does not hold it, but a store capture without the `Store` does, past the
 /// deadline, named, until the capture drops and redb closes. A second signal delivered during
@@ -315,13 +356,6 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
     shukuzo_test_utils::process::alone(|| {
         let (directory, store, finalized) = crate::tests::closing_store();
         shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
-        let capture = store
-            .history(
-                &finalized,
-                &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
-                None,
-            )
-            .unwrap();
         let runtime = runtime();
         let signals = runtime.block_on(async { Signals::capture() }).unwrap();
         let (_stalled, stall) = std::sync::mpsc::sync_channel::<()>(0);
@@ -329,29 +363,24 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
             // reason: never sent; this work blocks until the test process ends.
             let _never = shukuzo_test_utils::wait::receive("the blocking task is released", &stall);
         });
-        let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
-        let _blocking = runtime.spawn_blocking(move || {
-            let _capture = capture;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a dropped sender also releases the capture"
-            )]
-            shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
-                .unwrap_or_default();
-        });
+        let release = hold_capture(&runtime, &store, &finalized);
         let closed = store.closed();
         drop(store);
-        let (_guard, written) = crate::cli::logging::tests::collecting();
-        let deadline = now() + Duration::from_millis(200);
+        let (dispatch, written, _) =
+            crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
+        let _guard = shukuzo_test_support::capture::register(&dispatch);
+        let deadline = now() + Duration::from_millis(50);
         #[expect(
             clippy::disallowed_methods,
             reason = "the test releases the capture from its own thread while teardown waits"
         )]
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            nix::sys::signal::raise(Signal::SIGINT).unwrap();
-            std::thread::sleep(Duration::from_millis(200));
-            release.send(()).unwrap();
+        let releaser = std::thread::spawn({
+            let written = written.clone();
+            move || {
+                assert!(written.wait(WAITING, STEP));
+                nix::sys::signal::raise(Signal::SIGINT).unwrap();
+                release.send(()).unwrap();
+            }
         });
         let interrupted = stop::teardown(
             runtime,
@@ -369,11 +398,7 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
             Wait::Interrupted,
             "a signal delivered during teardown went unread"
         );
-        assert!(
-            written().contains("Warning Still waiting for the store to close (closing)\n"),
-            "{:?}",
-            written()
-        );
+        assert!(written.text().contains(WAITING), "{:?}", written.text());
         assert_eq!(reopened(directory.path()).head().map(|(number, _)| number), Some(1));
     })
 }
@@ -423,21 +448,27 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         let signals = runtime.block_on(async { Signals::capture() }).unwrap();
         nix::sys::signal::raise(Signal::SIGINT).unwrap();
         let closed = store.closed();
-        let (_guard, written) = crate::cli::logging::tests::collecting();
+        let (dispatch, written, _) =
+            crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
+        let _guard = shukuzo_test_support::capture::register(&dispatch);
+        let held = "Warning Still waiting for the store to close (grandpa-voter)\n";
         #[expect(
             clippy::disallowed_methods,
             reason = "the test ends the stalled poll from its own thread while the stop waits"
         )]
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(800));
-            release.send(()).unwrap();
+        let releaser = std::thread::spawn({
+            let written = written.clone();
+            move || {
+                assert!(written.wait(held, STEP));
+                release.send(()).unwrap();
+            }
         });
         let stopped = stop::stop(
             runtime,
             &signals,
             shutdown(manager),
             store,
-            now() + Duration::from_millis(300),
+            now() + Duration::from_millis(50),
         )
         .unwrap();
         shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
@@ -445,12 +476,45 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         assert_eq!(stopped.status, ExitCode::from(stop::INTERRUPTED));
         assert_eq!(stopped.running, ["grandpa-voter"]);
         assert_eq!(stopped.head, Some(1));
-        assert!(
-            written().contains("Warning Still waiting for the store to close (grandpa-voter)\n"),
-            "{:?}",
-            written()
-        );
+        assert!(written.text().contains(held), "{:?}", written.text());
         assert_eq!(reopened(directory.path()).head().map(|(number, _)| number), Some(1));
+    })
+}
+
+/// A second signal interrupts the task wait while the voter acknowledges within the deadline: the
+/// status is 130 and no task is reported running.
+#[test]
+fn second_signal_interrupts_task_wait_while_voter_acknowledges() {
+    shukuzo_test_utils::process::alone(|| {
+        let (_directory, store, finalized) = crate::tests::closing_store();
+        shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
+        let runtime = runtime();
+        let signals = runtime.block_on(async { Signals::capture() }).unwrap();
+        let registry = ended(&runtime);
+        let (ack, acked) = tokio::sync::oneshot::channel::<()>();
+        nix::sys::signal::raise(Signal::SIGINT).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test acknowledges the voter from its own thread after the signal"
+        )]
+        let releaser = std::thread::spawn(move || {
+            ack.send(()).unwrap();
+        });
+        let stopped = stop::stop(
+            runtime,
+            &signals,
+            async move {
+                acked.await.unwrap();
+                Ok(registry)
+            },
+            store,
+            now() + STEP,
+        )
+        .unwrap();
+        shukuzo_test_utils::wait::joined("the voter releaser returns", releaser).unwrap();
+        assert_eq!(stopped.status, ExitCode::from(stop::INTERRUPTED));
+        assert!(stopped.running.is_empty(), "{:?}", stopped.running);
+        assert_eq!(stopped.head, Some(1));
     })
 }
 
@@ -478,14 +542,20 @@ fn stopped_head_is_the_last_commit_before_the_close() {
                 .unwrap_or_default();
             shukuzo_store::testing::commit_empty(&writer, &finalized).unwrap();
         });
+        let (dispatch, written, _) =
+            crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
+        let _guard = shukuzo_test_support::capture::register(&dispatch);
         nix::sys::signal::raise(Signal::SIGINT).unwrap();
         #[expect(
             clippy::disallowed_methods,
             reason = "the test starts the commit from its own thread while the stop waits"
         )]
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            release.send(()).unwrap();
+        let releaser = std::thread::spawn({
+            let written = written.clone();
+            move || {
+                assert!(written.wait("Warning Still waiting for the store to close\n", STEP));
+                release.send(()).unwrap();
+            }
         });
         let registry = ended(&runtime);
         let stopped = stop::stop(
@@ -493,7 +563,7 @@ fn stopped_head_is_the_last_commit_before_the_close() {
             &signals,
             async { Ok(registry) },
             store,
-            now() + Duration::from_millis(200),
+            now() + Duration::from_millis(50),
         )
         .unwrap();
         shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
@@ -519,7 +589,7 @@ fn second_signal_during_the_join_ends_it() {
             reason = "the test signals from its own thread while the join runs"
         )]
         let signaller = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(50));
             nix::sys::signal::raise(Signal::SIGINT).unwrap();
         });
         let started = now();
@@ -571,14 +641,20 @@ fn stalled_database_close_is_named_at_the_deadline() {
     });
     let closed = store.closed();
     let registry = ended(&runtime);
-    let (_guard, written) = crate::cli::logging::tests::collecting();
+    let (dispatch, written, _) =
+        crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
+    let _guard = shukuzo_test_support::capture::register(&dispatch);
+    let held = "Warning Still waiting for the store to close\n";
     #[expect(
         clippy::disallowed_methods,
         reason = "the test resumes the close from its own thread while the stop waits"
     )]
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(800));
-        release.send(()).unwrap();
+    let releaser = std::thread::spawn({
+        let written = written.clone();
+        move || {
+            assert!(written.wait(held, STEP));
+            release.send(()).unwrap();
+        }
     });
     let observing = shukuzo_store::sync::testing::observe(directory.path(), observer);
     let stopped = stop::stop(
@@ -586,17 +662,13 @@ fn stalled_database_close_is_named_at_the_deadline() {
         &signals,
         async { Ok(registry) },
         store,
-        now() + Duration::from_millis(300),
+        now() + Duration::from_millis(50),
     );
     drop(observing);
     shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
     assert_eq!(stopped.unwrap().head, Some(1));
     assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
-    assert!(
-        written().contains("Warning Still waiting for the store to close\n"),
-        "{:?}",
-        written()
-    );
+    assert!(written.text().contains(held), "{:?}", written.text());
 }
 
 /// A shutdown that fails still takes the bounded teardown: past the deadline it names what may
@@ -605,51 +677,37 @@ fn stalled_database_close_is_named_at_the_deadline() {
 fn failed_shutdown_waits_for_the_database_close() {
     let (_directory, store, finalized) = crate::tests::closing_store();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
-    let capture = store
-        .history(
-            &finalized,
-            &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
-            None,
-        )
-        .unwrap();
     let runtime = runtime();
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
-    let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
-    let _blocking = runtime.spawn_blocking(move || {
-        let _capture = capture;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a dropped sender also releases the capture"
-        )]
-        shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
-            .unwrap_or_default();
-    });
+    let release = hold_capture(&runtime, &store, &finalized);
     let closed = store.closed();
-    let (_guard, written) = crate::cli::logging::tests::collecting();
+    let (dispatch, written, _) =
+        crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
+    let _guard = shukuzo_test_support::capture::register(&dispatch);
+    let held = "Warning Still waiting for the store to close (grandpa-voter)\n";
     #[expect(
         clippy::disallowed_methods,
         reason = "the test releases the capture from its own thread while the stop waits"
     )]
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(800));
-        release.send(()).unwrap();
+    let releaser = std::thread::spawn({
+        let written = written.clone();
+        move || {
+            assert!(written.wait(held, STEP));
+            release.send(()).unwrap();
+        }
     });
     let stopped = stop::stop(
         runtime,
         &signals,
         async { Err(std::io::Error::other("the voter did not acknowledge")) },
         store,
-        now() + Duration::from_millis(300),
+        now() + Duration::from_millis(50),
     );
     shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
     assert_eq!(stopped.err().unwrap().to_string(), "the voter did not acknowledge");
     assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
     // reason: the voter that failed to acknowledge kept the registry, so it may hold the store.
-    assert!(
-        written().contains("Warning Still waiting for the store to close (grandpa-voter)\n"),
-        "{:?}",
-        written()
-    );
+    assert!(written.text().contains(held), "{:?}", written.text());
 }
 
 /// How long a test waits for a step it signals before failing.
@@ -665,13 +723,6 @@ const WAITING: &str = "Warning Still waiting for the store to close (closing)\n"
 fn essential_failure_reports_its_cause_before_the_teardown() {
     let (_directory, store, finalized) = crate::tests::closing_store();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
-    let capture = store
-        .history(
-            &finalized,
-            &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
-            None,
-        )
-        .unwrap();
     let (dispatch, written, [reported, wrapped]) =
         crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -707,16 +758,7 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
     drop(entered);
     drop(wrapper);
     polled.recv_timeout(STEP).unwrap();
-    let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
-    let _blocking = runtime.spawn_blocking(move || {
-        let _capture = capture;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a dropped sender also releases the capture"
-        )]
-        shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
-            .unwrap_or_default();
-    });
+    let release = hold_capture(&runtime, &store, &finalized);
     let closed = store.closed();
     // reason: the SDK's wrapper drops the ended task before it reports the end, so the capture
     // that holds the database past the deadline outlives that report.
@@ -776,28 +818,9 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let runtime = runtime();
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
-    let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
-    let prepared = {
-        let capture = store
-            .history(
-                &finalized,
-                &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
-                None,
-            )
-            .unwrap();
-        let _blocking = runtime.spawn_blocking(move || {
-            let _capture = capture;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a dropped sender also releases the capture"
-            )]
-            shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
-                .unwrap_or_default();
-        });
-        Err::<(), _>(std::io::Error::other(cause))
-    };
+    let release = hold_capture(&runtime, &store, &finalized);
     let closed = store.closed();
-    let error = prepared.err().unwrap();
+    let error = std::io::Error::other(cause);
     let (dispatch, written, _signals) =
         crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
     let _guard = shukuzo_test_support::capture::register(&dispatch);
@@ -819,7 +842,7 @@ fn failed_start_reports_its_cause_before_the_teardown() {
         None,
         stop::Held { closed: Some(closed.clone()), store: Some(store) },
         &signals,
-        now() + Duration::from_millis(300),
+        now() + Duration::from_millis(50),
     )
     .unwrap();
     let waiting =
@@ -843,69 +866,6 @@ fn precedes(written: &str, first: &str, second: &str) -> bool {
     position(first) < position(second)
 }
 
-/// A worker the node cannot run without that fails ends every wait on the store and the stop with
-/// its own error, the same value: a wait registered before the failure returns it, the stop names
-/// it, and a later failure replaces neither.
-#[test]
-fn a_worker_failure_ends_store_waits_and_the_stop_with_its_own_error() {
-    shukuzo_test_utils::process::alone(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (_directory, store, _finalized) = crate::tests::closing_store();
-                let changed = store.changed().unwrap();
-                let (woken, waited) = std::sync::mpsc::sync_channel(1);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "the child owns the blocking progress waiter and joins it after the failure"
-                )]
-                let waiting = std::thread::spawn(move || woken.send(changed.wait()).unwrap());
-                let mut manager = TaskManager::new(Handle::current(), None).unwrap();
-                manager.spawn_handle().spawn(
-                    "block-backfill",
-                    None,
-                    crate::service::supervised(Arc::downgrade(&store), "block-backfill", async {
-                        Err::<(), std::io::Error>(std::io::Error::other("backfill failed"))
-                    }),
-                );
-                let signals = Signals::capture().unwrap();
-                let ended = tokio::time::timeout(
-                    shukuzo_test_utils::wait::ANSWER,
-                    stop::until(&mut manager, &store, &signals),
-                )
-                    .await
-                    .expect("the worker's failure ends the node");
-                let Ended::Failed(stopped) = ended else {
-                    panic!("the node ended without the worker's failure");
-                };
-                assert_eq!(shukuzo_core::error::report(&*stopped), "backfill failed");
-                let waited = tokio::task::spawn_blocking(move || {
-                    waited.recv_timeout(shukuzo_test_utils::wait::ANSWER)
-                })
-                    .await
-                    .unwrap()
-                    .expect("a wait on the store outlived the worker's failure");
-                shukuzo_test_utils::wait::joined("the blocking progress waiter ends", waiting).unwrap();
-                let error = waited.unwrap_err();
-                assert!(
-                    matches!(error, shukuzo_store::StoreError::MissingWorker),
-                    "a wait returns the worker's failure as a missing worker: {error:?}"
-                );
-                let _ = store.end(End::Failed(Arc::new(std::io::Error::other("a later failure"))));
-                let Some(End::Failed(held)) = store.ended() else {
-                    panic!("the store holds the worker's failure");
-                };
-                assert!(
-                    Arc::ptr_eq(&held, &stopped),
-                    "a later failure replaces neither"
-                );
-            });
-    });
-}
-
 /// A close in flight when an orderly stop begins, which then fails, is the store's own failure:
 /// the stop returns it after the database close, the same value the store's end holds.
 #[test]
@@ -926,15 +886,22 @@ fn a_close_failing_during_the_stop_is_its_end() {
     pause.recv_timeout(STEP).unwrap();
     assert!(matches!(store.end(End::Stopping(Cause::Interrupt)), End::Stopping(Cause::Interrupt)));
     // reason: closing writes its files into the store's directory, which refuses them now.
+    let _restore = RestoreMode(directory.path().to_path_buf());
     crate::tests::store_mode(directory.path(), 0o555);
     let closed = store.closed();
+    let (dispatch, written, _) =
+        crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
+    let _guard = shukuzo_test_support::capture::register(&dispatch);
     #[expect(
         clippy::disallowed_methods,
         reason = "the test resumes the close from its own thread while the stop waits"
     )]
-    let resuming = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
-        resume.send(()).unwrap();
+    let resuming = std::thread::spawn({
+        let written = written.clone();
+        move || {
+            assert!(written.wait("Warning Still waiting for the store to close\n", STEP));
+            resume.send(()).unwrap();
+        }
     });
     let registry = ended(&runtime);
     let stopped = stop::stop(
@@ -942,10 +909,10 @@ fn a_close_failing_during_the_stop_is_its_end() {
         &signals,
         async { Ok(registry) },
         store,
-        now() + Duration::from_millis(300),
+        now() + Duration::from_millis(50),
     );
     resuming.join().unwrap();
-    crate::tests::store_mode(directory.path(), 0o755);
+    drop(_restore);
     assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
     let Some(End::Failed(failure)) = closed.end() else {
         panic!("the failed close is not the store's end: {:?}", closed.end());

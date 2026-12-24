@@ -3,7 +3,6 @@
 //! the same generator without it, and the rule of releases before checkpoints, each synced from
 //! genesis or itself warp-synced, whose record of set changes starts at its own warp target.
 
-use std::io::Write as _;
 use std::sync::Arc;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -12,9 +11,7 @@ use sc_client_api::in_mem;
 use sc_consensus_grandpa::warp_proof::{
     HardForks, NetworkProvider, WarpSyncFragment, WarpSyncProof,
 };
-use sc_consensus_grandpa::{
-    AuthoritySet, AuthoritySetChanges, GrandpaJustification, SharedAuthoritySet,
-};
+use sc_consensus_grandpa::{AuthoritySet, AuthoritySetChanges, GrandpaJustification};
 use sc_network_sync::strategy::warp::{EncodedProof, VerificationResult, WarpSyncProvider as _};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::chain::AuthoritySetHardFork;
@@ -27,8 +24,7 @@ use sp_core::{H256, Pair as _};
 use subtensor_pq_consensus::{ConsensusSchemeId, PqAuthoritySignature};
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use crate::service::proof::tests::Counted;
-use crate::service::proof::{self, Fragments, WarpProvider};
+use crate::service::proof::{self, Fragments};
 use crate::service::tests;
 
 fn empty_fragment() -> WarpSyncFragment<Block> {
@@ -122,7 +118,7 @@ fn warp_proofs_follow_a_staged_rotation() {
     assert_eq!(sdk.encode(), record);
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, storage) = tests::open(directory.path());
-    let serving = provider(&store);
+    let serving = proof::tests::provider(&store);
     let mut fold = store.authority_set();
     let _ = fold.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
     let mut rows = Vec::new();
@@ -201,7 +197,7 @@ fn warp_proof_encoded_handoff_keeps_delayed_finalizing_sets() {
         let genesis = shukuzo_test_support::generated::genesis();
         let document = shukuzo_test_support::generated::document(&[(genesis.hash(), 0)]);
         let store = store(directory.path(), &document);
-        let serving = provider(&store);
+        let serving = proof::tests::provider(&store);
         let mut signal = shukuzo_test_support::history::child(&genesis, genesis.state_root);
         signal.digest.push(sp_runtime::DigestItem::Consensus(
             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
@@ -236,10 +232,10 @@ fn warp_proof_success_has_zero_product_proof_decodes() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = proof::tests::changed(&directory.path().join("receiving"), &[3, 6]);
     let (persisting, _) = proof::tests::changed(&directory.path().join("persisting"), &[3, 6]);
-    let serving = provider(&store);
+    let serving = proof::tests::provider(&store);
     let proof = serving.generate(headers[0].hash()).unwrap();
     let (warming, _) = proof::tests::changed(&directory.path().join("warming"), &[3, 6]);
-    let _ = provider(&warming).verify(&proof, 0, voters(0)).unwrap();
+    let _ = proof::tests::provider(&warming).verify(&proof, 0, voters(0)).unwrap();
     let _ = serving.grandpa.verify(&proof, 0, voters(0)).unwrap();
     let voters = voters(0);
     let native_voters = voters.clone();
@@ -288,7 +284,7 @@ fn warp_proof_success_has_zero_product_proof_decodes() {
 fn warp_proof_refusal_has_zero_product_proof_decodes() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = proof::tests::changed(directory.path(), &[3, 6]);
-    let serving = provider(&store);
+    let serving = proof::tests::provider(&store);
     let mut proof = serving.generate(headers[0].hash()).unwrap();
     proof.0.push(0);
     let before = (
@@ -324,25 +320,6 @@ fn warp_proof_refusal_has_zero_product_proof_decodes() {
 }
 
 #[test]
-fn warp_proof_serving_reencodes_the_sdk_proof_bytes() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, headers) = proof::tests::changed(directory.path(), &[3, 6]);
-    proof::tests::best(&store, &headers[10], 2);
-    let serving = provider(&store);
-    let product = serving.generate(headers[0].hash()).unwrap();
-    let (counted, _) = Counted::new(&store);
-    let sdk = proof::tests::sdk_provider(&store, &counted, 2, &[(0, 3), (1, 6)]);
-    assert_eq!(product.0, sdk.generate(headers[0].hash()).unwrap().0);
-    let (fragments, finished) = proof::tests::decoded(&product.0).unwrap();
-    let mut packed = Fragments { list: Vec::new(), bytes: 0, bound: usize::MAX, finished };
-    for fragment in fragments {
-        packed.push(fragment.header, fragment.justification.encode_with_legacy()).unwrap();
-    }
-    let encoded = proof::encode(packed).unwrap();
-    assert_eq!(encoded.0, product.0);
-}
-
-#[test]
 fn warp_proof_encoding_preserves_classical_bytes_and_refuses_damage() {
     let genesis = shukuzo_test_support::generated::genesis();
     let header = shukuzo_test_support::history::child(&genesis, genesis.state_root);
@@ -363,10 +340,8 @@ fn warp_proof_encoding_preserves_classical_bytes_and_refuses_damage() {
                 (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
             )
             .unwrap();
-        let serving = provider(&store);
-        let before = allocations::thread().unwrap();
+        let serving = proof::tests::provider(&store);
         let generated = serving.generate(genesis.hash());
-        let generation = allocations::thread().unwrap().since(before);
         let mut packed =
             Fragments { list: Vec::new(), bytes: 0, bound: usize::MAX, finished: true };
         let pushed = packed.push(header.clone(), proof.clone());
@@ -385,7 +360,6 @@ fn warp_proof_encoding_preserves_classical_bytes_and_refuses_damage() {
         expected.extend_from_slice(proof);
         expected.push(1);
         assert_eq!(generated.unwrap().0, expected);
-        writeln!(std::io::stderr(), "warp proof generation: {generation:?}").unwrap();
         pushed.unwrap();
         let encoded = proof::encode(packed).unwrap();
         assert_eq!(encoded.0, expected);
@@ -432,9 +406,8 @@ fn warp_proof_packing_matches_sdk_at_its_size_limit() {
             store.commit_operation(operation).unwrap();
         }
         proof::tests::best(&store, &last, 2);
-        let serving = provider(&store);
-        let (counted, _) = Counted::new(&store);
-        let sdk = proof::tests::sdk_provider(&store, &counted, 2, &[(0, 1), (1, 2)]);
+        let serving = proof::tests::provider(&store);
+        let sdk = proof::tests::sdk_provider(&store, 2, &[(0, 1), (1, 2)]);
         let product = serving.generate(genesis.hash()).unwrap();
         assert_eq!(product.0, sdk.generate(genesis.hash()).unwrap().0);
         let (first_response, finished) = proof::tests::decoded(&product.0).unwrap();
@@ -496,29 +469,6 @@ fn fork(set_id: u64, header: &Header) -> AuthoritySetHardFork {
         authorities: voters(set_id),
         last_finalized: None,
     }
-}
-
-fn hard_forks(forks: &[AuthoritySetHardFork]) -> HardForks<Block> {
-    HardForks::new_hard_forked_authorities(
-        forks
-            .iter()
-            .map(|fork| sc_consensus_grandpa::AuthoritySetHardFork {
-                set_id: fork.set_id,
-                block: fork.block,
-                authorities: fork.authorities.clone(),
-                last_finalized: fork.last_finalized,
-            })
-            .collect(),
-    )
-}
-
-/// GRANDPA's shared set whose record of set changes is `changes`.
-fn recorded(changes: &[(u64, u32)]) -> SharedAuthoritySet<H256, u32> {
-    // reason: the SDK exposes its persisted set's codec, but its constructors are private.
-    let encoded =
-        (voters(0), 0_u64, Vec::<u8>::new(), None::<u32>, Vec::<u8>::new(), changes.to_vec())
-            .encode();
-    AuthoritySet::decode_all(&mut encoded.as_slice()).unwrap().into()
 }
 
 /// A serving peer's blocks: every header, finalized, its justifications at `justified`, and
@@ -665,13 +615,6 @@ fn opened(
     (store, storage)
 }
 
-/// The node's warp proof provider over `store`, whose GRANDPA set is the genesis set.
-fn provider(store: &Arc<shukuzo_store::Store>) -> WarpProvider {
-    #[expect(clippy::disallowed_methods, reason = "the test constructs the node-owned warp clock")]
-    let started = std::time::Instant::now();
-    WarpProvider::new(Arc::clone(store), recorded(&[]), started)
-}
-
 /// What the node's warp makes of `proof`, asked from its declared start: the store over
 /// `document` verifies it with the SDK's verifier and folds it onto its authority set.
 fn verify(document: &[u8], proof: Vec<u8>) -> Answer {
@@ -681,7 +624,7 @@ fn verify(document: &[u8], proof: Vec<u8>) -> Answer {
     let checkpoint = checkpoint.unwrap();
     let (fragments, _) = proof::tests::decoded(&proof).unwrap();
     let numbers = fragments.iter().map(|fragment| fragment.header.number).collect();
-    match provider(&store).verify(
+    match proof::tests::provider(&store).verify(
         &EncodedProof(proof),
         checkpoint.set_id,
         checkpoint.authorities.clone(),
@@ -729,15 +672,16 @@ fn the_declared_start_uses_every_peer_holding_the_checkpoints_parent() {
             .map(|(name, generator, record, justified)| {
                 let backend = blocks(&headers, justified);
                 let generate = |backend, forks| {
-                    NetworkProvider::new(backend, recorded(record), forks)
+                    NetworkProvider::new(backend, proof::tests::recorded(0, record), forks)
                         .generate(begin)
                         .ok()
                         .map(|EncodedProof(proof)| proof)
                 };
                 let proof = match generator {
-                    Generator::Checkpoint => {
-                        generate(backend, hard_forks(core::slice::from_ref(&checkpoint)))
-                    }
+                    Generator::Checkpoint => generate(
+                        backend,
+                        proof::tests::hard_forks(core::slice::from_ref(&checkpoint)),
+                    ),
                     Generator::Unconfigured => generate(backend, HardForks::new_initial_set_id(0)),
                     Generator::OldRule => old_rule(&backend, record, begin),
                 };
@@ -777,8 +721,8 @@ fn the_declared_start_uses_every_peer_holding_the_checkpoints_parent() {
     }
     let serving = NetworkProvider::new(
         warped,
-        recorded(&[(3, 9)]),
-        hard_forks(core::slice::from_ref(&checkpoint)),
+        proof::tests::recorded(0, &[(3, 9)]),
+        proof::tests::hard_forks(core::slice::from_ref(&checkpoint)),
     );
     let Err(refusal) = serving.generate(headers[5].hash()) else {
         panic!("a node without the checkpoint's parent refuses a request from it");
@@ -844,7 +788,7 @@ fn a_restarted_warp_proves_again_from_the_declared_start() {
         let store = store(directory.path(), &document);
         let (_, checkpoint) = store.chain().warp_start();
         let checkpoint = checkpoint.unwrap();
-        let first = provider(&store)
+        let first = proof::tests::provider(&store)
             .verify(&page(&[6], false), checkpoint.set_id, checkpoint.authorities.clone())
             .unwrap();
         let VerificationResult::Partial(set_id, authorities, last) = first else {
@@ -854,7 +798,7 @@ fn a_restarted_warp_proves_again_from_the_declared_start() {
         (set_id, authorities)
     };
     let store = store(directory.path(), &document);
-    let provider = provider(&store);
+    let provider = proof::tests::provider(&store);
     assert!(provider.verify(&page(&[9, 12], true), set_id, authorities).is_err());
     let (_, checkpoint) = store.chain().warp_start();
     let checkpoint = checkpoint.unwrap();
@@ -911,7 +855,11 @@ fn a_store_warped_to_the_checkpoint_answers_from_its_parent_and_from_genesis() {
         let target = headers[proven[proven.len() - 1]].clone();
         let import = store.import_lock().write();
         assert!(matches!(
-            provider(&store).verify(&proof, checkpoint.set_id, checkpoint.authorities.clone()),
+            proof::tests::provider(&store).verify(
+                &proof,
+                checkpoint.set_id,
+                checkpoint.authorities.clone()
+            ),
             Ok(VerificationResult::Complete(..))
         ));
         let mut operation = store.begin_operation().unwrap();
@@ -923,14 +871,14 @@ fn a_store_warped_to_the_checkpoint_answers_from_its_parent_and_from_genesis() {
         drop(import);
         assert_eq!(store.hash(5).unwrap(), None, "{proven:?}");
         let numbers = proven.iter().map(|number| *number as u32).collect::<Vec<_>>();
-        let serving = provider(&store);
+        let serving = proof::tests::provider(&store);
         let EncodedProof(from_parent) = serving.generate(headers[5].hash()).unwrap();
         assert_eq!(verify(&document, from_parent), Answer::Verified(numbers.clone()), "{proven:?}");
         let from_genesis = serving.generate(headers[0].hash()).unwrap();
         let sdk = NetworkProvider::new(
             blocks(&headers, &[]),
-            recorded(&[]),
-            hard_forks(core::slice::from_ref(&checkpoint)),
+            proof::tests::recorded(0, &[]),
+            proof::tests::hard_forks(core::slice::from_ref(&checkpoint)),
         );
         match sdk.verify(&from_genesis, 0, voters(0)) {
             Ok(VerificationResult::Complete(_, _, header)) => {

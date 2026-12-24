@@ -26,16 +26,6 @@ fn status_of(uri: &str) -> cli::status::Status {
     }
 }
 
-async fn status_responder(responders: &mut tokio::task::JoinSet<()>) {
-    shukuzo_test_utils::wait::completed(
-        "the status RPC responder finishes",
-        responders.join_next(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-}
-
 #[tokio::test]
 async fn status_states_complete_and_incomplete_history() {
     for (gap, expected) in [
@@ -61,31 +51,13 @@ async fn status_with_history(gap: Option<u32>, expected: &str) {
     let server = jsonrpsee::server::ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", server.local_addr().unwrap());
     let server = server.start(rpc);
-    let mut responders = tokio::task::JoinSet::new();
-    let finished = server.clone();
-    let _ = responders.spawn(async move {
-        finished.stopped().await;
-    });
     let status = status_of(&uri);
-    let directory = shukuzo_test_utils::directory::scratch();
-    let absent = directory.path().join("absent-store");
-    let stopped = server.clone();
-    let output = shukuzo_test_utils::wait::value(
-        "the status command returns",
-        core::time::Duration::from_secs(5),
-        || "waiting for the status RPC response".to_owned(),
-        async move {
-            stopped.stopped().await;
-            "the status RPC server ended".to_owned()
-        },
-        status.run(),
-    )
-    .await
-    .unwrap();
+    let output = shukuzo_test_utils::wait::completed("the status command returns", status.run())
+        .await
+        .unwrap();
     server.stop().unwrap();
-    status_responder(&mut responders).await;
+    shukuzo_test_utils::wait::completed("the status RPC server stops", server.stopped()).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(!absent.exists());
     assert!(output.contains("running "), "{output}");
     assert!(output.contains("finalized #4"), "{output}");
     assert!(output.contains("drained #3"), "{output}");
@@ -115,27 +87,51 @@ fn status_result() -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn status_rejects_a_success_reply_missing_the_jsonrpc_version() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let uri = format!("http://{}", listener.local_addr().unwrap());
-    let mut responders = tokio::task::JoinSet::new();
-    let _ = responders.spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let service = hyper::service::service_fn(async |_| {
-            let reply = serde_json::json!({ "id": 1, "result": status_result() });
-            let body = http_body_util::Full::new(bytes::Bytes::from(reply.to_string()));
-            Ok::<_, core::convert::Infallible>(hyper::Response::new(body))
+async fn status_rejects_malformed_http_and_rpc_error_replies() {
+    for (http_status, body, expected) in [
+        (
+            http::StatusCode::OK,
+            serde_json::json!({ "id": 1, "result": status_result() }).to_string(),
+            "expected JSON-RPC 2.0",
+        ),
+        (
+            http::StatusCode::OK,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "result": status_result() }).to_string(),
+            "expected JSON-RPC 2.0 and the request ID",
+        ),
+        (http::StatusCode::SERVICE_UNAVAILABLE, String::from("overloaded"), "HTTP 503"),
+        (
+            http::StatusCode::OK,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": { "code": -32603, "message": "node busy" }
+            })
+            .to_string(),
+            "node busy",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let responder = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(move |_| {
+                let body = http_body_util::Full::new(bytes::Bytes::from(body.clone()));
+                let response = hyper::Response::builder().status(http_status).body(body).unwrap();
+                async move { Ok::<_, core::convert::Infallible>(response) }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                .await
+                .unwrap();
         });
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+        let error = status_of(&uri).run().await.unwrap_err();
+        shukuzo_test_utils::wait::completed("the status responder finishes", responder)
             .await
             .unwrap();
-    });
-    let status = status_of(&uri);
-    let error = status.run().await.unwrap_err();
-    status_responder(&mut responders).await;
-    let report = shukuzo_core::error::report(&error);
-    assert!(report.contains("expected JSON-RPC 2.0"), "{report}");
+        let report = shukuzo_core::error::report(&error);
+        assert!(report.contains(expected), "{expected} not in {report}");
+    }
 }
 
 /// Every option a guide names in running text is one a command reads, with any value given.
@@ -376,7 +372,7 @@ fn an_absent_spec_names_its_path() {
 /// state, so the sync mode follows the store; the node's name is set from its peer ID at start;
 /// the executor uses the SDK's instance limit and the store's runtime bound. The JSON-RPC
 /// limits are the node's own, with the rate limiter off. Discovery uses mDNS.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_bare_command_line_configures_the_derived_values() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().to_str().unwrap();
@@ -425,7 +421,7 @@ async fn a_bare_command_line_configures_the_derived_values() {
 /// `--rpc-external` serves JSON-RPC on every interface for any origin with the safe methods;
 /// localhost keeps the SDK's local origins; metrics follow `--prometheus-external` and stop with
 /// `--no-prometheus`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn listeners_follow_the_line() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().to_str().unwrap();

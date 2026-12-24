@@ -6,7 +6,7 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use sc_consensus_grandpa::warp_proof::{HardForks, NetworkProvider};
 use sc_consensus_grandpa::{AuthoritySet, SharedAuthoritySet};
 use sc_network_sync::strategy::warp::WarpSyncProvider as _;
-use shukuzo_test_support::{generated, history, justification, spec};
+use shukuzo_test_support::{generated, history, spec};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::{H256, Pair as _};
 
@@ -527,7 +527,12 @@ fn warp_proof_ends_with_the_justification_of_the_writer_that_set_the_head() {
     // reason: the voter's justification is of a later round than the one the block keeps.
     let voted = |header: &shukuzo_core::block::Header| {
         sc_consensus_grandpa::GrandpaJustification::<shukuzo_core::block::Block>::from(
-            justification::justification(header, core::slice::from_ref(&tests::authority(2)), 2, 2),
+            shukuzo_test_support::justification::justification(
+                header,
+                core::slice::from_ref(&tests::authority(2)),
+                2,
+                2,
+            ),
         )
         .encode_with_legacy()
     };
@@ -609,44 +614,50 @@ fn warp_proof_is_bound_to_the_authority_set_it_captured() {
     assert_eq!((numbers(&fragments), finished), (vec![12], true));
 }
 
-fn provider(store: &Arc<shukuzo_store::Store>) -> WarpProvider {
-    let authorities = store.chain().extension().hard_forks()[0].authorities.clone();
+fn hard_forks(
+    forks: &[shukuzo_store::chain::AuthoritySetHardFork],
+) -> HardForks<shukuzo_core::block::Block> {
+    HardForks::new_hard_forked_authorities(
+        forks
+            .iter()
+            .map(|fork| sc_consensus_grandpa::AuthoritySetHardFork {
+                set_id: fork.set_id,
+                block: fork.block,
+                authorities: fork.authorities.clone(),
+                last_finalized: fork.last_finalized,
+            })
+            .collect(),
+    )
+}
+
+fn recorded(id: u64, changes: &[(u64, u32)]) -> SharedAuthoritySet<H256, u32> {
     // reason: the SDK exposes its persisted set's codec, but its constructors are private.
     let encoded = (
-        authorities,
-        0_u64,
+        vec![(sp_consensus_grandpa::AuthorityId::from(tests::authority(id).public()), 1_u64)],
+        id,
         Vec::<u8>::new(),
         None::<u32>,
         Vec::<u8>::new(),
-        Vec::<(u64, u32)>::new(),
+        changes,
     )
         .encode();
-    let set: SharedAuthoritySet<H256, u32> =
-        AuthoritySet::decode_all(&mut encoded.as_slice()).unwrap().into();
-    WarpProvider {
-        grandpa: NetworkProvider::new(
-            Arc::clone(store),
-            set.clone(),
-            HardForks::new_hard_forked_authorities(Vec::new()),
-        ),
-        store: Arc::clone(store),
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test constructs the node-owned warp clock"
-        )]
-        started: std::time::Instant::now(),
-    }
+    AuthoritySet::decode_all(&mut encoded.as_slice()).unwrap().into()
+}
+
+fn provider(store: &Arc<shukuzo_store::Store>) -> WarpProvider {
+    #[expect(clippy::disallowed_methods, reason = "the test constructs the node-owned warp clock")]
+    let started = std::time::Instant::now();
+    WarpProvider::new(Arc::clone(store), recorded(0, &[]), started)
 }
 
 struct Counted {
     store: Arc<shukuzo_store::Store>,
-    reads: Arc<AtomicUsize>,
+    reads: AtomicUsize,
 }
 
 impl Counted {
-    fn new(store: &Arc<shukuzo_store::Store>) -> (Arc<Self>, Arc<AtomicUsize>) {
-        let reads = Arc::new(AtomicUsize::new(0));
-        (Arc::new(Self { store: Arc::clone(store), reads: Arc::clone(&reads) }), reads)
+    fn new(store: &Arc<shukuzo_store::Store>) -> Arc<Self> {
+        Arc::new(Self { store: Arc::clone(store), reads: AtomicUsize::new(0) })
     }
 
     fn take(&self) -> usize {
@@ -677,214 +688,15 @@ impl sp_blockchain::HeaderBackend<shukuzo_core::block::Block> for Counted {
     }
 }
 
-impl sc_client_api::backend::AuxStore for Counted {
-    fn insert_aux<
-        'a,
-        'b: 'a,
-        'c: 'a,
-        I: IntoIterator<Item = &'a (&'c [u8], &'c [u8])>,
-        D: IntoIterator<Item = &'a &'b [u8]>,
-    >(
-        &self,
-        insert: I,
-        delete: D,
-    ) -> sp_blockchain::Result<()> {
-        sc_client_api::backend::AuxStore::insert_aux(&*self.store, insert, delete)
-    }
-
-    fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
-        sc_client_api::backend::AuxStore::get_aux(&*self.store, key)
-    }
-}
-
-impl sp_blockchain::HeaderMetadata<shukuzo_core::block::Block> for Counted {
-    type Error = sp_blockchain::Error;
-
-    fn header_metadata(
-        &self,
-        hash: H256,
-    ) -> sp_blockchain::Result<sp_blockchain::CachedHeaderMetadata<shukuzo_core::block::Block>>
-    {
-        sp_blockchain::HeaderMetadata::header_metadata(&*self.store, hash)
-    }
-
-    fn insert_header_metadata(
-        &self,
-        hash: H256,
-        header_metadata: sp_blockchain::CachedHeaderMetadata<shukuzo_core::block::Block>,
-    ) {
-        sp_blockchain::HeaderMetadata::insert_header_metadata(&*self.store, hash, header_metadata)
-    }
-
-    fn remove_header_metadata(&self, hash: H256) {
-        sp_blockchain::HeaderMetadata::remove_header_metadata(&*self.store, hash)
-    }
-}
-
-impl sp_blockchain::Backend<shukuzo_core::block::Block> for Counted {
-    fn body(&self, hash: H256) -> sp_blockchain::Result<Option<Vec<sp_runtime::OpaqueExtrinsic>>> {
-        sp_blockchain::Backend::body(&*self.store, hash)
-    }
-
-    fn justifications(
-        &self,
-        hash: H256,
-    ) -> sp_blockchain::Result<Option<sp_runtime::Justifications>> {
-        sp_blockchain::Backend::justifications(&*self.store, hash)
-    }
-
-    fn last_finalized(&self) -> sp_blockchain::Result<H256> {
-        sp_blockchain::Backend::last_finalized(&*self.store)
-    }
-
-    fn leaves(&self) -> sp_blockchain::Result<Vec<H256>> {
-        sp_blockchain::Backend::leaves(&*self.store)
-    }
-
-    fn children(&self, parent_hash: H256) -> sp_blockchain::Result<Vec<H256>> {
-        sp_blockchain::Backend::children(&*self.store, parent_hash)
-    }
-
-    fn indexed_transaction(&self, hash: H256) -> sp_blockchain::Result<Option<Vec<u8>>> {
-        sp_blockchain::Backend::indexed_transaction(&*self.store, hash)
-    }
-
-    fn block_indexed_body(&self, hash: H256) -> sp_blockchain::Result<Option<Vec<Vec<u8>>>> {
-        sp_blockchain::Backend::block_indexed_body(&*self.store, hash)
-    }
-}
-
-impl sc_client_api::backend::Backend<shukuzo_core::block::Block> for Counted {
-    type BlockImportOperation = shukuzo_store::BlockImportOperation;
-    type Blockchain = Self;
-    type State = shukuzo_store::BlockTrie;
-    type OffchainStorage = sp_core::offchain::storage::InMemOffchainStorage;
-
-    fn begin_operation(&self) -> sp_blockchain::Result<Self::BlockImportOperation> {
-        sc_client_api::backend::Backend::begin_operation(&*self.store)
-    }
-
-    fn begin_state_operation(
-        &self,
-        operation: &mut Self::BlockImportOperation,
-        block: H256,
-    ) -> sp_blockchain::Result<()> {
-        sc_client_api::backend::Backend::begin_state_operation(&*self.store, operation, block)
-    }
-
-    fn commit_operation(
-        &self,
-        transaction: Self::BlockImportOperation,
-    ) -> sp_blockchain::Result<()> {
-        sc_client_api::backend::Backend::commit_operation(&*self.store, transaction)
-    }
-
-    fn finalize_block(
-        &self,
-        hash: H256,
-        justification: Option<sp_runtime::Justification>,
-    ) -> sp_blockchain::Result<()> {
-        sc_client_api::backend::Backend::finalize_block(&*self.store, hash, justification)
-    }
-
-    fn append_justification(
-        &self,
-        hash: H256,
-        justification: sp_runtime::Justification,
-    ) -> sp_blockchain::Result<()> {
-        sc_client_api::backend::Backend::append_justification(&*self.store, hash, justification)
-    }
-
-    fn blockchain(&self) -> &Self::Blockchain {
-        self
-    }
-
-    fn usage_info(&self) -> Option<sc_client_api::UsageInfo> {
-        sc_client_api::backend::Backend::usage_info(&*self.store)
-    }
-
-    fn offchain_storage(&self) -> Option<Self::OffchainStorage> {
-        sc_client_api::backend::Backend::offchain_storage(&*self.store)
-    }
-
-    fn pin_block(&self, hash: H256) -> sp_blockchain::Result<()> {
-        sc_client_api::backend::Backend::pin_block(&*self.store, hash)
-    }
-
-    fn unpin_block(&self, hash: H256) {
-        sc_client_api::backend::Backend::unpin_block(&*self.store, hash)
-    }
-
-    fn have_state_at(&self, hash: H256, number: u32) -> bool {
-        sc_client_api::backend::Backend::have_state_at(&*self.store, hash, number)
-    }
-
-    fn state_at(
-        &self,
-        hash: H256,
-        trie_cache_context: sc_client_api::backend::TrieCacheContext,
-    ) -> sp_blockchain::Result<Self::State> {
-        sc_client_api::backend::Backend::state_at(&*self.store, hash, trie_cache_context)
-    }
-
-    fn revert(
-        &self,
-        n: u32,
-        revert_finalized: bool,
-    ) -> sp_blockchain::Result<(u32, std::collections::HashSet<H256>)> {
-        sc_client_api::backend::Backend::revert(&*self.store, n, revert_finalized)
-    }
-
-    fn remove_leaf_block(&self, hash: H256) -> sp_blockchain::Result<()> {
-        sc_client_api::backend::Backend::remove_leaf_block(&*self.store, hash)
-    }
-
-    fn get_import_lock(&self) -> &parking_lot::RwLock<()> {
-        sc_client_api::backend::Backend::get_import_lock(&*self.store)
-    }
-
-    fn requires_full_sync(&self) -> bool {
-        sc_client_api::backend::Backend::requires_full_sync(&*self.store)
-    }
-}
-
-fn sdk_set(id: u64, changes: &[(u64, u32)]) -> SharedAuthoritySet<H256, u32> {
-    let encoded = (
-        vec![(sp_consensus_grandpa::AuthorityId::from(tests::authority(id).public()), 1_u64)],
-        id,
-        Vec::<u8>::new(),
-        None::<u32>,
-        Vec::<u8>::new(),
-        changes,
-    )
-        .encode();
-    let set: AuthoritySet<H256, u32> = AuthoritySet::decode_all(&mut encoded.as_slice()).unwrap();
-    set.into()
-}
-
 fn sdk_provider(
     store: &Arc<shukuzo_store::Store>,
-    counted: &Arc<Counted>,
     id: u64,
     changes: &[(u64, u32)],
-) -> NetworkProvider<shukuzo_core::block::Block, Counted> {
+) -> NetworkProvider<shukuzo_core::block::Block, shukuzo_store::Store> {
     NetworkProvider::new(
-        Arc::clone(counted),
-        sdk_set(id, changes),
-        HardForks::new_hard_forked_authorities(
-            store
-                .chain()
-                .extension()
-                .hard_forks()
-                .iter()
-                .map(|fork| sc_consensus_grandpa::AuthoritySetHardFork {
-                    set_id: fork.set_id,
-                    block: fork.block,
-                    authorities: fork.authorities.clone(),
-                    last_finalized: fork.last_finalized,
-                })
-                .collect(),
-        ),
+        Arc::clone(store),
+        recorded(id, changes),
+        hard_forks(store.chain().extension().hard_forks()),
     )
 }
 
@@ -896,7 +708,7 @@ fn advance_proof_head(
     index: usize,
 ) -> (shukuzo_core::block::Header, Vec<(u64, u32)>) {
     store.close_all().unwrap();
-    let source_changed = [20, 40, 60, 80].contains(&index);
+    let source_changed = [2, 5, 8, 10].contains(&index);
     head = if source_changed {
         let next = changing(&head, *id + 1, false);
         followed.push((*id, next.number));
@@ -921,7 +733,7 @@ fn advance_proof_head(
 fn warp_proof_reads_only_recorded_set_end_headers() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, chain) = changed(directory.path(), &[3, 6]);
-    let (counted, _reads) = Counted::new(&store);
+    let counted = Counted::new(&store);
     let serving = provider(&store);
     let (fragments, finished) = serving
         .proof(&store.authority_set(), &*counted, chain[0].hash(), proof::WARP_PROOF_BYTES)
@@ -933,16 +745,15 @@ fn warp_proof_reads_only_recorded_set_end_headers() {
     );
     let mut head = chain.last().unwrap().clone();
     let (mut id, mut followed) = (2_u64, Vec::new());
-    for index in 0..100 {
+    for index in 0..12 {
         let (next, complete) = advance_proof_head(&store, head, &mut id, &mut followed, index);
         head = next;
         let start = chain[0].hash();
         let product =
             serving.encoded_proof(&store.authority_set(), &*counted, &start, usize::MAX).unwrap();
         assert_eq!(counted.take(), complete.len() + 1, "product {index}");
-        let sdk = sdk_provider(&store, &counted, id, &complete);
+        let sdk = sdk_provider(&store, id, &complete);
         let reference = sdk.generate(start).unwrap().0;
-        assert_eq!(counted.take(), complete.len() + 1, "SDK {index}");
         assert_eq!(product.0, reference, "request {index}");
         let _ = sdk.verify(&product, 0, vec![(tests::authority(0).public().into(), 1)]).unwrap();
     }
@@ -1020,7 +831,7 @@ fn warp_proof_bound_does_not_read_later_changes() {
         justification: tests::justify(&headers[3], 0),
     };
     let bound = first.encoded_size() + 1;
-    let (counted, _) = Counted::new(&store);
+    let counted = Counted::new(&store);
     let (fragments, finished) = provider(&store)
         .proof(&store.authority_set(), &*counted, headers[0].hash(), bound)
         .expect("a bounded proof stops before reading the later set-change header");

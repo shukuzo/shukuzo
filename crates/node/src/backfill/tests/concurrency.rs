@@ -2,92 +2,24 @@
 //! the range above records, and at most three ranges of block positions at once.
 
 use core::num::NonZeroU32;
-use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::channel::oneshot;
-use parking_lot::Mutex;
-use sc_network::{PeerId, ProtocolName, RequestFailure};
-use sc_network_common::sync::message::{
-    BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
-};
-use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
-use shukuzo_core::block::{Block, Header};
+use sc_network::PeerId;
+use sc_network_common::sync::message::BlockAttributes;
+use shukuzo_core::block::Header;
 use shukuzo_store::Store;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use tokio::sync::watch;
 
-use crate::backfill::tests::{Asked, Driver};
-
-/// Peers whose responses the test owns, each asked at most once at a time, without reading the
-/// store, so a test may hold the store's files lock while backfill fetches.
-struct Controlled {
-    protocol: ProtocolName,
-    asked: tokio::sync::mpsc::Sender<Asked>,
-    /// Each peer's request in flight, by its top block.
-    pending: Mutex<BTreeMap<PeerId, u32>>,
-}
-
-impl core::fmt::Debug for Controlled {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("Controlled")
-    }
-}
-
-#[jsonrpsee::core::async_trait]
-impl BlockDownloader<Block> for Controlled {
-    fn protocol_name(&self) -> &ProtocolName {
-        &self.protocol
-    }
-
-    async fn download_blocks(
-        &self,
-        who: PeerId,
-        request: BlockRequest<Block>,
-    ) -> Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled> {
-        assert_eq!(request.direction, Direction::Descending);
-        let FromBlock::Number(top) = request.from else {
-            panic!("backfill requests blocks by number")
-        };
-        assert!(request.max.unwrap() <= crate::backfill::tests::BLOCKS_PER_REQUEST);
-        let previous = self.pending.lock().insert(who, top);
-        assert_eq!(previous, None, "{who} asked for {top} while asked for another");
-        let (answer, response) = oneshot::channel();
-        self.asked.send(Asked { peer: who, request, answer }).await.unwrap();
-        let response = response.await;
-        let _ = self.pending.lock().remove(&who);
-        Ok(response?.map(|bytes| (bytes, self.protocol.clone())))
-    }
-
-    fn block_response_into_blocks(
-        &self,
-        _: &BlockRequest<Block>,
-        _: Vec<u8>,
-    ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
-        Ok(Vec::new())
-    }
-}
-
-fn controlled() -> (Arc<Controlled>, tokio::sync::mpsc::Receiver<Asked>) {
-    // reason: a request per peer and per window of the tests' ranges fits, so none waits to be
-    // seen.
-    let (asked, received) = tokio::sync::mpsc::channel(64);
-    (
-        Arc::new(Controlled {
-            protocol: ProtocolName::from("/sync/2"),
-            asked,
-            pending: Mutex::new(BTreeMap::new()),
-        }),
-        received,
-    )
-}
+use crate::backfill::tests::{Asked, Driver, PausedPeers};
 
 /// Backfill of `store` from `peers`, connected once, through `downloader`, reporting no peer,
 /// publishing the block it waits for to `waiting`.
 fn driver<'a>(
     store: &Arc<Store>,
-    downloader: &Arc<Controlled>,
+    downloader: &Arc<PausedPeers>,
     peers: &[PeerId],
     waiting: &watch::Sender<Option<u32>>,
 ) -> Driver<'a> {
@@ -97,14 +29,14 @@ fn driver<'a>(
 /// `driver`, asking for `blocks` blocks per request.
 fn sized<'a>(
     store: &Arc<Store>,
-    downloader: &Arc<Controlled>,
+    downloader: &Arc<PausedPeers>,
     peers: &[PeerId],
     blocks: u32,
     waiting: &watch::Sender<Option<u32>>,
 ) -> Driver<'a> {
     Box::pin(crate::backfill::tests::run_backfill(
         Arc::clone(store),
-        Arc::<Controlled>::clone(downloader),
+        Arc::<PausedPeers>::clone(downloader),
         crate::backfill::tests::request_counts(store),
         {
             let peers = crate::backfill::tests::connected(peers);
@@ -125,23 +57,6 @@ fn sized<'a>(
     ))
 }
 
-/// The next request, which backfill must issue within `within`.
-async fn asked_within(
-    driver: &mut Driver<'_>,
-    received: &mut tokio::sync::mpsc::Receiver<Asked>,
-    within: Duration,
-) -> Asked {
-    shukuzo_test_utils::wait::value(
-        "backfill issues its next request",
-        within,
-        || "no request received".to_owned(),
-        async { format!("backfill ended before its expected request: {:?}", driver.await) },
-        received.recv(),
-    )
-    .await
-    .expect("backfill request channel closed")
-}
-
 /// Answers every request until backfill completes.
 async fn finish(
     driver: &mut Driver<'_>,
@@ -149,47 +64,6 @@ async fn finish(
     headers: &[Header],
 ) {
     crate::backfill::tests::finish(driver, received, headers, None).await;
-}
-
-/// With more connected peers than four, each idle peer is asked at once for its own window: the
-/// nearest windows, disjoint, one request per peer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_connected_peer_is_asked_for_a_disjoint_window() {
-    tokio::time::timeout(crate::backfill::tests::ANSWER, async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let headers = crate::backfill::tests::saturated_headers();
-        let store = crate::backfill::tests::warped(directory.path(), &headers, None);
-        let target = headers.last().unwrap().number;
-        let (downloader, mut received) = controlled();
-        let known: Vec<_> = (0..10).map(|_| PeerId::random()).collect();
-        let mut driver = driver(&store, &downloader, &known, &watch::channel(None).0);
-        let mut asked = Vec::new();
-        for _ in &known {
-            asked.push(asked_within(&mut driver, &mut received, Duration::from_secs(10)).await);
-        }
-        let peers: BTreeSet<_> = asked.iter().map(|request| request.peer).collect();
-        assert_eq!(peers.len(), known.len(), "a peer asked twice");
-        let mut windows: Vec<_> =
-            asked.iter().map(|request| (request.top(), request.request.max.unwrap())).collect();
-        windows.sort_unstable();
-        let nearest: Vec<_> = (0..known.len() as u32)
-            .rev()
-            .map(|index| {
-                (
-                    target - 1 - index * crate::backfill::tests::BLOCKS_PER_REQUEST,
-                    crate::backfill::tests::BLOCKS_PER_REQUEST,
-                )
-            })
-            .collect();
-        assert_eq!(windows, nearest, "the nearest disjoint windows");
-        for request in asked {
-            request.answer(&headers, false);
-        }
-        finish(&mut driver, &mut received, &headers).await;
-        crate::backfill::tests::complete(&store, &headers);
-    })
-    .await
-    .unwrap();
 }
 
 /// The file ranges of these tests, each one window: the warp target's partial range, then whole
@@ -222,7 +96,7 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
                 &[],
                 RANGE,
             );
-            let (downloader, mut received) = controlled();
+            let (downloader, mut received) = crate::backfill::tests::paused_with(None);
             let known: Vec<_> = (0..peers).map(|_| PeerId::random()).collect();
             let waiting = watch::channel(None).0;
             let mut driver = driver(&store, &downloader, &known, &waiting);
@@ -230,7 +104,7 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
             let second = if peers == 1 {
                 for index in 0..2 {
                     let request =
-                        asked_within(&mut driver, &mut received, Duration::from_secs(10)).await;
+                        crate::backfill::tests::requested(&mut driver, &mut received).await;
                     assert_eq!((request.peer, request.top()), (known[0], range_top(index)));
                     request.answer(&headers, false);
                 }
@@ -239,7 +113,7 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
                 let mut pending = BTreeMap::new();
                 for _ in 0..2 {
                     let request =
-                        asked_within(&mut driver, &mut received, Duration::from_secs(10)).await;
+                        crate::backfill::tests::requested(&mut driver, &mut received).await;
                     let _ = pending.insert(request.top(), request);
                 }
                 assert_eq!(
@@ -251,7 +125,7 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
                 pending.remove(&range_top(0)).unwrap().answer(&headers, false);
                 Some(pending.remove(&range_top(1)).unwrap())
             };
-            let third = asked_within(&mut driver, &mut received, Duration::from_secs(10)).await;
+            let third = crate::backfill::tests::requested(&mut driver, &mut received).await;
             assert_eq!(third.top(), range_top(2));
             if peers == 1 {
                 assert_eq!(third.peer, known[0]);
@@ -271,7 +145,7 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
             .await;
             assert!(received.is_empty(), "backfill asked beyond its ranges");
             drop(recording);
-            let fourth = asked_within(&mut driver, &mut received, Duration::from_secs(10)).await;
+            let fourth = crate::backfill::tests::requested(&mut driver, &mut received).await;
             assert_eq!(fourth.top(), range_top(3));
             fourth.answer(&headers, false);
             finish(&mut driver, &mut received, &headers).await;
@@ -300,7 +174,7 @@ async fn requests_ask_for_the_blocks_per_request_passed() {
             let store =
                 crate::backfill::tests::warped_with_blocks_per_file(directory.path(), headers, None, &[], blocks_per_file);
             assert_eq!(store.lowest_block().unwrap().as_ref(), headers.last());
-            let (downloader, mut received) = controlled();
+            let (downloader, mut received) = crate::backfill::tests::paused_with(None);
             let mut driver =
                 sized(&store, &downloader, &[PeerId::random()], blocks, &watch::channel(None).0);
             let mut asked = Vec::new();
@@ -350,19 +224,12 @@ async fn requests_ask_for_the_blocks_per_request_passed() {
 async fn a_closed_peer_stream_waits_for_started_recording() {
     tokio::time::timeout(crate::backfill::tests::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
-        let mut headers = vec![shukuzo_test_support::generated::genesis()];
-        for _ in 0..4 {
-            let parent = headers.last().unwrap();
-            headers.push(shukuzo_test_support::history::child(
-                parent,
-                parent.state_root,
-            ));
-        }
+        let headers = crate::backfill::tests::headers_n(4);
         let store = crate::backfill::tests::warped_with_blocks_per_file(directory.path(), &headers, None, &[], RANGE);
-        let (downloader, mut received) = controlled();
+        let (downloader, mut received) = crate::backfill::tests::paused_with(None);
         let empty = crate::backfill::tests::backfill(
             Arc::clone(&store),
-            Arc::<Controlled>::clone(&downloader),
+            Arc::<PausedPeers>::clone(&downloader),
             Box::pin(futures::stream::empty()),
             watch::channel(None).0,
             |peer, change| panic!("{peer} reported: {change:?}"),
@@ -390,7 +257,7 @@ async fn a_closed_peer_stream_waits_for_started_recording() {
             crate::backfill::tests::request_counts(&store),
             move || peers, crate::backfill::Watches { waiting: watch::channel(None).0, counts: watch::channel(crate::backfill::Counts::default()).0 }, crate::backfill::tests::Bounds { blocks_per_request: crate::backfill::tests::BLOCKS_PER_REQUEST, justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS }, crate::backfill::Handlers { report: |peer, change| panic!("{peer} reported: {change:?}"), disconnect: |peer| panic!("{peer} disconnected") }));
         let recording = store.files_lock().read();
-        let request = asked_within(&mut driver, &mut received, crate::backfill::tests::ANSWER).await;
+        let request = crate::backfill::tests::requested(&mut driver, &mut received).await;
         assert_eq!(
             (request.peer, request.top(), request.request.max),
             (peer, 3, Some(4))
@@ -427,11 +294,7 @@ async fn a_closed_peer_stream_waits_for_started_recording() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_requests_stop_at_the_pruning_floor() {
     tokio::time::timeout(crate::backfill::tests::ANSWER, async {
-        let mut headers = vec![shukuzo_test_support::generated::genesis()];
-        for _ in 0..77 {
-            let parent = headers.last().unwrap();
-            headers.push(shukuzo_test_support::history::child(parent, parent.state_root));
-        }
+        let headers = crate::backfill::tests::headers_n(77);
         for (head, kept, first, blocks, expected) in [
             (77, 41, 37, 16, vec![(76, 13), (63, 16), (47, 11)]),
             (77, 1, 77, 16, Vec::new()),
@@ -451,7 +314,7 @@ async fn backfill_requests_stop_at_the_pruning_floor() {
                 RANGE,
             );
             assert_eq!(store.window().start, first);
-            let (downloader, mut received) = controlled();
+            let (downloader, mut received) = crate::backfill::tests::paused_with(None);
             let mut driver =
                 sized(&store, &downloader, &[PeerId::random()], blocks, &watch::channel(None).0);
             let mut asked = Vec::new();

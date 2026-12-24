@@ -11,20 +11,6 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::cli::logging::{Line, event};
 
-#[derive(Clone, Default)]
-struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Buffer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A fixed clock keeps the whole log line reproducible.
 fn output<
     W: std::io::Write + Clone + Send + Sync + 'static,
@@ -40,11 +26,11 @@ fn output<
 
 /// A subscriber writing lines for this thread while the guard lives, and what it wrote.
 pub(crate) fn collecting() -> (tracing::dispatcher::DefaultGuard, impl Fn() -> String) {
-    let buffer = Buffer::default();
+    let written = Written::default();
     let dispatch =
-        tracing::Dispatch::new(tracing_subscriber::registry().with(output(buffer.clone())));
+        tracing::Dispatch::new(tracing_subscriber::registry().with(output(written.clone())));
     let guard = shukuzo_test_support::capture::register(&dispatch);
-    (guard, move || String::from_utf8(buffer.0.lock().clone()).unwrap())
+    (guard, move || written.text())
 }
 
 /// What a test subscriber has written, which a test waits on.
@@ -149,13 +135,12 @@ pub(crate) fn filtered(
 
 /// What `emit`'s events write.
 pub(crate) fn capture<F: FnOnce()>(emit: F) -> String {
-    let buffer = Buffer::default();
+    let written = Written::default();
     shukuzo_test_support::capture::scope(
-        tracing_subscriber::registry().with(output(buffer.clone())),
+        tracing_subscriber::registry().with(output(written.clone())),
         emit,
     );
-    let bytes = buffer.0.lock().clone();
-    String::from_utf8(bytes).unwrap().replace("1970-01-01 00:00:00.000Z ", "")
+    written.text().replace("1970-01-01 00:00:00.000Z ", "")
 }
 
 #[test]
@@ -178,8 +163,8 @@ fn lines_align_the_action_and_keep_library_fields() {
             ),
         ),
     ] {
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
+        let written = Written::default();
+        let writer = written.clone();
         let layer = tracing_subscriber::fmt::layer()
             .event_format(Line(|| DateTime::UNIX_EPOCH))
             .with_writer(move || writer.clone())
@@ -189,7 +174,7 @@ fn lines_align_the_action_and_keep_library_fields() {
             event::Serving::Disabled { error: &std::io::Error::other("busy") }.emit();
             tracing::error!(target: "sc_service", { "log.line" = 283, code = 2 }, "Failed.");
         });
-        assert_eq!(String::from_utf8(buffer.0.lock().clone()).unwrap(), expected);
+        assert_eq!(written.text(), expected);
     }
 }
 
