@@ -646,12 +646,7 @@ fn decode_into_reserved(
         |amount| {
             let next_decoded = decoded_bytes.checked_add(amount).ok_or(FrameError::Limit)?;
             let total = wire_len.checked_add(next_decoded).ok_or(FrameError::Limit)?;
-            if total > boundary::CALL_BYTES {
-                return Err(FrameError::Limit);
-            }
-            if total > reserved.bytes() {
-                reserved.grow(total - reserved.bytes()).map_err(|_error| FrameError::Limit)?;
-            }
+            reserve_for_call(reserved, total).map_err(|_error| FrameError::Limit)?;
             decoded_bytes = next_decoded;
             Ok(())
         },
@@ -4016,6 +4011,29 @@ mod tests {
         let fetched = done_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         assert_eq!(fetched.len(), ESCALATING_AUX_BYTES);
         caller.join().unwrap();
+
+        // A request whose decoded bytes exceed `2 * wire_len` must wait under contention instead
+        // of failing immediately with `WireError::Limit`.
+        let batch_op = StateGetBatchRequest {
+            block: genesis,
+            child: None,
+            keys: vec![vec![0xAA_u8; 200]; boundary::PAGE],
+        };
+        let wire_len = wire::Request::StateGetBatch(batch_op.clone()).encode().len();
+        let initial = wire_len
+            .saturating_mul(2)
+            .clamp(boundary::server::GATED_SLICE_INITIAL_BYTES, boundary::CALL_BYTES);
+        let held = lanes.shared.charge(shared_limit - initial).unwrap();
+        let (batch_tx, batch_rx) = std::sync::mpsc::channel();
+        let batch_client = lanes.client.clone();
+        let batch_caller = std::thread::spawn(move || {
+            batch_tx.send(batch_client.call(batch_op)).unwrap();
+        });
+        let _ = batch_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
+        drop(held);
+        let values = batch_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(values.len(), boundary::PAGE);
+        batch_caller.join().unwrap();
 
         assert_eq!(lanes.fatal_count(), 0);
 
