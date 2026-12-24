@@ -61,11 +61,11 @@ fn map_page_error(error: PageError<Failure>) -> DataFusionError {
     }
 }
 
-/// A statement keeps one state handle across calls at the same block.
+/// A statement keeps one state handle and what it read there across calls at the same block.
 #[derive(Debug)]
 pub struct Calls {
     client: Arc<Client>,
-    current: Option<(u32, Opened)>,
+    current: Option<(u32, Opened, StateCache)>,
 }
 
 impl Calls {
@@ -80,32 +80,28 @@ impl Calls {
         block: u32,
         have: Option<&[u8; size_of::<H256>()]>,
     ) -> Result<Remote<'_>, Failure> {
-        if self.current.as_ref().is_some_and(|(at, _)| *at != block) {
+        if self.current.as_ref().is_some_and(|(at, _, _)| *at != block) {
             self.current = None;
         }
-        let opened = match &mut self.current {
-            Some((_, opened)) => opened,
+        let (_, opened, cache) = match &mut self.current {
+            Some(current) => current,
             slot @ None => {
                 let opened = self.client.state_open(block, have.copied())?;
-                &mut slot.insert((block, opened)).1
+                let budget = Budget::try_new(crate::boundary::CALL_BYTES);
+                let budget = Arc::new(budget.expect("the call budget is positive"));
+                slot.insert((block, opened, StateCache::new(&budget)))
             }
         };
-        Ok(Remote {
-            client: &self.client,
-            opened,
-            cache: StateCache::new(&Arc::new(
-                Budget::try_new(crate::boundary::CALL_BYTES).expect("the call budget is positive"),
-            )),
-        })
+        Ok(Remote { client: &self.client, opened, cache })
     }
 }
 
-/// A call borrows its block and owns all the values and ranges it reads.
+/// A call borrows its block and the values and ranges read there.
 #[derive(Debug)]
 pub struct Remote<'call> {
     client: &'call Client,
     opened: &'call mut Opened,
-    cache: StateCache,
+    cache: &'call StateCache,
 }
 
 impl Remote<'_> {

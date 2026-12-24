@@ -366,7 +366,8 @@ impl Session {
         } else {
             None
         };
-        if let Some((owner, member)) = ss58::expressions(ast, &mut bindings)? {
+        let missing = ss58::expressions(ast, &mut bindings)?;
+        if let Some((owner, member)) = missing {
             return Err(missing_call(prepared, &owner, &member)?);
         }
         Ok(listing)

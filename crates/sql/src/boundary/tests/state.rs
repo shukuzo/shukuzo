@@ -97,7 +97,6 @@ fn the_worker_reads_and_updates_both_tries_at_the_head_and_in_history() {
     );
     let child = child();
     let _ = remote.storage(&tests::key()).unwrap();
-    drop(remote);
     for block in [tests::LAST, 4092] {
         let previous = requests.passes();
         let remote = calls.begin(block, Some(&hash)).unwrap();
@@ -128,7 +127,8 @@ fn the_worker_reads_and_updates_both_tries_at_the_head_and_in_history() {
                 direct.child_storage_hash(&child, key).unwrap()
             );
         }
-        assert_eq!(requests.passes(), before + 4);
+        // reason: the call before read one of the four keys at the last block.
+        assert_eq!(requests.passes(), before + if block == tests::LAST { 3 } else { 4 });
         assert_eq!(remote.next_child_storage_key(&child, b"a").unwrap(), Some(b"b".to_vec()));
         for version in [StateVersion::V0, StateVersion::V1] {
             let before = requests.passes();
@@ -185,7 +185,6 @@ fn pages_deliver_each_key_and_value_once_across_frames() {
         previous = key;
     }
     assert_eq!(requests.passes(), 10);
-    drop(remote);
     drop(calls);
     server.join().unwrap().unwrap();
 }
