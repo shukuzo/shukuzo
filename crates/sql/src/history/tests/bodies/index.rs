@@ -11,7 +11,7 @@ use scale_info::{Path, TypeInfo};
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
-use shukuzo_store::import::Occurrence;
+use shukuzo_store::import::{Occurrence, Posting};
 use shukuzo_store::{ErrorKind, Store};
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
@@ -511,7 +511,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         let (directory, store, _, document) =
             tests::imported(states.clone(), Default::default(), None, &[], closed);
         let entry = Entry::Main(Entry::of(&events).into_owned());
-        let lookup = "SELECT block, event FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event";
+        let lookup = "SELECT block, event, encoded FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event";
         let mut session = tests::session(&store).await;
         let rows = tests::rows(&mut session, lookup).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4095]);
@@ -636,7 +636,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
         assert_eq!(walk.len(), records.len());
         let witness = |index: u32| {
             let walked = &walk[usize::try_from(index).unwrap()];
-            (block, crate::events::Witness { index, tags: [walked.2[0], walked.2[1]] })
+            posting(block, index, [walked.2[0], walked.2[1]])
         };
         let last = u32::try_from(records.len()).unwrap() - 1;
         let all: Vec<_> = (0..=last).map(witness).collect();
@@ -649,29 +649,25 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
             .unwrap();
             let wanted: Vec<_> = witnesses
                 .iter()
-                .map(|(_, witness)| walk[usize::try_from(witness.index).unwrap()].clone())
+                .map(|witness| walk[usize::try_from(witness.index).unwrap()].clone())
                 .collect();
             assert_eq!((at, watch.passes()), (wanted, 1));
         }
-        let (_, middle) = witness(last / 2);
-        let past = crate::events::Witness { index: last + 1, ..middle };
-        let other = crate::events::Witness { tags: [middle.tags[0], middle.tags[1] ^ 1], ..middle };
+        let middle = witness(last / 2);
+        let past = Posting { index: last + 1, ..middle };
+        let other = Posting { tags: [middle.tags[0], middle.tags[1] ^ 1], ..middle };
         for witness in [past, other] {
-            let refused = records_with(
-                &reader,
-                block,
-                Some(&[(block, witness)]),
-                &mut charge,
-                |records, _| records.walk(|_| Ok(())),
-            );
+            let refused =
+                records_with(&reader, block, Some(&[witness]), &mut charge, |records, _| {
+                    records.walk(|_| Ok(()))
+                });
             damaged(refused, &format!("event {} at block {block}", witness.index));
         }
     }
-    let witness = crate::events::Witness { index: 0, tags: [9, 4] };
-    let refused =
-        records_with(&reader, 4095, Some(&[(4095, witness)]), &mut charge, |records, _| {
-            records.walk(|_| Ok(()))
-        });
+    let witness = posting(4095, 0, [9, 4]);
+    let refused = records_with(&reader, 4095, Some(&[witness]), &mut charge, |records, _| {
+        records.walk(|_| Ok(()))
+    });
     damaged(refused, "event 0 at block 4095");
 }
 
@@ -705,14 +701,14 @@ async fn a_posted_event_needs_a_stored_value() {
         let mut walk = Vec::new();
         records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(read(&mut walk)))
             .unwrap();
-        let witness = crate::events::Witness { index: 0, tags: [walk[0].2[0], walk[0].2[1]] };
+        let witness = posting(4094, 0, [walk[0].2[0], walk[0].2[1]]);
         let decoded = crate::probe::tests::Watch::new(stored.clone());
         for block in [4093, 4095] {
             let mut delivered = Vec::new();
             let refused = records_with(
                 &reader,
                 block,
-                Some(&[(block, witness)]),
+                Some(&[Posting { block, ..witness }]),
                 &mut charge,
                 |records, _| records.walk(read(&mut delivered)),
             );
@@ -751,18 +747,21 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
     let mut walk = Vec::new();
     records_with(&reader, 4093, None, &mut charge, |records, _| records.walk(read(&mut walk)))
         .unwrap();
-    let witness = crate::events::Witness { index: 0, tags: [walk[0].2[0], walk[0].2[1]] };
+    let witness = posting(4094, 0, [walk[0].2[0], walk[0].2[1]]);
     let walked =
         records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(|_| Ok(())))
             .unwrap_err();
-    let posted =
-        records_with(&reader, 4094, Some(&[(4094, witness)]), &mut charge, |records, _| {
-            records.walk(|_| Ok(()))
-        })
-        .unwrap_err();
+    let posted = records_with(&reader, 4094, Some(&[witness]), &mut charge, |records, _| {
+        records.walk(|_| Ok(()))
+    })
+    .unwrap_err();
     let report = shukuzo_core::error::report(&walked);
     assert!(report.contains("block 4094"), "{report}");
     assert_eq!(shukuzo_core::error::report(&posted), report);
+}
+
+fn posting(block: u32, index: u32, tags: [u8; 2]) -> Posting {
+    Posting { block, index, tags, continues: false }
 }
 
 /// The fields of one event read, owned.
@@ -777,7 +776,7 @@ fn records_with<
 >(
     reader: &crate::events::Reader,
     block: u32,
-    witnesses: Option<&[(u32, crate::events::Witness)]>,
+    witnesses: Option<&[Posting]>,
     charge: &mut shukuzo_core::memory::Charge,
     body: F,
 ) -> datafusion::common::Result<R> {
@@ -787,22 +786,20 @@ fn records_with<
             block,
         }));
     };
-    let mut source = charge.split(0);
-    let mut rows = crate::history::as_of_pairs(
+    let mut reply = crate::boundary::ReplyBuffer::new(charge.split(0));
+    let mut rows = crate::history::as_of_blocks(
         reader.client(),
         &run.source(),
-        &[(Some(prefix.bytes()), block)],
+        prefix.bytes(),
+        core::iter::once(block),
         shukuzo_store::availability::Provenance::Applied,
-        &mut source,
+        &mut reply,
         None,
     )
     .map_err(|failure| failure.context(format!("events at block {block}")))?;
-    let row = match rows.pop() {
-        Some(row) => row,
-        None => None,
-    };
+    let payload = rows.pop().flatten().map(|row| row.payload);
     let scan = run.scan(reader, charge)?;
-    crate::events::records_from_row(&scan, block, row.as_ref(), witnesses, charge, body)
+    crate::events::records_from_row(&scan, block, payload, witnesses, charge, body)
 }
 
 /// Collects each event read into `records`.
@@ -1295,13 +1292,15 @@ async fn rare_event_seeks_in_both_directions() {
         ("events.Balances.Endowed", ""),
     ] {
         for (order, block) in [("DESC", 4096), ("ASC", 4094)] {
-            let mut session = tests::session(&store).await;
-            let sql = format!(
-                "SELECT block, event FROM {table} WHERE block BETWEEN 4093 AND 4099 {filter} ORDER BY block {order}, event LIMIT 1"
-            );
-            let rows = tests::rows(&mut session, &sql).await;
-            assert_eq!(event_block_indices(&rows), [(block, 1)], "{sql}");
-            assert_eq!(session.control().blocks_read(), 1, "{sql}");
+            for (columns, expected_blocks) in [("block, event", 0), ("block, event, phase", 1)] {
+                let mut session = tests::session(&store).await;
+                let sql = format!(
+                    "SELECT {columns} FROM {table} WHERE block BETWEEN 4093 AND 4099 {filter} ORDER BY block {order}, event LIMIT 1"
+                );
+                let rows = tests::rows(&mut session, &sql).await;
+                assert_eq!(event_block_indices(&rows), [(block, 1)], "{sql}");
+                assert_eq!(session.control().blocks_read(), expected_blocks, "{sql}");
+            }
         }
     }
 }
@@ -2029,6 +2028,13 @@ async fn statement_control_counts_events_blocks_read_across_equal_runs() {
                 "SELECT block, event FROM events(X'{alice_hex}') WHERE block BETWEEN 4093 AND 4095"
             ),
             5,
+            0,
+        ),
+        (
+            &format!(
+                "SELECT block, event, phase FROM events(X'{alice_hex}') WHERE block BETWEEN 4093 AND 4095"
+            ),
+            5,
             2,
         ),
     ] {
@@ -2523,7 +2529,7 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
             .grouped();
         let before = requests.passes();
         for block in range {
-            let group = groups.next_group(|row, _| Ok((row.block, ()))).unwrap().unwrap();
+            let group = groups.next_group().unwrap().unwrap();
             assert_eq!((group.block, group.rows.len()), (block, STREAMED_PER_BLOCK));
         }
         assert_eq!(requests.passes(), before + 1);
@@ -2560,5 +2566,37 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         assert!(batches.len() >= 2, "{sql} expected multiple batches, got {}", batches.len());
         let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
         assert_eq!(event_block_indices(&rows), expected, "{sql}");
+    }
+}
+
+/// The index alone answers what the stored events answer once a column needs them.
+#[tokio::test]
+async fn postings_answer_as_the_stored_events_do() {
+    let (_directory, store, _, alice) = equal_events_fixture(8);
+    let account = hex::encode(<[u8; 32]>::from(alice));
+    for (table, columns, filter) in [
+        ("events.Balances.Endowed", "block, event", ""),
+        ("events", "block, event, pallet, name", "AND pallet = 'Balances' AND name = 'Endowed'"),
+        (&format!("events(X'{account}')"), "block, event, pallet, name", ""),
+        (&format!("events(X'{account}')"), "block, event", "AND event > 0"),
+    ] {
+        for tail in ["ORDER BY block, event", "ORDER BY block DESC, event DESC LIMIT 3"] {
+            let answer = async |columns: &str| {
+                let session = tests::session(&store).await;
+                let rows = tests::ordered_rows(
+                    &session,
+                    &format!(
+                        "SELECT {columns} FROM {table} WHERE block BETWEEN 4093 AND 4098 {filter} {tail}"
+                    ),
+                )
+                .await;
+                (rows, session.control().blocks_read())
+            };
+            let (posted, read) = answer(columns).await;
+            let (mut stored, stored_read) = answer(&format!("{columns}, phase")).await;
+            let _ = stored.remove_column(stored.num_columns() - 1);
+            assert_eq!(posted, stored, "{table} {filter} {tail}");
+            assert!(posted.num_rows() > 0 && read == 0 && stored_read > 0, "{table} {filter}");
+        }
     }
 }

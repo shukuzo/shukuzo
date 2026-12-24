@@ -113,17 +113,19 @@ async fn moved_pallet_matches_walk() {
         for (table, filter) in
             [("events", "AND pallet = 'Ledger' AND name = 'Stored'"), ("events.Ledger.Stored", "")]
         {
-            let mut session = tests::session(&store).await;
-            let sql = format!(
-                "SELECT block FROM {table} WHERE block BETWEEN 4093 AND 4095 {filter} ORDER BY block {order}"
-            );
-            let rows = tests::rows(&mut session, &sql).await;
-            assert_eq!(
-                rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values().as_ref(),
-                expected,
-                "{sql}"
-            );
-            assert_eq!(session.control().blocks_read(), 2, "{sql}");
+            for (columns, expected_blocks) in [("block", 0), ("block, phase", 2)] {
+                let mut session = tests::session(&store).await;
+                let sql = format!(
+                    "SELECT {columns} FROM {table} WHERE block BETWEEN 4093 AND 4095 {filter} ORDER BY block {order}"
+                );
+                let rows = tests::rows(&mut session, &sql).await;
+                assert_eq!(
+                    rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values().as_ref(),
+                    expected,
+                    "{sql}"
+                );
+                assert_eq!(session.control().blocks_read(), expected_blocks, "{sql}");
+            }
         }
         expected.reverse();
     }

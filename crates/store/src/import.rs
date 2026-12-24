@@ -82,6 +82,7 @@ pub use crate::import::history::point::{Admitted, AdmittedBatch, Rows};
 pub use crate::import::history::{History, LookupMetadata, Requested, indexed_from, keys_after};
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;
+pub use crate::import::index::items::Posting;
 pub use crate::import::index::prepare::{CandidatePosition, Candidates, Index, LookupDeclarations};
 
 /// A batch's bytes beyond which it ends before reaching `DataFusion`'s row count.

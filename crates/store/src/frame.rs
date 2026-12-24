@@ -550,8 +550,11 @@ impl Wire {
         &mut self,
         mut charge: F,
     ) -> Result<RawExchange, E> {
-        let (bytes, failed) = self.read_frames(&mut charge)?;
-        if failed { Ok(Err(bytes)) } else { Ok(Ok(bytes)) }
+        let mut bytes = Vec::new();
+        match self.read_into(&mut bytes, &mut charge)? {
+            ReplyKind::Reply => Ok(Ok(bytes)),
+            ReplyKind::Error => Ok(Err(bytes)),
+        }
     }
 
     /// Sends one pre-encoded request and receives either raw reply bytes or raw error bytes.
@@ -576,25 +579,27 @@ impl Wire {
             .map_err(FrameError::from_io)
     }
 
-    fn read_frames<E: From<FrameError>, F: FnMut(usize) -> Result<(), E>>(
+    /// Reads one framed reply over what `bytes` held, calling `charge` as
+    /// [`Wire::read_raw_with`] does.
+    pub fn read_into<E: From<FrameError>, F: FnMut(usize) -> Result<(), E>>(
         &mut self,
+        bytes: &mut Vec<u8>,
         charge: &mut F,
-    ) -> Result<(Vec<u8>, bool), E> {
-        let mut bytes = Vec::new();
-        let mut failed = false;
+    ) -> Result<ReplyKind, E> {
+        let mut kind = ReplyKind::Reply;
+        let mut start: usize = 0;
         // Bound: each iteration reads one frame until `LAST` or peer EOF.
         loop {
             let header = read_prefix(&mut &self.socket)?.ok_or(FrameError::Closed)?;
             if header & ERROR != 0 {
                 // A failure mid-stream supersedes any earlier partial frames.
-                bytes.clear();
-                failed = true;
+                start = 0;
+                kind = ReplyKind::Error;
             }
             let count = usize::try_from(header & LENGTH_MASK).expect("frame count fits usize");
             if count > MAX_FRAME_PAYLOAD {
                 return Err(E::from(FrameError::Malformed));
             }
-            let start = bytes.len();
             let needed = start.checked_add(count).ok_or(FrameError::Malformed)?;
             if needed > bytes.capacity() {
                 let target = if header & LAST != 0 {
@@ -603,15 +608,22 @@ impl Wire {
                     bytes.capacity().saturating_mul(2).max(needed)
                 };
                 charge(bytes.capacity().saturating_add(target))?;
+                bytes.truncate(start);
                 bytes.reserve_exact(target - start);
             }
-            bytes.resize(needed, 0);
+            if needed > bytes.len() {
+                bytes.resize(needed, 0);
+            }
             self.socket
-                .read_exact(bytes.get_mut(start..).expect("frame tail was just appended"))
+                .read_exact(
+                    bytes.get_mut(start..needed).expect("the frame's bytes were just added"),
+                )
                 .map_err(FrameError::from_io)?;
             if header & LAST != 0 {
-                return Ok((bytes, failed));
+                bytes.truncate(needed);
+                return Ok(kind);
             }
+            start = needed;
         }
     }
 }

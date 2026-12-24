@@ -30,10 +30,10 @@ use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::schema::{OuterEnum, SchemaError};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{EventRecord, Kind, Outcomes, Resolved, StorageName};
-use shukuzo_store::import::{Direction, Occurrence};
+use shukuzo_store::import::{Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, schema};
 
-use crate::boundary::Client;
+use crate::boundary::{Client, ReplyBuffer};
 use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
@@ -79,14 +79,6 @@ impl<'record> Record<'record> {
         let start = usize::try_from(self.event_start).expect("record offset fits usize");
         start..start + usize::try_from(self.event_len).expect("record length fits usize")
     }
-}
-
-/// One event an index posting names in its block: its position and its pallet and variant
-/// indices, which the event there must carry.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Witness {
-    pub index: u32,
-    pub tags: [u8; 2],
 }
 
 /// Event source changes in the statement's pinned publication.
@@ -158,16 +150,16 @@ impl Reader {
     }
 }
 
-pub(crate) fn records_from_row<R, F: FnOnce(Records<'_>, &mut Charge) -> Result<R>>(
-    run: &RecordScan,
+pub(crate) fn records_from_row<'input, R, F: FnOnce(Records<'input>, &mut Charge) -> Result<R>>(
+    run: &'input RecordScan,
     block: u32,
-    row: Option<&shukuzo_store::file::Row>,
-    witnesses: Option<&[(u32, Witness)]>,
+    payload: Option<&'input [u8]>,
+    witnesses: Option<&'input [Posting]>,
     charge: &mut Charge,
     body: F,
 ) -> Result<R> {
-    let stored = match row {
-        Some(row) => shukuzo_store::file::storage(row.payload()).map_err(at_block(block))?,
+    let stored = match payload {
+        Some(payload) => shukuzo_store::file::storage(payload).map_err(at_block(block))?,
         None => None,
     };
     let bytes = stored.map(|value| value.bytes);
@@ -178,12 +170,12 @@ fn open_records<'input, R, F: FnOnce(Records<'input>, &mut Charge) -> Result<R>>
     run: &'input RecordScan,
     block: u32,
     bytes: Option<&'input [u8]>,
-    witnesses: Option<&'input [(u32, Witness)]>,
+    witnesses: Option<&'input [Posting]>,
     charge: &mut Charge,
     body: F,
 ) -> Result<R> {
     let source = charge.split(0);
-    let posted = witnesses.and_then(|list| list.first().map(|(_, witness)| witness.index));
+    let posted = witnesses.and_then(|list| list.first().map(|posting| posting.index));
     let mut input = match (bytes, posted) {
         (Some(value), _) => value,
         (None, Some(index)) => return Err(mismatch(block, index)),
@@ -206,7 +198,7 @@ pub(crate) struct Records<'input> {
     block: u32,
     count: u32,
     input: &'input [u8],
-    witnesses: Option<&'input [(u32, Witness)]>,
+    witnesses: Option<&'input [Posting]>,
     source: Charge,
 }
 
@@ -247,7 +239,7 @@ impl<'input> Records<'input> {
                 shukuzo_core::scale::ScaleError::UnexpectedBytes { count: self.input.len() };
             return Err(at_block(self.block)(StoreError::from(failure)));
         }
-        if let Some((_, witness)) = self.witnesses.and_then(|list| list.first()) {
+        if let Some(witness) = self.witnesses.and_then(|list| list.first()) {
             return Err(mismatch(self.block, witness.index));
         }
         Ok(())
@@ -265,7 +257,7 @@ fn run_error(first: u32, last: u32, failure: StoreError) -> DataFusionError {
 fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
     run: &RecordScan,
     block: u32,
-    witnesses: &mut Option<&'input [(u32, Witness)]>,
+    witnesses: &mut Option<&'input [Posting]>,
     index: u32,
     bytes: &'input [u8],
     found: &[ScannedMember],
@@ -290,7 +282,7 @@ fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
         return Ok(true);
     };
     // Bound: advances `remaining` across matching witnesses at this ordinal.
-    while let Some(((_, witness), rest)) = remaining.split_first()
+    while let Some((witness, rest)) = remaining.split_first()
         && witness.index == index
     {
         if !record.event().starts_with(&witness.tags) {
@@ -318,7 +310,7 @@ impl Run {
         &self,
         prepared: &mut lookup::Prepared,
         control: Option<Arc<StatementControl>>,
-    ) -> Result<Option<lookup::GroupedCursor<Witness>>> {
+    ) -> Result<Option<lookup::GroupedCursor>> {
         let blocks = self.blocks.clone();
         let member = match &self.selected {
             Selected::Absent => {
@@ -1002,6 +994,13 @@ impl ExecutionPlan for EventsScan {
     }
 }
 
+/// Whether an event's posting holds every column of `schema`.
+fn posted(schema: &SchemaRef) -> bool {
+    schema.fields().iter().all(|field| {
+        matches!(field.name().as_str(), "block" | "timestamp" | "event" | "pallet" | "name")
+    })
+}
+
 impl EventsScan {
     pub(crate) fn unfiltered_blocks(&self) -> Option<RangeInclusive<u32>> {
         if self.predicate.is_some() || matches!(self.mode, ScanMode::Indexed(_)) {
@@ -1016,10 +1015,19 @@ impl EventsScan {
             detail.push_str(", index key given");
         }
         predicate::describe(&mut detail, self.direction, self.limit, self.predicate.as_deref())?;
-        if self.predicate.is_none() && self.output.schema.fields().is_empty() {
+        if self.index_only() {
+            detail.push_str(", index only");
+        } else if self.predicate.is_none() && self.output.schema.fields().is_empty() {
             detail.push_str(", no column decoded");
         }
         Ok(detail)
+    }
+
+    /// Whether every column read is one the index postings hold.
+    fn index_only(&self) -> bool {
+        matches!(self.mode, ScanMode::Indexed(_))
+            && posted(&self.output.schema)
+            && self.predicate.as_ref().is_none_or(|predicate| posted(&predicate.schema))
     }
 
     fn execute_ordinary(
@@ -1042,6 +1050,8 @@ impl EventsScan {
         control: Option<Arc<StatementControl>>,
     ) -> SendableRecordBatchStream {
         let mut scan = self.clone();
+        let batch_rows =
+            schema::batch_rows(&self.output.schema).min(table::batch_size(&context).get());
         table::stream(Arc::clone(&self.output.schema), context, move || {
             let mut admit = Charge::default();
             let first = match scan.direction {
@@ -1054,7 +1064,8 @@ impl EventsScan {
             let mut state = IndexedCursor {
                 prepared,
                 cursor,
-                queue: VecDeque::new(),
+                batch_rows,
+                reply: ReplyBuffer::new(admit.split(0)),
                 admit,
                 active,
                 compiled: None,
@@ -1577,18 +1588,19 @@ impl EventsStream {
 
     fn seed_at(&mut self, block: u32) -> Result<(Option<Vec<u8>>, Charge)> {
         let current = self.compiled.as_ref().expect("a seed belongs to the current run");
-        let mut scratch = self.admit.split(0);
-        let mut rows = history::as_of_pairs(
+        let mut reply = ReplyBuffer::new(self.admit.split(0));
+        let mut rows = history::as_of_blocks(
             &self.scan.input.reader.client,
             &current.run.source(),
-            &[(Some(&current.run.name.prefix), block)],
+            &current.run.name.prefix,
+            core::iter::once(block),
             Provenance::Applied,
-            &mut scratch,
+            &mut reply,
             self.control.as_deref(),
         )
         .map_err(|failure| failure.context(format!("events at block {block}")))?;
         let Some(Some(row)) = rows.pop() else { return Ok((None, self.admit.split(0))) };
-        let Some(value) = shukuzo_store::file::storage(row.payload()).map_err(at_block(block))?
+        let Some(value) = shukuzo_store::file::storage(row.payload).map_err(at_block(block))?
         else {
             return Ok((None, self.admit.split(0)));
         };
@@ -1655,6 +1667,33 @@ impl<'input> Candidates<'input> {
         })?;
         if direction == Direction::Reverse {
             self.rows.get_mut(start..).expect("the appended block is the suffix").reverse();
+        }
+        Ok(())
+    }
+
+    /// Appends the events of one block as its postings alone name them.
+    fn append_posted(
+        &mut self,
+        outer: &Stored,
+        block: u32,
+        postings: &'input [Posting],
+        direction: Direction,
+    ) -> Result<()> {
+        for posting in lookup::ordered(postings, direction) {
+            let Ok([Some(pallet), Some(name)]) = outer.header(&posting.tags) else {
+                return Err(at_record(block, posting.index)(StoreError::UnsupportedEventShape));
+            };
+            let record = Record {
+                bytes: &posting.tags,
+                index: posting.index,
+                event_start: 0,
+                event_len: 2,
+                pallet,
+                name,
+            };
+            table::push(&mut self.rows, (block, record), &mut self.charge)
+                .map_err(StoreError::from)
+                .map_err(at_block(block))?;
         }
         Ok(())
     }
@@ -1808,26 +1847,11 @@ impl Programs {
     }
 }
 
-struct IndexedItem {
-    block: u32,
-    witnesses: Vec<(u32, Witness)>,
-    row: Option<shukuzo_store::file::Row>,
-}
-
-const _: () = assert!(
-    size_of::<IndexedItem>() <= 128,
-    "queued indexed event items stay small inside their batch deque",
-);
-
-struct PendingGroup {
-    block: u32,
-    witnesses: Vec<(u32, Witness)>,
-}
-
 struct IndexedCursor {
     prepared: lookup::Prepared,
-    cursor: Option<lookup::GroupedCursor<Witness>>,
-    queue: VecDeque<IndexedItem>,
+    cursor: Option<lookup::GroupedCursor>,
+    batch_rows: usize,
+    reply: ReplyBuffer,
     admit: Charge,
     active: Run,
     compiled: Option<Compiled>,
@@ -1845,62 +1869,6 @@ impl Compiled {
             self.decoding.block(scan, records, window)
         })
     }
-
-    fn batch_from_row(
-        &mut self,
-        item: &IndexedItem,
-        scan: &EventsScan,
-        admit: &mut Charge,
-    ) -> Result<Option<RecordBatch>> {
-        records_from_row(
-            &self.records,
-            item.block,
-            item.row.as_ref(),
-            Some(&item.witnesses),
-            admit,
-            |records, window| self.decoding.block(scan, records, window),
-        )
-    }
-}
-
-fn refill_indexed_queue(
-    state: &mut IndexedCursor,
-    scan: &EventsScan,
-    control: Option<&StatementControl>,
-) -> Result<()> {
-    let Some(cursor) = &mut state.cursor else { return Ok(()) };
-    let input = &scan.input;
-    let mut pending: Vec<PendingGroup> = Vec::new();
-    let groups = if scan.limit.is_some() { 1 } else { INDEXED_PAIR_BATCH_LEN };
-    // Bound: collects at most `INDEXED_PAIR_BATCH_LEN` groups of one run from the finite cursor.
-    while pending.len() < groups {
-        let source = state.active.source();
-        let Some(lookup::Group { block, rows }) =
-            cursor.next_group(|row, prefix| witness(&source, row, prefix))?
-        else {
-            break;
-        };
-        pending.push(PendingGroup { block, witnesses: Vec::from(rows) });
-    }
-    let Some(first) = pending.first() else { return Ok(()) };
-    let current = &state.active;
-    let pairs: Vec<_> =
-        pending.iter().map(|group| (Some(current.name.prefix.as_slice()), group.block)).collect();
-    let mut scratch = state.admit.split(0);
-    let rows = history::as_of_pairs(
-        &input.reader.client,
-        &current.source(),
-        &pairs,
-        Provenance::Reported,
-        &mut scratch,
-        control,
-    )
-    .map_err(|failure| failure.context(format!("events at block {}", first.block)))?;
-    // reason: `as_of_pairs` returns one slot per submitted `(key, block)` pair in order.
-    for (group, row) in pending.into_iter().zip(rows) {
-        state.queue.push_back(IndexedItem { block: group.block, witnesses: group.witnesses, row });
-    }
-    Ok(())
 }
 
 fn next_indexed_batch(
@@ -1908,49 +1876,74 @@ fn next_indexed_batch(
     scan: &EventsScan,
     control: Option<&Arc<StatementControl>>,
 ) -> Result<Option<RecordBatch>> {
-    // Bound: each pass consumes one queued group or refills from the finite cursor until a batch emits.
+    let index_only = scan.index_only();
+    let (groups, most) = match scan.limit {
+        limit if index_only => (usize::MAX, limit.unwrap_or(usize::MAX).min(state.batch_rows)),
+        Some(_) => (1, state.batch_rows),
+        None => (INDEXED_PAIR_BATCH_LEN, state.batch_rows),
+    };
+    // Bound: each pass opens the next run or consumes groups of its finite cursor.
     loop {
-        if state.queue.is_empty() {
-            refill_indexed_queue(state, scan, control.map(AsRef::as_ref))?;
-        }
-        let Some(item) = state.queue.pop_front() else {
-            state.cursor = None;
+        let Some(cursor) = &mut state.cursor else {
             let Some(block) = state.prepared.block()? else { return Ok(None) };
             state.active = scan.indexed_run(block, &state.prepared, &mut state.admit)?;
             state.cursor = state.active.cursor(&mut state.prepared, control.cloned())?;
             continue;
         };
-        if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&item.block))
-        {
+        let Some(first) = cursor.next_block()? else {
+            state.cursor = None;
+            continue;
+        };
+        if state.compiled.as_ref().is_none_or(|compiled| !compiled.run.blocks.contains(&first)) {
             state.compiled = None;
-            let run =
-                scan.input.enter(item.block, scan.indexed_rule(), &mut state.admit.split(0))?;
+            let run = scan.input.enter(first, scan.indexed_rule(), &mut state.admit.split(0))?;
             state.compiled = Some(scan.compile(run, &mut state.admit)?);
         }
         let compiled = state.compiled.as_mut().expect("compiled for matched block");
-        if let Some(batch) = compiled.batch_from_row(&item, scan, &mut state.admit)? {
+        let mut items: Vec<(u32, Vec<Posting>)> = Vec::new();
+        let mut posted: usize = 0;
+        // Bound: takes at most `groups` groups or `most` rows of one run from the finite cursor.
+        while items.len() < groups
+            && posted < most
+            && cursor.next_block()?.is_some_and(|block| compiled.run.blocks.contains(&block))
+            && let Some(group) = cursor.next_group()?
+        {
+            posted += group.rows.len();
+            items.push((group.block, Vec::from(group.rows)));
+        }
+        let stored;
+        let mut rows = Candidates::new(&mut state.admit);
+        if index_only {
+            for (block, postings) in &items {
+                rows.append_posted(&compiled.records.outer, *block, postings, scan.direction)?;
+            }
+        } else {
+            stored = history::as_of_blocks(
+                &scan.input.reader.client,
+                &state.active.source(),
+                &state.active.name.prefix,
+                items.iter().map(|(block, _)| *block),
+                Provenance::Reported,
+                &mut state.reply,
+                control.map(AsRef::as_ref),
+            )
+            .map_err(|failure| failure.context(format!("events at block {first}")))?;
+            // reason: `as_of_blocks` returns one slot per submitted block in order.
+            for ((block, postings), row) in items.iter().zip(&stored) {
+                records_from_row(
+                    &compiled.records,
+                    *block,
+                    row.map(|found| found.payload),
+                    Some(postings),
+                    &mut state.admit,
+                    |records, _| rows.append(records, scan.direction),
+                )?;
+            }
+        }
+        if let Some(batch) = compiled.decoding.batch(scan, rows, &mut state.admit)? {
             return Ok(Some(batch));
         }
     }
-}
-
-fn witness(
-    source: &Entry,
-    row: &shukuzo_store::file::Row,
-    prefix: &[u8],
-) -> Result<(u32, Witness)> {
-    let (entry, suffix) = lookup::source(row, prefix)?;
-    let Some((tags, mut rest)) = suffix.split_first_chunk::<2>() else {
-        return Err(mismatch(row.block, 0));
-    };
-    let index = Compact::<u32>::decode(&mut rest).map_err(error::external("event ordinal"))?.0;
-    let present = shukuzo_store::file::storage(row.payload())
-        .map_err(error::external("event posting"))?
-        .is_some();
-    if !rest.is_empty() || *source != entry || !present {
-        return Err(mismatch(row.block, index));
-    }
-    Ok((row.block, Witness { index, tags: *tags }))
 }
 
 pub(crate) fn event_bytes(

@@ -37,7 +37,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::import::{Direction, Occurrence};
 use shukuzo_store::{StoreError, file};
 
-use crate::boundary::{Client, Handle};
+use crate::boundary::{Client, Handle, ReplyBuffer};
 use crate::predicate::{self, Predicate};
 use crate::session::control::{BlockSet, StatementControl};
 use crate::tables::Statement;
@@ -146,17 +146,21 @@ fn change_boundaries(
     reads
 }
 
-/// Batched D1 `AsOf` point lookup over `(key, block)` pairs, recording reads into `control`.
-pub(crate) fn as_of_pairs(
+/// The rows of `key` as of each of `blocks`, borrowed from `reply`, with their reads recorded in
+/// `control`.
+pub(crate) fn as_of_blocks<'reply, Blocks: Iterator<Item = u32>>(
     client: &Client,
     entry: &Entry,
-    pairs: &[(Option<&[u8]>, u32)],
+    key: &[u8],
+    blocks: Blocks,
     provenance: shukuzo_store::availability::Provenance,
-    admit: &mut Charge,
+    reply: &'reply mut ReplyBuffer,
     control: Option<&StatementControl>,
-) -> Result<Vec<Option<file::Row>>> {
-    let (rows, reads) = client.point_pairs(entry, point_keys(pairs), provenance, "point", admit)?;
-    let temporary = size_of_val(reads.as_slice());
+) -> Result<Vec<Option<file::RowRef<'reply>>>> {
+    let key = bytes::Bytes::copy_from_slice(key);
+    let pairs = blocks.map(|block| (Some(key.clone()), block)).collect();
+    let (rows, reads) =
+        client.borrow_pairs(entry, pairs, provenance, reply).map_err(error::remote("point"))?;
     if let Some(control) = control {
         let mut bytes: u64 = 0;
         for read in reads {
@@ -165,11 +169,10 @@ pub(crate) fn as_of_pairs(
         control.add_bytes_fetched(bytes);
         control.record_blocks(rows.iter().flatten().map(|row| row.block));
     }
-    admit.shrink(temporary);
     Ok(rows)
 }
 
-fn point_keys(
+pub(crate) fn point_keys(
     pairs: &[(Option<&[u8]>, u32)],
 ) -> impl FnMut(&mut Charge) -> Result<Option<(Option<bytes::Bytes>, u32)>> {
     let mut pairs = pairs.iter();

@@ -292,7 +292,13 @@ fn point_batches_preserve_order_across_the_frame_limit() {
     let key = key();
     let pairs = [(Some(wide.as_slice()), LAST), (Some(&wide), LAST), (Some(&key), LAST)];
     let fetch = |owner| {
-        crate::history::as_of_pairs(&client, &entry(), &pairs, Provenance::Applied, owner, None)
+        client.point_pairs(
+            &entry(),
+            crate::history::point_keys(&pairs),
+            Provenance::Applied,
+            "point",
+            owner,
+        )
     };
     let tight = Arc::new(Budget::try_new(MAX_REQUEST_BYTES).unwrap());
     let mut denied = tight.charge(0).unwrap();
@@ -303,9 +309,12 @@ fn point_batches_preserve_order_across_the_frame_limit() {
 
     let budget = Arc::new(Budget::try_new(2 * MAX_REQUEST_BYTES).unwrap());
     let mut owner = budget.charge(0).unwrap();
-    let rows = fetch(&mut owner).unwrap();
+    let (rows, reads) = fetch(&mut owner).unwrap();
     let [None, None, Some(row)] = rows.as_slice() else { panic!("out of order: {rows:?}") };
-    assert_eq!(owner.bytes(), size_of_val(rows.as_slice()) + row.capacity());
+    assert_eq!(
+        owner.bytes(),
+        size_of_val(rows.as_slice()) + size_of_val(reads.as_slice()) + row.capacity()
+    );
     assert_eq!(requests.passes(), 2);
     drop(client);
     server.join().unwrap().unwrap();

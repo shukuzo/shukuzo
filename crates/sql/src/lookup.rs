@@ -9,7 +9,7 @@ use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Definition, Held, Kind};
-use shukuzo_store::import::{self, Direction, Occurrence};
+use shukuzo_store::import::{self, Direction, Occurrence, Posting};
 use shukuzo_store::{StoreError, file};
 
 use crate::boundary::{self, Client, Failure};
@@ -301,7 +301,7 @@ impl PostingCursor {
             .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
-    pub(crate) fn grouped<T>(mut self) -> GroupedCursor<T> {
+    pub(crate) fn grouped(mut self) -> GroupedCursor {
         let charge = self.scan.split(0);
         let held = self.scan.split(0);
         GroupedCursor {
@@ -312,47 +312,67 @@ impl PostingCursor {
             charge,
         }
     }
+
+    fn ordinals(&self, charge: &mut Charge) -> Result<Vec<Posting>> {
+        let (batch, read) =
+            self.index.client.ordinals(self.index.id, MAX_POSTINGS).map_err(failure)?;
+        if let Some(control) = &self.control {
+            control.add_bytes_fetched(read);
+        }
+        charge.resize(batch.capacity() * size_of::<Posting>()).map_err(memory)?;
+        Ok(batch)
+    }
 }
 
 /// One block's deduplicated posting identities borrowed from a [`GroupedCursor`].
-pub(crate) struct Group<'cursor, T> {
+pub(crate) struct Group<'cursor> {
     pub block: u32,
-    pub rows: &'cursor [(u32, T)],
+    pub rows: &'cursor [Posting],
+}
+
+/// One block's postings in the order a scan in `direction` delivers them.
+pub(crate) fn ordered(group: &[Posting], direction: Direction) -> impl Iterator<Item = &Posting> {
+    match direction {
+        Direction::Forward => either::Either::Left(group.iter()),
+        Direction::Reverse => either::Either::Right(group.iter().rev()),
+    }
 }
 
 /// Reads one block's deduplicated occurrences from a member walk.
-pub(crate) struct GroupedCursor<T> {
+pub(crate) struct GroupedCursor {
     cursor: PostingCursor,
-    pending: std::vec::IntoIter<(file::Row, bool)>,
+    pending: std::vec::IntoIter<Posting>,
     held: Charge,
-    rows: Vec<(u32, T)>,
+    rows: Vec<Posting>,
     charge: Charge,
 }
 
-impl<T> GroupedCursor<T> {
+impl GroupedCursor {
     pub(crate) const fn direction(&self) -> Direction {
         self.cursor.direction
     }
 
-    pub(crate) fn next_group<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
-        &mut self,
-        mut locate: F,
-    ) -> Result<Option<Group<'_, T>>> {
+    /// The block of the next group.
+    pub(crate) fn next_block(&mut self) -> Result<Option<u32>> {
+        if self.pending.as_slice().is_empty() {
+            self.pending = self.cursor.ordinals(&mut self.held)?.into_iter();
+        }
+        Ok(self.pending.as_slice().first().map(|posting| posting.block))
+    }
+
+    pub(crate) fn next_group(&mut self) -> Result<Option<Group<'_>>> {
         self.rows.clear();
         // Bound: consumes one block's occurrences from the finite cursor.
-        loop {
-            if self.pending.as_slice().is_empty() {
-                self.pending = self.cursor.rows(MAX_POSTINGS, &mut self.held)?.into_iter();
-            }
-            let Some((matched, continues)) = self.pending.next() else { break };
-            let row = locate(&matched, self.cursor.prefix())?;
-            crate::table::push(&mut self.rows, row, &mut self.charge).map_err(memory)?;
-            if !continues {
+        while self.next_block()?.is_some()
+            && let Some(posting) = self.pending.next()
+        {
+            crate::table::push(&mut self.rows, posting, &mut self.charge).map_err(memory)?;
+            if !posting.continues {
                 break;
             }
         }
-        let Some(&(block, _)) = self.rows.first() else { return Ok(None) };
-        Ok(Some(Group { block, rows: self.rows.as_slice() }))
+        let Some(first) = self.rows.first() else { return Ok(None) };
+        Ok(Some(Group { block: first.block, rows: self.rows.as_slice() }))
     }
 }
 

@@ -497,7 +497,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
     );
     explain(store, &point, &[("reads", &detail), ("holds", "nothing")]).await;
     let events = format!("SELECT block FROM events(X'{}') WHERE block = {first}", "03".repeat(32));
-    let detail = format!("events block {first} (1 block), index key given");
+    let detail = format!("events block {first} (1 block), index key given, index only");
     explain(store, &events, &[("reads", &detail), ("holds", "nothing")]).await;
     let first = shukuzo_store::import::keys_after(first);
     let keys = format!("SELECT block FROM keys(X'{}') WHERE block = {first}", "03".repeat(32));

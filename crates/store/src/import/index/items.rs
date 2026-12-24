@@ -3,13 +3,26 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use parity_scale_codec::{Compact, Decode as _, Encode as _};
+use parity_scale_codec::{Compact, Decode, Encode};
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::blocks::{self, Presence};
 
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{IndexRun, batch};
 use crate::{StoreError, file};
+
+/// One event or extrinsic an index posting names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct Posting {
+    /// The block that holds it.
+    pub block: u32,
+    /// Its position in the block.
+    pub index: u32,
+    /// The pallet and variant indices of an event, zeros for an extrinsic.
+    pub tags: [u8; 2],
+    /// Whether the member has another occurrence in the block.
+    pub continues: bool,
+}
 
 pub(crate) type Members = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -123,13 +136,16 @@ pub(crate) fn pack(
 }
 
 pub(crate) struct Cursor {
+    /// The block of the item reached last.
+    block: u32,
     row: file::Row,
     blocks: core::ops::RangeInclusive<u32>,
     family: Occurrence,
     at: usize,
     end: usize,
     earlier: Vec<usize>,
-    last: Option<u32>,
+    /// Where the item reached last starts, past its block offset.
+    item: usize,
     position: u32,
     more: bool,
 }
@@ -208,7 +224,18 @@ impl Cursor {
                 let _ = item(family, row.key(), &mut input)?;
             }
         }
-        Ok(Self { row, blocks, family, at, end, earlier, last: None, position: 0, more: false })
+        Ok(Self {
+            block: row.block,
+            row,
+            blocks,
+            family,
+            at,
+            end,
+            earlier,
+            item: at,
+            position: 0,
+            more: false,
+        })
     }
 
     pub(crate) fn key(&self) -> &[u8] {
@@ -219,14 +246,66 @@ impl Cursor {
         self.more
     }
 
-    pub(crate) fn next(
-        &mut self,
+    /// The event or extrinsic at the item reached.
+    pub(crate) fn posting(&self) -> Result<Posting, StoreError> {
+        let Item::Position { name, delta: _ } = self.reached()? else {
+            return Err(StoreError::InvalidSource);
+        };
+        let tags = match *name {
+            [] => [0, 0],
+            [pallet, variant] => [pallet, variant],
+            _ => return Err(StoreError::RecordMismatch),
+        };
+        Ok(Posting { block: self.block, index: self.position, tags, continues: self.more })
+    }
+
+    /// The canonical term of the item reached.
+    pub(crate) fn row(
+        &self,
         published: &crate::store::Committed,
         head: u32,
         logical: &Entry,
         names: &mut Option<Sources>,
         charge: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Option<file::Row>, StoreError> {
+    ) -> Result<file::Row, StoreError> {
+        let ordinal;
+        let (presence, slot, suffix) = match self.reached()? {
+            Item::Position { name, delta: _ } => {
+                ordinal = Compact(self.position).encode();
+                (Presence::Present, 0, [name, ordinal.as_slice(), &[]])
+            }
+            Item::Key { presence, slot, suffix } => (presence, slot, suffix),
+        };
+        let state =
+            blocks::source_block(self.block, presence).ok_or(StoreError::MalformedRecord)?;
+        let source = source(
+            published,
+            head,
+            logical,
+            ItemSource { family: self.family, state, slot },
+            names,
+            charge,
+        )?;
+        let length = suffix.iter().map(|part| part.len()).sum::<usize>();
+        let len = Compact(u32::try_from(length).ok().ok_or(StoreError::SizeOverflow)?);
+        let size = self.row.key().len()
+            + source.encoded_size()
+            + len.encoded_size()
+            + length
+            + file::raw::PRESENCE_BYTES;
+        charge.grow(size + size_of::<file::Row>())?;
+        let mut term = Vec::with_capacity(size);
+        term.extend_from_slice(self.row.key());
+        source.encode_to(&mut term);
+        len.encode_to(&mut term);
+        for part in suffix {
+            term.extend_from_slice(part);
+        }
+        Ok(file::raw::presence(term, self.block, presence))
+    }
+
+    /// Steps to the next item in the scanned blocks and returns its block.
+    pub(crate) fn step(&mut self) -> Result<Option<u32>, StoreError> {
         let value = file::storage(self.row.payload())?.ok_or(StoreError::InvalidTag)?;
         // Bound: each pass consumes an item or finishes the version.
         loop {
@@ -239,52 +318,29 @@ impl Cursor {
                 value.bytes.get(self.at..self.end).ok_or(StoreError::MalformedRecord)?;
             let offset = u8::decode(&mut input)?;
             let block = batch::block(self.row.block, offset)?;
-            let decoded = item(self.family, self.row.key(), &mut input)?;
+            self.item = self.end - input.len();
+            if let Item::Position { name: _, delta } =
+                item(self.family, self.row.key(), &mut input)?
+            {
+                self.position = if self.block == block {
+                    self.position.checked_add(delta).ok_or(StoreError::MalformedRecord)?
+                } else {
+                    delta
+                };
+            }
+            self.block = block;
             self.at = self.end - input.len();
             self.more = input.first() == Some(&offset);
-            let mut ordinal = Vec::new();
-            let (presence, slot, suffix) = match decoded {
-                Item::Position { name, delta } => {
-                    self.position = if self.last == Some(block) {
-                        self.position.checked_add(delta).ok_or(StoreError::MalformedRecord)?
-                    } else {
-                        delta
-                    };
-                    self.last = Some(block);
-                    Compact(self.position).encode_to(&mut ordinal);
-                    (Presence::Present, 0, [name, ordinal.as_slice(), &[]])
-                }
-                Item::Key { presence, slot, suffix } => (presence, slot, suffix),
-            };
-            if !self.blocks.contains(&block) {
-                continue;
+            if self.blocks.contains(&block) {
+                return Ok(Some(block));
             }
-            let state = blocks::source_block(block, presence).ok_or(StoreError::MalformedRecord)?;
-            let source = source(
-                published,
-                head,
-                logical,
-                ItemSource { family: self.family, state, slot },
-                names,
-                charge,
-            )?;
-            let length = suffix.iter().map(|part| part.len()).sum::<usize>();
-            let len = Compact(u32::try_from(length).ok().ok_or(StoreError::SizeOverflow)?);
-            let size = self.row.key().len()
-                + source.encoded_size()
-                + len.encoded_size()
-                + length
-                + file::raw::PRESENCE_BYTES;
-            charge.grow(size + size_of::<file::Row>())?;
-            let mut term = Vec::with_capacity(size);
-            term.extend_from_slice(self.row.key());
-            source.encode_to(&mut term);
-            len.encode_to(&mut term);
-            for part in suffix {
-                term.extend_from_slice(part);
-            }
-            return Ok(Some(file::raw::presence(term, block, presence)));
         }
+    }
+
+    fn reached(&self) -> Result<Item<'_>, StoreError> {
+        let value = file::storage(self.row.payload())?.ok_or(StoreError::InvalidTag)?;
+        let mut input = value.bytes.get(self.item..).ok_or(StoreError::MalformedRecord)?;
+        item(self.family, self.row.key(), &mut input)
     }
 }
 

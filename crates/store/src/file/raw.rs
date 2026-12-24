@@ -293,6 +293,28 @@ pub(crate) enum PayloadKind {
     Extrinsic,
 }
 
+/// The block and payload of an encoded row, borrowed from its encoding.
+#[derive(Debug, Clone, Copy)]
+pub struct RowRef<'encoded> {
+    /// The block the row belongs to.
+    pub block: u32,
+    /// The row's native payload.
+    pub payload: &'encoded [u8],
+}
+
+impl<'encoded> RowRef<'encoded> {
+    /// Reads the [`Row`] encoded at the start of `input`.
+    pub fn read(input: &mut &'encoded [u8]) -> Result<Self, StoreError> {
+        let count = host_len(read_compact(input)?)?;
+        let bytes = field(input, count)?;
+        let key_end = host_len(u64le(input)?)?;
+        let payload = bytes.get(key_end..).ok_or(StoreError::InvalidExtent)?;
+        let block = u32le(input)?;
+        let _ = bool::decode(input)?;
+        Ok(Self { block, payload })
+    }
+}
+
 /// One raw row, owned by the source iterator and accepted against its allocation budget.
 #[derive(Debug, Clone, Eq)]
 #[expect(

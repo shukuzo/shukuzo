@@ -11,7 +11,7 @@ use crate::finality::Finalized;
 use crate::import::Direction;
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::identity::Occurrence;
-use crate::import::index::{LookupEncoding, Rows};
+use crate::import::index::{LookupEncoding, Rows, items};
 use crate::store::{Committed, Core};
 use crate::{ReadView, StoreError, availability};
 
@@ -272,8 +272,8 @@ pub struct Candidates {
     current: Option<Reading>,
     previous: Option<Arc<crate::pin::CheckedRegion>>,
     piece: Option<RangeInclusive<u32>>,
-    items: Option<(crate::import::index::items::Cursor, Charge)>,
-    names: Option<crate::import::index::items::Sources>,
+    items: Option<(items::Cursor, Charge)>,
+    names: Option<items::Sources>,
     working: Option<Workspace>,
     left: usize,
     completed_bytes: u64,
@@ -371,21 +371,20 @@ impl Candidates {
         index: &Index,
         admission: &Charge,
     ) -> Option<Result<(file::Row, Charge), StoreError>> {
-        let row = self.read(index, admission);
-        if !matches!(row, Ok(Some(_))) {
-            if matches!(row, Ok(None)) {
-                self.done = true;
-            }
-            self.files.from = None;
-            self.previous = None;
-            self.items = None;
-            if let Some(Reading::File { rows, domain_first: _ }) = self.current.take() {
-                self.completed_bytes =
-                    self.completed_bytes.saturating_add(rows.reads().requested_bytes);
-            }
-            self.working = None;
-        }
-        row.transpose()
+        let row = self.row(index, admission);
+        self.finish(row)
+    }
+
+    /// Advances the cursor of an event or extrinsic occurrence by one posting.
+    pub fn posting(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+    ) -> Option<Result<items::Posting, StoreError>> {
+        let posting = self
+            .read(index, admission)
+            .and_then(|found| found.map(|(cursor, _)| cursor.posting()).transpose());
+        self.finish(posting)
     }
 
     /// Consumes the cursor and returns its stateless logical position for resuming on a fresh
@@ -422,6 +421,34 @@ impl Candidates {
             in_block: last.in_block,
             continues: last.continues,
         })
+    }
+
+    fn row(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+    ) -> Result<Option<(file::Row, Charge)>, StoreError> {
+        let Some((cursor, names)) = self.read(index, admission)? else { return Ok(None) };
+        let mut output = index.workspace(admission, 0)?.output;
+        let row = cursor.row(&index.published, index.head, &index.entry, names, &mut output)?;
+        Ok(Some((row, output)))
+    }
+
+    fn finish<T>(&mut self, item: Result<Option<T>, StoreError>) -> Option<Result<T, StoreError>> {
+        if !matches!(item, Ok(Some(_))) {
+            if matches!(item, Ok(None)) {
+                self.done = true;
+            }
+            self.files.from = None;
+            self.previous = None;
+            self.items = None;
+            if let Some(Reading::File { rows, domain_first: _ }) = self.current.take() {
+                self.completed_bytes =
+                    self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+            }
+            self.working = None;
+        }
+        item.transpose()
     }
 
     fn in_outer(&self, range: &RangeInclusive<u32>) -> bool {
@@ -646,30 +673,17 @@ impl Candidates {
         false
     }
 
-    fn next_decoded_item(
-        &mut self,
-        index: &Index,
-        admission: &Charge,
-    ) -> Result<Option<(file::Row, Charge)>, StoreError> {
+    fn next_decoded_item(&mut self, admission: &Charge) -> Result<bool, StoreError> {
         // Bound: consumes decoded items from the active posting until one passes resume or finishes.
         loop {
             crate::import::check_batch(admission, self.left)?;
-            let Some((cursor, _held)) = &mut self.items else { return Ok(None) };
-            let mut output = index.workspace(admission, 0)?;
-            let Some(row) = cursor.next(
-                &index.published,
-                index.head,
-                &index.entry,
-                &mut self.names,
-                &mut output.output,
-            )?
-            else {
+            let Some((cursor, _held)) = &mut self.items else { return Ok(false) };
+            let Some(block) = cursor.step()? else {
                 self.items = None;
-                return Ok(None);
+                return Ok(false);
             };
             let member = if self.prefix.is_empty() { Some(cursor.key()) } else { None };
-            let Some(base) = resumed(&mut self.resume, member, row.block, self.files.direction)
-            else {
+            let Some(base) = resumed(&mut self.resume, member, block, self.files.direction) else {
                 continue;
             };
             let member = member.unwrap_or(&[]);
@@ -678,7 +692,7 @@ impl Candidates {
             if let Some(last) = &mut self.last_delivered
                 && last.member == member
                 && last.piece == *piece
-                && last.block == row.block
+                && last.block == block
             {
                 last.in_block += 1;
                 last.continues = continues;
@@ -686,13 +700,13 @@ impl Candidates {
                 self.last_delivered = Some(LastDelivered {
                     piece: piece.clone(),
                     member: Vec::from(member),
-                    block: row.block,
+                    block,
                     in_block: base + 1,
                     continues,
                 });
             }
             self.left = self.left.checked_sub(1).ok_or(StoreError::TooManyRows)?;
-            return Ok(Some((row, output.output)));
+            return Ok(true);
         }
     }
 
@@ -700,13 +714,11 @@ impl Candidates {
         &mut self,
         index: &Index,
         admission: &Charge,
-    ) -> Result<Option<(file::Row, Charge)>, StoreError> {
+    ) -> Result<Option<(&items::Cursor, &mut Option<items::Sources>)>, StoreError> {
         // Bound: each pass consumes one row from the active piece or opens one of the finite pieces.
         loop {
-            crate::import::check_batch(admission, self.left)?;
-            let delivered = self.next_decoded_item(index, admission)?;
-            if let Some(delivered) = delivered {
-                return Ok(Some(delivered));
+            if self.next_decoded_item(admission)? {
+                break;
             }
             let found = match self.current.take() {
                 Some(Reading::File { rows, domain_first }) => self
@@ -725,7 +737,7 @@ impl Candidates {
                 }
                 let blocks = self.piece.as_ref().expect("the row belongs to an open piece");
                 self.items = Some((
-                    crate::import::index::items::Cursor::try_new(
+                    items::Cursor::try_new(
                         row,
                         blocks.clone(),
                         index.coverage.occurrence,
@@ -741,6 +753,7 @@ impl Candidates {
                 return Ok(None);
             }
         }
+        Ok(self.items.as_ref().map(|(cursor, _)| (cursor, &mut self.names)))
     }
 }
 
@@ -950,7 +963,7 @@ pub(crate) fn lookup_items(
     entry: &Entry,
     block: u32,
     mut charge: Charge,
-) -> Result<crate::import::index::items::Sources, StoreError> {
+) -> Result<items::Sources, StoreError> {
     let (range, definition) = index_definition(published, head, entry, block, &mut charge)?;
     let declared::Definition::Index(domain) = definition.as_ref() else {
         unreachable!("an index row declares a domain");
@@ -988,7 +1001,7 @@ pub(crate) fn lookup_items(
     charge.reserve(&mut keys, domain.sources.len())?;
     keys.extend(key_entries(domain));
     keys.sort_unstable();
-    Ok(crate::import::index::items::Sources { blocks: range, keys, event, charge })
+    Ok(items::Sources { blocks: range, keys, event, charge })
 }
 
 #[expect(

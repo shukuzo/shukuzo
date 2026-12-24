@@ -23,7 +23,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_core::scale;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{self, Kind};
-use shukuzo_store::file::{self, Row};
+use shukuzo_store::file::{self, Row, RowRef};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::frame::{self, FrameError, Frames, Pass, ReplyKind, Wire};
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
@@ -317,7 +317,9 @@ impl FlightWire {
 }
 
 fn read_answer<T: Decode>(wire: &mut Wire) -> Result<T, Failure> {
-    Ok(frame::decode_reply(&read_payload(wire)?)?)
+    let mut reply = Vec::new();
+    read_payload(wire, &mut reply)?;
+    Ok(frame::decode_reply(&reply)?)
 }
 
 fn charged_reply<T: Decode>(bytes: &[u8], charge: &mut Charge) -> Result<T, Failure> {
@@ -329,10 +331,10 @@ fn charged_reply<T: Decode>(bytes: &[u8], charge: &mut Charge) -> Result<T, Fail
     )
 }
 
-fn read_payload(wire: &mut Wire) -> Result<Vec<u8>, Failure> {
-    match wire.read_raw()? {
-        Ok(bytes) => Ok(bytes),
-        Err(error_bytes) => Err(frame::decode_error::<Failure>(&error_bytes)?),
+fn read_payload(wire: &mut Wire, reply: &mut Vec<u8>) -> Result<(), Failure> {
+    match wire.read_into(reply, &mut |_| Ok::<_, FrameError>(()))? {
+        ReplyKind::Reply => Ok(()),
+        ReplyKind::Error => Err(frame::decode_error::<Failure>(reply)?),
     }
 }
 
@@ -347,13 +349,24 @@ fn send_sized(wire: &mut Wire, encoded: &[u8], max_bytes: usize) -> Result<(), F
 }
 
 fn call_wire<T: Decode, R: Encode>(wire: &mut Wire, request: &R) -> Result<T, Failure> {
-    Ok(frame::decode_reply(&exchange(wire, &request.encode())?)?)
+    let mut reply = Vec::new();
+    exchange(wire, &request.encode(), &mut reply)?;
+    Ok(frame::decode_reply(&reply)?)
 }
 
-fn exchange(wire: &mut Wire, request: &[u8]) -> Result<Vec<u8>, Failure> {
+fn exchange(wire: &mut Wire, request: &[u8], reply: &mut Vec<u8>) -> Result<(), Failure> {
     send_sized(wire, request, MAX_REQUEST_BYTES)?;
     crate::probe::count(crate::probe::Site::Request { socket: wire.socket() }, 1);
-    read_payload(wire)
+    read_payload(wire, reply)
+}
+
+fn borrowed_rows(mut reply: &[u8]) -> Result<(Vec<Option<RowRef<'_>>>, Reads), StoreError> {
+    let count = Compact::<u32>::decode(&mut reply)?.0;
+    let mut rows = Vec::new();
+    for _ in 0..count {
+        rows.push(if bool::decode(&mut reply)? { Some(RowRef::read(&mut reply)?) } else { None });
+    }
+    Ok((rows, scale::decode_all(reply)?))
 }
 
 fn open_state(wire: &mut Wire, request: StateOpen) -> Result<Opened, Failure> {
@@ -409,6 +422,18 @@ fn send_open_reply<S>(
             Ok(())
         }
         Err(_) => send_reply(frames, result),
+    }
+}
+
+/// The one buffer a scan reads its replies into, charged for as long as the scan keeps it.
+pub(crate) struct ReplyBuffer {
+    bytes: Vec<u8>,
+    charge: Charge,
+}
+
+impl ReplyBuffer {
+    pub(crate) const fn new(charge: Charge) -> Self {
+        Self { bytes: Vec::new(), charge }
     }
 }
 
@@ -500,6 +525,21 @@ impl Client {
         )
     }
 
+    /// Answers one request of [`Self::point_pairs`] with rows that borrow `reply`.
+    pub(crate) fn borrow_pairs<'reply>(
+        &self,
+        entry: &Entry,
+        pairs: Vec<(Option<Bytes>, u32)>,
+        provenance: Provenance,
+        reply: &'reply mut ReplyBuffer,
+    ) -> Result<(Vec<Option<RowRef<'reply>>>, Reads), Failure> {
+        let request = Pairs { entry: entry.clone(), pairs, provenance };
+        let request = WorkerFrame::Request(Request::Pairs(request)).encode();
+        exchange(&mut self.wire.lock(), &request, &mut reply.bytes)?;
+        reply.charge.resize(reply.bytes.capacity())?;
+        borrowed_rows(&reply.bytes).map_err(|_error| Failure::Malformed)
+    }
+
     fn new(open: Open, wire: Wire) -> Self {
         Self { format: crate::ss58::format(open.ss58_format), open, wire: Mutex::new(wire) }
     }
@@ -560,7 +600,8 @@ impl Client {
             work.reserve(&mut encoded, encoded_len)
                 .map_err(|error| failure(Failure::from(error)))?;
             WorkerFrame::Request(request(batch)).encode_to(&mut encoded);
-            let payload = exchange(&mut self.wire.lock(), &encoded).map_err(failure)?;
+            let mut payload = Vec::new();
+            exchange(&mut self.wire.lock(), &encoded, &mut payload).map_err(failure)?;
             drop(encoded);
             work = carry;
             let reply = charged_reply(&payload, owner).map_err(failure)?;
@@ -1118,8 +1159,9 @@ macro_rules! requests {
     };
     (@call StateOpen $client:ident, $args:ident) => { open_state_client($client, $args) };
     (@call $other:ident $client:ident, $args:ident, $charge:ident) => {{
-        let bytes = exchange(&mut $client.wire.lock(), &WorkerFrame::Request(Request::$other($args)).encode())?;
-        charged_reply(&bytes, $charge)
+        let mut reply = Vec::new();
+        exchange(&mut $client.wire.lock(), &WorkerFrame::Request(Request::$other($args)).encode(), &mut reply)?;
+        charged_reply(&reply, $charge)
     }};
     (@call $other:ident $client:ident, $args:ident) => { call_client($client, Request::$other($args)) };
     (@reply StateOpen $frames:ident, $reply:ident) => { send_open_reply($frames, &$reply) };
@@ -1212,6 +1254,7 @@ requests! {
     Sources [Clone, Copy] source_names(id: Handle, block: u32) -> (Blocks, Arc<declared::Definition>);
     Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
     NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Batch<(Row, bool)>, u64);
+    NextOrdinals [Clone, Copy] ordinals(id: Handle, rows: NonZeroU32) -> (Vec<import::Posting>, u64);
     StateOpen state_open(block: u32, have: Option<[u8; HASH_BYTES]>) -> Opened;
     StateGet state_get(handle: Handle, child: Option<Vec<u8>>, key: Vec<u8>) -> Option<Vec<u8>>;
     StatePage state_page(handle: Handle, child: Option<Vec<u8>>, prefix: Vec<u8>, start: Vec<u8>, bytes: u32) -> (Page, bool);
@@ -1890,6 +1933,15 @@ impl Node {
         let budget = Arc::clone(&self.budget);
         let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
         capture.next(&view, &head, &budget, rows, charge)
+    }
+
+    fn ordinals(&mut self, request: NextOrdinals, charge: &mut Charge) -> Answer<NextOrdinals> {
+        let NextOrdinals { id, rows } = request;
+        let view = self.view();
+        let head = self.head.clone();
+        let budget = Arc::clone(&self.budget);
+        let Capture::Postings(capture) = self.get(id)? else { return Err(Failure::InvalidHandle) };
+        capture.ordinals(&view, &head, &budget, rows, charge)
     }
 
     fn release(&mut self, request: Release, _charge: &Charge) -> Answer<Release> {

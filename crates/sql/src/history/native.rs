@@ -12,12 +12,11 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::Count;
-use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::{Row, Storage, Version};
-use shukuzo_store::import::{Direction, cursor};
+use shukuzo_store::import::{Direction, Posting, cursor};
 use shukuzo_store::{StoreError, schema};
 
 use crate::boundary::{self, Client, Failure};
@@ -207,7 +206,7 @@ pub(crate) struct IndexedRows {
     client: Arc<Client>,
     blocks: RangeInclusive<u32>,
     bodies: Option<Capture>,
-    cursor: lookup::GroupedCursor<u32>,
+    cursor: lookup::GroupedCursor,
     counters: Counters,
     control: Option<Arc<StatementControl>>,
 }
@@ -223,7 +222,7 @@ impl IndexedRows {
         let mut count: usize = 0;
         // Bound: consumes one block's postings per pass until `bound` is reached or the cursor ends.
         while count < bound.get() {
-            let Some(group) = self.cursor.next_group(position)? else { break };
+            let Some(group) = self.cursor.next_group()? else { break };
             count += group.rows.len();
         }
         if count == 0 {
@@ -250,7 +249,7 @@ impl IndexedRows {
         };
         let mut body_reads = 0;
         // Bound: consumes one block's postings per pass until the row or byte limit is reached.
-        while let Some(lookup::Group { block, rows }) = self.cursor.next_group(position)? {
+        while let Some(lookup::Group { block, rows }) = self.cursor.next_group()? {
             let bodies = match &self.bodies {
                 Some(bodies) => bodies,
                 None => self.bodies.insert(Capture::history(
@@ -317,17 +316,10 @@ fn reserve_slots<T>(charge: &mut Charge, items: &mut Vec<T>, needed: usize) -> R
     charge.reserve(items, additional).map_err(lookup::memory)
 }
 
-fn ordered_group(group: &[(u32, u32)], direction: Direction) -> impl Iterator<Item = &(u32, u32)> {
-    match direction {
-        Direction::Forward => either::Either::Left(group.iter()),
-        Direction::Reverse => either::Either::Right(group.iter().rev()),
-    }
-}
-
 fn read_indexed_group(
     body: &[Vec<u8>],
     block: u32,
-    group: &[(u32, u32)],
+    group: &[Posting],
     direction: Direction,
     batch: &mut IndexedBatch<'_>,
 ) -> Result<()> {
@@ -338,7 +330,8 @@ fn read_indexed_group(
     }
     scratch.grow(held).map_err(StoreError::from).map_err(error::external("indexed body"))?;
     let mut group_bytes: usize = 0;
-    for &(_, ordinal) in ordered_group(group, direction) {
+    for posting in lookup::ordered(group, direction) {
+        let ordinal = posting.index;
         let found = usize::try_from(ordinal).ok().and_then(|at| body.get(at));
         let Some(encoded) = found else {
             return Err(DataFusionError::Execution(format!(
@@ -363,7 +356,8 @@ fn read_indexed_group(
     if initial == 1 {
         batch.offsets.push(0_i32);
     }
-    for &(_, ordinal) in ordered_group(group, direction) {
+    for posting in lookup::ordered(group, direction) {
+        let ordinal = posting.index;
         let at = usize::try_from(ordinal).expect("every ordinal was validated above");
         let encoded = body.get(at).expect("every extrinsic was validated above");
         batch.ordinals.push(ordinal);
@@ -375,17 +369,6 @@ fn read_indexed_group(
         batch.offsets.push(end);
     }
     Ok(())
-}
-
-/// The block and position of the extrinsic the posting `row` names under `prefix`.
-fn position(row: &Row, prefix: &[u8]) -> Result<(u32, u32)> {
-    let (entry, mut suffix) = lookup::source(row, prefix)?;
-    let ordinal =
-        Compact::<u32>::decode(&mut suffix).map_err(error::external("extrinsic posting"))?.0;
-    if entry != Entry::Extrinsics || !suffix.is_empty() {
-        return Err(error::external("extrinsic posting")(StoreError::UnexpectedKey));
-    }
-    Ok((row.block, ordinal))
 }
 
 fn require_writes(rows: &[Row], first: u32) -> Result<()> {

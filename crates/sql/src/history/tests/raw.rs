@@ -530,21 +530,23 @@ async fn relations_match_sdk_trie_reads() {
         for (block, expected) in (4093..).zip(&trie_states) {
             for key in &keys {
                 let entry = Entry::Main(Entry::of(key).into_owned());
-                let actual: Vec<_> = history::as_of_pairs(
-                    session.client(),
-                    &entry,
-                    &[(Some(key), block)],
-                    shukuzo_store::availability::Provenance::Reported,
-                    &mut shukuzo_core::memory::Charge::default(),
-                    None,
-                )
-                .unwrap()
-                .iter()
-                .flatten()
-                .map(|row| {
-                    (row.key().to_vec(), row.version().unwrap().value.unwrap().bytes.to_vec())
-                })
-                .collect();
+                let (rows, _) = session
+                    .client()
+                    .point_pairs(
+                        &entry,
+                        history::point_keys(&[(Some(key), block)]),
+                        shukuzo_store::availability::Provenance::Reported,
+                        "point",
+                        &mut shukuzo_core::memory::Charge::default(),
+                    )
+                    .unwrap();
+                let actual: Vec<_> = rows
+                    .iter()
+                    .flatten()
+                    .map(|row| {
+                        (row.key().to_vec(), row.version().unwrap().value.unwrap().bytes.to_vec())
+                    })
+                    .collect();
                 assert_eq!(
                     actual.len(),
                     usize::from(expected.contains_key(*key)),

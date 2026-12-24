@@ -226,8 +226,8 @@ pub fn occurrences(
         &mut charge,
     )?;
     let head = view.head().ok_or(StoreError::MissingHead)?.0;
-    while let Some(item) = cursor.next(view.committed(), head, logical, &mut names, &mut charge)? {
-        rows.push(item);
+    while cursor.step()?.is_some() {
+        rows.push(cursor.row(view.committed(), head, logical, &mut names, &mut charge)?);
     }
     Ok(rows)
 }

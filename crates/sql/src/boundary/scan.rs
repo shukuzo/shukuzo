@@ -12,7 +12,8 @@ use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::{ReadView, file};
 
 use crate::boundary::{
-    Answer, BlockBodies, BlockHeaders, Blocks, Count, Failure, NextPostings, Reads, Visit,
+    Answer, BlockBodies, BlockHeaders, Blocks, Count, Failure, NextOrdinals, NextPostings, Reads,
+    Visit,
 };
 
 pub(crate) fn size(rows: NonZeroU32) -> NonZeroUsize {
@@ -304,9 +305,58 @@ impl Postings {
         limit: NonZeroU32,
         charge: &mut Charge,
     ) -> Answer<NextPostings> {
+        let (rows, read) = self.page(view, head, budget, charge, |cursor, index, charge| {
+            let mut rows = Vec::new();
+            let mut bytes: usize = 0;
+            for _ in 0..limit.get() {
+                if bytes >= crate::table::BATCH_BYTES {
+                    break;
+                }
+                let Some(found) = cursor.advance(index, charge) else { break };
+                let (row, held) = found?;
+                let continues = cursor.continues();
+                bytes = bytes.saturating_add(held.bytes());
+                charge.absorb(held);
+                charge.reserve(&mut rows, 1)?;
+                rows.push((row, continues));
+            }
+            Ok(rows)
+        })?;
+        Ok((Batch(rows), read))
+    }
+
+    pub(crate) fn ordinals(
+        &mut self,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
+        limit: NonZeroU32,
+        charge: &mut Charge,
+    ) -> Answer<NextOrdinals> {
+        self.page(view, head, budget, charge, |cursor, index, charge| {
+            let mut rows = Vec::new();
+            for _ in 0..limit.get() {
+                let Some(posting) = cursor.posting(index, charge) else { break };
+                crate::table::push(&mut rows, posting?, charge)?;
+            }
+            Ok(rows)
+        })
+    }
+
+    fn page<
+        T: Default,
+        F: FnOnce(&mut import::Candidates, &import::Index, &mut Charge) -> Result<T, Failure>,
+    >(
+        &mut self,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
+        charge: &mut Charge,
+        read: F,
+    ) -> Result<(T, u64), Failure> {
         let Some(current) = &self.seek else { return Err(Failure::InvalidHandle) };
         if current.position.as_ref().is_some_and(import::CandidatePosition::is_done) {
-            return Ok((Batch(Vec::new()), 0));
+            return Ok((T::default(), 0));
         }
         let index = self.open(view, head, current.direction, budget)?;
         let seek = self.seek.as_mut().expect("the cursor has a seek position");
@@ -320,26 +370,13 @@ impl Postings {
         if let Some(position) = seek.position.clone() {
             cursor.resume(position)?;
         }
-        let mut rows = Vec::new();
-        let mut bytes: usize = 0;
-        for _ in 0..limit.get() {
-            if bytes >= crate::table::BATCH_BYTES {
-                break;
-            }
-            let Some(found) = cursor.advance(&index, charge) else { break };
-            let (row, held) = found?;
-            let continues = cursor.continues();
-            bytes = bytes.saturating_add(held.bytes());
-            charge.absorb(held);
-            charge.reserve(&mut rows, 1)?;
-            rows.push((row, continues));
-        }
+        let rows = read(&mut cursor, &index, charge)?;
         let bytes_read = cursor.read_bytes();
         let next = cursor.into_position();
         drop(index);
         seek.charge.resize(seek.prefix.capacity() + next.bytes())?;
         seek.position = Some(next);
-        Ok((Batch(rows), bytes_read))
+        Ok((rows, bytes_read))
     }
 }
 

@@ -56,7 +56,7 @@ impl Input<'_> {
     }
 }
 
-pub use raw::{Reads, Row};
+pub use raw::{Reads, Row, RowRef};
 
 /// Fixed Rust page and metadata workspace admitted before a raw cursor is opened.
 pub const READ_BYTES: usize = 384 << 10;
