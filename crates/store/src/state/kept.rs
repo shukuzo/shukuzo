@@ -158,7 +158,6 @@ const AHEAD: usize = 64;
 /// The capture and bounds of a walk, before the reader chooses keys or pairs.
 pub(crate) struct Scan {
     publication: Arc<Publication>,
-    chain: H256,
     /// The layers read, or none before the first block.
     layers: Option<(u32, Arc<Branch>, crate::store::Hold)>,
     entries: Entries,
@@ -179,7 +178,6 @@ impl Scan {
     /// publication.
     pub(crate) fn open(
         publication: &Arc<Publication>,
-        chain: &H256,
         layers: Option<Layers<'_>>,
         entries: Entries,
         budget: Option<&Arc<Budget>>,
@@ -198,9 +196,7 @@ impl Scan {
         let ended = crate::store::inverted(&from, &to)
             || match (&entries, layers) {
                 (_, None) => true,
-                (Entries::Child(child), Some(layers)) => {
-                    !child_held(publication, chain, layers, child)?
-                }
+                (Entries::Child(child), Some(layers)) => !child_held(publication, layers, child)?,
                 (Entries::Main | Entries::Single(_), Some(_)) => false,
             };
         let held_cursor = match (&entries, layers) {
@@ -212,7 +208,6 @@ impl Scan {
         };
         Ok(Self {
             publication: Arc::clone(publication),
-            chain: *chain,
             layers: layers.map(|layers| {
                 (layers.block, Arc::clone(layers.branch), publication.hold(layers.block))
             }),
@@ -288,7 +283,8 @@ impl Scan {
                     return Ok(next.map(|element| Entry::of(element.key()).into_owned()));
                 }
                 Some(MerkleSource::File(record)) => {
-                    empty.insert(Inventory::open(record, &self.chain, self.charge.budget())?)
+                    let chain = self.publication.core().chain.genesis_hash();
+                    empty.insert(Inventory::open(record, &chain, self.charge.budget())?)
                 }
                 None => return Err(StoreError::MissingHistory { block }),
             },
@@ -374,14 +370,13 @@ impl<R: StorageRow> HistoryRows<R> {
     /// through the reader's publication.
     pub(crate) fn try_new(
         publication: &Arc<Publication>,
-        chain: &H256,
         block: Option<u32>,
         entries: Entries,
         budget: Option<&Arc<Budget>>,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
     ) -> Result<Self, StoreError> {
         let layers = block.map(|block| publication.layers(block));
-        Ok(Scan::open(publication, chain, layers, entries, budget, bounds)?.rows())
+        Ok(Scan::open(publication, layers, entries, budget, bounds)?.rows())
     }
 
     /// The selected row's key in this cursor's capture.
@@ -728,7 +723,6 @@ impl<R: StorageRow> HistoryRows<R> {
         let base = self.scan.publication.committed().published.held.drained();
         value_of(
             &self.scan.publication,
-            &self.scan.chain,
             Layers { block, branch: base },
             &Target { child: None, key },
             &mut Charge::default(),
@@ -813,8 +807,6 @@ impl<R: StorageRow> HistoryRows<R> {
             Bound::Unbounded => Bound::Unbounded,
         };
         let mut rows = crate::import::history::point::Rows::<R>::new(
-            Arc::clone(self.scan.publication.core()),
-            &self.scan.chain,
             crate::import::history::point::Request {
                 entry: entry.clone(),
                 block,
@@ -855,14 +847,12 @@ fn bound_bytes(bound: &Bound<&[u8]>) -> usize {
 /// Whether the state of `layers` holds the root of `child`.
 pub(crate) fn child_held(
     publication: &Publication,
-    chain: &H256,
     layers: Layers<'_>,
     child: &ChildInfo,
 ) -> Result<bool, StoreError> {
     let key = child.prefixed_storage_key();
     value_of(
         publication,
-        chain,
         layers,
         &Target { child: None, key: key.as_slice() },
         &mut crate::import::charge(publication.budget.as_ref(), 0)?,
@@ -873,11 +863,10 @@ pub(crate) fn child_held(
 /// The merkle values after `block`, reconstructed and checked against its header's `root`.
 pub(crate) fn reconstructed(
     publication: &Publication,
-    chain: &H256,
     block: u32,
     root: &H256,
 ) -> Result<(MerkleValues, Charge), StoreError> {
-    let (values, charge) = merkle(publication, block, publication.budget.as_ref(), chain)?;
+    let (values, charge) = merkle(publication, block, publication.budget.as_ref())?;
     if values.root() != *root {
         return Err(StoreError::RecordMismatch);
     }
@@ -915,13 +904,12 @@ pub(crate) struct Target<'target> {
 /// [`value_of`] the finalized state after `block`.
 pub(crate) fn value<T, F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>>(
     publication: &Publication,
-    chain: &H256,
     block: u32,
     target: &Target<'_>,
     admit: &mut Charge,
     receive: &mut F,
 ) -> Result<T, StoreError> {
-    value_of(publication, chain, publication.layers(block), target, admit, receive)
+    value_of(publication, publication.layers(block), target, admit, receive)
 }
 
 /// Supplies a value of the state of `layers` only for the duration of `receive`: from its held
@@ -932,7 +920,6 @@ pub(crate) fn value_of<
     F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
 >(
     publication: &Publication,
-    chain: &H256,
     layers: Layers<'_>,
     target: &Target<'_>,
     admit: &mut Charge,
@@ -959,7 +946,6 @@ pub(crate) fn value_of<
                 .and_then(|(selected, selection)| {
                     crate::import::history::point::select_files(
                         publication.core(),
-                        chain,
                         published,
                         &crate::import::history::point::EntryKey { entry: selected, key },
                         block,
@@ -1383,7 +1369,6 @@ pub(crate) fn merkle(
     publication: &Publication,
     at: u32,
     budget: Option<&Arc<Budget>>,
-    chain: &H256,
 ) -> Result<(MerkleValues, Charge), StoreError> {
     let published = publication.at(at)?;
     let mut charge = crate::import::charge(budget, 0)?;
@@ -1394,7 +1379,7 @@ pub(crate) fn merkle(
     if let MerkleSource::File(record) = source {
         let kind = Kind::Chain(file::Chain::Merkle);
         let boundary = file::domain(&kind, &record.record().range).first;
-        let pin = record.held(chain, &kind);
+        let pin = record.held(&publication.core().chain.genesis_hash(), &kind);
         let mut base = Vec::new();
         read_merkle(&pin, boundary..=boundary, &mut base, &mut charge)?;
         read_merkle(&pin, boundary + 1..=at, &mut values, &mut charge)?;
@@ -1469,13 +1454,12 @@ fn merkle_values(
 pub(crate) fn values<F: FnMut(Option<&MerkleValues>, &MerkleValues) -> Result<(), StoreError>>(
     publication: &Publication,
     blocks: core::ops::RangeInclusive<u32>,
-    chain: &H256,
     budget: Option<&Arc<Budget>>,
     mut each: F,
 ) -> Result<(), StoreError> {
     let (first, last) = blocks.into_inner();
     let committed = publication.at(last)?;
-    let mut current = merkle(publication, first, budget, chain)?;
+    let mut current = merkle(publication, first, budget)?;
     each(None, &current.0)?;
     // reason: the drain writes a block's Merkle rows into a file in the transaction that
     // advances the drained block past it, so every block up to it lies in a file.
@@ -1488,13 +1472,14 @@ pub(crate) fn values<F: FnMut(Option<&MerkleValues>, &MerkleValues) -> Result<()
         };
         // reason: a snapshot's rows at its block are its values, positioned, not changes.
         number = if let file::Range::Snapshot(_) = record.record().range {
-            let next = merkle(publication, number, budget, chain)?;
+            let next = merkle(publication, number, budget)?;
             each(Some(&current.0), &next.0)?;
             current = next;
             number + 1
         } else {
             let end = filed.min(*record.record().range.blocks().end());
-            let pin = record.held(chain, &Kind::Chain(file::Chain::Merkle));
+            let chain = publication.core().chain.genesis_hash();
+            let pin = record.held(&chain, &Kind::Chain(file::Chain::Merkle));
             filed_values(&pin, number..=end, budget, &mut current, &mut each)?;
             end + 1
         };
@@ -1679,7 +1664,6 @@ pub(crate) mod tests {
     fn get(store: &crate::Store, number: u32, key: &[u8]) -> Option<StorageBytes<Vec<u8>>> {
         value(
             &Publication::current(store.core()),
-            &store.chain().genesis_hash(),
             number,
             &Target { child: None, key },
             &mut Charge::default(),
@@ -1732,11 +1716,9 @@ pub(crate) mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let genesis = store.chain().genesis_hash();
         let get = |block, child: Option<&ChildInfo>, key: &[u8]| {
             value(
                 &Publication::current(store.core()),
-                &genesis,
                 block,
                 &Target { child, key },
                 &mut Charge::default(),
@@ -1746,7 +1728,6 @@ pub(crate) mod tests {
         let next = |block: Option<u32>, child: Option<&ChildInfo>| {
             HistoryRows::<file::Row>::try_new(
                 &Arc::new(Publication::current(store.core())),
-                &genesis,
                 block,
                 match child {
                     Some(child) => Entries::Child(child.clone()),
@@ -1768,7 +1749,6 @@ pub(crate) mod tests {
         assert_eq!(next(Some(100), None).unwrap_err().kind(), crate::ErrorKind::Unavailable);
         let mut cursor = HistoryRows::<file::Row>::try_new(
             &Arc::new(Publication::current(store.core())),
-            &genesis,
             Some(100),
             Entries::Main,
             None,
@@ -1830,7 +1810,6 @@ pub(crate) mod tests {
         assert!(100 < store.core().published.load().published.drained());
         let error = value(
             &Publication::current(store.core()),
-            &store.chain().genesis_hash(),
             100,
             &Target { child: Some(&child), key: b"key" },
             &mut Charge::default(),
@@ -1873,7 +1852,6 @@ pub(crate) mod tests {
         for key in [b"hashed".as_slice(), b"inline", b"other", b"absent"] {
             let error = value(
                 &Publication::current(store.core()),
-                &store.chain().genesis_hash(),
                 100,
                 &Target { child: None, key },
                 &mut Charge::default(),
@@ -2015,13 +1993,8 @@ pub(crate) mod tests {
             (1, vec![(prefix.to_vec(), vec![2])]),
             (2, vec![(prefix.to_vec(), vec![3]), (b"b".to_vec(), vec![4])]),
         ] {
-            let (actual, _) = merkle(
-                &Publication::new(store.core(), Arc::clone(&published)),
-                at,
-                None,
-                &store.chain().genesis_hash(),
-            )
-            .unwrap();
+            let (actual, _) =
+                merkle(&Publication::new(store.core(), Arc::clone(&published)), at, None).unwrap();
             assert_eq!(
                 actual.root(),
                 BlakeTwo256::trie_root(entries, sp_storage::StateVersion::V1),
@@ -2077,7 +2050,6 @@ pub(crate) mod tests {
         ] {
             value(
                 &Publication::current(store.core()),
-                &store.chain().genesis_hash(),
                 1,
                 &Target { child: None, key },
                 &mut Charge::default(),
@@ -2138,7 +2110,6 @@ pub(crate) mod tests {
         let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         let mut rows = HistoryRows::<file::Row>::try_new(
             &Arc::new(Publication::current(store.core())),
-            &store.chain().genesis_hash(),
             Some(4094),
             Entries::Main,
             Some(&budget),
@@ -2196,7 +2167,6 @@ pub(crate) mod tests {
         assert!(
             !value(
                 &Publication::current(store.core()),
-                &store.chain().genesis_hash(),
                 4094,
                 &Target { child: Some(&child), key: b"key" },
                 &mut Charge::default(),
@@ -3316,7 +3286,6 @@ pub(crate) mod tests {
             let read = || {
                 value(
                     &publication,
-                    &store.chain().genesis_hash(),
                     block,
                     &Target { child: None, key: &key },
                     &mut Charge::default(),
@@ -3505,14 +3474,13 @@ pub(crate) mod tests {
         let start = 128_u32;
         let key = [[0x4D_u8; 32].as_slice(), b"k"].concat();
         let mut history = crate::store::drain::tests::History::new(start, Vec::new());
-        let chain = history.store.chain().genesis_hash();
         let mut expected = None;
         for number in start..start + 6 {
             let _ = history
                 .commit(vec![(key.clone(), Some(number.to_le_bytes().repeat(10)))], Vec::new());
             if number == start + 2 {
                 let publication = Publication::current(history.store.core());
-                expected = Some(merkle(&publication, start + 2, None, &chain).unwrap().0);
+                expected = Some(merkle(&publication, start + 2, None).unwrap().0);
             }
             if number % 2 == 1 {
                 crate::store::tests::drain(&history.store);
@@ -3522,7 +3490,7 @@ pub(crate) mod tests {
         assert_eq!(store.core().published.load().published.drained(), start + 5);
         store.core().shared.cache.clear();
         let publication = Publication::current(store.core());
-        let (actual, _) = merkle(&publication, start + 2, None, &chain).unwrap();
+        let (actual, _) = merkle(&publication, start + 2, None).unwrap();
         assert_eq!(actual, expected.unwrap());
     }
 

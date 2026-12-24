@@ -309,8 +309,6 @@ impl History {
         checked_read(&entry, &prefix, max_rows, max_bytes)?;
         self.kept_at(&entry, &(block..=block), None)?;
         Ok(point::Rows::new(
-            Arc::clone(&self.core),
-            &self.core.chain.genesis_hash(),
             point::Request {
                 entry,
                 block,

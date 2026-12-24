@@ -252,7 +252,6 @@ impl FlatStorage {
         let Some(layers) = layers else { return receive(None) };
         crate::state::kept::value_of(
             &self.publication,
-            &self.chain.genesis_hash(),
             layers,
             &crate::state::kept::Target { child, key },
             &mut crate::import::charge(self.publication.budget(), 0)?,
@@ -4176,8 +4175,6 @@ pub(crate) mod tests {
                     captured.send(()).expect("the test awaits the capture");
                 });
                 let cursor = crate::import::history::point::Rows::<crate::file::Row>::new(
-                    Arc::clone(store.core()),
-                    &store.chain().genesis_hash(),
                     crate::import::history::point::Request {
                         entry: Entry::Main(Entry::of(&large).into_owned()),
                         block: begun,

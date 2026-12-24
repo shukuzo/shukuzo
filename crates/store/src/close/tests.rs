@@ -247,7 +247,6 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
                 &crate::state::kept::Publication::current(store.core()),
                 first - 1,
                 None,
-                &store.chain().genesis_hash(),
             )?
             .0
         } else {
@@ -1585,7 +1584,6 @@ fn merkle_replacement_preserves_one_block_predecessor() {
         &crate::state::kept::Publication::new(store.core(), Arc::clone(&published)),
         30,
         None,
-        &store.chain().genesis_hash(),
     )
     .unwrap();
     assert_eq!(recovered.root(), headers[0].state_root);
@@ -1913,7 +1911,6 @@ fn head_closing_packs_entries_by_kind() {
                 let key = &keys[member as usize];
                 let found = crate::state::kept::value(
                     &crate::state::kept::Publication::current(store.core()),
-                    &store.chain().genesis_hash(),
                     block,
                     &crate::state::kept::Target { child: None, key },
                     &mut shukuzo_core::memory::Charge::default(),

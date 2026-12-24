@@ -1418,8 +1418,6 @@ fn a_client_point_read_below_the_window_refuses() {
     let store = forgetting(directory.path());
     let point = |hold| {
         crate::import::history::point::Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
             crate::import::history::point::Request {
                 entry: Entry::Main(Entry::of(b"a").into_owned()),
                 block: 4095,

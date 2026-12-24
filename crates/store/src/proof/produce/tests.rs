@@ -52,7 +52,6 @@ fn interval_proof_workspace_is_independent_of_block_count() {
         let produce = || {
             crate::proof::produce::commitments(
                 &publication,
-                &history.store.chain().genesis_hash(),
                 blocks.clone(),
                 &mut shukuzo_core::memory::Charge::default(),
             )
@@ -141,8 +140,7 @@ fn per_block(
     blocks: core::ops::RangeInclusive<u32>,
 ) -> (u32, Vec<u8>, Vec<Vec<u8>>) {
     let publication = crate::state::kept::Publication::current(store.core());
-    let chain = store.chain().genesis_hash();
-    let at = |number| crate::state::kept::merkle(&publication, number, None, &chain).unwrap().0;
+    let at = |number| crate::state::kept::merkle(&publication, number, None).unwrap().0;
     let mut previous = at(*blocks.start());
     let values = previous.encode();
     let changes = (blocks.start() + 1..=*blocks.end())
@@ -233,7 +231,6 @@ fn an_interval_across_the_drained_block_derives_every_block() {
         let expected = &expected[*blocks.start() as usize - 31..=*blocks.end() as usize - 31];
         let merkle = crate::proof::produce::commitments(
             &publication,
-            &history.store.chain().genesis_hash(),
             blocks.clone(),
             &mut shukuzo_core::memory::Charge::default(),
         )

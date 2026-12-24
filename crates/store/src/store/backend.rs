@@ -1215,13 +1215,11 @@ impl Store {
         )?;
         let layers = crate::state::kept::Layers { block: number, branch: &branch };
         let child_key = child.map(sp_storage::ChildInfo::storage_key);
-        let genesis = self.chain.genesis_hash();
         for &index in &collected.missed {
             let key = keys.get(index).expect("missed index lies within keys").as_ref();
             let mut workspace = charge.split(0);
             let value = crate::state::kept::value_of(
                 &publication,
-                &genesis,
                 layers,
                 &crate::state::kept::Target { child, key },
                 &mut workspace,

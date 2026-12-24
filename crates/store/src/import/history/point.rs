@@ -187,7 +187,6 @@ fn lower_bound<'bound>(
 
 /// Logical positions and admitted decoded tails; each batch releases its physical sources.
 pub struct Rows<R: StorageRow> {
-    core: Arc<Core>,
     entry: Entry,
     block: u32,
     prefixes: Arc<[Vec<u8>]>,
@@ -218,7 +217,9 @@ pub struct Rows<R: StorageRow> {
 impl<R: StorageRow> fmt::Debug for Rows<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut shown = f.debug_struct("Rows");
-        let _ = shown.field("chain", &self.core.chain.genesis_hash()).field("block", &self.block);
+        let _ = shown
+            .field("chain", &self.layers.0.core().chain.genesis_hash())
+            .field("block", &self.block);
         shown.field("prefixes", &self.prefixes).field("ended", &self.ended).finish_non_exhaustive()
     }
 }
@@ -436,8 +437,6 @@ struct Indexed {
 
 impl<R: StorageRow> Rows<R> {
     pub(crate) fn new(
-        core: Arc<Core>,
-        _chain: &H256,
         request: Request,
         hold: crate::store::Hold,
         publication: Arc<crate::state::kept::Publication>,
@@ -446,7 +445,6 @@ impl<R: StorageRow> Rows<R> {
         let seed = Seed::state(&publication.committed().published, &entry, block, provenance);
         let branch = Arc::clone(publication.layers(block).branch);
         Self {
-            core,
             entry,
             block,
             prefixes,
@@ -645,9 +643,8 @@ impl<R: StorageRow> Rows<R> {
             from: lower_bound(&from, &self.prefixes),
             to: self.to.as_ref().map(Vec::as_slice),
             longest: longest(&from, &self.prefixes),
-            blocks_per_file: self.core.chain.blocks_per_file(),
             boundary,
-            core: &self.core,
+            core: self.layers.0.core(),
             continue_at,
         };
         let result = fill::<R, T, _>(
@@ -703,8 +700,6 @@ struct Frame<'frame> {
     to: Bound<&'frame [u8]>,
     /// The longest key a source is opened or sought at, whose bytes each source admits.
     longest: &'frame [u8],
-    /// The blocks of one file range.
-    blocks_per_file: u32,
     boundary: u32,
     core: &'frame Core,
     /// Minimum raw head required to continue an existing merge without reseeking.
@@ -983,7 +978,8 @@ fn open_files<'frame, F: FnMut(usize) -> Result<(), StoreError>>(
     reserve: &mut F,
 ) -> Result<(), StoreError> {
     let (entry, block) = (frame.entry, frame.block);
-    let (chain, blocks_per_file) = (frame.core.chain.genesis_hash(), frame.blocks_per_file);
+    let chain = &frame.core.chain;
+    let (chain, blocks_per_file) = (chain.genesis_hash(), chain.blocks_per_file());
     let (published, boundary) = (frame.published, frame.boundary);
     files(
         &published.published,
@@ -1949,25 +1945,23 @@ pub(crate) struct Catalogued<'catalogue> {
 /// unless the entry's snapshot at or before `block` is newer. A snapshot serves its own point as
 /// the version (SHUKUZO 3.7). `None` is absence.
 pub(crate) fn select<'selection>(
-    lookup: &Lookup<'_, '_>,
+    core: &Core,
+    published: &Committed,
     point: &EntryKey<'_>,
     block: u32,
     admit: &mut shukuzo_core::memory::Charge,
     mut stats: Option<&mut Reads>,
     selection: &'selection mut crate::state::kept::Selection,
 ) -> Result<Option<Selected<'selection>>, StoreError> {
-    let Lookup { core, tables, catalogue, indexes, blocks_per_file } = *lookup;
     let entry = point.entry;
     admit.grow(2 * entry.encoded_size())?;
     let boundary = selection.boundary();
     let mut reading = Reading {
         core,
-        tables,
-        catalogue,
-        indexes,
+        published,
         point: *point,
         block,
-        blocks_per_file,
+        blocks_per_file: core.chain.blocks_per_file(),
         admit,
         boundary,
     };
@@ -1984,22 +1978,6 @@ pub(crate) fn select<'selection>(
         ControlFlow::Continue(walked) => walked,
     };
     reading.by_flat(selection, &mut stats, last, before)
-}
-
-/// What a [`select`] looks a version up in: the store, a publication's tables, the catalogue,
-/// file ranges and key indexes it reads, and the blocks of one file range.
-#[derive(Clone, Copy)]
-pub(crate) struct Lookup<'lookup, 'catalogue> {
-    /// The store's core.
-    pub core: &'lookup Core,
-    /// The publication's tables.
-    pub tables: &'lookup Committed,
-    /// The catalogue the selected file borrows its record from.
-    pub catalogue: &'catalogue crate::store::Catalogue,
-    /// The key indexes of the unapplied ranges.
-    pub indexes: &'lookup crate::state::index::Indexes,
-    /// The blocks of one file range.
-    pub blocks_per_file: u32,
 }
 
 /// A key of an entry, which a point read reads.
@@ -2020,13 +1998,11 @@ struct KeyAt<'key> {
     block: u32,
 }
 
-/// What one [`select`] reads through: the point, the publication's tables and the entry's
+/// What one [`select`] reads through: the store, the publication, the point and the entry's
 /// boundary.
-struct Reading<'reading, 'catalogue> {
+struct Reading<'reading> {
     core: &'reading Core,
-    tables: &'reading Committed,
-    catalogue: &'catalogue crate::store::Catalogue,
-    indexes: &'reading crate::state::index::Indexes,
+    published: &'reading Committed,
     point: EntryKey<'reading>,
     block: u32,
     blocks_per_file: u32,
@@ -2054,7 +2030,7 @@ fn selected_snapshot(reader: &mut crate::state::kept::Selection) -> Option<Selec
     })
 }
 
-impl Reading<'_, '_> {
+impl Reading<'_> {
     /// Converts a file-level hit into a borrowed [`Selected`] from `selection`.
     fn materialize<'selection>(
         &self,
@@ -2084,7 +2060,7 @@ impl Reading<'_, '_> {
         tally: &mut Option<&mut Reads>,
     ) -> Result<Option<(usize, usize, file::raw::paged::Selected)>, StoreError> {
         let EntryKey { entry, key } = self.point;
-        let (at, files) = opened_files.files(self.catalogue, entry, range)?;
+        let (at, files) = opened_files.files(&self.published.published.catalogue, entry, range)?;
         let mut chosen: Option<(usize, file::raw::paged::Selected)> = None;
         for (index, opened) in files.iter_mut().enumerate().rev() {
             let ((_, from), kept) = opened.row();
@@ -2122,12 +2098,17 @@ impl Reading<'_, '_> {
         stats: &mut Option<&mut Reads>,
     ) -> Result<ControlFlow<Option<HeldFile>, u32>, StoreError> {
         let (block, boundary, blocks_per_file) = (self.block, self.boundary, self.blocks_per_file);
-        let (first, place) =
-            match find_index_place(self.indexes, &self.point, block, boundary, blocks_per_file) {
-                ControlFlow::Continue(below) => return Ok(ControlFlow::Continue(below)),
-                ControlFlow::Break(None) => return Ok(ControlFlow::Break(None)),
-                ControlFlow::Break(Some(found)) => found,
-            };
+        let (first, place) = match find_index_place(
+            &self.published.published.indexes,
+            &self.point,
+            block,
+            boundary,
+            blocks_per_file,
+        ) {
+            ControlFlow::Continue(below) => return Ok(ControlFlow::Continue(below)),
+            ControlFlow::Break(None) => return Ok(ControlFlow::Break(None)),
+            ControlFlow::Break(Some(found)) => found,
+        };
         let (at, index, chosen) =
             self.held_place(selection, first / blocks_per_file, &place, stats)?;
         Ok(ControlFlow::Break(Some(HeldFile { at, index, chosen })))
@@ -2165,7 +2146,7 @@ impl Reading<'_, '_> {
     ) -> Result<Option<Selected<'selection>>, StoreError> {
         let EntryKey { entry, key } = self.point;
         let (block, boundary, blocks_per_file) = (self.block, self.boundary, self.blocks_per_file);
-        let Some(row) = selection.flat(self.tables, entry, key, self.admit)? else {
+        let Some(row) = selection.flat(self.published, entry, key, self.admit)? else {
             return Ok(None);
         };
         let held = row.history();
@@ -2213,7 +2194,8 @@ impl Reading<'_, '_> {
         place: &crate::state::index::KeyLocation,
         stats: &mut Option<&mut Reads>,
     ) -> Result<(usize, usize, file::raw::paged::Selected), StoreError> {
-        let (range, files) = selection.files(self.catalogue, self.point.entry, range)?;
+        let (range, files) =
+            selection.files(&self.published.published.catalogue, self.point.entry, range)?;
         let found = files.binary_search_by_key(&place.segment, |file| file.row().0.1);
         let Ok(file) = found else {
             return Err(StoreError::MissingSegment { block: place.segment });
@@ -2435,13 +2417,8 @@ fn live_flat_row(
 
 /// The version of `key` at or before `block` that a reader's held `selection` serves from
 /// `published`, read from its file or flat tables.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one historical point borrows its block facts, import and a reader's held selection"
-)]
 pub(crate) fn select_files(
     core: &Core,
-    _chain: &H256,
     published: &Committed,
     point: &EntryKey<'_>,
     block: u32,
@@ -2450,16 +2427,8 @@ pub(crate) fn select_files(
     selection: &mut crate::state::kept::Selection,
 ) -> Result<Option<file::Row>, StoreError> {
     let key = point.key;
-    let blocks_per_file = core.chain.blocks_per_file();
     let boundary = selection.boundary();
-    let lookup = Lookup {
-        core,
-        tables: published,
-        catalogue: &published.published.catalogue,
-        indexes: &published.published.indexes,
-        blocks_per_file,
-    };
-    let selected = select(&lookup, point, block, admit, stats.as_deref_mut(), selection)?;
+    let selected = select(core, published, point, block, admit, stats.as_deref_mut(), selection)?;
     // A State can ask below its history start. A captured point was admitted
     // against the held interval before it entered the reader.
     if selected.is_none()
@@ -3495,7 +3464,7 @@ pub(crate) fn one(
     reason = "constructor accepts the pinned publication, bounds, provenance and memory charge"
 )]
 pub(crate) fn as_of_rows(
-    core: Arc<Core>,
+    core: &Arc<Core>,
     published: Arc<Committed>,
     entry: Entry,
     block: u32,
@@ -3520,15 +3489,9 @@ pub(crate) fn as_of_rows(
     }
     let hold = crate::store::Hold::Read(core.lease(block));
     let limit = Limit { rows: max_rows, bytes: max_bytes };
-    let chain = core.chain.genesis_hash();
-    let publication = Arc::new(crate::state::kept::Publication::new(&core, published));
-    let mut rows = Rows::new(
-        core,
-        &chain,
-        Request { entry, block, prefixes, limit, provenance, admit },
-        hold,
-        publication,
-    );
+    let publication = Arc::new(crate::state::kept::Publication::new(core, published));
+    let mut rows =
+        Rows::new(Request { entry, block, prefixes, limit, provenance, admit }, hold, publication);
     if let Some(key) = after {
         rows.seek(&Bound::Excluded(key), &Bound::Unbounded)?;
     }
@@ -3591,8 +3554,7 @@ pub(crate) mod tests {
     pub(crate) fn read(store: &crate::Store, request: Request) -> Batch<file::Row> {
         let hold = crate::store::Hold::Work(store.core().lease(request.block));
         let publication = Arc::new(crate::state::kept::Publication::current(store.core()));
-        let chain = store.chain().genesis_hash();
-        Rows::<file::Row>::new(Arc::clone(store.core()), &chain, request, hold, publication).next()
+        Rows::<file::Row>::new(request, hold, publication).next()
     }
 
     /// Commits the flat rows `write` holds to the state database and gives `published` its view.
@@ -3664,8 +3626,6 @@ pub(crate) mod tests {
                 true
             });
             let mut rows = Rows::<file::Row>::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
                 Request {
                     entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
                     block: 1,
@@ -3705,8 +3665,6 @@ pub(crate) mod tests {
             (Bound::Unbounded, Bound::Excluded(&[][..])),
         ] {
             let mut rows = Rows::<file::Row>::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
                 Request {
                     entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
                     block: 1,
@@ -3722,8 +3680,6 @@ pub(crate) mod tests {
             assert!(rows.next().is_none());
         }
         let mut rows = Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
             Request {
                 entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
                 block: 1,
@@ -3770,8 +3726,6 @@ pub(crate) mod tests {
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=1, generation }]);
         store.core().install(store.core().opened(published).unwrap());
         let rows = Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
             Request {
                 entry,
                 block: 1,
@@ -3984,7 +3938,6 @@ pub(crate) mod tests {
                 let kept = |publication: &crate::state::kept::Publication| {
                     crate::state::kept::value(
                         publication,
-                        &store.chain().genesis_hash(),
                         1,
                         &crate::state::kept::Target { child: None, key },
                         &mut shukuzo_core::memory::Charge::default(),
@@ -4392,8 +4345,6 @@ pub(crate) mod tests {
                 shukuzo_core::memory::Budget::try_new(held + decoding + batch_bytes).unwrap(),
             );
             let mut cursor = Rows::<file::Row>::new(
-                Arc::clone(store.core()),
-                &chain,
                 Request {
                     entry: entry.clone(),
                     block: last,
@@ -4495,8 +4446,6 @@ pub(crate) mod tests {
             let expected = model.into_values().collect::<Vec<_>>();
             let admit = shukuzo_core::memory::Charge::default();
             let mut cursor = Rows::<file::Row>::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
                 Request {
                     entry: entry.clone(),
                     block: at,
@@ -4538,8 +4487,6 @@ pub(crate) mod tests {
         // hold, not one more bound each.
         let admit = shukuzo_core::memory::Charge::default();
         let mut cursor = Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
             Request {
                 entry: entry.clone(),
                 block: last,
@@ -4620,8 +4567,6 @@ pub(crate) mod tests {
             }
         });
         let mut cursor = Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
             Request {
                 entry,
                 block: 1,
@@ -4698,8 +4643,6 @@ pub(crate) mod tests {
             move |bytes| !(refuse.load(Ordering::SeqCst) && bytes > KEY)
         });
         let mut cursor = Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
             Request {
                 entry,
                 block: 1,
@@ -4786,8 +4729,6 @@ pub(crate) mod tests {
         store.core().install(store.core().opened(published).unwrap());
         let admit = shukuzo_core::memory::Charge::default();
         let mut cursor = Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
             Request {
                 entry: entry.clone(),
                 block: 4,

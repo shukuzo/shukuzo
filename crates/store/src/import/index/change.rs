@@ -26,7 +26,7 @@ pub(crate) fn boundary_rows(
     let (_, segments) = identity::decode(entry)?;
     let logical = Entry::Index(Path { segments: Vec::from(segments) });
     let capture = Arc::new(Publication::new(store.core(), Arc::clone(published)));
-    match project(store, &capture, changes, &logical) {
+    match project(&capture, changes, &logical) {
         Ok(rows) => Ok(Some(rows)),
         Err(error) if index::refuses(error.kind()) => Ok(None),
         Err(error) => Err(error),
@@ -34,7 +34,6 @@ pub(crate) fn boundary_rows(
 }
 
 fn project(
-    store: &Store,
     capture: &Arc<Publication>,
     changes: &Changes,
     entry: &Entry,
@@ -67,7 +66,6 @@ fn project(
         let Entry::Main(prefix) = source else { return Err(StoreError::UnsupportedEntry) };
         let mut keys = HistoryRows::<KeyRow>::try_new(
             capture,
-            &store.chain().genesis_hash(),
             Some(parent),
             Entries::Single(prefix.clone()),
             None,

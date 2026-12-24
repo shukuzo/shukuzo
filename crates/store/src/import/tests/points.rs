@@ -574,8 +574,6 @@ fn key_pages_resume_after_a_range_merge_replaces_segments() {
     assert!(crate::close::tests::segment(&store, &changes, 2));
     let admit = shukuzo_core::memory::Charge::default();
     let mut cursor = crate::import::history::point::Rows::<crate::file::Row>::new(
-        Arc::clone(store.core()),
-        &store.chain().genesis_hash(),
         crate::import::history::point::Request {
             entry,
             block: 31,

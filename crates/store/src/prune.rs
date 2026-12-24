@@ -228,8 +228,7 @@ fn absent_child(
         crate::state::kept::Publication::new(store.core(), Arc::clone(published))
     });
     let child = sp_storage::ChildInfo::new_default(child);
-    let genesis = store.chain().genesis_hash();
-    Ok(!crate::state::kept::child_held(state, &genesis, state.layers(block), &child)?)
+    Ok(!crate::state::kept::child_held(state, state.layers(block), &child)?)
 }
 
 /// What the predecessor proves for an entry with a usable snapshot.

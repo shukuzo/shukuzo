@@ -793,7 +793,6 @@ fn native_code_history_is_kept_code_history() {
     // The shared value path answers the drained Open version.
     crate::state::kept::value(
         &crate::state::kept::Publication::current(store.core()),
-        &store.chain().genesis_hash(),
         open + 200,
         &crate::state::kept::Target { child: None, key: sp_storage::well_known_keys::CODE },
         &mut shukuzo_core::memory::Charge::default(),
@@ -989,7 +988,6 @@ fn genesis_code_reads_the_value_path_after_pruning() {
         assert_eq!(selected.code().blob(), expected);
         crate::state::kept::value(
             &crate::state::kept::Publication::current(store.core()),
-            &store.chain().genesis_hash(),
             block,
             &crate::state::kept::Target { child: None, key: sp_storage::well_known_keys::CODE },
             &mut shukuzo_core::memory::Charge::default(),

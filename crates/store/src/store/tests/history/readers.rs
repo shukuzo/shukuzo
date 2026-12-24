@@ -330,7 +330,6 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
                 );
                 let raw = crate::state::kept::value(
                     &crate::state::kept::Publication::current(store.core()),
-                    &store.chain().genesis_hash(),
                     at,
                     &crate::state::kept::Target { child: None, key: &case.key },
                     &mut shukuzo_core::memory::Charge::default(),

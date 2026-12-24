@@ -601,7 +601,6 @@ pub(crate) fn read(
     let mut workspace = crate::import::charge(budget, 0)?;
     let read = crate::state::kept::value(
         publication,
-        &publication.core().chain.genesis_hash(),
         number,
         &crate::state::kept::Target { child: None, key: well_known_keys::CODE },
         &mut workspace,

@@ -654,7 +654,7 @@ impl ReadView {
     ) -> Result<import::Rows<crate::file::Row>, StoreError> {
         self.require_point(head, &entry, block)?;
         import::history::point::as_of_rows(
-            Arc::clone(&self.store.core),
+            &self.store.core,
             Arc::clone(&self.published),
             entry,
             block,

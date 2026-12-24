@@ -134,7 +134,6 @@ pub fn interval(
             if serves_state { Some(crate::store::Hold::Captured(serving)) } else { None },
             serving,
         )?,
-        &store.chain().genesis_hash(),
         blocks.clone(),
         admit,
     )?;
@@ -564,7 +563,6 @@ fn justified(
 /// block's changes are taken from them; what the proof keeps stays charged to `admit`.
 pub(crate) fn commitments(
     publication: &crate::state::kept::Publication,
-    chain: &H256,
     blocks: RangeInclusive<u32>,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<kind::Merkle, StoreError> {
@@ -579,7 +577,7 @@ pub(crate) fn commitments(
     let first = *blocks.start();
     let budget = admit.budget().cloned();
     let (mut values, mut changes) = (Vec::new(), Vec::new());
-    crate::state::kept::values(publication, blocks, chain, budget.as_ref(), |previous, next| {
+    crate::state::kept::values(publication, blocks, budget.as_ref(), |previous, next| {
         match previous {
             Some(previous) => {
                 let change = previous.changes(next)?.encode();

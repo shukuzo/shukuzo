@@ -28,7 +28,6 @@ fn read_value(state: &BlockTrie, target: &[u8]) -> Option<Vec<u8>> {
     let flat = state.flat();
     crate::state::kept::value(
         &flat.publication,
-        &flat.chain.genesis_hash(),
         flat.position().unwrap().number,
         &crate::state::kept::Target { child: None, key: target },
         &mut shukuzo_core::memory::Charge::default(),

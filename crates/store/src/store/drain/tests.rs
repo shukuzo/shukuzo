@@ -918,13 +918,8 @@ fn selected(store: &crate::Store, key: &[u8], block: u32) -> Option<(Option<u32>
     let mut selection =
         crate::state::kept::Selection::try_new(&published, block, &entry, key.len(), None).unwrap();
     crate::import::history::point::select(
-        &crate::import::history::point::Lookup {
-            core: &store.core,
-            tables: &published,
-            catalogue: &published.published.catalogue,
-            indexes: &published.published.indexes,
-            blocks_per_file: store.chain().blocks_per_file(),
-        },
+        &store.core,
+        &published,
         &crate::import::history::point::EntryKey { entry: &entry, key },
         block,
         &mut shukuzo_core::memory::Charge::default(),

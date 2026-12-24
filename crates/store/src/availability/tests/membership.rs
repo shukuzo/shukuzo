@@ -122,7 +122,6 @@ fn source_projection_follows_out_of_order_writes() {
                 .unwrap();
         point::select_files(
             store.core(),
-            &store.chain().genesis_hash(),
             &published,
             &point::EntryKey { entry: &entry(key), key: &[key] },
             block,

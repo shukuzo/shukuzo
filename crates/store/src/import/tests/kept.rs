@@ -1099,10 +1099,8 @@ fn served(store: &Arc<Store>) -> Vec<String> {
         )
         .unwrap();
         assert_eq!(state.merkle().unwrap().root(), header.state_root);
-        let genesis = store.chain().genesis_hash();
         let rows = crate::state::kept::HistoryRows::<crate::file::Row>::try_new(
             &Arc::new(crate::state::kept::Publication::current(store.core())),
-            &genesis,
             Some(number),
             crate::state::kept::Entries::Main,
             None,
@@ -1115,7 +1113,6 @@ fn served(store: &Arc<Store>) -> Vec<String> {
             assert_eq!(
                 crate::state::kept::value(
                     &crate::state::kept::Publication::current(store.core()),
-                    &genesis,
                     number,
                     &crate::state::kept::Target { child: None, key },
                     &mut shukuzo_core::memory::Charge::default(),

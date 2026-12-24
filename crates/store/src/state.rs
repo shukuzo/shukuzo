@@ -1228,12 +1228,7 @@ impl FlatStorage {
                 (values, crate::import::charge(self.publication.budget(), bytes)?)
             }
             None => {
-                let held = kept::reconstructed(
-                    &self.publication,
-                    &self.chain.genesis_hash(),
-                    number,
-                    &self.root,
-                )?;
+                let held = kept::reconstructed(&self.publication, number, &self.root)?;
                 *slot.lock() = Some(Reconstructed {
                     bytes: held.1.bytes(),
                     number,
@@ -1511,7 +1506,6 @@ impl FlatStorage {
     ) -> Result<kept::Scan, StoreError> {
         kept::Scan::open(
             &self.publication,
-            &self.chain.genesis_hash(),
             self.layers(branch),
             entries(child, bounds),
             self.publication.budget(),
