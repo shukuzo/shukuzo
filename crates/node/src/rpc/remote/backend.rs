@@ -1379,11 +1379,8 @@ impl backend::Backend<Block> for RemoteBackend {
     fn unpin_block(&self, _hash: H256) {}
 
     fn have_state_at(&self, hash: H256, _number: u32) -> bool {
-        matches!(
-            self.try_state_availability(&hash)
-                .expect("Backend::have_state_at is infallible; boundary state query failed"),
-            StateAvailability::Available(_)
-        )
+        self.is_state_live(&hash)
+            || matches!(self.try_state_availability(&hash), Ok(StateAvailability::Available(_)))
     }
 
     fn state_at(
@@ -1432,7 +1429,13 @@ impl backend::Backend<Block> for RemoteBackend {
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use sc_client_api::backend::Backend as _;
+
     use super::*;
+    use crate::boundary::wire::Request;
+    use crate::rpc::remote::tests;
 
     impl RemoteBackend {
         pub(crate) fn new(client: BoundaryClient, shared_page: Arc<SharedPageReader>) -> Self {
@@ -1455,5 +1458,27 @@ mod tests {
         pub(crate) fn has_state_cache(&self) -> bool {
             self.cache.get().is_some()
         }
+    }
+
+    #[test]
+    fn have_state_at_uses_live_provenance_and_returns_false_on_boundary_error() {
+        let best = H256::repeat_byte(1);
+        let other = H256::repeat_byte(2);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let transport = tests::scripted(move |request, _| match request {
+            Request::HaveState(_) => {
+                let _ = counted.fetch_add(1, Ordering::Relaxed);
+                Err(BoundaryError::Frame(FrameError::Closed))
+            }
+            unexpected => panic!("unexpected request: {unexpected:?}"),
+        });
+        let reader = tests::make_reader(&Snapshot::initial(&best.0, 1));
+        let backend = RemoteBackend::new(BoundaryClient::new(transport), reader);
+
+        assert!(backend.have_state_at(best, 1));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!backend.have_state_at(other, 2));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
