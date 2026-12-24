@@ -86,7 +86,7 @@ pub(crate) fn bound(
 }
 
 /// The first height of a live filter or subscription where the selector fixes it without a read;
-/// a symbolic tag stays at the height `created` it was opened at.
+/// a symbolic tag stands for the height `created`.
 pub(crate) fn pinned(selector: Option<&BlockNumberOrHash>, created: u32) -> Option<u32> {
     match selector {
         None | Some(BlockNumberOrHash::Earliest) => Some(0),

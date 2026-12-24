@@ -890,6 +890,10 @@ async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_sub
         }
     }
 
+    let latest = json!({"fromBlock": "latest"});
+    let mut late =
+        node.module.subscribe("eth_subscribe", [json!("logs"), latest], 32).await.unwrap();
+
     let side =
         tests::read::import_storage_at(&node, &common, code(22, Some(receipts(22))), Vec::new());
     let _ = tests::read::import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
@@ -902,6 +906,9 @@ async fn reorg_emits_removed_true_logs_and_canonical_replacement_to_multiple_sub
             assert_eq!(log["blockHash"], fork_a_hash);
             assert_eq!(log["removed"], true);
         }
+    }
+    // The branch replaces the head the last subscription opened at, whose logs it was never sent.
+    for sub in subs.iter_mut().chain([&mut late]) {
         for expected_hash in [&b1_hash, &b2_hash] {
             for _ in 0..4 {
                 let log = next_json("enacted branch B log", sub).await;

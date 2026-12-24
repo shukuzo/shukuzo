@@ -409,7 +409,7 @@ struct Subscriptions {
 }
 
 enum Feed {
-    Blocks { created: u32, previous: Head, updates: broadcast::Receiver<(u32, H256)> },
+    Blocks { previous: Head, updates: broadcast::Receiver<(u32, H256)> },
     Pending(broadcast::Receiver<ReadyEvent>),
     Sync(watch::Receiver<bool>),
 }
@@ -606,7 +606,7 @@ impl Subscriptions {
                     }),
                     Kind::NewHeads | Kind::NewPendingTransactions | Kind::Syncing => None,
                 };
-                Ok((Feed::Blocks { created: previous.number, previous, updates }, filter))
+                Ok((Feed::Blocks { previous, updates }, filter))
             }
             Kind::Syncing => Ok((Feed::Sync(self.system.subscribe_syncing()), None)),
         }
@@ -645,22 +645,13 @@ impl Subscriptions {
                     self.send_sync(ext, sink, SyncStatus::from(major)).await?;
                 }
             }
-            Feed::Blocks { created, mut previous, mut updates } => {
+            Feed::Blocks { mut previous, mut updates } => {
                 let mut delivered = None;
                 // Bound: One head per pass until a gap, closure or cancellation.
                 loop {
                     let (number, hash) = updates.recv().await.map_err(|error| gap(&error))?;
                     let next = Head { number, hash };
-                    delivered = self
-                        .blocks(
-                            &previous,
-                            &next,
-                            delivered,
-                            filter.map(|filter| (filter, created)),
-                            ext,
-                            sink,
-                        )
-                        .await?;
+                    delivered = self.blocks(&previous, &next, delivered, filter, ext, sink).await?;
                     previous = next;
                 }
             }
@@ -672,16 +663,16 @@ impl Subscriptions {
         previous: &Head,
         next: &Head,
         delivered: Option<u32>,
-        filter: Option<(&Arc<Filter>, u32)>,
+        filter: Option<&Arc<Filter>>,
         ext: &Extensions,
         sink: &SubscriptionSink,
     ) -> Result<Option<u32>, RpcError> {
         let subscription =
             ext.get::<Arc<Subscription>>().expect("acceptance installs the subscription admission");
         let rows = match filter {
-            Some((filter, created)) => {
+            Some(filter) => {
                 subscription.start_update();
-                Some((filter, created, LogCollector::started(self.clock)))
+                Some((filter, LogCollector::started(self.clock)))
             }
             None => None,
         };
@@ -695,7 +686,7 @@ impl Subscriptions {
             )));
         }
         let next_floor = path.delivered(delivered);
-        let Some((log_filter, created, mut rows)) = rows else {
+        let Some((log_filter, mut rows)) = rows else {
             for head in &path.enacted {
                 let raw = self.shared_header(subscription, &head.hash).await?;
                 if !response.fits(raw.get().len()) {
@@ -705,7 +696,7 @@ impl Subscriptions {
             }
             return Ok(next_floor);
         };
-        let (first, last) = self.log_bounds(ext, log_filter, created).await?;
+        let (first, last) = self.log_bounds(ext, log_filter).await?;
         for (presence, heads) in
             [(LogInclusion::Removed, &path.retracted), (LogInclusion::Included, &path.enacted)]
         {
@@ -872,14 +863,15 @@ impl Subscriptions {
             .await
     }
 
+    /// The heights whose logs an update sends. A subscription is sent only the blocks enacted since
+    /// it opened, so a symbolic lower bound leaves none of them out.
     async fn log_bounds(
         &self,
         ext: &Extensions,
         log_filter: &Arc<Filter>,
-        created: u32,
     ) -> Result<(u32, Option<u32>), RpcError> {
         if log_filter.upper_bound().is_none()
-            && let Some(first) = logs::pinned(log_filter.lower_bound(), created)
+            && let Some(first) = logs::pinned(log_filter.lower_bound(), 0)
         {
             return Ok((first, None));
         }
@@ -887,8 +879,7 @@ impl Subscriptions {
         let filter_bounds = Arc::clone(log_filter);
         concurrency::read(ext, move || {
             let info = bounds_calls.client.info();
-            let first =
-                logs::lower_bound(&bounds_calls, &info, filter_bounds.lower_bound(), created)?;
+            let first = logs::lower_bound(&bounds_calls, &info, filter_bounds.lower_bound(), 0)?;
             let last = if let Some(to) = filter_bounds.upper_bound() {
                 let (height, hash) = logs::bound(&bounds_calls, &info, Some(to))?;
                 if hash.is_some() { Some(height) } else { Some(height.min(info.best_number)) }
