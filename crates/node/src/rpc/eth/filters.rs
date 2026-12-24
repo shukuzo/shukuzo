@@ -50,11 +50,6 @@ struct Selected {
     index: Index,
 }
 
-#[derive(Deserialize)]
-struct Predicate {
-    filter: Filter,
-}
-
 fn id(params: &Params<'_>) -> Result<u64, RpcError> {
     let selected = crate::rpc::parameters(params, |seq| {
         Ok(Selected { index: seq.next().map_err(Box::new)? })
@@ -87,10 +82,9 @@ pub(crate) fn module(
     let _ = module.register_method("eth_newFilter", |params, filters, ext| {
         filters.create(ext, params.as_str().unwrap_or(""), |_| {
             let named = crate::rpc::parameters(&params, |seq| {
-                Ok(Predicate { filter: seq.next().map_err(Box::new)? })
+                Ok(logs::FilterParams { filter: seq.next().map_err(Box::new)? })
             })?;
-            let filter = named.filter;
-            filter.validate_selectors()?;
+            let filter = named.filter.into_filter()?;
             Ok((Some(filter), filters.chain()))
         })
     })?;
@@ -198,19 +192,21 @@ async fn changes(
             let best = Head::best(calls);
             let last_head = *previous;
             let floor = if last_head.is_none() { *created } else { 0 };
-            let route = calls
+            let hashes = calls
                 .read(ext, move |calls| {
-                    route::to(&calls, last_head.as_ref(), &best, floor, maximum, clock)
+                    let route =
+                        route::to(&calls, last_head.as_ref(), &best, floor, maximum, clock)?;
+                    let mut hashes = Vec::with_capacity(route.enacted.len());
+                    for head in route.enacted {
+                        push_hash(
+                            &mut hashes,
+                            &block::ethereum_hash(&calls, &head.hash)?,
+                            maximum,
+                        )?;
+                    }
+                    Ok(hashes)
                 })
                 .await?;
-            let mut hashes = Vec::new();
-            for head in route.enacted {
-                push_hash(
-                    &mut hashes,
-                    &block::ethereum_hash(calls, ext, &head.hash).await?,
-                    maximum,
-                )?;
-            }
             let raw = encode(ext, &hashes)?;
             *previous = Some(best);
             Ok(raw)
@@ -348,7 +344,7 @@ async fn log_changes(
                 continue;
             }
             if exact.is_none_or(|expected| expected == Some(head.hash)) {
-                let _ = output.append(calls, ext, filter, &head.hash, presence).await?;
+                output.append(calls, ext, filter, &head.hash, presence).await?;
             }
         }
     }

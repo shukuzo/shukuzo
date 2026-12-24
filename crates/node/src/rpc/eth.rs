@@ -8,7 +8,10 @@ use shukuzo_core::block::Block;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, H256, U256};
 
-use crate::rpc::eth::wire::{BlockNumberOrHash, Bytes, Index, TransactionRequest};
+use crate::rpc::eth::wire::{
+    Bytes, HashIndexParams, HashParams, NumberIndexParams, NumberOrHashParams, NumberParams,
+    TransactionRequest,
+};
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::remote::services::RemoteSystem;
 use crate::rpc::{self, RpcError};
@@ -79,12 +82,19 @@ pub(crate) enum EthError {
     UnknownBlock { id: sp_runtime::generic::BlockId<Block> },
 }
 
+/// A JSON-RPC `-32602` Invalid params error carrying `data`.
+pub(crate) fn invalid_params<D: Serialize>(data: D) -> RpcError {
+    RpcError::Refuse(Box::new(invalid_params_object(data)))
+}
+
+fn invalid_params_object<D: Serialize>(data: D) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32602, "Invalid params", Some(data))
+}
+
 impl From<EthError> for ErrorObjectOwned {
     fn from(failure: EthError) -> Self {
         match failure {
-            EthError::BlockNumberOverflow => {
-                Self::owned(-32602, "Invalid params", Some("block number exceeds u32"))
-            }
+            EthError::BlockNumberOverflow => invalid_params_object("block number exceeds u32"),
             EthError::Call { message, source } => internal(message, &source),
             EthError::DecodeDigest(source) => internal("Decode Ethereum digest failed", &source),
             EthError::HashLookup { hash, canonical } => Self::owned(
@@ -131,42 +141,11 @@ fn internal(message: &str, source: &dyn core::fmt::Display) -> ErrorObjectOwned 
 /// The Ethereum runtime API's identifier, `blake2_64(b"EthereumRuntimeRPCApi")`.
 const API: [u8; 8] = [0x58, 0x22, 0x11, 0xF6, 0x5B, 0xB1, 0x4B, 0x89];
 
+/// Length in bytes of an Ethereum logs bloom.
+pub(crate) const BLOOM_BYTES: usize = 256;
+
 /// Number of hashes in the work package that `eth_getWork` answers.
 const WORK_PACKAGE_LEN: usize = 3;
-
-#[derive(Deserialize)]
-struct UncleCountByHashParams {
-    #[serde(rename = "hash")]
-    #[expect(dead_code, reason = "the uncle query must validate the block hash")]
-    hash: H256,
-}
-
-#[derive(Deserialize)]
-struct UncleCountByNumberParams {
-    #[serde(rename = "number_or_hash", alias = "numberOrHash")]
-    #[expect(dead_code, reason = "the uncle query must validate the selector")]
-    number_or_hash: BlockNumberOrHash,
-}
-
-#[derive(Deserialize)]
-struct UncleByHashParams {
-    #[serde(rename = "hash")]
-    #[expect(dead_code, reason = "the uncle query must validate the block hash")]
-    hash: H256,
-    #[serde(rename = "index")]
-    #[expect(dead_code, reason = "the uncle query must validate the index")]
-    index: Index,
-}
-
-#[derive(Deserialize)]
-struct UncleByNumberParams {
-    #[serde(rename = "number_or_hash", alias = "numberOrHash")]
-    #[expect(dead_code, reason = "the uncle query must validate the selector")]
-    number_or_hash: BlockNumberOrHash,
-    #[serde(rename = "index")]
-    #[expect(dead_code, reason = "the uncle query must validate the index")]
-    index: Index,
-}
 
 #[derive(Deserialize)]
 struct SubmitHashrateParams {
@@ -196,13 +175,6 @@ struct SendTransactionParams {
     #[serde(rename = "request")]
     #[expect(dead_code, reason = "the request must parse before reporting no signer")]
     request: TransactionRequest,
-}
-
-#[derive(Deserialize)]
-struct BadBlocksParams {
-    #[serde(rename = "number")]
-    #[expect(dead_code, reason = "the block selector must parse even for an empty answer")]
-    number: BlockNumberOrHash,
 }
 
 #[derive(Deserialize)]
@@ -249,8 +221,8 @@ fn stateless_module() -> Result<RpcModule<()>, RegisterMethodError> {
         Err::<H256, RpcError>(RpcError::from(EthError::Internal("no signer available")))
     })?;
     let _ = module.register_method("debug_getBadBlocks", |params, _, _| {
-        let _: BadBlocksParams = rpc::parameters(&params, |sequence| {
-            Ok(BadBlocksParams { number: sequence.next().map_err(Box::new)? })
+        let _: NumberParams = rpc::parameters(&params, |sequence| {
+            Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
         })?;
         Ok::<Vec<()>, RpcError>(Vec::new())
     })?;
@@ -266,20 +238,20 @@ fn stateless_module() -> Result<RpcModule<()>, RegisterMethodError> {
 /// The uncle reads of `stateless_module`: a Substrate block has no uncles.
 fn register_uncles(module: &mut RpcModule<()>) -> Result<(), RegisterMethodError> {
     let _ = module.register_method("eth_getUncleCountByBlockHash", |params, _, _| {
-        let _: UncleCountByHashParams = rpc::parameters(&params, |sequence| {
-            Ok(UncleCountByHashParams { hash: sequence.next().map_err(Box::new)? })
+        let _: HashParams = rpc::parameters(&params, |sequence| {
+            Ok(HashParams { hash: sequence.next().map_err(Box::new)? })
         })?;
         Ok::<U256, RpcError>(U256::zero())
     })?;
     let _ = module.register_method("eth_getUncleCountByBlockNumber", |params, _, _| {
-        let _: UncleCountByNumberParams = rpc::parameters(&params, |sequence| {
-            Ok(UncleCountByNumberParams { number_or_hash: sequence.next().map_err(Box::new)? })
+        let _: NumberOrHashParams = rpc::parameters(&params, |sequence| {
+            Ok(NumberOrHashParams { number_or_hash: sequence.next().map_err(Box::new)? })
         })?;
         Ok::<U256, RpcError>(U256::zero())
     })?;
     let _ = module.register_method("eth_getUncleByBlockHashAndIndex", |params, _, _| {
-        let _: UncleByHashParams = rpc::parameters(&params, |sequence| {
-            Ok(UncleByHashParams {
+        let _: HashIndexParams = rpc::parameters(&params, |sequence| {
+            Ok(HashIndexParams {
                 hash: sequence.next().map_err(Box::new)?,
                 index: sequence.next().map_err(Box::new)?,
             })
@@ -287,8 +259,8 @@ fn register_uncles(module: &mut RpcModule<()>) -> Result<(), RegisterMethodError
         Ok::<Option<()>, RpcError>(None)
     })?;
     let _ = module.register_method("eth_getUncleByBlockNumberAndIndex", |params, _, _| {
-        let _: UncleByNumberParams = rpc::parameters(&params, |sequence| {
-            Ok(UncleByNumberParams {
+        let _: NumberIndexParams = rpc::parameters(&params, |sequence| {
+            Ok(NumberIndexParams {
                 number_or_hash: sequence.next().map_err(Box::new)?,
                 index: sequence.next().map_err(Box::new)?,
             })
@@ -305,7 +277,7 @@ struct Native {
 }
 
 #[derive(Clone)]
-pub(crate) enum SyncStatus {
+enum SyncStatus {
     None,
     Info(Box<SyncProgress>),
 }
@@ -321,7 +293,7 @@ impl Serialize for SyncStatus {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SyncProgress {
+struct SyncProgress {
     starting_block: U256,
     current_block: U256,
     highest_block: U256,

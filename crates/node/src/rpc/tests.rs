@@ -2031,7 +2031,7 @@ async fn queued_paged_read(cancelled: bool) {
     let producer: Arc<crate::rpc::answer::Producer> =
         Arc::new(move |params, extensions, writer| {
             let _ = counted.fetch_add(1, Ordering::Relaxed);
-            keys.write(crate::rpc::keys::Method::KeysPaged, params, extensions, writer)
+            keys.write(crate::rpc::keys::Method::KeysPaged, &params, extensions, writer)
         });
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let first = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);

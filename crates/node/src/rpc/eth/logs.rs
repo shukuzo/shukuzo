@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(crate) use filter::{Bloom, Filter};
+pub(crate) use filter::{BlockScope, Bloom, Filter, RawFilter};
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::{Extensions, RpcModule};
 use serde::Deserialize;
@@ -26,8 +26,8 @@ pub(crate) const MAX_LOGS: usize = 10_000;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
-struct Arguments {
-    filter: Filter,
+pub(crate) struct FilterParams {
+    pub filter: RawFilter,
 }
 
 pub(crate) fn module(
@@ -43,9 +43,10 @@ pub(crate) fn module(
             .budget
             .charge(Filter::decode_limit(params.as_str().unwrap_or("")))?;
         let named = crate::rpc::parameters(&params, |sequence| {
-            Ok(Arguments { filter: sequence.next().map_err(Box::new)? })
+            Ok(FilterParams { filter: sequence.next().map_err(Box::new)? })
         })?;
-        query(calls, &ext, &named.filter, *now)
+        let filter = named.filter.into_filter()?;
+        query(calls, &ext, &filter, *now)
     })?;
     Ok(module.remove_context())
 }
@@ -124,13 +125,15 @@ struct Range {
 }
 
 fn range(calls: &RuntimeCalls, filter: &Filter) -> Result<Option<Range>, RpcError> {
-    filter.validate_selectors()?;
-    if let Some(hash) = filter.block_hash() {
-        return Ok(block::occurrence(calls, Target::Block, hash, Scope::Retained)?
-            .map(|(tip, _)| Range { tip, blocks: 1, first: None }));
-    }
+    let from_selector = match filter.scope() {
+        BlockScope::BlockHash(hash) => {
+            return Ok(block::occurrence(calls, Target::Block, hash, Scope::Retained)?
+                .map(|(tip, _)| Range { tip, blocks: 1, first: None }));
+        }
+        BlockScope::Range { from, to: _ } => from.as_ref(),
+    };
     let tip = calls.client.info();
-    let (from, first) = bound(calls, &tip, filter.lower_bound())?;
+    let (from, first) = bound(calls, &tip, from_selector)?;
     let (to, last) = upper(calls, &tip, filter)?;
     if from > to {
         return Ok(None);
@@ -169,7 +172,7 @@ pub(crate) fn query(
         let block_start = output.rows.len();
         // The parent chain is stable even across a reorg. Reverse each block's rows here,
         // then the whole result, to return ascending blocks with their original log order.
-        native = output.block(calls, response, None, filter, &native, LogInclusion::Included)?;
+        native = output.block(calls, response, filter, &native, LogInclusion::Included)?;
         output.rows.get_mut(block_start..).expect("a block only appends rows").reverse();
     }
     timed(output.start, clock())?;
@@ -182,6 +185,26 @@ pub(crate) fn limit(extensions: &Extensions) -> ResponseLimit {
     match extensions.get::<Response>() {
         Some(response) => response.limit(),
         None => *extensions.get::<ResponseLimit>().expect("dispatch installs the response limit"),
+    }
+}
+
+/// Elapsed-time guard shared by log queries, filter polls, and log subscriptions.
+pub(crate) struct Deadline {
+    start: Instant,
+    clock: fn() -> Instant,
+}
+
+impl Deadline {
+    pub(crate) fn started(clock: fn() -> Instant) -> Self {
+        Self { start: clock(), clock }
+    }
+
+    pub(crate) fn check(&self, extensions: &Extensions) -> Result<(), RpcError> {
+        let wait = extensions
+            .get::<Arc<Subscription>>()
+            .map(|subscription| subscription.wait_time())
+            .unwrap_or(Duration::ZERO);
+        timed(self.start + wait, (self.clock)())
     }
 }
 
@@ -198,12 +221,7 @@ impl Output {
         Self { rows: Vec::new(), bytes: 2, start: clock(), clock }
     }
 
-    pub(crate) fn check(&self, extensions: &Extensions) -> Result<(), RpcError> {
-        timed(self.start + wait_time(extensions.get::<Arc<Subscription>>()), (self.clock)())
-    }
-
-    /// Appends the logs of block `native` that `filter` matches and answers its parent,
-    /// admitted as a subscription's read.
+    /// Appends the logs of block `native` that `filter` matches, admitted as a blocking read.
     pub(crate) async fn append(
         &mut self,
         calls: &RuntimeCalls,
@@ -211,31 +229,20 @@ impl Output {
         filter: &Arc<Filter>,
         native: &H256,
         presence: LogInclusion,
-    ) -> Result<H256, RpcError> {
+    ) -> Result<(), RpcError> {
         let calls = calls.clone();
         let filter = Arc::clone(filter);
         let target = *native;
         let response = limit(extensions);
-        let subscription = extensions.get::<Arc<Subscription>>().cloned();
         let placeholder = Self::started(self.clock);
         let mut output = core::mem::replace(self, placeholder);
-        let (updated, parent) = crate::rpc::concurrency::read(extensions, move || {
-            let parent = output.block(
-                &calls,
-                response,
-                subscription.as_ref(),
-                &filter,
-                &target,
-                presence,
-            )?;
-            Ok((output, parent))
+        let updated = crate::rpc::concurrency::read(extensions, move || {
+            let _ = output.block(&calls, response, &filter, &target, presence)?;
+            Ok(output)
         })
         .await?;
         *self = updated;
-        if let Some(admission) = extensions.get::<Arc<Subscription>>() {
-            timed(self.start + admission.wait_time(), (self.clock)())?;
-        }
-        Ok(parent)
+        Ok(())
     }
 
     pub(crate) fn into_rows(self) -> Vec<Box<RawValue>> {
@@ -247,17 +254,14 @@ impl Output {
         &mut self,
         calls: &RuntimeCalls,
         response: ResponseLimit,
-        subscription: Option<&Arc<Subscription>>,
         filter: &Filter,
         native: &H256,
         presence: LogInclusion,
     ) -> Result<H256, RpcError> {
         let maximum = response.maximum();
         let Self { rows, bytes, start, clock } = self;
-        let mut adjusted = None;
-        let header = calls.client.header(*native).map_err(read)?.ok_or(EthError::MissingHeader)?;
+        let header = block::read_header(calls, native, "Fetch log range header failed")?;
         receipt::logs(calls, native, &header, filter.bloom(), |log| {
-            let start = adjusted.get_or_insert_with(|| *start + wait_time(subscription));
             timed(*start, clock())?;
             if !filter.matches(&log.source.address, &log.source.topics) {
                 return Ok(());
@@ -290,8 +294,4 @@ impl Output {
         })?;
         Ok(header.parent_hash)
     }
-}
-
-fn wait_time(subscription: Option<&Arc<Subscription>>) -> Duration {
-    subscription.map(|subscription| subscription.wait_time()).unwrap_or(Duration::ZERO)
 }

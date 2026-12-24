@@ -3,7 +3,6 @@ use ethereum::TransactionV3;
 use jsonrpsee::Extensions;
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
 use shukuzo_core::block::Header;
-use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 
 use crate::rpc::eth::EthError;
@@ -68,12 +67,7 @@ pub(crate) async fn at(
 ) -> Result<Prices, RpcError> {
     let target = *native;
     let header = calls
-        .read(ext, move |calls| {
-            let Some(header) = calls.client.header(target).map_err(error)? else {
-                return Err(RpcError::from(EthError::MissingHeader));
-            };
-            Ok(header)
-        })
+        .read(ext, move |calls| crate::rpc::eth::block::runtime_header(&calls, &target))
         .await?;
     producing(calls, ext, &header).await
 }
@@ -121,7 +115,7 @@ pub(crate) async fn quote(
     .map_err(unavailable)
 }
 
-pub(crate) fn unavailable(error: RpcError) -> RpcError {
+fn unavailable(error: RpcError) -> RpcError {
     if matches!(error, RpcError::Eth(_) | RpcError::Refuse(_)) {
         RpcError::from(EthError::FeeSource(Box::new(error)))
     } else {

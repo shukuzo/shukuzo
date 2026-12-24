@@ -4,8 +4,7 @@ use serde::Deserialize;
 use sp_core::H256;
 
 use crate::rpc::eth::block::{self, format};
-use crate::rpc::eth::read::HashParams;
-use crate::rpc::eth::wire::BlockNumberOrHash;
+use crate::rpc::eth::wire::{BlockNumberOrHash, HashParams, NumberOrHashParams};
 use crate::rpc::eth::{EthError, receipt};
 use crate::rpc::{RpcError, RuntimeCalls};
 
@@ -20,12 +19,6 @@ struct ByNumber {
     #[serde(alias = "numberOrHash")]
     number_or_hash: BlockNumberOrHash,
     full: format::Transactions,
-}
-
-#[derive(Deserialize)]
-struct Receipts {
-    #[serde(alias = "numberOrHash")]
-    number_or_hash: BlockNumberOrHash,
 }
 
 pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
@@ -43,7 +36,7 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
     })?;
     let _ = module.register_async_method("eth_getBlockReceipts", async |params, calls, ext| {
         let request = crate::rpc::parameters(&params, |sequence| {
-            Ok(Receipts { number_or_hash: sequence.next().map_err(Box::new)? })
+            Ok(NumberOrHashParams { number_or_hash: sequence.next().map_err(Box::new)? })
         })?;
         if matches!(request.number_or_hash, BlockNumberOrHash::Pending) {
             return Ok(None);

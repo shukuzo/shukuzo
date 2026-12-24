@@ -197,7 +197,7 @@ impl Simulation {
             action(&mut state)
         })
         .await
-        .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))))?
+        .map_err(RpcError::Task)?
     }
 
     async fn resolve_block_hash(
@@ -223,14 +223,11 @@ fn prepare_pending(
     timestamp: u64,
     shield: stp_shield::ShieldKeystorePtr,
 ) -> Result<(), RpcError> {
-    let parent_header = calls
-        .client
-        .header(state.block())
-        .map_err(|source| crate::rpc::eth::EthError::Read {
-            message: "Fetch pending parent header failed",
-            source: Box::new(source),
-        })?
-        .ok_or(crate::rpc::eth::EthError::MissingHeader)?;
+    let parent_header = crate::rpc::eth::block::read_header(
+        calls,
+        &state.block(),
+        "Fetch pending parent header failed",
+    )?;
     let timing = pending::timing(state, &parent_header, timestamp)?;
     let publish = match (timing.reusable_slot(), prefix) {
         (Some(slot), Some(prefix)) => match &*prefix {

@@ -1,8 +1,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use jsonrpsee::types::ErrorObjectOwned;
-use serde::de::{DeserializeOwned, DeserializeSeed, Error as _, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use sp_core::{H160, H256};
@@ -25,44 +24,52 @@ const MAX_DECODE_BYTES: usize = 2
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawFilter {
+pub(crate) struct RawFilter {
     from_block: Option<BlockNumberOrHash>,
     to_block: Option<BlockNumberOrHash>,
     block_hash: Option<H256>,
-    address: Option<List<H160>>,
+    address: Option<Addresses>,
     topics: Option<Topics>,
 }
 
-/// A filter's range and positional predicate. Omitted and null fields both mean unrestricted.
+impl RawFilter {
+    pub(crate) fn into_filter(self) -> Result<Filter, RpcError> {
+        let scope = match (self.block_hash, self.from_block, self.to_block) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                return Err(crate::rpc::eth::invalid_params(
+                    "blockHash cannot be combined with fromBlock or toBlock",
+                ));
+            }
+            (Some(hash), None, None) => BlockScope::BlockHash(hash),
+            (None, from, to) => BlockScope::Range { from, to },
+        };
+        let address = self.address.map(|Addresses(list)| list);
+        // An empty alternative yields no flattened predicates in Frontier's direct matcher.
+        let topics = self.topics.filter(|positions| {
+            !positions.entries().iter().flatten().any(|choices| choices.entries().is_empty())
+        });
+        let bloom = compute_bloom(address.as_ref(), topics.as_ref());
+        Ok(Filter { scope, address, topics, bloom })
+    }
+}
+
+/// A validated filter's block selector: either one block hash or an optional height range.
+pub(crate) enum BlockScope {
+    BlockHash(H256),
+    Range { from: Option<BlockNumberOrHash>, to: Option<BlockNumberOrHash> },
+}
+
+/// A validated filter's range and positional predicate. Omitted and null fields mean unrestricted.
 pub(crate) struct Filter {
-    from_block: Option<BlockNumberOrHash>,
-    to_block: Option<BlockNumberOrHash>,
-    block_hash: Option<H256>,
+    scope: BlockScope,
     address: Option<List<H160>>,
     topics: Option<Topics>,
     bloom: Bloom,
 }
 
-impl<'de> Deserialize<'de> for Filter {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RawFilter::deserialize(deserializer)?;
-        let bloom = compute_bloom(raw.address.as_ref(), raw.topics.as_ref());
-        Ok(Self {
-            from_block: raw.from_block,
-            to_block: raw.to_block,
-            block_hash: raw.block_hash,
-            address: raw.address,
-            topics: raw.topics,
-            bloom,
-        })
-    }
-}
-
 impl Filter {
     pub(crate) const ALL: Self = Self {
-        from_block: None,
-        to_block: None,
-        block_hash: None,
+        scope: BlockScope::Range { from: None, to: None },
         address: None,
         topics: None,
         bloom: Bloom::EMPTY,
@@ -80,27 +87,29 @@ impl Filter {
         slots.saturating_mul(size_of::<Option<List<Option<H256>>>>()).min(MAX_DECODE_BYTES)
     }
 
+    pub(crate) fn scope(&self) -> &BlockScope {
+        &self.scope
+    }
+
     pub(crate) fn lower_bound(&self) -> Option<&BlockNumberOrHash> {
-        self.from_block.as_ref()
+        match &self.scope {
+            BlockScope::Range { from, to: _ } => from.as_ref(),
+            BlockScope::BlockHash(_) => None,
+        }
     }
 
     pub(crate) fn upper_bound(&self) -> Option<&BlockNumberOrHash> {
-        self.to_block.as_ref()
+        match &self.scope {
+            BlockScope::Range { from: _, to } => to.as_ref(),
+            BlockScope::BlockHash(_) => None,
+        }
     }
 
     pub(crate) fn block_hash(&self) -> Option<&H256> {
-        self.block_hash.as_ref()
-    }
-
-    pub(crate) fn validate_selectors(&self) -> Result<(), RpcError> {
-        if self.block_hash.is_some() && (self.from_block.is_some() || self.to_block.is_some()) {
-            return Err(RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
-                -32602,
-                "Invalid params",
-                Some("blockHash cannot be combined with fromBlock or toBlock"),
-            ))));
+        match &self.scope {
+            BlockScope::BlockHash(hash) => Some(hash),
+            BlockScope::Range { from: _, to: _ } => None,
         }
-        Ok(())
     }
 
     /// Capacity retained beyond the filter itself, including nested topic alternatives and bloom.
@@ -115,10 +124,6 @@ impl Filter {
             return false;
         }
         let Some(positions) = &self.topics else { return true };
-        // An empty alternative yields no flattened predicates in Frontier's direct matcher.
-        if positions.entries().iter().flatten().any(|choices| choices.entries().is_empty()) {
-            return true;
-        }
         positions.entries().iter().enumerate().all(|(index, position)| {
             position.as_ref().is_none_or(|choices| {
                 choices
@@ -139,11 +144,10 @@ fn compute_bloom(address: Option<&List<H160>>, topics: Option<&Topics>) -> Bloom
     let addresses = address
         .map(|addresses| addresses.entries().iter().map(|entry| bits(entry.as_bytes())).collect());
     let Some(positions) = topics else { return Bloom { addresses, topics: Vec::new() } };
-    let positions = positions.entries().iter().flatten();
-    if positions.clone().any(|choices| choices.entries().is_empty()) {
-        return Bloom { addresses, topics: Vec::new() };
-    }
     let topic_bits = positions
+        .entries()
+        .iter()
+        .flatten()
         .filter_map(|choices| {
             choices
                 .entries()
@@ -154,9 +158,6 @@ fn compute_bloom(address: Option<&List<H160>>, topics: Option<&Topics>) -> Bloom
         .collect();
     Bloom { addresses, topics: topic_bits }
 }
-
-/// Length in bytes of an Ethereum logs bloom.
-const BLOOM_BYTES: usize = 256;
 
 /// Bits that Ethereum's M3:2048 bloom sets for one input: the low 11 bits of each of the first
 /// three big-endian byte pairs of its Keccak-256 hash.
@@ -169,10 +170,10 @@ fn bits(input: &[u8]) -> [u16; INPUT_BITS] {
 
 /// Whether `bloom` has every one of `bits` set, each counted from the last byte of the
 /// big-endian bloom; `wrapping_shr` takes the bit within its byte modulo eight.
-fn all_set(bloom: &[u8; BLOOM_BYTES], bits: [u16; INPUT_BITS]) -> bool {
+fn all_set(bloom: &[u8; crate::rpc::eth::BLOOM_BYTES], bits: [u16; INPUT_BITS]) -> bool {
     bits.iter().all(|&bit| {
         bloom
-            .get(BLOOM_BYTES - 1 - usize::from(bit / 8))
+            .get(crate::rpc::eth::BLOOM_BYTES - 1 - usize::from(bit / 8))
             .is_some_and(|byte| byte.wrapping_shr(u32::from(bit)) & 1 == 1)
     })
 }
@@ -187,7 +188,7 @@ impl Bloom {
     const EMPTY: Self = Self { addresses: None, topics: Vec::new() };
 
     /// Whether a block whose logs accrue to `bloom` may hold a log that the filter matches.
-    pub(crate) fn admits(&self, bloom: &[u8; BLOOM_BYTES]) -> bool {
+    pub(crate) fn admits(&self, bloom: &[u8; crate::rpc::eth::BLOOM_BYTES]) -> bool {
         self.addresses
             .as_ref()
             .is_none_or(|addresses| addresses.iter().any(|&bits| all_set(bloom, bits)))
@@ -296,7 +297,7 @@ impl<'de> DeserializeSeed<'de> for TopicPosition<'_> {
         if raw.starts_with('[') {
             let mut reader = serde_json::Deserializer::from_str(raw);
             let list = reader
-                .deserialize_seq(BoundedTopicChoices { remaining: self.remaining })
+                .deserialize_seq(BoundedSeq { remaining: self.remaining, marker: PhantomData })
                 .map_err(D::Error::custom)?;
             return Ok(Some(list));
         }
@@ -307,34 +308,6 @@ impl<'de> DeserializeSeed<'de> for TopicPosition<'_> {
         serde_json::from_str::<Option<H256>>(raw)
             .map(|item| Some(List::One(item)))
             .map_err(D::Error::custom)
-    }
-}
-
-struct BoundedTopicChoices<'budget> {
-    remaining: &'budget mut usize,
-}
-
-impl<'de> Visitor<'de> for BoundedTopicChoices<'_> {
-    type Value = List<Option<H256>>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a topic alternatives array within the 1024-entry filter bound")
-    }
-
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
-        let mut entries = Vec::new();
-        // Bound: reads at most `*self.remaining` entries across all topic positions.
-        while *self.remaining > 0 {
-            let Some(entry) = seq.next_element::<Option<H256>>()? else {
-                return Ok(List::Many(entries));
-            };
-            *self.remaining -= 1;
-            entries.push(entry);
-        }
-        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-            return Err(S::Error::custom("Invalid variadic value type: too big array"));
-        }
-        Ok(List::Many(entries))
     }
 }
 
@@ -361,31 +334,41 @@ impl<T> List<T> {
     }
 }
 
-impl<'de, T: DeserializeOwned> Deserialize<'de> for List<T> {
+struct Addresses(List<H160>);
+
+impl<'de> Deserialize<'de> for Addresses {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = <&RawValue>::deserialize(deserializer)?.get();
         if raw.starts_with('[') {
+            let mut remaining = MAX_ENTRIES;
             let mut reader = serde_json::Deserializer::from_str(raw);
-            return reader.deserialize_seq(Entries(PhantomData)).map_err(D::Error::custom);
+            return reader
+                .deserialize_seq(BoundedSeq { remaining: &mut remaining, marker: PhantomData })
+                .map(Self)
+                .map_err(D::Error::custom);
         }
-        serde_json::from_str(raw).map(|item| Self::One(item)).map_err(D::Error::custom)
+        serde_json::from_str(raw).map(|item| Self(List::One(item))).map_err(D::Error::custom)
     }
 }
 
-struct Entries<T>(PhantomData<T>);
+struct BoundedSeq<'budget, T> {
+    remaining: &'budget mut usize,
+    marker: PhantomData<T>,
+}
 
-impl<'de, T: Deserialize<'de>> Visitor<'de> for Entries<T> {
+impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeq<'_, T> {
     type Value = List<T>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a filter array of at most 1024 entries")
+        formatter.write_str("a filter array within the 1024-entry bound")
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
         let mut entries = Vec::new();
-        // Bound: Read one entry per pass until the array ends or MAX_ENTRIES is reached.
-        while entries.len() < MAX_ENTRIES {
+        // Bound: reads at most `*self.remaining` entries.
+        while *self.remaining > 0 {
             let Some(entry) = seq.next_element()? else { return Ok(List::Many(entries)) };
+            *self.remaining -= 1;
             entries.push(entry);
         }
         if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
@@ -403,18 +386,18 @@ mod tests {
     fn filter_rejects_over_four_topic_positions_and_over_1024_total_entries() {
         let zero = format!("\"{:#x}\"", H256::zero());
         let five_positions = format!(r#"{{"topics":[{zero},{zero},{zero},{zero},{zero}]}}"#);
-        assert!(serde_json::from_str::<Filter>(&five_positions).is_err());
+        assert!(serde_json::from_str::<RawFilter>(&five_positions).is_err());
 
         // 4 positions x 300 entries = 1200 > MAX_ENTRIES (1024).
         let row = vec![zero.as_str(); 300].join(",");
         let matrix = format!(r#"{{"topics":[[{row}],[{row}],[{row}],[{row}]]}}"#);
-        assert!(serde_json::from_str::<Filter>(&matrix).is_err());
+        assert!(serde_json::from_str::<RawFilter>(&matrix).is_err());
 
         // 4 positions x 256 entries = 1024 fits and precomputes bloom once on deserialize.
         let valid_row = vec![zero.as_str(); 256].join(",");
         let valid =
             format!(r#"{{"topics":[[{valid_row}],[{valid_row}],[{valid_row}],[{valid_row}]]}}"#);
-        let filter: Filter = serde_json::from_str(&valid).unwrap();
-        assert!(filter.bloom().admits(&[0xFF; BLOOM_BYTES]));
+        let filter = serde_json::from_str::<RawFilter>(&valid).unwrap().into_filter().unwrap();
+        assert!(filter.bloom().admits(&[0xFF; crate::rpc::eth::BLOOM_BYTES]));
     }
 }

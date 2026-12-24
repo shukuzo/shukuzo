@@ -183,6 +183,35 @@ impl Visitor<'_> for IndexVisitor {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct HashParams {
+    pub hash: H256,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NumberParams {
+    pub number: BlockNumberOrHash,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NumberOrHashParams {
+    #[serde(alias = "numberOrHash")]
+    pub number_or_hash: BlockNumberOrHash,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HashIndexParams {
+    pub hash: H256,
+    pub index: Index,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NumberIndexParams {
+    #[serde(alias = "numberOrHash")]
+    pub number_or_hash: BlockNumberOrHash,
+    pub index: Index,
+}
+
 mod request;
 
 pub(crate) use request::TransactionRequest;

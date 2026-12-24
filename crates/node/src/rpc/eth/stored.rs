@@ -14,6 +14,8 @@ use crate::rpc::eth::transaction::Status;
 use crate::rpc::{RpcError, RuntimeCalls};
 
 const BLOCK_FAILED: &str = "Fetch Ethereum block failed";
+/// The message of a request's first read, which a refused state carries.
+const VERSION_FAILED: &str = "Fetch runtime version failed";
 
 /// The committed Ethereum block, or none where the block's runtime has the Ethereum API but no
 /// block was stored.
@@ -73,11 +75,7 @@ fn stored<T: DecodeAll>(
 }
 
 /// The stored value, as `state_getStorage` reads it at the block.
-pub(crate) fn value(
-    calls: &RuntimeCalls,
-    native: &H256,
-    key: &[u8],
-) -> Result<Option<Vec<u8>>, RpcError> {
+fn value(calls: &RuntimeCalls, native: &H256, key: &[u8]) -> Result<Option<Vec<u8>>, RpcError> {
     calls
         .client
         .backend()
@@ -85,7 +83,7 @@ pub(crate) fn value(
         .call(StateGetRequest { block: *native, child: None, key: Vec::from(key) })
         .map_err(|source| {
             RpcError::from(EthError::Call {
-                message: crate::rpc::eth::block::VERSION_FAILED,
+                message: VERSION_FAILED,
                 source: Arc::new(source.into_blockchain_error()),
             })
         })
@@ -99,8 +97,7 @@ fn absent(calls: &RuntimeCalls, native: &H256) -> Result<(), RpcError> {
 
 /// The Ethereum API version of the runtime that answers calls on `at`.
 pub(crate) fn api(calls: &RuntimeCalls, at: &H256) -> Result<u32, RpcError> {
-    let version =
-        api_version(calls, at, crate::rpc::eth::API, crate::rpc::eth::block::VERSION_FAILED)?;
+    let version = api_version(calls, at, crate::rpc::eth::API, VERSION_FAILED)?;
     Ok(version.ok_or(EthError::Internal("Ethereum runtime API is unavailable"))?)
 }
 

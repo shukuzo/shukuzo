@@ -70,7 +70,7 @@ impl Connection {
         loop {
             self.ready().await;
             let call = self.slot().await;
-            if let Some(work) = self.take_pool().await {
+            if let Some(work) = self.take_unpaused(&self.pool).await {
                 return Arc::new((Some(call), work));
             }
         }
@@ -87,23 +87,8 @@ impl Connection {
         }
         let call = self.slot().await;
         let runtime = self.take_unpaused(runtime).await?;
-        let work = self.take_pool().await?;
+        let work = self.take_unpaused(&self.pool).await?;
         Some((runtime, Arc::new((Some(call), work))))
-    }
-
-    /// Like `acquire_runtime_unpaused`, retrying after each full-output pause until all permits
-    /// are acquired.
-    pub(crate) async fn acquire_runtime(
-        &self,
-        runtime: &Arc<Semaphore>,
-    ) -> (OwnedSemaphorePermit, Permits) {
-        // Bound: retry after each full-output pause until slot, runtime, and pool permits are acquired.
-        loop {
-            if let Some(permits) = self.acquire_runtime_unpaused(runtime).await {
-                return permits;
-            }
-            self.ready().await;
-        }
     }
 
     /// The permits a call of `callback` holds while it runs. Pool-exempt methods, `Sync`
@@ -122,12 +107,6 @@ impl Connection {
             return None;
         }
         Some(self.acquire().await)
-    }
-
-    /// Acquires pool weight unless output is (or becomes) full, dropping out of the FIFO queue
-    /// immediately on full output; a gone sender is treated as never full.
-    pub(crate) async fn take_pool(&self) -> Option<OwnedSemaphorePermit> {
-        self.take_unpaused(&self.pool).await
     }
 
     /// Acquires one permit from `semaphore` unless output is (or becomes) full, dropping out of
@@ -160,6 +139,18 @@ impl Connection {
     pub(crate) fn subscription(self) -> Subscription {
         let pool = Arc::clone(&self.pool);
         Subscription::new(Some(self), pool)
+    }
+
+    /// Like `acquire_runtime_unpaused`, retrying after each full-output pause until all permits
+    /// are acquired.
+    async fn acquire_runtime(&self, runtime: &Arc<Semaphore>) -> (OwnedSemaphorePermit, Permits) {
+        // Bound: retry after each full-output pause until slot, runtime, and pool permits are acquired.
+        loop {
+            if let Some(permits) = self.acquire_runtime_unpaused(runtime).await {
+                return permits;
+            }
+            self.ready().await;
+        }
     }
 
     /// The live output-full watch; a dropped sender means the connection is gone and never full.

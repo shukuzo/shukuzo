@@ -16,9 +16,6 @@ use crate::rpc::{RpcError, RuntimeCalls};
 pub(crate) mod format;
 pub(crate) mod methods;
 
-/// The message of a request's first read, which a refused state carries.
-pub(crate) const VERSION_FAILED: &str = "Fetch runtime version failed";
-
 pub(crate) fn count_at(calls: &RuntimeCalls, at: &H256) -> Result<Option<U256>, RpcError> {
     let header = native_header(calls, at)?;
     Ok(match source(&header)? {
@@ -66,6 +63,26 @@ pub(crate) fn raw_receipts(
     }
     let receipts = stored::receipts(calls, &hash(calls, selector)?)?;
     Ok(receipts.iter().map(|receipt| Bytes(Vec::from(receipt.encode()))).collect())
+}
+
+pub(crate) fn read_header(
+    calls: &RuntimeCalls,
+    at: &H256,
+    message: &'static str,
+) -> Result<Header, RpcError> {
+    Ok(calls
+        .client
+        .header(*at)
+        .map_err(|source| EthError::Read { message, source: Box::new(source) })?
+        .ok_or(EthError::MissingHeader)?)
+}
+
+pub(crate) fn runtime_header(calls: &RuntimeCalls, at: &H256) -> Result<Header, RpcError> {
+    Ok(calls
+        .client
+        .header(*at)
+        .map_err(crate::rpc::eth::runtime::error)?
+        .ok_or(EthError::MissingHeader)?)
 }
 
 fn native_header(calls: &RuntimeCalls, at: &H256) -> Result<Header, RpcError> {
@@ -169,30 +186,15 @@ pub(crate) fn known<T>(found: Result<Option<T>, RpcError>) -> Result<Option<T>, 
 }
 
 /// The committed Ethereum hash at a native header, including when the digest holds only hashes.
-pub(crate) async fn ethereum_hash(
-    calls: &RuntimeCalls,
-    extensions: &Extensions,
-    native: &H256,
-) -> Result<H256, RpcError> {
-    let target = *native;
-    calls
-        .read(extensions, move |calls| {
-            let Some(header) = calls.client.header(target).map_err(|source| EthError::Read {
-                message: "Fetch native header failed",
-                source: Box::new(source),
-            })?
-            else {
-                return Err(RpcError::from(EthError::MissingHeader));
-            };
-            match source(&header)? {
-                Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => Ok(block),
-                Some(Log::Block(block)) => Ok(block.header.hash()),
-                Some(Log::PreBlock(_)) | None => Ok(stored::header(&calls, &target)?
-                    .ok_or(EthError::Internal("Ethereum block is unavailable"))?
-                    .hash()),
-            }
-        })
-        .await
+pub(crate) fn ethereum_hash(calls: &RuntimeCalls, native: &H256) -> Result<H256, RpcError> {
+    let header = read_header(calls, native, "Fetch native header failed")?;
+    match source(&header)? {
+        Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => Ok(block),
+        Some(Log::Block(block)) => Ok(block.header.hash()),
+        Some(Log::PreBlock(_)) | None => Ok(stored::header(calls, native)?
+            .ok_or(EthError::Internal("Ethereum block is unavailable"))?
+            .hash()),
+    }
 }
 
 /// The Ethereum header for a newHead notification. As in a block response, times are in seconds.

@@ -22,7 +22,7 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use crate::rpc::answer::Response;
 use crate::rpc::concurrency::{self, Connection, Subscription};
 use crate::rpc::eth::filters::route::{self, Head, Route};
-use crate::rpc::eth::logs::{self, Filter};
+use crate::rpc::eth::logs::{self, Filter, RawFilter};
 use crate::rpc::eth::receipt::{self, BlockMeta, LogInclusion};
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, block, submit};
@@ -65,7 +65,7 @@ enum Kind {
 #[derive(Deserialize)]
 struct Subscribe {
     kind: Kind,
-    params: Option<Filter>,
+    params: Option<RawFilter>,
 }
 
 #[derive(Clone)]
@@ -298,14 +298,9 @@ fn spawn_blocking_load<
     work: F,
 ) {
     drop(tokio::spawn(async move {
-        let outcome = crate::blocking::run(work)
-            .await
-            .map_err(|cause| RpcError::Call(crate::rpc::memo::Failure::Join(Arc::new(cause))));
+        let outcome =
+            crate::blocking::run(work).await.map_err(RpcError::Task).and_then(|result| result);
         drop(permit);
-        let outcome = match outcome {
-            Ok(result) => result,
-            Err(error) => Err(error),
-        };
         guard.complete(outcome);
     }));
 }
@@ -443,12 +438,12 @@ struct Progress {
 struct LogCollector {
     rows: Vec<Arc<RawValue>>,
     bytes: usize,
-    deadline: logs::Output,
+    deadline: logs::Deadline,
 }
 
 impl LogCollector {
     fn started(clock: fn() -> Instant) -> Self {
-        Self { rows: Vec::new(), bytes: 2, deadline: logs::Output::started(clock) }
+        Self { rows: Vec::new(), bytes: 2, deadline: logs::Deadline::started(clock) }
     }
 
     fn check(&self, ext: &Extensions) -> Result<(), RpcError> {
@@ -600,18 +595,16 @@ pub(crate) async fn close_with_error(
 
 impl Subscriptions {
     fn open(&self, request: Subscribe) -> Result<(Feed, Option<Filter>), RpcError> {
-        if matches!(request.kind, Kind::Logs)
-            && let Some(filter) = &request.params
-        {
-            filter.validate_selectors()?;
-        }
         match request.kind {
             Kind::NewPendingTransactions => Ok((Feed::Pending(self.pool.subscribe_ready()), None)),
             Kind::NewHeads | Kind::Logs => {
                 let ((number, hash), updates) = self.calls.client.subscribe_best_heads();
                 let previous = Head { number, hash };
                 let filter = match request.kind {
-                    Kind::Logs => Some(request.params.unwrap_or(Filter::ALL)),
+                    Kind::Logs => Some(match request.params {
+                        Some(raw) => raw.into_filter()?,
+                        None => Filter::ALL,
+                    }),
                     Kind::NewHeads | Kind::NewPendingTransactions | Kind::Syncing => None,
                 };
                 Ok((Feed::Blocks { created: previous.number, previous, updates }, filter))
@@ -980,14 +973,7 @@ fn encode_tx_hashes(transactions: &[TransactionV3]) -> Result<Arc<[Box<RawValue>
 }
 
 fn load_block_log_meta(calls: &RuntimeCalls, native: &H256) -> Result<BlockMeta, RpcError> {
-    let native_header = calls
-        .client
-        .header(*native)
-        .map_err(|source| EthError::Read {
-            message: "Fetch log range header failed",
-            source: Box::new(source),
-        })?
-        .ok_or(EthError::MissingHeader)?;
+    let native_header = block::read_header(calls, native, "Fetch log range header failed")?;
     receipt::block_meta(calls, native, &native_header)
 }
 

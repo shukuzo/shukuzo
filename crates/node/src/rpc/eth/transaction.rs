@@ -3,7 +3,6 @@ use jsonrpsee::Extensions;
 use parity_scale_codec::Decode;
 use serde_json::Value;
 use shukuzo_store::ethereum::{Scope, Target};
-use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, H256, U256};
 
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
@@ -24,11 +23,8 @@ pub(crate) struct Status {
     #[expect(dead_code, reason = "SCALE includes the status logs before the bloom")]
     pub logs: Vec<Log>,
     #[expect(dead_code, reason = "SCALE includes the status bloom after the logs")]
-    pub bloom: [u8; BLOOM_BYTES],
+    pub bloom: [u8; crate::rpc::eth::BLOOM_BYTES],
 }
-
-/// Length in bytes of the logs bloom of a transaction status.
-const BLOOM_BYTES: usize = 256;
 
 pub(crate) async fn by_number(
     calls: &RuntimeCalls,
@@ -131,11 +127,7 @@ pub(crate) fn occurrence(
 
 pub(crate) fn raw(calls: &RuntimeCalls, hash: &H256) -> Result<Option<sp_core::Bytes>, RpcError> {
     let Some((native, index)) = occurrence(calls, hash)? else { return Ok(None) };
-    let header = calls
-        .client
-        .header(native)
-        .map_err(crate::rpc::eth::runtime::error)?
-        .ok_or(EthError::MissingHeader)?;
+    let header = block::runtime_header(calls, &native)?;
     let block = match block::source(&header)? {
         Some(
             shukuzo_core::block::ethereum::Log::PreBlock(block)

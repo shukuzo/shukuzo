@@ -10,8 +10,7 @@
 use std::sync::Arc;
 
 use jsonrpsee::Extensions;
-use jsonrpsee::core::RpcResult;
-use jsonrpsee::types::{ErrorObjectOwned, Params};
+use jsonrpsee::types::Params;
 use sc_client_api::backend::TrieCacheContext;
 use sc_client_api::{Backend as _, HeaderBackend as _};
 use sc_rpc_api::state::Error;
@@ -51,18 +50,6 @@ struct KeysParams {
     hash: Option<H256>,
 }
 
-impl TryFrom<Params<'_>> for KeysParams {
-    type Error = ErrorObjectOwned;
-
-    fn try_from(params: Params<'_>) -> RpcResult<Self> {
-        if params.is_object() {
-            return params.parse();
-        }
-        let mut sequence = params.sequence();
-        Ok(Self { prefix: sequence.next()?, hash: sequence.optional_next()? })
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename = "ParamsObject")]
 struct PagedParams {
@@ -73,23 +60,6 @@ struct PagedParams {
     hash: Option<H256>,
 }
 
-impl TryFrom<Params<'_>> for PagedParams {
-    type Error = ErrorObjectOwned;
-
-    fn try_from(params: Params<'_>) -> RpcResult<Self> {
-        if params.is_object() {
-            return params.parse();
-        }
-        let mut sequence = params.sequence();
-        Ok(Self {
-            prefix: sequence.optional_next()?,
-            count: sequence.next()?,
-            start_key: sequence.optional_next()?,
-            hash: sequence.optional_next()?,
-        })
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename = "ParamsObject")]
 struct ChildKeysParams {
@@ -97,22 +67,6 @@ struct ChildKeysParams {
     child_storage_key: PrefixedStorageKey,
     prefix: StorageKey,
     hash: Option<H256>,
-}
-
-impl TryFrom<Params<'_>> for ChildKeysParams {
-    type Error = ErrorObjectOwned;
-
-    fn try_from(params: Params<'_>) -> RpcResult<Self> {
-        if params.is_object() {
-            return params.parse();
-        }
-        let mut sequence = params.sequence();
-        Ok(Self {
-            child_storage_key: sequence.next()?,
-            prefix: sequence.next()?,
-            hash: sequence.optional_next()?,
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -127,24 +81,6 @@ struct ChildPagedParams {
     hash: Option<H256>,
 }
 
-impl TryFrom<Params<'_>> for ChildPagedParams {
-    type Error = ErrorObjectOwned;
-
-    fn try_from(params: Params<'_>) -> RpcResult<Self> {
-        if params.is_object() {
-            return params.parse();
-        }
-        let mut sequence = params.sequence();
-        Ok(Self {
-            child_storage_key: sequence.next()?,
-            prefix: sequence.optional_next()?,
-            count: sequence.next()?,
-            start_key: sequence.optional_next()?,
-            hash: sequence.optional_next()?,
-        })
-    }
-}
-
 struct Listing {
     child: Option<ChildInfo>,
     prefix: Option<StorageKey>,
@@ -153,14 +89,16 @@ struct Listing {
     hash: Option<H256>,
 }
 
-impl TryFrom<(Method, Params<'_>)> for Listing {
-    type Error = ErrorObjectOwned;
-
-    fn try_from(input: (Method, Params<'_>)) -> RpcResult<Self> {
-        let (method, params) = input;
+impl Listing {
+    fn parse(method: Method, params: &Params<'_>) -> Result<Self, RpcError> {
         match method {
             Method::Keys | Method::Pairs => {
-                let params = KeysParams::try_from(params)?;
+                let params = crate::rpc::parameters(params, |sequence| {
+                    Ok(KeysParams {
+                        prefix: sequence.next().map_err(Box::new)?,
+                        hash: sequence.optional_next().map_err(Box::new)?,
+                    })
+                })?;
                 Ok(Self {
                     child: None,
                     prefix: Some(params.prefix),
@@ -170,7 +108,14 @@ impl TryFrom<(Method, Params<'_>)> for Listing {
                 })
             }
             Method::KeysPaged => {
-                let params = PagedParams::try_from(params)?;
+                let params = crate::rpc::parameters(params, |sequence| {
+                    Ok(PagedParams {
+                        prefix: sequence.optional_next().map_err(Box::new)?,
+                        count: sequence.next().map_err(Box::new)?,
+                        start_key: sequence.optional_next().map_err(Box::new)?,
+                        hash: sequence.optional_next().map_err(Box::new)?,
+                    })
+                })?;
                 let count = paged(params.count)?;
                 Ok(Self {
                     child: None,
@@ -181,7 +126,13 @@ impl TryFrom<(Method, Params<'_>)> for Listing {
                 })
             }
             Method::ChildKeys => {
-                let params = ChildKeysParams::try_from(params)?;
+                let params = crate::rpc::parameters(params, |sequence| {
+                    Ok(ChildKeysParams {
+                        child_storage_key: sequence.next().map_err(Box::new)?,
+                        prefix: sequence.next().map_err(Box::new)?,
+                        hash: sequence.optional_next().map_err(Box::new)?,
+                    })
+                })?;
                 Ok(Self {
                     child: Some(child(&params.child_storage_key)?),
                     prefix: Some(params.prefix),
@@ -191,7 +142,15 @@ impl TryFrom<(Method, Params<'_>)> for Listing {
                 })
             }
             Method::ChildKeysPaged => {
-                let params = ChildPagedParams::try_from(params)?;
+                let params = crate::rpc::parameters(params, |sequence| {
+                    Ok(ChildPagedParams {
+                        child_storage_key: sequence.next().map_err(Box::new)?,
+                        prefix: sequence.optional_next().map_err(Box::new)?,
+                        count: sequence.next().map_err(Box::new)?,
+                        start_key: sequence.optional_next().map_err(Box::new)?,
+                        hash: sequence.optional_next().map_err(Box::new)?,
+                    })
+                })?;
                 Ok(Self {
                     child: Some(child(&params.child_storage_key)?),
                     prefix: params.prefix,
@@ -231,11 +190,11 @@ impl Keys {
     pub(crate) fn write(
         &self,
         method: Method,
-        params: Params<'_>,
+        params: &Params<'_>,
         extensions: &Extensions,
         writer: &mut Writer<&[Extensions]>,
     ) -> Result<(), RpcError> {
-        let listing = Listing::try_from((method, params)).map_err(Box::new)?;
+        let listing = Listing::parse(method, params)?;
         if matches!(method, Method::Pairs) {
             sc_rpc_api::check_if_safe(extensions)
                 .map_err(|error| crate::rpc::state_error(Error::from(error)))?;
@@ -292,7 +251,7 @@ impl Keys {
         ] {
             let keys = Arc::clone(&keys);
             let producer: Arc<Producer> = Arc::new(move |params, extensions, writer| {
-                keys.write(method, params, extensions, writer)
+                keys.write(method, &params, extensions, writer)
             });
             entries.extend(names.iter().map(|name| (*name, Entry::Native(Arc::clone(&producer)))));
         }

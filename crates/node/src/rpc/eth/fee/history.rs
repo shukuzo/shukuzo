@@ -3,12 +3,10 @@ use core::fmt;
 
 use ethereum::BlockV3;
 use jsonrpsee::core::RegisterMethodError;
-use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{Extensions, RpcModule};
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeSeq as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use shukuzo_core::block::Header;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 
@@ -143,10 +141,6 @@ impl Serialize for Rewards {
     }
 }
 
-fn invalid(message: &'static str) -> RpcError {
-    RpcError::Refuse(Box::new(ErrorObjectOwned::owned(-32602, "Invalid params", Some(message))))
-}
-
 pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
     let _ = module.register_async_method("eth_feeHistory", async |params, calls, ext| {
         let request: Request = crate::rpc::parameters(&params, |seq| {
@@ -162,7 +156,9 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
             points.iter().any(|point| !(0.0_f64..=100.0_f64).contains(point))
                 || points.array_windows().any(|[lower, upper]| lower > upper)
         }) {
-            return Err(invalid("reward percentiles must be ordered numbers in [0,100]"));
+            return Err(crate::rpc::eth::invalid_params(
+                "reward percentiles must be ordered numbers in [0,100]",
+            ));
         }
         let newest = request.newest_block;
         let native = calls
@@ -189,7 +185,9 @@ async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Resu
     let mut minimum = U256::MAX;
     for _ in 0..count {
         let block_hash = at;
-        let header = calls.read(ext, move |calls| header(&calls, &block_hash)).await?;
+        let header = calls
+            .read(ext, move |calls| crate::rpc::eth::block::runtime_header(&calls, &block_hash))
+            .await?;
         let prices = fee::producing(calls, ext, &header).await?;
         if !prices.charges_tip {
             return Ok(U256::zero());
@@ -207,14 +205,6 @@ async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Resu
         at = header.parent_hash;
     }
     Ok(minimum)
-}
-
-fn header(calls: &RuntimeCalls, at: &H256) -> Result<Header, RpcError> {
-    Ok(calls
-        .client
-        .header(*at)
-        .map_err(crate::rpc::eth::runtime::error)?
-        .ok_or(EthError::MissingHeader)?)
 }
 
 /// An immutable upper endpoint selects the ancestry once, even when native best advances.
@@ -257,7 +247,9 @@ async fn history(
     let mut at = *native;
     for index in (0..count).rev() {
         let block_hash = at;
-        let header = calls.read(ext, move |calls| header(&calls, &block_hash)).await?;
+        let header = calls
+            .read(ext, move |calls| crate::rpc::eth::block::runtime_header(&calls, &block_hash))
+            .await?;
         let prices = fee::producing(calls, ext, &header).await?;
         let want_weights = reward.is_some() && prices.charges_tip;
         let base_fee = prices.base;

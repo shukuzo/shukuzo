@@ -14,10 +14,9 @@ use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource};
 
-use crate::rpc::eth::read::{self, HashParams};
 use crate::rpc::eth::simulation::Abi;
-use crate::rpc::eth::wire::Bytes;
-use crate::rpc::eth::{EthError, transaction};
+use crate::rpc::eth::wire::{Bytes, HashParams};
+use crate::rpc::eth::{EthError, read, transaction};
 use crate::rpc::remote::services::RemotePool;
 use crate::rpc::{RpcError, RuntimeCalls};
 
@@ -36,9 +35,8 @@ pub(crate) fn module(
         module.register_async_method("eth_sendRawTransaction", async |params, context, ext| {
             let named = crate::rpc::parameters(&params, |sequence| {
                 Ok(RawTransaction { bytes: sequence.next().map_err(Box::new)? })
-            })
-            .map_err(|error| *error)?;
-            let (transaction, hash) = envelope(&named.bytes.into_vec()).map_err(RpcError::from)?;
+            })?;
+            let (transaction, hash) = envelope(&named.bytes.into_vec())?;
             let (calls, pool) = context.as_ref();
             let best = calls.client.info().best_hash;
             let message = "cannot access `ConvertTransactionRuntimeApi`";
@@ -47,7 +45,7 @@ pub(crate) fn module(
                 .submit_one(best, TransactionSource::Local, native)
                 .await
                 .map_err(submission_error)?;
-            Ok::<H256, ErrorObjectOwned>(hash)
+            Ok::<H256, RpcError>(hash)
         })?;
     let _ = module.register_async_method("eth_pendingTransactions", async |_, context, ext| {
         let (calls, pool) = context.as_ref();
@@ -181,7 +179,7 @@ fn envelope(bytes: &[u8]) -> Result<(TransactionV3, H256), EthError> {
     Ok((transaction, H256::from(sp_core::hashing::keccak_256(bytes))))
 }
 
-fn submission_error<E: IntoPoolError>(error: E) -> ErrorObjectOwned {
+fn submission_error<E: IntoPoolError>(error: E) -> RpcError {
     let message = match error.into_pool_error() {
         Ok(Error::AlreadyImported(_) | Error::TemporarilyBanned) => "already known",
         Ok(Error::TooLowPriority { old: _, new: _ }) => "replacement transaction underpriced",
@@ -201,14 +199,14 @@ fn submission_error<E: IntoPoolError>(error: E) -> ErrorObjectOwned {
             | InvalidTransaction::UnknownOrigin => "unknown error",
         },
         other => {
-            return ErrorObjectOwned::owned(
+            return RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
                 -32603,
                 format!("submit transaction to pool failed: {other:?}"),
                 None::<()>,
-            );
+            )));
         }
     };
-    ErrorObjectOwned::owned(-32603, message, None::<()>)
+    RpcError::Refuse(Box::new(ErrorObjectOwned::owned(-32603, message, None::<()>)))
 }
 
 /// Error codes assigned by Frontier's `TransactionValidationError` in the Finney runtime.

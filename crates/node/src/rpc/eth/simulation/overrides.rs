@@ -118,13 +118,8 @@ impl Accounts {
     }
 
     fn decode_charged(raw: &RawValue, charge: Charge) -> Result<Self, RpcError> {
-        let entries = serde_json::from_str(raw.get()).map_err(|source| {
-            RpcError::Refuse(Box::new(jsonrpsee::types::ErrorObjectOwned::owned(
-                -32602,
-                "Invalid params",
-                Some(format!("{source}")),
-            )))
-        })?;
+        let entries = serde_json::from_str(raw.get())
+            .map_err(|source| crate::rpc::eth::invalid_params(format!("{source}")))?;
         Ok(Self { entries, charge })
     }
 }

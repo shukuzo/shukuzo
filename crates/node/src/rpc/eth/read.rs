@@ -10,38 +10,12 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H160, H256, U256};
 
 use crate::rpc::eth::simulation::Simulation;
-use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
+use crate::rpc::eth::wire::{
+    BlockNumberOrHash, HashIndexParams, HashParams, NumberIndexParams, NumberOrHashParams,
+    NumberParams,
+};
 use crate::rpc::eth::{self, EthError, block, transaction};
 use crate::rpc::{self, RpcError, RuntimeCalls, answer};
-
-#[derive(Deserialize)]
-struct TransactionByNumberParams {
-    #[serde(alias = "numberOrHash")]
-    number_or_hash: BlockNumberOrHash,
-    index: Index,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct HashParams {
-    pub hash: H256,
-}
-
-#[derive(Deserialize)]
-struct TransactionByHashParams {
-    hash: H256,
-    index: Index,
-}
-
-#[derive(Deserialize)]
-struct NumberParams {
-    number: BlockNumberOrHash,
-}
-
-#[derive(Deserialize)]
-struct NumberOrHashParams {
-    #[serde(alias = "numberOrHash")]
-    number_or_hash: BlockNumberOrHash,
-}
 
 #[derive(Deserialize)]
 struct AccountParams {
@@ -143,7 +117,7 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
         "eth_getTransactionByBlockHashAndIndex",
         async |params, calls, ext| {
             let named = rpc::parameters(&params, |seq| {
-                Ok(TransactionByHashParams {
+                Ok(HashIndexParams {
                     hash: seq.next().map_err(Box::new)?,
                     index: seq.next().map_err(Box::new)?,
                 })
@@ -165,7 +139,7 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
         "eth_getTransactionByBlockNumberAndIndex",
         async |params, calls, ext| {
             let named = rpc::parameters(&params, |sequence| {
-                Ok(TransactionByNumberParams {
+                Ok(NumberIndexParams {
                     number_or_hash: sequence.next().map_err(Box::new)?,
                     index: sequence.next().map_err(Box::new)?,
                 })
@@ -388,7 +362,7 @@ pub(crate) async fn call<R: DecodeAll>(
     decode_bytes(function, &answer, message)
 }
 
-pub(crate) fn decode_bytes<R: DecodeAll>(
+fn decode_bytes<R: DecodeAll>(
     function: &'static str,
     bytes: &[u8],
     message: &'static str,

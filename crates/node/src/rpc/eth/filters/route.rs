@@ -29,14 +29,11 @@ impl Head {
                 "log routes do not share a genesis block",
             )));
         };
-        let header = calls
-            .client
-            .header(self.hash)
-            .map_err(|source| EthError::Read {
-                message: "Fetch filter route header failed",
-                source: Box::new(source),
-            })?
-            .ok_or(EthError::MissingHeader)?;
+        let header = crate::rpc::eth::block::read_header(
+            calls,
+            &self.hash,
+            "Fetch filter route header failed",
+        )?;
         Ok(Self { number, hash: header.parent_hash })
     }
 }

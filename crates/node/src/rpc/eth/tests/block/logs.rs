@@ -316,10 +316,7 @@ async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open
     let log = next_json("the matching Ethereum log", &mut logs).await;
     assert_eq!(head["number"], "0xc");
     let header = mined(12).header;
-    let ethereum =
-        crate::rpc::eth::block::ethereum_hash(&node.calls(), node.module.extensions_mut(), &hash)
-            .await
-            .unwrap();
+    let ethereum = crate::rpc::eth::block::ethereum_hash(&node.calls(), &hash).unwrap();
     assert_eq!(ethereum, header.hash());
     assert_eq!(head["hash"], json!(ethereum));
     assert_eq!(head["timestamp"], json!(sp_core::U256::from(header.timestamp / 1000)));

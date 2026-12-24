@@ -12,7 +12,7 @@ use sp_core::{Bytes, H160, H256, U256};
 use sp_runtime::DigestItem;
 use sp_state_machine::StorageCollection;
 
-use crate::rpc::eth::logs::Filter;
+use crate::rpc::eth::logs::RawFilter;
 use crate::rpc::eth::tests::block::block;
 use crate::rpc::eth::tests::{self, Native, read};
 
@@ -467,7 +467,12 @@ fn recorded_blooms_admit_every_log_their_block_and_receipt_accrue() {
         hex::decode(digits).unwrap().try_into().unwrap()
     };
     let admits = |filter: Value, bloom: &[u8; 256]| {
-        serde_json::from_str::<Filter>(&filter.to_string()).unwrap().bloom().admits(bloom)
+        serde_json::from_str::<RawFilter>(&filter.to_string())
+            .unwrap()
+            .into_filter()
+            .unwrap()
+            .bloom()
+            .admits(bloom)
     };
     let (mut checked, mut empty) = (0, 0);
     for vector in (1..=19).filter(|vector| *vector != 14) {

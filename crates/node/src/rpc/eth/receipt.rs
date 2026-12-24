@@ -64,12 +64,10 @@ impl Log<'_> {
     }
 }
 
-const BLOOM_BYTES: usize = 256;
-
 /// Lightweight committed Ethereum block metadata checked before reading receipts.
 pub(crate) struct BlockMeta {
     pub ethereum_hash: H256,
-    pub bloom: [u8; BLOOM_BYTES],
+    pub bloom: [u8; crate::rpc::eth::BLOOM_BYTES],
     pub block_number: U256,
     pub transactions: Arc<[H256]>,
 }
@@ -89,7 +87,7 @@ pub(crate) fn block_meta(
         Some(shukuzo_core::block::ethereum::Log::Hashes { block, transactions: [] }) => {
             Ok(BlockMeta {
                 ethereum_hash: block,
-                bloom: [0; BLOOM_BYTES],
+                bloom: [0; crate::rpc::eth::BLOOM_BYTES],
                 block_number: U256::zero(),
                 transactions: Arc::from([]),
             })
