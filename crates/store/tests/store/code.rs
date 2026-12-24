@@ -1423,6 +1423,14 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
                 assert_eq!(unknown[0].selection.as_ref().map(|selected| selected.at().0), Some(28));
             }
             let earlier = earlier.unwrap();
+            let view = store.read_view();
+            let executing = |head| view.head_runtime(head).unwrap().code;
+            let at_head = if substituted { &substitute } else { &old };
+            for _ in 0..2 {
+                assert_eq!(executing(&head), Some(BlakeTwo256::hash(at_head)));
+                assert_eq!(executing(&earlier), Some(BlakeTwo256::hash(&old)));
+            }
+            drop(view);
 
             let history = store
                 .code_history(&earlier, 28..=29, CallContext::Offchain, Some(&crate::budget()))

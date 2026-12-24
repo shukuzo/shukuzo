@@ -6,7 +6,7 @@ pub(crate) mod unsupported;
 pub use admission::Admission;
 pub use block_times::Clock;
 pub(crate) use catalogue::Catalogue;
-pub use read_view::ReadView;
+pub use read_view::{HeadRuntime, ReadView};
 pub use unsupported::Unsupported;
 pub(crate) mod counts;
 pub(crate) mod drain;
@@ -705,6 +705,8 @@ pub(crate) struct Committed {
     /// The opening boundary derived from this publication's metadata and files.
     pub history_start: OnceLock<Option<close::HistoryStart>>,
     pub clock: OnceLock<Arc<Clock>>,
+    /// What every statement at this publication's finalized head opens with.
+    pub runtime: OnceLock<HeadRuntime>,
     pub code: HeadCode,
     /// Never reused: each attempted commit consumes one, as does each opened publication.
     pub commit: u64,
@@ -959,6 +961,7 @@ impl Committed {
             identities: OnceLock::new(),
             history_start: OnceLock::new(),
             clock: OnceLock::new(),
+            runtime: OnceLock::new(),
             code,
             commit,
             source_charge: None,

@@ -28,7 +28,7 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::frame::{self, FrameError, Frames, Pass, ReplyKind, Wire};
 use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::runtime::RecordedVersion;
-use shukuzo_store::{Clock, ReadView, Store, StoreError};
+use shukuzo_store::{Clock, HeadRuntime, ReadView, Store, StoreError};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
@@ -585,16 +585,6 @@ fn append<T>(all: &mut Vec<T>, batch: Vec<T>, owner: &mut Charge) -> Result<(), 
     Ok(())
 }
 
-fn execution_code(view: &ReadView, head: &Finalized) -> Result<Option<H256>, StoreError> {
-    if view.first_history_point()? > head.header().number {
-        return Ok(None);
-    }
-    let (parent, context) = shukuzo_store::code::state(head.header().number);
-    let captured = view.code_history(head, parent..=parent, context, None)?;
-    let Some((_, Some(source))) = captured.sources().next() else { return Ok(None) };
-    Ok(source.prepare(context)?.map(|selection| H256(selection.code().hash())))
-}
-
 struct PointCursor {
     entry: Entry,
     block: u32,
@@ -667,12 +657,13 @@ impl Publication {
         let head = at.header();
         let latest = view.head().ok_or(StoreError::MissingHead)?;
         let clock = view.clock().map_err(Failure::from);
+        let HeadRuntime { code, declaration_key } = view.head_runtime(&at)?;
         let open = Open {
             head: head.clone(),
-            code: execution_code(&view, &at)?,
+            code,
             latest,
             revision: view.revision(),
-            declaration_key: view.declaration_key(head.number)?,
+            declaration_key,
             lowest: view.lowest_number(),
             first: view.first_history_point().map_err(Failure::from),
             starting_state: view.starting_state().map_err(Failure::from),

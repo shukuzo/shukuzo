@@ -18,6 +18,15 @@ use crate::{StoreError, availability, import};
 
 type Outer = Option<Stored>;
 
+/// The code that executed a finalized block, where its state is held, and its declaration key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadRuntime {
+    /// The hash of the executing code, or `None` without that state or code.
+    pub code: Option<H256>,
+    /// The declaration revision and the starts of the execution and post-state runs.
+    pub declaration_key: (u64, [Option<u32>; 2]),
+}
+
 /// A publication shared by the captures of a statement. Drop it after selecting those captures;
 /// the resulting readers keep the specific sources they use.
 #[derive(Clone)]
@@ -166,6 +175,17 @@ impl ReadView {
             &self.published,
             crate::code::Headers::Captured,
         )
+    }
+
+    /// What a statement at `head` opens with, read once per publication for its own head.
+    pub fn head_runtime(&self, head: &Finalized) -> Result<HeadRuntime, StoreError> {
+        let at = (head.header().number, head.hash());
+        let latest = self.published.published.finalized();
+        if latest.is_some_and(|latest| (latest.number(), latest.hash()) == at) {
+            store::opened(&self.published.runtime, || self.read_runtime(head)).copied()
+        } else {
+            self.read_runtime(head)
+        }
     }
 
     /// The declaration revision and the starts of the execution and post-state runs.
@@ -668,6 +688,23 @@ impl ReadView {
     pub const fn capped(mut self, head: &(u32, H256)) -> Self {
         self.limit = Some(*head);
         self
+    }
+
+    fn read_runtime(&self, head: &Finalized) -> Result<HeadRuntime, StoreError> {
+        let number = head.header().number;
+        let declaration_key = self.declaration_key(number)?;
+        if self.first_history_point()? > number {
+            return Ok(HeadRuntime { code: None, declaration_key });
+        }
+        let (parent, context) = crate::code::state(number);
+        let captured = self.code_history(head, parent..=parent, context, None)?;
+        let source = captured.sources().next().and_then(|(_, source)| source);
+        let code = match source {
+            Some(source) => source.prepare(context)?,
+            None => None,
+        };
+        let code = code.map(|selection| H256(selection.code().hash()));
+        Ok(HeadRuntime { code, declaration_key })
     }
 
     fn header_source(&self, number: u32) -> Result<Option<finality::Source<'_>>, StoreError> {
