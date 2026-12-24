@@ -18,14 +18,14 @@ use crate::tables::Statement;
 
 pub(crate) struct Input {
     sources: Vec<Arc<dyn TableSource>>,
-    entries: Option<BTreeSet<Entry>>,
+    entries: BTreeSet<Entry>,
     blocks: RangeInclusive<u32>,
 }
 
 pub(crate) fn table(
     statement: &Statement,
     plan: LogicalPlan,
-    entries: Option<BTreeSet<Entry>>,
+    entries: BTreeSet<Entry>,
     blocks: RangeInclusive<u32>,
 ) -> Result<ViewTable> {
     let mut sources = Vec::new();
@@ -67,9 +67,9 @@ fn scanned<'inputs>(inputs: &'inputs [Input], plan: &LogicalPlan) -> Result<Vec<
 pub(crate) fn read(statement: &Statement, plan: &LogicalPlan) -> Result<Vec<Value>> {
     let inputs = statement.inputs.lock();
     let mut values = Vec::new();
-    let mut seen: Vec<(&RangeInclusive<u32>, Option<&BTreeSet<Entry>>)> = Vec::new();
+    let mut seen: Vec<(&RangeInclusive<u32>, &BTreeSet<Entry>)> = Vec::new();
     for input in scanned(&inputs, plan)? {
-        let key = (&input.blocks, input.entries.as_ref());
+        let key = (&input.blocks, &input.entries);
         if seen.contains(&key) {
             continue;
         }
@@ -77,7 +77,7 @@ pub(crate) fn read(statement: &Statement, plan: &LogicalPlan) -> Result<Vec<Valu
         values.push(json!({
             "from_block": input.blocks.start(),
             "to_block": u64::from(*input.blocks.end()) + 1,
-            "requested_entries": input.entries.as_ref().map(entries),
+            "requested_entries": entries(&input.entries),
         }));
     }
     Ok(values)

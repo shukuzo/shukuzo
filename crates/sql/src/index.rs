@@ -57,7 +57,7 @@ pub(crate) fn table(
         None,
     )?
     .build()?;
-    status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
+    status::table(statement, plan, BTreeSet::from([entry]), blocks)
 }
 
 #[derive(Clone)]

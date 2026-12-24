@@ -1583,7 +1583,7 @@ fn build_fixed(
     });
     let plan =
         LogicalPlanBuilder::scan("input", datasource::provider_as_source(table), None)?.build()?;
-    Ok(Arc::new(status::table(statement, plan, Some(code_entries()), blocks)?))
+    Ok(Arc::new(status::table(statement, plan, code_entries(), blocks)?))
 }
 
 fn build_blocks(
@@ -1595,12 +1595,7 @@ fn build_blocks(
         return Ok(Arc::new(table::Empty::new(block::fields())));
     }
     let table = block::provider(Arc::clone(&statement.client), name.clone(), blocks.clone())?;
-    Ok(Arc::new(status::table(
-        statement,
-        table.logical_plan().clone(),
-        Some(BTreeSet::new()),
-        blocks,
-    )?))
+    Ok(Arc::new(status::table(statement, table.logical_plan().clone(), BTreeSet::new(), blocks)?))
 }
 
 fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewTable> {
@@ -1640,7 +1635,7 @@ fn build_extrinsics(
         None => Vec::new(),
     };
     let plan = history::read(statement, blocks.clone(), relation, postings)?;
-    status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
+    status::table(statement, plan, BTreeSet::from([entry]), blocks)
 }
 
 /// The postings of a signer over `blocks` where the runtime's

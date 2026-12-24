@@ -414,7 +414,7 @@ fn view(statement: &Statement, table: EventsTable, entries: BTreeSet<Entry>) -> 
     let blocks = table.blocks.clone();
     let plan =
         LogicalPlanBuilder::scan("events", datasource::provider_as_source(Arc::new(table)), None)?;
-    status::table(statement, plan.build()?, Some(entries), blocks)
+    status::table(statement, plan.build()?, entries, blocks)
 }
 
 #[derive(Clone, Copy)]

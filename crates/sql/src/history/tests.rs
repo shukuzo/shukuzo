@@ -1928,7 +1928,7 @@ fn snapshot(
     let source = (file::Storage::Snapshot(entry.clone()), 4093..=4093);
     let (blocks, plan) =
         fixture_read(&statement, &entry, blocks, 4094, schema, typed, vec![source]).unwrap();
-    crate::status::table(&statement, plan, Some(BTreeSet::from([entry])), blocks).unwrap()
+    crate::status::table(&statement, plan, BTreeSet::from([entry]), blocks).unwrap()
 }
 
 fn fixture_read(
@@ -2051,8 +2051,7 @@ pub(crate) fn table(
 ) -> datafusion::common::Result<(core::ops::RangeInclusive<u32>, ViewTable)> {
     let from = *blocks.start();
     let (_, plan) = typed_read(statement, &entry, blocks.clone(), from, schema)?;
-    let table =
-        crate::status::table(statement, plan, Some(BTreeSet::from([entry])), blocks.clone())?;
+    let table = crate::status::table(statement, plan, BTreeSet::from([entry]), blocks.clone())?;
     Ok((blocks, table))
 }
 

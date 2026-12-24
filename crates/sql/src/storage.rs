@@ -293,5 +293,5 @@ pub(crate) fn table(
     let entry = own.entry.clone();
     let plan =
         history::point(statement, entry.clone(), block, Some(Arc::clone(own)), Some(aligned))?;
-    status::table(statement, plan, Some(BTreeSet::from([entry])), block..=block)
+    status::table(statement, plan, BTreeSet::from([entry]), block..=block)
 }

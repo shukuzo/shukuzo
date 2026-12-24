@@ -109,7 +109,7 @@ pub(crate) fn changes(
     // Each run's rows decode under its own declaration; one scan reads them all.
     let schema = block::time::fields(&aligned.fields());
     let plan = scan(statement, &schema, reads)?;
-    status::table(statement, plan, Some(entries), blocks)
+    status::table(statement, plan, entries, blocks)
 }
 
 fn change_boundaries(
