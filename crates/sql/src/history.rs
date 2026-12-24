@@ -913,15 +913,7 @@ impl Scan {
                 .filter(|filter| filter.schema.index_of("block").is_ok())
                 .map(|filter| &filter.expression),
         ) {
-            let filter = Arc::clone(filter)
-                .transform_up(|expr| {
-                    Ok(match expr.snapshot()? {
-                        Some(snapshot) => Transformed::yes(snapshot),
-                        None => Transformed::no(expr),
-                    })
-                })?
-                .data;
-            if let Some(implied) = implied(&filter, &schema)? {
+            if let Some(implied) = implied(&resolved(filter)?, &schema)? {
                 admitting.extend(
                     datafusion::physical_expr::split_conjunction(&implied).into_iter().cloned(),
                 );
@@ -1142,7 +1134,19 @@ impl ExecutionPlan for Scan {
     }
 }
 
-enum ImpliedStep<'expr> {
+/// `filter` with the filters computed during execution as they now stand.
+fn resolved(filter: &Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+    Ok(Arc::clone(filter)
+        .transform_up(|expr| {
+            Ok(match expr.snapshot()? {
+                Some(snapshot) => Transformed::yes(snapshot),
+                None => Transformed::no(expr),
+            })
+        })?
+        .data)
+}
+
+enum Step<'expr> {
     Visit(&'expr Arc<dyn PhysicalExpr>),
     Combine(Operator),
 }
@@ -1153,49 +1157,56 @@ fn implied(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &SchemaRef,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let mut stack = vec![ImpliedStep::Visit(expr)];
-    let mut values: Vec<Option<Arc<dyn PhysicalExpr>>> = Vec::new();
+    folded(
+        expr,
+        |current| {
+            if !evaluable(current)? {
+                return implied_struct_block_list(current, schema);
+            }
+            let current = Arc::clone(current);
+            datafusion::physical_expr::utils::reassign_expr_columns(current, schema).map(Some)
+        },
+        |op, left, right| Arc::new(BinaryExpr::new(left, op, right)),
+    )
+}
+
+/// What `leaf` makes of the operands of `expr`, joined by `both` across conjunctions and
+/// disjunctions; none when `expr` keeps rows that `leaf` says nothing about.
+fn folded<
+    T,
+    Leaf: Fn(&Arc<dyn PhysicalExpr>) -> Result<Option<T>>,
+    Both: Fn(Operator, T, T) -> T,
+>(
+    expr: &Arc<dyn PhysicalExpr>,
+    leaf: Leaf,
+    both: Both,
+) -> Result<Option<T>> {
+    let mut stack = vec![Step::Visit(expr)];
+    let mut values = Vec::new();
     // Bound: each pop visits one expression node or combines two child results.
     while let Some(step) = stack.pop() {
         match step {
-            ImpliedStep::Visit(current) => {
-                if evaluable(current)? {
-                    values.push(Some(datafusion::physical_expr::utils::reassign_expr_columns(
-                        Arc::clone(current),
-                        schema,
-                    )?));
-                    continue;
-                }
-                if let Some(in_list) = implied_struct_block_list(current, schema)? {
-                    values.push(Some(in_list));
-                    continue;
-                }
-                if let Some(binary) = current.downcast_ref::<BinaryExpr>()
+            Step::Visit(current) => {
+                let value = leaf(current)?;
+                if value.is_none()
+                    && let Some(binary) = current.downcast_ref::<BinaryExpr>()
                     && matches!(binary.op(), Operator::And | Operator::Or)
                 {
-                    stack.push(ImpliedStep::Combine(*binary.op()));
-                    stack.push(ImpliedStep::Visit(binary.right()));
-                    stack.push(ImpliedStep::Visit(binary.left()));
+                    stack.push(Step::Combine(*binary.op()));
+                    stack.push(Step::Visit(binary.right()));
+                    stack.push(Step::Visit(binary.left()));
                     continue;
                 }
-                values.push(None);
+                values.push(value);
             }
-            ImpliedStep::Combine(op) => {
+            Step::Combine(op) => {
                 let right = values.pop().expect("right operand pushed before Combine");
                 let left = values.pop().expect("left operand pushed before Combine");
-                let combined: Option<Arc<dyn PhysicalExpr>> = match (op, left, right) {
-                    (Operator::And, Some(left), Some(right)) => {
-                        Some(Arc::new(BinaryExpr::new(left, Operator::And, right)))
-                    }
-                    (Operator::And, Some(side), None) | (Operator::And, None, Some(side)) => {
-                        Some(side)
-                    }
-                    (Operator::Or, Some(left), Some(right)) => {
-                        Some(Arc::new(BinaryExpr::new(left, Operator::Or, right)))
-                    }
+                values.push(match (left, right) {
+                    (Some(left), Some(right)) => Some(both(op, left, right)),
+                    (Some(side), None) | (None, Some(side)) if op == Operator::And => Some(side),
                     _ => None,
-                };
-                values.push(combined);
+                });
             }
         }
     }
