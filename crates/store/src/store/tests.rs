@@ -4740,6 +4740,30 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
         opened.as_ref().err()
     );
     assert_eq!(open_existing_of(&path, &chain).unwrap().pruning(), &kept);
+
+    // A non-store file placed concurrently in the absent path also reports OccupiedPath.
+    let stray_dir = directory.path().join("stray");
+    let absent = Store::admit_directory(&stray_dir, 64 << 20).unwrap();
+    fs::create_dir(&stray_dir).unwrap();
+    fs::write(stray_dir.join("other.txt"), b"x").unwrap();
+    let opened = absent
+        .accept(
+            crate::chain::Request::from(chain.chain()),
+            pruning::Request::default(),
+            Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                effects: crate::sync::testing::observed,
+                budgets: Budgets { cache_bytes: 64 << 20 },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .and_then(Accepted::open);
+    assert!(
+        matches!(opened, Err(StoreError::OccupiedPath { path: ref refused }) if *refused == stray_dir),
+        "{:?}",
+        opened.as_ref().err()
+    );
 }
 
 /// Opens the store at `path` over `chain` under `pruning` as the node does, running each piece of

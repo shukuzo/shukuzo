@@ -186,7 +186,6 @@ impl Admission {
 
     pub(crate) fn create_directory(
         self,
-        cache_bytes: u64,
         writes: &crate::metrics::Writes,
     ) -> Result<Self, StoreError> {
         match self.source {
@@ -209,22 +208,17 @@ impl Admission {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(crate::error::access(&self.directory)(error)),
         }
-        let locked = crate::Store::admit_directory(&self.directory, cache_bytes)
-            .map_err(|error| creating(&self.directory, error))?;
-        // reason: the caller chose its new store for an absent path; a store or an unfinished
-        // creation another process left there since is not the one it chose.
-        if !matches!(locked.source, Source::Fresh(_))
-            || fs::read_dir(&locked.directory)
-                .map_err(crate::error::access(&locked.directory))?
-                .next()
-                .is_some()
-        {
+        let (directory, held) =
+            store::lock(&self.directory).map_err(|error| creating(&self.directory, error))?;
+        // reason: the caller chose its new store for an absent path; anything another process left
+        // there since is not the store it chose.
+        if fs::read_dir(&directory).map_err(crate::error::access(&directory))?.next().is_some() {
             return Err(StoreError::OccupiedPath { path: self.directory });
         }
         // reason: whoever made the directory, this creator or one that stopped, the name is
         // durable only when its parent is synchronized.
-        synced_parent(&locked.directory, writes);
-        Ok(locked)
+        synced_parent(&directory, writes);
+        Ok(Self { directory, source: Source::Fresh(held) })
     }
 
     pub(crate) fn into_parts(self) -> (PathBuf, Source) {

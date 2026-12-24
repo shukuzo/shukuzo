@@ -3082,9 +3082,7 @@ impl<'open> Accepted<'open> {
     pub fn opening(self) -> Result<Opening<'open>, StoreError> {
         let mut created = self;
         if created.randomness.is_some() {
-            created.admission = created
-                .admission
-                .create_directory(created.resources.budgets.cache_bytes, &created.writes)?;
+            created.admission = created.admission.create_directory(&created.writes)?;
         }
         if created.admission.fresh() {
             return created.load();
