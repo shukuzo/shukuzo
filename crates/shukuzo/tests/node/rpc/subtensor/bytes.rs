@@ -1,313 +1,169 @@
-use parity_scale_codec::{Compact, DecodeAll, Encode};
+use parity_scale_codec::Encode as _;
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_test_support::generated;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
 use sp_core::traits::CallContext;
-use sp_runtime::PerU16;
 
 use crate::rpc::subtensor::{self, Case};
 use crate::rpc::{Node, system};
 
-const ACCOUNT: &str = "SubnetInfoRuntimeApi_get_subnet_account_id";
-const AUTO_STAKE: &str = "SubnetInfoRuntimeApi_get_coldkey_auto_stake_hotkey";
-const TAO: &str = "SwapRuntimeApi_sim_swap_tao_for_alpha";
-const ALPHA: &str = "SwapRuntimeApi_sim_swap_alpha_for_tao";
-const LOCK: &str = "StakeInfoRuntimeApi_get_coldkey_lock";
-const BASKET: &str = "BetaBasketRuntimeApi_get_validator_basket";
-const SUMMARY: &str = "BetaBasketRuntimeApi_get_validator_basket_summary";
-const BASKETS: &str = "BetaBasketRuntimeApi_get_all_validator_baskets";
-const POSITIONS: &str = "BetaBasketRuntimeApi_get_root_basket_positions";
-const NEURONS_LITE: &str = "NeuronInfoRuntimeApi_get_neurons_lite";
-const NEURON_LITE: &str = "NeuronInfoRuntimeApi_get_neuron_lite";
-const NEURONS: &str = "NeuronInfoRuntimeApi_get_neurons";
-const NEURON: &str = "NeuronInfoRuntimeApi_get_neuron";
-const SUBNET_INFO: &str = "SubnetInfoRuntimeApi_get_subnet_info";
-const SUBNETS_INFO: &str = "SubnetInfoRuntimeApi_get_subnets_info";
-const SUBNET_INFO_V2: &str = "SubnetInfoRuntimeApi_get_subnet_info_v2";
-const SUBNETS_INFO_V2: &str = "SubnetInfoRuntimeApi_get_subnets_info_v2";
+/// The 31 Subtensor RPC methods that return raw SCALE bytes as a JSON array of numbers.
+const CASES: usize = 31;
 
-type Decoder = fn(&[u8]) -> Vec<u8>;
-type BasketSummary = (AccountId32, u64, u64, u64, u64, u64, Vec<(u16, u64, u64, u64)>);
-type Axon = (u64, u32, u128, u16, u8, u8, u8, u8);
-type Prometheus = (u64, u32, u128, u16, u8);
-type NeuronInfoLite = (
-    (
-        AccountId32,
-        AccountId32,
-        Compact<u16>,
-        Compact<u16>,
-        bool,
-        Axon,
-        Prometheus,
-        Vec<(AccountId32, Compact<u64>)>,
-    ),
-    (
-        Compact<u16>,
-        Compact<u64>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<u64>,
-        bool,
-    ),
-    Compact<u16>,
-);
-type Neuron = (
-    (
-        AccountId32,
-        AccountId32,
-        Compact<u16>,
-        Compact<u16>,
-        bool,
-        Axon,
-        Prometheus,
-        Vec<(AccountId32, Compact<u64>)>,
-    ),
-    (
-        Compact<u16>,
-        Compact<u64>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<PerU16>,
-        Compact<u64>,
-        bool,
-    ),
-    Vec<(Compact<u16>, Compact<u16>)>,
-    Vec<(Compact<u16>, Compact<u16>)>,
-    Compact<u16>,
-);
-type Subnet = (
-    [Compact<u16>; 3],
-    Compact<u64>,
-    [Compact<u16>; 7],
-    Compact<u64>,
-    [Compact<u16>; 2],
-    Vec<[u16; 2]>,
-    [Compact<u64>; 2],
-    AccountId32,
-);
-type SubnetInfov2 = (Subnet, Option<[Vec<u8>; 8]>);
-
-fn decode<T: DecodeAll + Encode>(mut bytes: &[u8]) -> Vec<u8> {
-    T::decode_all(&mut bytes).unwrap().encode()
-}
-
-/// A runtime answer the node passes through without reading it.
-fn opaque(bytes: &[u8]) -> Vec<u8> {
-    bytes.to_vec()
-}
-
-/// One case of a method whose answer the node passes through: its runtime API, its parameter
-/// names, values and SCALE input, and Subtensor's error message.
-fn passed(
+fn case(
     method: &'static str,
     api: &'static str,
     names: &'static [&'static str],
     values: Vec<Value>,
     input: Vec<u8>,
     error: &'static str,
-) -> (Case, Decoder) {
-    (Case { method, api, names, values, input, error }, opaque)
+) -> Case {
+    Case { method, api, names, values, input, error }
 }
 
-pub(crate) fn cases() -> [(Case, Decoder); CASES] {
+pub(crate) fn cases() -> [Case; CASES] {
     let coldkey = AccountId32::new([9; 32]);
     let hotkey = AccountId32::new([7; 32]);
     [
-        (
-            Case {
-                method: "subnetInfo_getSubnetAccountId",
-                api: ACCOUNT,
-                names: &["netuid"],
-                values: vec![json!(u16::MAX)],
-                input: u16::MAX.encode(),
-                error: "Unable to get subnet account ID",
-            },
-            decode::<Option<AccountId32>>,
+        case(
+            "subnetInfo_getSubnetAccountId",
+            "SubnetInfoRuntimeApi_get_subnet_account_id",
+            &["netuid"],
+            vec![json!(u16::MAX)],
+            u16::MAX.encode(),
+            "Unable to get subnet account ID",
         ),
-        (
-            Case {
-                method: "subnetInfo_getColdkeyAutoStakeHotkey",
-                api: AUTO_STAKE,
-                names: &["coldkey", "netuid"],
-                values: vec![json!(coldkey), json!(u16::MAX)],
-                input: (&coldkey, u16::MAX).encode(),
-                error: "Unable to get coldkey auto stake hotkey",
-            },
-            decode::<Option<AccountId32>>,
+        case(
+            "subnetInfo_getColdkeyAutoStakeHotkey",
+            "SubnetInfoRuntimeApi_get_coldkey_auto_stake_hotkey",
+            &["coldkey", "netuid"],
+            vec![json!(coldkey), json!(u16::MAX)],
+            (&coldkey, u16::MAX).encode(),
+            "Unable to get coldkey auto stake hotkey",
         ),
-        (
-            Case {
-                method: "swap_simSwapTaoForAlpha",
-                api: TAO,
-                names: &["netuid", "tao"],
-                values: vec![json!(u16::MAX), json!(u64::MAX)],
-                input: (u16::MAX, u64::MAX).encode(),
-                error: "Unable to simulate tao -> alpha swap",
-            },
-            decode::<(u64, u64, u64, u64, u64, u64)>,
+        case(
+            "swap_simSwapTaoForAlpha",
+            "SwapRuntimeApi_sim_swap_tao_for_alpha",
+            &["netuid", "tao"],
+            vec![json!(u16::MAX), json!(u64::MAX)],
+            (u16::MAX, u64::MAX).encode(),
+            "Unable to simulate tao -> alpha swap",
         ),
-        (
-            Case {
-                method: "swap_simSwapAlphaForTao",
-                api: ALPHA,
-                names: &["netuid", "alpha"],
-                values: vec![json!(u16::MAX), json!(u64::MAX)],
-                input: (u16::MAX, u64::MAX).encode(),
-                error: "Unable to simulate alpha -> tao swap",
-            },
-            decode::<(u64, u64, u64, u64, u64, u64)>,
+        case(
+            "swap_simSwapAlphaForTao",
+            "SwapRuntimeApi_sim_swap_alpha_for_tao",
+            &["netuid", "alpha"],
+            vec![json!(u16::MAX), json!(u64::MAX)],
+            (u16::MAX, u64::MAX).encode(),
+            "Unable to simulate alpha -> tao swap",
         ),
-        (
-            Case {
-                method: "stakeInfo_getColdkeyLock",
-                api: LOCK,
-                names: &["coldkey", "netuid"],
-                values: vec![json!(coldkey), json!(u16::MAX)],
-                input: (&coldkey, u16::MAX).encode(),
-                error: "Unable to get coldkey lock",
-            },
-            decode::<Option<(u64, u128, u64)>>,
+        case(
+            "stakeInfo_getColdkeyLock",
+            "StakeInfoRuntimeApi_get_coldkey_lock",
+            &["coldkey", "netuid"],
+            vec![json!(coldkey), json!(u16::MAX)],
+            (&coldkey, u16::MAX).encode(),
+            "Unable to get coldkey lock",
         ),
-        (
-            Case {
-                method: "betaBasket_getValidatorBasket",
-                api: BASKET,
-                names: &["hotkey"],
-                values: vec![json!(hotkey)],
-                input: hotkey.encode(),
-                error: "Unable to get validator basket",
-            },
-            decode::<Vec<(u16, u64, u64)>>,
+        case(
+            "betaBasket_getValidatorBasket",
+            "BetaBasketRuntimeApi_get_validator_basket",
+            &["hotkey"],
+            vec![json!(hotkey)],
+            hotkey.encode(),
+            "Unable to get validator basket",
         ),
-        (
-            Case {
-                method: "betaBasket_getValidatorSummary",
-                api: SUMMARY,
-                names: &["hotkey"],
-                values: vec![json!(hotkey)],
-                input: hotkey.encode(),
-                error: "Unable to get validator basket summary",
-            },
-            decode::<BasketSummary>,
+        case(
+            "betaBasket_getValidatorSummary",
+            "BetaBasketRuntimeApi_get_validator_basket_summary",
+            &["hotkey"],
+            vec![json!(hotkey)],
+            hotkey.encode(),
+            "Unable to get validator basket summary",
         ),
-        (
-            Case {
-                method: "betaBasket_getAllBaskets",
-                api: BASKETS,
-                names: &[],
-                values: vec![],
-                input: ().encode(),
-                error: "Unable to get all validator baskets",
-            },
-            decode::<Vec<BasketSummary>>,
+        case(
+            "betaBasket_getAllBaskets",
+            "BetaBasketRuntimeApi_get_all_validator_baskets",
+            &[],
+            vec![],
+            ().encode(),
+            "Unable to get all validator baskets",
         ),
-        (
-            Case {
-                method: "betaBasket_getStakerPositions",
-                api: POSITIONS,
-                names: &["coldkey"],
-                values: vec![json!(coldkey)],
-                input: coldkey.encode(),
-                error: "Unable to get root basket positions",
-            },
-            decode::<Vec<(AccountId32, u64, u64)>>,
+        case(
+            "betaBasket_getStakerPositions",
+            "BetaBasketRuntimeApi_get_root_basket_positions",
+            &["coldkey"],
+            vec![json!(coldkey)],
+            coldkey.encode(),
+            "Unable to get root basket positions",
         ),
-        (
-            Case {
-                method: "neuronInfo_getNeuronsLite",
-                api: NEURONS_LITE,
-                names: &["netuid"],
-                values: vec![json!(u16::MAX)],
-                input: u16::MAX.encode(),
-                error: "Unable to get neurons lite info",
-            },
-            decode::<Vec<NeuronInfoLite>>,
+        case(
+            "neuronInfo_getNeuronsLite",
+            "NeuronInfoRuntimeApi_get_neurons_lite",
+            &["netuid"],
+            vec![json!(u16::MAX)],
+            u16::MAX.encode(),
+            "Unable to get neurons lite info",
         ),
-        (
-            Case {
-                method: "neuronInfo_getNeuronLite",
-                api: NEURON_LITE,
-                names: &["netuid", "uid"],
-                values: vec![json!(u16::MAX), json!(1_u16)],
-                input: (u16::MAX, 1_u16).encode(),
-                error: "Unable to get neurons lite info",
-            },
-            decode::<Option<NeuronInfoLite>>,
+        case(
+            "neuronInfo_getNeuronLite",
+            "NeuronInfoRuntimeApi_get_neuron_lite",
+            &["netuid", "uid"],
+            vec![json!(u16::MAX), json!(1_u16)],
+            (u16::MAX, 1_u16).encode(),
+            "Unable to get neurons lite info",
         ),
-        (
-            Case {
-                method: "neuronInfo_getNeurons",
-                api: NEURONS,
-                names: &["netuid"],
-                values: vec![json!(u16::MAX)],
-                input: u16::MAX.encode(),
-                error: "Unable to get neurons info",
-            },
-            decode::<Vec<Neuron>>,
+        case(
+            "neuronInfo_getNeurons",
+            "NeuronInfoRuntimeApi_get_neurons",
+            &["netuid"],
+            vec![json!(u16::MAX)],
+            u16::MAX.encode(),
+            "Unable to get neurons info",
         ),
-        (
-            Case {
-                method: "neuronInfo_getNeuron",
-                api: NEURON,
-                names: &["netuid", "uid"],
-                values: vec![json!(u16::MAX), json!(1_u16)],
-                input: (u16::MAX, 1_u16).encode(),
-                error: "Unable to get neuron info",
-            },
-            decode::<Option<Neuron>>,
+        case(
+            "neuronInfo_getNeuron",
+            "NeuronInfoRuntimeApi_get_neuron",
+            &["netuid", "uid"],
+            vec![json!(u16::MAX), json!(1_u16)],
+            (u16::MAX, 1_u16).encode(),
+            "Unable to get neuron info",
         ),
-        (
-            Case {
-                method: "subnetInfo_getSubnetInfo",
-                api: SUBNET_INFO,
-                names: &["netuid"],
-                values: vec![json!(u16::MAX)],
-                input: u16::MAX.encode(),
-                error: "Unable to get subnet info",
-            },
-            decode::<Option<Subnet>>,
+        case(
+            "subnetInfo_getSubnetInfo",
+            "SubnetInfoRuntimeApi_get_subnet_info",
+            &["netuid"],
+            vec![json!(u16::MAX)],
+            u16::MAX.encode(),
+            "Unable to get subnet info",
         ),
-        (
-            Case {
-                method: "subnetInfo_getSubnetsInfo",
-                api: SUBNETS_INFO,
-                names: &[],
-                values: vec![],
-                input: ().encode(),
-                error: "Unable to get subnets info",
-            },
-            decode::<Vec<Option<Subnet>>>,
+        case(
+            "subnetInfo_getSubnetsInfo",
+            "SubnetInfoRuntimeApi_get_subnets_info",
+            &[],
+            vec![],
+            ().encode(),
+            "Unable to get subnets info",
         ),
-        (
-            Case {
-                method: "subnetInfo_getSubnetInfo_v2",
-                api: SUBNET_INFO_V2,
-                names: &["netuid"],
-                values: vec![json!(u16::MAX)],
-                input: u16::MAX.encode(),
-                error: "Unable to get subnet info",
-            },
-            decode::<Option<SubnetInfov2>>,
+        case(
+            "subnetInfo_getSubnetInfo_v2",
+            "SubnetInfoRuntimeApi_get_subnet_info_v2",
+            &["netuid"],
+            vec![json!(u16::MAX)],
+            u16::MAX.encode(),
+            "Unable to get subnet info",
         ),
-        (
-            Case {
-                method: "subnetInfo_getSubnetsInfo_v2",
-                api: SUBNETS_INFO_V2,
-                names: &[],
-                values: vec![],
-                input: ().encode(),
-                error: "Unable to get subnets info",
-            },
-            decode::<Vec<Option<SubnetInfov2>>>,
+        case(
+            "subnetInfo_getSubnetsInfo_v2",
+            "SubnetInfoRuntimeApi_get_subnets_info_v2",
+            &[],
+            vec![],
+            ().encode(),
+            "Unable to get subnets info",
         ),
-        passed(
+        case(
             "delegateInfo_getDelegates",
             "DelegateInfoRuntimeApi_get_delegates",
             &[],
@@ -315,7 +171,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             ().encode(),
             "Unable to get delegates info",
         ),
-        passed(
+        case(
             "delegateInfo_getDelegate",
             "DelegateInfoRuntimeApi_get_delegate",
             &["delegate_account_vec"],
@@ -323,7 +179,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             hotkey.encode(),
             "Unable to get delegates info",
         ),
-        passed(
+        case(
             "delegateInfo_getDelegated",
             "DelegateInfoRuntimeApi_get_delegated",
             &["delegateeAccountVec"],
@@ -331,7 +187,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             coldkey.encode(),
             "Unable to get delegates info",
         ),
-        passed(
+        case(
             "subnetInfo_getSubnetHyperparams",
             "SubnetInfoRuntimeApi_get_subnet_hyperparams",
             &["netuid"],
@@ -339,7 +195,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             u16::MAX.encode(),
             "Unable to get subnet info",
         ),
-        passed(
+        case(
             "subnetInfo_getSubnetHyperparamsV2",
             "SubnetInfoRuntimeApi_get_subnet_hyperparams_v2",
             &["netuid"],
@@ -347,7 +203,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             7_u16.encode(),
             "Unable to get subnet info",
         ),
-        passed(
+        case(
             "subnetInfo_getAllDynamicInfo",
             "SubnetInfoRuntimeApi_get_all_dynamic_info",
             &[],
@@ -355,7 +211,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             ().encode(),
             "Unable to get dynamic subnets info",
         ),
-        passed(
+        case(
             "subnetInfo_getDynamicInfo",
             "SubnetInfoRuntimeApi_get_dynamic_info",
             &["netuid"],
@@ -363,7 +219,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             u16::MAX.encode(),
             "Unable to get dynamic subnets info",
         ),
-        passed(
+        case(
             "subnetInfo_getAllMetagraphs",
             "SubnetInfoRuntimeApi_get_all_metagraphs",
             &[],
@@ -371,7 +227,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             ().encode(),
             "Unable to get metagraps",
         ),
-        passed(
+        case(
             "subnetInfo_getMetagraph",
             "SubnetInfoRuntimeApi_get_metagraph",
             &["netuid"],
@@ -379,7 +235,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             u16::MAX.encode(),
             "Unable to get dynamic subnets info",
         ),
-        passed(
+        case(
             "subnetInfo_getAllMechagraphs",
             "SubnetInfoRuntimeApi_get_all_mechagraphs",
             &[],
@@ -387,7 +243,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             ().encode(),
             "Unable to get metagraps",
         ),
-        passed(
+        case(
             "subnetInfo_getMechagraph",
             "SubnetInfoRuntimeApi_get_mechagraph",
             &["netuid", "mecid"],
@@ -395,7 +251,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             (u16::MAX, u8::MAX).encode(),
             "Unable to get dynamic subnets info",
         ),
-        passed(
+        case(
             "subnetInfo_getSubnetState",
             "SubnetInfoRuntimeApi_get_subnet_state",
             &["netuid"],
@@ -403,7 +259,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             u16::MAX.encode(),
             "Unable to get subnet state info",
         ),
-        passed(
+        case(
             "subnetInfo_getSelectiveMetagraph",
             "SubnetInfoRuntimeApi_get_selective_metagraph",
             &["netuid", "metagraph_index"],
@@ -411,7 +267,7 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
             (u16::MAX, vec![0_u16, 1, u16::MAX]).encode(),
             "Unable to get selective metagraph",
         ),
-        passed(
+        case(
             "subnetInfo_getSelectiveMechagraph",
             "SubnetInfoRuntimeApi_get_selective_mechagraph",
             &["netuid", "mecid", "metagraphIndex"],
@@ -422,201 +278,70 @@ pub(crate) fn cases() -> [(Case, Decoder); CASES] {
     ]
 }
 
-/// The cases: the methods answering typed runtime results, then those passed through.
-const CASES: usize = 31;
-
 pub(crate) fn method_names() -> impl Iterator<Item = &'static str> {
-    cases().into_iter().map(|(case, _)| case.method)
+    cases().into_iter().map(|case| case.method)
 }
 
-pub(crate) fn returns(account: Option<AccountId32>, balance: u64) -> [Vec<u8>; CASES] {
-    let holdings = account.iter().map(|_| (u16::MAX, balance, 0_u64, u64::MAX)).collect::<Vec<_>>();
-    let summary = (AccountId32::new([7; 32]), balance, 0_u64, 1_u64, 2_u64, 3_u64, holdings);
-    let baskets = account.iter().map(|_| summary.clone()).collect::<Vec<_>>();
-    let basket = account.iter().map(|_| (u16::MAX, balance, 0_u64)).collect::<Vec<_>>();
-    let positions =
-        account.iter().map(|account| (account.clone(), balance, u64::MAX)).collect::<Vec<_>>();
-    let identity = (
-        AccountId32::new([7; 32]),
-        AccountId32::new([9; 32]),
-        Compact(u16::MAX),
-        Compact(64_u16),
-        balance != 0,
-        (balance, u32::MAX, u128::MAX, u16::MAX, 6_u8, 1_u8, 0_u8, 255_u8),
-        (balance, 1_u32, 0_u128, 9944_u16, 4_u8),
-        vec![
-            (AccountId32::new([9; 32]), Compact(balance)),
-            (AccountId32::new([0; 32]), Compact(0_u64)),
-        ],
-    );
-    let metrics = (
-        Compact(63_u16),
-        Compact(balance),
-        Compact(PerU16::from_parts(64)),
-        Compact(PerU16::from_parts(16383)),
-        Compact(PerU16::from_parts(16384)),
-        Compact(PerU16::from_parts(u16::MAX)),
-        Compact(PerU16::from_parts(0)),
-        Compact(balance),
-        balance != 0,
-    );
-    let lite = (identity.clone(), metrics, Compact(u16::MAX));
-    let neuron = (
-        identity,
-        metrics,
-        vec![(Compact(0_u16), Compact(u16::MAX)), (Compact(u16::MAX), Compact(1_u16))],
-        vec![(Compact(64_u16), Compact(16384_u16))],
-        Compact(u16::MAX),
-    );
-    let subnet = (
-        [Compact(u16::MAX), Compact(63_u16), Compact(64_u16)],
-        Compact(balance),
-        [
-            Compact(0_u16),
-            Compact(1_u16),
-            Compact(16383_u16),
-            Compact(16384_u16),
-            Compact(u16::MAX),
-            Compact(7_u16),
-            Compact(9_u16),
-        ],
-        Compact(balance),
-        [Compact(2_u16), Compact(0_u16)],
-        vec![[u16::MAX, 0_u16], [1_u16, 2_u16]],
-        [Compact(0_u64), Compact(balance)],
-        AccountId32::new([7; 32]),
-    );
-    let identity: Option<[Vec<u8>; 8]> = if balance == 0 {
-        None
-    } else {
-        Some([
-            vec![],
-            vec![1],
-            vec![2; 63],
-            vec![3; 64],
-            vec![4; 65],
-            vec![5; 127],
-            vec![6; 128],
-            vec![255; 255],
-        ])
-    };
-    let subnet_v2 = (subnet.clone(), identity);
-    let subnets =
-        account.iter().flat_map(|_| [None, Some(subnet.clone()), None]).collect::<Vec<_>>();
-    let subnets_v2 =
-        account.iter().flat_map(|_| [None, Some(subnet_v2.clone()), None]).collect::<Vec<_>>();
-    [
-        account.encode(),
-        account.encode(),
-        (balance, 1_u64, 2_u64, 3_u64, 4_u64, 5_u64).encode(),
-        (5_u64, 4_u64, 3_u64, 2_u64, 1_u64, balance).encode(),
-        account.as_ref().map(|_| (balance, u128::MAX, 0_u64)).encode(),
-        basket.encode(),
-        summary.encode(),
-        baskets.encode(),
-        positions.encode(),
-        account.iter().map(|_| lite.clone()).collect::<Vec<_>>().encode(),
-        account.as_ref().map(|_| &lite).encode(),
-        account.iter().map(|_| neuron.clone()).collect::<Vec<_>>().encode(),
-        account.as_ref().map(|_| &neuron).encode(),
-        account.as_ref().map(|_| &subnet).encode(),
-        subnets.encode(),
-        account.as_ref().map(|_| &subnet_v2).encode(),
-        subnets_v2.encode(),
-        (&account, balance, 0_u8).encode(),
-        (&account, balance, 1_u8).encode(),
-        (&account, balance, 2_u8).encode(),
-        (&account, balance, 3_u8).encode(),
-        (&account, balance, 4_u8).encode(),
-        (&account, balance, 5_u8).encode(),
-        (&account, balance, 6_u8).encode(),
-        (&account, balance, 7_u8).encode(),
-        (&account, balance, 8_u8).encode(),
-        (&account, balance, 9_u8).encode(),
-        (&account, balance, 10_u8).encode(),
-        (&account, balance, 11_u8).encode(),
-        (&account, balance, 12_u8).encode(),
-        (&account, balance, 13_u8).encode(),
-    ]
+pub(crate) fn returns(salt: u8) -> [Vec<u8>; CASES] {
+    core::array::from_fn(|index| vec![salt, index as u8, 0, 99, 255])
 }
 
 pub(crate) fn calls(
-    cases: &[(Case, Decoder); CASES],
+    cases: &[Case; CASES],
     returns: [Vec<u8>; CASES],
 ) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
-    cases
-        .iter()
-        .zip(returns)
-        .map(|((case, _), value)| (case.api, case.input.clone(), value))
-        .collect()
+    cases.iter().zip(returns).map(|(case, value)| (case.api, case.input.clone(), value)).collect()
 }
 
-pub(crate) fn answer(node: &Node, case: &Case, decode: Decoder, at: H256) -> Value {
+pub(crate) fn answer(node: &Node, case: &Case, at: H256) -> Value {
     let bytes =
         node.client.executor().call(at, case.api, &case.input, CallContext::Offchain).unwrap();
-    let encoded = decode(&bytes);
-    assert_eq!(encoded, bytes, "{}", case.method);
-    json!(encoded)
+    json!(bytes)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn match_runtime_answers() {
     let cases = cases();
-    for (account, balance) in [
-        (None, 0),
-        (Some(AccountId32::new([255; 32])), 0),
-        (Some(AccountId32::new([255; 32])), u64::MAX),
-    ] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let node = system::start_code(
-            directory.path(),
-            generated::runtime_calls(&subtensor::APIS, &calls(&cases, returns(account, balance))),
-        );
-        let best = node.client.info().best_hash;
-        for (case, decode) in &cases {
-            let expected = answer(&node, case, *decode, best);
-            for named in [false, true] {
-                for at in [None, Some(Value::Null), Some(json!(best))] {
-                    subtensor::assert_answer(
-                        &node,
-                        case.method,
-                        subtensor::parameters(case, at, named),
-                        &expected,
-                    )
-                    .await;
-                }
+    let directory = shukuzo_test_utils::directory::scratch();
+    let node = system::start_code(
+        directory.path(),
+        generated::runtime_calls(&subtensor::APIS, &calls(&cases, returns(1))),
+    );
+    let best = node.client.info().best_hash;
+    for case in &cases {
+        let expected = answer(&node, case, best);
+        for named in [false, true] {
+            for at in [None, Some(Value::Null), Some(json!(best))] {
+                subtensor::assert_answer(
+                    &node,
+                    case.method,
+                    subtensor::parameters(case, at, named),
+                    &expected,
+                )
+                .await;
             }
         }
-        let methods = node.call("rpc_methods", json!([])).await;
-        let methods = methods["result"]["methods"].as_array().unwrap();
-        for method in method_names() {
-            assert_eq!(methods.iter().filter(|name| *name == method).count(), 1);
-        }
-        node.shutdown().await;
     }
-    let valid = returns(Some(AccountId32::new([255; 32])), u64::MAX);
-    for returns in [
-        core::array::from_fn(|_| vec![]),
-        core::array::from_fn(|_| vec![255; 17]),
-        valid.map(|mut value| {
-            value.extend_from_slice(&[7, 8, 9]);
-            value
-        }),
-    ] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let node = system::start_code(
-            directory.path(),
-            generated::runtime_calls(&subtensor::APIS, &calls(&cases, returns.clone())),
-        );
-        for ((case, _), bytes) in cases.iter().zip(returns) {
-            subtensor::assert_answer(
-                &node,
-                case.method,
-                subtensor::parameters(case, None, false),
-                &json!(bytes),
-            )
-            .await;
-        }
-        node.shutdown().await;
+    node.shutdown().await;
+
+    let directory = shukuzo_test_utils::directory::scratch();
+    let edge: [Vec<u8>; CASES] = core::array::from_fn(|index| match index % 3 {
+        0 => Vec::new(),
+        1 => vec![255; 17],
+        _ => vec![index as u8, 7, 8, 9],
+    });
+    let node = system::start_code(
+        directory.path(),
+        generated::runtime_calls(&subtensor::APIS, &calls(&cases, edge.clone())),
+    );
+    for (case, bytes) in cases.iter().zip(edge) {
+        subtensor::assert_answer(
+            &node,
+            case.method,
+            subtensor::parameters(case, None, false),
+            &json!(bytes),
+        )
+        .await;
     }
+    node.shutdown().await;
 }

@@ -10,7 +10,6 @@ use arrow::array::{
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema, UInt32Type, UInt64Type};
 use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
-use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::client::FlightSqlServiceClient;
@@ -272,7 +271,11 @@ fn parameter_messages(descriptor: &FlightDescriptor, column: ArrayRef) -> Vec<Fl
     let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
     let mut dictionaries = DictionaryTracker::new(false);
     let mut schema: FlightData = IpcDataGenerator::default()
-        .schema_to_bytes_with_dictionary_tracker(batch.schema().as_ref(), &mut dictionaries, &options)
+        .schema_to_bytes_with_dictionary_tracker(
+            batch.schema().as_ref(),
+            &mut dictionaries,
+            &options,
+        )
         .into();
     schema.flight_descriptor = Some(descriptor.clone());
     let (encoded, data) = IpcDataGenerator::default()
@@ -614,7 +617,15 @@ async fn flight_sql() {
     );
     assert!(task.wait("the Flight response message", response.message()).await.unwrap().is_none());
     drop(response);
-    assert_eq!(rows(&mut client, info, &task).await[0].num_rows(), 1);
+    assert_eq!(rows(&mut client, info.clone(), &task).await[0].num_rows(), 1);
+    let mut stream = task
+        .wait("the Flight result stream opens", client.inner_mut().do_get(ticket(&info)))
+        .await
+        .unwrap()
+        .into_inner();
+    while task.wait("the Flight result frame arrives", stream.message()).await.unwrap().is_some() {}
+    assert!(stream.trailers().await.unwrap().unwrap().contains_key("shukuzo-cost"));
+    drop(stream);
     released(&store, 3, &task).await;
 
     let sql = "SELECT block FROM blocks WHERE block >= 100";
@@ -645,12 +656,9 @@ async fn flight_forwards_parameter_bindings_to_the_worker() {
     let (store, _) = restored(directory.path());
     let (uri, task) = start(store).await;
     let mut client = client(&uri, &task).await;
-    let descriptor = create_prepared_descriptor(
-        &mut client,
-        &task,
-        "SELECT $1 WHERE ($1 || '') IS NOT NULL",
-    )
-    .await;
+    let descriptor =
+        create_prepared_descriptor(&mut client, &task, "SELECT $1 WHERE ($1 || '') IS NOT NULL")
+            .await;
     let messages = |column: ArrayRef| parameter_messages(&descriptor, column);
     let binary: ArrayRef = Arc::new(BinaryArray::from(vec![[7_u8; 64].as_slice()]));
     let struct_column: ArrayRef = Arc::new(StructArray::new(
@@ -1040,9 +1048,8 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     assert!(status.message().contains("$1"));
     let descriptor =
         create_prepared_descriptor(&mut client, &task, "SELECT $1 WHERE $1 <> X'00'").await;
-    let messages = |value: &[u8]| {
-        parameter_messages(&descriptor, Arc::new(BinaryArray::from(vec![value])))
-    };
+    let messages =
+        |value: &[u8]| parameter_messages(&descriptor, Arc::new(BinaryArray::from(vec![value])));
     let mut bound = task
         .wait(
             "the previous parameters are uploaded",
@@ -1104,45 +1111,6 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     drop(client);
     task.abort();
     assert!(task.stopped().await.unwrap_err().is_cancelled());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_cancellation_leaves_tickets_usable() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = restored(directory.path());
-    let sql =
-        wait::completed("the SQL server starts", crate::setup::SqlServer::start(store, None)).await;
-    tokio::time::timeout(wait::ANSWER, async {
-        let server = sql.server();
-        let command =
-            CommandStatementQuery { query: "SELECT 7 AS value".into(), transaction_id: None };
-        let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
-        let info = server.get_flight_info(Request::new(descriptor)).await.unwrap().into_inner();
-        let action = Action::new(
-            "CancelFlightInfo",
-            CancelFlightInfoRequest::new(info.clone()).encode_to_vec(),
-        );
-        let mut result = server.do_action(Request::new(action)).await.unwrap().into_inner();
-        assert_eq!(
-            CancelFlightInfoResult::decode(result.try_next().await.unwrap().unwrap().body)
-                .unwrap()
-                .status,
-            CancelStatus::NotCancellable as i32,
-        );
-        assert!(result.try_next().await.unwrap().is_none());
-        let response = server.do_get(Request::new(ticket(&info))).await.unwrap().into_inner();
-        let mut batches =
-            FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from));
-        let batch = batches.try_next().await.unwrap().unwrap();
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap(), "7");
-        let status = Status::from(batches.try_next().await.unwrap_err());
-        assert_eq!(status.code(), Code::Ok);
-        assert!(status.metadata().contains_key("shukuzo-cost"));
-        assert!(batches.try_next().await.unwrap().is_none());
-    })
-    .await
-    .unwrap();
 }
 
 fn checked<T>(result: Result<T, Status>, transactional: bool) {

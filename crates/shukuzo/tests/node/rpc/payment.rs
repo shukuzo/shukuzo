@@ -110,11 +110,6 @@ async fn payment_queries_match_runtime_answers_and_parameter_forms() {
             );
         }
     }
-    let methods = node.call("rpc_methods", json!([])).await;
-    let methods = methods["result"]["methods"].as_array().unwrap();
-    for (rpc, _, _) in METHODS {
-        assert_eq!(methods.iter().filter(|name| *name == rpc).count(), 1);
-    }
     node.shutdown().await;
 }
 

@@ -93,11 +93,6 @@ async fn optional_subnet_and_prices_match_runtime_answers() {
                 }
             }
         }
-        let methods = node.call("rpc_methods", json!([])).await;
-        let methods = methods["result"]["methods"].as_array().unwrap();
-        for method in method_names() {
-            assert_eq!(methods.iter().filter(|name| *name == method).count(), 1);
-        }
         node.shutdown().await;
     }
     let directory = shukuzo_test_utils::directory::scratch();

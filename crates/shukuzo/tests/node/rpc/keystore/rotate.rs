@@ -228,6 +228,17 @@ async fn rotate_keys_preserve_sdk_unsafe_and_parameter_errors() {
                     answer(&sdk, "author_hasKey", query).await
                 );
             }
+            for (method, params) in [
+                ("author_hasKey", json!(["0x0102", "bad"])),
+                ("author_hasSessionKeys", json!(["0x"])),
+                ("author_hasSessionKeys", json!(["0x010203"])),
+            ] {
+                assert_eq!(
+                    node.call(method, params.clone()).await,
+                    answer(&sdk, method, params.clone()).await,
+                    "{policy:?}: {method} {params}",
+                );
+            }
         }
         for params in [json!([]), json!({}), json!([1]), json!({"seed": "//Bob"})] {
             let _ = sdk.extensions_mut().insert(policy);

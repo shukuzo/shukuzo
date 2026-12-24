@@ -27,8 +27,8 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend};
 use sp_storage::StateVersion;
 
+use crate::rpc::differential::wire::{Answer, Connection, Fin};
 use crate::rpc::{self, Node};
-use wire::{Answer, Connection, Fin};
 
 /// Blocks per file of the served store, so the chain's first ranges close.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -302,7 +302,7 @@ fn points(hashes: &[sp_core::H256]) -> Vec<(String, String)> {
             r#"{"jsonrpc":"2.0","id":1,"method":"chain_\u0067etHeader","params":[]}"#.to_owned(),
         ),
     ];
-    let forms: [(&str, &str, Value); 46] = [
+    let forms: [(&str, &str, Value); 48] = [
         ("header", "chain_getHeader", json!([])),
         ("header", "chain_getHeader", json!([null])),
         ("header", "chain_getHeader", json!([head])),
@@ -331,6 +331,8 @@ fn points(hashes: &[sp_core::H256]) -> Vec<(String, String)> {
         ("block hash", "chain_getBlockHash", json!([1.5])),
         ("block hash", "chain_getBlockHash", json!([true])),
         ("block hash", "chain_getBlockHash", json!([[0, 1, HEAD + 1]])),
+        ("block hash", "chain_getBlockHash", json!([[0, "0x7", 8, 100]])),
+        ("block hash", "chain_getBlockHash", json!([[1, 4_294_967_296_u64]])),
         ("block hash", "chain_getBlockHash", json!([[]])),
         ("block hash", "chain_getBlockHash", json!({"hash": 1})),
         ("block hash", "chain_getBlockHash", json!({"hash": [1, 2]})),

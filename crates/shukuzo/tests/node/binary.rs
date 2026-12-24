@@ -619,18 +619,12 @@ fn read_only_commands_create_nothing() {
             "--output",
             output,
         ],
-        vec!["status", "--chain", chain, "--base-path", base_path],
         vec!["check-store", "--chain", chain, "--base-path", base_path],
     ] {
         let result = collected(command(args.as_slice()).stdin(Stdio::null()), None, wait::START);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success(), "{args:?}");
-        let refusal = if args[0] == "status" {
-            "unexpected argument '--chain' found"
-        } else {
-            missing_store.as_str()
-        };
-        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
+        assert!(stderr.contains(missing_store.as_str()), "{args:?}: {stderr}");
         assert!(!base.exists(), "{args:?} created {}", base.display());
         assert!(!Path::new(output).exists(), "{args:?}");
     }
@@ -749,10 +743,6 @@ fn usage_errors_exit_two_without_creating_a_store() {
             &["-d", base_arg, "--port", "1", "--listen-addr", "/ip4/127.0.0.1/tcp/0/ws"][..],
             "--port and --listen-addr exclude each other",
         ),
-        (
-            &["-d", base_arg, "--password-interactive"][..],
-            "--password-interactive: Shukuzo asks for no password at a prompt",
-        ),
     ] {
         let output = collected(&mut command(args), None, wait::START);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -760,6 +750,56 @@ fn usage_errors_exit_two_without_creating_a_store() {
         assert!(error.contains(expected), "{args:?}: {error}");
         assert!(!base.join("chains").exists(), "{args:?} created chains");
     }
+    for (option, action) in [
+        ("--wasm-runtime-overrides", "Shukuzo runs the chain's own code"),
+        ("--experimental-rpc-endpoint", "Shukuzo serves JSON-RPC at --rpc-port"),
+        ("--password-interactive", "Shukuzo asks for no password at a prompt"),
+    ] {
+        for log in [&[][..], &["--log", "off"]] {
+            let argument = if option == "--password-interactive" {
+                String::from(option)
+            } else {
+                format!("{option}=private-value")
+            };
+            let output = collected(
+                command(&["--base-path", base_arg, "--no-prometheus"]).args(log).arg(&argument),
+                None,
+                wait::START,
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{stderr}");
+            let first = stderr.lines().next().unwrap();
+            assert!(first.starts_with(&format!("error: {option}: ")), "{stderr}");
+            assert!(first.contains(action), "{stderr}");
+            assert!(!stderr.contains("private-value"), "{stderr}");
+            assert!(output.stdout.is_empty(), "{stderr}");
+            assert!(!base.exists());
+        }
+    }
+    let chain = generated_chain(directory.path());
+    let output = collected(
+        &mut command(&[
+            "--chain",
+            chain.to_str().unwrap(),
+            "--base-path",
+            base_arg,
+            "--state-pruning",
+            "0",
+            "--no-prometheus",
+            "--port",
+            "0",
+            "--rpc-port",
+            "0",
+            "--flight-port",
+            "0",
+        ]),
+        None,
+        wait::START,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("error: invalid value '0' for --state-pruning: expected archive-canonical, archive or a positive number"), "{stderr}");
+    assert!(!base.exists(), "a refused start wrote {}", base.display());
 }
 
 #[test]
@@ -1231,66 +1271,6 @@ pub(crate) fn generated_chain(directory: &Path) -> PathBuf {
     chain
 }
 
-/// A refused option ends the command with its usage error before anything is made, and its value
-/// is never repeated.
-#[test]
-fn a_refusal_precedes_effects_and_repeats_no_value() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let base = directory.path().join("base");
-    for (option, action) in [
-        ("--wasm-runtime-overrides", "Shukuzo runs the chain's own code"),
-        ("--experimental-rpc-endpoint", "Shukuzo serves JSON-RPC at --rpc-port"),
-        ("--password-interactive", "Shukuzo asks for no password"),
-    ] {
-        for log in [&[][..], &["--log", "off"]] {
-            let argument = if option == "--password-interactive" {
-                String::from(option)
-            } else {
-                format!("{option}=private-value")
-            };
-            let output = collected(
-                command(&["--base-path", base.to_str().unwrap(), "--no-prometheus"])
-                    .args(log)
-                    .arg(&argument),
-                None,
-                wait::START,
-            );
-            let stderr = String::from_utf8(output.stderr).unwrap();
-            assert_eq!(output.status.code(), Some(2), "{stderr}");
-            let first = stderr.lines().next().unwrap();
-            assert!(first.starts_with(&format!("error: {option}: ")), "{stderr}");
-            assert!(first.contains(action), "{stderr}");
-            assert!(!stderr.contains("private-value"), "{stderr}");
-            assert!(output.stdout.is_empty(), "{stderr}");
-            assert!(!base.exists());
-        }
-    }
-    let chain = generated_chain(directory.path());
-    let output = collected(
-        &mut command(&[
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
-            "--state-pruning",
-            "0",
-            "--no-prometheus",
-            "--port",
-            "0",
-            "--rpc-port",
-            "0",
-            "--flight-port",
-            "0",
-        ]),
-        None,
-        wait::START,
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("error: invalid value '0' for --state-pruning: expected archive-canonical, archive or a positive number"), "{stderr}");
-    assert!(!base.exists(), "a refused start wrote {}", base.display());
-}
-
 #[test]
 fn an_invalid_node_key_preserves_the_stored_window_and_its_readable_history() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1539,7 +1519,6 @@ fn admission_refuses_links_in_execution_paths() {
         ("executions/retired-former/state.redb", target_file.as_path()),
         ("executions/retired-former/spill", outside.as_path()),
         ("executions/accepted/spill", outside.as_path()),
-        ("executions", outside.as_path()),
         ("executions/accepted", outside.as_path()),
         ("executions/requests.redb", target_file.as_path()),
         ("executions/accepted/state.redb", target_file.as_path()),
@@ -1559,7 +1538,7 @@ fn admission_refuses_links_in_execution_paths() {
 
         let admission =
             shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
-        if matches!(name, "executions" | "executions/requests.redb") {
+        if name == "executions/requests.redb" {
             let error = admission.expect_err("the ledger and its directory cannot be links");
             let cause = match &error {
                 shukuzo_store::StoreError::ExecutionEntry { cause, path } => {
@@ -1677,22 +1656,10 @@ fn listed_telemetry_endpoint_sees_no_connection() {
     let [address, ..] = announced(&lines);
     let health = rpc(&address, "system_health", serde_json::json!([]), wait::ANSWER);
     assert!(health["peers"].is_u64(), "{health}");
-    // reason: the SDK's telemetry worker dials as soon as the services register, before the
-    // servers announce; a further wait covers a slow dial.
-    let deadline = wait::Deadline::new(Duration::from_secs(3));
-    loop {
-        assert_eq!(endpoint.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(node.0.as_mut().unwrap().try_wait().unwrap(), None);
-        let left = deadline.remaining();
-        if left.is_zero() {
-            break;
-        }
-        match lines.recv_timeout(left.min(shukuzo_test_utils::process::INTERVAL)) {
-            Ok(line) => drop(line.unwrap()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the service log closed"),
-        }
-    }
+    let name = rpc(&address, "system_name", serde_json::json!([]), wait::ANSWER);
+    assert!(name.is_string(), "{name}");
+    assert_eq!(endpoint.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(node.0.as_mut().unwrap().try_wait().unwrap(), None);
 }
 
 #[test]

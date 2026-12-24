@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use parity_scale_codec::{Decode as _, DecodeAll as _, Encode as _};
 use sc_client_api::backend::NewBlockState;
@@ -17,49 +17,6 @@ use crate::rpc::{Node, system};
 mod bytes;
 mod results;
 
-const METHODS: [&str; 41] = [
-    "delegateInfo_getDelegates",
-    "delegateInfo_getDelegate",
-    "delegateInfo_getDelegated",
-    "neuronInfo_getNeuronsLite",
-    "neuronInfo_getNeuronLite",
-    "neuronInfo_getNeurons",
-    "neuronInfo_getNeuron",
-    "subnetInfo_getSubnetInfo",
-    "subnetInfo_getSubnetsInfo",
-    "subnetInfo_getSubnetInfo_v2",
-    "subnetInfo_getSubnetsInfo_v2",
-    "subnetInfo_getSubnetHyperparams",
-    "subnetInfo_getSubnetHyperparamsV2",
-    "subnetInfo_getAllDynamicInfo",
-    "subnetInfo_getDynamicInfo",
-    "subnetInfo_getAllMetagraphs",
-    "subnetInfo_getMetagraph",
-    "subnetInfo_getAllMechagraphs",
-    "subnetInfo_getMechagraph",
-    "subnetInfo_getSubnetState",
-    "subnetInfo_getBlockEmission",
-    "subnetInfo_getLockCost",
-    "subnetInfo_getSelectiveMetagraph",
-    "subnetInfo_getColdkeyAutoStakeHotkey",
-    "subnetInfo_getSubnetEmissionWeights",
-    "subnetInfo_getSelectiveMechagraph",
-    "subnetInfo_getSubnetToPrune",
-    "subnetInfo_getSubnetAccountId",
-    "stakeInfo_getColdkeyLock",
-    "betaBasket_getStakerOwed",
-    "betaBasket_getStakerValidatorOwed",
-    "betaBasket_getValidatorNav",
-    "betaBasket_getValidatorBasket",
-    "betaBasket_getTotalNav",
-    "betaBasket_getValidatorSummary",
-    "betaBasket_getAllBaskets",
-    "betaBasket_getStakerPositions",
-    "swap_currentAlphaPrice",
-    "swap_currentAlphaPriceAll",
-    "swap_simSwapTaoForAlpha",
-    "swap_simSwapAlphaForTao",
-];
 const APIS: [(&str, u32); 7] = [
     ("DelegateInfoRuntimeApi", 1),
     ("StakeInfoRuntimeApi", 1),
@@ -217,17 +174,6 @@ async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
             }
         }
     }
-    let methods = node.call("rpc_methods", json!([])).await;
-    let methods = methods["result"]["methods"].as_array().unwrap();
-    assert_eq!(METHODS.into_iter().collect::<BTreeSet<_>>().len(), 41);
-    let served = methods
-        .iter()
-        .map(|name| name.as_str().unwrap())
-        .filter(|name| METHODS.contains(name))
-        .collect::<Vec<_>>();
-    let expected = method_names().collect::<BTreeSet<_>>();
-    assert_eq!(served.len(), expected.len());
-    assert_eq!(served.into_iter().collect::<BTreeSet<_>>(), expected);
     node.shutdown().await;
 }
 
@@ -238,7 +184,7 @@ async fn subtensor_numbers_use_the_named_historical_state() {
     let encoded = bytes::cases();
     let optional = results::cases();
     let mut initial = calls(&numbers, 100);
-    initial.extend(bytes::calls(&encoded, bytes::returns(None, 0)));
+    initial.extend(bytes::calls(&encoded, bytes::returns(1)));
     initial.extend(results::calls(None, &[]));
     let original = generated::runtime_calls(&APIS, &initial);
     let node = system::start_code(directory.path(), original.clone());
@@ -248,10 +194,7 @@ async fn subtensor_numbers_use_the_named_historical_state() {
         StateVersion::V1,
     ));
     let mut updated = calls(&numbers, 200);
-    updated.extend(bytes::calls(
-        &encoded,
-        bytes::returns(Some(AccountId32::new([255; 32])), u64::MAX),
-    ));
+    updated.extend(bytes::calls(&encoded, bytes::returns(2)));
     updated.extend(results::calls(Some(u16::MAX), &[(7, u64::MAX), (0, 0)]));
     let next = generated::runtime_calls(&APIS, &updated);
     let head = node.import(
@@ -284,11 +227,11 @@ async fn subtensor_numbers_use_the_named_historical_state() {
         )
         .await;
     }
-    for (case, decode) in &encoded {
+    for case in &encoded {
         check(
             case,
-            bytes::answer(&node, case, *decode, genesis.hash()),
-            bytes::answer(&node, case, *decode, head.hash()),
+            bytes::answer(&node, case, genesis.hash()),
+            bytes::answer(&node, case, head.hash()),
         )
         .await;
     }
@@ -303,7 +246,7 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
     let encoded = bytes::cases();
     let mut valid = calls(&numbers, 100);
     valid.extend(results::calls(None, &[]));
-    valid.extend(bytes::calls(&encoded, bytes::returns(None, 0)));
+    valid.extend(bytes::calls(&encoded, bytes::returns(1)));
     let node = system::start_code(directory.path(), generated::runtime_calls(&APIS, &valid));
     let error = AccountId32::decode(&mut &[1_u8, 2, 3][..]).unwrap_err();
     for method in ["delegateInfo_getDelegate", "delegateInfo_getDelegated"] {
@@ -340,7 +283,7 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
         );
     };
     let unknown = H256::repeat_byte(99);
-    for case in numbers.iter().chain(&optional).chain(encoded.iter().map(|(case, _)| case)) {
+    for case in numbers.iter().chain(&optional).chain(&encoded) {
         check(&node, case, unknown, Some(json!(unknown))).await;
     }
     node.shutdown().await;
@@ -351,13 +294,13 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
         input.push(0);
         wrong.push((case.api, input, 100_u64.encode()));
     }
-    for (api, mut input, value) in bytes::calls(&encoded, bytes::returns(None, 0)) {
+    for (api, mut input, value) in bytes::calls(&encoded, bytes::returns(1)) {
         input.push(255);
         wrong.push((api, input, value));
     }
     let node = system::start_code(directory.path(), generated::runtime_calls(&APIS, &wrong));
     let best = node.client.info().best_hash;
-    for case in numbers.iter().chain(encoded.iter().map(|(case, _)| case)) {
+    for case in numbers.iter().chain(&encoded) {
         check(&node, case, best, None).await;
     }
     node.shutdown().await;

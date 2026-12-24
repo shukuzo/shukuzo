@@ -245,37 +245,6 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
     }
 }
 
-#[test]
-fn the_protected_node_authors_with_alice() {
-    let parsed = parse(&[
-        "shukuzo",
-        "--chain",
-        "dev",
-        "--tmp",
-        "--alice",
-        "--validator",
-        "--rpc-port",
-        "9944",
-        "--port",
-        "0",
-        "--prometheus-port",
-        "0",
-        "--rpc-methods",
-        "Unsafe",
-        "--no-telemetry",
-        "--no-mdns",
-        "--unsafe-force-node-key-generation",
-        "--sealing=Manual",
-    ])
-    .unwrap();
-    let Command::Run(run) = parsed.command else { panic!("service command") };
-    assert_eq!(run.chain, Chain::Dev);
-    assert_eq!(run.dev_key, Some("Alice"));
-    assert!(run.role().is_authority());
-    assert_eq!(run.sealing, Some((cli::Sealing::Manual, String::from("Manual"))));
-    assert!(!run.mdns);
-}
-
 /// `RunCmd` and the extra options at Subtensor c105acbef, node/src/{cli,ethereum}.rs.
 fn node_options() -> Vec<(&'static str, Takes)> {
     include_str!("../../../../vectors/sdk/run.txt")

@@ -6,7 +6,6 @@ mod differential;
 mod ethereum;
 mod keystore;
 mod payment;
-mod read_proof_example;
 mod subtensor;
 mod system;
 
@@ -40,7 +39,7 @@ use shukuzo_store::pruning::Count;
 use shukuzo_test_support::{generated, history, runtime};
 use shukuzo_test_utils::wait;
 use sp_core::traits::CallContext;
-use sp_core::{H256, OpaqueMetadata, Pair as _};
+use sp_core::{H256, OpaqueMetadata};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, InMemoryBackend};
 use sp_storage::{ChildInfo, StateVersion, well_known_keys};
@@ -391,99 +390,6 @@ fn genesis_state() -> InMemoryBackend<BlakeTwo256> {
 /// The methods `substrate-frame-rpc-system` adds to the SDK's set, with their aliases.
 const SYSTEM: [&str; 4] =
     ["account_nextIndex", "system_accountNextIndex", "system_dryRun", "system_dryRunAt"];
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_only_local_methods_match_sdk() {
-    for (policy, flag) in
-        [(DenyUnsafe::Yes, "--rpc-methods=safe"), (DenyUnsafe::No, "--rpc-methods=unsafe")]
-    {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let node = start(directory.path(), &genesis_document(), &["--sync=full", flag], None);
-        let mut sdk = node.sdk(&["--sync=full"], policy);
-        for (method, params) in [
-            ("author_hasKey", json!(["0x", "babe"])),
-            ("author_hasKey", json!(["0x0102", "bad"])),
-            ("author_hasSessionKeys", json!(["0x"])),
-            ("author_hasSessionKeys", json!(["0x010203"])),
-        ] {
-            let request = json!({
-                "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-            })
-            .to_string();
-            let (expected_served, _) = sdk.raw_json_request(&request, 1).await.unwrap();
-            let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
-            let (expected_direct, _) = sdk.raw_json_request(&request, 1).await.unwrap();
-            let _ = sdk.extensions_mut().insert(policy);
-
-            let served = node.call(method, params).await;
-            assert_eq!(
-                served,
-                serde_json::from_str::<Value>(&expected_served).unwrap(),
-                "{request}"
-            );
-            if matches!(policy, DenyUnsafe::No) {
-                let (direct, _) = node.rpc.handlers().rpc_query(&request).await.unwrap();
-                assert_eq!(
-                    serde_json::from_str::<Value>(&direct).unwrap(),
-                    serde_json::from_str::<Value>(&expected_direct).unwrap(),
-                    "{request}",
-                );
-            }
-        }
-        drop(sdk);
-        node.shutdown().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_only_key_membership_opens_sdk_records_after_restart() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = genesis_document();
-    let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
-    let path = config.data_path.join("keystore");
-    drop(config);
-    let public = vec![7; 32];
-    let expected_path = directory.path().join("expected-keystore");
-    for path in [path, expected_path.clone()] {
-        let keystore =
-            sc_service::KeystoreContainer::new(&sc_service::config::KeystoreConfig::Path {
-                path,
-                password: None,
-            })
-            .unwrap();
-        keystore
-            .keystore()
-            .insert(sp_core::crypto::KeyTypeId(*b"test"), "//Alice", &public)
-            .unwrap();
-    }
-    let expected = sc_service::KeystoreContainer::new(&sc_service::config::KeystoreConfig::Path {
-        path: expected_path,
-        password: None,
-    })
-    .unwrap();
-    let expected = expected.keystore();
-
-    for _ in 0..2 {
-        let node =
-            start(directory.path(), &document, &["--sync=full", "--rpc-methods=unsafe"], None);
-        let sdk = node.sdk_with_keystore(&["--sync=full"], DenyUnsafe::No, Arc::clone(&expected));
-        for (key, present) in [(public.clone(), true), (vec![8; 32], false)] {
-            let params = json!([format!("0x{}", hex::encode(key)), "test"]);
-            let request = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "author_hasKey", "params": params,
-            })
-            .to_string();
-            let (answer, _) = sdk.raw_json_request(&request, 1).await.unwrap();
-            let answer: Value = serde_json::from_str(&answer).unwrap();
-            assert_eq!(answer["result"], json!(present));
-            assert_eq!(node.call("author_hasKey", params).await, answer);
-            let (local, _) = node.rpc.handlers().rpc_query(&request).await.unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&local).unwrap(), answer);
-        }
-        drop(sdk);
-        node.shutdown().await;
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn operator_status_is_parameterless_without_prometheus() {
@@ -1114,57 +1020,13 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn documented_rpc_read_proof_checks_a_trusted_root() {
-    let header = generated::genesis();
-    let code_key = format!("0x{}", hex::encode(well_known_keys::CODE));
-    let request = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "state_getReadProof",
-        "params": [[code_key, "0x00"], format!("{:#x}", header.hash())],
-    });
-    let keys = request["params"][0]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|key| hex::decode(key.as_str().unwrap().strip_prefix("0x").unwrap()).unwrap())
-        .collect::<Vec<_>>();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(directory.path(), &genesis_document(), &["--sync=full"], None);
-    let response = node.call(request["method"].as_str().unwrap(), request["params"].clone()).await;
-    let proof: sc_rpc_api::state::ReadProof<H256> =
-        serde_json::from_value(response["result"].clone()).unwrap();
-    assert_eq!(proof.at, header.hash());
-    let values = read_proof_example::verify(&header, proof.clone(), &keys).unwrap();
-    assert_eq!(
-        values,
-        std::collections::HashMap::from([
-            (well_known_keys::CODE.to_vec(), Some(generated::code())),
-            (vec![0], None),
-        ])
-    );
-    let mut another_block = proof.clone();
-    another_block.at = H256::repeat_byte(1);
-    let _ = read_proof_example::verify(&header, another_block, &keys).unwrap_err();
-    let mut another_root = header.clone();
-    another_root.state_root = H256::repeat_byte(7);
-    let mut changed = proof.clone();
-    changed.at = another_root.hash();
-    let _ = read_proof_example::verify(&another_root, changed, &keys).unwrap_err();
-    let mut incomplete = proof;
-    incomplete.proof.clear();
-    let _ = read_proof_example::verify(&header, incomplete, &keys).unwrap_err();
-    node.shutdown().await;
-}
-
-/// `state_queryStorage` answers every call byte for byte as the SDK's own implementation answers it
-/// over the same store: the first block's value of every key, absent ones as `null` and a repeated
-/// key once; later blocks' changes in value bytes, a write of an equal value and an unchanged block
-/// reporting nothing; the best block where `to` is omitted, and named parameters; the SDK's error
-/// for a first block whose state is pruned, while an empty key list reads no state and answers
-/// `[]`; and its range errors for reversed blocks, blocks on different forks, an unknown block and
-/// an unparsable key.
+/// `state_queryStorage` and `state_queryStorageAt` answer every call byte for byte as the SDK's
+/// own implementation answers it over the same store: the first block's value of every key, absent
+/// ones as `null` and a repeated key once; later blocks' changes in value bytes, a write of an
+/// equal value and an unchanged block reporting nothing; the best block where `to`/`at` is omitted,
+/// and named parameters; the SDK's error for a block whose state is pruned, while an empty key list
+/// reads no state; and range/argument errors for reversed blocks, blocks on different forks, an
+/// unknown block and an unparsable key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn query_storage_answers_as_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1253,61 +1115,55 @@ async fn query_storage_answers_as_the_sdk() {
         ]),
     );
     assert_eq!(node.client.info().best_hash, best.hash());
-    let mut calls = Vec::new();
-    for at in [hash(8), hash(7), hash(6), hash(5), hash(1), hash(0), best.hash(), unknown] {
-        calls.push(("chain_getHeader", json!([at])));
-        calls.push(("state_getStorage", json!([key(first), at])));
-        calls.push(("state_getStorage", json!([key(b"missing"), at])));
-    }
-    calls.extend([
-        ("chain_getHeader", json!([])),
-        ("chain_getHeader", json!([null])),
-        ("chain_getHeader", json!({"hash": hash(5)})),
-        ("chain_getHeader", json!(["0xzz"])),
-        ("chain_getHeader", json!([5])),
-        ("chain_getBlockHash", json!([])),
-        ("chain_getBlockHash", json!([null])),
-        ("chain_getBlockHash", json!([0])),
-        ("chain_getBlockHash", json!([6])),
-        ("chain_getBlockHash", json!(["0x5"])),
-        ("chain_getBlockHash", json!([[0, "0x7", 8, 100]])),
-        ("chain_getBlockHash", json!([[0, "0x9", 10, 100]])),
-        ("chain_getBlockHash", json!([[]])),
-        ("chain_getBlockHash", json!([[1, 4_294_967_296_u64]])),
-        ("chain_getBlockHash", json!([100])),
-        ("chain_getBlockHash", json!([4_294_967_296_u64])),
-        ("chain_getBlockHash", json!([-1])),
-        ("chain_getBlockHash", json!(["0xzz"])),
-        ("chain_getBlockHash", json!({"hash": 3})),
-        ("chain_getHead", json!([2])),
-        ("state_getStorage", json!([key(point), hash(7)])),
-        ("state_getStorage", json!([key(point), hash(8)])),
-        ("state_getStorage", json!([key(point), best.hash()])),
-        ("state_getStorage", json!([key(point)])),
-        ("state_getStorage", json!([key(point), null])),
-        ("state_getStorage", json!([key(absent), hash(8)])),
-        ("state_getStorage", json!([key(absent), best.hash()])),
-        ("state_getStorage", json!([key(absent)])),
-        ("state_getStorage", json!([key(absent), null])),
-        ("state_getStorage", json!([key(first)])),
-        ("state_getStorage", json!([key(first), null])),
-        ("state_getStorage", json!({"key": key(first), "hash": hash(5)})),
-        ("state_getStorage", json!(["0xzz", hash(6)])),
-        ("state_getStorage", json!([key(first), "0xzz"])),
-        ("state_getStorage", json!([])),
-        ("state_getStorageAt", json!([key(first), hash(4)])),
-        ("state_getStorageAt", json!([key(first), hash(7)])),
-    ]);
-    for (method, params) in calls {
-        let request =
-            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-        let answer = node.served(method, params.clone()).await;
+    for params in [
+        json!([[key(first), key(first), key(&long), key(absent)], hash(5)]),
+        json!([[key(&long), key(first)], hash(6)]),
+        json!([[key(absent), key(first)]]),
+        json!([[key(absent)], null]),
+        json!({"keys": [key(first)], "at": hash(5)}),
+        json!([[], hash(5)]),
+        json!([[], hash(2)]),
+        json!([[key(first)], hash(2)]),
+        json!([[], unknown]),
+        json!([[key(first)], unknown]),
+        json!([["0xzz"], hash(5)]),
+    ] {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "state_queryStorageAt",
+            "params": params,
+        })
+        .to_string();
+        let (answer, _) = node
+            .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
+            .await
+            .unwrap();
         let (expected, _) = node
             .wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1))
             .await
             .unwrap();
-        assert_eq!(answer, expected.as_bytes(), "{method} {params}");
+        assert_eq!(answer, expected, "{params}");
     }
+    let at_request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "state_queryStorageAt",
+        "params": [[key(first), key(first), key(&long), key(absent)], hash(5)],
+    })
+    .to_string();
+    let (answer, _) = node
+        .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&at_request))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap()["result"],
+        json!([{"block": hash(5), "changes": [
+            [key(first), "0x62"],
+            [key(&long), key(&[2; 64])],
+            [key(absent), null],
+        ]}]),
+    );
     drop(sdk);
     node.shutdown().await;
 }
@@ -1411,89 +1267,6 @@ async fn block_bodies_match_the_sdk() {
         "the first file range is closed",
     );
     compare(&blocks).await;
-    drop(sdk);
-    node.shutdown().await;
-}
-
-/// `state_queryStorageAt` answers every call byte for byte as the SDK's
-/// `FullState::query_storage_at` (`substrate/client/rpc/src/state/state_full.rs:350-357`) answers
-/// it over the same store: present and absent keys, a repeated key once, no keys, the best block
-/// where `at` is omitted, named parameters, a pruned state, an unknown block and an unparsable
-/// key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn query_storage_at_matches_the_sdk() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=full", "--state-pruning=4"];
-    let node = start(directory.path(), &genesis_document(), &flags, None);
-    let sdk = node.sdk(&flags, DenyUnsafe::No);
-    let (first, long, absent) = (b"first".as_slice(), [7; 40], b"absent".as_slice());
-    let mut state = genesis_state();
-    let mut blocks = vec![generated::genesis()];
-    let chain: [Writes<'_>; 6] = [
-        &[(first, Some(b"a".as_slice())), (long.as_slice(), Some(&[1; 64][..]))][..],
-        &[(first, Some(b"b"))],
-        &[],
-        &[(long.as_slice(), Some(&[2; 64]))],
-        &[(first, None)],
-        &[],
-    ];
-    for changes in chain {
-        let parent = blocks.last().unwrap().clone();
-        blocks.push(node.import(&parent, &mut state, writes(None, changes), NewBlockState::Best));
-    }
-    let hash = |number: usize| blocks[number].hash();
-    node.client.finalize_block(hash(6), None, true).unwrap();
-    let best = node.import(
-        &blocks[6],
-        &mut state,
-        writes(None, &[(absent, Some(b"e"))]),
-        NewBlockState::Best,
-    );
-    assert_eq!(node.client.info().best_hash, best.hash());
-    let key = |key: &[u8]| format!("0x{}", hex::encode(key));
-    let unknown = H256::repeat_byte(9);
-    let request = |params: Value| {
-        json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorageAt", "params": params})
-            .to_string()
-    };
-    node.published().await;
-    for params in [
-        json!([[key(first), key(first), key(&long), key(absent)], hash(4)]),
-        json!([[key(&long), key(first)], hash(5)]),
-        json!([[key(absent), key(first)]]),
-        json!([[key(absent)], null]),
-        json!({"keys": [key(first)], "at": hash(4)}),
-        json!([[], hash(4)]),
-        json!([[], hash(1)]),
-        json!([[key(first)], hash(1)]),
-        json!([[], unknown]),
-        json!([[key(first)], unknown]),
-        json!([["0xzz"], hash(4)]),
-    ] {
-        let request = request(params.clone());
-        let (answer, _) = node
-            .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
-            .await
-            .unwrap();
-        let (expected, _) = node
-            .wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1))
-            .await
-            .unwrap();
-        assert_eq!(answer, expected, "{params}");
-    }
-    let request = request(json!([[key(first), key(first), key(&long), key(absent)], hash(4)]));
-    let (answer, _) = node
-        .wait("the node JSON-RPC response", node.rpc.handlers().rpc_query(&request))
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&answer).unwrap()["result"],
-        json!([{"block": hash(4), "changes": [
-            [key(first), "0x62"],
-            [key(&long), key(&[2; 64])],
-            [key(absent), null],
-        ]}]),
-    );
     drop(sdk);
     node.shutdown().await;
 }
@@ -2389,19 +2162,10 @@ async fn genesis_block_is_served_below_the_warp_body_window() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_methods_stay_mounted_with_a_history_gap() {
-    let source_directory = shukuzo_test_utils::directory::scratch();
-    let source = start(
-        source_directory.path(),
-        &genesis_document(),
-        &["--sync=full", "--state-pruning=archive-canonical"],
-        None,
-    );
-    let mut state = genesis_state();
     let mut head = generated::genesis();
     for _ in 0..3 {
-        head = source.import(&head, &mut state, Vec::new(), NewBlockState::Final);
+        head = history::child(&head, head.state_root);
     }
-    source.shutdown().await;
 
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];

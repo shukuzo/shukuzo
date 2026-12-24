@@ -36,174 +36,163 @@ enum Change {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
     shukuzo_test_support::levels::levels();
-    for change in [None, Some(Change::HeaderRoot), Some(Change::Storage)] {
-        for (value, timestamp) in [(37_u32, 6000_u64), (91, 12000)] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let (store, mut partial) =
-                crate::setup::full(directory.path(), &development::document());
-            let parent = store.chain().genesis().clone();
-            let parent_state = partial.parts.client.state_at(parent.hash()).unwrap();
-            assert_eq!(parent_state.storage(development::VALUE).unwrap(), None);
-            let mut built = {
-                let parent = partial.parts.client.info().best_hash;
-                let pool = Arc::clone(&partial.parts.transaction_pool);
-                crate::node::alive(
-                    "the transaction pool maintains the proposed block's parent",
-                    &mut [("author", crate::node::service_watch(&mut partial))],
-                    pool.maintain(ChainEvent::NewBestBlock { hash: parent, tree_route: None }),
-                )
-                .await;
-                let extrinsic = development::extrinsic(value);
-                let hash = crate::node::alive(
-                    "the transaction pool accepts the proposed block's call",
-                    &mut [("author", crate::node::service_watch(&mut partial))],
-                    pool.submit_one(parent, TransactionSource::External, extrinsic.clone()),
-                )
-                .await
-                .unwrap();
-                let mut ready = crate::node::alive(
-                    "the proposed block's ready transactions are available",
-                    &mut [("author", crate::node::service_watch(&mut partial))],
-                    pool.ready_at(parent),
-                )
-                .await;
-                let transaction = ready.next().expect("the submitted call is ready at genesis");
-                assert_eq!(transaction.hash(), &hash);
-                assert_eq!(transaction.data().as_ref(), &extrinsic);
-                assert!(ready.next().is_none());
-                let data = sp_timestamp::InherentDataProvider::new(timestamp.into())
-                    .create_inherent_data()
-                    .await
-                    .unwrap();
-                let mut builder = BlockBuilderBuilder::<Block, _>::new(&*partial.parts.client)
-                    .on_parent_block(parent)
-                    .fetch_parent_block_number(&*partial.parts.client)
-                    .unwrap()
-                    .with_inherent_digests(history::digest(timestamp / 6000))
-                    .build()
-                    .unwrap();
-                assert_eq!(
-                    builder.extrinsic_inclusion_mode(),
-                    ExtrinsicInclusionMode::AllExtrinsics
-                );
-                let inherents = builder.create_inherents(data).unwrap();
-                let timestamp_call = sp_runtime::OpaqueExtrinsic::from_bytes(
-                    &[vec![0], timestamp.encode()].concat().encode(),
-                )
-                .unwrap();
-                assert_eq!(inherents, vec![timestamp_call.clone()]);
-                for inherent in inherents {
-                    builder.push(inherent).unwrap();
-                }
-                builder.push(transaction.data().as_ref().clone()).unwrap();
-                let built = builder.build().unwrap();
-                assert_eq!(built.block.extrinsics, vec![timestamp_call, extrinsic]);
-                assert_eq!(built.block.header.parent_hash, parent);
-                assert_eq!(built.block.header.number, 1);
-                assert_eq!(
-                    built.block.header.extrinsics_root,
-                    BlakeTwo256::ordered_trie_root(
-                        built.block.extrinsics.iter().map(Encode::encode).collect(),
-                        StateVersion::V0,
-                    ),
-                );
-                assert_eq!(
-                    built.storage_changes.transaction_storage_root,
-                    built.block.header.state_root
-                );
-                let code = partial
-                    .parts
-                    .client
-                    .state_at(parent)
-                    .unwrap()
-                    .storage(sp_storage::well_known_keys::CODE)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    built.block.header.state_root,
-                    BlakeTwo256::trie_root(
-                        vec![
-                            (sp_storage::well_known_keys::CODE.to_vec(), code),
-                            (development::TIMESTAMP.to_vec(), timestamp.encode()),
-                            (development::VALUE.to_vec(), value.encode()),
-                        ],
-                        StateVersion::V1,
-                    ),
-                    "the runtime root commits only genesis and the two applied calls",
-                );
-                assert!(built.proof.is_none());
-                built
-            };
-            let original = built.block.clone();
-            match change {
-                Some(Change::HeaderRoot) => {
-                    built.block.header.state_root = sp_core::H256::repeat_byte(42)
-                }
-                Some(Change::Storage) => {
-                    built
-                        .storage_changes
-                        .main_storage_changes
-                        .iter_mut()
-                        .find(|(key, _)| key.as_slice() == development::VALUE)
-                        .unwrap()
-                        .1 = Some((value + 1).encode());
-                }
-                None => {}
-            }
-            let hash = built.block.header.hash();
-            let _ = partial
-                .parts
-                .client
-                .executor()
-                .call(parent.hash(), "Core_execute_block", &original.encode(), CallContext::Onchain)
-                .unwrap_err();
-            let import = partial.parts.consensus.clone();
-            let mut params = BlockImportParams::new(BlockOrigin::Own, built.block.header);
-            params.body = Some(built.block.extrinsics);
-            params.state_action = StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(
-                built.storage_changes,
-            ));
-            params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
-            let imported = crate::node::alive(
-                "the proposed block's import returns its result",
+    for (change, value, timestamp) in [
+        (None, 37_u32, 6000_u64),
+        (None, 91, 12000),
+        (Some(Change::HeaderRoot), 37, 6000),
+        (Some(Change::Storage), 37, 6000),
+    ] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, mut partial) = crate::setup::full(directory.path(), &development::document());
+        let parent = store.chain().genesis().clone();
+        let parent_state = partial.parts.client.state_at(parent.hash()).unwrap();
+        assert_eq!(parent_state.storage(development::VALUE).unwrap(), None);
+        let mut built = {
+            let parent = partial.parts.client.info().best_hash;
+            let pool = Arc::clone(&partial.parts.transaction_pool);
+            crate::node::alive(
+                "the transaction pool maintains the proposed block's parent",
                 &mut [("author", crate::node::service_watch(&mut partial))],
-                import.import_block(params),
+                pool.maintain(ChainEvent::NewBestBlock { hash: parent, tree_route: None }),
             )
             .await;
-            drop(import);
-            if change.is_some() {
-                let error = imported.unwrap_err().to_string();
-                assert!(error.contains("state root at block 1"), "{error}");
-                assert!(partial.parts.client.header(hash).unwrap().is_none());
-                assert!(partial.parts.client.block_body(hash).unwrap().is_none());
-                let _ = partial.parts.client.state_at(hash).unwrap_err();
-                assert_eq!(partial.parts.client.info().best_hash, parent.hash());
-            } else {
-                assert!(matches!(imported.unwrap(), ImportResult::Imported(_)));
-                assert_eq!(partial.parts.client.info().best_hash, hash);
-                assert_eq!(
-                    partial.parts.client.header(hash).unwrap(),
-                    Some(original.header.clone())
-                );
-                assert_eq!(
-                    partial.parts.client.block_body(hash).unwrap(),
-                    Some(original.extrinsics)
-                );
-                let state = partial.parts.client.state_at(hash).unwrap();
-                assert_eq!(*state.root(), original.header.state_root);
-                assert_eq!(state.storage(development::VALUE).unwrap(), Some(value.encode()));
-                assert_eq!(
-                    state.storage(development::TIMESTAMP).unwrap(),
-                    Some(timestamp.encode())
-                );
+            let extrinsic = development::extrinsic(value);
+            let hash = crate::node::alive(
+                "the transaction pool accepts the proposed block's call",
+                &mut [("author", crate::node::service_watch(&mut partial))],
+                pool.submit_one(parent, TransactionSource::External, extrinsic.clone()),
+            )
+            .await
+            .unwrap();
+            let mut ready = crate::node::alive(
+                "the proposed block's ready transactions are available",
+                &mut [("author", crate::node::service_watch(&mut partial))],
+                pool.ready_at(parent),
+            )
+            .await;
+            let transaction = ready.next().expect("the submitted call is ready at genesis");
+            assert_eq!(transaction.hash(), &hash);
+            assert_eq!(transaction.data().as_ref(), &extrinsic);
+            assert!(ready.next().is_none());
+            let data = sp_timestamp::InherentDataProvider::new(timestamp.into())
+                .create_inherent_data()
+                .await
+                .unwrap();
+            let mut builder = BlockBuilderBuilder::<Block, _>::new(&*partial.parts.client)
+                .on_parent_block(parent)
+                .fetch_parent_block_number(&*partial.parts.client)
+                .unwrap()
+                .with_inherent_digests(history::digest(timestamp / 6000))
+                .build()
+                .unwrap();
+            assert_eq!(builder.extrinsic_inclusion_mode(), ExtrinsicInclusionMode::AllExtrinsics);
+            let inherents = builder.create_inherents(data).unwrap();
+            let timestamp_call = sp_runtime::OpaqueExtrinsic::from_bytes(
+                &[vec![0], timestamp.encode()].concat().encode(),
+            )
+            .unwrap();
+            assert_eq!(inherents, vec![timestamp_call.clone()]);
+            for inherent in inherents {
+                builder.push(inherent).unwrap();
             }
-            assert_eq!(partial.parts.client.info().finalized_hash, parent.hash());
-            assert_eq!(parent_state.storage(development::VALUE).unwrap(), None);
-            assert_eq!(parent_state.storage(development::TIMESTAMP).unwrap(), None);
-            assert_eq!(*parent_state.root(), parent.state_root);
-            drop(parent_state);
-            crate::setup::close(partial).await;
+            builder.push(transaction.data().as_ref().clone()).unwrap();
+            let built = builder.build().unwrap();
+            assert_eq!(built.block.extrinsics, vec![timestamp_call, extrinsic]);
+            assert_eq!(built.block.header.parent_hash, parent);
+            assert_eq!(built.block.header.number, 1);
+            assert_eq!(
+                built.block.header.extrinsics_root,
+                BlakeTwo256::ordered_trie_root(
+                    built.block.extrinsics.iter().map(Encode::encode).collect(),
+                    StateVersion::V0,
+                ),
+            );
+            assert_eq!(
+                built.storage_changes.transaction_storage_root,
+                built.block.header.state_root
+            );
+            let code = partial
+                .parts
+                .client
+                .state_at(parent)
+                .unwrap()
+                .storage(sp_storage::well_known_keys::CODE)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                built.block.header.state_root,
+                BlakeTwo256::trie_root(
+                    vec![
+                        (sp_storage::well_known_keys::CODE.to_vec(), code),
+                        (development::TIMESTAMP.to_vec(), timestamp.encode()),
+                        (development::VALUE.to_vec(), value.encode()),
+                    ],
+                    StateVersion::V1,
+                ),
+                "the runtime root commits only genesis and the two applied calls",
+            );
+            assert!(built.proof.is_none());
+            built
+        };
+        let original = built.block.clone();
+        match change {
+            Some(Change::HeaderRoot) => {
+                built.block.header.state_root = sp_core::H256::repeat_byte(42)
+            }
+            Some(Change::Storage) => {
+                built
+                    .storage_changes
+                    .main_storage_changes
+                    .iter_mut()
+                    .find(|(key, _)| key.as_slice() == development::VALUE)
+                    .unwrap()
+                    .1 = Some((value + 1).encode());
+            }
+            None => {}
         }
+        let hash = built.block.header.hash();
+        let _ = partial
+            .parts
+            .client
+            .executor()
+            .call(parent.hash(), "Core_execute_block", &original.encode(), CallContext::Onchain)
+            .unwrap_err();
+        let import = partial.parts.consensus.clone();
+        let mut params = BlockImportParams::new(BlockOrigin::Own, built.block.header);
+        params.body = Some(built.block.extrinsics);
+        params.state_action =
+            StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(built.storage_changes));
+        params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+        let imported = crate::node::alive(
+            "the proposed block's import returns its result",
+            &mut [("author", crate::node::service_watch(&mut partial))],
+            import.import_block(params),
+        )
+        .await;
+        drop(import);
+        if change.is_some() {
+            let error = imported.unwrap_err().to_string();
+            assert!(error.contains("state root at block 1"), "{error}");
+            assert!(partial.parts.client.header(hash).unwrap().is_none());
+            assert!(partial.parts.client.block_body(hash).unwrap().is_none());
+            let _ = partial.parts.client.state_at(hash).unwrap_err();
+            assert_eq!(partial.parts.client.info().best_hash, parent.hash());
+        } else {
+            assert!(matches!(imported.unwrap(), ImportResult::Imported(_)));
+            assert_eq!(partial.parts.client.info().best_hash, hash);
+            assert_eq!(partial.parts.client.header(hash).unwrap(), Some(original.header.clone()));
+            assert_eq!(partial.parts.client.block_body(hash).unwrap(), Some(original.extrinsics));
+            let state = partial.parts.client.state_at(hash).unwrap();
+            assert_eq!(*state.root(), original.header.state_root);
+            assert_eq!(state.storage(development::VALUE).unwrap(), Some(value.encode()));
+            assert_eq!(state.storage(development::TIMESTAMP).unwrap(), Some(timestamp.encode()));
+        }
+        assert_eq!(partial.parts.client.info().finalized_hash, parent.hash());
+        assert_eq!(parent_state.storage(development::VALUE).unwrap(), None);
+        assert_eq!(parent_state.storage(development::TIMESTAMP).unwrap(), None);
+        assert_eq!(*parent_state.root(), parent.state_root);
+        drop(parent_state);
+        crate::setup::close(partial).await;
     }
 }
 

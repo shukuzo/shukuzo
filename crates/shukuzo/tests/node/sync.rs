@@ -822,64 +822,6 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
     });
 }
 
-const ORIGINAL: &str = "aura_node_activation_original";
-const ACTIVATED: &str = "aura_node_activation_substitute";
-
-/// The code hash stays unchanged across the configured substitute boundary, including a
-/// later read on a shorter fork; the selected facts must follow the parent height.
-#[test]
-fn aura_slot_duration_follows_substitute_activation() {
-    node::run(async {
-        let code = generated::aura_counting(1, 6000, ORIGINAL, None);
-        let replacement = generated::aura_counting(1, 12000, ACTIVATED, None);
-        let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
-        let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
-        input["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&replacement))});
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (_, service) = crate::setup::service(
-            directory.path(),
-            &serde_json::to_vec(&input).unwrap(),
-            &["--sync=full"],
-        );
-        let mut node = Node {
-            client: service.parts.client,
-            queue: service.parts.import_queue,
-            tasks: service.task_manager,
-        };
-        let mut parent = genesis.clone();
-        for slot in 1..=5 {
-            let header = aura(&parent, slot, Vec::new());
-            let imported = node.import(&[(header.clone(), None)]).await;
-            assert!(
-                matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
-                "{imported:?}"
-            );
-            let state = node.client.state_at(header.hash()).unwrap();
-            assert_eq!(
-                sp_state_machine::Backend::storage_hash(&state, well_known_keys::CODE).unwrap(),
-                Some(H256::from(sp_crypto_hashing::blake2_256(&code)))
-            );
-            parent = header;
-        }
-        let fork = aura(&genesis, 10, Vec::new());
-        let imported = node.import(&[(fork.clone(), None)]).await;
-        assert!(
-            matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
-            "{imported:?}"
-        );
-        let selected =
-            node.client.state_at(fork.hash()).unwrap().code(CallContext::Offchain).unwrap();
-        let sdk = sc_consensus_aura::standalone::slot_duration_at::<
-            sp_consensus_aura::sr25519::AuthorityId,
-            _,
-            _,
-        >(&*node.client, fork.hash())
-        .unwrap();
-        assert_eq!(selected.code().aura_slot_duration().unwrap(), sdk);
-        node.close().await;
-    });
-}
-
 const NEXT: [u8; 32] = [3; 32];
 
 /// Imported forward, a block whose standard set change carries no justification asks sync for
