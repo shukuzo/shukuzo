@@ -190,9 +190,10 @@ fn flight_names_the_first_unsupported_header_in_name_order() {
 
 #[test]
 fn flight_rejects_malformed_tickets() {
+    let empty = tonic::metadata::MetadataMap::new();
     for bytes in [Vec::new(), vec![0], vec![1, 2, 3]] {
         let ticket = arrow_flight::Ticket::new(bytes);
-        let refused = flight::fetch(&ticket).unwrap_err();
+        let refused = flight::fetch(&empty, &ticket).unwrap_err();
         assert_eq!(refused.code(), Code::InvalidArgument);
     }
     let hash = sp_core::H256::repeat_byte(0xAB);
@@ -206,11 +207,86 @@ fn flight_rejects_malformed_tickets() {
     .encode_to_vec();
     for (command, row) in [(statement, &b""[..]), (prepared, b"row")] {
         let ticket = flight::ticket(&hash, &Bytes::from(command)).unwrap();
-        let (at, decoded) = flight::fetch(&ticket).unwrap();
+        let (at, decoded) = flight::fetch(&empty, &ticket).unwrap();
         assert_eq!(at, Some(BlockId::Hash(hash)));
         assert!(
             matches!(decoded, QueryPayload::Sql { sql, parameters } if sql == "SELECT 1" && parameters == row)
         );
+    }
+}
+
+#[test]
+fn flight_fetch_accepts_direct_commands_and_honors_at_precedence() {
+    let empty = tonic::metadata::MetadataMap::new();
+    let mut at_num = tonic::metadata::MetadataMap::new();
+    let _ = at_num.insert("shukuzo-at", "42".parse().unwrap());
+    let header_hash = sp_core::H256::repeat_byte(0x11);
+    let mut at_hash = tonic::metadata::MetadataMap::new();
+    let _ = at_hash.insert("shukuzo-at", format!("{header_hash:#x}").parse().unwrap());
+
+    let direct_stmt = arrow_flight::Ticket::new(
+        CommandStatementQuery { query: String::from("SELECT 1"), transaction_id: None }
+            .as_any()
+            .encode_to_vec(),
+    );
+    let (at, decoded) = flight::fetch(&empty, &direct_stmt).unwrap();
+    assert_eq!(at, None);
+    assert!(
+        matches!(decoded, QueryPayload::Sql { sql, parameters } if sql == "SELECT 1" && parameters.is_empty())
+    );
+    let (at, _) = flight::fetch(&at_num, &direct_stmt).unwrap();
+    assert_eq!(at, Some(BlockId::Number(42)));
+    let (at, _) = flight::fetch(&at_hash, &direct_stmt).unwrap();
+    assert_eq!(at, Some(BlockId::Hash(header_hash)));
+
+    let transactional = arrow_flight::Ticket::new(
+        CommandStatementQuery {
+            query: String::from("SELECT 1"),
+            transaction_id: Some(Bytes::from_static(b"tx")),
+        }
+        .as_any()
+        .encode_to_vec(),
+    );
+    assert_eq!(flight::fetch(&empty, &transactional).unwrap_err().code(), Code::Unimplemented);
+
+    for row in [&b""[..], b"bound"] {
+        let direct_prepared = arrow_flight::Ticket::new(
+            CommandPreparedStatementQuery {
+                prepared_statement_handle: flight::statement_handle(String::from("SELECT $1"), row),
+            }
+            .as_any()
+            .encode_to_vec(),
+        );
+        let (at, decoded) = flight::fetch(&at_num, &direct_prepared).unwrap();
+        assert_eq!(at, Some(BlockId::Number(42)));
+        assert!(
+            matches!(decoded, QueryPayload::Sql { sql, parameters } if sql == "SELECT $1" && parameters == row)
+        );
+    }
+
+    // Pinned hash in a result ticket wins over a differing shukuzo-at header.
+    let pinned_hash = sp_core::H256::repeat_byte(0xAB);
+    let pinned = flight::ticket(&pinned_hash, &direct_stmt.ticket).unwrap();
+    let (at, _) = flight::fetch(&at_num, &pinned).unwrap();
+    assert_eq!(at, Some(BlockId::Hash(pinned_hash)));
+
+    let mut unsupported = at_num;
+    let _ = unsupported.insert("shukuzo-extra", "1".parse().unwrap());
+    let refused = flight::fetch(&unsupported, &direct_stmt).unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+
+    // Non-query commands are refused as invalid tickets.
+    for cmd in [
+        arrow_flight::sql::CommandGetTables::default().as_any().encode_to_vec(),
+        arrow_flight::sql::ActionClosePreparedStatementRequest {
+            prepared_statement_handle: Bytes::new(),
+        }
+        .as_any()
+        .encode_to_vec(),
+    ] {
+        let refused = flight::fetch(&empty, &arrow_flight::Ticket::new(cmd)).unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        assert_eq!(refused.message(), "expected a result ticket");
     }
 }
 

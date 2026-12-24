@@ -298,7 +298,7 @@ fn published_guides_have_parsed_commands_and_sql() {
                     let _ = tests::parse(&command.split_whitespace().collect::<Vec<_>>());
                     consumed.0 += 1;
                 }
-                "python" => {}
+                "python" | "rust" => {}
                 other if other.starts_with("drawing ") => {}
                 language => panic!("{path} has an unconsumed {language} example"),
             }

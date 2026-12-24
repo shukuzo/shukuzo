@@ -1149,7 +1149,8 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
                 .encode_to_vec(),
             );
             checked(server.get_schema(Request::new(descriptor.clone())).await, transactional);
-            checked(server.get_flight_info(Request::new(descriptor)).await, transactional);
+            checked(server.get_flight_info(Request::new(descriptor.clone())).await, transactional);
+            checked(server.do_get(Request::new(Ticket::new(descriptor.cmd))).await, transactional);
             let prepared =
                 ActionCreatePreparedStatementRequest { query: "SELECT 1".into(), transaction_id };
             checked(
@@ -1165,4 +1166,34 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flight_direct_do_get_runs_a_statement() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, heads) = restored(directory.path());
+    shukuzo_store::testing::commit_empty(&store, &heads[1]).unwrap();
+    let (uri, task) = start(store).await;
+    let mut client = client(&uri, &task).await;
+    let direct = Ticket::new(
+        CommandStatementQuery {
+            query: "SELECT max(block) AS head FROM blocks WHERE block >= 100".into(),
+            transaction_id: None,
+        }
+        .as_any()
+        .encode_to_vec(),
+    );
+    let [earlier, latest] = [&heads[0], &heads[1]].map(|head| head.header().number);
+    for (pinned, expected) in [(None, latest), (Some(earlier), earlier)] {
+        if let Some(number) = pinned {
+            client.set_header("shukuzo-at", number.to_string());
+        }
+        let batches = task
+            .wait("a direct DoGet finishes", async {
+                client.do_get(direct.clone()).await.unwrap().try_collect::<Vec<_>>().await.unwrap()
+            })
+            .await;
+        assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().values(), &[expected]);
+        assert_eq!(status(&batches[0])["head"]["number"], expected);
+    }
 }

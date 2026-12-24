@@ -577,9 +577,23 @@ fn ticket(hash: &H256, raw: &Bytes) -> Result<Ticket, Status> {
     Ok(ticket)
 }
 
-fn fetch(request: &Ticket) -> Result<(Option<BlockId<Block>>, QueryPayload), Status> {
-    let Command::TicketStatementQuery(ticket) = command(&request.ticket)? else {
-        return Err(Status::invalid_argument("expected a result ticket"));
+fn fetch(
+    metadata: &tonic::metadata::MetadataMap,
+    request: &Ticket,
+) -> Result<(Option<BlockId<Block>>, QueryPayload), Status> {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
+    let ticket = match command(&request.ticket)? {
+        Command::TicketStatementQuery(ticket) => ticket,
+        Command::CommandStatementQuery(statement) => {
+            read_only(statement.transaction_id.as_ref())?;
+            let query = QueryPayload::Sql { sql: statement.query, parameters: Vec::new() };
+            return Ok((at(metadata)?, query));
+        }
+        Command::CommandPreparedStatementQuery(prepared) => {
+            let (sql, parameters) = prepared_query(prepared.prepared_statement_handle)?;
+            return Ok((at(metadata)?, QueryPayload::Sql { sql, parameters }));
+        }
+        _ => return Err(Status::invalid_argument("expected a result ticket")),
     };
     let mut bytes = ticket.statement_handle;
     let Some((&length, rest)) = bytes.split_first() else {
@@ -689,7 +703,7 @@ impl FlightService for Server {
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
         let call_timer = self.timer(|metrics| &metrics.do_get);
-        let (at, query) = fetch(request.get_ref())?;
+        let (at, query) = fetch(request.metadata(), request.get_ref())?;
         let statement_timer = if matches!(query, QueryPayload::Sql { sql: _, parameters: _ }) {
             self.timer(|metrics| &metrics.statement)
         } else {

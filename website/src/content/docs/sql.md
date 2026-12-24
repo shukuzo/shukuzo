@@ -108,6 +108,17 @@ Arrow Flight SQL clients connect over plain gRPC:
 
 Parameters use `$1`, `$2`, … (`?` is refused, including in JDBC). Prepared statements are stateless, so clients must pass back the handle returned by `DoPut` (JDBC 17+, ADBC 12+, arrow-rs 52+). The `shukuzo-at` request header pins a finalized block by number or 0x-prefixed hash. `shukuzo.status` is in schema metadata and `shukuzo-cost` in gRPC trailers.
 
+To run a query in one round trip instead of `GetFlightInfo` followed by `DoGet`, send `CommandStatementQuery` (or `CommandPreparedStatementQuery`) packed in `google.protobuf.Any` directly as the `DoGet` ticket, with `shukuzo-at` in request metadata if needed:
+
+```rust
+let ticket = Ticket::new(
+    CommandStatementQuery { query: "SELECT 1".into(), transaction_id: None }
+        .as_any()
+        .encode_to_vec(),
+);
+let stream = client.do_get(ticket).await?;
+```
+
 Statements run in isolated worker processes starting at 24 MiB and drawing from the shared `--query-memory` budget (auto-sized when omitted). Connections allow 128 concurrent HTTP/2 streams, 4 MiB requests, 8 MiB result messages, 10 s for a request to arrive and 10 s for a stalled result stream (`DeadlineExceeded`).
 
 ## Querying a stopped store
