@@ -1254,6 +1254,36 @@ fn poisoned_commit_rolls_back_and_continues() {
     assert!(aux.get(b"continued".as_slice()).unwrap().is_some());
 }
 
+/// The store keeps no concluded GRANDPA round: a write leaves it out, and an open removes those an
+/// earlier version kept and returns their room.
+#[test]
+fn concluded_grandpa_rounds_are_not_kept() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &[spec::small_genesis()]);
+    let rounds = [7_u64, 8]
+        .map(|number| [finality::record::GRANDPA_CONCLUDED_ROUNDS, &number.to_le_bytes()].concat());
+    let voter = finality::record::GRANDPA_VOTER_ROUNDS;
+    let concluded = [(rounds[0].as_slice(), b"votes".as_slice()), (voter, b"voter".as_slice())];
+    store.insert_aux(&concluded, &[]).unwrap();
+    assert_eq!(store.get_aux(&rounds[0]).unwrap(), None);
+    let votes = vec![1; 8 << 20_u32];
+    let write = store.core.db.begin_write().unwrap();
+    let mut aux = write.open_table(blockchain::AUX).unwrap();
+    for round in &rounds {
+        let _ = aux.insert(round.as_slice(), votes.as_slice()).unwrap();
+    }
+    drop(aux);
+    store.commit_unfinalized(write).unwrap();
+    drop(store);
+    let path = database(directory.path());
+    let held = fs::metadata(&path).unwrap().len();
+    let reopened = open(directory.path(), &[spec::small_genesis()]);
+    assert_eq!(rounds.map(|round| reopened.get_aux(&round).unwrap()), [None, None]);
+    assert_eq!(reopened.get_aux(voter).unwrap().as_deref(), Some(b"voter".as_slice()));
+    let kept = fs::metadata(&path).unwrap().len();
+    assert!(kept + (16 << 20_u32) <= held, "{kept} of {held} bytes");
+}
+
 /// A commit whose publication cannot be read does not happen: the store and its database stay at
 /// the last publication, so the store never goes on behind its disk.
 #[test]

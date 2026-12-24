@@ -70,6 +70,9 @@ pub(crate) const GRANDPA_CURRENT_VERSION: u32 = 3;
 /// writes for another set removes them, and the SDK starts that set's rounds as it does when it
 /// finds none (`aux_schema.rs:369-378`).
 pub(crate) const GRANDPA_VOTER_ROUNDS: &[u8] = b"grandpa_completed_round";
+/// The votes of each concluded round, under its number (`aux_schema.rs:735`). The SDK writes them
+/// and never reads them, so the store keeps none.
+pub(crate) const GRANDPA_CONCLUDED_ROUNDS: &[u8] = b"grandpa_concluded_rounds";
 /// A scan can resume only along an unbroken finalized ancestry.
 pub(crate) const GRANDPA_PQ_RECOVERY_FRONTIER: &[u8] = b"grandpa_pq_recovery_frontier_v1";
 /// BABE's epoch changes (`babe/src/aux_schema.rs:35`).

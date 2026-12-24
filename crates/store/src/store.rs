@@ -2142,7 +2142,8 @@ fn open_database(
     if admission::present(&pending.join(admission::CREATING))? {
         sync_directory(writes, directory);
     }
-    let db = existing(self::database(directory), database, writes.clone())?;
+    let mut db = existing(self::database(directory), database, writes.clone())?;
+    drop_concluded_rounds(&mut db, writes)?;
     let state = view::open(directory, &builder(state_cache), writes)?;
     if let Some(first_kept) = changed {
         let write = db.begin_write()?;
@@ -2151,6 +2152,32 @@ fn open_database(
         crate::sync::commit(write, writes)?;
     }
     Ok(Opened { db: Db::Writer(db), state: Db::Writer(state), chain, pruning, files })
+}
+
+/// Removes the concluded GRANDPA rounds an earlier version kept, and returns their room to the
+/// file system.
+fn drop_concluded_rounds(
+    db: &mut Database,
+    writes: &crate::metrics::Writes,
+) -> Result<(), StoreError> {
+    let concluded = finality::record::GRANDPA_CONCLUDED_ROUNDS;
+    let write = db.begin_write()?;
+    let mut aux = write.open_table(blockchain::AUX)?;
+    let first = aux
+        .range(concluded..)?
+        .next()
+        .transpose()?
+        .map(|(key, _)| Vec::from(key.value()))
+        .filter(|key| key.starts_with(concluded));
+    let Some(first) = first else { return Ok(()) };
+    aux.retain(|key, _| key == first.as_slice() || !key.starts_with(concluded))?;
+    drop(aux);
+    crate::sync::commit(write, writes)?;
+    let _ = db.compact().map_err(redb::Error::from)?;
+    // reason: the first round goes last, so an open that stops before here compacts again.
+    let last = db.begin_write()?;
+    let _ = last.open_table(blockchain::AUX)?.remove(first.as_slice())?;
+    crate::sync::commit(last, writes)
 }
 
 /// The store `admitted` for an open that only reads it, over the read-only databases admission
