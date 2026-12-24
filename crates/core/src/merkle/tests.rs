@@ -3,14 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use shukuzo_test_utils::allocations::{self, Counting};
-use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 use sp_trie::{LayoutV1, MemoryDB, PrefixedMemoryDB, TrieDBBuilder, TrieDBMutBuilder};
-use trie_db::node::{Node, Value};
+use trie_db::node::Value;
 use trie_db::{NibbleSlice, NodeCodec as _, TrieDBNodeIterator, TrieMut as _};
 
-use crate::merkle::{self, Element, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes};
+use crate::merkle::{self, Element, Entry, MerkleError, MerkleValues, Row, StorageBytes};
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
@@ -182,7 +181,7 @@ fn memoized_boundary_nodes_still_materialize_and_follow_root_role() {
     assert!(next.depth(0) > 0);
     assert!(next.derived[0].1.get().is_none());
     let mut sdk = PrefixedMemoryDB::<BlakeTwo256>::default();
-    let mut root = H256::default();
+    let mut root = sp_core::H256::default();
     {
         let mut trie = TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::new(&mut sdk, &mut root).build();
         let _ = trie.insert(&key, &[7]).unwrap();
@@ -215,31 +214,6 @@ fn memoized_boundary_nodes_still_materialize_and_follow_root_role() {
 
 #[test]
 fn apply_matches_sdk_rebuild_and_shares_unchanged_elements() {
-    let rebuilt = |db: &MemoryDB<BlakeTwo256>, root: &H256, entries: &BTreeSet<Vec<u8>>| {
-        let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(db, root).build();
-        let rows = entries
-            .iter()
-            .map(|key| {
-                let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();
-                nodes.prefix(key).unwrap();
-                let (_, _, node) = nodes.next().unwrap().unwrap();
-                let entry = Entry::of(key).into_owned();
-                let (hashed, value) = match (&entry, node.node()) {
-                    (
-                        Key::Short(_),
-                        Node::Leaf(_, value) | Node::NibbledBranch(_, _, Some(value)),
-                    ) => match value {
-                        Value::Inline(value) => (false, value.to_vec()),
-                        Value::Node(hash) => (true, hash.to_vec()),
-                    },
-                    (Key::Short(_), _) => panic!("a short entry's node holds its value"),
-                    (Key::Prefix(_) | Key::ChildRoots, _) => (false, node.data().to_vec()),
-                };
-                Row { entry, value: StorageBytes { hashed, bytes: value } }
-            })
-            .collect();
-        MerkleValues::try_new(rows).unwrap()
-    };
     let child = |name: &[u8]| [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, name].concat();
     let long = |first: u8, last: u8| {
         let mut key = vec![first; 40];
@@ -316,7 +290,7 @@ fn apply_matches_sdk_rebuild_and_shares_unchanged_elements() {
         }
         let entries =
             state.keys().map(|key| Entry::of(key).bytes().to_vec()).collect::<BTreeSet<_>>();
-        let expected = rebuilt(&db, &root, &entries);
+        let expected = MerkleValues::from_trie(&db, &root, &entries);
         let element = |values: &MerkleValues, key: &[u8]| {
             values.position(key).map(|index| values.elements()[index].clone())
         };

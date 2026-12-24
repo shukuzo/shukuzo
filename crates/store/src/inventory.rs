@@ -193,8 +193,7 @@ fn normalized_first(
     value: &[u8],
 ) -> Result<Vec<u8>, StoreError> {
     let depth = base_depth(pin, workspace, first, key)?;
-    let closest = merkle::closest_descendant(key, depth, key.len() * 2, value)?;
-    Ok(closest.0)
+    Ok(merkle::closest_descendant(key, depth, key.len() * 2, value)?)
 }
 
 /// The depth of a native boundary node, using the keys present at its source's first block.

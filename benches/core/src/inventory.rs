@@ -75,7 +75,10 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
     let count = rows.len();
     let inventory = MerkleValues::try_new(rows.to_vec()).unwrap();
     let encoded = inventory.encode();
-    assert_eq!(MerkleValues::decode(&encoded).unwrap(), inventory);
+    assert_eq!(
+        MerkleValues::try_new(shukuzo_core::scale::decode_all(&encoded).unwrap()).unwrap(),
+        inventory
+    );
     let stored: Vec<_> = inventory
         .elements()
         .iter()
@@ -107,7 +110,7 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
         encode,
     );
     shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, || {
-        MerkleValues::decode(&encoded).unwrap()
+        MerkleValues::try_new(shukuzo_core::scale::decode_all(&encoded).unwrap()).unwrap()
     });
     shukuzo_test_utils::bench::bench(
         &format!("decode {name} with parity-scale-codec and construction"),

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hash_db::{HashDB as _, Hasher as _};
-use parity_scale_codec::{DecodeAll, Encode as _};
+use parity_scale_codec::DecodeAll;
 use shukuzo_core::block::Header;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::merkle::{self, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes};
@@ -10,8 +10,8 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_storage::{ChildInfo, well_known_keys};
 use sp_trie::{LayoutV0, LayoutV1, MemoryDB, PrefixedMemoryDB, TrieDBBuilder, TrieDBMutBuilder};
 use trie_db::{
-    MerkleValue, NodeCodec as _, Trie as _, TrieConfiguration as _, TrieDBNodeIterator,
-    TrieMut as _,
+    ChildReference, MerkleValue, NodeCodec as _, ProcessEncodedNode as _, Trie as _,
+    TrieConfiguration as _, TrieDBNodeIterator, TrieMut as _, TrieRoot,
 };
 
 #[test]
@@ -147,17 +147,14 @@ fn merkle_values_laws() {
     assert_eq!(merkle.elements()[0].key(), well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX);
 }
 
-#[test]
-fn invalid_entry_keys_are_refused() {
-    let mut invalid_short = vec![1];
-    vec![0_u8; 32].encode_to(&mut invalid_short);
-    let _ = Entry::decode_all(&mut invalid_short.as_slice()).unwrap_err();
-    let mut invalid_prefix = vec![0];
-    invalid_prefix.extend_from_slice(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX);
-    invalid_prefix.resize(33, 0);
-    let _ = Entry::decode_all(&mut invalid_prefix.as_slice()).unwrap_err();
-    let _ = Entry::decode_all(&mut [0_u8; 32].as_slice()).unwrap_err();
-    let _ = Entry::decode_all(&mut [255_u8].as_slice()).unwrap_err();
+fn merkle_value(encoded: &[u8], is_root: bool) -> MerkleValue<H256> {
+    let mut root: TrieRoot<LayoutV1<BlakeTwo256>> = TrieRoot::default();
+    match root.process((&[], None), encoded.to_vec(), is_root) {
+        ChildReference::Hash(hash) => MerkleValue::Hash(hash),
+        ChildReference::Inline(bytes, length) => {
+            MerkleValue::Node(bytes.as_bytes()[..length].to_vec())
+        }
+    }
 }
 
 fn check_closest_descendant(state: &BTreeMap<Vec<u8>, Vec<u8>>, short_depths: bool) -> H256 {
@@ -168,10 +165,10 @@ fn check_closest_descendant(state: &BTreeMap<Vec<u8>, Vec<u8>>, short_depths: bo
         let mut trie = TrieDBMutBuilder::<LayoutV1<Blake2Hasher>>::new(&mut db, &mut root).build();
         for (key, value) in state {
             let _ = trie.insert(key, value).unwrap();
-            let _ = entries.insert(recorded::entry_key(key));
+            let _ = entries.insert(Entry::of(key).bytes().to_vec());
         }
     }
-    let merkle = recorded::merkle_from_trie(&db, &root, &entries.into_iter().collect::<Vec<_>>());
+    let merkle = MerkleValues::from_trie(&db, &root, &entries);
     assert_eq!(merkle.root(), root);
     let trie = TrieDBBuilder::<LayoutV1<Blake2Hasher>>::new(&db, &root).build();
     for (element, depth) in merkle
@@ -204,13 +201,13 @@ fn check_closest_descendant(state: &BTreeMap<Vec<u8>, Vec<u8>>, short_depths: bo
             }
         }
         let bytes = suffixes.get(&suffix_root, hash_db::EMPTY_PREFIX).unwrap();
-        let (encoded, value) =
+        let encoded =
             merkle::closest_descendant(element.key(), element.key().len() * 2, depth, &bytes)
                 .unwrap();
+        let value = merkle_value(&encoded, depth == 0);
         assert_eq!(
             merkle::closest_descendant(element.key(), depth, element.key().len() * 2, &encoded)
-                .unwrap()
-                .0,
+                .unwrap(),
             bytes
         );
         assert_eq!(encoded, node.data(), "entry {:?} depth {depth}", element.key());
@@ -279,8 +276,8 @@ fn reencoding_reproduces_closest_descendant() {
         &BTreeMap::from([(vec![1; 32], vec![1]), (adjacent, vec![2])]),
         false,
     );
-    let (_, empty) = merkle::closest_descendant(&[], 0, 0, &[0]).unwrap();
-    assert_eq!(empty, MerkleValue::Hash(merkle::EMPTY_TRIE_ROOT));
+    let empty = merkle::closest_descendant(&[], 0, 0, &[0]).unwrap();
+    assert_eq!(merkle_value(&empty, true), MerkleValue::Hash(merkle::EMPTY_TRIE_ROOT));
     assert!(matches!(
         merkle::closest_descendant(&[1], 2, 3, &[0]),
         Err(MerkleError::DepthTooLarge)
@@ -332,8 +329,6 @@ fn merkle_root_is_hashed() {
     assert_eq!(merkle.root(), BlakeTwo256::hash(bytes));
 }
 
-mod recorded;
-
 #[test]
 fn neighbour_drop_preserves_root() {
     let first = vec![0x10; 32];
@@ -353,8 +348,7 @@ fn neighbour_drop_preserves_root() {
             let _ = trie.insert(key, value).unwrap();
         }
     }
-    let honest =
-        recorded::merkle_from_trie(&db, &root, &[first.clone(), second.clone(), third.clone()]);
+    let honest = MerkleValues::from_trie(&db, &root, [&first, &second, &third]);
     let trie = TrieDBBuilder::<LayoutV1<Blake2Hasher>>::new(&db, &root).build();
     let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();
     nodes.prefix(&first[..1]).unwrap();
@@ -377,8 +371,8 @@ fn neighbour_drop_preserves_root() {
     assert_eq!(honest.root(), root);
     assert!(honest.elements().iter().all(|element| element.value().bytes != merged_node.data()));
     let mut children = [None; 16];
-    children[1] = Some(trie_db::ChildReference::Hash(merged));
-    children[2] = Some(trie_db::ChildReference::Hash(last.unwrap()));
+    children[1] = Some(ChildReference::Hash(merged));
+    children[2] = Some(ChildReference::Hash(last.unwrap()));
     let merged_root = sp_trie::NodeCodec::<Blake2Hasher>::branch_node_nibbled(
         core::iter::empty(),
         0,
@@ -462,7 +456,6 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
                         &value,
                     )
                     .unwrap()
-                    .0
                 };
                 (key, Some(StorageBytes { hashed, bytes }))
             })
@@ -583,8 +576,7 @@ fn changes_derive_the_later_values() {
             )
         }
         .unwrap();
-        let next =
-            recorded::merkle_from_trie(&db, &root, &state.keys().cloned().collect::<Vec<_>>());
+        let next = MerkleValues::from_trie(&db, &root, state.keys());
         assert_eq!(next.changes(&next).unwrap(), Vec::new());
         let derived = parent
             .try_apply(

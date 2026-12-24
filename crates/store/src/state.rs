@@ -1000,7 +1000,7 @@ impl FlatStorage {
                 trie_db::node::NodeHandle::Inline(next) => inline = Some(Vec::from(next)),
             }
         };
-        let (value, _) = merkle::closest_descendant(key, depth, key.len() * 2, &encoded)?;
+        let value = merkle::closest_descendant(key, depth, key.len() * 2, &encoded)?;
         Ok(Some(value))
     }
 

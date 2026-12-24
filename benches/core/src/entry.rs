@@ -154,12 +154,6 @@ fn serialization(shape: &str, values: &[Entry]) {
             iterations,
             read,
         );
-        shukuzo_test_utils::bench::bench(&format!("skip {name}"), iterations, || {
-            let mut input = encoded.as_slice();
-            for _ in 0..count {
-                Entry::skip(&mut input).unwrap();
-            }
-        });
         shukuzo_test_utils::bench::bench(
             &format!("decode and discard {name} with codec fields"),
             iterations,

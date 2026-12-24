@@ -246,7 +246,7 @@ fn split(parent: &MerkleValues, next: &MerkleValues, update: &Delta, shape: &str
     );
     let positioned: Vec<_> = moved
         .iter()
-        .map(|(key, depth, bytes)| merkle::closest_descendant(key, 0, *depth, bytes).unwrap().0)
+        .map(|(key, depth, bytes)| merkle::closest_descendant(key, 0, *depth, bytes).unwrap())
         .collect();
     shukuzo_test_utils::bench::bench(
         &format!("merkle discarded reposition references: {shape}, {} nodes", positioned.len()),

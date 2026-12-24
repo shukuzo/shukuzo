@@ -192,7 +192,7 @@ impl TrieUpdate {
                 let key = entry.bytes();
                 match head.main.closest(key, &rows)? {
                     Some((encoded, start)) => {
-                        let (value, _) =
+                        let value =
                             merkle::closest_descendant(key, start, key.len() * 2, &encoded)?;
                         Some(StorageBytes::inline(value))
                     }

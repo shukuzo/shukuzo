@@ -1,15 +1,15 @@
 //! The raw-row trie rebuild that tests and benches build expected tries with.
 
-use hash_db::{HashDB, Prefix};
-use parity_scale_codec::{Compact, Decode as _};
+use hash_db::{HashDB, HashDBRef, Hasher, Prefix};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys;
-use sp_trie::LayoutV1;
+use sp_trie::{LayoutV1, TrieDBBuilder};
 use trie_db::node::{Node, NodeHandle, Value};
-use trie_db::{ChildReference, NibbleSlice, NodeCodec as _, ProcessEncodedNode, TrieRoot};
+use trie_db::{
+    ChildReference, NibbleSlice, NodeCodec as _, ProcessEncodedNode, TrieDBNodeIterator, TrieRoot,
+};
 
-use crate::merkle::{self, Entry, MerkleError, MerkleValues, StorageBytes};
+use crate::merkle::{self, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes};
 
 /// One key's value as a trie holds it, the input of [`rebuild`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,76 +134,52 @@ impl ProcessEncodedNode<H256> for RowSubstitution<'_> {
     }
 }
 
-fn take<'input>(
-    input: &mut &'input [u8],
-    length: usize,
-) -> Result<&'input [u8], parity_scale_codec::Error> {
-    let (value, rest) = input.split_at_checked(length).ok_or("not enough Entry input")?;
-    *input = rest;
-    Ok(value)
-}
-
-fn bytes<'input>(input: &mut &'input [u8]) -> Result<&'input [u8], parity_scale_codec::Error> {
-    let declared = Compact::<u32>::decode(input)?.0;
-    let Ok(length) = usize::try_from(declared) else {
-        return Err(parity_scale_codec::Error::from("Entry too long"));
-    };
-    take(input, length)
-}
-
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "only tests and benchmarks build the reference trie and its rows"
-)]
-impl Entry {
-    /// Advances over one Entry without allocating, with the same accept or reject result as
-    /// decoding it. `MerkleError` messages may differ. Trailing bytes remain available to the caller.
-    #[expect(
-        clippy::same_name_method,
-        reason = "the skip of `Decode` advances over a decoded value, and callers name this one on `Entry`"
-    )]
-    pub fn skip(input: &mut &[u8]) -> Result<(), parity_scale_codec::Error> {
-        match u8::decode(input)? {
-            0 => {
-                let prefix = take(input, merkle::PREFIX_BYTES)?;
-                if prefix.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
-                    return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
-                }
-            }
-            1 => {
-                let key = bytes(input)?;
-                if key.len() >= merkle::PREFIX_BYTES
-                    || key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
-                {
-                    return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
-                }
-            }
-            2 | 4 => {}
-            3 => {
-                let _ = bytes(input)?;
-            }
-            5 => {
-                let count = Compact::<u32>::decode(input)?.0;
-                for _ in 0..count {
-                    let Ok(_) = core::str::from_utf8(bytes(input)?) else {
-                        return Err(parity_scale_codec::Error::from("invalid Entry path UTF-8"));
-                    };
-                }
-            }
-            _ => return Err(parity_scale_codec::Error::from("invalid Entry variant")),
-        }
-        Ok(())
-    }
-}
-
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "only tests and benchmarks build the reference trie and its rows"
 )]
 impl MerkleValues {
-    /// Verifies and decodes rows that `encode` wrote.
-    pub fn decode(bytes: &[u8]) -> Result<Self, MerkleError> {
-        Self::try_new(crate::scale::decode_all(bytes)?)
+    /// Reconstructs the boundary merkle values of `entries` from a populated SDK trie.
+    pub fn from_trie<
+        H: Hasher<Out = H256>,
+        D: HashDBRef<H, Vec<u8>>,
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    >(
+        db: &D,
+        root: &H256,
+        entries: I,
+    ) -> Self {
+        let trie = TrieDBBuilder::<LayoutV1<H>>::new(db, root).build();
+        let mut rows = Vec::new();
+        for key in entries {
+            let key = key.as_ref();
+            let entry = Entry::of(key).into_owned();
+            let mut nodes =
+                TrieDBNodeIterator::new(&trie).expect("the trie's database holds its root");
+            nodes.prefix(key).expect("the trie's database holds every node");
+            let (_, _, node) = nodes
+                .next()
+                .expect("the trie has a node at every entry")
+                .expect("the trie's database holds every node");
+            let (hashed, bytes) = match &entry {
+                Key::Short(_) => match node.node() {
+                    Node::Leaf(_, value) | Node::NibbledBranch(_, _, Some(value)) => match value {
+                        Value::Inline(value) => (false, Vec::from(value)),
+                        Value::Node(hash) => (true, Vec::from(hash)),
+                    },
+                    Node::Empty
+                    | Node::Extension(..)
+                    | Node::Branch(..)
+                    | Node::NibbledBranch(_, _, None) => {
+                        unreachable!("a short entry's node holds its value")
+                    }
+                },
+                Key::Prefix(_) | Key::ChildRoots => (false, Vec::from(node.data())),
+            };
+            rows.push(Row { entry, value: StorageBytes { hashed, bytes } });
+        }
+        Self::try_new(rows).expect("the entries of a trie are ordered and distinct")
     }
 
     /// The descendant depth derived from this version's ordered entry keys.

@@ -16,12 +16,10 @@ use sp_storage::well_known_keys;
 use sp_trie::LayoutV1;
 use trie_db::node::{Node, NodeHandle, OwnedNode, Value};
 use trie_db::{
-    ChildReference, MerkleValue, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode,
-    TrieRoot,
+    ChildReference, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode, TrieRoot,
 };
 
 use crate::error::ErrorKind;
-use crate::scale::ScaleError;
 
 /// Bytes of the key prefix that names a main-trie boundary node.
 const PREFIX_BYTES: usize = 32;
@@ -56,8 +54,6 @@ pub enum MerkleError {
         /// Position of the first key that is not above its predecessor.
         index: usize,
     },
-    /// The encoded rows of merkle values do not decode; the inner error says why.
-    InvalidRows(ScaleError),
     /// A boundary entry holds a hash where its node bytes are required.
     MissingNode,
     /// A key is not the key `Entry::of` gives its bytes, so no main-trie merkle value has it.
@@ -88,7 +84,6 @@ impl MerkleError {
             | Self::PartialMismatch
             | Self::Traverse(_)
             | Self::UnsupportedNode => ErrorKind::Source,
-            Self::InvalidRows(source) => source.kind(),
         }
     }
 }
@@ -105,12 +100,6 @@ impl From<Box<sp_trie::TrieError<LayoutV1<BlakeTwo256>>>> for MerkleError {
     }
 }
 
-impl From<ScaleError> for MerkleError {
-    fn from(source: ScaleError) -> Self {
-        Self::InvalidRows(source)
-    }
-}
-
 impl fmt::Display for MerkleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -122,7 +111,6 @@ impl fmt::Display for MerkleError {
             }
             Self::InvalidChildReference => f.write_str("child reference is invalid"),
             Self::InvalidOrder { index } => write!(f, "key {index} is not above its predecessor"),
-            Self::InvalidRows(_) => f.write_str("merkle value rows do not decode"),
             Self::MissingNode => f.write_str("boundary node bytes are required"),
             Self::NonCanonicalKey => f.write_str("entry has no main-trie merkle value"),
             Self::NonCanonicalNode => f.write_str("boundary node has a noncanonical encoding"),
@@ -135,25 +123,7 @@ impl fmt::Display for MerkleError {
 
 // The trie errors implement `MerkleError` only under sp-trie's metrics-bearing `std` feature, so their
 // variants have no source here.
-impl error::Error for MerkleError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        match self {
-            Self::InvalidRows(source) => Some(source),
-            Self::Decode(_)
-            | Self::DepthTooLarge
-            | Self::DuplicateKey
-            | Self::HashLengthMismatch { found: _ }
-            | Self::InvalidChildReference
-            | Self::InvalidOrder { index: _ }
-            | Self::MissingNode
-            | Self::NonCanonicalKey
-            | Self::NonCanonicalNode
-            | Self::PartialMismatch
-            | Self::Traverse(_)
-            | Self::UnsupportedNode => None,
-        }
-    }
-}
+impl error::Error for MerkleError {}
 
 /// The main-trie key region one merkle value covers.
 #[derive(Debug, Clone)]
@@ -535,10 +505,6 @@ const INLINE: Depth = Depth(32);
 fn canonical(node: Node<'_>, data: &[u8], depth: Depth) -> Result<bool, MerkleError> {
     // A chain of inline children longer than one hash holds is not canonical.
     let Some(below) = depth.descend() else { return Ok(false) };
-    let mut partial = NibbleVec::new();
-    if let Node::Leaf(own, _) | Node::NibbledBranch(own, _, _) = &node {
-        partial.append_partial(own.right());
-    }
     if let Node::NibbledBranch(_, children, _) = &node {
         for child in children.iter().flatten() {
             if let NodeHandle::Inline(inline) = child
@@ -553,7 +519,11 @@ fn canonical(node: Node<'_>, data: &[u8], depth: Depth) -> Result<bool, MerkleEr
             }
         }
     }
-    Ok(encode(node, &partial)? == data)
+    let partial = match &node {
+        Node::Leaf(own, _) | Node::NibbledBranch(own, _, _) => *own,
+        Node::Empty | Node::Extension(..) | Node::Branch(..) => NibbleSlice::new(&[]),
+    };
+    Ok(encode(node, partial.right_iter(), partial.len())? == data)
 }
 
 /// The node bytes of a boundary entry, refused unless they are canonical.
@@ -847,8 +817,7 @@ impl MerkleValues {
             let value = match new {
                 Element::Prefix { node, id: _ } | Element::ChildRoots { node } => {
                     let key = new.key();
-                    let (standalone, _) =
-                        closest_descendant(key, depth, key.len() * 2, node.data())?;
+                    let standalone = closest_descendant(key, depth, key.len() * 2, node.data())?;
                     StorageBytes::inline(standalone)
                 }
                 Element::Short { hashed, value, key: _ } => {
@@ -946,7 +915,7 @@ fn moved(element: Element, from: usize, depth: usize) -> Result<Element, MerkleE
         return Ok(element);
     }
     let StorageBytes { hashed: _, bytes } = element.value();
-    let (bytes, _) = closest_descendant(element.key(), from, depth, bytes)?;
+    let bytes = closest_descendant(element.key(), from, depth, bytes)?;
     let node = Arc::new(OwnedNode::new::<sp_trie::NodeCodec<BlakeTwo256>>(
         bytes.into_boxed_slice().into_vec(),
     )?);
@@ -974,19 +943,18 @@ pub fn descendant_depths<'keys, I: Iterator<Item = &'keys [u8]>>(mut keys: I) ->
 }
 
 /// The leaf or nibbled branch `node`, whose partial key starts at nibble `from` of `prefix`,
-/// re-encoded to start at nibble `depth`, with its merkle value there.
+/// re-encoded to start at nibble `depth`.
 pub fn closest_descendant(
     prefix: &[u8],
     from: usize,
     depth: usize,
     node: &[u8],
-) -> Result<(Vec<u8>, MerkleValue<H256>), MerkleError> {
+) -> Result<Vec<u8>, MerkleError> {
     let nibbles = prefix.len() * 2;
     if from > nibbles || depth > nibbles {
         return Err(MerkleError::DepthTooLarge);
     }
     let node = sp_trie::NodeCodec::<BlakeTwo256>::decode(node)?;
-    let is_root = depth == 0 || matches!(node, Node::Empty);
     let mut partial = NibbleVec::new();
     partial.append_partial(NibbleSlice::new_offset(prefix, depth).right());
     match &node {
@@ -1000,36 +968,34 @@ pub fn closest_descendant(
         Node::Empty => {}
         Node::Extension(..) | Node::Branch(..) => return Err(MerkleError::UnsupportedNode),
     }
-    let encoded = encode(node, &partial)?;
-    let mut root: TrieRoot<LayoutV1<BlakeTwo256>> = TrieRoot::default();
-    let reference = root.process((&[], None), encoded.clone(), is_root);
-    let value = match reference {
-        ChildReference::Hash(hash) => MerkleValue::Hash(hash),
-        ChildReference::Inline(bytes, length) => {
-            let inline = bytes.as_bytes().get(..length);
-            MerkleValue::Node(Vec::from(inline.expect("an inline reference fits its buffer")))
-        }
-    };
-    Ok((encoded, value))
+    encode(node, partial.right_iter(), partial.len())
 }
 
-/// Encodes a leaf or nibbled branch with `partial` in place of its own partial key.
-fn encode(node: Node<'_>, partial: &NibbleVec) -> Result<Vec<u8>, MerkleError> {
+/// Encodes a leaf or nibbled branch with the `length` nibbles of `partial` in place of its own
+/// partial key.
+fn encode<I: Iterator<Item = u8>>(
+    node: Node<'_>,
+    partial: I,
+    length: usize,
+) -> Result<Vec<u8>, MerkleError> {
     Ok(match node {
         Node::Empty => Vec::from(sp_trie::NodeCodec::<BlakeTwo256>::empty_node()),
         Node::Leaf(_, value) => {
-            sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(partial.right_iter(), partial.len(), value)
+            sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(partial, length, value)
         }
         Node::NibbledBranch(_, children, value) => {
-            let children: Option<Vec<_>> = children
-                .into_iter()
-                .map(|child| child.map(ChildReference::<H256>::try_from).transpose().ok())
-                .collect();
-            let Some(children) = children else { return Err(MerkleError::InvalidChildReference) };
+            let mut references = [None; BRANCH_CHILDREN];
+            // reason: both arrays hold one slot for each child.
+            for (reference, child) in references.iter_mut().zip(children) {
+                *reference = child
+                    .map(ChildReference::<H256>::try_from)
+                    .transpose()
+                    .map_err(|_error| MerkleError::InvalidChildReference)?;
+            }
             sp_trie::NodeCodec::<BlakeTwo256>::branch_node_nibbled(
-                partial.right_iter(),
-                partial.len(),
-                children.into_iter(),
+                partial,
+                length,
+                references.into_iter(),
                 value,
             )
         }
@@ -1042,17 +1008,16 @@ fn encode(node: Node<'_>, partial: &NibbleVec) -> Result<Vec<u8>, MerkleError> {
 /// is unchanged.
 pub fn reposition(node: &[u8], depth: usize) -> Result<Vec<u8>, MerkleError> {
     let node = sp_trie::NodeCodec::<BlakeTwo256>::decode(node)?;
-    let mut partial = NibbleVec::new();
-    match &node {
+    let partial = match &node {
         Node::Leaf(suffix, _) | Node::NibbledBranch(suffix, _, _) if suffix.len() >= depth => {
-            partial.append_partial(suffix.mid(depth).right());
+            suffix.mid(depth)
         }
         Node::Leaf(..) | Node::NibbledBranch(..) => return Err(MerkleError::PartialMismatch),
         Node::Empty | Node::Extension(..) | Node::Branch(..) => {
             return Err(MerkleError::UnsupportedNode);
         }
-    }
-    encode(node, &partial)
+    };
+    encode(node, partial.right_iter(), partial.len())
 }
 
 struct Substitution<'values> {
@@ -1092,28 +1057,6 @@ impl Substitution<'_> {
         }
         reference
     }
-
-    /// The leaf or branch at `partial` whose placeholder names one borrowed value.
-    fn value<'node>(
-        &self,
-        partial: &NibbleSlice<'node>,
-        children: Option<&[Option<NodeHandle<'node>>; BRANCH_CHILDREN]>,
-        index: &[u8],
-    ) -> Vec<u8> {
-        let value = match self.values.element_at(placeholder(index)) {
-            Element::Prefix { node, id: _ } | Element::ChildRoots { node } => {
-                return Vec::from(node.data());
-            }
-            Element::Short { hashed, value, key: _ } => {
-                if *hashed {
-                    Value::Node(value)
-                } else {
-                    Value::Inline(value)
-                }
-            }
-        };
-        holding(partial, children, value)
-    }
 }
 
 impl ProcessEncodedNode<H256> for Substitution<'_> {
@@ -1127,30 +1070,32 @@ impl ProcessEncodedNode<H256> for Substitution<'_> {
         let node = sp_trie::NodeCodec::<BlakeTwo256>::decode(&encoded_node)
             .expect("the SDK codec decodes its own encoding");
         let position = if is_root { Position::Root } else { Position::Inner };
-        let placed = match node {
-            Node::Leaf(_, Value::Inline(index))
-            | Node::NibbledBranch(_, _, Some(Value::Inline(index))) => Some(placeholder(index)),
+        let placed = match &node {
+            Node::Leaf(partial, Value::Inline(index)) => Some((partial, None, index)),
+            Node::NibbledBranch(partial, children, Some(Value::Inline(index))) => {
+                Some((partial, Some(children), index))
+            }
             Node::Empty
             | Node::Leaf(..)
             | Node::Extension(..)
             | Node::Branch(..)
             | Node::NibbledBranch(..) => None,
         };
-        if let Some(at) = placed
-            && !matches!(self.values.element_at(at), Element::Short { key: _, hashed: _, value: _ })
-        {
-            return self.boundary(at, &prefix, position);
-        }
-        let encoded_node = match node {
-            Node::Leaf(partial, Value::Inline(index)) => self.value(&partial, None, index),
-            Node::NibbledBranch(partial, children, Some(Value::Inline(index))) => {
-                self.value(&partial, Some(&children), index)
+        let encoded_node = match placed {
+            Some((partial, children, index)) => {
+                let at = placeholder(index);
+                match self.values.element_at(at) {
+                    Element::Short { hashed, value, key: _ } => holding(
+                        partial,
+                        children,
+                        if *hashed { Value::Node(value) } else { Value::Inline(value) },
+                    ),
+                    Element::Prefix { id: _, node: _ } | Element::ChildRoots { node: _ } => {
+                        return self.boundary(at, &prefix, position);
+                    }
+                }
             }
-            Node::Empty
-            | Node::Leaf(..)
-            | Node::Extension(..)
-            | Node::Branch(..)
-            | Node::NibbledBranch(..) => encoded_node,
+            None => encoded_node,
         };
         if let Some(db) = &mut self.db
             && (is_root || encoded_node.len() >= H256::len_bytes())
@@ -1184,10 +1129,9 @@ fn holding<'node>(
         Some(children) => Node::NibbledBranch(*partial, *children, Some(value)),
         None => Node::Leaf(*partial, value),
     };
-    let mut nibbles = NibbleVec::new();
-    nibbles.append_partial(partial.right());
     // reason: trie_visit's children are references its codec encoded.
-    encode(node, &nibbles).expect("encoding children the SDK codec produced")
+    encode(node, partial.right_iter(), partial.len())
+        .expect("encoding children the SDK codec produced")
 }
 
 #[cfg(feature = "testing")]

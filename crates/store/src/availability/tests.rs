@@ -192,16 +192,13 @@ fn file(store: &Store, seeded: &Seeded, kind: &Kind, blocks: RangeInclusive<u32>
                 let value = value.as_ref().map(|StorageBytes { hashed, bytes: value }| {
                     let value = match key {
                         Key::Short(_) => value.clone(),
-                        Key::Prefix(_) | Key::ChildRoots => {
-                            merkle::closest_descendant(
-                                key.bytes(),
-                                depth,
-                                key.bytes().len() * 2,
-                                value,
-                            )
-                            .unwrap()
-                            .0
-                        }
+                        Key::Prefix(_) | Key::ChildRoots => merkle::closest_descendant(
+                            key.bytes(),
+                            depth,
+                            key.bytes().len() * 2,
+                            value,
+                        )
+                        .unwrap(),
                     };
                     StorageBytes { hashed: *hashed, bytes: value }
                 });

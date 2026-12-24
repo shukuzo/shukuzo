@@ -642,7 +642,7 @@ pub(crate) fn seed(store: &Store) {
         .unwrap();
     // reason: segment Merkle deltas carry standalone suffix roots, as State::apply produces;
     // a positioned ChildRoots node would reconstruct a different historical state.
-    let (changed, _) = shukuzo_core::merkle::closest_descendant(
+    let changed = shukuzo_core::merkle::closest_descendant(
         commitment.key(),
         committed.depth(index),
         commitment.key().len() * 2,

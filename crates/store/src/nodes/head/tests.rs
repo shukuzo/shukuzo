@@ -166,7 +166,7 @@ fn reads(db: &MemoryDB<BlakeTwo256>, root: &H256, trie: &Trie, state: &Table, ke
         )
         .unwrap();
         let actual = trie.closest(key, state).unwrap().map(|(encoded, start)| {
-            shukuzo_core::merkle::closest_descendant(key, start, key.len() * 2, &encoded).unwrap().0
+            shukuzo_core::merkle::closest_descendant(key, start, key.len() * 2, &encoded).unwrap()
         });
         assert_eq!(actual, expected, "closest to {key:?}");
     }

@@ -40,6 +40,8 @@ fn merkle_values_refuse_other_commitment_routes() {
         Entry::decode_all(&mut [6].as_slice())
             .is_err_and(|error| error.to_string() == "invalid Entry variant")
     );
+    let _ = Entry::decode_all(&mut [0_u8; 32].as_slice()).unwrap_err();
+    let _ = Entry::decode_all(&mut [255_u8].as_slice()).unwrap_err();
     let mut child_prefix = [0; 32];
     child_prefix[..well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.len()]
         .copy_from_slice(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX);

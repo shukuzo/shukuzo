@@ -7,12 +7,9 @@ use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{self, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_trie::{LayoutV0, LayoutV1, NodeCodec, PrefixedMemoryDB};
+use sp_trie::{LayoutV0, NodeCodec, PrefixedMemoryDB};
 use trie_db::node::{Node, Value};
-use trie_db::{
-    ChildReference, MerkleValue, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode as _,
-    TrieBuilder, TrieRoot,
-};
+use trie_db::{ChildReference, NibbleSlice, NibbleVec, NodeCodec as _, TrieBuilder};
 
 type Nodes = PrefixedMemoryDB<BlakeTwo256>;
 
@@ -136,27 +133,14 @@ fn recode(node: Node<'_>, partial: &NibbleVec) -> Vec<u8> {
     }
 }
 
-fn descendant(
-    prefix: &[u8],
-    from: usize,
-    depth: usize,
-    bytes: &[u8],
-) -> (Vec<u8>, MerkleValue<H256>) {
+fn descendant(prefix: &[u8], from: usize, depth: usize, bytes: &[u8]) -> Vec<u8> {
     let node = NodeCodec::<BlakeTwo256>::decode(bytes).unwrap();
     let suffix = partial(&node);
     let previous = NibbleSlice::new_offset(prefix, from);
     let mut partial = NibbleVec::new();
     partial.append_partial(NibbleSlice::new_offset(prefix, depth).right());
     partial.append_partial(suffix.mid(previous.len()).right());
-    let encoded = recode(node, &partial);
-    let mut root = TrieRoot::<LayoutV1<BlakeTwo256>>::default();
-    let value = match root.process((&[], None), encoded.clone(), depth == 0) {
-        ChildReference::Hash(hash) => MerkleValue::Hash(hash),
-        ChildReference::Inline(bytes, length) => {
-            MerkleValue::Node(bytes.as_bytes()[..length].to_vec())
-        }
-    };
-    (encoded, value)
+    recode(node, &partial)
 }
 
 fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
