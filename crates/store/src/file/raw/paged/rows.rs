@@ -318,16 +318,20 @@ fn move_within(arena: &mut [u8], from: usize, len: usize, to: usize) -> usize {
     to + len
 }
 
+/// Key bound of a [`KeyRows`] scan: either a lower bound for a range walk or one exact key.
+enum KeyBound {
+    From(Bound<Vec<u8>>),
+    Exact { key: Vec<u8>, direction: Direction },
+}
+
 /// Key-ordered rows, with each key's versions in block order.
 pub struct KeyRows<'file> {
     pages: Pages<'file>,
     decoding: Decoding,
     blocks: RangeInclusive<u32>,
     prefix: Option<Vec<u8>>,
-    from_key: Bound<Vec<u8>>,
-    to_key: Bound<Vec<u8>>,
+    bound: KeyBound,
     latest: bool,
-    exact: Option<Direction>,
     keyed: Keyed,
 }
 
@@ -529,10 +533,8 @@ impl<'file> KeyRows<'file> {
             decoding: Decoding::default(),
             blocks,
             prefix,
-            from_key: Bound::Unbounded,
-            to_key: Bound::Unbounded,
+            bound: KeyBound::From(Bound::Unbounded),
             latest: false,
-            exact: None,
             keyed: Keyed::default(),
         }
     }
@@ -548,16 +550,12 @@ impl<'file> KeyRows<'file> {
     }
 
     pub(crate) fn seek_key(&mut self, from: Bound<Vec<u8>>) {
-        self.exact = None;
-        self.from_key = from;
-        self.to_key = Bound::Unbounded;
+        self.bound = KeyBound::From(from);
         self.reset_keyed();
     }
 
     pub(crate) fn seek_versions(&mut self, key: Vec<u8>, direction: Direction) {
-        self.exact = Some(direction);
-        self.from_key = Bound::Included(key.clone());
-        self.to_key = Bound::Included(key);
+        self.bound = KeyBound::Exact { key, direction };
         self.reset_keyed();
     }
 
@@ -637,16 +635,9 @@ impl<'file> KeyRows<'file> {
 
     /// Reads the next page of rows within `allowance` bytes, or `None` when exhausted.
     pub fn read(&mut self, allowance: usize) -> Result<Option<Vec<Row>>, StoreError> {
-        self.project::<Row>(allowance)
-    }
-
-    pub(crate) fn project<R: StorageRow>(
-        &mut self,
-        allowance: usize,
-    ) -> Result<Option<Vec<R>>, StoreError> {
         let Some(required) = self.required()? else { return Ok(None) };
         Workspace::bounded(allowance).hold(required)?;
-        self.read_key::<R>(allowance).map(Some)
+        self.read_key(allowance).map(Some)
     }
 
     fn reset_keyed(&mut self) {
@@ -655,19 +646,18 @@ impl<'file> KeyRows<'file> {
 
     /// The walk position of the first run at or after the cursor's key bound and prefix.
     fn start(&mut self) -> Result<Option<At>, StoreError> {
-        if self.exact.is_some() {
-            // reason: seek_versions sets the exact key and its inclusive lower bound together.
-            let Bound::Included(key) = &self.from_key else {
-                unreachable!("an exact cursor has an inclusive key bound")
-            };
-            let found = self.pages.checked(|pages| pages.find(&mut self.decoding, key))?;
-            let Some(mut loaded) = found else { return Ok(None) };
-            self.pages.checked(|pages| pages.resolve(&mut self.decoding, &mut loaded))?;
-            let at = loaded.at;
-            self.keyed.run = Some(loaded);
-            return Ok(Some(at));
-        }
-        let from = match (&self.from_key, &self.prefix) {
+        let from_key = match &self.bound {
+            KeyBound::Exact { key, direction: _ } => {
+                let found = self.pages.checked(|pages| pages.find(&mut self.decoding, key))?;
+                let Some(mut loaded) = found else { return Ok(None) };
+                self.pages.checked(|pages| pages.resolve(&mut self.decoding, &mut loaded))?;
+                let at = loaded.at;
+                self.keyed.run = Some(loaded);
+                return Ok(Some(at));
+            }
+            KeyBound::From(from_key) => from_key,
+        };
+        let from = match (from_key, &self.prefix) {
             (Bound::Unbounded, None) => None,
             (Bound::Unbounded, Some(prefix)) => Some(prefix.as_slice()),
             (Bound::Included(key) | Bound::Excluded(key), None) => Some(key.as_slice()),
@@ -675,7 +665,7 @@ impl<'file> KeyRows<'file> {
                 Some(key.as_slice().max(prefix.as_slice()))
             }
         };
-        let from = match (&self.from_key, from) {
+        let from = match (from_key, from) {
             (Bound::Excluded(key), Some(from)) if from == key.as_slice() => Bound::Excluded(from),
             (_, Some(from)) => Bound::Included(from),
             (_, None) => Bound::Unbounded,
@@ -702,7 +692,10 @@ impl<'file> KeyRows<'file> {
     fn skip_run(&mut self) {
         self.keyed.next = None;
         if let Some(run) = self.keyed.run.take() {
-            self.keyed.at = if self.exact.is_some() { None } else { run.next };
+            self.keyed.at = match self.bound {
+                KeyBound::Exact { key: _, direction: _ } => None,
+                KeyBound::From(_) => run.next,
+            };
             self.keyed.index = 0;
             if self.keyed.at.is_none() {
                 self.keyed.done = true;
@@ -714,7 +707,9 @@ impl<'file> KeyRows<'file> {
         let domain = self.pages.descriptor().domain;
         let first = domain.first;
         let (start, end) = (*self.blocks.start(), *self.blocks.end());
-        if self.latest || self.exact == Some(Direction::Reverse) {
+        if self.latest
+            || matches!(self.bound, KeyBound::Exact { key: _, direction: Direction::Reverse })
+        {
             let after = if self.keyed.index == 0 {
                 run.from(u64::from(end.checked_sub(first)?) + 1, domain)
             } else {
@@ -729,18 +724,17 @@ impl<'file> KeyRows<'file> {
                 None
             };
         }
-        let from = self.keyed.index.max(run.from(u64::from(start.saturating_sub(first)), domain));
-        for index in from..run.count() {
-            let (offset, len) = run.version(index, domain);
-            let block = first + offset;
-            if block > end {
-                break;
-            }
-            if self.blocks.contains(&block) {
-                return Some(Next { index, block, len });
-            }
+        let index = if self.keyed.index == 0 {
+            run.from(u64::from(start.saturating_sub(first)), domain)
+        } else {
+            self.keyed.index
+        };
+        if index >= run.count() {
+            return None;
         }
-        None
+        let (offset, len) = run.version(index, domain);
+        let block = first + offset;
+        if self.blocks.contains(&block) { Some(Next { index, block, len }) } else { None }
     }
 
     fn next_key(&mut self) -> Result<Option<Next>, StoreError> {
@@ -805,12 +799,9 @@ impl<'file> KeyRows<'file> {
                 self.skip_run();
                 continue;
             }
-            if crate::file::packed::directory::beyond(key, &self.to_key.as_ref().map(Vec::as_slice))
+            if let KeyBound::From(from) = &self.bound
+                && before(key, &from.as_ref().map(Vec::as_slice))
             {
-                self.keyed.done = true;
-                return Ok(false);
-            }
-            if before(key, &self.from_key.as_ref().map(Vec::as_slice)) {
                 self.skip_run();
                 continue;
             }
@@ -820,17 +811,22 @@ impl<'file> KeyRows<'file> {
 
     fn consume(&mut self, next: &Next) {
         self.keyed.next = None;
-        if self.latest || (self.exact == Some(Direction::Reverse) && next.index == 0) {
+        let reverse =
+            matches!(self.bound, KeyBound::Exact { key: _, direction: Direction::Reverse });
+        if self.latest || (reverse && next.index == 0) {
             self.skip_run();
-        } else if self.exact == Some(Direction::Reverse) {
+        } else if reverse {
             self.keyed.index = next.index;
         } else {
             self.keyed.index = next.index + 1;
         }
     }
 
-    fn read_key<R: StorageRow>(&mut self, allowance: usize) -> Result<Vec<R>, StoreError> {
-        let limit = if self.exact.is_some() { 1 } else { raw::paged::ROWS };
+    fn read_key(&mut self, allowance: usize) -> Result<Vec<Row>, StoreError> {
+        let limit = match self.bound {
+            KeyBound::Exact { key: _, direction: _ } => 1,
+            KeyBound::From(_) => raw::paged::ROWS,
+        };
         let output = allowance.saturating_sub(self.key_scan_bytes()?);
         let mut rows = Vec::new();
         let mut used: usize = 0;
@@ -840,25 +836,19 @@ impl<'file> KeyRows<'file> {
             // reason: next_key found a row in the current run.
             let key_len =
                 self.keyed.run.as_ref().expect("next_key found a current run").key().len();
-            let bytes = key_len
-                + raw::host_len(raw::paged::native_len(self.pages.descriptor().kind, next.len))?
-                + size_of::<R>();
-            if used + bytes > output {
+            let payload_len =
+                raw::host_len(raw::paged::native_len(self.pages.descriptor().kind, next.len))?;
+            let bytes = key_len + payload_len + size_of::<Row>();
+            if bytes > output - used {
                 break;
             }
             // reason: next_key found a row in the current run.
             let run = self.keyed.run.as_ref().expect("next_key found a current run");
             let key = run.key();
-            let row = R::filled(
-                key,
-                next.block,
-                raw::host_len(raw::paged::native_len(self.pages.descriptor().kind, next.len))?,
-                output - used,
-                |buffer| {
-                    self.pages.native_into(&mut self.decoding, run, run.at(next.index), buffer)
-                },
-            )?;
-            used += key_len + row.bytes() + size_of::<R>();
+            let row = Row::filled(key, next.block, payload_len, output - used, |buffer| {
+                self.pages.native_into(&mut self.decoding, run, run.at(next.index), buffer)
+            })?;
+            used += bytes;
             rows.push(row);
             self.consume(&next);
         }
@@ -946,19 +936,12 @@ impl<'file> BlockRows<'file> {
 
     /// Reads the next page of rows within `allowance` bytes, or `None` when exhausted.
     pub fn read(&mut self, allowance: usize) -> Result<Option<Vec<Row>>, StoreError> {
-        self.project::<Row>(allowance)
-    }
-
-    pub(crate) fn project<R: StorageRow>(
-        &mut self,
-        allowance: usize,
-    ) -> Result<Option<Vec<R>>, StoreError> {
         let Some(next) = self.next_bytes(&|| false)? else { return Ok(None) };
         let left = allowance.checked_sub(self.block_scan_bytes()?);
         let Some(output) = left.filter(|output| next <= *output) else {
             return Err(StoreError::InsufficientMemory);
         };
-        self.read_block::<R>(output).map(Some)
+        self.read_block(output).map(Some)
     }
 
     pub(crate) fn count_storage(
@@ -1518,5 +1501,28 @@ mod tests {
             }
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn key_rows_read_counts_each_key_once_against_allowance() {
+        let key_a = vec![1_u8; 256];
+        let key_b = vec![2_u8; 256];
+        let source = [&key_a, &key_b]
+            .into_iter()
+            .map(|key| {
+                crate::file::raw::storage(key, 32, Some(StorageBytes::inline(b"x")), 1024).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let (file, descriptor) = crate::file::raw::paged::tests::segment(
+            &source,
+            crate::file::Domain { first: 32, last: 32 },
+        );
+        let mut rows =
+            KeyRows::new(crate::file::raw::paged::tests::open(&file, &descriptor), 32..=32, None);
+        let scan = rows.key_scan_bytes().unwrap();
+        let one = rows.required().unwrap().unwrap() - scan;
+        let batch = rows.read(scan + 2 * one).unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(rows.read(usize::MAX).unwrap().is_none());
     }
 }
