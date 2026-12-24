@@ -133,9 +133,12 @@ impl Received {
         for ((child, base, descriptor), (at_least, wanted)) in changes {
             let share = at_least + portion(spare, wanted, want);
             let input = Input::Shared(Arc::clone(&file));
-            let pages = Pages::open(input, base, descriptor, keys.take(), share, None)?;
+            let dictionary = if descriptor.dictionary.0 == 0 { None } else { keys.take() };
+            let pages = Pages::open(input, base, descriptor, dictionary, share, None)?;
             // The file's regions share the dictionary the first of them read and prepared.
-            keys = pages.keys();
+            if let Some(prepared) = pages.keys() {
+                keys = Some(prepared);
+            }
             let rows = BlockRows::budgeted(pages, range.clone());
             regions.push(Region { child, rows });
         }
