@@ -2858,3 +2858,26 @@ fn choose_handles_the_final_u32_segment() {
         Some(Choice::Array { array: 0, offset: paged::SEGMENT - 1 })
     );
 }
+
+#[test]
+fn orphan_values_page_before_long_header_is_refused() {
+    let domain = Domain { first: 64, last: 95 };
+    let mut model = Model::new();
+    let _ = model.insert(b"a".to_vec(), vec![(64, Some(StorageBytes::inline(vec![1; 10])))]);
+    let _ = model.insert(b"big".to_vec(), vec![(66, Some(StorageBytes::inline(vec![3; 100_000])))]);
+    let (file, descriptor) = segment(&rows_of(&model), domain);
+    assert_eq!(open(&file, &descriptor).index().part(0), Part::Runs);
+    assert_eq!(open(&file, &descriptor).index().part(1), Part::Values);
+    assert_eq!(open(&file, &descriptor).index().part(2), Part::Values);
+    assert_eq!(open(&file, &descriptor).index().part(3), Part::Header);
+    let reduced = descriptor.maxima.value - paged::PAGE as u32;
+    let (broken, mut descriptor) = rewritten(&file, &descriptor, 3, |page| {
+        let tail = page.last_chunk_mut::<8>().unwrap();
+        tail[..4].copy_from_slice(&reduced.to_le_bytes());
+        tail[4..].copy_from_slice(&2_u32.to_le_bytes());
+    });
+    descriptor.maxima.value = reduced;
+    let mut pages = open(&broken, &descriptor);
+    let result = pages.select(&mut Decoding::default(), b"big", 66);
+    assert!(refused(result, StoreError::MalformedPage));
+}

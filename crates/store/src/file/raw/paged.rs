@@ -2689,7 +2689,9 @@ impl<'file> Pages<'file> {
         let page_bytes = NonZero::new(cast::widen_usize_to_u64(PAGE)).expect("a page holds bytes");
         let count = raw::host_len(values.div_ceil(page_bytes.get()))?;
         let key = header.key_in(bytes);
-        let values_bad = first.checked_add(count) != Some(page) || self.index.owner(first) != page;
+        let values_bad = first.checked_add(count) != Some(page)
+            || self.index.owner(first) != page
+            || first.checked_sub(1).is_some_and(|before| self.index.part(before) == Part::Values);
         if !tail.is_empty() || values_bad {
             return Err(StoreError::MalformedPage);
         }
