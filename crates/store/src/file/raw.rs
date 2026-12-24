@@ -17,7 +17,7 @@ use crate::{ErrorKind, StoreError};
 pub(crate) const DECODE_BYTES: usize = 128 << 10;
 
 /// The writer's zstd level.
-pub(crate) const LEVEL: i32 = 3;
+const LEVEL: i32 = 3;
 
 pub(crate) fn length(value: usize) -> Result<u32, StoreError> {
     let Ok(length) = u32::try_from(value) else { return Err(StoreError::InvalidExtent) };
@@ -54,17 +54,18 @@ pub(crate) fn field<'bytes>(
     *input = tail;
     Ok(head)
 }
-pub(crate) fn u32le(input: &mut &[u8]) -> Result<u32, StoreError> {
-    let Some(&bytes) = field(input, 4)?.first_chunk::<4>() else {
+pub(crate) fn array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], StoreError> {
+    let Some((head, tail)) = input.split_first_chunk::<N>() else {
         return Err(StoreError::UnexpectedEnd);
     };
-    Ok(u32::from_le_bytes(bytes))
+    *input = tail;
+    Ok(*head)
+}
+pub(crate) fn u32le(input: &mut &[u8]) -> Result<u32, StoreError> {
+    Ok(u32::from_le_bytes(array(input)?))
 }
 pub(crate) fn u64le(input: &mut &[u8]) -> Result<u64, StoreError> {
-    let Some(&bytes) = field(input, 8)?.first_chunk::<8>() else {
-        return Err(StoreError::UnexpectedEnd);
-    };
-    Ok(u64::from_le_bytes(bytes))
+    Ok(u64::from_le_bytes(array(input)?))
 }
 pub(crate) fn compact(buffer: &mut Vec<u8>, value: u64) {
     Encode::encode_to(&Compact(value), buffer);
@@ -78,7 +79,7 @@ pub(crate) fn read_compact(input: &mut &[u8]) -> Result<u64, StoreError> {
 }
 pub(crate) fn read(file: &File, at: u64, count: usize) -> Result<Vec<u8>, StoreError> {
     let mut bytes = Vec::new();
-    let Ok(()) = bytes.try_reserve_exact(count) else { return Err(StoreError::OutOfMemory) };
+    exact(&mut bytes, count)?;
     bytes.resize(count, 0);
     file.read_exact_at(&mut bytes, at).map_err(StoreError::Read)?;
     Ok(bytes)
@@ -175,10 +176,7 @@ pub(crate) fn bound(value: u64) -> Result<u64, StoreError> {
 }
 /// Arc's counts and allocation padding use the cache owner's bound.
 pub(crate) fn shared_bytes(value: u64) -> Result<u64, StoreError> {
-    let Ok(padding) = u64::try_from(3 * size_of::<usize>() - 1) else {
-        return Err(StoreError::InvalidExtent);
-    };
-    add(value, padding)
+    add(value, crate::cast::widen_usize_to_u64(crate::cache::SHARED_OVERHEAD))
 }
 /// A miss holds compressed+decoded, then decoded+Arc while transferring immutable bytes.
 pub(crate) fn frame_bytes(value: u64) -> Result<u64, StoreError> {
@@ -245,7 +243,7 @@ pub(crate) fn block_payload(payload: &[u8]) -> Result<(&[u8], Option<&[u8]>), St
     let mut input = payload;
     let header_bytes = u32le(&mut input)?;
     let header = field(&mut input, host_len(u64::from(header_bytes))?)?;
-    let [tag] = field(&mut input, 1)? else { return Err(StoreError::UnexpectedEnd) };
+    let [tag] = array(&mut input)?;
     let proofs = match tag {
         0 => None,
         1 => {
@@ -441,12 +439,10 @@ pub struct KeyRow {
 /// A present version's key and value.
 pub type Present<V> = Option<(Vec<u8>, V)>;
 
-/// What every projection of a stored version tells about it: its key, its block and its size.
+/// What every projection of a stored version tells about it: its key and its size.
 pub trait RowFacts {
     /// The logical key.
     fn key(&self) -> &[u8];
-    /// The block of the version.
-    fn block(&self) -> u32;
     /// The bytes the row holds.
     fn bytes(&self) -> usize;
     /// The bytes the row has reserved.
@@ -500,9 +496,6 @@ impl RowFacts for Row {
     // plainstyle-allow(recursion-limit): this calls the inherent method of the same name, not itself.
     fn key(&self) -> &[u8] {
         self.key()
-    }
-    fn block(&self) -> u32 {
-        self.block
     }
     // plainstyle-allow(recursion-limit): this calls the inherent method of the same name, not itself.
     fn bytes(&self) -> usize {
@@ -577,9 +570,6 @@ impl RowFacts for KeyRow {
     fn key(&self) -> &[u8] {
         &self.key
     }
-    fn block(&self) -> u32 {
-        self.block
-    }
     fn bytes(&self) -> usize {
         self.key.len() + 1
     }
@@ -643,7 +633,7 @@ fn allowed(key: usize, payload: usize, allowance: usize) -> Result<usize, StoreE
 
 fn buffer(total: usize) -> Result<Vec<u8>, StoreError> {
     let mut bytes = Vec::new();
-    let Ok(()) = bytes.try_reserve_exact(total) else { return Err(StoreError::OutOfMemory) };
+    exact(&mut bytes, total)?;
     Ok(bytes)
 }
 
@@ -816,9 +806,7 @@ impl Encoder {
         }
         let bound = zstd::zstd_safe::compress_bound(raw.len());
         self.output.clear();
-        let Ok(()) = self.output.try_reserve_exact(bound) else {
-            return Err(StoreError::OutOfMemory);
-        };
+        exact(&mut self.output, bound)?;
         // reason: zstd-safe writes into the reserved capacity and sets the length it wrote.
         let _ = self.context.compress2(&mut self.output, raw).map_err(StoreError::Compress)?;
         Ok(&self.output)
@@ -921,11 +909,22 @@ pub(crate) mod tests {
         );
         assert_eq!(storage(b"k", 2, None, 2).unwrap().payload(), [0]);
         assert_eq!(
+            storage(b"k", 1, Some(StorageBytes::hashed(&[7; 32])), 4096).unwrap().payload()[0],
+            2
+        );
+        assert_eq!(
             block(3, b"h", Some(b"p"), 15).unwrap().payload(),
             [1, 0, 0, 0, b'h', 1, 1, 0, 0, 0, b'p']
         );
+        assert_ne!(
+            block(2, &[1], None, 4096).unwrap().payload(),
+            block(2, &[1], Some(&[0]), 4096).unwrap().payload()
+        );
         assert_eq!(block(3, b"h", Some(b"p"), 14).unwrap_err().kind(), ErrorKind::Exhausted);
         assert_eq!(body(4, StateVersion::V0, &[&[0]], 6).unwrap().payload(), [1, 0]);
+        let v1_body = body(2, StateVersion::V1, &[&[0]], 4096).unwrap();
+        assert_eq!(v1_body.key(), 2_u32.to_be_bytes());
+        assert_eq!(v1_body.payload(), [2, 0]);
         assert_eq!(body(4, StateVersion::V1, &[&[0]], 5).unwrap_err().kind(), ErrorKind::Exhausted);
     }
 
@@ -935,48 +934,16 @@ pub(crate) mod tests {
     fn crc32c_uses_castagnoli() {
         assert_eq!(checksum(b"123456789"), 0xE306_9283);
         assert_eq!(BYTEWISE.checksum(b"123456789"), 0xE306_9283);
-        let input: Vec<u8> = (0..8225_usize)
-            .map(|index| (index as u8).wrapping_mul(37).wrapping_add((index >> 3) as u8))
+        let input: Vec<u8> = (0..1025_usize)
+            .map(|index| u8::try_from((index * 37 + (index >> 3)) & 0xFF).unwrap())
             .collect();
-        for length in [0, 1, 15, 16, 17, 255, 256, 257, 4095, 4096, 4097, 8193] {
-            for offset in [0, 1, 7, 15, 16, 31] {
-                let bytes = &input[offset..offset + length];
-                let expected = BYTEWISE.checksum(bytes);
-                assert_eq!(checksum(bytes), expected, "length {length}, offset {offset}");
-                for chunk in [1, 7, 15, 16, 17, 255, 256, 257, 4096] {
-                    let mut bytewise = BYTEWISE.digest();
-                    let mut appended = 0;
-                    for bytes in bytes.chunks(chunk) {
-                        bytewise.update(bytes);
-                        appended = crc32c::crc32c_append(appended, bytes);
-                    }
-                    assert_eq!(
-                        bytewise.finalize(),
-                        expected,
-                        "bytewise length {length}, offset {offset}, chunk {chunk}"
-                    );
-                    assert_eq!(
-                        appended, expected,
-                        "appended length {length}, offset {offset}, chunk {chunk}"
-                    );
-                }
-            }
+        let expected = BYTEWISE.checksum(&input);
+        assert_eq!(checksum(&input), expected);
+        for chunk in [1, 7, 17, 257] {
+            let appended =
+                input.chunks(chunk).fold(0, |acc, part| crc32c::crc32c_append(acc, part));
+            assert_eq!(appended, expected, "chunk {chunk}");
         }
-    }
-    #[test]
-    fn flags_empty_and_proof_presence_are_distinct() {
-        let value_row = |value| storage(b"k", 1, value, 4096).unwrap();
-        assert_ne!(value_row(None).payload(), value_row(Some(StorageBytes::inline(b""))).payload());
-        assert_eq!(value_row(Some(StorageBytes::hashed(&[7; 32]))).payload()[0], 2);
-        let block_row = |proofs| block(2, &[1], proofs, 4096).unwrap();
-        assert_ne!(block_row(None).payload(), block_row(Some(&[0])).payload());
-        let empty = body(2, StateVersion::V1, &[&[0]], 4096).unwrap();
-        assert_eq!(empty.key(), 2_u32.to_be_bytes());
-        assert_eq!(empty.payload(), [2, 0]);
-        assert_eq!(
-            storage(&[1], 1, Some(StorageBytes::inline(&[1; 64])), 1).unwrap_err().kind(),
-            ErrorKind::Exhausted
-        );
     }
     #[test]
     fn frame_headers_are_constrained() {

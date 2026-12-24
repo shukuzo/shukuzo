@@ -337,7 +337,7 @@ pub(crate) struct Input<'file> {
     ended: bool,
 }
 
-const _: () = assert!(size_of::<Input<'static>>() == 736, "each merge input occupies 736 bytes");
+const _: () = assert!(size_of::<Input<'static>>() == 728, "each merge input occupies 728 bytes");
 
 impl fmt::Debug for Input<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

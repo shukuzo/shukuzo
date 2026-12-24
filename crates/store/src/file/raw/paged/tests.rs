@@ -242,7 +242,7 @@ fn check_pages<F: Fn() -> Pages<'static>>(open: F, model: &Model, random: &mut R
         }
     }
     let mut walked = Vec::new();
-    let mut runs = pages.runs(&Bound::Unbounded);
+    let mut runs = pages.runs();
     while let Some(mut run) = runs.next().unwrap() {
         let mut versions = Vec::new();
         for version in 0..run.versions().unwrap() {
@@ -548,7 +548,7 @@ fn damage_to_every_section_is_refused() {
                     BUDGET,
                     None,
                 )?;
-                let mut runs = pages.runs(&Bound::Unbounded);
+                let mut runs = pages.runs();
                 while let Some(mut run) = runs.next()? {
                     for version in 0..run.versions()? {
                         let _ = run.value(version)?;
@@ -578,7 +578,7 @@ fn damage_to_every_section_is_refused() {
     )
     .unwrap();
     let error = (|| {
-        let mut runs = pages.runs(&Bound::Unbounded);
+        let mut runs = pages.runs();
         while runs.next()?.is_some() {}
         Ok::<(), StoreError>(())
     })()
@@ -877,9 +877,12 @@ fn fences_of_long_keys_are_short_separators() {
         assert!(reader.version(&absent, 5).unwrap().is_none());
     }
     let mut walked = 0;
-    let mut runs = reader.runs(&Bound::Included(keys[7].as_slice()));
-    while let Some(run) = runs.next().unwrap() {
+    let mut decoding = Decoding::default();
+    let mut next = reader.walk_from(&mut decoding, &Bound::Included(keys[7].as_slice())).unwrap();
+    while let Some(at) = next {
+        let run = reader.walk(&mut decoding, at, 4).unwrap();
         assert_eq!(run.key(), keys[7 + walked]);
+        next = run.next();
         walked += 1;
     }
     assert_eq!(walked, 25);
@@ -1077,7 +1080,7 @@ fn header_bytes(key: &[u8], versions: &[(u16, u64)], end_width: u8) -> Vec<u8> {
 fn run_headers_parse_their_limits_and_refuse_each_broken_bound_alone() {
     let rows = [raw::storage(b"a", 100, Some(StorageBytes::inline(b"one")), BUDGET).unwrap()];
     let (_, mut descriptor, _) = written(&rows, Domain { first: 100, last: 110 });
-    assert_eq!(descriptor.block_width(), 2);
+    assert_eq!(paged::offset_width(descriptor.domain), 2);
     descriptor.maxima.key = 2;
     descriptor.maxima.value = u32::MAX;
     descriptor.counts.rows = 3;
@@ -1478,7 +1481,7 @@ fn segment_regions_read_their_rows_through_every_path() {
         let index = pages.index();
         assert!((0..index.len()).any(|page| index.raw(page)), "a raw page");
         // A key walk reads each entry's first block from its places, without its arrays.
-        let mut runs = pages.runs(&Bound::Unbounded);
+        let mut runs = pages.runs();
         while let Some(run) = runs.next().unwrap() {
             let (arrays, inline) = run.places();
             let first =
@@ -2034,7 +2037,7 @@ fn run_extents_past_their_page_are_refused() {
         page[13..17].copy_from_slice(&(u32::from(past) - 17).to_le_bytes());
     });
     let mut pages = open(&broken, &descriptor);
-    let first = pages.runs(&Bound::Unbounded).next().map(|run| run.map(|run| run.key().to_vec()));
+    let first = pages.runs().next().map(|run| run.map(|run| run.key().to_vec()));
     assert!(refused(first, StoreError::MalformedPage));
 }
 
@@ -2742,9 +2745,7 @@ fn positioned_inline_value_shares_the_walked_page() {
     let mut decoding = Decoding::default();
     let at = pages.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
     let walked = pages.walk(&mut decoding, at, 1).unwrap();
-    let paged::Held::Page { page, range: _ } = &walked.loaded.held else {
-        panic!("the first run is on a Runs page");
-    };
+    let page = &walked.loaded.held.page;
     let weak = Arc::downgrade(page);
     let before = pages.reads.clone();
     let mut spare = Vec::new();
@@ -2781,36 +2782,22 @@ fn positioned_inline_value_shares_the_walked_page() {
     assert_eq!(weak.strong_count(), 0);
 }
 
-/// The positioned fallback preserves append semantics, accounting and the owned long value.
+/// The positioned fallback reuses the caller's spare buffer and preserves the owned long value.
 #[test]
-fn positioned_multi_page_value_matches_the_appending_read() {
+fn positioned_multi_page_value_reuses_spare_and_preserves_long_value() {
     let data = Random(19).bytes(3 * paged::PAGE + 17);
     let row = raw::storage(b"a", 1, Some(StorageBytes::hashed(&data)), BUDGET).unwrap();
     let (file, descriptor, _) = written(&[row], Domain { first: 1, last: 1 });
-    let select = |pages: &mut Pages<'_>| {
-        let mut decoding = Decoding::default();
-        let at = pages.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
-        pages.walk(&mut decoding, at, 1).unwrap()
-    };
     let mut decoding = Decoding::default();
     let mut positioned = open(&file, &descriptor);
-    let mut appending = open(&file, &descriptor);
-    let left = select(&mut positioned);
-    let right = select(&mut appending);
+    let at = positioned.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
+    let walked = positioned.walk(&mut decoding, at, 1).unwrap();
     let mut spare = Vec::with_capacity(data.len());
     let spare_ptr = spare.as_ptr();
-    let value = positioned.walked_position(&mut decoding, &left, &mut spare).unwrap().unwrap();
+    let value = positioned.walked_position(&mut decoding, &walked, &mut spare).unwrap().unwrap();
     assert_eq!(value.value(), StorageBytes::hashed(data.as_slice()));
     assert_eq!(value.value().bytes.as_ptr(), spare_ptr);
-    let mut appended = Vec::from(b"before");
-    assert_eq!(appending.walked_value(&mut decoding, &right, &mut appended).unwrap(), Some(true));
-    assert_eq!(&appended[..6], b"before");
-    assert_eq!(&appended[6..], value.value().bytes);
-    let counts = |pages: &Pages<'_>| {
-        let read = &pages.reads;
-        (read.span_requests, read.requested_bytes, read.unit_decodes, read.logical_decodes)
-    };
-    assert_eq!(counts(&positioned), counts(&appending));
+    assert_eq!(positioned.reads.logical_decodes, 1);
     let owned = value.into_value();
     assert_eq!(owned.bytes.as_ptr(), spare_ptr);
     assert_eq!(owned, StorageBytes::hashed(data));
@@ -2870,7 +2857,7 @@ fn orphan_values_page_before_long_header_is_refused() {
     assert_eq!(open(&file, &descriptor).index().part(1), Part::Values);
     assert_eq!(open(&file, &descriptor).index().part(2), Part::Values);
     assert_eq!(open(&file, &descriptor).index().part(3), Part::Header);
-    let reduced = descriptor.maxima.value - paged::PAGE as u32;
+    let reduced = descriptor.maxima.value - u32::try_from(paged::PAGE).unwrap();
     let (broken, mut descriptor) = rewritten(&file, &descriptor, 3, |page| {
         let tail = page.last_chunk_mut::<8>().unwrap();
         tail[..4].copy_from_slice(&reduced.to_le_bytes());

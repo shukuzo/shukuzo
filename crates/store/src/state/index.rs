@@ -1,7 +1,7 @@
 //! The key index of an unapplied file range: where each key's versions are in the range's kept
 //! segments, so a read names the one segment holding its version.
 
-use core::ops::{Bound, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, btree_map};
 
 use rpds::{RedBlackTreeMapSync, VectorSync};
@@ -114,7 +114,7 @@ fn each_place<F: FnMut(&[u8], KeyLocation)>(
     mut place: F,
 ) -> Result<(), StoreError> {
     let segment = *blocks.start();
-    let mut runs = keys.runs(&Bound::Unbounded);
+    let mut runs = keys.runs();
     // Bound: consume one key run at a time until the file ends.
     while let Some(run) = runs.next()? {
         let at = run.at();
@@ -388,7 +388,7 @@ mod tests {
         let chain = history.store.chain().genesis_hash();
         let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
         let mut shapes = Vec::new();
-        let mut runs = pages.runs(&core::ops::Bound::Unbounded);
+        let mut runs = pages.runs();
         while let Some(run) = runs.next().unwrap() {
             let (arrays, inline) = run.places();
             shapes.push((run.at(), arrays.collect::<Vec<_>>(), inline));
@@ -425,7 +425,7 @@ mod tests {
         );
         let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
         let ((), raw_bytes) = crate::tests::allocated_bytes(|| {
-            let mut runs = pages.runs(&core::ops::Bound::Unbounded);
+            let mut runs = pages.runs();
             while let Some(run) = runs.next().unwrap() {
                 let (arrays, inline) = run.places();
                 let _ = core::hint::black_box((run.key(), run.at(), arrays.count(), inline));

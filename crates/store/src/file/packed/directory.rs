@@ -381,7 +381,7 @@ impl Region {
 
     pub(crate) fn domain(&self) -> Domain {
         match &self.format {
-            Format::Paged { descriptor } => descriptor.domain(),
+            Format::Paged { descriptor } => descriptor.domain,
             Format::Dictionary { domain, sections: _ } => *domain,
         }
     }

@@ -48,48 +48,28 @@ struct Emitted<'page> {
     ordinal: u32,
 }
 
-/// A page's frame in Pages: its offset, stored and decoded lengths and CRC32C.
-#[derive(Clone, Copy)]
-struct Frame {
-    at: u64,
-    stored: u32,
-    decoded: u32,
-    crc: u32,
-}
-
-/// One `PageIndex` row: the page's part, whether it is stored raw, its frame, block span, owner,
-/// fence end and ordinal.
-#[derive(Clone, Copy)]
-struct IndexRow {
-    part: Part,
-    raw: bool,
-    frame: Frame,
-    blocks: (u32, u32),
-    owner: u32,
-    fence_end: u32,
-    ordinal: u32,
-}
-
-const _: () = assert!(
-    size_of::<IndexRow>() == size_of::<Frame>() + 6 * size_of::<u32>(),
-    "a row is its frame, five words, and one word for part and raw with their padding",
-);
-
 /// The rows and fences of the pages emitted so far.
 #[derive(Default)]
 struct Rows {
-    rows: Vec<IndexRow>,
+    rows: Vec<PageRow>,
     fences: Vec<u8>,
 }
 
 impl Rows {
-    fn push(&mut self, page: &Emitted<'_>, frame: &Frame) -> Result<(), StoreError> {
-        let at = crate::file::raw::length(self.rows.len())?;
+    fn push(
+        &mut self,
+        page: &Emitted<'_>,
+        at: u64,
+        len: u32,
+        decoded: u32,
+        crc: u32,
+    ) -> Result<(), StoreError> {
+        let index = crate::file::raw::length(self.rows.len())?;
         if let Some(fence) = page.fence {
             crate::file::raw::extend(&mut self.fences, fence)?;
         }
         let owner = match page.part {
-            Part::Runs | Part::Header => at,
+            Part::Runs | Part::Header => index,
             // reason: a More page follows its Header or another More page.
             Part::More => self.rows.last().expect("a More page has a predecessor").owner,
             // reason: the run's header follows its values and claims them when it is emitted.
@@ -100,15 +80,19 @@ impl Rows {
                 if row.part != Part::Values || row.owner != u32::MAX {
                     break;
                 }
-                row.owner = at;
+                row.owner = index;
             }
         }
         crate::file::raw::spare(&mut self.rows, 1)?;
-        self.rows.push(IndexRow {
+        self.rows.push(PageRow {
             part: page.part,
             raw: page.raw,
-            frame: *frame,
-            blocks: page.blocks,
+            at,
+            len,
+            decoded,
+            crc,
+            first: page.blocks.0,
+            last: page.blocks.1,
             owner,
             fence_end: crate::file::raw::length(self.fences.len())?,
             ordinal: page.ordinal,
@@ -303,7 +287,7 @@ impl<'emit> Paginator<'emit> {
         Ok(Self {
             kind,
             domain,
-            block_width: if u16::try_from(domain.last - domain.first).is_ok() { 2 } else { 4 },
+            block_width: crate::file::raw::paged::offset_width(domain),
             bitmap: cast::widen_u32_to_usize(crate::file::raw::paged::segments(domain).div_ceil(8)),
             emit,
             pages: 0,
@@ -1201,7 +1185,7 @@ impl Compressor<'_, '_> {
         let arrays_section = destination.section();
         destination.write(&array_index)?;
         let array_index_section = destination.section();
-        let mut sections = [(0, 0); SECTIONS];
+        let mut sections = [(0, 0); crate::file::raw::paged::SECTIONS];
         sections[crate::file::raw::paged::PAGES] = pages_section;
         sections[crate::file::raw::paged::INDEX] = index_section;
         sections[crate::file::raw::paged::ARRAYS] = arrays_section;
@@ -1234,14 +1218,12 @@ impl Emit for Compressor<'_, '_> {
 
     fn page(&mut self, page: Emitted<'_>) -> Result<(), StoreError> {
         let stored = if page.raw { page.bytes } else { self.encoder.compress(page.bytes)? };
-        let frame = Frame {
-            at: self.output.at,
-            stored: crate::file::raw::length(stored.len())?,
-            decoded: crate::file::raw::length(page.bytes.len())?,
-            crc: crate::file::raw::checksum(page.bytes),
-        };
+        let at = self.output.at;
+        let len = crate::file::raw::length(stored.len())?;
+        let decoded = crate::file::raw::length(page.bytes.len())?;
+        let crc = crate::file::raw::checksum(page.bytes);
         self.output.write(stored)?;
-        self.rows.push(&page, &frame)
+        self.rows.push(&page, at, len, decoded, crc)
     }
 
     fn array_page(&mut self, page: &[u8], first: u32) -> Result<(), StoreError> {
@@ -1275,7 +1257,6 @@ impl Emit for Compressor<'_, '_> {
 /// exceeds [`SAMPLE`](crate::file::raw::paged::SAMPLE); then every other one is dropped and the
 /// interval between sampled pages doubles. The buffer grows with its pages to at most a page past
 /// [`SAMPLE`](crate::file::raw::paged::SAMPLE).
-#[derive(Default)]
 pub(crate) struct Sample {
     bytes: Vec<u8>,
     sizes: Vec<usize>,
@@ -1436,9 +1417,6 @@ impl Compression {
     }
 }
 
-/// The number of sections of a region: Pages, `PageIndex`, Array pages and `ArrayIndex`.
-const SECTIONS: usize = 4;
-
 /// Refuses a layout whose domain is reversed, or whose array region leaves one segment or holds a
 /// dictionary.
 fn check(layout: &Writing, dictionary: (u64, u32)) -> Result<(), StoreError> {
@@ -1459,41 +1437,20 @@ fn check(layout: &Writing, dictionary: (u64, u32)) -> Result<(), StoreError> {
 /// The `PageIndex` of the emitted `rows` with their fences and the region's
 /// `last` key after it; empty for no page.
 fn page_index(rows: &Rows, last: &[u8]) -> Result<Vec<u8>, StoreError> {
+    if rows.rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut index = Vec::new();
-    crate::file::raw::reserve(
+    crate::file::raw::exact(
         &mut index,
         rows.rows.len() * crate::file::raw::paged::ROW + rows.fences.len() + last.len(),
     )?;
     for row in &rows.rows {
-        encode_index_row(&mut index, row);
+        PageIndex::encode_row(&mut index, row);
     }
     index.extend_from_slice(&rows.fences);
     index.extend_from_slice(last);
-    if rows.rows.is_empty() {
-        index.clear();
-    }
     Ok(index)
-}
-
-fn encode_index_row(index: &mut Vec<u8>, row: &IndexRow) {
-    let Frame { at, stored, decoded, crc } = row.frame;
-    let (first, final_block) = row.blocks;
-    PageIndex::encode_row(
-        index,
-        &PageRow {
-            part: row.part,
-            raw: row.raw,
-            at,
-            len: stored,
-            decoded,
-            crc,
-            first,
-            last: final_block,
-            owner: row.owner,
-            fence_end: row.fence_end,
-            ordinal: row.ordinal,
-        },
-    );
 }
 /// Writes the `length` bytes of the staged array pages to `output`; returns the buffer it read
 /// them through, empty when nothing was staged.

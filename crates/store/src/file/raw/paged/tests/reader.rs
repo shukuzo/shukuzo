@@ -5,7 +5,7 @@ use shukuzo_core::merkle::StorageBytes;
 use crate::cache::Cache;
 use crate::file::packed::{Location, RegionKey};
 use crate::file::raw::PayloadKind;
-use crate::file::raw::paged::{Array, Decoding, Pages, Place, Run};
+use crate::file::raw::paged::{Array, Decoding, Loaded, Pages, Place, Run, Version};
 
 /// One version's stored value: a tag (1 plain, 2 hashed) and bytes, or empty for a deletion or an
 /// available-empty body.
@@ -103,6 +103,27 @@ impl<'file> Pages<'file> {
         Ok(Some((at, payload)))
     }
 
+    fn read_stored(
+        &mut self,
+        decoding: &mut Decoding,
+        loaded: &Loaded,
+        version: Version,
+    ) -> Result<Vec<u8>, crate::StoreError> {
+        let mut bytes = Vec::new();
+        let _ = self.stored(
+            decoding,
+            loaded,
+            version,
+            |tag, len, output| {
+                crate::file::raw::exact(output, len + 1)?;
+                output.push(tag);
+                Ok(())
+            },
+            &mut bytes,
+        )?;
+        Ok(bytes)
+    }
+
     /// The version of `key` at or before `block`: its block and value, a deletion's value empty.
     /// Decodes one Runs page, or a long run's header pages and the selected value's pages, and
     /// for a version in an array, its array page.
@@ -116,7 +137,7 @@ impl<'file> Pages<'file> {
             let Some(mut loaded) = self.find(decoding, key)? else { return Ok(None) };
             let chosen = self.pick(decoding, &mut loaded, block)?;
             let Some((version, written)) = chosen else { return Ok(None) };
-            Ok(Some((written, Stored(Vec::from(self.held(decoding, &loaded, version)?.bytes())))))
+            Ok(Some((written, Stored(self.read_stored(decoding, &loaded, version)?))))
         })();
         result.map_err(|error| self.error(error))
     }
@@ -133,6 +154,6 @@ impl Run<'_, '_> {
     /// Version `version`'s stored value, its tag and bytes; may read the run's value pages.
     pub(crate) fn value(&mut self, version: usize) -> Result<Vec<u8>, crate::StoreError> {
         let version = self.loaded.at(version);
-        Ok(Vec::from(self.pages.held(self.decoding, &self.loaded, version)?.bytes()))
+        self.pages.read_stored(self.decoding, &self.loaded, version)
     }
 }
