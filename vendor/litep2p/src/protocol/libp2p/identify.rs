@@ -191,10 +191,23 @@ pub(crate) struct Identify {
     pending_inbound: FuturesStream<BoxFuture<'static, ()>>,
 }
 
-/// Whether `address` is a WebSocket address.
-fn is_websocket(address: &Multiaddr) -> bool {
-    use multiaddr::Protocol::{Ws, Wss};
-    address.iter().any(|protocol| matches!(protocol, Ws(_) | Wss(_)))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransportKind {
+    Tcp,
+    WebSocket,
+}
+
+fn transport_kind(address: &Multiaddr) -> Option<TransportKind> {
+    let mut has_tcp = false;
+    let mut has_ws = false;
+    for protocol in address.iter() {
+        match protocol {
+            multiaddr::Protocol::Tcp(_) => has_tcp = true,
+            multiaddr::Protocol::Ws(_) | multiaddr::Protocol::Wss(_) => has_ws = true,
+            _ => {}
+        }
+    }
+    has_tcp.then_some(if has_ws { TransportKind::WebSocket } else { TransportKind::Tcp })
 }
 
 impl Identify {
@@ -330,8 +343,16 @@ impl Identify {
         );
 
         let local_peer_id = self.local_peer_id;
-        let listen_websocket: HashSet<_> =
-            self.service.listen_addresses().iter().map(is_websocket).collect();
+        let expected_transport = self
+            .peers
+            .get(&peer)
+            .and_then(|endpoint| transport_kind(endpoint.address()))
+            .filter(|&kind| {
+                self.service
+                    .listen_addresses()
+                    .iter()
+                    .any(|addr| transport_kind(addr) == Some(kind))
+            });
 
         self.pending_outbound.push(Box::pin(async move {
             let payload =
@@ -392,8 +413,8 @@ impl Identify {
                     }
 
                     // Some peers report a WebSocket listener's port as plain TCP.
-                    if !listen_websocket.contains(&is_websocket(&address)) {
-                        tracing::debug!(target: LOG_TARGET, ?peer, ?address, "peer identified provided observed address of a transport without a listener; discarding address");
+                    if expected_transport.is_none() || transport_kind(&address) != expected_transport {
+                        tracing::debug!(target: LOG_TARGET, ?peer, ?address, "peer identified provided observed address not matching active listener transport; discarding address");
                         return None;
                     }
 
@@ -533,5 +554,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn observed_address_must_match_connection_and_listener_transport() {
+        use crate::{
+            crypto::ed25519::Keypair,
+            mock::substream::MockSubstream,
+            transport::{
+                manager::{limits::ConnectionLimitsConfig, TransportManager},
+                KEEP_ALIVE_TIMEOUT,
+            },
+            BandwidthSink, ConnectionId,
+        };
+        use bytes::BytesMut;
+        use std::task::Poll;
+
+        async fn identify_observed(
+            listeners: &[&str],
+            endpoint_addr: &str,
+            observed_addr: &str,
+        ) -> Option<Multiaddr> {
+            let keypair = Keypair::generate();
+            let local_peer = PeerId::from_public_key(&PublicKey::Ed25519(keypair.public()));
+            let (mut manager, handle) = TransportManager::new(
+                keypair.clone(),
+                HashSet::new(),
+                BandwidthSink::new(),
+                8,
+                ConnectionLimitsConfig::default(),
+            );
+            for addr in listeners {
+                manager.register_listen_address(addr.parse().unwrap());
+            }
+            let (service, _tx) = TransportService::new(
+                local_peer,
+                ProtocolName::from(PROTOCOL_NAME),
+                Vec::new(),
+                Default::default(),
+                handle,
+                KEEP_ALIVE_TIMEOUT,
+            );
+            let (mut config, _events) = Config::new("1.0.0".to_string(), None);
+            config.public = Some(PublicKey::Ed25519(keypair.public()));
+            let mut identify = Identify::new(service, config);
+
+            let peer = PeerId::random();
+            identify.peers.insert(
+                peer,
+                Endpoint::dialer(endpoint_addr.parse().unwrap(), ConnectionId::from(1usize)),
+            );
+
+            let observed: Multiaddr = observed_addr.parse().unwrap();
+            let payload = identify_schema::Identify {
+                observed_addr: Some(observed.to_vec()),
+                ..Default::default()
+            };
+            let mut encoded = Vec::new();
+            payload.encode(&mut encoded).unwrap();
+
+            let mut mock = MockSubstream::new();
+            mock.expect_poll_next()
+                .times(1)
+                .return_once(move |_| Poll::Ready(Some(Ok(BytesMut::from(encoded.as_slice())))));
+            let substream = Substream::new_mock(peer, SubstreamId::from(1usize), Box::new(mock));
+
+            identify.on_outbound_substream(
+                peer,
+                ProtocolName::from(PROTOCOL_NAME),
+                SubstreamId::from(1usize),
+                substream,
+            );
+            identify.pending_outbound.next().await.unwrap().unwrap().observed_address
+        }
+
+        let dual = ["/ip4/127.0.0.1/tcp/30333", "/ip4/127.0.0.1/tcp/30334/ws"];
+        // Dual TCP+WS node over WS must reject a plain-TCP observed address.
+        assert!(identify_observed(&dual, "/ip4/1.2.3.4/tcp/30334/ws", "/ip4/5.6.7.8/tcp/30334")
+            .await
+            .is_none());
+        // Matching WS observed address over WS is accepted.
+        assert_eq!(
+            identify_observed(&dual, "/ip4/1.2.3.4/tcp/30334/ws", "/ip4/5.6.7.8/tcp/30334/ws")
+                .await,
+            Some("/ip4/5.6.7.8/tcp/30334/ws".parse().unwrap()),
+        );
+        // Non-TCP (QUIC/UDP) observed address over TCP is rejected.
+        assert!(identify_observed(
+            &dual,
+            "/ip4/1.2.3.4/tcp/30333",
+            "/ip4/5.6.7.8/udp/30333/quic-v1",
+        )
+        .await
+        .is_none());
+        // TCP-only listener must reject a WS observed address over an outbound WS connection.
+        assert!(identify_observed(
+            &["/ip4/127.0.0.1/tcp/30333"],
+            "/ip4/1.2.3.4/tcp/30334/ws",
+            "/ip4/5.6.7.8/tcp/30334/ws",
+        )
+        .await
+        .is_none());
     }
 }
