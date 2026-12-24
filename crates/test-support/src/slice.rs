@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use serde_json::Value;
+use shukuzo_core::block::Header;
 use shukuzo_test_utils::vectors;
 use sp_consensus_grandpa::AuthorityPair;
 use sp_core::Pair as _;
@@ -17,7 +18,6 @@ use sp_state_machine::InMemoryBackend;
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::recorded::{Changes, Tries};
-use crate::spec::Header;
 
 /// The slice's directory under the protected vectors.
 const DIRECTORY: &str = "slice";

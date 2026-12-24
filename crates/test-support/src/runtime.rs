@@ -165,34 +165,11 @@ pub(crate) fn writing(exports: &[(&str, Vec<u8>)], key: &[u8], value: &[u8]) -> 
     )
 }
 
-/// `code` with `version` in the `runtime_version` and `runtime_apis` custom sections that
-/// `sp_version::runtime_version` and `sp_api::impl_runtime_apis` emit, which the SDK reads instead
-/// of calling `Core_version` (`substrate/client/executor/src/wasm_runtime.rs:336-382`).
-pub fn embedded(mut code: Vec<u8>, version: &RuntimeVersion) -> Vec<u8> {
-    let leb128 = |mut value: usize, bytes: &mut Vec<u8>| loop {
-        let low = (value & 0x7F) as u8;
-        value >>= 7;
-        if value == 0 {
-            bytes.push(low);
-            break;
-        }
-        bytes.push(low | 0x80);
-    };
-    let apis = version
-        .apis
-        .iter()
-        .flat_map(|(id, api)| id.iter().copied().chain(api.to_le_bytes()))
-        .collect::<Vec<_>>();
-    for (name, payload) in [("runtime_version", version.encode()), ("runtime_apis", apis)] {
-        let mut section = Vec::new();
-        leb128(name.len(), &mut section);
-        section.extend_from_slice(name.as_bytes());
-        section.extend(payload);
-        code.push(0);
-        leb128(section.len(), &mut code);
-        code.extend(section);
-    }
-    code
+/// `code` with `version` in the custom sections that `sp_version::runtime_version` and
+/// `sp_api::impl_runtime_apis` emit, which the SDK reads instead of calling `Core_version`
+/// (`substrate/client/executor/src/wasm_runtime.rs:336-382`).
+pub fn embedded(code: Vec<u8>, version: &RuntimeVersion) -> Vec<u8> {
+    sp_version::embed::embed_runtime_version(&code, version.clone()).unwrap()
 }
 
 /// Copies a stored four-byte input to the output key during `execute_block`.

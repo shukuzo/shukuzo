@@ -9,9 +9,8 @@ use sc_network::config::{
 };
 use sc_network::service::traits::NetworkService;
 use sc_network::{Litep2pNetworkBackend, NetworkBackend, ProtocolName};
+use shukuzo_core::block::Block;
 use sp_core::H256;
-
-use crate::spec::Block;
 
 /// The network; a task owns its block-announce service.
 pub struct Peer {
@@ -45,14 +44,13 @@ pub async fn died<'peer, I: IntoIterator<Item = &'peer Peer>>(
 
 /// A chain peer listening on a local TCP port.
 pub fn peer(genesis: &H256) -> Peer {
-    configured(genesis, &[], None)
+    listening(genesis, &[], None, loopback(), Announces::Held)
 }
 
 /// A chain peer whose block-announce service is polled, so its peer set answers queries such as
 /// the reserved peers, as a node's sync engine has it; it validates no inbound substream.
 pub fn polled_peer(genesis: &H256) -> Peer {
-    let loopback = vec!["/ip4/127.0.0.1/tcp/0".parse().expect("the loopback address parses")];
-    listening(genesis, &[], None, loopback, Announces::Polled)
+    listening(genesis, &[], None, loopback(), Announces::Polled)
 }
 
 /// A peer with no listening addresses.
@@ -76,8 +74,7 @@ pub fn polled_request_peer(
     peers: &[&Peer],
     config: <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig,
 ) -> Peer {
-    let loopback = vec!["/ip4/127.0.0.1/tcp/0".parse().expect("the loopback address parses")];
-    listening(genesis, peers, Some(config), loopback, Announces::Polled)
+    listening(genesis, peers, Some(config), loopback(), Announces::Polled)
 }
 
 pub fn request_peer(
@@ -85,23 +82,11 @@ pub fn request_peer(
     peers: &[&Peer],
     config: <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig,
 ) -> Peer {
-    configured(genesis, peers, Some(config))
+    listening(genesis, peers, Some(config), loopback(), Announces::Held)
 }
 
-fn configured(
-    genesis: &H256,
-    peers: &[&Peer],
-    request: Option<
-        <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig,
-    >,
-) -> Peer {
-    listening(
-        genesis,
-        peers,
-        request,
-        vec!["/ip4/127.0.0.1/tcp/0".parse().expect("the loopback address parses")],
-        Announces::Held,
-    )
+fn loopback() -> Vec<sc_network::Multiaddr> {
+    vec!["/ip4/127.0.0.1/tcp/0".parse().expect("the loopback address parses")]
 }
 
 fn listening(

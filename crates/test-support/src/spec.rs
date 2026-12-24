@@ -1,15 +1,10 @@
 //! Chain inputs: the SDK's raw chain spec JSON with Shukuzo's extension.
 
-#![expect(
-    clippy::pub_use,
-    reason = "store/src/execution/tests.rs names spec::Header and is frozen for R11/R12"
-)]
-
 use std::sync::LazyLock;
 
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::{Value, json};
-pub use shukuzo_core::block::{Block, Header};
+use shukuzo_core::block::{Block, Header};
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;

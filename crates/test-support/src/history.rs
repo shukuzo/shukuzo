@@ -2,11 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use shukuzo_core::block::Header;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
-
-use crate::spec::Header;
 
 /// A body of no extrinsics as the network encodes it: its extrinsic count, zero.
 pub fn empty_body() -> Vec<u8> {

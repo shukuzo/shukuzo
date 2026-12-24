@@ -6,7 +6,7 @@ use sc_consensus::{
     BasicQueue, BlockImportError, BlockImportStatus, ImportQueue as _, IncomingBlock, Link,
 };
 use sc_service::TaskManager;
-use shukuzo_test_support::spec::Block;
+use shukuzo_core::block::Block;
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 

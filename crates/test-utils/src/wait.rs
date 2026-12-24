@@ -99,7 +99,7 @@ impl Deadline {
     }
 
     #[expect(clippy::disallowed_methods, reason = "this helper owns the wait's clock")]
-    fn elapsed(&self) -> Duration {
+    pub(crate) fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
 }
@@ -325,14 +325,6 @@ pub async fn completed<T, E: Future<Output = T>>(what: &str, event: E) -> T {
         event,
     )
     .await
-}
-
-pub fn block_on<T, E: Future<Output = T>>(what: &str, event: E) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a current-thread runtime builds")
-        .block_on(completed(what, event))
 }
 
 pub fn joined<T>(what: &str, thread: std::thread::JoinHandle<T>) -> std::thread::Result<T> {

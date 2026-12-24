@@ -11,7 +11,6 @@ use tracing_subscriber::layer::SubscriberExt as _;
 pub const LEVEL: tracing::level_filters::LevelFilter = tracing::level_filters::LevelFilter::INFO;
 
 static LEVELS: Once = Once::new();
-static LOGGER: Once = Once::new();
 
 /// Levels this test process as the node levels itself, once per process: one global subscriber
 /// whose filter holds `LEVEL`, and `LogTracer` capped at `LEVEL`. The SDK allocator's
@@ -20,20 +19,17 @@ static LOGGER: Once = Once::new();
 /// feature records every span through `log`; with an uncapped `LogTracer` every `log` record
 /// reaches the subscriber. Every test of the process shares it.
 pub fn levels() {
-    LEVELS.call_once(|| install(tracing_subscriber::registry().with(filter())));
-}
-
-/// The node's filter.
-fn filter() -> EnvFilter {
-    EnvFilter::default().add_directive(LEVEL.into())
-}
-
-fn install(subscriber: impl tracing::Subscriber + Send + Sync + 'static) {
-    tracing_log::LogTracer::builder()
-        .with_max_level(LEVEL.as_log())
-        .init()
-        .expect("one LogTracer per test process");
-    tracing::subscriber::set_global_default(subscriber).expect("one subscriber per test process");
+    LEVELS.call_once(|| {
+        tracing_log::LogTracer::builder()
+            .with_max_level(LEVEL.as_log())
+            .init()
+            .expect("one LogTracer per test process");
+        let filter = EnvFilter::default().add_directive(LEVEL.into());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(filter).with(RuntimeCalls),
+        )
+        .expect("one subscriber per test process");
+    });
 }
 
 /// Counts INFO records that the fixture Wasm emits from its Metadata or Aura export.
@@ -60,8 +56,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RuntimeCalls {
 }
 
 /// Registers `target` before a fixture runs, or reads its count since registration.
-/// Installs the node's logging levels with a subscriber for the calling test process.
 pub fn logged_calls(target: &'static str) -> usize {
-    LOGGER.call_once(|| install(tracing_subscriber::registry().with(filter()).with(RuntimeCalls)));
+    levels();
     *CALLS.lock().expect("fixture call counts").entry(target).or_default()
 }

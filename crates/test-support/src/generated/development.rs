@@ -8,12 +8,6 @@ use crate::{generated, runtime, spec};
 
 pub const VALUE: &[u8] = b"development:value";
 pub const TIMESTAMP: &[u8] = b"development:timestamp";
-pub const INITIALIZE: &str = "development_initialize_block";
-pub const INHERENTS: &str = "development_inherent_extrinsics";
-pub const APPLY_TIMESTAMP: &str = "development_apply_timestamp";
-pub const APPLY_VALUE: &str = "development_apply_value";
-pub const FINALIZE: &str = "development_finalize_block";
-pub const EXECUTE: &str = "development_execute_block";
 
 /// A call that writes its four-byte payload to `VALUE`.
 pub fn extrinsic(value: u32) -> OpaqueExtrinsic {
@@ -29,7 +23,7 @@ pub fn document() -> Vec<u8> {
 }
 
 /// Block construction uses storage for intermediate header/body data, removed before its root.
-/// `Core_execute_block` logs and traps so an unexpected replay cannot succeed.
+/// `Core_execute_block` traps so an unexpected replay cannot succeed.
 pub fn code() -> Vec<u8> {
     let version = runtime::version(
         "development",
@@ -64,20 +58,13 @@ pub fn code() -> Vec<u8> {
     let body = data.put(b":development:body");
     let empty = data.put(&[0]);
     let applied = data.put(&[0, 0]);
-    let initialize = data.put(INITIALIZE.as_bytes());
-    let inherents = data.put(INHERENTS.as_bytes());
-    let apply_timestamp = data.put(APPLY_TIMESTAMP.as_bytes());
-    let apply_value = data.put(APPLY_VALUE.as_bytes());
-    let finalize = data.put(FINALIZE.as_bytes());
-    let execute = data.put(EXECUTE.as_bytes());
     let timestamp_id = u64::from_le_bytes(*b"timstap0");
     let code = data.module(
         r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
         (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
         (import "env" "ext_storage_clear_version_1" (func $clear (param i64)))
         (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))
-        (import "env" "ext_trie_blake2_256_ordered_root_version_2" (func $ordered (param i64 i32) (result i32)))
-        (import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))"#,
+        (import "env" "ext_trie_blake2_256_ordered_root_version_2" (func $ordered (param i64 i32) (result i32)))"#,
         &format!(
             r#"{functions}
         (func $pack (param $ptr i32) (param $len i32) (result i64)
@@ -109,13 +96,11 @@ pub fn code() -> Vec<u8> {
             (call $copy (local.get $out) (local.get $ptr) (local.get $len))
             (local.get $len))
         (func (export "Core_initialize_block") (param $input i32) (param $len i32) (result i64)
-            (call $log (i32.const 2) (i64.const {initialize}) (i64.const {initialize}))
             (if (i32.ne (local.get $len) (i32.const 112)) (then unreachable))
             (call $set (i64.const {header}) (call $pack (local.get $input) (local.get $len)))
             (call $set (i64.const {body}) (i64.const {empty}))
             i64.const {empty})
         (func (export "BlockBuilder_inherent_extrinsics") (param $input i32) (param $len i32) (result i64)
-            (call $log (i32.const 2) (i64.const {inherents}) (i64.const {inherents}))
             (if (i32.ne (local.get $len) (i32.const 18)) (then unreachable))
             (if (i32.ne (i32.load8_u (local.get $input)) (i32.const 4)) (then unreachable))
             (if (i64.ne (i64.load offset=1 (local.get $input)) (i64.const {timestamp_id})) (then unreachable))
@@ -130,13 +115,11 @@ pub fn code() -> Vec<u8> {
             (local.set $body_len (call $read (i64.const {body}) (i32.const 8192)))
             (if (i32.eq (i32.load8_u (i32.const 8192)) (i32.const 0))
                 (then
-                    (call $log (i32.const 2) (i64.const {apply_timestamp}) (i64.const {apply_timestamp}))
                     (if (i32.ne (local.get $len) (i32.const 10)) (then unreachable))
                     (if (i32.ne (i32.load8_u (local.get $input)) (i32.const 36)) (then unreachable))
                     (if (i32.ne (i32.load8_u offset=1 (local.get $input)) (i32.const 0)) (then unreachable))
                     (call $set (i64.const {timestamp}) (call $pack (i32.add (local.get $input) (i32.const 2)) (i32.const 8))))
                 (else
-                    (call $log (i32.const 2) (i64.const {apply_value}) (i64.const {apply_value}))
                     (if (i32.ne (i32.load8_u (i32.const 8192)) (i32.const 4)) (then unreachable))
                     (if (i32.ne (local.get $len) (i32.const 6)) (then unreachable))
                     (if (i32.ne (i32.load8_u (local.get $input)) (i32.const 20)) (then unreachable))
@@ -149,7 +132,6 @@ pub fn code() -> Vec<u8> {
             i64.const {applied})
         (func (export "BlockBuilder_finalize_block") (param i32 i32) (result i64)
             (local $body_len i32) (local $root i32)
-            (call $log (i32.const 2) (i64.const {finalize}) (i64.const {finalize}))
             (drop (call $read (i64.const {header}) (i32.const 4096)))
             (local.set $body_len (call $read (i64.const {body}) (i32.const 8192)))
             (call $clear (i64.const {header}))
@@ -160,7 +142,6 @@ pub fn code() -> Vec<u8> {
             (call $copy (i32.const 4161) (local.get $root) (i32.const 32))
             (call $pack (i32.const 4096) (i32.const 112)))
         (func (export "Core_execute_block") (param i32 i32) (result i64)
-            (call $log (i32.const 2) (i64.const {execute}) (i64.const {execute}))
             unreachable)"#
         ),
     );

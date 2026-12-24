@@ -6,13 +6,12 @@
 
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
+use shukuzo_core::block::Header;
 use shukuzo_test_utils::vectors;
 use sp_runtime::StateVersion;
 use sp_runtime::generic::{Digest, DigestItem};
 use sp_runtime::traits::{BlakeTwo256, Hash as _, Header as _};
 use sp_state_machine::StorageProof;
-
-use crate::spec::Header;
 
 /// The block's number.
 pub const NUMBER: u32 = 9_495_815;

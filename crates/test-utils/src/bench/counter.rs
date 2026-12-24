@@ -1,7 +1,7 @@
 //! The user-space instructions the calling thread has retired, read from the operating system.
 //! The interfaces are C calls, so this module holds the crate's only `unsafe`.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use nix::libc;
 use std::io;
 
@@ -75,29 +75,7 @@ fn open() -> io::Result<Vec<std::fs::File>> {
     }
 }
 
-/// The process's instructions from `proc_pid_rusage`, which the macOS kernel sums over every
-/// thread of the process; the subject's threads are the process's while it runs.
-#[cfg(target_os = "macos")]
-pub(crate) fn subject() -> io::Result<(u64, u64)> {
-    let mut usage = core::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
-    // SAFETY: `getpid` has no preconditions.
-    let process = unsafe { libc::getpid() };
-    // SAFETY: `process` is our PID and `usage` holds the requested RUSAGE_INFO_V4.
-    let status =
-        unsafe { libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
-    if status != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful proc_pid_rusage filled `usage`.
-    match unsafe { usage.assume_init() }.ri_instructions {
-        // reason: a kernel without instruction counters, as in a virtual machine, reports
-        // none for a process that has run.
-        0 => Err(io::Error::from(io::ErrorKind::Unsupported)),
-        instructions => Ok((instructions, 0)),
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn subject() -> io::Result<(u64, u64)> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }

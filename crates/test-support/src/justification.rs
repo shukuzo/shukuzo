@@ -1,13 +1,11 @@
 //! GRANDPA justifications: those test authorities sign, and the protected recording of the
 //! trusted Finney checkpoint's.
 use finality_grandpa::{Commit, Message, Precommit, SignedPrecommit};
-use parity_scale_codec::DecodeAll as _;
 use serde_json::Value;
+use shukuzo_core::block::{Block, Header};
 use sp_consensus_grandpa::{AuthorityPair, GrandpaJustification};
 use sp_core::Pair as _;
-use sp_runtime::{Justifications, OpaqueExtrinsic};
-
-use crate::spec::Header;
+use sp_runtime::Justifications;
 
 /// The justification of `header` that `keys`, each an authority of set `set`, sign in `round`.
 pub fn justification(
@@ -39,13 +37,12 @@ pub fn justification(
 
 /// The SDK's wire and storage encoding of a signed justification.
 pub fn encode(proof: GrandpaJustification<Header>) -> Vec<u8> {
-    sc_consensus_grandpa::GrandpaJustification::<crate::spec::Block>::from(proof)
-        .encode_with_legacy()
+    sc_consensus_grandpa::GrandpaJustification::<Block>::from(proof).encode_with_legacy()
 }
 
 /// The signed votes in a recorded or generated justification.
 pub fn decode(bytes: &[u8]) -> GrandpaJustification<Header> {
-    sc_consensus_grandpa::GrandpaJustification::<crate::spec::Block>::decode_with_legacy(bytes)
+    sc_consensus_grandpa::GrandpaJustification::<Block>::decode_with_legacy(bytes)
         .unwrap()
         .justification
 }
@@ -64,7 +61,7 @@ pub fn recorded(recording: &[u8]) -> Vec<u8> {
         .iter()
         .find(|record| record["request"]["method"] == "chain_getBlock")
         .unwrap();
-    decoded_block(record).2.unwrap()
+    header(record).1.unwrap()
 }
 
 /// The recorded hash-bound header and GRANDPA justification; finality records have no body.
@@ -79,20 +76,4 @@ fn header(record: &Value) -> (Header, Option<Vec<u8>>) {
                 justifications.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
             });
     (header, justification)
-}
-
-/// The recorded block's header, body and GRANDPA justification.
-fn decoded_block(record: &Value) -> (Header, Vec<OpaqueExtrinsic>, Option<Vec<u8>>) {
-    let (header, justification) = header(record);
-    let result = &record["response"]["result"];
-    let body = result["block"]["extrinsics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|extrinsic| {
-            let bytes = hex::decode(extrinsic.as_str().unwrap().trim_start_matches("0x")).unwrap();
-            OpaqueExtrinsic::decode_all(&mut bytes.as_slice()).unwrap()
-        })
-        .collect();
-    (header, body, justification)
 }

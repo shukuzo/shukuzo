@@ -159,7 +159,7 @@ fn branch_node(
 fn later_stages(
     store: &Store,
     sdk: &InMemoryBackend<BlakeTwo256>,
-    header: &shukuzo_test_support::spec::Header,
+    header: &shukuzo_core::block::Header,
     node: Option<&(H256, Vec<u8>, i32)>,
     prefix: &[u8],
     key: &[u8],

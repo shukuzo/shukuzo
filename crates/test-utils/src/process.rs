@@ -7,6 +7,8 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
+use crate::wait::Deadline;
+
 /// The calling thread's alternate signal stack, in bytes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn signal_stack_bytes() -> std::io::Result<usize> {
@@ -162,21 +164,21 @@ pub fn output(
 
 /// Collects a child in the inherited test group, or its own Unix group outside an isolated test.
 /// A deadline kills the owning group; the enclosing supervisor records the test's failure.
-#[expect(clippy::disallowed_methods, reason = "this helper owns the process wait's clock")]
+#[expect(clippy::disallowed_methods, reason = "std's child handle has no timed wait")]
 pub fn collected(
     what: &str,
     mut child: Child,
     (mut stdout, mut stderr): (File, File),
     limit: Duration,
 ) -> std::io::Result<Output> {
-    let started = std::time::Instant::now();
+    let deadline = Deadline::new(limit);
     let id = child.id();
     // reason: std's child handle has no timed wait or completion notification.
     let result = loop {
         if let Some(status) = child.try_wait()? {
             break Ok(status);
         }
-        let remaining = limit.saturating_sub(started.elapsed());
+        let remaining = deadline.remaining();
         if remaining.is_zero() {
             #[cfg(unix)]
             {
@@ -187,18 +189,12 @@ pub fn collected(
                 // reason: a nested deadline also ends its caller, so record the cause before killing the group.
                 eprintln!(
                     "timed out waiting until {what} after {:?} (bound {limit:?}); last state: terminating group {group}, command {id}",
-                    started.elapsed(),
+                    deadline.elapsed(),
                 );
-                let killed = Command::new("/bin/kill")
-                    .args(["-KILL", "--", &format!("-{group}")])
-                    .output()?;
-                if !killed.status.success() {
-                    return Err(std::io::Error::other(format!(
-                        "terminate process group {group} while waiting until {what}: {}; {}",
-                        killed.status,
-                        String::from_utf8_lossy(&killed.stderr),
-                    )));
-                }
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(group.try_into().expect("the group fits a PID")),
+                    nix::sys::signal::Signal::SIGKILL,
+                )?;
             }
             #[cfg(not(unix))]
             child.kill()?;
@@ -218,7 +214,7 @@ pub fn collected(
         Ok(status) => status,
         Err(status) => panic!(
             "timed out waiting until {what} after {:?} (bound {limit:?}); last state: process {id} stopped with {status}; {} stdout bytes, {} stderr bytes\nstdout:\n{}\nstderr:\n{}",
-            started.elapsed(),
+            deadline.elapsed(),
             output.len(),
             errors.len(),
             String::from_utf8_lossy(&output),

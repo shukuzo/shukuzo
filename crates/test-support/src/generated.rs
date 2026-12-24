@@ -2,14 +2,14 @@
 //! holds only that runtime, and whose Aura, BABE and GRANDPA authority is the one from `SEED`.
 
 use parity_scale_codec::Encode as _;
+use shukuzo_core::block::{Block, Header};
 use sp_consensus_babe::{AllowedSlots, BabeConfiguration};
 use sp_core::{H256, Pair as _};
 use sp_inherents::CheckInherentsResult;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 
-use crate::spec::{self, Block, Header};
-use crate::{history, runtime};
+use crate::{history, runtime, spec};
 
 pub mod development;
 

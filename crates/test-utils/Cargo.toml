@@ -20,7 +20,7 @@ zstd.workspace = true
 doctest = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # reason: a test process runs the SDK oracle's Wasmtime 8 beside the executor's Wasmtime 50, and on

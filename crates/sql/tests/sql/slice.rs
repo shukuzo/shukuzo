@@ -118,7 +118,7 @@ fn open(chain: Request) -> (Arc<Store>, Scratch) {
 }
 
 /// `last` and the headers before it, oldest first, each finalized through its child.
-fn verified(headers: Vec<shukuzo_test_support::spec::Header>, last: Finalized) -> Vec<Finalized> {
+fn verified(headers: Vec<shukuzo_core::block::Header>, last: Finalized) -> Vec<Finalized> {
     let mut head = last.clone();
     let mut verified = vec![last];
     for header in headers.into_iter().rev().skip(1) {
