@@ -936,8 +936,8 @@ fn decode_declared_storage(
         }
     }
     let decoded = decoder.finish(charge)?;
-    fields.push(Arc::new(decoded.field().as_ref().clone().with_nullable(true)));
-    columns.push(Arc::clone(decoded.value()));
+    fields.push(Arc::new(Field::new("value", decoded.data_type().clone(), true)));
+    columns.push(decoded);
 
     Ok(RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)?)
 }

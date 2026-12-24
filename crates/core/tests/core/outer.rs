@@ -256,7 +256,7 @@ fn nested_calls_are_their_pallet_name_and_bytes() {
         program.decoder(1, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
     assert_eq!(rest, [0_u8; 0]);
     let batch = decoder.finish(&mut charge).unwrap();
-    let batch = batch.value().as_list::<i32>().values();
+    let batch = batch.as_list::<i32>().values();
     assert_eq!(batch, items);
     let mut doubled = Compact(u32::try_from(calls.len() * 2).unwrap()).encode();
     for _ in 0..2 {
@@ -272,7 +272,7 @@ fn nested_calls_are_their_pallet_name_and_bytes() {
         .0
         .finish(&mut charge)
         .unwrap();
-    let twice = twice.value().as_list::<i32>().values();
+    let twice = twice.as_list::<i32>().values();
     for member in ["pallet", "name"] {
         let held = |values: &ArrayRef| {
             values.as_struct().column_by_name(member).unwrap().as_string::<i32>().value_data().len()
@@ -551,12 +551,9 @@ fn a_recursive_type_inside_and_outside_a_call_decodes_alike() {
     assert_eq!(rest, [0_u8; 0]);
     let programmed = decoder.finish(&mut charge).unwrap();
     let whole = decode::rows(&root_declared.program(), &[&encoded]).unwrap();
+    assert_eq!(programmed.as_struct().column(0).to_data(), whole.as_struct().column(1).to_data());
     assert_eq!(
-        programmed.value().as_struct().column(0).to_data(),
-        whole.as_struct().column(1).to_data()
-    );
-    assert_eq!(
-        programmed.value().as_struct().column(0).as_binary::<i32>().value(0),
+        programmed.as_struct().column(0).as_binary::<i32>().value(0),
         Tree::Branch(vec![Tree::Branch(vec![Tree::Leaf(3)]), Tree::Leaf(4)]).encode()
     );
 }
@@ -745,7 +742,7 @@ fn a_short_value_of_many_fixed_fields_is_refused_without_nesting_per_field() {
     assert_eq!(rest, [0_u8; 0]);
     let column = decoder.finish(&mut charge).unwrap();
     assert_eq!(
-        column.value().as_struct().column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
+        column.as_struct().column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
         encoded
     );
 }
@@ -915,7 +912,7 @@ fn a_list_item_cuts_its_opaque_field_where_it_lies() {
             .finish(&mut charge)
             .unwrap();
         assert!(inputs.iter().all(|rest| rest.is_empty()));
-        let items = column.value().as_list::<i32>().values().as_struct().clone();
+        let items = column.as_list::<i32>().values().as_struct().clone();
         let opaque = items.column(if items.num_columns() == 4 { 2 } else { 0 }).as_struct();
         let bytes = opaque.column_by_name("encoded").unwrap().as_binary::<i32>();
         let values: Vec<&[u8]> = bytes.iter().map(Option::unwrap).collect();
@@ -953,7 +950,7 @@ fn a_list_of_a_newtype_of_itself_compiles() {
         .finish(&mut charge)
         .unwrap();
     assert_eq!(inputs[0], [0_u8; 0]);
-    assert_eq!(column.value().as_list::<i32>().value_length(0), 0);
+    assert_eq!(column.as_list::<i32>().value_length(0), 0);
 }
 
 type VariableItem = (Vec<Compact<u32>>, Option<u16>, Vec<Vec<u8>>);
@@ -991,7 +988,7 @@ fn a_list_cuts_items_of_varying_layout_and_refuses_a_non_canonical_compact() {
         .finish(&mut charge)
         .unwrap();
     assert!(inputs.iter().all(|rest| rest.is_empty()));
-    let values = column.value().as_list::<i32>();
+    let values = column.as_list::<i32>();
     assert_eq!(values.value_length(0), 3);
     assert_eq!(values.value_length(1), 3);
     let compacts = values.values().as_struct().column(0).as_list::<i32>();
@@ -1063,7 +1060,7 @@ fn a_list_cut_nested_as_deep_as_types_may_nest_decodes() {
         .finish(&mut charge)
         .unwrap();
     assert_eq!(inputs[0], [0_u8; 0]);
-    let items = column.value().as_list::<i32>().values().clone();
+    let items = column.as_list::<i32>().values().clone();
     assert_eq!(members(&items, 0).2, deep);
     assert_eq!(members(&items, 1).2, [0, 7]);
 }
@@ -1126,14 +1123,14 @@ fn a_list_cuts_variants_inside_variant_arms_and_refuses_an_unknown_inner_index()
     let mut inputs = [&encoded[..], &encoded[..]];
     let column = decode(&mut inputs).unwrap();
     assert!(inputs.iter().all(|rest| rest.is_empty()));
-    let together = column.value().as_list::<i32>();
+    let together = column.as_list::<i32>();
     assert_eq!(together.value_length(1), 4);
     for (index, item) in items.iter().enumerate() {
         let alone = vec![item].encode();
         let column = decode(&mut [&alone[..]]).unwrap();
         assert_eq!(
             together.value(1).slice(index, 1).to_data(),
-            column.value().as_list::<i32>().value(0).to_data()
+            column.as_list::<i32>().value(0).to_data()
         );
     }
 

@@ -71,9 +71,9 @@ fn payloads<T: Encode + TypeInfo + 'static>(
         .finish(&mut charge)
         .unwrap();
     assert!(inputs.iter().all(|input| input.is_empty()));
-    assert_eq!(decoded.value().as_ref(), column(&values, &declared.field).as_ref());
+    assert_eq!(decoded.as_ref(), column(&values, &declared.field).as_ref());
     for (index, bytes) in encoded.iter().enumerate() {
-        assert_eq!(declared.encode(decoded.value().as_ref(), index).unwrap(), Some(bytes.clone()));
+        assert_eq!(declared.encode(decoded.as_ref(), index).unwrap(), Some(bytes.clone()));
     }
 }
 
@@ -109,7 +109,7 @@ fn compare<T: Encode + TypeInfo + 'static>(values: Vec<T>) {
     assert!(inputs.iter().all(|input| input.is_empty()));
     for start in 0..=encoded.len() {
         for count in 0..=encoded.len() - start {
-            let values = column.value().slice(start, count);
+            let values = column.slice(start, count);
             for (index, bytes) in encoded[start..start + count].iter().enumerate() {
                 assert_eq!(declared.encode(values.as_ref(), index).unwrap(), Some(bytes.clone()));
             }
@@ -208,7 +208,7 @@ fn encoding_fixed_columns_checks_nulls_in_the_selected_rows() {
         .unwrap()
         .finish(&mut charge)
         .unwrap();
-    let list = column.value().as_any().downcast_ref::<ListArray>().unwrap();
+    let list = column.as_any().downcast_ref::<ListArray>().unwrap();
     let entries = list.values().as_any().downcast_ref::<StructArray>().unwrap();
     let DataType::List(field) = list.data_type() else { panic!("a list of pairs") };
     let values = StructArray::new(

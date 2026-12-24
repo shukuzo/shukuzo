@@ -28,7 +28,7 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
             columns::finish((decoder, charge))
         };
         let library = || arrow::array::new_null_array(declared.field.data_type(), count);
-        assert_eq!(ours().value().as_ref(), library().as_ref());
+        assert_eq!(ours().as_ref(), library().as_ref());
         let name = format!("{count} null {shape} rows");
         let iterations = columns::iterations(count);
         shukuzo_test_utils::bench::bench(&format!("append {name}"), iterations, ours);

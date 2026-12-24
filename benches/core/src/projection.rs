@@ -72,7 +72,7 @@ pub(crate) fn run() {
                         .collect();
                     array(&values, program.field(), selected)
                 };
-                assert_eq!(decode().value().as_ref(), library().as_ref());
+                assert_eq!(decode().as_ref(), library().as_ref());
                 let name = format!("{count} structs with {bytes} omitted bytes selecting {name}");
                 let iterations = columns::iterations(count);
                 shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);

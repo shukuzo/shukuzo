@@ -67,8 +67,7 @@ impl Payload {
             }
             decoder = next;
         }
-        let column = decoder.finish(charge).map_err(error::external("payload"))?;
-        Ok(Arc::clone(column.value()))
+        decoder.finish(charge).map_err(error::external("payload"))
     }
 
     fn compile(

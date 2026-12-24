@@ -188,7 +188,7 @@ impl DeclaredStorage {
                         None => decoder.append_null(admit).unwrap(),
                     }
                 }
-                Arc::clone(decoder.finish(admit).unwrap().value())
+                decoder.finish(admit).unwrap()
             })
             .collect();
         RecordBatch::try_new(Arc::new(self.fields.project(columns).unwrap()), arrays).unwrap()

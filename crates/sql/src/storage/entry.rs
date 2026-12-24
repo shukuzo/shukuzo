@@ -126,7 +126,7 @@ impl Reader<'_> {
             decoder = next;
         }
         let column = decoder.finish(&mut charge).map_err(invalid)?;
-        schema::output::array(column.value(), charge).map_err(error::external("entry value"))
+        schema::output::array(&column, charge).map_err(error::external("entry value"))
     }
 
     fn requests(&self, blocks: &UInt32Array, work: &mut Charge) -> Result<Vec<Request>> {

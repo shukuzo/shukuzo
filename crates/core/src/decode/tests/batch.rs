@@ -32,7 +32,7 @@ fn alone(program: &Program, rows: &[Option<&[u8]>]) -> Decoded {
             None => decoder.append_null(&mut charge)?,
         }
     }
-    Ok((Arc::clone(decoder.finish(&mut charge)?.value()), rests))
+    Ok((decoder.finish(&mut charge)?, rests))
 }
 
 /// `rows` decoded in batches of at most `size` values, each run of values between null rows cut
@@ -55,7 +55,7 @@ fn batched(program: &Program, rows: &[Option<&[u8]>], size: usize) -> Decoded {
             }
         }
     }
-    Ok((Arc::clone(decoder.finish(&mut charge)?.value()), rests))
+    Ok((decoder.finish(&mut charge)?, rests))
 }
 
 /// Decodes `rows` alone and in batches of one, two, three and all values: the same arrays and
@@ -346,8 +346,8 @@ fn a_refused_null_append_preserves_the_batch_for_retry() {
     drop(competing);
     decoder.append_null(&mut charge).unwrap();
     let column = decoder.finish(&mut charge).unwrap();
-    assert_eq!(column.value().len(), 2);
-    assert_eq!(column.value().null_count(), 2);
+    assert_eq!(column.len(), 2);
+    assert_eq!(column.null_count(), 2);
 }
 
 #[test]
@@ -375,8 +375,8 @@ fn all_null_finalization_preserves_each_allocation_refusal() {
         let decoder = filled(&mut charge);
         let before = sizes.lock().unwrap().len() - 1;
         let column = decoder.finish(&mut charge).unwrap();
-        assert_eq!(column.value().len(), rows);
-        assert_eq!(column.value().null_count(), rows);
+        assert_eq!(column.len(), rows);
+        assert_eq!(column.null_count(), rows);
         let sizes = sizes.lock().unwrap();
         let finish = &sizes[before..];
         assert_eq!(finish.len(), 3);
@@ -410,5 +410,5 @@ fn empty_extend_allocates_and_charges_nothing() {
     assert_eq!(charge.bytes(), header_bytes);
     let mut finish_charge = Charge::default();
     let column = decoder.finish(&mut finish_charge).unwrap();
-    assert_eq!(column.value().len(), 0);
+    assert_eq!(column.len(), 0);
 }

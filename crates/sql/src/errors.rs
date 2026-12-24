@@ -192,7 +192,7 @@ fn decode_payload(
             let column = decoder
                 .finish(admit)
                 .map_err(|error| payload_refusal(block, pallet, name, error))?;
-            let text = crate::export::value_text(column.value().as_ref(), 0).map_err(|error| {
+            let text = crate::export::value_text(column.as_ref(), 0).map_err(|error| {
                 DecodeError::InvalidModule {
                     block,
                     reason: format!("{pallet}.{name}: {error}").into_boxed_str(),

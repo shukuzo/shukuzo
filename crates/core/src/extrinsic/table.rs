@@ -13,7 +13,7 @@ use sp_runtime::generic::Preamble;
 use crate::decode::program::declared::{Binding, Report, Selection};
 use crate::decode::program::walk::Stored;
 use crate::decode::program::{Decoder, Program, ScannedMember};
-use crate::decode::{Column, DecodeError, admission};
+use crate::decode::{DecodeError, admission};
 use crate::extrinsic::{Envelope, ExtrinsicError};
 use crate::memory::Charge;
 use crate::schema::Portable;
@@ -347,6 +347,7 @@ impl DeclaredBody {
         }
     }
 
+    #[cfg(feature = "testing")]
     /// The decoded `value` struct field.
     pub fn field(&self) -> &FieldRef {
         &self.field
@@ -577,7 +578,8 @@ impl DeclaredBody {
     ) -> Result<ArrayRef, ExtrinsicError> {
         let address_col = decoders.address.map(|dec| dec.finish(admit)).transpose()?;
         let signature_col = decoders.signature.map(|dec| dec.finish(admit)).transpose()?;
-        let mut ext_cols: Vec<(u8, Option<Column>)> = Vec::with_capacity(decoders.extensions.len());
+        let mut ext_cols: Vec<(u8, Option<ArrayRef>)> =
+            Vec::with_capacity(decoders.extensions.len());
         for (version, dec) in decoders.extensions {
             ext_cols.push((version, dec.map(|dec| dec.finish(admit)).transpose()?));
         }
@@ -598,18 +600,16 @@ impl DeclaredBody {
                 }
                 "address" => {
                     values.push(Arc::clone(
-                        address_col.as_ref().expect("the address column was selected").value(),
+                        address_col.as_ref().expect("the address column was selected"),
                     ));
                 }
                 "signature" => {
                     values.push(Arc::clone(
-                        signature_col.as_ref().expect("the signature column was selected").value(),
+                        signature_col.as_ref().expect("the signature column was selected"),
                     ));
                 }
                 "call" => {
-                    values.push(Arc::clone(
-                        call_col.as_ref().expect("selected wire call column").value(),
-                    ));
+                    values.push(Arc::clone(call_col.as_ref().expect("selected wire call column")));
                 }
                 "extensions" => {
                     values.push(Self::assemble_extensions(member, versions, &ext_cols, admit)?);
@@ -626,7 +626,7 @@ impl DeclaredBody {
     fn assemble_extensions(
         member: &Field,
         versions: &[Option<u8>],
-        decoded: &[(u8, Option<Column>)],
+        decoded: &[(u8, Option<ArrayRef>)],
         admit: &mut Charge,
     ) -> Result<ArrayRef, ExtrinsicError> {
         let DataType::Struct(fields) = member.data_type() else {
@@ -659,7 +659,7 @@ impl DeclaredBody {
                         .and_then(|(_, col)| col.as_ref())
                 });
                 match found {
-                    Some(col) => parts.push(Arc::clone(col.value())),
+                    Some(col) => parts.push(Arc::clone(col)),
                     None => {
                         parts.push(crate::decode::null_column(
                             field.data_type(),

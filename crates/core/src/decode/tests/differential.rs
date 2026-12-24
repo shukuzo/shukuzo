@@ -195,7 +195,7 @@ fn programmed(program: &Program, rows: &[&[u8]]) -> Decoded {
         decoder = next;
     }
     let column = decoder.finish(&mut charge)?;
-    Ok((Arc::clone(column.value()), rest))
+    Ok((column, rest))
 }
 
 fn batched(program: &Program, rows: &[&[u8]]) -> Decoded {
@@ -206,7 +206,7 @@ fn batched(program: &Program, rows: &[&[u8]]) -> Decoded {
         .extend(&mut inputs, &mut charge)?
         .finish(&mut charge)?;
     let rest = inputs.iter().map(|left| left.len()).sum();
-    Ok((Arc::clone(column.value()), rest))
+    Ok((column, rest))
 }
 
 fn skipped(program: &Program, rows: &[&[u8]]) -> Result<usize, DecodeError> {
@@ -560,7 +560,7 @@ fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T])
         .finish(&mut charge)
         .unwrap();
     assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
-    let bulk = Ok((Arc::clone(column.value()), inputs.iter().map(|rest| rest.len()).sum()));
+    let bulk = Ok((Arc::clone(&column), inputs.iter().map(|rest| rest.len()).sum()));
     same(&programmed(&program, &rows), &bulk, "fixed columns appended separately");
     for (row, bytes) in encoded.iter().enumerate() {
         let mut charge = Charge::default();
@@ -568,7 +568,7 @@ fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T])
             declared
                 .declaration
                 .native()
-                .native_literal(column.value().as_ref(), row, None, &mut charge)
+                .native_literal(column.as_ref(), row, None, &mut charge)
                 .unwrap(),
             Some(bytes.clone())
         );
@@ -707,7 +707,7 @@ fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
             decoder = next;
         }
         let column = decoder.finish(&mut charge).unwrap();
-        let selected = column.value();
+        let selected = column;
         let borrowed: Vec<&[usize]> = selection.iter().map(Vec::as_slice).collect();
         let expected = projected(&whole, &declared.field, &borrowed);
         assert_eq!(selected.to_data(), expected.to_data(), "{selection:?}");

@@ -900,5 +900,5 @@ fn decode(
     }
     let column = builder.finish(&mut charge).map_err(invalid_result)?;
     drop((outputs, held));
-    schema::output::array(column.value(), charge).map_err(error::external("runtime call result"))
+    schema::output::array(&column, charge).map_err(error::external("runtime call result"))
 }

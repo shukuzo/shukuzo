@@ -11,7 +11,6 @@ use scale_info::form::PortableForm;
 use scale_info::{
     Path, PortableRegistry, PortableType, Type, TypeDef, TypeDefComposite, TypeDefPrimitive,
 };
-use shukuzo_core::decode::Column;
 use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::decode::program::{Decoder, Program};
 use shukuzo_core::memory::Charge;
@@ -67,7 +66,7 @@ pub(crate) fn fill<'p, 'i>(
     (decoder, charge)
 }
 
-pub(crate) fn finish((decoder, mut charge): (Decoder<'_, '_>, Charge)) -> Column {
+pub(crate) fn finish((decoder, mut charge): (Decoder<'_, '_>, Charge)) -> ArrayRef {
     decoder.finish(&mut charge).unwrap()
 }
 
@@ -110,7 +109,7 @@ pub(crate) fn round_trip(
     let program = declared.program();
     let mut rest = inputs.to_vec();
     let mut decode = || finish(fill(&program, inputs, &mut rest));
-    let column = Arc::clone(decode().value());
+    let column = decode();
     let encode = || {
         (0..inputs.len())
             .map(|row| declared.encode(column.as_ref(), row).unwrap().unwrap())

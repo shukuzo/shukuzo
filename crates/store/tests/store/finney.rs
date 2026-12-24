@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _, StructArray};
 use arrow::datatypes::{DataType, UInt32Type};
@@ -330,7 +329,7 @@ fn decode_one(
         shukuzo_core::decode::program::Program::declared(&binding, &selection, charge).unwrap();
     let (builder, rest) = program.decoder(1, charge).unwrap().append(bytes, charge).unwrap();
     assert_eq!(rest, b"");
-    Arc::clone(builder.finish(charge).unwrap().value())
+    builder.finish(charge).unwrap()
 }
 
 /// Finney's own events hold the account at the start of a `Raw` address. Block

@@ -62,7 +62,7 @@ fn encoded(ty: scale_info::MetaType, values: Vec<Vec<u8>>) -> RecordBatch {
         vec![
             Arc::new(UInt32Array::from_iter_values(0..u32::try_from(rows).unwrap())),
             Arc::new(BooleanArray::from(vec![false; rows])),
-            Arc::clone(decoded.value()),
+            decoded,
         ],
     )
     .unwrap()

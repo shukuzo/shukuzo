@@ -83,8 +83,7 @@ fn expected(
         let (decoder, rest) =
             storage.value().decoder(1, &mut charge).unwrap().append(value, &mut charge).unwrap();
         assert_eq!(rest, b"");
-        let column = decoder.finish(&mut charge).unwrap();
-        let value = Arc::clone(column.value());
+        let value = decoder.finish(&mut charge).unwrap();
         rows.push(
             RecordBatch::try_new(
                 Arc::clone(&schema),

@@ -515,7 +515,7 @@ fn decode_preserves_the_first_error() {
         let mut charge = Charge::default();
         let mut decoder = program.decoder(0, &mut charge)?;
         decoder.append_null(&mut charge)?;
-        Ok(Arc::clone(decoder.finish(&mut charge)?.value()))
+        decoder.finish(&mut charge)
     };
     assert!(null(&schema::schema::<[u16; 3]>()).unwrap().is_null(0));
     let units = schema::schema::<Vec<()>>();
@@ -626,10 +626,7 @@ fn bit_rows_reject_noncanonical_padding() {
                     .unwrap();
                 assert_eq!(rest, [0x5A]);
                 let column = decoded.finish(&mut charge).unwrap();
-                assert_eq!(
-                    declared_type.encode(column.value().as_ref(), 0).unwrap(),
-                    Some(bytes.clone())
-                );
+                assert_eq!(declared_type.encode(column.as_ref(), 0).unwrap(), Some(bytes.clone()));
                 let mut rest = followed.as_slice();
                 declared.pass(&mut rest, &mut charge).unwrap();
                 assert_eq!(rest, [0x5A]);
@@ -938,10 +935,10 @@ fn typed_batches_preserve_rows() {
     }
     builder.append_null(&mut charge).unwrap();
     let column = builder.finish(&mut charge).unwrap();
-    assert_eq!(column.value().len(), 4);
-    assert!(column.value().is_null(1) && column.value().is_null(3));
+    assert_eq!(column.len(), 4);
+    assert!(column.is_null(1) && column.is_null(3));
     for (row, value) in values.iter().enumerate() {
-        assert_eq!(declared.encode(column.value().as_ref(), row).unwrap(), Some(value.clone()));
+        assert_eq!(declared.encode(column.as_ref(), row).unwrap(), Some(value.clone()));
     }
 }
 
@@ -1245,7 +1242,7 @@ fn check_list_stride<T: Encode + TypeInfo + 'static>(
                 .unwrap()
                 .finish(&mut charge)
                 .unwrap();
-            let values = column.value().as_list::<i32>().values().as_struct();
+            let values = column.as_list::<i32>().values().as_struct();
             assert_eq!(values.num_columns(), selection.len());
             for (column, &field) in values.columns().iter().zip(selection) {
                 assert_eq!(
@@ -1319,5 +1316,5 @@ fn a_recursive_group_of_many_types_compiles_without_exhausting_the_stack() {
         program.decoder(1, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
     assert_eq!(rest, [0_u8; 0]);
     let column = decoder.finish(&mut charge).unwrap();
-    assert_eq!(column.value().as_binary::<i32>().value(0), bytes);
+    assert_eq!(column.as_binary::<i32>().value(0), bytes);
 }

@@ -225,25 +225,6 @@ impl error::Error for DecodeError {
     }
 }
 
-/// Reconstructed rows, bound to one schema root.
-#[derive(Debug)]
-pub struct Column {
-    field: FieldRef,
-    value: ArrayRef,
-}
-
-impl Column {
-    /// The Arrow field of the rows.
-    pub fn field(&self) -> &FieldRef {
-        &self.field
-    }
-
-    /// The rows.
-    pub fn value(&self) -> &ArrayRef {
-        &self.value
-    }
-}
-
 /// An all-null Arrow column, admitted before its buffers are constructed.
 pub fn null_column(
     data: &DataType,

@@ -9,7 +9,7 @@ use arrow::datatypes::FieldRef;
 use frame_decode::storage::StorageHasher;
 
 use crate::decode::program::Program;
-use crate::decode::{Column, DecodeError, admission};
+use crate::decode::{DecodeError, admission};
 use crate::error::ErrorKind;
 use crate::memory::Charge;
 
@@ -108,7 +108,7 @@ pub struct KeyBatch {
 
 #[derive(Debug)]
 enum Part {
-    Value { column: Column },
+    Value { column: ArrayRef },
     Hash { value: ArrayRef },
 }
 
@@ -196,7 +196,7 @@ impl KeyBatch {
     /// The array of a selected part in the declaration's key order.
     pub fn column(&self, part: usize) -> Option<&ArrayRef> {
         match self.parts.get(part)?.as_ref()? {
-            Part::Value { column } => Some(column.value()),
+            Part::Value { column } => Some(column),
             Part::Hash { value } => Some(value),
         }
     }
@@ -234,7 +234,7 @@ impl<'batch> Iterator for Columns<'batch> {
         let part = self.parts.next()?.as_ref()?;
         let program = self.keys.next()?;
         Some(match part {
-            Part::Value { column } => (Arc::clone(column.field()), column.value()),
+            Part::Value { column } => (Arc::clone(program.field()), column),
             Part::Hash { value } => {
                 let field = program
                     .field()

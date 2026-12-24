@@ -587,13 +587,8 @@ impl DeclaredStorage {
             .transpose()
             .map_err(error::external("history"))?;
         let keys = self.decode_keys(&suffixes, &blocks, errors, point_block, &mut window)?;
-        let columns = self.assemble_columns(
-            &keys,
-            &blocks,
-            decoded_value.as_ref().map(shukuzo_core::decode::Column::value),
-            client,
-            &mut window,
-        )?;
+        let columns =
+            self.assemble_columns(&keys, &blocks, decoded_value.as_ref(), client, &mut window)?;
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(&self.fields),
             columns,

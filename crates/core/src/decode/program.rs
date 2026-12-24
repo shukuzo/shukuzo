@@ -27,7 +27,7 @@ use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_kernel::limits::Depth;
 
 use crate::decode::program::declared::{Binding, OuterLink, Report, Selection};
-use crate::decode::{self, Column, DecodeError, admission};
+use crate::decode::{self, DecodeError, admission};
 use crate::memory::{Charge, MemoryError};
 
 pub mod bytes;
@@ -605,6 +605,7 @@ impl Program {
         Ok(ControlFlow::Continue(()))
     }
 
+    #[cfg(feature = "testing")]
     /// The decoded root field, after selection.
     pub fn field(&self) -> &FieldRef {
         &self.layout.field
@@ -1782,11 +1783,10 @@ impl<'program, 'input> Decoder<'program, 'input> {
     }
 
     /// The batch's arrays, each column extended with nulls to the batch's rows.
-    pub fn finish(self, admit: &mut Charge) -> Result<Column, DecodeError> {
+    pub fn finish(self, admit: &mut Charge) -> Result<ArrayRef, DecodeError> {
         let program = self.program;
         let mut columns = self.columns;
-        let value = build(program, &mut columns, NodeId::new(0), self.rows, admit, decode::ARROW)?;
-        Ok(Column { field: Arc::clone(&program.field), value })
+        build(program, &mut columns, NodeId::new(0), self.rows, admit, decode::ARROW)
     }
 
     /// Admits and counts `count` more rows. The first row past the batch's capacity
@@ -3532,7 +3532,7 @@ mod tests {
                 };
             }
             let column = rows.finish(&mut charge).unwrap();
-            let labels = column.value().as_struct();
+            let labels = column.as_struct();
             assert_eq!(
                 labels.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
                 [Some("Some"), Some("None")]
@@ -3574,10 +3574,7 @@ mod tests {
             }
         }
         let column = rows.finish(&mut charge).unwrap();
-        assert_eq!(
-            column.value().as_primitive::<UInt8Type>().iter().collect::<Vec<_>>(),
-            [Some(7), None]
-        );
+        assert_eq!(column.as_primitive::<UInt8Type>().iter().collect::<Vec<_>>(), [Some(7), None]);
     }
 
     #[test]

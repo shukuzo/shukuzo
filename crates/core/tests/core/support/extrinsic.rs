@@ -11,7 +11,7 @@ use shukuzo_core::extrinsic::table::{self, DeclaredBody, Signer};
 use shukuzo_core::extrinsic::{Envelope, ExtrinsicError};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
-use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree, Wire};
+use shukuzo_core::schema::declaration::{Address, Compiler, Runtime, Tree, Wire};
 use shukuzo_core::ss58;
 use sp_runtime::generic::Preamble;
 
@@ -121,7 +121,7 @@ impl Body {
         let address_binding = bind(&wire.root.components[0]);
         let signer = Signer::try_new(
             &wire.root,
-            address_info.signer().map(|_| &address_binding),
+            matches!(address_info, Address::One { .. }).then_some(&address_binding),
             &mut charge,
         )
         .unwrap();

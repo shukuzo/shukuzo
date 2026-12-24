@@ -418,7 +418,7 @@ impl Domain {
         }
         let source = source.finish(&mut workspace)?;
         let Some(key) =
-            self.shape.root.literal(source.value().as_ref(), 0, Input::Occurrence, None, charge)?
+            self.shape.root.literal(source.as_ref(), 0, Input::Occurrence, None, charge)?
         else {
             return Err(AlignmentError::OutsideDomain);
         };

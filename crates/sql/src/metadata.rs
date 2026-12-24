@@ -610,7 +610,7 @@ impl Row<'_> {
             )));
         }
         let column = builder.finish(charge).map_err(error::external("metadata"))?;
-        Ok(export::value_text(column.value().as_ref(), 0)?)
+        Ok(export::value_text(column.as_ref(), 0)?)
     }
 }
 

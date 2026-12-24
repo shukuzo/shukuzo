@@ -477,19 +477,19 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
             let mut decoder = programs[run].decoder(1, &mut charge).unwrap();
             (decoder, _) = decoder.append(&wire, &mut charge).unwrap();
             let value = decoder.finish(&mut charge).unwrap();
-            let named = value.value().as_struct();
+            let named = value.as_struct();
             let names = named.column_by_name("tag").unwrap().as_string::<i32>();
             assert_eq!(names.value(0), format!("{prefix}{tag}"));
-            assert_eq!(value.value().data_type(), &DataType::Struct(fields.clone()));
+            assert_eq!(value.data_type(), &DataType::Struct(fields.clone()));
             let key = aligned.occurrence(run, &wire, &mut charge).unwrap();
             assert_eq!(
-                aligned.literal(value.value().as_ref(), 0, None, &mut charge).unwrap().as_deref(),
+                aligned.literal(value.as_ref(), 0, None, &mut charge).unwrap().as_deref(),
                 Some(key.as_ref())
             );
             assert_eq!(
                 declarations[run]
                     .native()
-                    .native_literal(value.value().as_ref(), 0, None, &mut charge)
+                    .native_literal(value.as_ref(), 0, None, &mut charge)
                     .unwrap(),
                 Some(wire.to_vec())
             );
@@ -553,7 +553,7 @@ fn range_wide_values_share_their_bytes_without_registry_numbers() {
     };
     assert_eq!(item.data_type(), &DataType::UInt64);
 
-    let list = native.value().as_fixed_size_list().value(0);
+    let list = native.as_fixed_size_list().value(0);
     assert_eq!(list.as_primitive::<arrow::datatypes::UInt64Type>().values(), &[9, 0, 0, 0]);
 }
 
@@ -706,7 +706,7 @@ fn single_named_field_enum_arm_unites_with_multi_field_arm() {
     let (decoder, rest) = decoder.append(&b2, &mut charge).unwrap();
     assert_eq!(rest, [0_u8; 0]);
     let output = decoder.finish(&mut charge).unwrap();
-    let arm_a = output.value().as_struct().column_by_name("A").unwrap().as_struct();
+    let arm_a = output.as_struct().column_by_name("A").unwrap().as_struct();
     assert_eq!(
         arm_a.column_by_name("x").unwrap().as_primitive::<arrow::datatypes::UInt32Type>().values(),
         &[7, 7]

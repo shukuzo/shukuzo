@@ -1646,8 +1646,7 @@ impl Programs {
             }
             decoder = next;
         }
-        let column = decoder.finish(window).map_err(error::external("events"))?;
-        Ok(Some(Arc::clone(column.value())))
+        decoder.finish(window).map(Some).map_err(error::external("events"))
     }
 
     fn decode(

@@ -17,7 +17,7 @@ pub fn rows(program: &Program, inputs: &[&[u8]]) -> Result<ArrayRef, DecodeError
         decoder = next;
     }
     let column = decoder.finish(&mut charge)?;
-    Ok(Arc::clone(column.value()))
+    Ok(column)
 }
 
 /// The first value of `input` at `declared`; `input` keeps the bytes after it.
@@ -27,7 +27,7 @@ pub fn column(declared: &Declared, input: &mut &[u8]) -> Result<ArrayRef, Decode
     let (decoder, rest) = program.decoder(0, &mut charge)?.append(input, &mut charge)?;
     let column = decoder.finish(&mut charge)?;
     *input = rest;
-    Ok(Arc::clone(column.value()))
+    Ok(column)
 }
 
 /// Strips column-location wrappers to inspect the underlying decode error.

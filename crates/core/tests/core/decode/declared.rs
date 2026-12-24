@@ -74,8 +74,8 @@ fn one_batch_widens_reorders_and_pads_selected_members_across_declarations() {
     rows = rows.bind(&before, &mut charge).unwrap();
     (rows, _) = rows.append(&first, &mut charge).unwrap();
     let result = rows.finish(&mut charge).unwrap();
-    assert!(Arc::ptr_eq(result.field(), selection.field()));
-    let values = result.value().as_struct();
+    assert_eq!(result.data_type(), selection.field().data_type());
+    let values = result.as_struct();
     assert_eq!(values.num_columns(), 3);
     assert!(Arc::ptr_eq(&values.fields()[0], &count));
     assert!(values.fields().iter().all(|field| field.metadata().is_empty()));
@@ -108,7 +108,7 @@ fn stored_and_nested_options_keep_all_states() {
     let stored = rows.finish(&mut charge).unwrap();
     let nested = program(&Tree::Option(Box::new(inner)), &field);
     let results = decode::rows(&nested, &[&[0], &[1, 0], &[1, 1, 9, 0]]).unwrap();
-    assert_eq!(stored.value(), &results);
+    assert_eq!(&stored, &results);
     let values = results.as_struct();
     assert!(values.is_null(0));
     assert!(values.is_valid(1) && values.is_valid(2));
@@ -207,7 +207,7 @@ fn long_tags_outlive_their_declarations() {
         rows = rows.extend(&mut [&[6], &[4]], &mut charge).unwrap();
         rows = rows.bind(&early, &mut charge).unwrap();
         rows = rows.extend(&mut [&[6]], &mut charge).unwrap();
-        Arc::clone(rows.finish(&mut charge).unwrap().value())
+        rows.finish(&mut charge).unwrap()
     };
     let tags = rows.as_struct().column(0).as_string::<i32>();
     assert_eq!(
@@ -334,7 +334,7 @@ fn both_indices_are_tested_before_reading_a_payload() {
     }
     let values = rows.finish(&mut charge).unwrap();
     assert_eq!(
-        values.value().as_primitive::<UInt16Type>().iter().collect::<Vec<_>>(),
+        values.as_primitive::<UInt16Type>().iter().collect::<Vec<_>>(),
         [None, None, Some(77)]
     );
     assert!(matches!(stored.header(&[1]), Err(DecodeError::UnexpectedEnd)));
@@ -394,16 +394,11 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
         }
     }
     assert_eq!(
-        one.finish(&mut charge)
-            .unwrap()
-            .value()
-            .as_primitive::<UInt16Type>()
-            .iter()
-            .collect::<Vec<_>>(),
+        one.finish(&mut charge).unwrap().as_primitive::<UInt16Type>().iter().collect::<Vec<_>>(),
         [None, Some(7)]
     );
     assert_eq!(
-        empty.finish(&mut charge).unwrap().value().as_boolean().iter().collect::<Vec<_>>(),
+        empty.finish(&mut charge).unwrap().as_boolean().iter().collect::<Vec<_>>(),
         [Some(true), None]
     );
     let source = Binding {
@@ -526,9 +521,9 @@ fn projecting_a_stored_option_to_its_tag_keeps_absence_distinct() {
     batch.append_null(&mut charge).unwrap();
     let rows =
         batch.extend(&mut [&[0], &[1, 7]], &mut charge).unwrap().finish(&mut charge).unwrap();
-    assert!(Arc::ptr_eq(rows.field(), selection.field()));
+    assert_eq!(rows.data_type(), selection.field().data_type());
     assert_eq!(
-        rows.value().as_struct().column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
+        rows.as_struct().column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [None, Some("None"), Some("Some")]
     );
 }
@@ -941,7 +936,7 @@ fn non_enum_outer_does_not_take_nested_outer_labels() {
     let (rows, rest) = rows.append(&[0, 0], &mut charge).unwrap();
     assert_eq!(rest, b"");
     let column = rows.finish(&mut charge).unwrap();
-    let values = column.value().as_struct();
+    let values = column.as_struct();
     assert_eq!(values.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [None]);
     assert_eq!(values.column(1).as_string::<i32>().iter().collect::<Vec<_>>(), [None]);
     assert_eq!(

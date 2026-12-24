@@ -682,13 +682,7 @@ fn nested_calls_close_to_runtime_depth() {
         assert_eq!(rest, [0_u8; 0]);
         let column = decoder.finish(&mut charge).unwrap();
         assert_eq!(
-            column
-                .value()
-                .as_struct()
-                .column_by_name("encoded")
-                .unwrap()
-                .as_binary::<i32>()
-                .value(0),
+            column.as_struct().column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
             encoded
         );
         let bytes = body_bytes(depth);

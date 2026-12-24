@@ -116,8 +116,7 @@ fn typed_rows_follow_arrow_shape() {
         let (decoder, rest) =
             program.decoder(1, &mut charge).unwrap().append(&value, &mut charge).unwrap();
         assert_eq!(rest, b"");
-        let column = decoder.finish(&mut charge).unwrap();
-        let actual = column.value();
+        let actual = decoder.finish(&mut charge).unwrap();
         assert!(actual.is_valid(0));
         if metadata.resolution().as_ref().unwrap().event().as_ref() != Some(&entry) {
             let keys = Vec::<u8>::decode_all(&mut &value[..]).unwrap();

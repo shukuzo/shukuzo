@@ -69,7 +69,7 @@ fn storage_key_decoding_allocates_one_scratch_and_parts_vector() {
                     .unwrap()
                 });
                 let values = batch.column(0).unwrap();
-                assert_eq!(values.as_ref(), column.value().as_ref());
+                assert_eq!(values.as_ref(), column.as_ref());
                 assert_eq!(calls.allocations, direct.allocations + 2, "{hasher:?}");
             }
         }
@@ -219,9 +219,9 @@ fn list_and_recursive_growth_is_admitted_before_allocation() {
     assert_eq!(rest, [0_u8; 0]);
     let column = decoder.finish(&mut charge).unwrap();
     assert_eq!(requests.load(Ordering::Relaxed), 1);
-    assert_eq!(column.value().len(), 1);
-    assert_eq!(column.value().null_count(), 0);
-    let list = column.value().as_list::<i32>();
+    assert_eq!(column.len(), 1);
+    assert_eq!(column.null_count(), 0);
+    let list = column.as_list::<i32>();
     assert_eq!(list.value_offsets(), &[0, values.len() as i32]);
     assert_eq!(list.values().null_count(), 0);
     assert_eq!(list.values().as_primitive::<UInt64Type>().values().as_ref(), values.as_slice());
@@ -320,7 +320,7 @@ fn batch(program: &Program, values: &[Vec<u8>]) -> usize {
             .finish(&mut charge)
             .unwrap()
     });
-    assert_eq!(column.value().len(), values.len());
+    assert_eq!(column.len(), values.len());
     assert!(inputs.iter().all(|rest| rest.is_empty()));
     calls.allocations as usize
 }
@@ -377,11 +377,11 @@ fn array_allocations<const N: usize>(count: usize) -> Calls {
     assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
     let expected: Vec<_> = values.iter().flatten().copied().collect();
     assert_eq!(
-        column.value().as_fixed_size_list().values().as_primitive::<UInt32Type>().values().as_ref(),
+        column.as_fixed_size_list().values().as_primitive::<UInt32Type>().values().as_ref(),
         expected.as_slice(),
     );
     for (row, value) in values.iter().enumerate() {
-        assert_eq!(declared.encode(column.value().as_ref(), row).unwrap(), Some(value.encode()));
+        assert_eq!(declared.encode(column.as_ref(), row).unwrap(), Some(value.encode()));
     }
     calls.bytes -= (count * N * size_of::<u32>()) as u64;
     calls
@@ -512,7 +512,7 @@ fn unchosen_arms_of_one_type_are_one_array() {
         .0
         .finish(&mut charge)
         .unwrap();
-    let mortal = &immortal.value().as_struct().columns()[1..];
+    let mortal = &immortal.as_struct().columns()[1..];
     assert_eq!(mortal.len(), 255);
     assert!(mortal.iter().all(|arm| Arc::ptr_eq(arm, &mortal[0])));
     let mut charge = Charge::default();
@@ -524,7 +524,7 @@ fn unchosen_arms_of_one_type_are_one_array() {
         .0
         .finish(&mut charge)
         .unwrap();
-    let arms = &column.value().as_struct().columns()[1..];
+    let arms = &column.as_struct().columns()[1..];
     assert_eq!(arms.len(), 255);
     let chosen = arms.iter().filter(|arm| arm.logical_null_count() == 0).count();
     assert_eq!(chosen, 1);
