@@ -14,7 +14,7 @@ A node that keeps every finalized state and block body from genesis (`--state-pr
 
 ### Base path
 
-Root data directory set by `--base-path` (default `~/.local/share/shukuzo` on Linux, `~/Library/Application Support/shukuzo` on macOS). Finney data lives under `chains/bittensor/`.
+Root data directory set by `--base-path` ([Base path](/docs/data#base-path)). Finney data lives under `chains/bittensor/`.
 
 ### Block time
 
@@ -78,7 +78,7 @@ Bittensor's tools name four networks: `finney` (mainnet), `test` (testnet), `dev
 
 ### Pruning window
 
-Last `N` finalized states (`--state-pruning`, default 256) or bodies (`--blocks-pruning`, default all) a store keeps. `N` can change on an existing store. Switching states between archive and a window requires a new store.
+Last `N` finalized states (`--state-pruning`, default 256) or bodies (`--blocks-pruning`, default all) a store keeps ([Pruning](/docs/keeping#change-what-a-store-keeps)).
 
 ### Rao
 

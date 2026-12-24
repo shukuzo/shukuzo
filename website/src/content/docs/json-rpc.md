@@ -25,7 +25,7 @@ With `--dev --sealing=manual`, `rpc_methods` lists 199 methods: 102 Substrate (1
 | Frontier Ethereum RPC | 55: `eth_*` (45), `net_*` (3), `web3_*` (2), `debug_getRaw*` and `debug_getBadBlocks` (5) |
 | Others | `account_nextIndex`, `rpc_methods`, `shukuzo_status`, and `babe_epochAuthorship` under BABE |
 
-`author_generatePqConsensusKeys` (unsafe) takes a payout `account` and optional `suri` and `scheme`, returning SCALE bytes for the Aura and GRANDPA public keys and both proofs of possession.
+`author_generatePqConsensusKeys` (unsafe) takes positional `[suri, scheme, account]` (pass `null` to omit `suri` or `scheme`, default `ml-dsa-44`), returning SCALE bytes for the Aura and GRANDPA public keys and both proofs of possession.
 
 In any `--sealing` mode, `engine_createBlock` builds (and optionally finalizes) a block and `engine_finalizeBlock` finalizes by hash. Offchain workers have no storage RPC, and `grandpa_genWarpSyncCheckpoint` is unavailable.
 
@@ -55,7 +55,7 @@ The 55 Frontier Ethereum methods share the same port: `latest` maps to the nativ
 
 ## Submit a transaction
 
-`author_submitExtrinsic`, `author_submitAndWatchExtrinsic`, `transaction_v1`, `eth_sendRawTransaction` and `eth_sendTransaction` validate through the runtime and enter Shukuzo's transaction pool. The pool holds up to 8,192 ready transactions in 20 MiB, a tenth of that for future ones, and bans a rejected transaction for 1,800 seconds.
+`author_submitExtrinsic`, `author_submitAndWatchExtrinsic`, `transaction_v1_broadcast`, `transactionWatch_v1_submitAndWatch` and `eth_sendRawTransaction` validate through the runtime and enter Shukuzo's transaction pool. `eth_sendTransaction` always fails with `no signer available` because the node holds no Ethereum signer. The pool holds up to 8,192 ready transactions in 20 MiB, a tenth of that for future ones, and bans a rejected transaction for 1,800 seconds.
 
 Runtime rejections fail with RPC error 1010 (`Invalid Transaction`) and `Custom error: N` for Subtensor codes (e.g. 2 for `BalanceTooLow`, 6 for `RateLimitExceeded`).
 

@@ -23,7 +23,7 @@ With no SQL argument, `shukuzo query` opens the interactive prompt, or runs pipe
 
 ### What a result looks like
 
-Table output truncates binary values longer than 8 bytes to their ends and prints a row count and elapsed time at the bottom. Every query writes its cost (`blocks read, bytes fetched, bytes held`) to standard error.
+Table output formats binary values as full `0x`-prefixed lowercase hex and prints a row count and elapsed time at the bottom. Every query writes its cost (`blocks read, bytes fetched, bytes held`) to standard error.
 
 Statements are read-only and run at the [finalized](/docs/glossary#finalized) head captured at start unless `VERSION AS OF`, `TIMESTAMP AS OF`, `\at` or the `shukuzo-at` header selects an earlier block.
 
@@ -36,7 +36,7 @@ Statements are read-only and run at the [finalized](/docs/glossary#finalized) he
 | `csv` | Header plus rows. Nested values are text, `NULL` is unquoted empty, and empty text is `""` |
 | `parquet` | Parquet file (requires `--output`), keeping nested Arrow types and `shukuzo.status` schema metadata |
 
-`--output PATH` writes to `PATH` atomically on completion, leaving no file if the query fails or is interrupted. JSON refuses duplicate column names. Rename them with `AS`.
+`--format` and `--output` require an inline `SQL` argument (not the prompt or piped input). `--output PATH` writes to `PATH` atomically on completion, leaving no file if the query fails or is interrupted. JSON and Parquet refuse duplicate column names. Rename them with `AS`.
 
 ## The interactive prompt
 
@@ -61,7 +61,7 @@ DESCRIBE SubtensorModule.TotalHotkeyAlpha;
 
 | column_name | data_type | is_nullable |
 |---|---|---|
-| key_0 | Utf8View | YES |
+| key_0 | Utf8 | YES |
 | key_1 | UInt16 | YES |
 | block | UInt32 | NO |
 | timestamp | Timestamp(ms, "UTC") | YES |
@@ -77,6 +77,8 @@ SELECT value AS balances_total_issuance FROM Balances.TotalIssuance;
 SELECT value AS number FROM System.Number;
 ```
 
+### Selecting a block or time
+
 `VERSION AS OF` and `TIMESTAMP AS OF` select a block or UTC instant inside any statement:
 
 ```sql
@@ -84,9 +86,10 @@ SELECT value AS number FROM System.Number VERSION AS OF 8868000;
 SELECT block, timestamp FROM blocks TIMESTAMP AS OF '2026-08-18T09:06:01Z' ORDER BY block DESC LIMIT 1;
 ```
 
-### A statement that begins with a comment
-
-Pass a `--` separator before SQL starting with a `--` comment. See [`shukuzo query`](/docs/cli#shukuzo-query).
+- On `Pallet.Entry`, they read state at block `N`. On history tables (`blocks`, `extrinsics`, `calls`, `events`, `changes.*`, `events.*`, `calls.*`), they cap rows at `block <= N` and pin the schema to block `N`, which lets you read items dropped or changed by a later runtime upgrade.
+- `VERSION AS OF` accepts only an integer literal or `$N` parameter (no block hash or expression).
+- `TIMESTAMP AS OF` accepts only an RFC 3339 timestamp with offset, `YYYY-MM-DD`, `TIMESTAMP '...'` or `$N` (no `now()` or expressions), resolving to the last block at or before that instant.
+- Neither may exceed the session's pinned block (`\at`, `shukuzo-at` or the finalized head).
 
 ## Check the cost and plan
 
@@ -109,11 +112,4 @@ Statements run in isolated worker processes starting at 24 MiB and drawing from 
 
 ## Querying a stopped store
 
-`shukuzo query` requires a running node. To query a backup or stopped store, start a node on a copy with `--reserved-only` and free local ports ([Backups](/docs/data#back-up-a-store)).
-
-## When something goes wrong
-
-- [Reading a store the node holds](/docs/troubleshooting#reading-a-store-the-node-holds)
-- [Nothing listening at the Flight SQL address](/docs/troubleshooting#nothing-listening-at-the-flight-sql-address)
-- [A block outside the kept history](/docs/troubleshooting#a-block-outside-the-kept-history)
-- [Duplicate column names in JSON export](/docs/troubleshooting#duplicate-column-names-in-json-export)
+`shukuzo query` requires a running node. See [Back up a store](/docs/data#back-up-a-store) to run a local node against a restored copy.

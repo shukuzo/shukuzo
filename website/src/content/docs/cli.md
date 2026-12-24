@@ -12,10 +12,10 @@ lede: Every command and flag of the shukuzo binary, with defaults and exit statu
 |---|---|---|---|
 | `--log`, `-l` | `DIRECTIVES` | none | Log filter directives, as `RUST_LOG` takes them |
 | `--disable-log-color` | | off | Write log lines without terminal colour |
-| `--help`, `-h` | | | Prints help |
+| `--help`, `-h` | | | Prints help (also `shukuzo help [COMMAND]`) |
 | `--version`, `-V` | | | Prints the version, as `shukuzo 0.1.2` |
 
-Commands that open a store take `--chain` (default `finney`) and `--base-path` or `-d` (default `~/.local/share/shukuzo` on Linux, `~/Library/Application Support/shukuzo` on macOS). `verify` takes only `--chain`. `query` and `status` connect to a running node with `--connect` and take neither.
+Commands that open a store take `--chain` (default `finney`) and `--base-path` or `-d` ([Base path](/docs/data#base-path)). `verify` takes only `--chain`. `query` and `status` connect to a running node with `--connect` and take neither.
 
 ## shukuzo
 
@@ -60,7 +60,7 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 | `--query-memory` | `BYTES` | host memory less node needs | Shared memory budget for serving and SQL query workers (bytes, or `K`/`M`/`G`/`T`, `KiB`/`MiB`/`GiB`/`TiB`) |
 | `--prometheus-port` | `PORT` | `9615` | The metrics port |
 | `--no-prometheus` | | off | Serve no metrics |
-| `--public-addr` | `ADDR...` | none | Addresses peers reach this node at |
+| `--public-addr` | `ADDR...` | none | Addresses peers reach this node at (include `/ws` for non-authorities, e.g. `/ip4/IP/tcp/30333/ws`) |
 | `--bootnodes` | `ADDR...` | spec's boot nodes | Peers to start from, beside the chain spec's |
 | `--reserved-nodes` | `ADDR...` | none | Peers to stay connected to |
 | `--reserved-only` | | off | Connect only to reserved peers |
@@ -74,7 +74,7 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 
 See [Ports](/docs/ports#when-a-port-is-in-use) for busy listeners.
 
-Omitting pruning flags preserves an existing store's settings. `archive` aliases `archive-canonical` (finalized history without displaced forks), and `all` is refused ([Pruning](/docs/keeping)).
+Omitting pruning flags preserves an existing store's settings ([Pruning](/docs/keeping)).
 
 ### Run a local chain
 
@@ -133,7 +133,7 @@ All four commands take `--chain` and `--base-path` (`-d`). `--dev` changes the d
 shukuzo query [OPTIONS] [SQL]
 ```
 
-Runs SQL on the running node over Flight SQL. Without `SQL` it opens the interactive prompt, or reads statements from piped input.
+Runs SQL on the running node over Flight SQL. Without `SQL` it opens the interactive prompt, or reads statements from piped input. `--format` and `--output` require an inline `SQL` argument.
 
 | Flag | Value | Default | Effect |
 |---|---|---|---|
@@ -224,3 +224,5 @@ Checks `store.redb` and `state.redb` exclusively (stop the node first), printing
 | The node is stopping | `Unavailable` |
 | The client read no output for 10 seconds | `DeadlineExceeded` |
 | The store's disk failing, or the store missing a record | `Internal` |
+| Login, transactions or an unsupported SQL or Flight feature | `Unimplemented` |
+| The node has no committed finalized block yet | `FailedPrecondition` |

@@ -39,7 +39,7 @@ Supply raw storage or `runtimeGenesis` in the [chain spec](/docs/glossary#chain-
 ### A changed spec on an existing store
 
 ```text
-open store: chain spec "Bittensor" changes hardForks … the store has used through block N
+chain spec changes INPUT, which this store has used through block N; restore it, or sync the chain into another store directory
 ```
 
 Changes to genesis, `blocksPerFile`, or hard forks and code substitutes used through block `N` are refused (entries after `N` are allowed). Restore the original chain spec or sync into a new `--base-path`.
@@ -53,7 +53,7 @@ the warp sync checkpoint at block N contradicts the stored canonical chain; pass
 ### Another chain's spec on a store
 
 ```text
-open store: the store holds the chain with genesis 0x…, but chain spec "…" derives genesis 0x…
+store holds the chain with genesis 0x…; use the chain spec it was created with, or another store directory
 ```
 
 Pass the store's `--chain` or use another `--base-path`.
@@ -69,7 +69,8 @@ Open the store with a release at least as new as the one that wrote it, or follo
 ### Converting between archive and finite state window
 
 ```text
-incompatible pruning modes [stored: …; requested: …]
+store keeps every state; omit --state-pruning or give --state-pruning archive-canonical
+store keeps the states of the last N blocks; omit --state-pruning or give it a number of blocks
 ```
 
 Archive and windowed state stores cannot convert. Omit `--state-pruning` to keep the stored mode, or use a new `--base-path` ([Pruning](/docs/keeping#change-what-a-store-keeps)).
@@ -84,7 +85,7 @@ Follow [Upgrading](/docs/upgrading).
 
 ## Ports
 
-Busy default P2P, Flight SQL and Prometheus ports disable that listener with `Warning Service disabled`. JSON-RPC and any port flag you pass stop startup ([Ports](/docs/ports#when-a-port-is-in-use)).
+See [When a port is in use](/docs/ports#when-a-port-is-in-use) for which listeners stop startup and which log `Warning Service disabled`.
 
 ### Flight SQL port in use
 
@@ -149,10 +150,10 @@ error: unexpected argument '--base-path' found
 ### A block outside the kept history
 
 ```text
-Tonic error: code: 'Some requested entity was not found', message: "…"
+declarations: no history is kept at block N
 ```
 
-The block is before the first kept state or past the finalized head. `shukuzo status` shows the kept states, and `SELECT min(block), max(block) FROM blocks` the kept blocks.
+The block is before the first kept state or past the finalized head. `shukuzo status` shows the kept range (`History   states #N to #M`).
 
 ### A command that cannot find the store
 
@@ -178,10 +179,11 @@ no node answers at 127.0.0.1:8815. Start the node, or name another with --connec
 
 Confirm the node logged `Running Flight SQL server` and connect with `http://` (no TLS).
 
-### Duplicate column names in JSON export
+### Duplicate column names in JSON or Parquet export
 
 ```text
 Schema error: JSON has duplicate object key "block" at row …
+Schema error: duplicate export field "block" at row
 ```
 
 Rename duplicate columns with `AS`, or export with `--format csv`.
@@ -191,7 +193,7 @@ Rename duplicate columns with `AS`, or export with `--format csv`.
 ### An interval reaching the open file range
 
 ```text
-require kept entries: no kept history at block …
+an interval proof can end at block N at the latest: later blocks are in the file range still open, and become provable once the store writes it
 ```
 
 Interval proofs cover closed file ranges. Set `--to` below the open head range (starting at `applied` in `shukuzo status`).
@@ -199,7 +201,7 @@ Interval proofs cover closed file ranges. Set `--to` below the open head range (
 ### A proof over the verification budget
 
 ```text
-write only a proof that verify verifies within a 256 MiB verification budget: …
+the proof needs more than the 256 MiB a verifier allows, so prove fewer blocks or keys
 ```
 
 `prove` wrote nothing. Prove a shorter range or fewer entries.
@@ -222,12 +224,4 @@ Free space and restart. The store opens at its last synced state.
 
 ## Store integrity
 
-```sh
-shukuzo check-store --base-path /srv/shukuzo
-```
-
-```text
-Store integrity: ok
-```
-
-Run with the node stopped to check `store.redb` and `state.redb`. Exit 0 means `ok` and exit 3 means `Store integrity: repaired` ([Check a store](/docs/data#check-a-store)).
+Stop the node and run `shukuzo check-store --base-path PATH` to check `store.redb` and `state.redb` ([Check a store](/docs/data#check-a-store)).

@@ -33,7 +33,7 @@ Serving   RPC http://127.0.0.1:9944/
 
 ## Is it ready
 
-`/health/readiness` returns 200 when `shouldHavePeers` is false or the node has peers and is not syncing, and 500 otherwise. Check `system_health` over JSON-RPC:
+`GET /health` returns 200 with the JSON `system_health` body. `GET /health/readiness` returns 200 when `shouldHavePeers` is false or the node has peers and is not syncing, and 500 otherwise. Check `system_health` over JSON-RPC:
 
 ```sh
 curl -s -H 'Content-Type: application/json' http://127.0.0.1:9944 \
@@ -80,8 +80,6 @@ Logs write to standard error in UTC with an action or severity column. [Logs](/d
 | `Warning Service disabled` | A default listener address was busy |
 | `Warning Cannot raise the open file limit` | Check `LimitNOFILE` in the [service](/docs/service) unit |
 | `Warning Still waiting for the store to close` | Store still open past the 60-second task deadline |
-
-[Metrics](/docs/metrics) lists every metric, and [Logs](/docs/log-events) every log event.
 
 ## What no metric reports
 

@@ -11,15 +11,7 @@ lede: The node's four listeners, their default bindings and how to expose them.
 | Flight SQL | 8815 (`--flight-port`) | `127.0.0.1` and `::1` | `--rpc-external` |
 | Prometheus | 9615 (`--prometheus-port`) | `127.0.0.1` | `--prometheus-external` |
 
-```text
-2026-12-18 16:01:28.548Z     Running Prometheus server: addr=127.0.0.1:9615
-2026-12-18 16:01:28.550Z   Listening on /ip4/127.0.0.1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
-2026-12-18 16:01:28.550Z   Listening on /ip6/::1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
-2026-12-18 16:01:28.550Z     Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944
-2026-12-18 16:01:28.550Z     Running Flight SQL server: addr=127.0.0.1:8815,[::1]:8815
-```
-
-For `--bootnodes`, use a reachable `Listening` address rather than loopback.
+At startup the node logs its bound listeners ([Listeners](/docs/log-events#listeners)). For `--bootnodes`, use a reachable `Listening` address rather than loopback.
 
 ## Firewall
 
@@ -27,16 +19,16 @@ Allow inbound 30333 for peers and keep 9944, 9615 and 8815 on localhost. Port 99
 
 ## P2P
 
-Carries Substrate's peer-to-peer protocols (block, state, warp and light requests, GRANDPA, transactions) and Shukuzo's history protocol `/<genesis>/shukuzo/history/1`. Authorities listen on TCP and other nodes on WebSocket unless `--listen-addr` sets the addresses. If the node needs peers and has none, check outbound connections to port 30333 and the spec's boot nodes ([No peers](/docs/troubleshooting#no-peers)).
+Carries Substrate's peer-to-peer protocols (block, state, warp and light requests, GRANDPA, transactions) and Shukuzo's history protocol `/<genesis>/shukuzo/history/1`. Authorities listen on TCP and other nodes on WebSocket unless `--listen-addr` sets the addresses. Behind NAT or a firewall, open port 30333 and name the reachable address with `--public-addr` ([Serving history to peers](/docs/keeping#serving-history-to-peers)). If the node needs peers and has none, check outbound connections to port 30333 and the spec's boot nodes ([No peers](/docs/troubleshooting#no-peers)).
 
 ## JSON-RPC
 
-`/health/readiness` returns 200 when `shouldHavePeers` is false or the node has peers and is not syncing, and 500 otherwise ([JSON-RPC](/docs/json-rpc)).
+Serves JSON-RPC plus HTTP `/health` and `/health/readiness` probes ([Is it ready](/docs/monitoring#is-it-ready), [JSON-RPC](/docs/json-rpc)).
 
 - `--rpc-methods auto`, the default, serves unsafe methods only on localhost and the safe set externally unless `--rpc-methods unsafe`.
 - No rate limit by default. `--rpc-rate-limit`, `--rpc-rate-limit-whitelisted-ips` and `--rpc-rate-limit-trust-proxy-headers` configure rate limiting.
 - Under `--dev`, any origin is allowed unless `--rpc-cors` restricts it. Otherwise localhost listeners allow local browser origins (`localhost`, `127.0.0.1`, `https://polkadot.js.org`) and require a local `Host` header. External listeners allow any origin and host unless `--rpc-cors` restricts them.
-- Requests are limited to 15 MiB and answers to 56 MiB. Batches have no length limit. JSON-RPC and Flight SQL share one connection limit (sized to host memory and open-file limit, up to 10,000, configurable with `--rpc-max-connections`), with up to 10,000 subscriptions per connection (`--rpc-max-subscriptions-per-connection`).
+- Request, response, connection and subscription limits are listed in [CLI](/docs/cli#shukuzo) (`--rpc-max-connections`, `--rpc-max-subscriptions-per-connection` and [RPC and pool](/docs/cli#other-substrate-options)).
 
 ## Prometheus
 
@@ -44,7 +36,7 @@ Serves metrics at `http://127.0.0.1:9615/metrics` ([Metrics](/docs/metrics)). `-
 
 ## Flight SQL
 
-Serves SQL over kept relations, runtime API calls and view functions. `shukuzo query` and Arrow Flight SQL clients (ADBC, Arrow JDBC) connect over `http://` ([SQL](/docs/sql)).
+Serves SQL over kept relations, runtime API calls and view functions. `shukuzo query` connects over `http://`, while ADBC, `pyarrow.flight` and Arrow JDBC connect over plain gRPC ([SQL](/docs/sql#other-flight-sql-clients)).
 
 > **Warning** JSON-RPC, Flight SQL and Prometheus have no authentication or TLS. `--rpc-external` and `--prometheus-external` log `Warning Public listeners`. Expose them only behind an authenticating TLS reverse proxy.
 

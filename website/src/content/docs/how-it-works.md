@@ -34,7 +34,7 @@ Under [warp sync](/docs/glossary#warp-sync), the default on live chains, the nod
 ```drawing sync-order The order of work under warp sync
 ```
 
-At the target the node follows the head live.
+At the target the node follows the head live, and backfills earlier headers, bodies and justifications below the starting state in the background when keeping them.
 
 The trust inputs are the chain spec's genesis hash and its list of hard forks. On Finney, history below the warp checkpoint is verified forward from genesis, and the checkpoint is checked when that walk reaches it.
 

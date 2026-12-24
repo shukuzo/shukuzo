@@ -22,7 +22,7 @@ Every [relation](/docs/glossary#relation) available in `FROM`. For storage looku
 | [`metadata`](#metadata) | `chain` | Declared entries, events, calls, errors, constants, APIs and views across runtimes |
 | [`chains`](#chains) | `chain` | The chain's identity and properties from its chain spec |
 
-`VERSION AS OF` and `TIMESTAMP AS OF` apply to `blocks`, `extrinsics`, `calls`, `events`, storage tables and the `changes`, `events` and `calls` catalogs. See [SQL](/docs/sql#what-a-result-looks-like) for block pinning.
+`VERSION AS OF` and `TIMESTAMP AS OF` apply to `blocks`, `extrinsics`, `calls`, `events`, storage tables and the `changes`, `events` and `calls` catalogs. See [Selecting a block or time](/docs/sql#selecting-a-block-or-time).
 
 Columns use Arrow types. Accounts are SS58 text, hashes are 32 bytes written as `X'…'` and shown with `encode(hash, 'hex')`, and timestamps are UTC milliseconds.
 
@@ -38,7 +38,7 @@ One row per finalized block, in ascending `block` order.
 | `parent_hash` | `FixedSizeBinary(32)` | Parent block hash |
 | `state_root` | `FixedSizeBinary(32)` | Header state root |
 | `extrinsics_root` | `FixedSizeBinary(32)` | Header extrinsics root |
-| `header` | `BinaryView` | SCALE-encoded header |
+| `header` | `Binary` | SCALE-encoded header |
 
 ```sql
 SELECT block, timestamp, encode(hash, 'hex') AS hash
@@ -60,7 +60,7 @@ One row per extrinsic in every kept block body, from block 1.
 | `extensions` | Enum struct by version | Transaction extensions in declared order |
 | `hash` | `FixedSizeBinary(32)` | Blake2-256 hash of `encoded` |
 | `size` | `UInt32` | Byte length of `encoded` |
-| `encoded` | `BinaryView` | SCALE-encoded extrinsic including its compact length prefix |
+| `encoded` | `Binary` | SCALE-encoded extrinsic including its compact length prefix |
 
 ```sql
 SELECT block, extrinsic, address.Id AS signer, size
@@ -83,9 +83,9 @@ One row per call in each extrinsic. `call = 0` is the extrinsic's own call. Nest
 | `extrinsic` | `UInt32` | Position of the enclosing extrinsic in the block |
 | `call` | `UInt32` | Position in the extrinsic's call tree, `0` for the outer call |
 | `address` | Enum struct | Signer address (`NULL` for unsigned extrinsics) |
-| `pallet` | `Utf8View` | Pallet name |
-| `name` | `Utf8View` | Call variant name |
-| `encoded` | `BinaryView` | SCALE bytes of the call (`call = 0` holds the full call tree) |
+| `pallet` | `Utf8` | Pallet name |
+| `name` | `Utf8` | Call variant name |
+| `encoded` | `Binary` | SCALE bytes of the call (`call = 0` holds the full call tree) |
 
 ```sql
 SELECT block, extrinsic, call, address.Id AS signer, pallet, name
@@ -107,10 +107,10 @@ One row per event in each block, from block 1. The `events` catalog has one type
 | `timestamp` | `Timestamp(ms, "UTC")` | Block UTC slot time |
 | `event` | `UInt32` | Zero-based position in the block's events |
 | `phase` | Enum struct (`tag`, `ApplyExtrinsic`) | `phase.ApplyExtrinsic` identifies the extrinsic that deposited the event |
-| `pallet` | `Utf8View` | Pallet name |
-| `name` | `Utf8View` | Event variant name |
+| `pallet` | `Utf8` | Pallet name |
+| `name` | `Utf8` | Event variant name |
 | `topics` | `List(FixedSizeBinary(32))` | Event topics |
-| `encoded` | `BinaryView` | SCALE bytes of the event |
+| `encoded` | `Binary` | SCALE bytes of the event |
 
 ```sql
 SELECT c.block, c.extrinsic, c.pallet, c.name, e.value.dispatch_error AS failure
@@ -137,7 +137,7 @@ One row per run of consecutive blocks executed by the same runtime code.
 | `system_version` | `UInt8` | System metadata version |
 | `code_hash` | `FixedSizeBinary(32)` | Hash of the code that ran, substitutes included |
 | `apis` | `List(Struct(id, version))` | Declared runtime API IDs and versions |
-| `metadata` | `BinaryView` | Binary `state_getMetadata` response for this code |
+| `metadata` | `Binary` | Binary `state_getMetadata` response for this code |
 
 ```sql
 SELECT first_block, last_block, spec_name, spec_version, encode(code_hash, 'hex') AS code_hash

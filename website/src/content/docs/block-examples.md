@@ -81,5 +81,3 @@ ORDER BY block
 | 8870578 | `2026-08-18T09:01:36Z` |
 | 8870579 | `2026-08-18T09:01:48Z` |
 | 8870580 | `2026-08-18T09:02:00Z` |
-
-See [Storage examples](/docs/recipes) for balances, stake and subnet reserves.

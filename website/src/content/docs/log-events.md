@@ -37,13 +37,15 @@ Under `--sealing`, `Starting` prints `as an authority, sealing <value>`. `Compil
 ## Listeners
 
 ```text
-2026-12-18 16:01:28.548Z     Running Prometheus server: addr=127.0.0.1:9615
-2026-12-18 16:01:28.550Z   Listening on /ip4/127.0.0.1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
+2026-12-18 16:01:28.548Z   Listening on /ip4/127.0.0.1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
 2026-12-18 16:01:28.550Z     Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944
 2026-12-18 16:01:28.550Z     Running Flight SQL server: addr=127.0.0.1:8815,[::1]:8815
+2026-12-18 16:01:28.550Z      Memory plan: …
+2026-12-18 16:01:28.550Z       Query memory: …
+2026-12-18 16:01:28.551Z     Running Prometheus server: addr=127.0.0.1:9615
 ```
 
-`Running` prints resolved ports when bound to port 0. JSON-RPC formats one socket as `addr=A,` and two as `addr=A,B`.
+`Running` prints resolved ports when bound to port 0. JSON-RPC formats one socket as `addr=A,` and two as `addr=A,B`. `Memory plan` breaks down the node, connection and serving budgets from available memory or `--query-memory`, and `Query memory` prints the SQL worker image size, pool budget and worker cap.
 
 `Serving history` lists closed file ranges available to peers (omitted when none).
 

@@ -38,15 +38,10 @@ Logs go to standard error ([Logs](/docs/log-events)).
 2026-12-18 16:01:28.101Z   Compiling runtime 0x739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77, 60,000 heap pages
 2026-12-18 16:01:28.543Z     Created store at /srv/shukuzo/chains/bittensor/store
 2026-12-18 16:01:28.543Z     Syncing in warp mode
-2026-12-18 16:01:28.548Z     Running Prometheus server: addr=127.0.0.1:9615
-2026-12-18 16:01:28.550Z   Listening on /ip4/127.0.0.1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
-2026-12-18 16:01:28.550Z   Listening on /ip6/::1/tcp/30333/ws/p2p/12D3KooWPraj1GfNmqUVHSrmytsMUY3WuAtd1xJXyYhurmBpKEuU
-2026-12-18 16:01:28.550Z     Running JSON-RPC server: addr=127.0.0.1:9944,[::1]:9944
-2026-12-18 16:01:28.550Z     Running Flight SQL server: addr=127.0.0.1:8815,[::1]:8815
 2026-12-18 16:01:33.550Z     Waiting for 3 peers to warp, 0 connected
 ```
 
-Under [warp sync](/docs/glossary#warp-sync) (the default), look for `Verified finality`, `Imported state` and `Receiving history`. At the [head](/docs/glossary#head) it prints `Synced`, then `Live` every minute. Earlier headers, bodies and justifications arrive under `Backfilling`.
+The node also logs its bound listeners and memory plan at start ([Listeners](/docs/log-events#listeners)). Under [warp sync](/docs/glossary#warp-sync) (the default), look for `Verified finality`, `Imported state` and `Receiving history`. At the [head](/docs/glossary#head) it prints `Synced`, then `Live` every minute. Earlier headers, bodies and justifications arrive under `Backfilling`.
 
 ### Check it
 

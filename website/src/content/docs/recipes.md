@@ -101,5 +101,3 @@ SELECT SubtensorModule.Tempo(1) AS tempo,
 | tempo | neurons |
 |---|---|
 | 99 | 256 |
-
-See [Block examples](/docs/block-examples) for signed calls, transfers and registrations.

@@ -40,7 +40,7 @@ OOMPolicy=continue
 WantedBy=multi-user.target
 ```
 
-Save as `/etc/systemd/system/shukuzo.service`. Adjust the pruning flags for a windowed node ([Pruning](/docs/keeping)).
+Save as `/etc/systemd/system/shukuzo.service`. Adjust the pruning flags for a windowed node ([Pruning](/docs/keeping)). For a full archive serving history behind NAT, add `--public-addr` with the reachable P2P port ([Serving history to peers](/docs/keeping#serving-history-to-peers)).
 
 | Setting | Purpose |
 |---|---|
@@ -75,11 +75,7 @@ See [Monitoring](/docs/monitoring) for healthy log lines and [Logs](/docs/log-ev
 sudo systemctl stop shukuzo
 ```
 
-The node logs `Stopping`, names pending tasks after one second, waits up to 60 seconds for them, closes the store and logs `Stopped` with the final block.
-
-Store close is unbounded, so set `TimeoutStopSec` above 60 seconds (like Docker's `--stop-timeout 300`). If killed before closing (SIGKILL or power loss), the node recovers its last flushed state and re-fetches newer blocks.
-
-A second signal stops the wait for tasks. The node still closes the store and exits with status 130.
+Store close is unbounded, so set `TimeoutStopSec` above 60 seconds (like Docker's `--stop-timeout 300`). If killed before closing (SIGKILL or power loss), the node recovers its last flushed state and re-fetches newer blocks. See [Exit status](/docs/cli#exit-status) and [Stop and hard forks](/docs/log-events#stop-and-hard-forks) for shutdown signals, deadlines and log lines.
 
 ## Restarts
 

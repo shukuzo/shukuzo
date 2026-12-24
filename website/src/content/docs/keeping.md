@@ -43,6 +43,18 @@ shukuzo --base-path /srv/shukuzo \
 
 An [archive](/docs/glossary#archive) node serves `archive_v1` JSON-RPC methods and SQL history from genesis (413 GB on Finney at block #9,744,274).
 
+### Serving history to peers
+
+A complete archive advertises `/<genesis>/shukuzo/history/1` on the DHT and serves closed `Changes` files to syncing peers. Behind NAT or a cloud firewall, open the P2P port (`30333` by default) and pass `--public-addr` with the reachable address and `/ws` transport (non-authorities listen on WebSocket):
+
+```sh
+shukuzo --base-path /srv/shukuzo \
+  --state-pruning archive-canonical --blocks-pruning archive-canonical \
+  --public-addr /ip4/203.0.113.10/tcp/30333/ws
+```
+
+Use `/dns/archive.example/tcp/30333/ws` for a hostname, and omit `/ws` for an authority ([Ports](/docs/ports#p2p)).
+
 ## How sync reaches the head
 
 Under `--sync warp`, the default on live chains, the node proves finality to a target block `W` and picks its starting state `S` by its state window:

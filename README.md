@@ -31,7 +31,7 @@ docker run -d --name shukuzo --restart unless-stopped --stop-timeout 300 \
 
 The default sync keeps the last 256 finalized states and all block bodies. Pass `--state-pruning archive-canonical` for the full archive from genesis.
 
-Connect `btcli` or the Bittensor SDK to `ws://127.0.0.1:9944`, or run SQL against `grpc://127.0.0.1:8815` (`shukuzo`, ADBC, JDBC, `pyarrow.flight`):
+Connect `btcli` or the Bittensor SDK to `ws://127.0.0.1:9944`, ADBC and `pyarrow.flight` to `grpc://127.0.0.1:8815`, and JDBC to `jdbc:arrow-flight-sql://127.0.0.1:8815/?useEncryption=false`, or run SQL from the command line:
 
 ```sh
 shukuzo query "SELECT block, timestamp, encode(hash, 'hex') AS hash FROM blocks ORDER BY block DESC LIMIT 5"

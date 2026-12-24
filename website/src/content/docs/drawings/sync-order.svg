@@ -12,8 +12,8 @@
 <path class="d-fill-ink" d="M593.95 219L600 230L606.05 219Z" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
 <path class="d-fill-ink" stroke="none" d="M25 114H45V134H41V138H21V118H25Z"/>
 <text class="d-mono d-fill-field" x="33" y="132" font-size="16" text-anchor="middle" font-weight="700" stroke="none">2</text>
-<text class="d-mono" x="54" y="132" font-size="17" stroke="none" fill="currentColor">backfill earlier</text>
-<text class="d-mono" x="54" y="152" font-size="17" stroke="none" fill="currentColor">bodies below start</text>
+<text class="d-mono" x="54" y="132" font-size="17" stroke="none" fill="currentColor">download headers</text>
+<text class="d-mono" x="54" y="152" font-size="17" stroke="none" fill="currentColor">back to start</text>
 <path d="M540 136C533.4 136.1 514.4 136.8 500.4 136.7C486.4 136.6 472.3 135.1 456 135.1C439.6 135.1 417.9 136.6 402.4 136.7C386.9 136.9 369.6 136.1 363 136" stroke-width="3" vector-effect="non-scaling-stroke"/>
 <path d="M540 127C540 128.4 539.9 132.6 539.9 135.6C539.9 138.6 540 143.4 540 145" stroke-width="3" vector-effect="non-scaling-stroke"/>
 <path class="d-fill-ink" d="M370 129.95L359 136L370 142.05Z" stroke-width="1.5" vector-effect="non-scaling-stroke"/>

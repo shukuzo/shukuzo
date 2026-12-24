@@ -13,9 +13,9 @@ Most `node-subtensor` flags, RPC methods and peer protocols carry over unchanged
 | Network flags | `--port`, `--listen-addr`, `--bootnodes`, `--reserved-nodes`, `--reserved-only`, `--public-addr`, `--node-key`, `--node-key-file`, `--allow-private-ip`, `--no-private-ip`, `--name`, `--discover-local`, `--no-mdns` |
 | Block production | `--validator` with authority keys, development roles and `--sealing`. See [local chains](/docs/cli#run-a-local-chain) |
 | `--sync` values | `warp` and `full` |
-| Pruning flags | `--state-pruning` (`--pruning`) and `--blocks-pruning` (`--keep-blocks`) with `archive-canonical`, `archive` or a positive count `N`. Defaults are 256 states and all bodies |
+| Pruning flags | `--state-pruning` and `--blocks-pruning` and their aliases ([Pruning](/docs/keeping)) |
 | JSON-RPC flags | `--rpc-port`, `--rpc-external` (`--unsafe-rpc-external`), `--rpc-methods`, `--rpc-max-connections`, `--rpc-max-subscriptions-per-connection`, `--rpc-cors`, `--rpc-rate-limit`, `--rpc-rate-limit-whitelisted-ips`, `--rpc-rate-limit-trust-proxy-headers` |
-| JSON-RPC limits | Up to 10,000 shared JSON-RPC and Flight SQL connections (sized to host memory and open-file limit) and 10,000 subscriptions per connection |
+| JSON-RPC limits | Shared JSON-RPC and Flight SQL connection and subscription limits ([CLI](/docs/cli#shukuzo)) |
 | Prometheus | `--prometheus-port`, `--prometheus-external`, `--no-prometheus` and the `substrate_*` metrics |
 | Keystore and logs | `--keystore-path`, `--password`, `--password-filename`, `-l target=level`, `RUST_LOG`, `--disable-log-color` |
 | JSON-RPC methods | Core Substrate (`chain`, `state`, `childstate`, `author`, `system`, `payment`, `chainHead_v1`, `chainSpec_v1`, `transaction_v1`, `transactionWatch_v1`, `archive_v1`), Subtensor's 41 custom methods, and Frontier's 55 Ethereum methods (`eth_*`, `net_*`, `web3_*`, `debug_*`) |
@@ -32,9 +32,9 @@ Most `node-subtensor` flags, RPC methods and peer protocols carry over unchanged
 | `--chain` | Takes `finney` (default), `dev`, `local` or a chain spec file (raw storage or `runtimeGenesis` config/patch) |
 | `--sync` | Defaults to `warp` on live chains (`full` on local). `fast` and `fast-unsafe` are refused |
 | Other Substrate flags | Options Shukuzo decides itself, such as cache sizes, pool limits, peer counts and `--no-telemetry`, are accepted with no effect and listed once at start in `Ignoring options with no effect` |
-| Override flags | `--experimental-rpc-endpoint`, `--password-interactive` and `--wasm-runtime-overrides` are refused with a one-line remedy (exit status 2) |
+| Override flags | `--enable-dev-signer`, `--experimental-rpc-endpoint`, `--password-interactive` and `--wasm-runtime-overrides` are refused with a one-line remedy (exit status 2) |
 | Telemetry | None sent. `telemetryEndpoints` is ignored |
-| Busy ports | JSON-RPC (9944) and any specified port must bind. Busy default P2P, Flight SQL or Prometheus ports log `Warning Service disabled` and skip that listener ([Ports](/docs/ports#when-a-port-is-in-use)) |
+| Busy ports | JSON-RPC and explicit port flags stop startup; busy default P2P, Flight SQL and Prometheus ports disable that listener ([Ports](/docs/ports#when-a-port-is-in-use)) |
 | Offchain workers | Workers run on authorities by default. The node exposes no offchain storage RPC |
 | `archive_v1` | Served when both `--state-pruning archive-canonical` and `--blocks-pruning archive-canonical` are set |
 | `shukuzo_status` | Returns chain, store, history and sync state |

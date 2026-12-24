@@ -61,11 +61,11 @@ Vector entries store 1-based lists in `value`. `SubtensorModule.Incentive` holds
 | `Option` at the root | `NULL` for `None` | `value IS NULL` |
 | `Option` inside a value | Enum of `None` and `Some` | `value.tag`, `value.Some` |
 | Vector or list | List, counted from 1 | `cardinality(value)`, `value[1]` |
-| Account | SS58 text (`Utf8View`) | `'5FHxxe8Z…'`, `ss58(X'…')`, `from_ss58('5…')` |
-| Byte vector, byte array | `BinaryView`, `FixedSizeBinary(N)` | `encode(value, 'hex')` |
+| Account | SS58 text (`Utf8`) | `'5FHxxe8Z…'`, `ss58(X'…')`, `from_ss58('5…')` |
+| Byte vector, byte array | `Binary`, `FixedSizeBinary(N)` | `encode(value, 'hex')` |
 | 128-bit integer | `Decimal256(39, 0)` | Arithmetic or `CAST` |
 | Call or event in storage | Struct of `pallet`, `name`, `encoded` | `events.Pallet.Event` or `calls.Pallet.method` |
-| Recursive type | Raw SCALE bytes (`BinaryView`) | `encode(value, 'hex')` |
+| Recursive type | Raw SCALE bytes (`Binary`) | `encode(value, 'hex')` |
 
 Subtracting unsigned integers yields a signed result without a cast.
 
