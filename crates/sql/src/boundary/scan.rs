@@ -148,13 +148,14 @@ impl Scan {
             size(limit),
             &mut |rows, count| {
                 read = u64::try_from(count).expect("row count fits u64");
+                let most = rows.size_hint().1.expect("a visit's rows come from a slice");
+                output_charge.reserve(&mut versions, most)?;
                 for row in rows {
                     let row = row?;
                     let value_len = match &row.value {
                         Some(value) => value.bytes.len(),
                         None => 0,
                     };
-                    output_charge.reserve(&mut versions, 1)?;
                     let mut key = Vec::new();
                     output_charge.reserve(&mut key, row.key.len())?;
                     key.extend_from_slice(row.key);
