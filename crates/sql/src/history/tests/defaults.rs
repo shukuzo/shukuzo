@@ -49,7 +49,7 @@ async fn value_metadata_comes_from_the_version_read() {
     ];
     let (_directory, store, _, _document) =
         tests::imported(states.into(), Default::default(), None, &[], true);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let result = tests::rows(
         &mut session,
         "SELECT Visible.Value(block => at_block) FROM (VALUES
@@ -104,7 +104,7 @@ async fn value_metadata_comes_from_the_version_read() {
     );
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for suffix in ["", " LIMIT 0"] {
         let sql = format!("SELECT block, value FROM Visible.Value VERSION AS OF 4094{suffix}");
         let batch = tests::rows(&mut session, &sql).await;
@@ -194,7 +194,7 @@ fn maps() -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>)
 #[tokio::test]
 async fn point_keys_follow_the_declared_hashers() {
     let (_directory, store) = maps();
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let state = session.state();
     let catalog =
         state.catalog_list().catalog(&state.config_options().catalog.default_catalog).unwrap();
@@ -214,7 +214,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
     let (_directory, store) = maps();
     let hash = sp_crypto_hashing::blake2_256(&9_u32.encode());
     let recursive = Tree::Next(Box::new(Tree::Leaf(1)));
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let result = tests::rows(
         &mut session,
         "SELECT Visible.Map(id, 2, block => at_block) FROM (VALUES
@@ -258,7 +258,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
     let entries = changes.schema("Visible").unwrap();
     let history = entries.table("Map").await.unwrap().unwrap();
     assert!(history.constraints().is_none_or(|constraints| constraints.is_empty()));
-    let routines = tests::session(&store, 64 << 20)
+    let routines = tests::session(&store)
         .await
         .stream(
             "SELECT r.data_type, p.parameter_mode, p.parameter_name, p.data_type
@@ -337,7 +337,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         19
     );
     let error = session
-        .prepare("SELECT value FROM Visible.Hash WHERE key_0 = 9", Vec::new(), false)
+        .prepare("SELECT value FROM Visible.Hash WHERE key_0 = 9", Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -348,11 +348,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
     {
         let key = ScalarValue::Binary(Some(suffix));
         let plan = session
-            .prepare(
-                "SELECT value FROM Visible.Recursive WHERE key_0 = $1",
-                vec![key.into()],
-                false,
-            )
+            .prepare("SELECT value FROM Visible.Recursive WHERE key_0 = $1", vec![key.into()])
             .await
             .map(|(plan, _)| plan)
             .unwrap();
@@ -381,7 +377,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
 
 async fn refused(session: &crate::session::Session, sql: &str) -> String {
     let error = async {
-        let (plan, _statement) = session.prepare(sql, Vec::new(), false).await?;
+        let (plan, _statement) = session.prepare(sql, Vec::new()).await?;
         datafusion::dataframe::DataFrame::new(session.state().clone(), plan).collect().await
     }
     .await
@@ -402,7 +398,7 @@ async fn earlier_entry_calls_refuse_the_same_change_as_the_table() {
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let report = refused(&session, "SELECT Visible.Value(block => 0)").await;
     let table =
         refused(&session, "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 0 AND 2")
@@ -416,7 +412,7 @@ async fn earlier_entry_calls_refuse_the_same_change_as_the_table() {
 async fn a_null_key_cannot_hide_an_unavailable_block() {
     let (_directory, store) = maps();
     store.record_first_kept_test(4095).unwrap();
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let kept = tests::rows(&mut session, "SELECT Visible.Map(NULL, 2, block => 4095)").await;
     assert!(kept.column(0).is_null(0));
     let missing = refused(&session, "SELECT Visible.Map(1, 2, block => 4094)").await;
@@ -439,7 +435,7 @@ async fn a_null_key_cannot_hide_an_unavailable_block() {
 #[tokio::test]
 async fn integral_decimal_keys_match_the_table() {
     let (_directory, store) = maps();
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let calls = tests::rows(
         &mut session,
         "SELECT Visible.Map(CAST(1 AS DECIMAL(20,0)), 2),
@@ -482,7 +478,7 @@ fn default_map(
 #[tokio::test]
 async fn scalar_entry_keys_span_request_frames() {
     let (_directory, store) = default_map(scale_info::meta_type::<Vec<u8>>());
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let key = "01".repeat(crate::boundary::MAX_REQUEST_BYTES / 8192);
     let sql = format!(
         "SELECT Visible.DefaultMap(X'{key}', block => CASE WHEN id = 1 THEN NULL ELSE 0 END)
@@ -501,7 +497,7 @@ async fn null_selects_the_none_key() {
         [(scale_info::meta_type::<Option<u32>>(), Some(42)), (scale_info::meta_type::<u32>(), None)]
     {
         let (_directory, store) = default_map(key);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let rows = tests::rows(&mut session, "SELECT Visible.DefaultMap(NULL)").await;
         assert_eq!(
             ScalarValue::try_from_array(rows.column(0), 0).unwrap(),
@@ -513,7 +509,7 @@ async fn null_selects_the_none_key() {
 #[tokio::test]
 async fn entry_arguments_must_fit_the_declared_key() {
     let (_directory, store) = default_map(scale_info::meta_type::<u16>());
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let table =
         tests::rows(&mut session, "SELECT value FROM Visible.DefaultMap WHERE key_0 = -1").await;
     assert_eq!(table.num_rows(), 0);
@@ -538,7 +534,7 @@ async fn entry_arguments_must_fit_the_declared_key() {
 #[tokio::test]
 async fn digest_columns_use_the_pool_before_conversion() {
     let (_directory, store) = maps();
-    let session = tests::session(&store, 64 << 10).await;
+    let session = tests::session(&store).await;
     let digest = format!("0x{}", hex::encode([0_u8; 32]));
     let input = ColumnarValue::Array(Arc::new(arrow::array::StringArray::from_iter_values(
         core::iter::repeat_n(digest.as_str(), 8192),
@@ -567,7 +563,7 @@ async fn digest_columns_use_the_pool_before_conversion() {
 #[tokio::test]
 async fn unsigned_keys_reject_values_outside_the_wire_range() {
     let (_directory, store) = default_map(scale_info::meta_type::<u128>());
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for key in [
         "-1",
         "CAST(-1 AS DECIMAL(39,0))",
@@ -582,7 +578,7 @@ async fn unsigned_keys_reject_values_outside_the_wire_range() {
 #[tokio::test]
 async fn a_struct_key_names_the_declared_type_on_failure() {
     let (_directory, store) = default_map(scale_info::meta_type::<(u16, u32)>());
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let text =
         refused(&session, "SELECT Visible.DefaultMap(named_struct('_0', -1, '_1', 2), block => 0)")
             .await;

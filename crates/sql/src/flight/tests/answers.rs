@@ -218,7 +218,7 @@ async fn the_recorded_slice_answers_as_declared() {
 }
 
 async fn every_table_declares_offset_strings_and_bytes_at_every_depth(store: &Arc<Store>) {
-    let session = Head::new(Arc::clone(store)).session(None, 64 << 20).unwrap().unwrap();
+    let session = Head::new(Arc::clone(store)).session(None).unwrap().unwrap();
     let catalogs = session.state().catalog_list();
     let mut tables = 0;
     for name in catalogs.catalog_names() {
@@ -313,7 +313,7 @@ async fn check_compositions(head: &Head, store: &Arc<Store>, first: u32, source:
     }
     let seed = "SELECT left(pallet, block) AS p FROM c";
     let sql = format!("WITH c AS ({source}) SELECT (SELECT t.p FROM c LIMIT 1) FROM ({seed}) t");
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let _ = check_plan(&session, &sql).await;
     let wide = "SELECT * FROM (VALUES (left(CASE WHEN true THEN 'a' ELSE X'61' END, 1))) t";
     let _ = check_plan(&session, wide).await;
@@ -347,7 +347,7 @@ async fn check_compositions(head: &Head, store: &Arc<Store>, first: u32, source:
 }
 
 async fn check_plan(session: &Session, sql: &str) -> Vec<String> {
-    let (plan, _statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let (plan, _statement) = session.prepare(sql, Vec::new()).await.unwrap();
     let names = plan.schema().fields().iter().map(|field| field.name().clone()).collect();
     let state = session.state();
     let analyzed =
@@ -363,7 +363,7 @@ async fn check_function(head: &Head, sql: &str) -> RecordBatch {
 }
 
 async fn check_batch(head: &Head, sql: &str) -> RecordBatch {
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let names = check_plan(&session, sql).await;
     let rows = session.stream(sql, Vec::new()).await.unwrap();
     let schema = rows.schema();
@@ -384,10 +384,9 @@ fn check_exports(batch: &RecordBatch) {
 }
 
 async fn offsets_only_project_results_with_views(store: &Arc<Store>) {
-    let session = Head::new(Arc::clone(store)).session(None, 64 << 20).unwrap().unwrap();
+    let session = Head::new(Arc::clone(store)).session(None).unwrap().unwrap();
     let state = session.state();
-    let (plan, _statement) =
-        session.prepare("SELECT pallet FROM calls", Vec::new(), false).await.unwrap();
+    let (plan, _statement) = session.prepare("SELECT pallet FROM calls", Vec::new()).await.unwrap();
     assert_eq!(planner::Offsets.analyze(plan.clone(), state.config_options()).unwrap(), plan);
 
     let field = Field::new("text", DataType::Utf8View, true);
@@ -466,7 +465,7 @@ async fn prepared_text_fields_match_the_bound_result(store: &Arc<Store>) {
 
 async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &Arc<Store>) {
     let head = Head::new(Arc::clone(store));
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let state = session.state();
     let mut names = state.catalog_list().catalog_names();
     names.sort_unstable();

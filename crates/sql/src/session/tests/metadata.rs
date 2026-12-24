@@ -307,8 +307,7 @@ async fn batches_split_at_batch_bytes() {
         runtimes::setup(&states, json!({}), json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
 
-    let budget = 3 * crate::table::BATCH_BYTES;
-    let session = tests::session(&store, budget).await;
+    let session = tests::session(&store).await;
     let mut stream = session.stream("SELECT * FROM runtimes", Vec::new()).await.unwrap();
     let mut batch_rows = Vec::new();
     let mut observed = Vec::new();
@@ -327,7 +326,7 @@ async fn batches_split_at_batch_bytes() {
     assert_eq!(batch_rows, [2, 1, 1]);
     assert_eq!(observed, specs);
 
-    let session = tests::session(&store, budget).await;
+    let session = tests::session(&store).await;
     let unprojected = session
         .stream("SELECT first_block, spec_version FROM runtimes", Vec::new())
         .await

@@ -91,7 +91,7 @@ async fn and_entry_at_read_as_a_closed_block() {
     let mut observations = Vec::new();
     for size in [16, 256] {
         let (_directory, store) = stored(size);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         for (name, head, closed) in [
             (
                 "Number",

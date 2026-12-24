@@ -13,7 +13,7 @@ use crate::history::tests::{self, runtimes};
 #[tokio::test]
 async fn kept_history_ordered_limits_match_full_scan() {
     let (_directory, store, _, _) = tests::store(16, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let (_, table) = tests::table(
         &tests::statement(&session),
@@ -195,7 +195,7 @@ async fn ordered_offsets(context: &SessionContext, table: &str, columns: [&str; 
 #[tokio::test]
 async fn offsets_over_memory_match_sorted_slices() {
     let (_directory, store, _, _) = tests::store(0, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let context = tests::context(&session);
     let block: ArrayRef = Arc::new(UInt32Array::from(vec![4, 1, 9, 2, 10, 6, 8, 3, 5, 7]));
     let suffix: ArrayRef = Arc::new(UInt32Array::from(vec![1, 2, 3, 1, 2, 3, 1, 2, 3, 1]));
@@ -267,7 +267,7 @@ async fn offsets_over_blocks_match_sorted_slices() {
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, json!({}), json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let table = tests::blocks::table(&session, 0..=5).unwrap();
     let context = tests::context(&session);
     let _ = context.register_table("t", Arc::new(table)).unwrap();

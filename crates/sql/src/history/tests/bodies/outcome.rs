@@ -189,7 +189,7 @@ async fn open(
         &[],
         false,
     );
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     (_directory, session)
 }
 
@@ -212,7 +212,7 @@ fn fee(index: u32, actual_fee: u128, tip: u128) -> (Phase, Event) {
 }
 
 async fn refusal(session: &Session, sql: &str, fragments: &[&str]) {
-    let error = match session.prepare(sql, Vec::new(), false).await {
+    let error = match session.prepare(sql, Vec::new()).await {
         Ok((plan, _statement)) => {
             DataFrame::new(session.state().clone(), plan).collect().await.unwrap_err()
         }
@@ -326,7 +326,7 @@ async fn the_call_rule_precedes_the_body_table_at_the_head_and_in_history() {
                 &[],
                 false,
             );
-            let mut session = tests::session(&store, 64 << 20).await;
+            let mut session = tests::session(&store).await;
             for (query, expected) in [
                 ("SELECT extrinsic FROM extrinsics WHERE block = 4094", 0),
                 ("SELECT block FROM blocks WHERE block = 4094", 4094),
@@ -416,11 +416,11 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
         .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = r#"SELECT * FROM "Ledger"."Invalid""#;
-    let rows = session.prepare(sql, Vec::new(), false).await.expect_err("unread point");
+    let rows = session.prepare(sql, Vec::new()).await.expect_err("unread point");
     let filtered = session
-        .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new(), false)
+        .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new())
         .await
         .expect_err("filtered unread range");
     refusal(
@@ -453,7 +453,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         &[],
         false,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     assert_eq!(
         tests::rows(
             &mut session,
@@ -505,7 +505,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         &[],
         false,
     );
-    let session2 = tests::session(&store2, 64 << 20).await;
+    let session2 = tests::session(&store2).await;
     let error =
         tests::first_error(&session2, "SELECT value FROM calls.Ledger.Empty WHERE block = 4094")
             .await;
@@ -534,9 +534,9 @@ async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
         .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let error = session
-        .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new(), false)
+        .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new())
         .await
         .expect_err("filtered unread range");
     let expected = "changes.Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
@@ -576,7 +576,7 @@ async fn an_event_scan_crosses_many_runtime_changes() {
     let (_directory, store, headers, mut authority, _) =
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let mut stream = session
         .stream("SELECT block FROM events WHERE block BETWEEN 1 AND 128", Vec::new())
         .await
@@ -618,7 +618,7 @@ async fn point_schema_charges_only_the_history_through_its_block() {
     };
     assert_eq!(read(10, &mut charge).unwrap_err().kind(), shukuzo_store::ErrorKind::Exhausted);
     assert_eq!(read(0, &mut charge).unwrap().len(), 1);
-    let session = tests::session(&store, limit).await;
+    let session = tests::session(&store).await;
     let fields = session
         .schema("SELECT value FROM Generated.Records VERSION AS OF 1", Vec::new())
         .await
@@ -633,9 +633,9 @@ async fn an_equal_failure_names_the_runtime_of_the_requested_block() {
     });
     let (_directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let error = session
-        .prepare(r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4095"#, Vec::new(), false)
+        .prepare(r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4095"#, Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -654,7 +654,7 @@ async fn one_invalid_entry_does_not_hide_other_declarations() {
             .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
     let error = session
-        .prepare(r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4094"#, Vec::new(), false)
+        .prepare(r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4094"#, Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -784,7 +784,7 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
             false,
         ),
     ] {
-        let (logical, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+        let (logical, _) = session.prepare(sql, Vec::new()).await.unwrap();
         let crate::session::execution::Plan::Explain(plan) =
             crate::session::execution::physical_plan(session.state(), &logical).await.unwrap()
         else {
@@ -858,7 +858,7 @@ async fn dispatch_error_uses_the_executing_declaration() {
         &[],
         false,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let sql = |bounds: &str| {
         format!(
             "SELECT value['dispatch_error']['Module']['error']
@@ -997,7 +997,7 @@ async fn an_empty_event_scan_keeps_the_versioned_schema_under_an_unread_head() {
     let last = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::runtimes::legacy_code(2))]);
     let (_directory, store, _, _) =
         tests::imported(vec![first, last.clone(), last], Default::default(), None, &[], false);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     refusal(
         &session,
         "SELECT * FROM public.metadata",
@@ -1044,10 +1044,10 @@ async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
         ];
         let (directory, store, _, _) =
             tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
-        let session = tests::session(&store, 64 << 20).await;
+        let session = tests::session(&store).await;
         refusal(&session, sql, &["blocks 4094 to 4094", "at block 4095 the declaration changes"])
             .await;
-        let _ = session.prepare(&format!("EXPLAIN {selected}"), Vec::new(), false).await.unwrap();
+        let _ = session.prepare(&format!("EXPLAIN {selected}"), Vec::new()).await.unwrap();
         let error = tests::first_error(&session, selected).await;
         assert_eq!(
             crate::error::wording(error.find_root()).to_string(),
@@ -1175,7 +1175,7 @@ async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
 
     let (_directory, session) = open(declaration::<()>(None, true), None, 0).await;
     let sql = "SELECT event FROM events WHERE block = 4094";
-    let _ = session.prepare(&format!("EXPLAIN {sql}"), Vec::new(), false).await.unwrap();
+    let _ = session.prepare(&format!("EXPLAIN {sql}"), Vec::new()).await.unwrap();
     let error = session.stream(sql, Vec::new()).await.unwrap().try_next().await.unwrap_err();
     assert_eq!(
         crate::error::wording(&error).to_string(),
@@ -1204,7 +1204,7 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
             &[],
             close,
         );
-        let mut single = tests::session(&store, 64 << 20).await;
+        let mut single = tests::session(&store).await;
         let config = single.state().config().clone().with_batch_size(1);
         *single.state_mut() =
             datafusion::execution::SessionStateBuilder::new_from_existing(single.state().clone())
@@ -1219,7 +1219,7 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
             let sql = format!(
                 "SELECT block, {columns} FROM extrinsics WHERE block BETWEEN 4094 AND 4095"
             );
-            let batches = tests::session(&store, 64 << 20)
+            let batches = tests::session(&store)
                 .await
                 .stream(&sql, Vec::new())
                 .await
@@ -1261,7 +1261,7 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
     let states = vec![parent, written.clone(), written];
     let (_directory, store, _, _) =
         tests::imported(states, [Vec::new(), vec![body()], Vec::new()], Some(42), &[], false);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let names = tests::rows(
         &mut session,
         "SELECT column_name, is_nullable, data_type FROM information_schema.columns
@@ -1409,7 +1409,7 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
         &[],
         false,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let signed = |signer: &str| {
         format!(
             "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4094 AND 4095 \
@@ -1487,7 +1487,7 @@ async fn signer_and_event_reads_see_a_backfilled_block_under_their_own_head() {
            AND e.address.\"Id\" = '{addr}'"
     );
     let sql = sql.as_str();
-    let before = head.session(None, 64 << 20).unwrap().unwrap();
+    let before = head.session(None).unwrap().unwrap();
     let missing_before =
         before.stream(sql, Vec::new()).await.unwrap().try_next().await.unwrap_err();
     assert!(
@@ -1497,7 +1497,7 @@ async fn signer_and_event_reads_see_a_backfilled_block_under_their_own_head() {
 
     let initial = receiver.head();
     let revision = receiver.revision();
-    let during = head.session(None, 64 << 20).unwrap().unwrap();
+    let during = head.session(None).unwrap().unwrap();
     let stream = during.stream(sql, Vec::new()).await.unwrap();
     assert_eq!(receiver.revision(), revision);
     let _ = shukuzo_store::close::testing::copy_test(
@@ -1520,7 +1520,7 @@ async fn signer_and_event_reads_see_a_backfilled_block_under_their_own_head() {
     assert_eq!(batch.column(2).as_string::<i32>().iter().next(), Some(Some("ExtrinsicSuccess")));
     assert_eq!(batch.column(3).as_primitive::<Decimal256Type>().values(), &[i256::from_i128(7)]);
 
-    let after = head.session(None, 64 << 20).unwrap().unwrap();
+    let after = head.session(None).unwrap().unwrap();
     let again: Vec<_> = after.stream(sql, Vec::new()).await.unwrap().try_collect().await.unwrap();
     assert_eq!(again, batches);
 }
@@ -1551,7 +1551,7 @@ async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
     ];
     let (_directory, store, _, _) =
         tests::imported(states, [Vec::new(), vec![body()], vec![body()]], Some(42), &[], false);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND extrinsic = 0 ORDER BY block",
@@ -1799,7 +1799,7 @@ fn census_store<const N: usize>(
 #[tokio::test]
 async fn projecting_union_outcomes_preserves_the_error_type() {
     let (_directory, store) = census_store::<3>(2);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let sql = census(1).replace("o.ref,o.proof,", "");
     let rows = tests::rows(&mut session, &format!("{sql} ORDER BY c.extrinsic")).await;
     let text =
@@ -1814,7 +1814,7 @@ async fn census_joins_hold_memory_in_proportion_to_the_block_range() {
     let (_directory, store) = census_store::<301>(calls);
     let head = Head::new(store);
     let held = async |blocks| {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let mut batches = session.stream(&census(blocks), Vec::new()).await.unwrap();
         let peak = shukuzo_test_utils::allocations::peak(0);
         let mut rows = 0;
@@ -1874,7 +1874,7 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
         &[],
         false,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         r#"SELECT block, event,
@@ -1962,7 +1962,7 @@ async fn module_error_refusal(metadata: v15::RuntimeMetadataV15, error: [u8; 4])
         &[],
         false,
     );
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let error = tests::first_error(
         &session,
         "SELECT value['dispatch_error']['Module']
@@ -2017,7 +2017,7 @@ async fn extrinsic_extension_module_error_resolves_at_row_block() {
         &[],
         false,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT extensions.\"0\".\"CheckError\".pallet, extensions.\"0\".\"CheckError\".name \

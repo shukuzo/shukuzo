@@ -60,7 +60,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
         if closed {
             let _ = tests::close(&store).unwrap();
         }
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let full = tests::rows(
             &mut session,
             "SELECT block, extrinsic, address, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, extrinsic",
@@ -76,7 +76,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
         ] {
             let suffix = "WHERE block BETWEEN 4094 AND 4095 ORDER BY block, extrinsic";
             let sql = format!("SELECT {columns} FROM extrinsics {suffix}");
-            let (logical, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
+            let (logical, _) = session.prepare(&sql, Vec::new()).await.unwrap();
             let physical = session.state().create_physical_plan(&logical).await.unwrap();
             let mut scanned = false;
             let _ = physical

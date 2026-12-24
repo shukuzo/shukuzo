@@ -45,7 +45,6 @@ impl Head {
     pub(crate) fn session(
         &self,
         at: Option<&BlockId<Block>>,
-        _bytes: usize,
     ) -> Result<Option<Session>, DataFusionError> {
         let Some(client) = boundary::tests::loopback(
             &self.store,
@@ -73,13 +72,9 @@ impl Head {
 }
 
 impl Session {
-    pub(crate) fn try_new(
-        head: &Head,
-        at: Finalized,
-        bytes: usize,
-    ) -> Result<Self, DataFusionError> {
+    pub(crate) fn try_new(head: &Head, at: Finalized) -> Result<Self, DataFusionError> {
         Ok(head
-            .session(Some(&BlockId::Hash(at.hash())), bytes)?
+            .session(Some(&BlockId::Hash(at.hash())))?
             .expect("pinned finalized head exists in store"))
     }
 
@@ -107,11 +102,12 @@ impl Session {
         &self,
         sql: &str,
         parameters: Vec<datafusion::common::metadata::ScalarAndMetadata>,
-        declarations: bool,
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
-        let relations = if declarations { Relations::Declared } else { Relations::Named };
         let mut session = self.clone_for_planning();
-        Ok(session.prepare_inner(sql, Parameters::Bound(parameters), relations).await?.unwrap())
+        Ok(session
+            .prepare_inner(sql, Parameters::Bound(parameters), Relations::Named)
+            .await?
+            .unwrap())
     }
 
     pub(crate) fn state_mut(&mut self) -> &mut SessionState {
@@ -135,7 +131,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     let (_directory, store) = crate::history::tests::genesis_store(16);
     let head = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
-    let session = Session::try_new(&owner, head.clone(), 64 << 20).unwrap();
+    let session = Session::try_new(&owner, head.clone()).unwrap();
     let stream = session.stream("SELECT block FROM blocks", Vec::new()).await.unwrap();
     let schema = stream.schema();
     let batches: Vec<_> = stream.try_collect().await.unwrap();
@@ -160,7 +156,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     .into_iter()
     .chain(core::iter::once(analytic.as_str()))
     {
-        let stream = Session::try_new(&owner, head.clone(), 64 << 20)
+        let stream = Session::try_new(&owner, head.clone())
             .unwrap()
             .stream(sql, Vec::new())
             .await
@@ -186,7 +182,7 @@ async fn repeated_projections_compose() {
         ("SELECT n+1 AS n FROM (SELECT n+1 AS n FROM (SELECT 1 AS n))", 3),
         ("SELECT 1 AS n |> SELECT (n+2)+1 AS n |> SELECT n+2 AS n |> SELECT n+1 AS n", 7),
     ] {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let stream = session.stream(sql, Vec::new()).await.unwrap();
         let batches: Vec<_> = stream.try_collect().await.unwrap();
         assert_eq!(batches.len(), 1, "{sql}");
@@ -201,7 +197,7 @@ async fn now_is_one_instant_per_statement() {
     let (_directory, store, _, _) = crate::history::tests::store(1, None);
     let head = Head::new(store);
     let read = async || {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let mut stream = session.stream("SELECT now() AS a, now() AS b", Vec::new()).await.unwrap();
         let batch = stream.try_next().await.unwrap().unwrap();
         assert_eq!(batch.column(0), batch.column(1));
@@ -229,9 +225,9 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
         0,
     );
     let head = Head::new(Arc::clone(&store));
-    let fixed = head.session(Some(&BlockId::Number(0)), 64 << 20).unwrap().unwrap();
+    let fixed = head.session(Some(&BlockId::Number(0))).unwrap().unwrap();
     crate::history::tests::runtimes::append(&store, &mut authority, &headers[1], &state, &state);
-    let latest = head.session(None, 64 << 20).unwrap().unwrap();
+    let latest = head.session(None).unwrap().unwrap();
     let sessions = [(latest, 1), (fixed, 0)];
     for (session, expected) in sessions {
         let stream =
@@ -252,7 +248,7 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
 async fn a_value_past_its_type_is_the_statements_refusal() {
     let (_directory, store, _, _) = crate::history::tests::store(1, None);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), head).unwrap();
     let error = async {
         let rows = session.stream("SELECT CAST(1000 AS DECIMAL(3,0))", Vec::new()).await?;
         rows.try_collect::<Vec<_>>().await
@@ -351,7 +347,7 @@ async fn floating_and_decimal_operands_coerce_to_float64() {
     let (_directory, store) = crate::history::tests::genesis_store(1);
     let head = Head::new(store);
     let scalar = async |sql: &str| {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let stream = session.stream(sql, Vec::new()).await.unwrap();
         let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
         ScalarValue::try_from_array(batches[0].column(0), 0).unwrap()

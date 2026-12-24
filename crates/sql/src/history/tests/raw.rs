@@ -57,7 +57,7 @@ async fn open_index_batches_keep_the_batch_size_and_restart_after_a_drop() {
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     assert_eq!(tests::close(&store), Some(4093..=4093));
     tests::runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let index = Entry::Index(scale_info::Path {
         segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
     });
@@ -125,9 +125,9 @@ async fn bounded_open_history_survives_append_and_closing() {
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     assert_eq!(tests::close(&store), Some(4093..=4093));
     tests::runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let plan = session
-        .prepare(r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#, Vec::new(), false)
+        .prepare(r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#, Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -190,9 +190,9 @@ async fn bounded_open_history_survives_append_and_closing() {
     }
     assert_eq!(scanned, 2);
     drop(scan);
-    let latest = tests::session(&store, 64 << 20).await;
+    let latest = tests::session(&store).await;
     let plan = latest
-        .prepare(r#"SELECT value FROM "Ledger"."Map""#, Vec::new(), false)
+        .prepare(r#"SELECT value FROM "Ledger"."Map""#, Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -214,9 +214,9 @@ async fn bounded_open_history_survives_append_and_closing() {
     assert!(released.upgrade().is_none());
     let store = tests::reopen(directory.path(), &document);
     tests::runtimes::append(&store, &mut authority, &headers[3], &states[2], &states[3]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let plan = session
-        .prepare(r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#, Vec::new(), false)
+        .prepare(r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#, Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -253,7 +253,7 @@ async fn run_after<F: FnOnce()>(
     between: F,
 ) -> Result<RecordBatch, String> {
     let (plan, _) = session
-        .prepare(sql, Vec::new(), false)
+        .prepare(sql, Vec::new())
         .await
         .map_err(|error| shukuzo_core::error::report(&error))?;
     between();
@@ -323,7 +323,7 @@ async fn table_changes_below_the_kept_floor_refuses() {
         let error = result.unwrap_err();
         assert!(error.contains("no history is kept at block 4097"), "{error}");
     };
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let below = run_after(&session, &changes(4097), || {}).await.unwrap();
     // reason: each block from 4097 rewrites key 100, and 4099 deletes the four others.
     assert_eq!(below.num_rows(), 8);
@@ -334,13 +334,13 @@ async fn table_changes_below_the_kept_floor_refuses() {
         })
         .await,
     );
-    session = tests::session(&store, 64 << 20).await;
+    session = tests::session(&store).await;
     refused(run_after(&session, &changes(4097), || {}).await);
     assert_eq!(run_after(&session, &changes(4098), || {}).await.unwrap(), kept);
     drop(session);
     drop(store);
     let store = tests::reopen(directory.path(), &document);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     refused(run_after(&session, &changes(4097), || {}).await);
     assert_eq!(run_after(&session, &changes(4098), || {}).await.unwrap(), kept);
 }
@@ -373,7 +373,7 @@ async fn history_preserves_authenticated_absence() {
     let (_directory, store, _, _) =
         tests::closed(vec![before, after.clone(), after], Default::default(), None, &[]);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(store), head).unwrap();
     let context = tests::context(&session);
     let (_, point) =
         tests::typed_point(&session, Entry::Main(Entry::of(&key("Trees")).into_owned()), 4095)
@@ -501,7 +501,7 @@ async fn relations_match_sdk_trie_reads() {
             [const { Vec::new() }; 4],
             &tests::Setup { format: None, snapshots: &[], close },
         );
-        let session = tests::session(&store, 64 << 20).await;
+        let session = tests::session(&store).await;
         let entries: BTreeSet<_> = trie_states
             .iter()
             .flat_map(|state| state.keys())

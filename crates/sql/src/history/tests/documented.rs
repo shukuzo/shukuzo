@@ -34,9 +34,9 @@ async fn slice_at_32_blocks_per_file() {
 async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
     let source = Head::new(Arc::clone(&built.store));
     let at = sp_runtime::generic::BlockId::Number(8_870_604);
-    let earlier = source.session(Some(&at), 64 << 20).unwrap().unwrap();
+    let earlier = source.session(Some(&at)).unwrap().unwrap();
     let at = sp_runtime::generic::BlockId::Number(8_870_605);
-    let later = source.session(Some(&at), 64 << 20).unwrap().unwrap();
+    let later = source.session(Some(&at)).unwrap().unwrap();
     for relation in ["events.System.ExtrinsicSuccess", "calls.Timestamp.set"] {
         let sql = format!("SELECT max(block) AS latest FROM {relation} WHERE block >= 8870604");
         for (session, block) in [(&earlier, 8_870_604), (&later, 8_870_605)] {
@@ -44,7 +44,7 @@ async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
             assert_eq!(rows, [serde_json::json!({"latest": block}).to_string()], "{sql}");
         }
         let sql = format!("SELECT block FROM {relation} WHERE block = 8870605");
-        let error = earlier.prepare(&sql, Vec::new(), false).await.unwrap_err();
+        let error = earlier.prepare(&sql, Vec::new()).await.unwrap_err();
         assert!(
             crate::error::wording(&error)
                 .to_string()
@@ -53,7 +53,7 @@ async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
         );
         assert!(!answer(&later, &sql).await.0.is_empty(), "{sql}");
         let sql = format!("SELECT block FROM {relation} VERSION AS OF 9999999");
-        let error = later.prepare(&sql, Vec::new(), false).await.unwrap_err();
+        let error = later.prepare(&sql, Vec::new()).await.unwrap_err();
         assert_eq!(
             crate::error::wording(&error).to_string(),
             format!("{relation} VERSION AS OF 9999999: this session reads up to block 8870605.")
@@ -63,7 +63,7 @@ async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
 
 async fn versions_bound_history_even_with_a_later_filter(built: &slice::Built) {
     let source = Head::new(Arc::clone(&built.store));
-    let session = source.session(None, 64 << 20).unwrap().unwrap();
+    let session = source.session(None).unwrap().unwrap();
     for relation in [
         "events",
         "events.System.ExtrinsicSuccess",
@@ -99,12 +99,11 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
             .finalized(Some(&sp_runtime::generic::BlockId::Number(number)))
             .unwrap()
             .unwrap();
-        let session =
-            Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
+        let session = Session::try_new(&Head::new(Arc::clone(&built.store)), head).unwrap();
         let (rows, _) = answer(&session, latest).await;
         assert_eq!(rows, [serde_json::json!({"block":number}).to_string()]);
         let (tables, _) = answer(&session, discovery).await;
-        let prepared = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan);
+        let prepared = session.prepare(sql, Vec::new()).await.map(|(plan, _)| plan);
         if number == first {
             assert!(tables.is_empty(), "{tables:?}");
             let error = prepared.unwrap_err();
@@ -136,7 +135,7 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
 
 /// The answer in output order and the physical plan that measured its reads.
 async fn observed(session: &Session, sql: &str) -> (Vec<String>, Arc<dyn ExecutionPlan>) {
-    let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
+    let plan = session.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), session.state().task_ctx())
         .await
@@ -162,9 +161,9 @@ async fn answer(session: &Session, sql: &str) -> (Vec<String>, usize) {
 async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let source = Head::new(Arc::clone(&built.store));
-    let planning = Session::try_new(&source, head.clone(), 64 << 20).unwrap();
+    let planning = Session::try_new(&source, head.clone()).unwrap();
     let sessions = ["true", "false"].map(|pushdown| {
-        let mut session = Session::try_new(&source, head.clone(), 64 << 20).unwrap();
+        let mut session = Session::try_new(&source, head.clone()).unwrap();
         let options = session.state_mut().config_mut().options_mut();
         options.set("datafusion.optimizer.enable_dynamic_filter_pushdown", pushdown).unwrap();
         session
@@ -278,7 +277,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
 
 /// Every node's name and output partition count in `sql`'s physical plan.
 pub(crate) async fn partitions(session: &Session, sql: &str) -> Vec<(String, usize)> {
-    let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
+    let plan = session.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
     nodes(&plan)
 }
@@ -301,7 +300,7 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
-    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), head).unwrap();
     let body = format!("FROM extrinsics WHERE block BETWEEN {first} AND {last}");
     let wide =
         format!("SELECT block, extrinsic, address, extensions {body} ORDER BY block, extrinsic");
@@ -349,7 +348,7 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let invalid = format!(
         "SELECT extrinsic FROM extrinsics WHERE block BETWEEN {first} AND {missing} LIMIT 1"
     );
-    let error = session.prepare(&invalid, Vec::new(), false).await.map(|_| ()).unwrap_err();
+    let error = session.prepare(&invalid, Vec::new()).await.map(|_| ()).unwrap_err();
     assert_eq!(
         crate::error::wording(&error).to_string(),
         format!("extrinsics: no history is kept at block {missing}")
@@ -395,8 +394,7 @@ async fn a_dropped_body_stream_completes_its_scans(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
-    let mut session =
-        Session::try_new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
+    let mut session = Session::try_new(&Head::new(Arc::clone(&built.store)), head).unwrap();
     let observed = Arc::new(crate::table::tests::Observations::default());
     session.state_mut().config_mut().set_extension(Arc::clone(&observed));
     let sql = format!(
@@ -451,7 +449,7 @@ async fn assert_extrinsic_source_order(session: &Session) {
         "SELECT block FROM extrinsics WHERE block BETWEEN {} AND {} ORDER BY block DESC",
         blocks[0].header.number, blocks[1].header.number
     );
-    let (logical, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
+    let (logical, _) = session.prepare(&sql, Vec::new()).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
     let mut scans = 0;
     let _ = physical
@@ -473,7 +471,7 @@ async fn assert_extrinsic_source_order(session: &Session) {
 
 async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
-    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail).unwrap();
     let control = "SELECT count(*) AS n FROM extrinsics WHERE block = 8870600 AND extrinsic = 0";
     let expected = ["{\"n\":1}"];
     assert_eq!(answer(&session, control).await.0, expected);
@@ -486,7 +484,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
         "SELECT count(*) AS n FROM extrinsics e JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.extrinsic = 0",
         "SELECT count(*) AS n FROM public.extrinsics WHERE public.extrinsics.block = 8870600 AND extrinsic = 0",
     ] {
-        if let Err(error) = session.prepare(sql, Vec::new(), false).await {
+        if let Err(error) = session.prepare(sql, Vec::new()).await {
             failures.push(format!("{sql}: {error}"));
             continue;
         }
@@ -500,7 +498,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
 
 async fn correlated_fields_reach_the_engine(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
-    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail).unwrap();
     let (expected, _) = answer(
         &session,
         "SELECT count(e.value) AS n FROM calls.Timestamp.set e WHERE e.block = 8870600",
@@ -511,7 +509,7 @@ async fn correlated_fields_reach_the_engine(built: &slice::Built) {
         "SELECT count((SELECT e.address)) FROM extrinsics e WHERE e.block = 8870600",
         "SELECT count((SELECT e.value)) FROM calls.Timestamp.set e WHERE e.block = 8870600",
     ] {
-        let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+        let (plan, _) = session.prepare(sql, Vec::new()).await.unwrap();
         let error = session.state().create_physical_plan(&plan).await.unwrap_err();
         assert!(
             error.to_string().contains("does not support logical expression ScalarSubquery"),
@@ -522,7 +520,7 @@ async fn correlated_fields_reach_the_engine(built: &slice::Built) {
 
 async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
-    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&built.store)), tail).unwrap();
     assert_eq!(
         answer(&session, "SELECT count(*) AS n FROM extrinsics WHERE block = 8870703").await.0,
         ["{\"n\":12}"]
@@ -543,7 +541,7 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
             "no runtime of the chain declares changes.NotARealPallet.DoesNotExist".to_owned(),
         ),
     ] {
-        let error = session.prepare(sql, Vec::new(), false).await.unwrap_err();
+        let error = session.prepare(sql, Vec::new()).await.unwrap_err();
         assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql}");
     }
     for (sql, expected) in [

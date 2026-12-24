@@ -31,7 +31,7 @@ async fn generated_surface_has_no_stubs() {
         json!({}),
         0,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let head_metadata = store.runtime(&code).unwrap().metadata().unwrap();
     let RuntimeMetadata::V16(metadata) = &head_metadata.original().1 else {
         panic!("unexpected metadata version")
@@ -71,7 +71,7 @@ async fn generated_surface_has_no_stubs() {
     );
     assert!(entries > 100);
     let error = session
-        .prepare("SELECT * FROM \"Core\".\"version\"()", Vec::new(), false)
+        .prepare("SELECT * FROM \"Core\".\"version\"()", Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -107,7 +107,7 @@ async fn generated_storage_names_preserve_metadata() {
         })
         .collect();
     let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for sql in [
         r#"SELECT value FROM changes.Visible."value.dot" WHERE block = 4095 AND block = 4095"#,
         "SELECT value FROM \"pallet.dot\".\"value.dot\"",
@@ -126,8 +126,7 @@ async fn generated_storage_names_preserve_metadata() {
         "SELECT * FROM \"Physical\".\"value.dot\"",
         "SELECT * FROM other.\"pallet.dot\".\"value.dot\" VERSION AS OF 4095",
     ] {
-        let error =
-            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
+        let error = session.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap_err();
         let message = shukuzo_core::error::report(&error);
         assert!(
             message.contains("no runtime of the chain declares")
@@ -156,12 +155,9 @@ async fn refuse_reserved_schemas_without_partial_registration() {
             json!({}),
             0,
         );
-        let error = Session::try_new(
-            &Head::new(Arc::clone(&store)),
-            authority.head().unwrap().clone(),
-            64 << 20,
-        )
-        .expect_err("colliding declarations refuse session construction");
+        let error =
+            Session::try_new(&Head::new(Arc::clone(&store)), authority.head().unwrap().clone())
+                .expect_err("colliding declarations refuse session construction");
         let datafusion::common::DataFusionError::Plan(message) = error.find_root() else {
             panic!("{case}: {error}")
         };
@@ -198,7 +194,7 @@ async fn storage_history_omits_an_unwritten_block_between_writes() {
         if close {
             store.close_all().unwrap();
         }
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let changes = |from, to| {
             format!("(SELECT * FROM changes.Visible.Value WHERE block BETWEEN {from} AND {to})")
         };
@@ -245,12 +241,12 @@ async fn keep_the_captured_metadata() {
     ];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
-    let before = tests::session(&store, 64 << 20).await;
+    let before = tests::session(&store).await;
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    let upgrade = tests::session(&store, 64 << 20).await;
+    let upgrade = tests::session(&store).await;
     // Block 2 is the first executed by the code written at block 1.
     runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
-    let after = tests::session(&store, 64 << 20).await;
+    let after = tests::session(&store).await;
     for (session, present, absent) in
         [(&before, "Before", "After"), (&upgrade, "Before", "After"), (&after, "After", "Before")]
     {
@@ -259,10 +255,10 @@ async fn keep_the_captured_metadata() {
         assert!(tables.schema(absent).is_none());
     }
     let sql = r#"SELECT value FROM "Before"."Value""#;
-    let rows = after.prepare(sql, Vec::new(), false).await.err();
-    let call = after.prepare("SELECT Before.Value(block => 0)", Vec::new(), false).await.err();
+    let rows = after.prepare(sql, Vec::new()).await.err();
+    let call = after.prepare("SELECT Before.Value(block => 0)", Vec::new()).await.err();
     let missing = after
-        .prepare("SELECT Never.Value()", Vec::new(), false)
+        .prepare("SELECT Never.Value()", Vec::new())
         .await
         .expect_err("no runtime declared Never.Value");
     assert_eq!(
@@ -319,7 +315,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
         if pruned {
             assert!(store.prune().unwrap().is_some());
         }
-        let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+        let mut session = head.session(None).unwrap().unwrap();
         let rows = tests::rows(&mut session, listing).await;
         let schemas = rows.column(0).as_string::<i32>();
         assert_eq!(schemas.iter().collect::<Vec<_>>(), [Some("Kept")]);
@@ -330,7 +326,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
         assert_eq!(names.contains_key("Removed"), !pruned);
         if !pruned {
             let at = BlockId::Number(199);
-            let earlier = head.session(Some(&at), 64 << 20).unwrap().unwrap();
+            let earlier = head.session(Some(&at)).unwrap().unwrap();
             for (session, block) in [(session, 200), (earlier, 199)] {
                 let error = session
                     .schema("SELECT value FROM Removed.Value", Vec::new())
@@ -386,7 +382,7 @@ async fn typed_points_keep_unwritten_rows_after_upgrade() {
         Default::default(),
         &tests::Setup { format: None, snapshots: &[], close: true },
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for relation in ["Visible.Value", "Visible.Value VERSION AS OF 4095"] {
         let sql = format!("SELECT key_0, value FROM {relation} ORDER BY key_0");
         let batch = tests::rows(&mut session, &sql).await;
@@ -435,7 +431,7 @@ async fn typed_points_report_the_selected_version() {
         Default::default(),
         &tests::Setup { format: None, snapshots: &[], close: true },
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for (relation, expected) in [
         ("Visible.Value", [(0, 4092, 37), (1, 4094, 11), (2, 4095, 2)]),
         ("Visible.Value VERSION AS OF 4095", [(0, 4092, 37), (1, 4094, 11), (2, 4095, 2)]),
@@ -496,7 +492,7 @@ async fn changes_preserve_compatible_metadata() {
         ]),
     ];
     let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for (relation, expected) in [
         ("(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)", vec![11, 12]),
         ("\"Visible\".\"Value\" VERSION AS OF 4093", vec![10]),
@@ -506,7 +502,6 @@ async fn changes_preserve_compatible_metadata() {
             .prepare(
                 &format!("SELECT value FROM {relation} ORDER BY value.nested.amount"),
                 Vec::new(),
-                false,
             )
             .await
             .map(|(plan, _)| plan)
@@ -578,7 +573,7 @@ async fn a_member_projection_ignores_a_changed_sibling() {
             ]),
         ];
         let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let changes = "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)";
         for sql in [
             format!("SELECT value.{member} FROM {changes} ORDER BY block"),
@@ -623,7 +618,7 @@ async fn a_scalar_does_not_declare_a_record_member() {
         ]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT value.amount FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
     let error = tests::first_error(&session, sql).await;
     let report = shukuzo_core::error::report(&error);
@@ -664,7 +659,7 @@ async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
     for (position, header) in headers.iter().enumerate().skip(1) {
         runtimes::append(&store, &mut authority, header, &states[position - 1], &states[position]);
     }
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096";
     let error = tests::first_error(&session, sql).await;
     let report = shukuzo_core::error::report(&error);
@@ -705,7 +700,7 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
         BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (key, (0_u8, true).encode())]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT value.tag FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
@@ -715,7 +710,7 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
     assert_eq!(tags.iter().collect::<Vec<_>>(), [Some("Reading"), Some("Reading")]);
     let sql = "SELECT value.tag FROM Visible.Value";
     let point = tests::rows(&mut session, sql).await;
-    let discovered = tests::session(&store, 64 << 20).await.schema(sql, Vec::new()).await.unwrap();
+    let discovered = tests::session(&store).await.schema(sql, Vec::new()).await.unwrap();
     assert_eq!(discovered, point.schema());
 }
 
@@ -749,7 +744,7 @@ async fn value_projection_does_not_use_the_changed_key_arity() {
         BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (second, 9_u16.encode())]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let row = tests::rows(
         &mut session,
         "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 AND value IS NOT NULL ORDER BY block",
@@ -803,7 +798,7 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
         ]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let keys = tests::rows(
         &mut session,
         "SELECT key_0 FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 ORDER BY value",
@@ -815,9 +810,7 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
         let (plan, _) = session
             .prepare(
                 "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 AND key_0 = $1 ORDER BY block",
-                vec![argument.into()],
-                false,
-            )
+                vec![argument.into()])
             .await
             .unwrap();
         let values: Vec<_> = DataFrame::new(session.state().clone(), plan)
@@ -836,7 +829,7 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
 #[tokio::test]
 async fn a_key_equality_narrows_by_a_bound_operand_only() {
     let (_directory, store) = tests::point_read::stored(8);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let read = |filter: &str| {
         format!(
             r#"SELECT key_0 FROM "Measure"."Map" VERSION AS OF 4095 WHERE {filter} ORDER BY key_0"#
@@ -852,7 +845,7 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
         let sql = read(filter);
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), keys, "{sql}");
-        let mut plan = tests::session(&store, 64 << 20)
+        let mut plan = tests::session(&store)
             .await
             .stream(&format!("EXPLAIN {sql}"), Vec::new())
             .await
@@ -870,14 +863,14 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
             r#"SELECT key_0, block FROM "Measure"."Map" VERSION AS OF 4095 WHERE {filter} ORDER BY key_0"#
         )
     };
-    let mut point = tests::session(&store, 64 << 20).await;
+    let mut point = tests::session(&store).await;
     let _ = tests::rows(&mut point, &with_block("key_0 = CAST(2 AS INT) + 3")).await;
     assert_eq!(point.control().blocks_read(), 1);
-    let mut scan = tests::session(&store, 64 << 20).await;
+    let mut scan = tests::session(&store).await;
     let _ = tests::rows(&mut scan, &with_block("key_0 = value")).await;
     assert_eq!(scan.control().blocks_read(), 2);
     let error = session
-        .prepare("SELECT * FROM keys(random())", Vec::new(), false)
+        .prepare("SELECT * FROM keys(random())", Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -942,7 +935,7 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
         .map(|state| (4093 + state as u32, if state % RUN == 1 { ROW } else { 1 }, state as u8))
         .collect();
 
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let nodes = tests::documented::partitions(&session, &changes(3 * RUN, "")).await;
     let scans: Vec<_> = nodes.iter().filter(|(name, _)| name == "History").collect();
     assert_eq!(scans, [&(String::from("History"), 1)], "{nodes:?}");
@@ -986,11 +979,11 @@ async fn head_equality_skips_nonmatching_bytes_after_a_member_is_added() {
         ]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let row = tests::rows(&mut session, "SELECT value FROM Visible.Value WHERE key_0 = 0").await;
     let value = ScalarValue::try_from_array(row.column(0), 0).unwrap();
     let sql = "SELECT key_0 FROM Visible.Value WHERE value = $1";
-    let (plan, _) = session.prepare(sql, vec![value.into()], false).await.unwrap();
+    let (plan, _) = session.prepare(sql, vec![value.into()]).await.unwrap();
     let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].column(0).as_primitive::<UInt32Type>().values(), &[0]);
@@ -1034,7 +1027,7 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
         let setup = tests::Setup { format: None, snapshots: &[], close: true };
         let (_directory, store, _, _) =
             tests::bootstrapped::<4>(first, states, Default::default(), &setup);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let changes = "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096)";
         for selection in ["value.frozen", "value.frozen, value"] {
             let sql = format!("SELECT {selection} FROM {changes} ORDER BY block");
@@ -1086,7 +1079,6 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
             .prepare(
                 "SELECT value.missing FROM changes.Visible.Value WHERE block BETWEEN 4095 AND 4096",
                 Vec::new(),
-                false,
             )
             .await
             .expect_err("a member no runtime declares is refused at planning");
@@ -1131,8 +1123,7 @@ async fn point_schema_follows_the_history_through_the_requested_head() {
             )
             .await
             .unwrap();
-            let mut session =
-                head.session(Some(&BlockId::Number(block)), 64 << 20).unwrap().unwrap();
+            let mut session = head.session(Some(&BlockId::Number(block))).unwrap().unwrap();
             let rows = tests::rows(&mut session, sql).await;
             let expected = if block == 4094 { DataType::UInt32 } else { DataType::UInt64 };
             assert_eq!(rows.column(0).data_type(), &expected);
@@ -1181,7 +1172,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     let setup = tests::Setup { format: None, snapshots: &[], close: true };
     let (_directory, store, _, _) =
         tests::bootstrapped::<5>(integer, states, Default::default(), &setup);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for (relation, datatype, count) in [
         (
             "(SELECT * FROM changes.Visible.Value VERSION AS OF 4094 WHERE block BETWEEN 4093 AND 4094)",
@@ -1224,7 +1215,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("4097") && report.contains("(spec 2)"), "{report}");
     let head = Head::new(Arc::clone(&store));
-    let mut boolean_head = head.session(Some(&BlockId::Number(4096)), 64 << 20).unwrap().unwrap();
+    let mut boolean_head = head.session(Some(&BlockId::Number(4096))).unwrap().unwrap();
     let rows = tests::rows(&mut boolean_head, "SELECT value FROM Visible.Value").await;
     assert_eq!(rows.column(0).as_boolean().iter().collect::<Vec<_>>(), [Some(false)]);
     let batch =
@@ -1254,7 +1245,7 @@ async fn storage_point_interprets_carried_bytes_under_its_current_declaration() 
         BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (key, u16::MAX.encode())]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows =
         tests::rows(&mut session, "SELECT block, value FROM Visible.Value VERSION AS OF 4095")
             .await;
@@ -1287,7 +1278,7 @@ async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
         let setup = tests::Setup { format: None, snapshots: &[], close: true };
         let (_directory, store, _, _) =
             tests::bootstrapped::<4>(before.clone(), states, Default::default(), &setup);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let sql = "SELECT block, value FROM changes.Visible.Value WHERE block = 4095";
         if delete {
             let rows = tests::rows(&mut session, sql).await;
@@ -1326,7 +1317,7 @@ async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
         BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (new_key, true.encode())]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT block, value FROM changes.Visible.Value WHERE block = 4095 ORDER BY value NULLS FIRST",
@@ -1371,7 +1362,7 @@ async fn aligned_query_exports_share_their_field() {
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
 
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let schema = session.schema(sql, Vec::new()).await.unwrap();
     let ipc = arrow_flight::SchemaResult::try_from(arrow_flight::SchemaAsIpc::new(
         &schema,
@@ -1380,7 +1371,7 @@ async fn aligned_query_exports_share_their_field() {
     .unwrap();
     assert!(!ipc.schema.is_empty());
 
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let mut rows = session.stream(sql, Vec::new()).await.unwrap();
     let caller_schema = rows.schema();
     let batch = rows.try_next().await.unwrap().unwrap();
@@ -1413,7 +1404,7 @@ async fn table_columns_do_not_read_history() {
     for first in [0, 4095] {
         let (_directory, store, _, _, _document) =
             runtimes::setup(core::slice::from_ref(&state), json!({}), json!({}), first);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let rows = tests::rows(&mut session, "SELECT table_name, column_name FROM information_schema.columns WHERE table_catalog = 'chain' AND table_schema = 'Visible' ORDER BY table_name, ordinal_position").await;
         let [tables, names] = [0, 1].map(|column| rows.column(column).as_string::<i32>());
         let columns: Vec<_> = (0..rows.num_rows())
@@ -1469,14 +1460,14 @@ async fn table_columns_do_not_read_history() {
             r#"SELECT 1 WHERE EXISTS (SELECT 1 FROM "Visible"."Value")"#,
             "SELECT (SELECT count(*) FROM Visible.Value) AS total",
         ] {
-            let _ = session.prepare(sql, Vec::new(), false).await.unwrap();
+            let _ = session.prepare(sql, Vec::new()).await.unwrap();
         }
     }
     let states = vec![state; 3];
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let tables = session.state().catalog_list().catalog("chain").unwrap();
     for schema in ["public", "Visible"] {
         let declarations = tables.schema(schema).unwrap();
@@ -1493,11 +1484,7 @@ async fn table_columns_do_not_read_history() {
                 _ => (String::from("*"), ""),
             };
             let plan = session
-                .prepare(
-                    &format!("SELECT {columns} FROM {relation}{filter} LIMIT 0"),
-                    Vec::new(),
-                    false,
-                )
+                .prepare(&format!("SELECT {columns} FROM {relation}{filter} LIMIT 0"), Vec::new())
                 .await
                 .map(|(plan, _)| plan)
                 .unwrap();
@@ -1539,7 +1526,7 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
         } else {
             tests::closed(states.into(), Default::default(), None, &[])
         };
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         for block in [4093, 4094, 4095] {
             let sql = format!("SELECT value FROM Visible.Value VERSION AS OF {block}");
             let row = tests::rows(&mut session, &sql).await;
@@ -1586,7 +1573,7 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
     });
     let (_directory, store, _, _document) =
         tests::closed(states.into(), Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let row =
         tests::rows(&mut session, "SELECT value FROM \"Visible\".\"Value\" VERSION AS OF 4093")
             .await;
@@ -1599,7 +1586,7 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
         ),
         ("SELECT * FROM changes.Visible.Value WHERE block = 4096".to_owned(), "4096"),
     ] {
-        let error = session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan);
+        let error = session.prepare(&sql, Vec::new()).await.map(|(plan, _)| plan);
         let error = match error {
             Ok(plan) => DataFrame::new(session.state().clone(), plan)
                 .collect()
@@ -1632,7 +1619,7 @@ async fn empty_declared_entry_is_absent() {
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let (_directory, store, _, _document) =
         tests::closed(vec![state; 3], Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let head = store.authority_set().head().unwrap().clone();
     let captured = store
         .history(
@@ -1680,26 +1667,22 @@ async fn schema_bindings_use_parameters() {
         })
         .collect();
     let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let parameters = vec![ScalarValue::UInt32(Some(2)).into()];
     let sql = r#"WITH selected AS (SELECT value FROM Visible.Value VERSION AS OF 4095), again AS (SELECT value FROM selected) SELECT a.value FROM again a JOIN "Visible"."Value" VERSION AS OF 4093 b ON a.value = b.value + $1"#;
-    let first =
-        session.prepare(sql, parameters.clone(), false).await.map(|(plan, _)| plan).unwrap();
+    let first = session.prepare(sql, parameters.clone()).await.map(|(plan, _)| plan).unwrap();
     let second = session
         .prepare(
             r#"SELECT value FROM "Visible"."Value" VERSION AS OF 4094 WHERE value = $1"#,
             vec![ScalarValue::UInt32(Some(11)).into()],
-            false,
         )
         .await
         .map(|(plan, _)| plan)
         .unwrap();
-    let repeated = session.prepare(sql, parameters, false).await.map(|(plan, _)| plan).unwrap();
+    let repeated = session.prepare(sql, parameters).await.map(|(plan, _)| plan).unwrap();
     let historical = session.prepare(
         "SELECT value FROM changes.Visible.Value WHERE block BETWEEN $1 AND 4093 + 2 AND block = $2 + 2",
-        vec![ScalarValue::UInt32(Some(4094)).into(), ScalarValue::UInt32(Some(4093)).into()],
-        false,
-    ).await.map(|(plan, _)| plan).unwrap();
+        vec![ScalarValue::UInt32(Some(4094)).into(), ScalarValue::UInt32(Some(4093)).into()]).await.map(|(plan, _)| plan).unwrap();
     for (plan, expected) in [(first, 12), (second, 11), (repeated, 12), (historical, 12)] {
         let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
         let values: Vec<_> = rows
@@ -1720,7 +1703,6 @@ async fn schema_bindings_use_parameters() {
             .prepare(
                 sql,
                 vec![ScalarValue::UInt32(Some(4094)).into(), ScalarValue::UInt32(Some(end)).into()],
-                false,
             )
             .await
             .map(|(plan, _)| plan)
@@ -1735,7 +1717,6 @@ async fn schema_bindings_use_parameters() {
             .prepare(
                 "SELECT $1 AS x UNION ALL SELECT 1 AS x",
                 vec![ScalarValue::Int64(value).into()],
-                false,
             )
             .await
             .unwrap();
@@ -1746,29 +1727,24 @@ async fn schema_bindings_use_parameters() {
             .prepare(
                 &format!("{wrapper} SELECT $1 AS x, [$1 / 1e9] AS y"),
                 vec![ScalarValue::Int64(Some(1)).into()],
-                false,
             )
             .await
             .unwrap();
         let (literal, _) = session
-            .prepare(&format!("{wrapper} SELECT 1 AS x, [1 / 1e9] AS y"), Vec::new(), false)
+            .prepare(&format!("{wrapper} SELECT 1 AS x, [1 / 1e9] AS y"), Vec::new())
             .await
             .unwrap();
         assert_eq!(bound, literal, "{wrapper}");
     }
     for (literal, function) in [("[]", "make_array()"), ("ARRAY[1, 2]", "make_array(1, 2)")] {
         let explain = async |expr: &str| {
-            session
-                .prepare(&format!("EXPLAIN SELECT {expr} AS x"), Vec::new(), false)
-                .await
-                .unwrap()
-                .0
+            session.prepare(&format!("EXPLAIN SELECT {expr} AS x"), Vec::new()).await.unwrap().0
         };
         assert_eq!(explain(literal).await, explain(function).await, "{literal}");
     }
     for id in ["?", "$", "$expected"] {
         let error = session
-            .prepare(&format!("SELECT {id}"), vec![ScalarValue::Int64(Some(1)).into()], false)
+            .prepare(&format!("SELECT {id}"), vec![ScalarValue::Int64(Some(1)).into()])
             .await
             .map(|(plan, _)| plan)
             .unwrap_err();
@@ -1779,7 +1755,7 @@ async fn schema_bindings_use_parameters() {
         ("DESCRIBE SELECT $2 AS x", vec![ScalarValue::Int64(Some(1)).into()]),
         ("DESCRIBE SELECT $1 AS x", Vec::new()),
     ] {
-        let error = session.prepare(sql, values, false).await.map(|(plan, _)| plan).unwrap_err();
+        let error = session.prepare(sql, values).await.map(|(plan, _)| plan).unwrap_err();
         assert!(
             shukuzo_core::error::report(&error).contains("No value found for placeholder"),
             "{sql}: {error}"
@@ -1797,7 +1773,7 @@ async fn schema_bindings_use_parameters() {
             11,
         ),
     ] {
-        let plan = session.prepare(sql, parameters, false).await.map(|(plan, _)| plan).unwrap();
+        let plan = session.prepare(sql, parameters).await.map(|(plan, _)| plan).unwrap();
         let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
         assert_eq!(rows[0].column(0).as_primitive::<UInt32Type>().values(), &[expected]);
     }
@@ -1805,7 +1781,6 @@ async fn schema_bindings_use_parameters() {
         .prepare(
             "SELECT $1 AS value",
             vec![ScalarValue::Utf8(Some("native parameter".into())).into()],
-            false,
         )
         .await
         .map(|(plan, _)| plan)
@@ -1818,7 +1793,7 @@ async fn schema_bindings_use_parameters() {
 #[tokio::test]
 async fn refusals_say_what_was_written_and_what_to_write() {
     let (_directory, store) = tests::point_read::stored(2);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let head = session.client().open().head.number;
     for (sql, expected) in [
         (
@@ -1865,8 +1840,7 @@ async fn refusals_say_what_was_written_and_what_to_write() {
             String::from("generate_series function requires 1 to 3 arguments"),
         ),
     ] {
-        let error =
-            session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
+        let error = session.prepare(&sql, Vec::new()).await.map(|(plan, _)| plan).unwrap_err();
         assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql:.80}");
     }
 }
@@ -1874,7 +1848,7 @@ async fn refusals_say_what_was_written_and_what_to_write() {
 #[tokio::test]
 async fn unsupported_versions_fail_before_table_resolution() {
     let (_directory, store) = tests::point_read::stored(2);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for version in [
         "FOR SYSTEM_TIME AS OF 4093",
         "AT (TIMESTAMP => '2026-01-01')",
@@ -1883,8 +1857,7 @@ async fn unsupported_versions_fail_before_table_resolution() {
         "CHANGES (INFORMATION => DEFAULT) AT (TIMESTAMP => '2026-01-01')",
     ] {
         let sql = format!("SELECT * FROM Measure.Map {version}");
-        let error =
-            session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
+        let error = session.prepare(&sql, Vec::new()).await.map(|(plan, _)| plan).unwrap_err();
         let expected = if version.starts_with("TIMESTAMP AS OF") {
             format!("{version}: not a timestamp, date, or time with its offset.")
         } else {
@@ -1957,7 +1930,7 @@ async fn saved_examples_execute() {
         [const { Vec::new() }; 4],
         &tests::Setup { format: None, snapshots: &[], close: true },
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT key_0, block, value FROM changes.Types.Nodes WHERE block BETWEEN 4094 AND 4096 ORDER BY block, key_0",
@@ -2010,9 +1983,9 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
     for (number, typed) in [(4092, false), (4093, true)] {
         let head = store.finalized(Some(&BlockId::Number(number))).unwrap().unwrap();
         assert_eq!(store.first_history_point().unwrap(), 4093);
-        let mut session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+        let mut session = Session::try_new(&Head::new(Arc::clone(&store)), head).unwrap();
         let storage = session
-            .prepare("SELECT block, value FROM Visible.Value", Vec::new(), false)
+            .prepare("SELECT block, value FROM Visible.Value", Vec::new())
             .await
             .map(|(plan, _)| plan);
         assert_eq!(storage.is_ok(), typed, "{storage:?}");
@@ -2051,7 +2024,7 @@ async fn open_table_changes_read_the_first_history_point() {
         Default::default(),
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT block, value FROM changes.Visible.Value WHERE block BETWEEN 4093 AND 4095 ORDER BY block",
@@ -2130,7 +2103,7 @@ async fn head_tables_follow_state_import() {
     store.commit_operation(operation).unwrap();
     store.close_all().unwrap();
     let read = async |store: &Arc<shukuzo_store::Store>| {
-        let mut session = tests::session(store, 64 << 20).await;
+        let mut session = tests::session(store).await;
         let rows = tests::rows(&mut session, r#"SELECT value FROM "Visible"."Value""#).await;
         (0..rows.num_rows())
             .map(|row| rows.column(0).as_primitive::<UInt32Type>().value(row))
@@ -2166,7 +2139,7 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
         ]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let error = tests::first_error(
         &session,
         "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
@@ -2204,7 +2177,7 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
         BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (prefix, 9_u32.encode())]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let point = tests::rows(&mut session, "SELECT value FROM Visible.Value").await;
     assert!(!point.schema().field(0).metadata().contains_key("scale_type"));
     let range = tests::rows(
@@ -2216,7 +2189,7 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
     assert!(!range.schema().field(0).metadata().contains_key("scale_type"));
     for blocks in ["BETWEEN 4094 AND 4095", "= 4095"] {
         let sql = format!("SELECT value FROM changes.Visible.Value WHERE block {blocks}");
-        let schema = tests::session(&store, 64 << 20).await.schema(&sql, Vec::new()).await.unwrap();
+        let schema = tests::session(&store).await.schema(&sql, Vec::new()).await.unwrap();
         assert!(schema.field(0).metadata().is_empty(), "{sql}: {schema}");
     }
 }
@@ -2247,10 +2220,10 @@ async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
         [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT value FROM changes.Visible.Value WHERE block = 4096";
     let error = session
-        .prepare(sql, Vec::new(), false)
+        .prepare(sql, Vec::new())
         .await
         .expect_err("the owner before the move cannot be determined");
     let message = shukuzo_core::error::report(&error);
@@ -2287,7 +2260,7 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
         ("SELECT count(*) FROM extrinsics WHERE block BETWEEN 1 AND 150", "extrinsics"),
         ("SELECT count(*) FROM changes.Kept.Value WHERE block BETWEEN 1 AND 150", "changes"),
     ] {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let result = session.stream(sql, Vec::new()).await;
         let error = result.unwrap().try_next().await.unwrap_err();
         assert_eq!(
@@ -2323,12 +2296,11 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
         BTreeMap::from([(well_known_keys::CODE.to_vec(), after)]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let (plan, _) = session
         .prepare(
             "SELECT value FROM changes.Visible.Map WHERE block BETWEEN 4094 AND 4095",
             Vec::new(),
-            false,
         )
         .await
         .unwrap();
@@ -2363,7 +2335,7 @@ async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
         BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT block, value IS NULL AS removed, value.tag, value.\"Some\" \
@@ -2419,11 +2391,9 @@ async fn missing_point_entry_refuses_with_all_declaring_runs() {
             "no runtime of the chain declares Absent.Value",
         ),
     ] {
-        let session = tests::session(&store, 64 << 20).await;
-        let prepared = session
-            .prepare(sql, Vec::new(), false)
-            .await
-            .expect_err("missing entry refuses prepare");
+        let session = tests::session(&store).await;
+        let prepared =
+            session.prepare(sql, Vec::new()).await.expect_err("missing entry refuses prepare");
         assert_eq!(crate::error::wording(&prepared).to_string(), expected, "{sql}");
         let schema =
             session.schema(sql, Vec::new()).await.expect_err("missing entry refuses schema");
@@ -2444,9 +2414,9 @@ async fn unread_runtime_refuses_even_without_storage_writes() {
     );
     let point = "SELECT count(*) FROM Visible.Value VERSION AS OF 4095";
     let changes = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096";
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for refused in [
-        session.prepare(point, Vec::new(), false).await.err().unwrap(),
+        session.prepare(point, Vec::new()).await.err().unwrap(),
         tests::first_error(&session, changes).await,
         tests::first_error(&session, "SELECT value FROM changes.Visible.Value WHERE block = 4095")
             .await,
@@ -2457,11 +2427,11 @@ async fn unread_runtime_refuses_even_without_storage_writes() {
     drop((session, store));
     tests::missing_state(directory.path(), 4094);
     let store = tests::reopen(directory.path(), &document);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for refused in [
-        session.prepare(point, Vec::new(), false).await.err().unwrap(),
+        session.prepare(point, Vec::new()).await.err().unwrap(),
         session
-            .prepare("SELECT * FROM Unknown.Item VERSION AS OF 4095", Vec::new(), false)
+            .prepare("SELECT * FROM Unknown.Item VERSION AS OF 4095", Vec::new())
             .await
             .err()
             .unwrap(),
@@ -2498,14 +2468,14 @@ async fn retained_prefix_uses_the_last_block_of_its_owner() {
         drop(store);
         tests::missing_state(directory.path(), 4094);
         let store = tests::reopen(directory.path(), &document);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let sql = "SELECT block, value FROM changes.Visible.Value WHERE block = 4097";
         if restored {
             let rows = tests::rows(&mut session, sql).await;
             assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4097]);
             assert!(rows.column(1).is_null(0));
         } else {
-            let error = session.prepare(sql, Vec::new(), false).await.unwrap_err();
+            let error = session.prepare(sql, Vec::new()).await.unwrap_err();
             assert_eq!(
                 crate::error::wording(&error).to_string(),
                 "cannot read changes.Visible.Value: runtime metadata at block 4095 is unavailable, so the last owner of a retained storage prefix cannot be established"

@@ -72,7 +72,7 @@ async fn preserve_captured_values() {
     ];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
-    let initial = tests::session(&store, 64 << 20).await;
+    let initial = tests::session(&store).await;
     let genesis = table(&initial, 0..=0).unwrap();
     assert_eq!(tests::close(&store), Some(0..=0));
     for point in 1..3 {
@@ -84,7 +84,7 @@ async fn preserve_captured_values() {
             &states[point],
         );
     }
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let blocks = table(&session, 0..=2).unwrap();
     let schema = blocks.schema();
     let context = tests::context(&session);
@@ -202,7 +202,7 @@ async fn block_columns_are_lazy() {
     // reason: block 2 is the first executed by the invalid code written at block 1.
     runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
     runtimes::append(&store, &mut authority, &headers[3], &states[2], &states[3]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for sql in [
         "SELECT count(*) FROM blocks",
         "SELECT block, parent_hash, hash FROM blocks",
@@ -319,12 +319,9 @@ async fn preserve_closed_bodies() {
         &[],
     );
 
-    let session = Session::try_new(
-        &Head::new(Arc::clone(&store)),
-        proven.blocks().last().unwrap().clone(),
-        64 << 20,
-    )
-    .unwrap();
+    let session =
+        Session::try_new(&Head::new(Arc::clone(&store)), proven.blocks().last().unwrap().clone())
+            .unwrap();
     let captured = store.blocks(store.authority_set().head().unwrap(), 4095..=4095, None).unwrap();
     let active = core::cell::Cell::new((true, true));
     assert!(matches!(
@@ -371,7 +368,7 @@ async fn preserve_closed_bodies() {
             }
         }
     }
-    let mut limited = tests::session(&store, 64 << 20).await;
+    let mut limited = tests::session(&store).await;
     *limited.state_mut().config_mut() = limited.state().config().clone().with_batch_size(1);
     let (plan, mut stream) = tests::executed(
         &limited,
@@ -405,11 +402,7 @@ async fn preserve_closed_bodies() {
     .await;
     assert_eq!(extrinsics.num_rows(), 257);
     let (plan, _) = session
-        .prepare(
-            "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
-            Vec::new(),
-            false,
-        )
+        .prepare("SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095", Vec::new())
         .await
         .unwrap();
     let _ = context
@@ -505,7 +498,7 @@ async fn block_timestamps_follow_slots_across_closing() {
             &states[point],
         );
     }
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let context = tests::context(&session);
     register(&context, &session, "captured", 0..=4);
     runtimes::append(&store, &mut authority, &headers[5], &states[4], &states[5]);
@@ -535,7 +528,7 @@ async fn block_timestamps_follow_slots_across_closing() {
     }
     drop((context, session, store));
     let reopened = tests::reopen(directory.path(), &document);
-    let mut session = tests::session(&reopened, 64 << 20).await;
+    let mut session = tests::session(&reopened).await;
     let rows = tests::rows(&mut session, "SELECT timestamp FROM blocks ORDER BY block DESC").await;
     assert_eq!(
         rows.column(0).as_ref(),
@@ -577,7 +570,7 @@ async fn block_timestamps_follow_slots_across_closing() {
             "{sql}"
         );
     }
-    let mut bounded = tests::session(&reopened, 64 << 20).await;
+    let mut bounded = tests::session(&reopened).await;
     let _ = tests::rows(
         &mut bounded,
         "SELECT block, parent_hash FROM blocks WHERE block = 1 + 1 OR block = 2 + 1 ORDER BY block",
@@ -592,7 +585,7 @@ async fn block_timestamps_follow_slots_across_closing() {
         ])
     });
     let (_directory, store, _, _) = tests::closed(states.into(), Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
     let (_, mut stream) = tests::executed(
         &session,
@@ -657,7 +650,7 @@ async fn number_filter_reads_only_its_source() {
         std::fs::write(&path, &bytes).unwrap();
         drop(store);
         let store = tests::reopen_with_blocks_per_file(directory.path(), &document, 1024);
-        let session = tests::session(&store, 64 << 20).await;
+        let session = tests::session(&store).await;
         let context = tests::context(&session);
         register(&context, &session, "blocks", first..=1025);
         let sql = "SELECT hash FROM blocks WHERE block = 1022";
@@ -772,7 +765,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         for file in [0..=31, 32..=63] {
             assert!(shukuzo_store::testing::close_gap_blocks(&store, file).unwrap());
         }
-        let session = tests::session(&store, 64 << 20).await;
+        let session = tests::session(&store).await;
         let context = tests::context(&session);
         register(&context, &session, "blocks", 0..=79);
         register(&context, &session, "filed", 0..=63);
@@ -867,7 +860,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
                 &states[point],
             );
         }
-        let later = tests::session(&store, 64 << 20).await;
+        let later = tests::session(&store).await;
         let later_context = tests::context(&later);
         register(&later_context, &later, "blocks", 0..=83);
         let sql = "SELECT max(block) FROM blocks WHERE timestamp <= '1970-01-01T00:01:21.500Z'";
@@ -890,7 +883,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     }
     {
         let (_directory, store, _, _, _) = runtimes::setup(&states(1), json!({}), json!({}), 2);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let alias = tests::rows(
             &mut session,
             "SELECT b.n FROM blocks AS b(n,t,h,p,s,e,header) ORDER BY b.n",
@@ -904,7 +897,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 4093);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let context = tests::context(&session);
     register(&context, &session, "blocks", 4093..=4099);
     assert_eq!(
@@ -914,7 +907,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         [4096, 4097, 4098, 4099]
     );
     assert_eq!(store.read_view().clock().unwrap().blocks(), 4093..=4099);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let (_, stream) = tests::executed(&session, "SELECT * FROM blocks").await;
     let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
     let text = crate::error::wording(&error).to_string();
@@ -966,7 +959,7 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
         runtimes::setup(&states, json!({}), json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     for batch_size in [1, 2] {
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let config = session.state().config().clone().with_batch_size(batch_size);
         *session.state_mut().config_mut() = config;
         let context = tests::context(&session);
@@ -1064,7 +1057,7 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
         let stored = |block: usize| BlakeTwo256::hash(&states[block][well_known_keys::CODE]);
         let mut single = BTreeMap::new();
         for batch_size in [1, 2, 4, 8192] {
-            let mut session = tests::session(&store, 64 << 20).await;
+            let mut session = tests::session(&store).await;
             let config = session.state().config().clone().with_batch_size(batch_size);
             *session.state_mut().config_mut() = config;
             let prepared = tests::prepared(&store, store.authority_set().head().unwrap());
@@ -1117,7 +1110,7 @@ async fn temporal_timestamp_comes_from_the_executing_declaration() {
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows =
         tests::rows(&mut session, "SELECT block, timestamp FROM blocks ORDER BY block").await;
     assert_eq!(rows.column(1).null_count(), 1);
@@ -1155,14 +1148,14 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
         ("SELECT value FROM Timestamp.Now TIMESTAMP AS OF TIMESTAMP '1970-01-01 00:00:00.020'", 20),
         ("SELECT value FROM Timestamp.Now TIMESTAMP AS OF '1970-01-01T00:00:00.040Z'", 30),
     ] {
-        let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+        let mut session = head.session(None).unwrap().unwrap();
         let rows = tests::rows(&mut session, query).await;
         assert_eq!(
             rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(),
             &[value]
         );
     }
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     timestamp_parameters(&session).await;
     for (time, expected) in [
         ("'1970-01-01T00:00:00.019Z'", "1970-01-01T00:00:00.020Z (block 1)"),
@@ -1174,7 +1167,7 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
         ("now()", "TIMESTAMP AS OF now(): not a timestamp, date, or time with its offset."),
     ] {
         let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
-        let error = session.prepare(&query, Vec::new(), false).await.err().unwrap();
+        let error = session.prepare(&query, Vec::new()).await.err().unwrap();
         assert!(shukuzo_core::error::report(&error).contains(expected), "{query}: {error}");
     }
     drop(session);
@@ -1187,17 +1180,17 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
             &states[point],
         );
     }
-    let mut newest = head.session(None, 64 << 20).unwrap().unwrap();
+    let mut newest = head.session(None).unwrap().unwrap();
     let rows = tests::rows(&mut newest, sql).await;
     assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
     drop((newest, head, store));
     let reopened = tests::reopen(directory.path(), &document);
     let reopened_head = Head::new(reopened);
     let at = sp_runtime::generic::BlockId::Number(2);
-    let mut pinned = reopened_head.session(Some(&at), 64 << 20).unwrap().unwrap();
+    let mut pinned = reopened_head.session(Some(&at)).unwrap().unwrap();
     let fixed_rows = tests::rows(&mut pinned, sql).await;
     assert_eq!(fixed_rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
-    let mut current = reopened_head.session(None, 64 << 20).unwrap().unwrap();
+    let mut current = reopened_head.session(None).unwrap().unwrap();
     let versioned =
         tests::rows(&mut current, "SELECT value FROM Timestamp.Now VERSION AS OF 3").await;
     assert_eq!(versioned.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[29]);
@@ -1221,7 +1214,7 @@ async fn a_date_is_its_first_instant_in_utc() {
         ("'1970-01-02'", DAY),
         ("'1970-01-02T00:00:00Z'", DAY),
     ] {
-        let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+        let mut session = head.session(None).unwrap().unwrap();
         let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
         let rows = tests::rows(&mut session, &query).await;
         assert_eq!(
@@ -1238,7 +1231,7 @@ async fn timestamp_parameters(session: &Session) {
         datafusion::common::ScalarValue::Utf8(Some(String::from("1970-01-01T00:00:00.020Z"))),
         datafusion::common::ScalarValue::TimestampMillisecond(Some(20), Some(Arc::from("UTC"))),
     ] {
-        let (logical, _) = session.prepare(at_parameter, vec![value.into()], false).await.unwrap();
+        let (logical, _) = session.prepare(at_parameter, vec![value.into()]).await.unwrap();
         let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), logical)
             .collect()
             .await
@@ -1253,7 +1246,7 @@ async fn timestamp_parameters(session: &Session) {
 #[tokio::test]
 async fn temporal_block_coverage_follows_the_authored_number() {
     let (_directory, store, _, _) = tests::store(1, None);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for name in ["blocks", "public.blocks"] {
         let sql = format!("SELECT count(*) FROM {name} LIMIT 0");
         assert_eq!(tests::rows(&mut session, &sql).await.num_rows(), 0);
@@ -1280,7 +1273,7 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
         ])
     });
     let (_directory, store, _, _) = tests::closed(Vec::from(states), Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for (first, literal) in [
         (4093, "'1970-01-01T01:08:13Z'"),
         (4093, "TIMESTAMP '1970-01-01 01:08:13'"),
@@ -1337,14 +1330,13 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
         ),
     ] {
         let sql = format!("SELECT * FROM {source} {condition}{clause}");
-        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+        let error = session.prepare(&sql, Vec::new()).await.err().unwrap();
         assert_eq!(crate::error::wording(&error).to_string(), format!("{written}: {reason}"));
     }
     let bad_date = session
         .prepare(
             "SELECT block FROM blocks WHERE timestamp >= TIMESTAMP '2024-02-30 00:00:00'",
             Vec::new(),
-            false,
         )
         .await
         .err()
@@ -1364,7 +1356,7 @@ async fn temporal_timestamp_coverage_is_checked_when_read() {
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&[state.clone(), state.clone()], json!({}), json!({}), 0);
     runtimes::append(&store, &mut authority, &headers[1], &state, &state);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(&mut session, "SELECT block FROM blocks WHERE block = 1").await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1]);
     let sql = "SELECT timestamp FROM blocks WHERE block = 1 LIMIT 0";
@@ -1380,7 +1372,7 @@ async fn suffix_stream_refuses_at_gap() {
     let body = OpaqueExtrinsic::from_bytes(&vec![4_u8, 0, 1].encode()).unwrap();
     let (_directory, store, _, _) =
         tests::closed(vec![state; 3], [Vec::new(), vec![body.clone()], vec![body]], None, &[]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let (_, mut stream) =
         tests::executed(&session, "SELECT block FROM extrinsics ORDER BY block DESC").await;
     let mut blocks = Vec::new();
@@ -1408,7 +1400,7 @@ async fn timestamp_order() {
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, json!({}), json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for (order, expected) in [
         ("WHERE block > 0 ORDER BY timestamp DESC", [3, 2]),
         ("ORDER BY timestamp NULLS FIRST", [0, 1]),
@@ -1432,7 +1424,7 @@ async fn filtered_blocks_capture_once_per_file() {
         Arc::new(crate::probe::tests::HistoryCaptures(core::sync::atomic::AtomicUsize::new(0)));
     let config = head.template_mut().config().take().unwrap();
     *head.template_mut().config() = Some(config.with_extension(Arc::clone(&captures)));
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let target = hex::encode(headers[1].parent_hash);
     let sql = format!(
         "SELECT block FROM blocks WHERE parent_hash = X'{target}' ORDER BY block DESC LIMIT 1"

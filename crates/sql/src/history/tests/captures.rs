@@ -11,7 +11,7 @@ use crate::status;
 async fn session_stream_shares_capture_with_result_status() {
     let sql = "SELECT b.block, h.first_block FROM blocks b JOIN runtimes h ON b.block BETWEEN h.first_block AND h.last_block WHERE b.block BETWEEN 1 AND 3 ORDER BY b.block";
     let (_directory, store) = tests::genesis_store_at(2, 3);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let stream = session.stream(sql, Vec::new()).await.unwrap();
     let schema = stream.schema();
     let result: serde_json::Value =
@@ -28,8 +28,8 @@ async fn session_stream_shares_capture_with_result_status() {
         assert_eq!(batch.column(1).as_primitive::<UInt32Type>().values(), &[0, 0, 0]);
     };
     check(stream).await;
-    let session = tests::session(&store, 64 << 20).await;
-    let prepare = async || session.prepare(sql, Vec::new(), false).await.unwrap();
+    let session = tests::session(&store).await;
+    let prepare = async || session.prepare(sql, Vec::new()).await.unwrap();
     let (plan, statement) = prepare().await;
     let first = status::read(&statement, &plan).unwrap();
     assert_eq!(first.len(), 2);

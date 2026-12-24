@@ -20,10 +20,9 @@ fn values(batches: &[RecordBatch]) -> Vec<u32> {
 #[tokio::test]
 async fn reader_preserves_logical_lease() {
     let rows = 4096;
-    let limit = 64 << 20;
     let (_directory, store, _, _document) = tests::store(rows, None);
     let owner = Arc::downgrade(&store);
-    let session = tests::session(&store, limit).await;
+    let session = tests::session(&store).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let head = store.authority_set().head().unwrap().clone();
     let captured = store

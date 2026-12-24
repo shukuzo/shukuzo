@@ -20,7 +20,7 @@ use crate::history::{self, tests};
 #[tokio::test]
 async fn history_orderings_reject_overlap_and_support_reverse() {
     let (_directory, store, _, _) = tests::store(8, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
 
     let input = |blocks| history::Input {
@@ -98,7 +98,7 @@ async fn merged(session: &crate::session::Session, sql: &str) -> arrow::array::R
 #[tokio::test]
 async fn block_join_fits_without_holding_the_build_side() {
     let (_scratch, store) = tests::genesis_store_at(0, 511);
-    let mut session = tests::session(&store, 4096).await;
+    let mut session = tests::session(&store).await;
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(16);
     let projected = "SELECT max(a.n) FROM (SELECT block, block + 1 AS n FROM blocks) a \
                      JOIN blocks b ON a.block = b.block";
@@ -113,7 +113,7 @@ async fn block_join_fits_without_holding_the_build_side() {
 #[tokio::test]
 async fn selective_joins_prune_the_other_history_scan() {
     let (_scratch, store) = tests::genesis_store_at(3, 3);
-    let session = tests::session(&store, 2 << 20).await;
+    let session = tests::session(&store).await;
     for (source, filter, count) in [
         ("blocks", "a.block = 2", 3),
         ("blocks", "a.timestamp >= '1970-01-01T00:00:02Z'", 6),
@@ -139,7 +139,7 @@ async fn selective_joins_prune_the_other_history_scan() {
 #[tokio::test]
 async fn ordered_joins_keep_every_pair_in_each_block() {
     let (_scratch, store) = tests::genesis_store(3);
-    let session = tests::session(&store, 2 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT a.block FROM blocks a JOIN extrinsics b ON a.block = b.block";
     assert_eq!(merged(&session, sql).await.num_rows(), 0);
     let expected: Vec<(u32, u32)> =

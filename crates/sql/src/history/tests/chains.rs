@@ -49,7 +49,7 @@ async fn preserve_accepted_input() {
             value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
         });
         shukuzo_store::testing::bootstrap(&store, rows, &head);
-        let mut session = Session::try_new(&Head::new(store), head, 64 << 20).unwrap();
+        let mut session = Session::try_new(&Head::new(store), head).unwrap();
         let row = tests::rows(&mut session, "SELECT * FROM chains").await;
         assert_eq!(row.num_rows(), 1);
         assert_eq!(

@@ -20,7 +20,7 @@ use crate::call::{Callable, Target, declared};
 use crate::history::tests::{bodies, runtimes};
 
 async fn method(session: &crate::session::Session, sql: &str) -> Arc<ScalarUDF> {
-    let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let (plan, _) = session.prepare(sql, Vec::new()).await.unwrap();
     let LogicalPlan::Projection(projection) = plan else { panic!("expected a projection") };
     let [Expr::ScalarFunction(call)] = projection.expr.as_slice() else {
         panic!("expected one method call")
@@ -59,7 +59,7 @@ async fn null_arguments_follow_the_method_declaration() {
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = crate::session::tests::Head::new(store).session(None, 64 << 20).unwrap().unwrap();
+    let session = crate::session::tests::Head::new(store).session(None).unwrap().unwrap();
     let function = method(&session, "SELECT Api.page(NULL, 50, NULL)").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
     let Target::Method(methods) = binding.target().unwrap() else { panic!("expected method") };
@@ -187,7 +187,7 @@ async fn absent_method_names_the_requested_block_and_every_declaration() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let owner = crate::session::tests::Head::new(store);
-    let session = owner.session(None, 64 << 20).unwrap().unwrap();
+    let session = owner.session(None).unwrap().unwrap();
     let function = method(&session, "SELECT Api.foo()").await;
     let binding = function.inner().downcast_ref::<Callable>().unwrap();
     let Target::Method(methods) = binding.target().unwrap() else { panic!("expected a method") };
@@ -232,12 +232,12 @@ async fn typed_planning_reads_only_the_method() {
     let (_directory, store) = listing();
     let reads = crate::probe::tests::Watch::outers(&store);
     let head = crate::session::tests::Head::new(store);
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let control = Arc::clone(session.control());
     let _schema = session.schema("SELECT Api.one(1)", Vec::new()).await.unwrap();
     assert_eq!(reads.passes(), 0);
     assert_eq!((control.blocks_read(), control.bytes_fetched()), (0, 0));
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let stream = session.stream("SELECT Ledger.Events(block => 0)", Vec::new()).await.unwrap();
     assert_eq!(reads.passes(), 0);
     let rows = stream.try_collect::<Vec<_>>().await.unwrap();
@@ -252,7 +252,7 @@ async fn routines_resolve_matching_names() {
     for (table, column, expected) in
         [("routines", "routine_name", 1), ("parameters", "specific_name", 2)]
     {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let reads = crate::probe::tests::Watch::functions(session.control());
         let sql = format!(
             "SELECT {column} FROM information_schema.{table} WHERE {column} LIKE 'Api.on%'"
@@ -265,7 +265,7 @@ async fn routines_resolve_matching_names() {
         );
         assert_eq!(reads.passes(), 1);
     }
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let stream = session
         .stream("SELECT routine_name FROM information_schema.routines", Vec::new())
         .await

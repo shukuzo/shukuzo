@@ -26,7 +26,7 @@ async fn recursive_work_tables_preserve_native_answers() {
     let expected =
         datafusion::prelude::SessionContext::new().sql(sql).await.unwrap().collect().await.unwrap();
     let actual = head
-        .session(None, 64 << 20)
+        .session(None)
         .unwrap()
         .unwrap()
         .stream(sql, Vec::new())
@@ -56,8 +56,8 @@ async fn explain_analyze_preserves_operator_metrics() {
     let sql = "EXPLAIN ANALYZE SELECT 1";
     let expected =
         datafusion::prelude::SessionContext::new().sql(sql).await.unwrap().collect().await.unwrap();
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
-    let (plan, _statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let session = head.session(None).unwrap().unwrap();
+    let (plan, _statement) = session.prepare(sql, Vec::new()).await.unwrap();
     let actual = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
         .collect()
         .await
@@ -75,7 +75,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let first = proven.blocks()[0].header().number;
     let head = Head::new(store);
 
-    let numbers_only = head.session(None, 64 << 20).unwrap().unwrap();
+    let numbers_only = head.session(None).unwrap().unwrap();
     let numbers_control = Arc::clone(numbers_only.control());
     let _ = numbers_only
         .stream(&format!("SELECT block FROM blocks WHERE block >= {first}"), Vec::new())
@@ -87,7 +87,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     assert_eq!(numbers_control.blocks_read(), 0);
     assert_eq!(numbers_control.bytes_fetched(), 0);
 
-    let with_headers = head.session(None, 64 << 20).unwrap().unwrap();
+    let with_headers = head.session(None).unwrap().unwrap();
     let headers_control = Arc::clone(with_headers.control());
     let _ = with_headers
         .stream(&format!("SELECT block, hash FROM blocks WHERE block >= {first}"), Vec::new())
@@ -98,7 +98,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
         .unwrap();
     assert_eq!(headers_control.blocks_read(), u64::try_from(proven.blocks().len()).unwrap());
 
-    let fresh = head.session(None, 64 << 20).unwrap().unwrap();
+    let fresh = head.session(None).unwrap().unwrap();
     let fresh_control = Arc::clone(fresh.control());
     let _ = fresh
         .stream(&format!("SELECT block FROM blocks WHERE block >= {first} LIMIT 1"), Vec::new())
@@ -117,9 +117,8 @@ async fn explain_plans_the_child_without_reading_it() {
     let head = Head::new(store);
     let sql =
         "EXPLAIN SELECT a.hash FROM blocks a JOIN blocks b ON a.hash = b.hash ORDER BY a.hash";
-    let schema =
-        head.session(None, 64 << 20).unwrap().unwrap().schema(sql, Vec::new()).await.unwrap();
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let schema = head.session(None).unwrap().unwrap().schema(sql, Vec::new()).await.unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let control = Arc::clone(session.control());
     let rows = session.stream(sql, Vec::new()).await.unwrap();
     assert_eq!(schema.fields(), rows.schema().fields());
@@ -208,7 +207,7 @@ async fn run_cold(
 ) -> (usize, Arc<StatementControl>) {
     let store = tests::reopen_uncached(directory, document);
     let head = Head::new(store);
-    let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+    let mut session = head.session(None).unwrap().unwrap();
     *session.state_mut().config_mut() =
         session.state().config().clone().with_batch_size(batch_size);
     let control = Arc::clone(session.control());

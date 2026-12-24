@@ -59,7 +59,7 @@ async fn versions_bind_to_their_authored_sources() {
     let (_directory, store, _, _, _document) =
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4094);
     assert_eq!(tests::close(&store), Some(4094..=4094));
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let row = tests::rows(
         &mut session,
         r#"SELECT l.value, r.value AS right_value, s.value AS suffix_value, t.value AS repeated FROM "Measure"."Left" VERSION AS OF 4094 l CROSS JOIN chain."Measure"."Right" VERSION AS OF 4094 r CROSS JOIN "Measure"."Left_at" VERSION AS OF 4094 s CROSS JOIN "Measure"."Left" VERSION AS OF 4094 t"#,
@@ -85,8 +85,7 @@ async fn versions_bind_to_their_authored_sources() {
         (r#"SELECT * FROM other."Measure"."Left" VERSION AS OF 4094"#, "unsupported table version"),
         (r#"SELECT * FROM "Measure"."Left_at"(4094)"#, "must use a bare name"),
     ] {
-        let error =
-            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
+        let error = session.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap_err();
         assert!(shukuzo_core::error::report(&error).contains(diagnostic), "{sql}: {error}");
     }
 }
@@ -144,12 +143,11 @@ async fn prepared_tables_end_with_statement() {
     let path = directory.path().join(predecessor.name());
     drop(store);
     let store = tests::reopen(directory.path(), &document);
-    let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), head).unwrap();
     let (plan, statement) = session
         .prepare(
             "SELECT block, value FROM changes.Measure.Left WHERE block >= 4094 ORDER BY block",
             Vec::new(),
-            false,
         )
         .await
         .unwrap();
@@ -214,7 +212,7 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
     let observation = Arc::new(crate::table::tests::Observations::default());
 
     for (block, expected) in [(4094_u32, Some("text")), (4095, None)] {
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let config = session.state().config().clone().with_extension(Arc::clone(&observation));
         *session.state_mut().config_mut() = config;
         let before = observation.starts.load(Ordering::SeqCst);
@@ -233,7 +231,7 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
         assert_eq!(observation.starts.load(Ordering::SeqCst), before + 1);
     }
 
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows =
         tests::rows(&mut session, "SELECT block, value FROM Measure.Left VERSION AS OF 4095").await;
     assert_eq!(rows.num_rows(), 0);
@@ -247,7 +245,7 @@ async fn temporal_changes_require_history_when_read() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
     let states = tests::raw_states(&tests::ledger_map(), &prefix, 3, 2);
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT count(*) FROM changes.Ledger.Map WHERE block BETWEEN 4091 AND 4095 LIMIT 0";
     let error = tests::first_error(&session, sql.strip_suffix(" LIMIT 0").unwrap()).await;
     let report = shukuzo_core::error::report(&error);
@@ -258,7 +256,7 @@ async fn temporal_changes_require_history_when_read() {
 #[tokio::test]
 async fn runtimes_start_after_the_bootstrap_state() {
     let (_directory, store, _, _) = tests::store(3, None);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(&mut session, "SELECT first_block, last_block FROM runtimes").await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4093]);
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[4095]);
@@ -269,7 +267,7 @@ async fn changes_stop_at_the_first_gap_in_scan_order() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
     let states = tests::raw_states(&tests::ledger_map(), &prefix, 3, 2);
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for (start, end, direction, expected, gap) in
         [(4091, 4095, "DESC", [4095, 4094], 4092), (4093, 4097, "ASC", [4094, 4095], 4096)]
     {

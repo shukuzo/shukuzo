@@ -213,7 +213,7 @@ async fn hash_column_from_parent_hash_matches_headers() {
     let (_directory, store, proven, _) = crate::history::tests::store(5, None);
     let first = proven.blocks()[0].header().number;
     let head = crate::session::tests::Head::new(Arc::clone(&store));
-    let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+    let mut session = head.session(None).unwrap().unwrap();
     let sql = format!(
         "SELECT block, hash, parent_hash FROM blocks WHERE block >= {first} ORDER BY block"
     );
@@ -253,7 +253,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
     let (_directory, store, proven, _) = crate::history::tests::store(5, None);
     let head = crate::session::tests::Head::new(Arc::clone(&store));
     let target = &proven.blocks()[2];
-    let hit_session = head.session(None, 64 << 20).unwrap().unwrap();
+    let hit_session = head.session(None).unwrap().unwrap();
     let hit_control = Arc::clone(hit_session.control());
     let hit_batches = hit_session
         .stream(
@@ -276,7 +276,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
     assert_eq!(hit_control.blocks_read(), 1);
 
     let other = &proven.blocks()[0];
-    let mut clipped_session = head.session(None, 64 << 20).unwrap().unwrap();
+    let mut clipped_session = head.session(None).unwrap().unwrap();
     let clipped_control = Arc::clone(clipped_session.control());
     let hash = |block: &shukuzo_store::finality::Finalized| hex::encode(block.hash().as_bytes());
     for conflict in
@@ -292,7 +292,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
     assert_eq!(clipped_control.blocks_read(), 0);
     assert_eq!(clipped_control.bytes_fetched(), 0);
 
-    let miss_session = head.session(None, 64 << 20).unwrap().unwrap();
+    let miss_session = head.session(None).unwrap().unwrap();
     let miss_control = Arc::clone(miss_session.control());
     let miss_batches = miss_session
         .stream(

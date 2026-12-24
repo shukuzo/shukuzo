@@ -77,7 +77,7 @@ fn point_at(id: u32, block: u32) -> String {
 #[tokio::test]
 async fn changes_seek_orders_the_selected_key() {
     let (_directory, store) = stored(2);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT block FROM changes.Measure.Map WHERE block >= 4093 AND key_0 = 1 ORDER BY block DESC LIMIT 2";
     let (plan, stream) = tests::executed(&session, sql).await;
     let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
@@ -90,7 +90,7 @@ async fn changes_seek_orders_the_selected_key() {
 #[tokio::test]
 async fn a_window_checks_the_write_range_before_looking_up_a_key() {
     let (_directory, store) = stored(2);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for sql in [
         "SELECT * FROM Measure.Map",
         "SELECT * FROM Measure.Map WHERE key_0 = 0",
@@ -98,7 +98,7 @@ async fn a_window_checks_the_write_range_before_looking_up_a_key() {
         "SELECT timestamp FROM Measure.Map WHERE key_0 = 2",
         "SELECT timestamp FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = 1",
     ] {
-        let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
+        let error = session.prepare(sql, Vec::new()).await.err().unwrap();
         let text = crate::error::wording(&error).to_string();
         assert!(
             text.contains("runtime from block 4093")
@@ -145,7 +145,7 @@ async fn a_point_schema_never_captures_history() {
     let config = head.template_mut().config().take().unwrap();
     *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
     for sql in ["SELECT value FROM Measure.Map", "SELECT * FROM Measure.Map VERSION AS OF 4095"] {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let _ = session.schema(sql, Vec::new()).await.unwrap();
         assert!(hook.0.lock().is_some());
     }
@@ -176,7 +176,7 @@ async fn a_nested_timestamp_is_a_value_field() {
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let batch = tests::rows(&mut session, "SELECT m.value.timestamp FROM Measure.Map AS m").await;
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[17]);
 }
@@ -228,7 +228,7 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
         2
     );
 
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let sql = r#"SELECT block, value FROM "Measure"."Map" VERSION AS OF 4094"#;
     let row = tests::rows(&mut session, sql).await;
     assert_eq!(row.num_rows(), 1, "{sql}");
@@ -239,7 +239,7 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
 #[tokio::test]
 async fn full_map_decodes_only_each_keys_latest_version() {
     let (_directory, store) = stored(256);
-    let mut session = tests::session(&store, 16 << 20).await;
+    let mut session = tests::session(&store).await;
     for block in [4093, 4094, 4095, 4096] {
         let sql = format!(
             r#"SELECT key_0, value FROM "Measure"."Map" VERSION AS OF {block} ORDER BY key_0"#
@@ -316,7 +316,7 @@ async fn reads_only_located_pages() {
             .into_owned(),
     );
     let bound = file_bytes(directory.path(), &store, entry.clone());
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let id = 80_007;
     // reason: the flat row serves the head block 4095, reading no file page.
     let row = tests::rows(&mut session, &point(id)).await;
@@ -376,7 +376,7 @@ async fn version_key_reads_within_its_file() {
         .file;
     let bound = std::fs::metadata(directory.path().join(changes.name())).unwrap().len();
     assert!(bound > 64 << 10);
-    let mut session = tests::session(&store, 1 << 20).await;
+    let mut session = tests::session(&store).await;
     let metadata = tests::rows(&mut session, &point(1).replace("SELECT value", "SELECT key_0"))
         .await
         .schema()
@@ -411,7 +411,7 @@ async fn version_key_reads_within_its_file() {
                 },
             )
             .unwrap();
-            session = tests::session(&store, 1 << 20).await;
+            session = tests::session(&store).await;
             let explained = tests::measured(&session, &sql).await;
             let scans = tests::metric(&explained, "bytes_fetched");
             assert!(!present || !scans.is_empty(), "{sql}: no file scan metric");
@@ -525,7 +525,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
             &mut charge,
         )
         .unwrap();
-        let session = tests::session(&store, 1 << 20).await;
+        let session = tests::session(&store).await;
         for (index, encoded) in present.iter().chain(core::iter::once(&absent)).enumerate() {
             let suffix = [&hashing::blake2_128(encoded)[..], encoded.as_slice()].concat();
             let keys = shukuzo_core::storage::KeyBatch::try_new(
@@ -545,7 +545,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
                     vec![argument.clone().into()],
                 )
             };
-            let plan = session.prepare(sql, parameters, false).await.unwrap().0;
+            let plan = session.prepare(sql, parameters).await.unwrap().0;
             let frame = DataFrame::new(session.state().clone(), plan);
             let (physical, stream) = tests::execution(frame).await;
             let batches = datafusion::physical_plan::common::collect(stream).await.unwrap();
@@ -603,7 +603,7 @@ async fn changes_key_lookup_decodes_only_located_pages() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let table = "(SELECT * FROM changes.Measure.Map WHERE block BETWEEN 0 AND 2)";
     let full_sql = format!("SELECT count(*) FROM {table}");
     let full = tests::metric(&tests::measured(&session, &full_sql).await, "payloads_read");
@@ -697,7 +697,7 @@ async fn an_account_key_narrows_under_every_spelling() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let owner = AccountId32::new(account(42));
     let address = owner.to_ss58check_with_version(42_u16.into());
     let foreign = owner.to_ss58check_with_version(105_u16.into());
@@ -734,7 +734,7 @@ async fn an_account_key_narrows_under_every_spelling() {
         assert_eq!(from_bytes, text, "{source}: ss58(bytes)");
         assert_eq!(round_trip, text, "{source}: ss58(from_ss58)");
         let sql = format!("SELECT value FROM {source} WHERE key_0 = '{foreign}'");
-        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+        let error = session.prepare(&sql, Vec::new()).await.err().unwrap();
         assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     }
 }
@@ -780,7 +780,7 @@ async fn wide_storage_keys_and_values_use_numeric_byte_order() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
 
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows =
         tests::rows(&mut session, "SELECT key_0, value FROM Measure.Map ORDER BY key_0").await;
     assert_eq!(rows.num_rows(), 2);
@@ -832,7 +832,7 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
 
     let first = account.to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
     let second = account.to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let selection = format!(
         "SELECT '{first}' = value.account AS a, value.account <> '{first}' AS b, value.account IS NOT DISTINCT FROM '{first}' AS c, value.account IN ('{first}', NULL) AS d FROM Measure.Map WHERE key_0 = '{first}'"
     );
@@ -855,7 +855,7 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
         ScalarValue::Boolean(Some(true))
     );
 
-    let statement = tests::session(&store, 64 << 20).await;
+    let statement = tests::session(&store).await;
     let rows = statement
         .execute(
             "SELECT value.account = $1 FROM Measure.Map WHERE key_0 = $1",
@@ -872,7 +872,7 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
         format!("SELECT value FROM Measure.Map WHERE key_0 = '{second}'"),
         format!("SELECT from_ss58('{second}')"),
     ] {
-        let statement = tests::session(&store, 64 << 20).await;
+        let statement = tests::session(&store).await;
         let error = statement.execute(&sql, Vec::new()).await.unwrap_err();
         let failure = shukuzo_core::error::report(&error);
         assert!(failure.contains(&second), "{sql}: {failure}");
@@ -884,7 +884,7 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
             vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(second.clone())), None)],
         ),
     ] {
-        let statement = tests::session(&store, 64 << 20).await;
+        let statement = tests::session(&store).await;
         let batch = statement.execute(&sql, values).await.unwrap();
         assert_eq!(
             ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
@@ -893,7 +893,7 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
         );
     }
     let sql = "SELECT value FROM Measure.Map WHERE key_0 = 'wrong'";
-    let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
+    let error = session.prepare(sql, Vec::new()).await.err().unwrap();
     assert!(format!("{error}").contains("ss58"), "{error}");
 }
 
@@ -954,7 +954,7 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let map = r#""Measure"."Map""#;
     let written =
         tests::rows(&mut session, &format!("SELECT block, timestamp FROM {map} WHERE key_0 = 1"))
@@ -1013,7 +1013,7 @@ fn samples(values: [u16; 2]) -> (shukuzo_test_utils::directory::Scratch, Arc<Sto
 #[tokio::test]
 async fn subscripts_of_qualified_calls_read_the_result() {
     let (_directory, store) = samples([7, 29]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for call in ["Measure.Samples()", "(Measure.Samples())"] {
         let batch = tests::rows(&mut session, &format!("SELECT {call}[2]")).await;
         assert_eq!(
@@ -1027,7 +1027,7 @@ async fn subscripts_of_qualified_calls_read_the_result() {
 async fn cross_join_retains_typed_list_fields() {
     let values = [7_u16, 29];
     let (_directory, store) = samples(values);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT a.value AS first, b.value AS second
         FROM Measure.Samples a CROSS JOIN Measure.Samples b";
     let batch = session.execute(sql, Vec::new()).await.unwrap();
@@ -1070,7 +1070,7 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
 
     let first = account.to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
     let second = account.to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         &format!("SELECT key_0, value.account FROM Measure.Map WHERE key_0 = '{first}'"),
@@ -1103,7 +1103,7 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
 
     let (_no_fmt_dir, no_fmt_store, _, _) =
         tests::closed(vec![states[0].clone(); 3], Default::default(), None, &[]);
-    let mut no_fmt = tests::session(&no_fmt_store, 64 << 20).await;
+    let mut no_fmt = tests::session(&no_fmt_store).await;
     let blocks = tests::rows(&mut no_fmt, "SELECT block FROM blocks WHERE block = 4094").await;
     assert_eq!(blocks.num_rows(), 1);
     let error =
@@ -1138,10 +1138,10 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
         ([&prefix[..], &digest[..]].concat(), value.encode()),
     ]);
     let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for name in ["Measure.Digest", "chain.Measure.Digest"] {
         let sql = format!("SELECT value FROM {name} WHERE key_0 = 7");
-        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+        let error = session.prepare(&sql, Vec::new()).await.err().unwrap();
         assert_eq!(
             crate::error::wording(&error).to_string(),
             format!("{name}.key_0 requires the Blake2_128 digest")
@@ -1185,7 +1185,7 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
     let details = plan.column(1).as_string::<i32>();
     assert!(details.iter().flatten().any(|line| line.starts_with("Measure.Digest block 4095 ")));
 
-    let param_session = tests::session(&store, 64 << 20).await;
+    let param_session = tests::session(&store).await;
     let batch = param_session
         .execute(
             "SELECT value = $1 FROM Measure.Digest",
@@ -1207,7 +1207,7 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
         "SELECT value FROM Measure.Digest WHERE value = '0xzzzzzzzz'",
         "SELECT value FROM Measure.Digest WHERE key_0 = 'not-hex'",
     ] {
-        let statement = tests::session(&store, 64 << 20).await;
+        let statement = tests::session(&store).await;
         assert!(statement.execute(bad, Vec::new()).await.is_err(), "expected refusal for {bad}");
     }
 }
@@ -1249,7 +1249,7 @@ async fn value_equality_prefilters_accounts_before_decoding() {
         AccountId32::new([0x55; 32]).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
     let wrong_prefix =
         AccountId32::new([0x53; 32]).to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
 
     for sql in [
         format!("SELECT count(*) FROM Measure.Owner WHERE value = '{target}'"),
@@ -1310,7 +1310,7 @@ async fn value_equality_prefilters_accounts_before_decoding() {
         &truncated_states[0],
         &truncated_states[1],
     );
-    let mut trunc_session = tests::session(&trunc_store, 64 << 20).await;
+    let mut trunc_session = tests::session(&trunc_store).await;
     let skipped = tests::rows(
         &mut trunc_session,
         &format!("SELECT count(*) FROM Measure.Owner WHERE value = '{target}'"),
@@ -1362,7 +1362,7 @@ async fn value_equality_preserves_widened_runs_and_optional_values() {
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
 
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let forty_two = tests::rows(
         &mut session,
         "SELECT block, value FROM changes.Measure.Map WHERE block BETWEEN 4094 AND 4095 AND value = 42 ORDER BY block",
@@ -1415,7 +1415,7 @@ async fn value_equality_preserves_widened_runs_and_optional_values() {
     ]);
     let (_opt_dir, opt_store, _, _) =
         tests::closed(vec![opt_state; 3], Default::default(), None, &[]);
-    let mut opt_session = tests::session(&opt_store, 64 << 20).await;
+    let mut opt_session = tests::session(&opt_store).await;
     let rows = tests::rows(
         &mut opt_session,
         "SELECT count(*) FROM Measure.Maybe \
@@ -1493,7 +1493,7 @@ async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
 
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let reference = tests::rows(
         &mut session,
         "SELECT value FROM changes.Measure.Added \
@@ -1537,7 +1537,7 @@ async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_
     ]);
     let (_big_dir, big_store, _, _) =
         tests::closed(vec![big_state; 3], Default::default(), None, &[]);
-    let big_session = tests::session(&big_store, 64 << 20).await;
+    let big_session = tests::session(&big_store).await;
     let error = big_session
         .execute("SELECT count(*) FROM Measure.Big WHERE CAST(value AS BIGINT) = 5", Vec::new())
         .await

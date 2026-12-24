@@ -32,7 +32,7 @@ async fn partitions_and_aggregates_preserve_answers() {
         ),
     ));
     let copied = head
-        .session(None, 64 << 20)
+        .session(None)
         .unwrap()
         .unwrap()
         .stream("SELECT block FROM blocks", Vec::new())
@@ -65,7 +65,7 @@ async fn partitions_and_aggregates_preserve_answers() {
             "sum(CAST(observe_number(block) AS DECIMAL(28, 0)))",
         );
         let expected = context.sql(&oracle).await.unwrap().collect().await.unwrap();
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let before = calls.load(Ordering::SeqCst);
         let stream = session.stream(sql, Vec::new()).await.unwrap();
         let actual = collect(stream).await;
@@ -79,7 +79,7 @@ async fn partitions_and_aggregates_preserve_answers() {
         "SELECT block, abs(CAST(block AS BIGINT)-4094) AS distance, sum(block) OVER () AS total, row_number() OVER (ORDER BY block DESC) AS position FROM blocks ORDER BY block",
         "SELECT count(*) AS count, sum(block) AS total FROM blocks",
     ] {
-        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let session = head.session(None).unwrap().unwrap();
         let stream = session.stream(sql, Vec::new()).await.unwrap();
         let batches: Vec<_> = stream.try_collect().await.unwrap();
         let oracle = sql.replace("sum(block)", "sum(CAST(block AS DECIMAL(28, 0)))");

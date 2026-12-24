@@ -143,7 +143,7 @@ async fn call_scan_preserves_positions_before_selecting_the_payload() {
         None,
         &[],
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let answer = tests::rows(
         &mut session,
         "SELECT call, value._0 FROM calls.Ledger.Store WHERE block = 4094",
@@ -206,7 +206,7 @@ async fn equal_signatures_use_their_own_outer() {
         None,
         &[],
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT block, pallet FROM calls WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
@@ -241,13 +241,13 @@ async fn calls_limit_stops_inside_a_body() {
         None,
         &[],
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let sql = "SELECT call FROM calls WHERE block = 4094";
     let rows = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
     assert_eq!(rows.num_rows(), 1);
     let rows = tests::rows(&mut session, &format!("{sql} LIMIT 2")).await;
     assert_eq!(rows.num_rows(), 2);
-    let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let (plan, _) = session.prepare(sql, Vec::new()).await.unwrap();
     let frame = datafusion::dataframe::DataFrame::new(session.state().clone(), plan);
     let failure = shukuzo_core::error::report(&frame.collect().await.unwrap_err());
     assert!(failure.contains("input ends inside a value"), "{failure}");
@@ -297,7 +297,7 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
         None,
         &[],
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let client = tests::statement(&session).client;
     let mut charge = shukuzo_core::memory::Charge::default();
     let mut errors = crate::errors::Errors::new(
@@ -359,7 +359,7 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
     let expected: Vec<_> = bodies.iter().map(Encode::encode).collect();
     let (_directory, store, _, _document) =
         tests::closed(vec![state, head.clone(), head], [Vec::new(), bodies, Vec::new()], None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let found = tests::rows(
         &mut session,
         "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, extrinsic",
@@ -528,7 +528,7 @@ async fn events_and_extrinsics_preserve_values() {
     bodies.push(OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&payload)).unwrap());
     let (_directory, store, _, _document) =
         tests::imported(states, [Vec::new(), bodies, Vec::new()], Some(42), &[], false);
-    let mut opened = tests::session(&store, 64 << 20).await;
+    let mut opened = tests::session(&store).await;
     let events = tests::rows(
         &mut opened,
         "SELECT block, event, phase.\"ApplyExtrinsic\", pallet, name, encoded FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event",
@@ -585,7 +585,7 @@ async fn events_and_extrinsics_preserve_values() {
         ),
         ("SELECT 1 FROM changes.Ledger.Events WHERE block BETWEEN 4094 AND 4095", false),
     ] {
-        let plan = opened.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
+        let plan = opened.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap();
         let collect = |batch_size| {
             let state =
                 datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
@@ -631,10 +631,10 @@ async fn events_and_extrinsics_preserve_values() {
     }
     let mut plans = Vec::new();
     for (sql, _) in &queries {
-        plans.push(opened.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap());
+        plans.push(opened.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap());
     }
     assert_eq!(tests::close(&store), Some(4094..=4095));
-    let closed_session = tests::session(&store, 64 << 20).await;
+    let closed_session = tests::session(&store).await;
     for ((sql, expected), plan) in queries.into_iter().zip(plans) {
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let before = datafusion::dataframe::DataFrame::new(opened.state().clone(), plan)
@@ -642,8 +642,7 @@ async fn events_and_extrinsics_preserve_values() {
             .await
             .unwrap();
         let before = compute::concat_batches(&schema, &before).unwrap();
-        let plan =
-            closed_session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
+        let plan = closed_session.prepare(&sql, Vec::new()).await.map(|(plan, _)| plan).unwrap();
         let after = datafusion::dataframe::DataFrame::new(closed_session.state().clone(), plan)
             .collect()
             .await
@@ -660,7 +659,7 @@ async fn events_and_extrinsics_preserve_values() {
         }
         assert_eq!(before.columns(), after.columns(), "{sql}");
     }
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let context = tests::context(&session);
     let head = store.authority_set().head().unwrap().clone();
     let captured = store
@@ -752,7 +751,7 @@ async fn events_and_extrinsics_preserve_values() {
         ]
     );
     let (plan, _) = session
-        .prepare("SELECT * FROM extrinsics WHERE block BETWEEN 4094 AND 4095", Vec::new(), false)
+        .prepare("SELECT * FROM extrinsics WHERE block BETWEEN 4094 AND 4095", Vec::new())
         .await
         .unwrap();
     let view = datafusion::catalog::view::ViewTable::new(plan, None);
@@ -792,7 +791,7 @@ async fn events_and_extrinsics_preserve_values() {
         let sql = format!(
             "SELECT block, extrinsic, address.\"Id\" AS signer FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block {direction} LIMIT 200"
         );
-        let (plan, _statement) = session.prepare(&sql, Vec::new(), false).await.unwrap();
+        let (plan, _statement) = session.prepare(&sql, Vec::new()).await.unwrap();
         let frame = datafusion::dataframe::DataFrame::new(session.state().clone(), plan);
         let physical = frame.clone().create_physical_plan().await.unwrap();
         let display =
@@ -875,7 +874,7 @@ async fn events_and_extrinsics_preserve_values() {
         let sql = format!(
             "SELECT block, value FROM changes.Ledger.Events WHERE block BETWEEN 4094 AND 4095 ORDER BY block {direction} LIMIT 2"
         );
-        let (plan, _statement) = session.prepare(&sql, Vec::new(), false).await.unwrap();
+        let (plan, _statement) = session.prepare(&sql, Vec::new()).await.unwrap();
         let physical = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
             .create_physical_plan()
             .await
@@ -959,7 +958,7 @@ async fn events_and_extrinsics_preserve_values() {
     ] {
         differential(&mut session, &sql, false).await;
         let (plan, _statement) = session
-            .prepare(&sql, Vec::new(), false)
+            .prepare(&sql, Vec::new())
             .await
             .unwrap();
         let physical = session.state().create_physical_plan(&plan).await.unwrap();
@@ -978,7 +977,7 @@ async fn events_and_extrinsics_preserve_values() {
     }
     assert!(narrowings.iter().all(|(_, matches, _)| *matches), "{narrowings:#?}");
     let plan = session
-        .prepare("SELECT block, extrinsic, address.\"Id\" AS signer, encode(from_ss58(address.\"Id\"), 'hex') AS signer_hex, address.\"Id\" AS address, value._0 AS amount FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IS NOT NULL ORDER BY amount DESC, block, extrinsic, call LIMIT 10", Vec::new(), false)
+        .prepare("SELECT block, extrinsic, address.\"Id\" AS signer, encode(from_ss58(address.\"Id\"), 'hex') AS signer_hex, address.\"Id\" AS address, value._0 AS amount FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IS NOT NULL ORDER BY amount DESC, block, extrinsic, call LIMIT 10", Vec::new())
         .await.map(|(plan, _)| plan)
         .unwrap();
     let selected = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
@@ -1069,7 +1068,7 @@ async fn genesis(
     let (directory, store, _, _, _) =
         tests::runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
     assert_eq!(tests::close(&store), Some(0..=0));
-    (directory, tests::session(&store, 64 << 20).await)
+    (directory, tests::session(&store).await)
 }
 
 #[tokio::test]
@@ -1105,7 +1104,7 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
         };
         let (_directory, store, _, _document) =
             tests::closed(states, [Vec::new(), body(17), body(19)], None, &[]);
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         // reason: the upgrade is written at the head, so the head still executes the old code.
         let expected = 2;
         for from in [4094, 4095] {
@@ -1234,7 +1233,7 @@ async fn historical_events_follow_the_selected_prefix() {
         BTreeMap::from([(well_known_keys::CODE.to_vec(), new), (new_key, records(3))]),
     ];
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     for (block, expected) in [(4094, 2), (4095, 3)] {
         let sql = format!(
             "SELECT event.event.encoded AS value FROM (SELECT unnest(value) AS event FROM changes.Ledger.Events WHERE block = {block})"
@@ -1327,7 +1326,7 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
         )
         .unwrap();
         let _ = store.pin(&kind, 4096).unwrap();
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let full = tests::measured(
             &session,
             "SELECT count(*) FROM extrinsics WHERE block BETWEEN 4094 AND 4096",
@@ -1387,7 +1386,7 @@ async fn filter_preserves_block_order() {
         None,
         &[],
     );
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT block FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND extrinsic = 1 ORDER BY block DESC LIMIT 1";
     let (plan, stream) = tests::executed(&session, sql).await;
     let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
@@ -1435,7 +1434,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
     assert_eq!(tests::close(&store), Some(4096..=4127));
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     session
         .state_mut()
         .config_mut()
@@ -1456,7 +1455,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
             "SELECT block, {position}, {value} AS value FROM {relation} WHERE block BETWEEN 4096 AND 4098"
         );
         let (plan, _statement) =
-            session.prepare(&format!("{base} ORDER BY block"), Vec::new(), false).await.unwrap();
+            session.prepare(&format!("{base} ORDER BY block"), Vec::new()).await.unwrap();
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
             .collect()
@@ -1494,7 +1493,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
             for (limit, offset) in [(0, 0_usize), (1, 0), (2, 1)] {
                 let sql =
                     format!("{base} ORDER BY block {direction} LIMIT {limit} OFFSET {offset}");
-                let (plan, _statement) = session.prepare(&sql, Vec::new(), false).await.unwrap();
+                let (plan, _statement) = session.prepare(&sql, Vec::new()).await.unwrap();
                 let physical = session.state().create_physical_plan(&plan).await.unwrap();
                 let display = datafusion::physical_plan::displayable(physical.as_ref())
                     .indent(true)
@@ -1539,7 +1538,7 @@ async fn reversed_body_ordinals() {
         None,
         &[],
     );
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for filter in [String::new(), format!("AND hash = X'{hash}'")] {
         let sql = format!(
             "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 {filter} ORDER BY block DESC, extrinsic DESC LIMIT 2"
@@ -1551,7 +1550,7 @@ async fn reversed_body_ordinals() {
         ("calls", [2, 2, 2, 1, 1], [2, 1, 0, 2, 1]),
         ("calls.Ledger.Store", [2, 2, 1, 1, 0], [2, 1, 2, 1, 2]),
     ] {
-        let session = tests::session(&store, 64 << 20).await;
+        let session = tests::session(&store).await;
         let sql = format!(
             "SELECT block, extrinsic, call FROM {source} WHERE block BETWEEN 4094 AND 4095 ORDER BY block DESC, extrinsic DESC, call DESC LIMIT 5"
         );

@@ -57,7 +57,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         [Vec::new(), first, second, third],
         &tests::Setup { format: Some(42), snapshots: &[], close: true },
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let context = tests::context(&session);
     let view = store.read_view();
     let mut charge = Charge::default();

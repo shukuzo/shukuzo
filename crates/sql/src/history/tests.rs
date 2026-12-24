@@ -139,7 +139,7 @@ async fn sessions_from_one_template_keep_their_registrations() {
     let (_directory, store, _, _document) = store(1, None);
     let owner = Head::new(Arc::clone(&store));
     let head = store.authority_set().head().unwrap().clone();
-    let start = || Session::try_new(&owner, head.clone(), 64 << 20);
+    let start = || Session::try_new(&owner, head.clone());
     let (mut first, second) = (start().unwrap(), start().unwrap());
     assert!(Arc::ptr_eq(
         first.state().scalar_functions().get("ss58").unwrap(),
@@ -163,13 +163,9 @@ async fn sessions_from_one_template_keep_their_registrations() {
     finish().await;
 }
 
-pub(crate) async fn session(store: &Arc<Store>, bytes: usize) -> Session {
-    Session::try_new(
-        &Head::new(Arc::clone(store)),
-        store.authority_set().head().unwrap().clone(),
-        bytes,
-    )
-    .unwrap()
+pub(crate) async fn session(store: &Arc<Store>) -> Session {
+    Session::try_new(&Head::new(Arc::clone(store)), store.authority_set().head().unwrap().clone())
+        .unwrap()
 }
 
 fn prepared(
@@ -200,7 +196,7 @@ fn captured(statement: &crate::tables::Statement, entry: &Entry) -> Arc<history:
 
 /// Preparation and opening the stream succeed, then its first poll refuses the read.
 async fn first_error(session: &Session, sql: &str) -> DataFusionError {
-    let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let (plan, _) = session.prepare(sql, Vec::new()).await.unwrap();
     DataFrame::new(session.state().clone(), plan)
         .execute_stream()
         .await
@@ -213,7 +209,7 @@ async fn first_error(session: &Session, sql: &str) -> DataFusionError {
 /// Plans `sql` without parameters and collects its rows in the plan's schema.
 pub(crate) async fn rows(session: &mut Session, sql: &str) -> RecordBatch {
     let plan = session
-        .prepare(sql, Vec::new(), false)
+        .prepare(sql, Vec::new())
         .await
         .map(|(plan, _)| plan)
         .map_err(|error| format!("{sql}: {}", shukuzo_core::error::report(&error)))
@@ -757,7 +753,7 @@ pub(crate) async fn executed(
     session: &Session,
     sql: &str,
 ) -> (Arc<dyn ExecutionPlan>, datafusion::physical_plan::SendableRecordBatchStream) {
-    let (plan, _statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let (plan, _statement) = session.prepare(sql, Vec::new()).await.unwrap();
     let frame = DataFrame::new(session.state().clone(), plan);
     execution(frame).await
 }
@@ -782,7 +778,7 @@ pub(crate) async fn count(context: &SessionContext, sql: &str) -> i64 {
 #[tokio::test]
 async fn uncovered_range_is_refused() {
     let (_directory, store, _, _document) = store(2, None);
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     // reason: the bootstrap block 4092 keeps its state; the block before it is not kept.
     let error = table(
         &statement(&session),
@@ -814,7 +810,7 @@ async fn uncovered_range_is_refused() {
 async fn a_history_stream_keeps_its_connection_until_it_drops() {
     let (_directory, store, _, _document) = store(8192, None);
     let store_owner = Arc::downgrade(&store);
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let table = snapshot(
         &session,
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
@@ -843,7 +839,7 @@ async fn a_history_stream_keeps_its_connection_until_it_drops() {
 async fn dropped_stream_stops_producer() {
     let count = 4;
     let (_directory, store, _, _document) = store(count, None);
-    let mut session = session(&store, 2 << 20).await;
+    let mut session = session(&store).await;
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
     let context = context(&session);
     let (socket, server) = crate::boundary::tests::pair(store.read_view());
@@ -882,10 +878,10 @@ async fn dropped_stream_stops_producer() {
 async fn session_survives_dropped_query() {
     let count = 16_384;
     let (_directory, store) = genesis_store(count);
-    let mut session = session(&store, 256 << 20).await;
+    let mut session = session(&store).await;
     let head = session.client().open().head.clone();
     let plan = session
-        .prepare("SELECT * FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2", Vec::new(), false)
+        .prepare("SELECT * FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2", Vec::new())
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -931,7 +927,7 @@ async fn history_reads_hold_bounded_native_batches() {
         .collect();
     let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let table = snapshot(&session, entry.clone(), 4095, fields(&session, entry, 4093..=4095));
     let context = context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
@@ -975,7 +971,7 @@ async fn open_typed_reads_hold_bounded_batches() {
         runtimes::setup(&states, json!({}), json!({}), 0);
     assert_eq!(close(&store), Some(0..=0));
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let mut session = session(&store, 64 << 20).await;
+    let mut session = session(&store).await;
     let config = session.state().config().clone().with_batch_size(1);
     *session.state_mut().config_mut() = config;
     let mut peaks = [1, 4].map(|last| (last, 0));
@@ -996,7 +992,7 @@ async fn open_typed_reads_hold_bounded_batches() {
 async fn storage_points_apply_writes_and_tombstones() {
     let (_directory, store, _, _document) =
         closed(write_states(), [const { Vec::new() }; 3], None, &[]);
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let context = context(&session);
     // reason: a key's row names the block that last changed it, the bootstrap block 4092 included.
     for (block, expected) in [
@@ -1052,7 +1048,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
         })
         .collect();
     let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let context = context(&session);
     let entry = Entry::Main(Entry::of(&later).into_owned());
     let key = [&later[..], &1_u32.encode()].concat();
@@ -1120,7 +1116,7 @@ fn timestamp_literals_accept_string_views() {
 async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
     for format in [0, 42, 1000, 16383] {
         let (_directory, store, _, _document) = store(2, Some(format));
-        let session = session(&store, 64 << 20).await;
+        let session = session(&store).await;
         let context = context(&session);
         let accounts: arrow::array::ArrayRef =
             Arc::new(BinaryArray::from(vec![Some(&[255; 32][..]), None]));
@@ -1195,7 +1191,7 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
 #[tokio::test]
 async fn ss58_requires_a_chain_prefix_only_for_conversion() {
     let (_directory, store, _, _document) = store(2, None);
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let context = context(&session);
     let address = AccountId32::new([255; 32]).to_ss58check_with_version(0_u16.into());
     let bytes = format!("decode('{}', 'hex')", "ff".repeat(32));
@@ -1215,7 +1211,7 @@ async fn ss58_requires_a_chain_prefix_only_for_conversion() {
 #[tokio::test]
 async fn ss58_refuses_invalid_addresses_at_their_batch_row() {
     let (_directory, store, _, _document) = store(2, Some(42));
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let context = context(&session);
     let reserved = AccountId32::new([255; 32]).to_ss58check_with_version(46_u16.into());
     for (invalid, reason) in [
@@ -1256,7 +1252,7 @@ async fn history_keeps_writes_at_snapshot_point() {
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let (_directory, store, _proven, _document) =
         closed(write_states(), [const { Vec::new() }; 3], None, &[(entry.clone(), 4095)]);
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let (_, table) = table(
         &statement(&session),
         entry.clone(),
@@ -1455,7 +1451,7 @@ async fn typed_points_preserve_values() {
         None,
         &[(Entry::Main(Entry::of(&recursive_keys).into_owned()), 4094)],
     );
-    let session = session(&store, 64 << 20).await;
+    let session = session(&store).await;
     let context = context(&session);
     for (block, rows, is_none) in [(4093, 1, 0), (4094, 1, 1), (4095, 0, 0)] {
         let (_, table) =
@@ -1710,7 +1706,7 @@ async fn typed_extremes_survive_native_sql() {
         let _ = state.insert([choices.as_slice(), &(variants + 1).encode()].concat(), vec![1, 0]);
         let (_directory, store, _, _document) =
             closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
-        let session = session(&store, 64 << 20).await;
+        let session = session(&store).await;
         let context = context(&session);
         let (_, table) = typed_point(&session, Entry::Main(Entry::of(&amounts).into_owned()), 4095)
             .await
@@ -1855,7 +1851,7 @@ async fn change_counts_leave_the_values_on_the_node() {
             })
             .collect();
         let (_directory, store, _, _) = imported(states, Default::default(), None, &[], close);
-        let mut session = session(&store, 64 << 20).await;
+        let mut session = session(&store).await;
         let peak = shukuzo_test_utils::allocations::peak(0);
         let counted = rows(
             &mut session,

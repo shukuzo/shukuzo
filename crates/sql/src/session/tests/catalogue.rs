@@ -11,12 +11,12 @@ use crate::session::Session;
 #[tokio::test]
 async fn unbound_table_functions_in_bound_constants_are_refused() {
     let (_directory, store, _, _) = tests::store(1, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for sql in [
         "SELECT * FROM keys((SELECT block FROM blocks VERSION AS OF 4094 LIMIT 1))",
         "SELECT * FROM keys(current_date())",
     ] {
-        let result = session.prepare(sql, Vec::new(), false).await;
+        let result = session.prepare(sql, Vec::new()).await;
         let error = result.map(|(plan, _)| plan).unwrap_err();
         assert!(
             error.to_string().contains("subquer") || error.to_string().contains("bound constants"),
@@ -28,7 +28,7 @@ async fn unbound_table_functions_in_bound_constants_are_refused() {
 #[tokio::test]
 async fn information_schema_uses_query_config() {
     let (_directory, store, _, _) = tests::store(1, None);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     session.state_mut().config_mut().options_mut().catalog.default_schema = "per_query".into();
     let mut stream = session.stream("SELECT DISTINCT routine_schema FROM information_schema.routines WHERE routine_name='ss58'", Vec::new()).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
@@ -39,7 +39,7 @@ async fn information_schema_uses_query_config() {
 #[tokio::test]
 async fn repeated_statement_preparation_preserves_function_registries() {
     let (_directory, store, _, _) = tests::store(1, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let registries = |state: &SessionState| -> [BTreeSet<String>; 5] {
         [
             state.scalar_functions().keys().cloned().collect(),
@@ -51,11 +51,7 @@ async fn repeated_statement_preparation_preserves_function_registries() {
     };
     drop(
         session
-            .prepare(
-                "SELECT routine_name FROM information_schema.routines LIMIT 0",
-                Vec::new(),
-                false,
-            )
+            .prepare("SELECT routine_name FROM information_schema.routines LIMIT 0", Vec::new())
             .await
             .unwrap(),
     );
@@ -68,7 +64,7 @@ async fn repeated_statement_preparation_preserves_function_registries() {
     for statement in 0..2 * queries.len() {
         let sql = queries[statement % queries.len()];
         {
-            let (plan, _captures) = session.prepare(sql, Vec::new(), false).await.unwrap();
+            let (plan, _captures) = session.prepare(sql, Vec::new()).await.unwrap();
             let physical = session.state().create_physical_plan(&plan).await.unwrap();
             let mut stream =
                 datafusion::physical_plan::execute_stream(physical, session.state().task_ctx())
@@ -88,7 +84,7 @@ async fn repeated_statement_preparation_preserves_function_registries() {
 #[tokio::test]
 async fn pushed_block_ranges_match_filtering_a_materialized_table() {
     let (_directory, store) = tests::genesis_store(7);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let copied = SessionContext::new();
     let all = tests::rows(&mut session, "SELECT block, hash FROM blocks").await;
     let _ = copied.register_batch("blocks", all).unwrap();
@@ -115,12 +111,11 @@ async fn printed(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
 #[tokio::test]
 async fn the_catalogue_describes_the_functions_it_binds() {
     let (_directory, store) = tests::genesis_store(1);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let (plan, _) = session
         .prepare(
             "SELECT block FROM blocks UNION ALL SELECT block FROM chain.public.blocks",
             Vec::new(),
-            false,
         )
         .await
         .unwrap();
@@ -152,7 +147,7 @@ async fn the_catalogue_lists_its_declared_relations() {
         &scale_info::meta_type::<u32>(),
         [7_u32.to_le_bytes().to_vec()],
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let relations = printed(
         &mut session,
         "SELECT table_name FROM information_schema.tables \
@@ -181,7 +176,7 @@ async fn one_pass_builds_a_hash_join_for_a_filtered_cte() {
         &scale_info::meta_type::<u32>(),
         [7_u32.to_le_bytes().to_vec()],
     );
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "WITH f AS (SELECT r.routine_name, r.specific_name AS rs, p.parameter_name, p.specific_name AS ps FROM information_schema.routines r, information_schema.parameters p) SELECT routine_name, parameter_name FROM f WHERE rs = ps";
     let (plan, _) = tests::executed(&session, sql).await;
     let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();

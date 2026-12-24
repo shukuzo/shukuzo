@@ -55,7 +55,7 @@ fn statement(account: u8) -> String {
 
 /// The answer's `(block, index, events)` rows and the blocks the events scan decoded.
 async fn answer(session: &Session, sql: &str) -> (Vec<(u32, u32, i64)>, Option<usize>) {
-    let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
+    let plan = session.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), session.state().task_ctx())
         .await
@@ -216,7 +216,7 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
     // The answer is the same each way: the parent applies every filter the scan was given. An
     // account signing nothing leaves the join no build rows, and it never reads its probe side.
     for (pushdown, distinct) in [(true, 150), (true, 0), (false, 150)] {
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let options = session.state_mut().config_mut().options_mut();
         options
             .set("datafusion.optimizer.enable_dynamic_filter_pushdown", &pushdown.to_string())
@@ -241,7 +241,7 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
 #[tokio::test]
 async fn calls_read_each_entered_run_once() {
     let (directory, store, document) = store(Fixture::Upgrades);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let reads = crate::probe::tests::Watch::bodies(&store);
     let ascending = format!(
         "SELECT block FROM calls WHERE block BETWEEN {FIRST} AND {} ORDER BY block",
@@ -250,7 +250,7 @@ async fn calls_read_each_entered_run_once() {
     let sql = format!("{ascending} DESC LIMIT 5");
     for sql in [&ascending, &sql] {
         let every = sql.replace("SELECT block", "SELECT *");
-        let _ = session.prepare(&every, Vec::new(), false).await.unwrap();
+        let _ = session.prepare(&every, Vec::new()).await.unwrap();
     }
     assert_eq!(reads.passes(), 0);
     let rows = tests::rows(&mut session, &ascending).await;
@@ -272,7 +272,7 @@ async fn calls_read_each_entered_run_once() {
         write.commit().unwrap();
     }
     let store = tests::reopen(directory.path(), &document);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let lookup = sql.replace("FROM calls", &format!("FROM events(X'{}')", "03".repeat(32)));
     let explain = tests::rows(&mut session, &format!("EXPLAIN {lookup}")).await;
     assert!(explain.num_rows() > 0);

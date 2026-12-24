@@ -57,7 +57,7 @@ async fn limited_closed_history_preserves_native_admission() {
         (&changed, r#"key_0, value FROM "Measure"."Map""#, 1),
         (&open, "* FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2", 128),
     ] {
-        let mut reader = tests::session(source_store, 64 << 20).await;
+        let mut reader = tests::session(source_store).await;
         let sql = format!("SELECT {source}");
         let full = tests::rows(&mut reader, &sql).await;
         let observations = Arc::new(table::tests::Observations::default());
@@ -76,7 +76,7 @@ async fn limited_closed_history_preserves_native_admission() {
         let reads = tests::metric(&plan, "rows_read").iter().sum::<usize>();
         assert!((1..=max).contains(&reads), "{sql}: {reads}");
     }
-    let session = tests::session(&store, 2 << 20).await;
+    let session = tests::session(&store).await;
     let (plan, mut stream) = tests::executed(
         &session,
         "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095 LIMIT 1",
@@ -92,7 +92,7 @@ async fn limited_closed_history_preserves_native_admission() {
 async fn closed_history_refuses_a_row_beyond_the_node_budget() {
     let bytes = vec![37_u8; 17 << 20];
     let (_directory, store) = closed_history(&scale_info::meta_type::<Vec<u8>>(), [bytes.encode()]);
-    let session = tests::session(&store, 128 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095";
     let error = tests::first_error(&session, sql).await;
     let status = tonic::Status::from(crate::error::wording(&error));
@@ -111,7 +111,7 @@ async fn a_dropped_scan_reads_no_further_rows() {
         (&changed, "SELECT * FROM changes.Measure.Map WHERE block BETWEEN 4094 AND 4095", 1),
         (&changed, r#"SELECT key_0, value FROM "Measure"."Map" VERSION AS OF 4094"#, 1),
     ] {
-        let mut session = tests::session(source, 64 << 20).await;
+        let mut session = tests::session(source).await;
         let observations = Arc::new(table::tests::Observations::default());
         *session.state_mut().config_mut() = session
             .state()
@@ -173,7 +173,7 @@ async fn changes_count_genesis_lists_and_deletes_once() {
         if closed {
             while tests::close(&store).is_some() {}
         }
-        let mut session = tests::session(&store, 16 << 20).await;
+        let mut session = tests::session(&store).await;
         let cases: [(u32, u32, &str, i64, i64); 5] = [
             (0, 2, "", 4, 3),
             (0, 0, "", 2, 2),
@@ -213,7 +213,7 @@ async fn changes_count_genesis_lists_and_deletes_once() {
 #[tokio::test]
 async fn unprojected_value_has_no_program() {
     let (_directory, store) = closed_history(&scale_info::meta_type::<u32>(), [vec![1]]);
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let sql = "SELECT key_0 FROM changes.Measure.Writes WHERE block = 4094";
     let row = tests::rows(&mut session, sql).await;
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().values(), &[0]);

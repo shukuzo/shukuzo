@@ -42,7 +42,7 @@ fn ledger(spec_version: u32) -> Vec<u8> {
 
 /// The rows of `sql` in a session bounded at `head`.
 async fn execute(store: &Arc<Store>, head: &Finalized, sql: &str) -> SendableRecordBatchStream {
-    let session = Session::try_new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(store)), head.clone()).unwrap();
     session.stream(sql, Vec::new()).await.unwrap()
 }
 
@@ -161,7 +161,7 @@ async fn result_status_pinned() {
     assert_eq!(input["to_block"], 3_u64);
     assert!(!input.as_object().unwrap().contains_key("availability"));
 
-    let session = tests::session(&complete, 64 << 20).await;
+    let session = tests::session(&complete).await;
     for (sql, count) in [
         ("WITH unused AS (SELECT * FROM blocks) SELECT 1", 0),
         ("SELECT block FROM blocks LIMIT 0", 1),
@@ -172,7 +172,7 @@ async fn result_status_pinned() {
         ),
         ("WITH unused AS (SELECT * FROM Ledger.Map) SELECT block FROM blocks LIMIT 0", 1),
     ] {
-        let (plan, statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
+        let (plan, statement) = session.prepare(sql, Vec::new()).await.unwrap();
         let inputs = crate::status::read(&statement, &plan).unwrap();
         assert_eq!(inputs.len(), count, "{sql}: {inputs:?}");
         for input in inputs {
@@ -215,7 +215,7 @@ async fn result_status_pinned() {
         let batches = reader.try_collect::<Vec<_>>().await.unwrap();
         assert!(batches.iter().all(|batch| batch.num_rows() == 0));
     }
-    let session = Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
+    let session = Session::try_new(&Head::new(Arc::clone(&store)), head.clone()).unwrap();
     let mut rows = session
         .stream("SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)", Vec::new())
         .await
@@ -246,9 +246,8 @@ async fn result_status_pinned() {
         "SELECT value FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095 AND block BETWEEN 4094 AND 4095",
         "SELECT block FROM blocks WHERE block BETWEEN 4094 AND 4095",
     ] {
-        let session =
-            Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
-        let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
+        let session = Session::try_new(&Head::new(Arc::clone(&store)), head.clone()).unwrap();
+        let plan = session.prepare(sql, Vec::new()).await.map(|(plan, _)| plan).unwrap();
         let physical = session.state().create_physical_plan(&plan).await.unwrap();
         let shown =
             datafusion::physical_plan::displayable(physical.as_ref()).indent(true).to_string();
@@ -363,7 +362,7 @@ async fn empty_history_preserves_status_inputs() {
     let head = store.authority_set().head().unwrap().clone();
     let key = frame_decode::storage::encode_storage_key_prefix("Values", "Count");
     let entry = Entry::Main(Entry::of(&key).into_owned());
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let captured = tests::captured(&tests::statement(&session), &entry);
     let scan = captured
         .scan(

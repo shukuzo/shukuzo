@@ -8,7 +8,7 @@ use crate::history::tests;
 #[tokio::test]
 async fn integer_arithmetic_reports_overflow_before_returning_values() {
     let (_directory, store, _, _document) = tests::store(1, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for sql in [
         "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)",
         "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) * CAST(2 AS BIGINT UNSIGNED)",
@@ -46,7 +46,7 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
 #[tokio::test]
 async fn using_columns_keep_their_common_type() {
     let (_directory, store, _, _) = tests::store(1, Some(42));
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let joined = "FROM (VALUES (8870605, 1, 0)) AS c(block, extrinsic, call)
                   JOIN (VALUES (8870605, 1)) AS e(block, extrinsic) USING (block, extrinsic)";
     let address = AccountId32::new([7; 32]).to_ss58check_with_version(42_u16.into());
@@ -101,7 +101,7 @@ async fn using_columns_keep_their_common_type() {
              JOIN (VALUES (1)) AS e(block) ON c.block = e.block",
         ),
     ] {
-        let error = session.prepare(&sql, Vec::new(), false).await.unwrap_err();
+        let error = session.prepare(&sql, Vec::new()).await.unwrap_err();
         assert_eq!(
             crate::error::wording(&error).to_string(),
             "column block is in more than one relation",
@@ -113,7 +113,7 @@ async fn using_columns_keep_their_common_type() {
 #[tokio::test]
 async fn unsigned_differences_use_the_bound_parameter_type() {
     let (_directory, store) = tests::genesis_store(1);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let mut results = Vec::new();
     for (sql, value) in [
         ("SELECT CAST(0 AS BIGINT UNSIGNED) - $1", ScalarValue::UInt64(Some(1))),
@@ -138,7 +138,7 @@ async fn unsigned_differences_use_the_bound_parameter_type() {
 #[tokio::test]
 async fn integer_sums_use_exact_decimals() {
     let (_directory, store, _, _document) = tests::store(1, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for (selection, suffix, expected) in [
         ("sum(x)", "", 36_893_488_147_419_103_230_i128),
         ("sum(distinct x)", " GROUP BY g", 18_446_744_073_709_551_615_i128),
@@ -165,7 +165,7 @@ async fn integer_sums_use_exact_decimals() {
 #[tokio::test]
 async fn sql_rejects_ambiguous_struct_member_names() {
     let (_directory, store, _, _document) = tests::store(1, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     for sql in [
         "SELECT named_struct('name', 1, 'name', 2)",
         "SELECT {'name': 1, 'name': 2}",
@@ -179,7 +179,7 @@ async fn sql_rejects_ambiguous_struct_member_names() {
 #[tokio::test]
 async fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
     let (_directory, store, _, _document) = tests::store(1, None);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT sum(x) FROM (VALUES (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0))), (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0)))) v(x)";
     let batch = session.execute(sql, Vec::new()).await.unwrap();
     assert_eq!(batch.num_rows(), 1);

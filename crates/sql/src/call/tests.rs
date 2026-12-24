@@ -120,7 +120,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
 async fn timestamp_arguments_keep_null_rows_in_place() {
     let (_directory, store) = crate::history::tests::genesis_store_at(2, 3);
     let head = crate::session::tests::Head::new(store);
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let sql = "SELECT Ledger.Map(1, timestamp => CASE WHEN block = 2 THEN NULL ELSE timestamp END)
                FROM blocks WHERE block >= 1 ORDER BY block";
     let batch = session.execute(sql, Vec::new()).await.unwrap();
@@ -163,9 +163,9 @@ async fn unread_post_state_api_reports_its_own_spec_and_interval() {
     );
 
     let owner = crate::session::tests::Head::new(store);
-    let session = owner.session(None, 64 << 20).unwrap().unwrap();
+    let session = owner.session(None).unwrap().unwrap();
     let error = session
-        .prepare("SELECT Foo.bar(1, block => 4094)", Vec::new(), false)
+        .prepare("SELECT Foo.bar(1, block => 4094)", Vec::new())
         .await
         .expect_err("unread post-state API must refuse");
     let text = crate::error::wording(&error).to_string();
@@ -179,25 +179,23 @@ async fn unread_post_state_api_reports_its_own_spec_and_interval() {
 async fn a_statement_resolves_only_the_names_it_uses() {
     let (_directory, store) = crate::history::tests::genesis_store(2);
     let head = crate::session::tests::Head::new(store);
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
     let rows = session.execute("SELECT 1", Vec::new()).await.unwrap();
     assert_eq!(rows.num_rows(), 1);
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
-    let _ = session
-        .prepare("EXPLAIN EXPLAIN ANALYZE SELECT Ledger.Map(1)", Vec::new(), false)
-        .await
-        .unwrap();
+    let _ =
+        session.prepare("EXPLAIN EXPLAIN ANALYZE SELECT Ledger.Map(1)", Vec::new()).await.unwrap();
 }
 
 #[tokio::test]
 async fn quoted_declared_function_name_does_not_report_missing_declaration() {
     let (_directory, store) = crate::history::tests::genesis_store(2);
     let head = crate::session::tests::Head::new(store);
-    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let session = head.session(None).unwrap().unwrap();
     let error = session
-        .prepare("SELECT \"Ledger\".\"Map\"(1)", Vec::new(), false)
+        .prepare("SELECT \"Ledger\".\"Map\"(1)", Vec::new())
         .await
         .expect_err("quoted two-part function name should be refused by the engine");
     let text = crate::error::wording(&error).to_string();

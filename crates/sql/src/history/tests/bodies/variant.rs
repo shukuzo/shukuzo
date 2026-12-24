@@ -44,7 +44,7 @@ async fn nested_call_keeps_its_position() {
     for (table, filter) in
         [("calls", "AND pallet = 'Ledger' AND name = 'Store'"), ("calls.Ledger.Store", "")]
     {
-        let mut session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store).await;
         let sql = format!(
             "SELECT block, extrinsic, call FROM {table} WHERE block BETWEEN 4094 AND 4095 {filter} ORDER BY block DESC, extrinsic, call"
         );
@@ -99,7 +99,7 @@ async fn moved_pallet_matches_walk() {
         [Vec::new(), Vec::new(), Vec::new()],
         &tests::Setup { format: None, snapshots: &[], close: true },
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let walk = tests::rows(&mut session, "SELECT block, pallet, name FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, event").await;
     let mut expected: Vec<_> = (0..walk.num_rows())
         .filter(|&at| {
@@ -113,7 +113,7 @@ async fn moved_pallet_matches_walk() {
         for (table, filter) in
             [("events", "AND pallet = 'Ledger' AND name = 'Stored'"), ("events.Ledger.Stored", "")]
         {
-            let mut session = tests::session(&store, 64 << 20).await;
+            let mut session = tests::session(&store).await;
             let sql = format!(
                 "SELECT block FROM {table} WHERE block BETWEEN 4093 AND 4095 {filter} ORDER BY block {order}"
             );
@@ -159,7 +159,7 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
         &[],
         false,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "SELECT block, value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095 ORDER BY block, extrinsic, call",
@@ -260,7 +260,7 @@ pub(crate) fn upgraded_ledger() -> (impl Sized, Arc<shukuzo_store::Store>) {
 #[tokio::test]
 async fn calls_preserve_block_order() {
     let (_directory, store) = upgraded_ledger();
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let sql = "SELECT block, call FROM calls WHERE block BETWEEN 4094 AND 4095 ORDER BY block DESC LIMIT 2";
     let (plan, stream) = tests::executed(&session, sql).await;
     let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
@@ -276,14 +276,14 @@ async fn calls_preserve_block_order() {
 #[tokio::test]
 async fn newest_calls_stop_at_the_declaration_change() {
     let (_directory, store) = upgraded_ledger();
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let sql = "SELECT block, value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095 ORDER BY block DESC";
     let newest = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
     assert_eq!(newest.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[4095]);
     let mut stream = session.stream(sql, Vec::new()).await.unwrap();
     assert_eq!(stream.try_next().await.unwrap().unwrap().columns(), newest.columns());
     let error = stream.try_next().await.unwrap_err();
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let mut forward = session.stream(&sql.replace("DESC", "ASC"), Vec::new()).await.unwrap();
     let earlier = forward.try_next().await.unwrap_err();
     assert_eq!(
@@ -318,7 +318,7 @@ async fn refuses_a_change_of_positional_arity() {
             "4094 to 4095",
         ),
     ] {
-        let session = tests::session(&store, 64 << 20).await;
+        let session = tests::session(&store).await;
         let mut stream = session.stream(sql, Vec::new()).await.unwrap();
         let error = stream.try_next().await.unwrap_err();
         let report = shukuzo_core::error::report(&error);
@@ -333,7 +333,7 @@ async fn refuses_a_change_of_positional_arity() {
 #[tokio::test]
 async fn a_cte_referenced_twice_keeps_both_occurrences_ranges() {
     let (_directory, store) = upgraded_ledger();
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let rows = tests::rows(
         &mut session,
         "WITH earlier AS (SELECT value FROM calls.Ledger.Store VERSION AS OF 4094 WHERE block = 4094), \
@@ -434,7 +434,7 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
         &[],
         false,
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
 
     let nested = tests::rows(
         &mut session,
@@ -501,7 +501,7 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
 #[tokio::test]
 async fn aliased_payload_reads_multiple_fields_with_one_scan() {
     let (_directory, store) = upgraded_ledger();
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let sql = "SELECT s['_0'] AS a, s['_1'] AS b, NOT s['_1'] AS c \
                FROM (SELECT value AS s \
                      FROM calls.Ledger.Store WHERE block = 4095)";
@@ -547,7 +547,7 @@ async fn call_changes_only_consider_unread_runtimes_in_the_scan() {
             Default::default(),
             &tests::Setup { format: None, snapshots: &[], close: false },
         );
-        let session = tests::session(&store, 64 << 20).await;
+        let session = tests::session(&store).await;
         let sql =
             format!("SELECT value FROM calls.Ledger.Store WHERE block BETWEEN {first} AND 4097");
         let error = tests::first_error(&session, &sql).await;

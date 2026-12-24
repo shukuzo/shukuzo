@@ -88,7 +88,7 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
         ],
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
-    let mut session = tests::session(&store, 64 << 20).await;
+    let mut session = tests::session(&store).await;
     let read = |name: &str, last| {
         format!(
             "SELECT extensions['0']['Probe']['amount'] FROM {name} WHERE block BETWEEN 4094 AND {last} ORDER BY block"
@@ -104,11 +104,8 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
         for expected in [path.as_str(), "block 4096", "spec 2", "spec 3"] {
             assert!(message.contains(expected), "{message}");
         }
-        let mut descending = tests::session(&store, 64 << 20)
-            .await
-            .stream(&format!("{sql} DESC"), Vec::new())
-            .await
-            .unwrap();
+        let mut descending =
+            tests::session(&store).await.stream(&format!("{sql} DESC"), Vec::new()).await.unwrap();
         let row = descending.try_next().await.unwrap().unwrap();
         assert_eq!(row.column(0).as_boolean().iter().collect::<Vec<_>>(), [Some(true)]);
         let refused = descending.try_next().await.unwrap_err();
@@ -134,7 +131,7 @@ async fn incompatible_extensions_name_the_declaration_before_a_gap() {
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
     let sql = "SELECT extensions['0']['Probe']['amount'] FROM extrinsics WHERE block BETWEEN 4094 AND 4096";
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let unread = tests::first_error(&session, sql).await;
     let text = crate::error::wording(&unread).to_string();
     for expected in ["runtime 2", "runtime call failed", "4095..=4095"] {
@@ -143,7 +140,7 @@ async fn incompatible_extensions_name_the_declaration_before_a_gap() {
     drop((session, store));
     tests::missing_state(directory.path(), 4094);
     let store = tests::reopen(directory.path(), &document);
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let missing = tests::first_error(&session, sql).await;
     assert_eq!(
         crate::error::wording(&missing).to_string(),
@@ -164,7 +161,7 @@ async fn extension_changes_ignore_gaps_before_the_scan() {
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
     let sql = "SELECT extensions['0']['Probe']['amount'] FROM extrinsics WHERE block BETWEEN 4096 AND 4097";
-    let session = tests::session(&store, 64 << 20).await;
+    let session = tests::session(&store).await;
     let error = tests::first_error(&session, sql).await;
     let text = crate::error::wording(&error).to_string();
     assert!(text.contains("block 4097") && text.contains("spec 3"), "{text}");
