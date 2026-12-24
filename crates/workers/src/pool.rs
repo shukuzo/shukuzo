@@ -1232,6 +1232,7 @@ fn spawn_zygote_with(
 ) -> io::Result<Child> {
     let mut command = Command::new(executable);
     let _ = command
+        .kill_on_drop(true)
         .env(zygote::QUERY, format!("{}", memory.query))
         .env(zygote::STACK, format!("{}", memory.stack))
         .env(zygote::BUDGET, format!("{}", memory.budget))

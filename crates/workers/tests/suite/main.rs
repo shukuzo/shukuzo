@@ -400,6 +400,23 @@ fn check_per_core_saturation() {
 }
 
 #[cfg(target_os = "linux")]
+fn check_zygote_killed_on_startup_cancel() {
+    let (_pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
+    // The declaration never arrives, so the zygote cannot finish starting.
+    let (client, _held_peer) = UnixStream::pair().unwrap();
+    let mut pending = Some(client);
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut start = Box::pin(supervisor.start(|_| Ok(pending.take().unwrap())));
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        assert!(start.as_mut().poll(&mut context).is_pending());
+        let zygotes = linux::children(process::getpid());
+        assert_ne!(zygotes, []);
+        drop(start);
+        linux::wait_reaped(&zygotes).await;
+    });
+}
+
+#[cfg(target_os = "linux")]
 fn check_zygote_reload_failure_retries() {
     let (pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
     let mut output = Vec::new();
@@ -461,6 +478,7 @@ fn main() {
         shared_page::run();
         serve::run();
         check_minimum_budget();
+        check_zygote_killed_on_startup_cancel();
         check_per_core_saturation();
         check_zygote_reload_failure_retries();
         linux::node_death();

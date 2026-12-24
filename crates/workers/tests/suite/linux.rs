@@ -546,7 +546,7 @@ pub(crate) fn inherited() {
     assert_eq!(stack.maximum, stack.current);
 }
 
-fn children(parent: Pid) -> Vec<Pid> {
+pub(crate) fn children(parent: Pid) -> Vec<Pid> {
     let pid = parent.as_raw_pid();
     let path = format!("/proc/{pid}/task/{pid}/children");
     fs::read_to_string(path)
