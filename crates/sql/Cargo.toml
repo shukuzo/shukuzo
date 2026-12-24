@@ -48,7 +48,6 @@ sp-panic-handler.workspace = true
 hex = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-sp-consensus-grandpa.workspace = true
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 shukuzo-store = { workspace = true, features = ["testing"] }

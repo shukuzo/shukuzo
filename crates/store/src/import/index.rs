@@ -29,7 +29,7 @@ use crate::code::declared::Resolved;
 use crate::code::declared::reader::Point;
 use crate::file::raw::Presence;
 pub(crate) use crate::import::index::snapshot::{RunBuilder, Runs, Scratch};
-use crate::{ErrorKind, StoreError, file, import};
+use crate::{ErrorKind, StoreError, file};
 
 /// One index's compiled value domain and posting sources for a runtime run.
 #[derive(Clone)]
@@ -70,9 +70,7 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
     state: &B,
     index: &Entry,
     declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
-    active: Option<&dyn Fn() -> bool>,
 ) -> Result<Runs, StoreError> {
-    import::require_active(active)?;
     let Entry::Index(_) = index else { return Err(StoreError::InvalidTag) };
     let point = snapshot.point();
     let Some((blocks, run)) = declarations.last() else { return Err(StoreError::RecordMismatch) };
@@ -81,7 +79,6 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
     }
     let declared = run.as_ref().ok_or(StoreError::UnknownIndex { block: point })?;
     for (entry, KeySource { storage, positions, keys }) in &declared.sources {
-        import::require_active(active)?;
         // reason: index storage sources are always main storage prefixes.
         let Entry::Main(Key::Prefix(prefix)) = entry else { unreachable!("index storage source") };
         let mut args = sp_state_machine::IterArgs::default();
@@ -92,7 +89,6 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
             let Some(suffix) = key.strip_prefix(prefix.as_slice()) else {
                 return Err(StoreError::UnexpectedKey);
             };
-            import::require_active(active)?;
             let projected = extract::storage_members(storage, keys, positions, entry, &key, point)?;
             let mut members = BTreeSet::new();
             for member in projected {
@@ -111,7 +107,6 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
             }
         }
     }
-    import::require_active(active)?;
     snapshot.finish()
 }
 

@@ -958,17 +958,12 @@ impl Closing<'_> {
                     point,
                     Arc::clone(self.lease),
                 );
-                let source = match index::snapshot_from_state(
-                    builder,
-                    self.state,
-                    entry,
-                    declarations,
-                    None,
-                ) {
-                    Ok(source) => source,
-                    Err(error) if index::refuses(error.kind()) => continue,
-                    Err(error) => return Err(error),
-                };
+                let source =
+                    match index::snapshot_from_state(builder, self.state, entry, declarations) {
+                        Ok(source) => source,
+                        Err(error) if index::refuses(error.kind()) => continue,
+                        Err(error) => return Err(error),
+                    };
                 let kind = Kind::Storage(file::Storage::Snapshot(physical));
                 let range = file::Range::Snapshot(point);
                 let (next, facts) = packed.append(

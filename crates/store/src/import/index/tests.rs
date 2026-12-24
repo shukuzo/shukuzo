@@ -502,7 +502,7 @@ fn flat_snapshot_removes_its_scratch_when_dropped() {
     let expected = storage(10, schemas[0].1.as_ref().unwrap(), &keys).unwrap();
     assert_eq!(expected.len(), 448);
     let state = crate::store::tests::state(&store).unwrap();
-    let snapshot = from_state(&store, &state, &index, &schemas, None).unwrap();
+    let snapshot = from_state(&store, &state, &index, &schemas).unwrap();
     let actual = snapshot
         .indexed_rows()
         .unwrap()
@@ -529,34 +529,15 @@ fn flat_snapshot_removes_its_scratch_when_dropped() {
     assert_eq!(actual, expected);
     drop(snapshot);
     assert!(!directory.exists());
-    assert_eq!(
-        from_state(&store, &state, &index, &[], None).err().unwrap().kind(),
-        ErrorKind::Damaged
-    );
-    let checks = core::cell::Cell::new(0_usize);
-    let cancelled = from_state(
-        &store,
-        &state,
-        &index,
-        &schemas,
-        Some(&|| {
-            let checked = checks.get();
-            checks.set(checked + 1);
-            checked < 64
-        }),
-    );
-    assert_eq!(cancelled.err().unwrap().kind(), ErrorKind::Request);
-    assert!(checks.get() >= 65);
+    assert_eq!(from_state(&store, &state, &index, &[]).err().unwrap().kind(), ErrorKind::Damaged);
 }
 
-/// The snapshot at block 10 of `index` from the flat rows `state` holds, as closing derives it, or
-/// as a lookup derives it under `active`.
+/// The snapshot at block 10 of `index` from the flat rows `state` holds, as closing derives it.
 fn from_state(
     store: &crate::Store,
     state: &crate::BlockTrie,
     index: &Entry,
     schemas: &[(RangeInclusive<u32>, Option<index::IndexRun>)],
-    active: Option<&dyn Fn() -> bool>,
 ) -> Result<index::Runs, StoreError> {
     let lease = {
         let _files_guard = store.core().files.read();
@@ -567,7 +548,7 @@ fn from_state(
         10,
         Arc::new(lease),
     );
-    index::snapshot_from_state(builder, state, index, schemas, active)
+    index::snapshot_from_state(builder, state, index, schemas)
 }
 
 #[test]
@@ -673,8 +654,7 @@ fn earlier_declaration_change_rederives_snapshot() {
     {
         let builder =
             index::RunBuilder::new_in(writing.scratch().unwrap(), 8191, Arc::clone(&lease));
-        let snapshot =
-            index::snapshot_from_state(builder, &state, &index, &declarations, None).unwrap();
+        let snapshot = index::snapshot_from_state(builder, &state, &index, &declarations).unwrap();
         let actual = snapshot
             .indexed_rows()
             .unwrap()
