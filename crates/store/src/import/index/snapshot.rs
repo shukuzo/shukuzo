@@ -236,15 +236,16 @@ fn sort(rows: &mut Vec<raw::Row>, charge: &mut Charge) -> Result<(), StoreError>
         left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
     });
     charge.shrink(buffer);
-    rows.dedup_by(keep_later);
+    rows.dedup_by(|later, earlier| keep_later(later, earlier, charge));
     Ok(())
 }
 
 /// Whether `later` repeats `earlier`'s key and block, moving the later row into `earlier`'s place.
-fn keep_later(later: &mut raw::Row, earlier: &mut raw::Row) -> bool {
+fn keep_later(later: &mut raw::Row, earlier: &mut raw::Row, charge: &mut Charge) -> bool {
     let same = later.key() == earlier.key() && later.block == earlier.block;
     if same {
         core::mem::swap(later, earlier);
+        charge.shrink(later.capacity());
     }
     same
 }
@@ -629,6 +630,7 @@ pub(crate) mod tests {
         ordered.push(row(true)).unwrap();
         ordered.push(row(false)).unwrap();
         let finished = ordered.finish().unwrap();
+        assert_eq!(finished.charge().bytes(), finished.held());
         let actual = finished.indexed_rows().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(actual, [row(false)]);
     }
