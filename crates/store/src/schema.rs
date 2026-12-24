@@ -64,7 +64,7 @@ impl<'pallet> Iterator for Entries<'pallet> {
     }
 }
 
-pub(crate) type Declarations = Vec<Arc<Pallet>>;
+pub(crate) type Declarations = Vec<Pallet>;
 
 // The three metadata versions are distinct types with no shared trait over their pallets.
 macro_rules! prepare {
@@ -86,14 +86,14 @@ macro_rules! prepare {
                     });
                 }
             }
-            pallets.push(Arc::new(Pallet { name: pallet.name.clone(), storage: declared }));
+            pallets.push(Pallet { name: pallet.name.clone(), storage: declared });
         }
         pallets
     }};
 }
 
 /// The pallets `metadata` declares, when its version has portable types.
-pub(crate) fn pallets(metadata: &RuntimeMetadata) -> Option<Vec<Arc<Pallet>>> {
+pub(crate) fn pallets(metadata: &RuntimeMetadata) -> Option<Declarations> {
     #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
     match metadata {
         RuntimeMetadata::V14(metadata) => Some(prepare!(metadata)),

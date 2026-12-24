@@ -562,14 +562,16 @@ fn install_drained(store: &Store, number: u32, rows: &[RawRow], header: &Header)
 }
 /// Names the absent `:code` and `:heappages` of the state at `block` in code history.
 pub(crate) fn absent_runtime_code(write: &redb::WriteTransaction, block: u32) {
-    close::testing::publish::<CodeHash>(
+    crate::code::history::record::<CodeHash>(
         &mut write.open_table(CodeHash::TABLE).unwrap(),
-        close::testing::Sourced::Snapshot { from: block, identity: None },
+        block,
+        None,
     )
     .unwrap();
-    close::testing::publish::<HeapPages>(
+    crate::code::history::record::<HeapPages>(
         &mut write.open_table(HeapPages::TABLE).unwrap(),
-        close::testing::Sourced::Snapshot { from: block, identity: None },
+        block,
+        None,
     )
     .unwrap();
 }

@@ -498,8 +498,7 @@ pub(crate) fn prepare_justifications(
     }
     drop((files, read));
     let mut written = Vec::new();
-    for (_, held) in sources {
-        let pin = held;
+    for (_, pin) in sources {
         let blocks = pin.range();
         let pinned = pinned_rows(&pin, blocks.clone())?;
         let mut rows = Vec::new();
@@ -584,8 +583,7 @@ pub(crate) fn prepare_body(
         .transpose()?;
     drop((files, read));
     let (blocks, mut rows) = match source {
-        Some(source) => {
-            let pin = source;
+        Some(pin) => {
             let blocks = pin.range();
             let rows = pinned_rows(&pin, blocks.clone())?;
             (blocks, rows)

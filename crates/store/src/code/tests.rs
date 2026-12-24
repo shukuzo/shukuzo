@@ -21,8 +21,7 @@ use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::availability::Provenance;
 use crate::chain::Request;
-use crate::close::testing::Sourced;
-use crate::code::history::{CodeHash, Content, Family, HeapPages, Table};
+use crate::code::history::{CodeHash, Content, Family, HeapPages};
 use crate::code::{Capture, Source};
 use crate::file::{Kind, Storage};
 use crate::import::tests::kept;
@@ -1503,21 +1502,13 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
 /// and holds what publishing the same snapshots in block order does.
 #[test]
 fn heap_pages_snapshots_bound_earlier_sources_in_any_order() {
-    let published: fn(&mut Table<'_, HeapPages>, u32, Option<u64>) = |table, from, identity| {
-        crate::close::testing::publish::<HeapPages>(table, Sourced::Snapshot { from, identity })
-            .unwrap();
-    };
-    let recorded: fn(&mut Table<'_, HeapPages>, u32, Option<u64>) = |table, from, identity| {
-        crate::code::history::record::<HeapPages>(table, from, identity).unwrap();
-    };
-    let written = |snapshots: &[(u32, Option<u64>)],
-                   write: fn(&mut Table<'_, HeapPages>, u32, Option<u64>)| {
+    let written = |snapshots: &[(u32, Option<u64>)]| {
         let db = Database::builder().create_with_backend(InMemoryBackend::new()).unwrap();
         let transaction = db.begin_write().unwrap();
         {
             let mut table = transaction.open_table(HeapPages::TABLE).unwrap();
             for &(from, pages) in snapshots {
-                write(&mut table, from, pages);
+                crate::code::history::record::<HeapPages>(&mut table, from, pages).unwrap();
             }
         }
         transaction.commit().unwrap();
@@ -1538,14 +1529,14 @@ fn heap_pages_snapshots_bound_earlier_sources_in_any_order() {
         (rows, answers)
     };
     let sources = [(0, None), (32, Some(1024)), (64, None)];
-    let ordered = written(&sources, published);
+    let ordered = written(&sources);
     assert_eq!(ordered.0, sources);
     assert_eq!(
         ordered.1,
         (0..=80).map(|state| (32..64).contains(&state).then_some(1024)).collect::<Vec<_>>()
     );
     for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-        assert_eq!(written(&order.map(|at| sources[at]), recorded), ordered, "{order:?}");
+        assert_eq!(written(&order.map(|at| sources[at])), ordered, "{order:?}");
     }
 }
 
@@ -1596,11 +1587,7 @@ where
     {
         let mut table = write.open_table(F::TABLE).unwrap();
         for from in [0, 64] {
-            crate::close::testing::publish::<F>(
-                &mut table,
-                Sourced::Snapshot { from, identity: outer },
-            )
-            .unwrap();
+            crate::code::history::record::<F>(&mut table, from, outer).unwrap();
         }
     }
     write.commit().unwrap();

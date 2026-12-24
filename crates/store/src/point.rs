@@ -1,28 +1,21 @@
 //! A changes file's authenticated Keys, read once to derive what names the file's keys: a kept
 //! segment's key index, and the flat rows whose ranges pruning updates.
 
-use std::sync::Arc;
-
-use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
+use sp_storage::ChildInfo;
 
 use crate::{StoreError, file};
 
 pub(crate) struct ChangesKeys<'pages> {
     from: u32,
     keys: file::raw::paged::Pages<'pages>,
-    budget: Option<Arc<Budget>>,
 }
 
 impl<'pages> ChangesKeys<'pages> {
     /// Wraps `keys`, the reader of a main or child changes region starting at `from`, releasing
     /// its workspace until walked.
-    pub(crate) fn new(
-        keys: file::raw::Pages<'pages>,
-        from: u32,
-        budget: Option<&Arc<Budget>>,
-    ) -> Self {
-        Self { from, keys: keys.release_workspace(), budget: budget.cloned() }
+    pub(crate) fn new(keys: file::raw::Pages<'pages>, from: u32) -> Self {
+        Self { from, keys: keys.release_workspace() }
     }
 
     /// The region's Keys reader.
@@ -41,17 +34,15 @@ pub(crate) fn derive<'pages>(
     mut pages: file::raw::Pages<'pages>,
     kind: &file::Storage,
     from: u32,
-    budget: Option<&Arc<Budget>>,
 ) -> Result<Option<ChangesKeys<'pages>>, StoreError> {
     if !keyed(kind) {
         return Ok(None);
     }
-    let _working_guard = crate::import::charge(budget, pages.row_required()?)?;
     // reason: pruning must refuse damaged runs before opening its write transaction.
     let mut runs = pages.runs();
     // Bound: each pass takes one authenticated run from the finite region until EOF or error.
     while runs.next()?.is_some() {}
-    Ok(Some(ChangesKeys::new(pages, from, budget)))
+    Ok(Some(ChangesKeys::new(pages, from)))
 }
 
 /// Drops the file range of `removed`, a changes file of `entry` leaving the catalogue, from the
@@ -73,14 +64,9 @@ pub(crate) fn forget(
         kept.push(pin.into_sized()?);
     }
     let child = match entry {
-        Entry::Child(child) => Some(
-            [sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()]
-                .concat(),
-        ),
+        Entry::Child(child) => Some(ChildInfo::new_default(child).prefixed_storage_key()),
         Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
     };
-    let _working_guard =
-        crate::import::charge(removed.budget.as_ref(), removed.keys.row_required()?)?;
     let mut runs = removed.keys.runs();
     let mut decoding = file::raw::paged::Decoding::default();
     // Bound: each pass takes one authenticated run from the finite region until EOF or error.
@@ -136,35 +122,26 @@ mod tests {
             paged::tests::written(&rows, file::Domain { first: 1, last: 1 });
         let reader = paged::tests::open(&output, &descriptor);
         let required = reader.row_required().unwrap();
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(8 << 20).unwrap());
-        let occupied = budget.charge(budget.remaining() - required + 1).unwrap();
         let kind = file::Storage::Changes(Entry::Main(Entry::of(rows[0].key()).into_owned()));
-        let error = derive(reader, &kind, 1, Some(&budget)).err().unwrap();
-        assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-        assert_eq!(budget.remaining(), required - 1);
-        drop(occupied);
-        assert_eq!(budget.remaining(), budget.limit());
         let readers =
             (0..256).map(|_| paged::tests::open(&output, &descriptor)).collect::<Vec<_>>();
         let mut pending = Vec::with_capacity(readers.len());
         let (_, peak) = crate::tests::allocated(|| {
             for reader in readers {
-                pending.push(derive(reader, &kind, 1, Some(&budget)).unwrap().unwrap());
+                pending.push(derive(reader, &kind, 1).unwrap().unwrap());
             }
         });
         assert!(
             peak <= required,
             "prepared readers kept {peak} bytes beyond their one-file workspace {required}"
         );
-        assert_eq!(budget.remaining(), budget.limit());
         drop(pending);
         // A damaged page is refused before any flat row changes.
         // Pages start the region.
         std::os::unix::fs::FileExt::write_all_at(&output, &[0xFF; 8], 4).unwrap();
         let reader = paged::tests::open(&output, &descriptor);
-        let error = derive(reader, &kind, 1, Some(&budget)).err().unwrap();
+        let error = derive(reader, &kind, 1).err().unwrap();
         assert_eq!(error.kind(), crate::ErrorKind::Source);
-        assert_eq!(budget.remaining(), budget.limit());
     }
 
     /// Deriving successors walks the runs and assembles no value, so a value spanning pages
@@ -200,7 +177,7 @@ mod tests {
         assert!(value - charged > spanning, "{value} {charged}");
         let kind = file::Storage::Changes(Entry::Main(Entry::of(rows[0].key()).into_owned()));
         let (_, peak) = crate::tests::allocated(|| {
-            derive(paged::tests::open(&output, &descriptor), &kind, 1, None).unwrap()
+            derive(paged::tests::open(&output, &descriptor), &kind, 1).unwrap()
         });
         assert!(peak <= charged, "deriving held {peak} of {charged}");
     }

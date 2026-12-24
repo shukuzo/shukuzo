@@ -146,7 +146,7 @@ fn derive_points(
             continue;
         };
         let reader = row.held(&store.chain().genesis_hash(), kind).owned().into_sized()?;
-        derived.push(crate::point::derive(reader, storage, *from, None)?);
+        derived.push(crate::point::derive(reader, storage, *from)?);
     }
     Ok(derived)
 }
@@ -163,12 +163,7 @@ fn settled(store: &Store, revision: u64, start: u32) -> Result<Option<u32>, Stor
 
 /// Whether files of `kind` follow the body window.
 pub(crate) fn holds_bodies(kind: &Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Storage(
-            file::Storage::Changes(Entry::Extrinsics) | file::Storage::Snapshot(Entry::Extrinsics)
-        )
-    )
+    file::packed::Kind::of(kind) == file::packed::Kind::Bodies
 }
 
 /// The floor of the entries first kept at block `first`: that block, or the block after the
@@ -369,26 +364,12 @@ fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
     if remove.is_empty() && replay.hidden.is_empty() {
         return retired(store, &files_guard).map(|()| Some(start));
     }
-    let retiring = pin_removals(store, &remove)?;
     crate::probe::reach(crate::probe::Site::PrunePublishing);
     let removal_window = RemovalWindow { start, bodies, replay };
-    let result = commit_removal(store, &remove, derived, retiring, removal_window)?;
+    let result = commit_removal(store, &remove, derived, removal_window)?;
     drop(remove);
     retired(store, &files_guard)?;
     Ok(result)
-}
-
-/// Holds the files selected for removal until their catalogue rows are committed.
-fn pin_removals(
-    store: &Store,
-    remove: &[Removal],
-) -> Result<Vec<Arc<crate::pin::Identity>>, StoreError> {
-    let mut retiring = Vec::with_capacity(remove.len());
-    for Removal { kind, from, row, previously_private: _ } in remove {
-        let file = &row.record().file;
-        retiring.push(crate::pin::identity(store.core(), &(kind.clone(), *from), file)?);
-    }
-    Ok(retiring)
 }
 
 /// The identity of a file still held after leaving the public window.
@@ -418,18 +399,15 @@ fn separate_replay(
     runtime_code: &[Entry],
 ) -> Result<ReplaySelection, StoreError> {
     let public = published.published.first_kept;
-    let recorded = published.read.open_table(crate::store::REPLAY_FILES)?;
     let mut advances = false;
     for removal in remove.iter_mut() {
         let state = !holds_bodies(&removal.kind);
-        let prior = if state && public != 0 {
-            let key = (removal.kind.clone(), removal.from);
-            recorded
-                .get(&key)?
-                .is_some_and(|file| file.value() == removal.row.record().file.hash().0)
-        } else {
-            false
-        };
+        let prior = state
+            && public != 0
+            && published
+                .published
+                .catalogue
+                .replays(&(removal.kind.clone(), removal.from), &removal.row);
         removal.previously_private = prior;
         advances |= state && !prior && start > public;
     }
@@ -474,7 +452,6 @@ fn commit_removal(
     store: &Store,
     remove: &[Removal],
     derived: Vec<Option<crate::point::ChangesKeys<'static>>>,
-    retiring: Vec<Arc<crate::pin::Identity>>,
     window: RemovalWindow,
 ) -> Result<Option<u32>, StoreError> {
     let RemovalWindow { start, bodies, replay } = window;
@@ -509,10 +486,9 @@ fn commit_removal(
     }
     let bodies_removed = split && removes_bodies;
     if bodies_removed {
-        // reason: pin_removals held one identity for each selected row.
-        for (removal, identity) in remove.iter().zip(&retiring) {
+        for removal in remove {
             if holds_bodies(&removal.kind) {
-                identity.retire();
+                removal.row.identity().retire();
             }
         }
     }
@@ -544,8 +520,8 @@ fn commit_removal(
     drop(catalogue_revision);
     store.commit_flushed(write, next)?;
     drop((claim, writing));
-    for identity in retiring {
-        identity.retire();
+    for removal in remove {
+        removal.row.identity().retire();
     }
     Ok(Some(start))
 }
@@ -570,8 +546,9 @@ fn forget_removals<
         // reason: the catalogue left after each removal determines whether a key still
         // has a file in that range. The bound is durable before these flat rows change.
         for (Removal { kind, from, row: _, previously_private: _ }, point) in removals {
-            next.remove(&(kind.clone(), *from));
-            let _ = files.remove((kind.clone(), *from))?;
+            let key = (kind.clone(), *from);
+            next.remove(&key);
+            let _ = files.remove(key)?;
             if let (Kind::Storage(file::Storage::Changes(entry)), Some(point), Some(flat)) =
                 (kind, point, flat.as_mut())
             {

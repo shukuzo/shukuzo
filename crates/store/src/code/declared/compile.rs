@@ -356,7 +356,7 @@ fn domains(
 ) -> Vec<(String, Vec<Wire<Tree>>)> {
     let registry = types.registry();
     let mut charge = shukuzo_core::memory::Charge::default();
-    let indices = match crate::pruning::indices(registry, pallets, None, &mut charge) {
+    let indices = match crate::pruning::indices(registry, pallets, &mut charge) {
         Ok(indices) => indices,
         Err(error) => {
             let _ = names.insert(

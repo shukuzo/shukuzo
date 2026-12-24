@@ -816,6 +816,11 @@ impl Kept {
         &self.record
     }
 
+    /// The physical identity this row shares with every row naming its file.
+    pub(crate) fn identity(&self) -> &Arc<Identity> {
+        &self.identity
+    }
+
     pub(crate) fn blocks_per_file(&self) -> u32 {
         self.identity.shared.blocks_per_file
     }
@@ -986,13 +991,6 @@ pub(crate) mod tests {
 
         pub(crate) fn clear(&mut self) {
             self.rows.clear();
-        }
-    }
-
-    impl Kept {
-        /// The physical identity this row shares with every row naming its file.
-        pub(crate) fn identity(&self) -> &Arc<Identity> {
-            &self.identity
         }
     }
 

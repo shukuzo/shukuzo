@@ -3,7 +3,6 @@
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
 
 use frame_decode::storage::StorageInfo;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -151,17 +150,15 @@ pub(crate) mod tests;
 /// The index candidates that `pallets` declare over `types`.
 pub(crate) fn indices(
     types: &PortableRegistry,
-    pallets: &[Arc<Pallet>],
-    selected: Option<&BTreeSet<Entry>>,
+    pallets: &[Pallet],
     output: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>, StoreError> {
     let mut charge = crate::import::charge(output.budget(), 0)?;
     let mut indices: BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>> = BTreeMap::new();
-    let scope = Scope { types, selected };
     for pallet in pallets {
         for (_, entry, info) in pallet.entries() {
             let info = info.map_err(|error| StoreError::from(error.clone()))?;
-            add_entry(scope, &mut charge, &mut indices, entry, info)?;
+            add_entry(types, &mut charge, &mut indices, entry, info)?;
         }
     }
     let mut released: usize = 0;
@@ -209,25 +206,15 @@ fn discarded_bytes(
     Ok(bytes)
 }
 
-/// What index candidates are found under.
-#[derive(Clone, Copy)]
-struct Scope<'scope> {
-    /// The registry the key types resolve in.
-    types: &'scope PortableRegistry,
-    /// The indices kept, or none to keep every one.
-    selected: Option<&'scope BTreeSet<Entry>>,
-}
-
 /// Records in `indices` each key position of `entry`, declared as `info`, that an index can be
 /// built from.
 fn add_entry(
-    scope: Scope<'_>,
+    types: &PortableRegistry,
     charge: &mut shukuzo_core::memory::Charge,
     indices: &mut BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>,
     entry: &Entry,
     info: &StorageInfo<'static, u32>,
 ) -> Result<(), StoreError> {
-    let Scope { types, selected } = scope;
     for (position, key) in
         info.keys.iter().enumerate().filter(|(_, key)| key.hasher.ends_with_key())
     {
@@ -238,11 +225,6 @@ fn add_entry(
             continue;
         }
         let path = &ty.path;
-        if selected.is_some_and(|selected| {
-            !selected.iter().any(|kept| matches!(kept, Entry::Index(wanted) if wanted == path))
-        }) {
-            continue;
-        }
         let path_bytes = crate::availability::path_bytes(
             path.segments.len(),
             path.segments.iter().map(String::len),

@@ -200,15 +200,12 @@ struct Next<'changes> {
 }
 
 /// The segment's Merkle changes in key and block order, with one cursor per block.
-pub(crate) fn merkle_rows(blocks: &[Arc<Changes>]) -> impl Iterator<Item = Row<'_>> {
-    let runs: Vec<_> = merkle_runs(blocks).collect();
-    rows(&runs)
-}
-
-fn merkle_runs(blocks: &[Arc<Changes>]) -> impl Iterator<Item = Run<'_>> {
-    blocks
+fn merkle_rows(blocks: &[Arc<Changes>]) -> impl Iterator<Item = Row<'_>> {
+    let runs: Vec<_> = blocks
         .iter()
         .map(|changes| Run { source: Source::Merkle(changes), rows: 0..changes.merkle_len() })
+        .collect();
+    rows(&runs)
 }
 
 /// Writes one row to the native sink.
@@ -255,9 +252,8 @@ fn region<'packed>(
     // A trie's region within one segment forms arrays and uses no Keys dictionary: the range
     // merges it away. A segment region spanning several segments keeps every version inline, as
     // a Merkle segment does, whose range merges its rows.
-    let arrays = if file::trie(kind)
-        && domain.first / crate::limits::SEGMENT_BLOCKS
-            == domain.last / crate::limits::SEGMENT_BLOCKS
+    let arrays = if domain.first / crate::limits::SEGMENT_BLOCKS
+        == domain.last / crate::limits::SEGMENT_BLOCKS
     {
         file::packed::Arrays::Formed
     } else {

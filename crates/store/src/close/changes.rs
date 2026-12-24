@@ -15,7 +15,6 @@ pub(crate) type Indices = BTreeMap<Entry, Ranges>;
 /// it. Missing metadata is derived on the instance that executed the
 /// run's last block in `blocks`, under the `:heappages` that `heap_pages` reads at its parent.
 pub(crate) fn prepared<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
-    state: &[crate::code::Run],
     execution: &[crate::code::Run],
     heap_pages: F,
     blocks: RangeInclusive<u32>,
@@ -23,15 +22,8 @@ pub(crate) fn prepared<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
     let mut indices = Indices::new();
     let runs = execution.iter().map(|run| (run.states.clone(), run.selection.as_ref()));
     for typed in crate::code::typing(runs, &blocks) {
-        let selected = match typed.context {
-            sp_core::traits::CallContext::Offchain => state
-                .iter()
-                .find(|run| run.states.contains(&0))
-                .and_then(|run| run.selection.as_ref()),
-            sp_core::traits::CallContext::Onchain => typed.value,
-        };
         let point =
-            fresh_point(selected, crate::code::execution(*typed.blocks.end()), &heap_pages)?;
+            fresh_point(typed.value, crate::code::execution(*typed.blocks.end()), &heap_pages)?;
         record_run(&blocks, typed.blocks, point, &mut indices)?;
     }
     Ok(indices)

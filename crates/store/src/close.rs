@@ -74,20 +74,14 @@ impl<'store> Writing<'store> {
 }
 
 /// The entries a changes closing writes, grouped by the kind of file that holds them.
-fn partitions<'entries>(
-    entries: &'entries BTreeSet<Entry>,
-    range: &file::Range,
-) -> Groups<'entries> {
-    let starting = matches!(range, file::Range::Snapshot(_));
+fn partitions(entries: &BTreeSet<Entry>) -> Groups<'_> {
     let mut groups = BTreeMap::new();
     for entry in entries {
-        if matches!(entry, Entry::Index(_)) || starting && *entry == Entry::Extrinsics {
+        if matches!(entry, Entry::Index(_)) {
             continue;
         }
         let kind = if *entry == Entry::Extrinsics {
             file::packed::Kind::Bodies
-        } else if starting {
-            file::packed::Kind::Snapshot
         } else {
             file::packed::Kind::Changes
         };
@@ -333,13 +327,12 @@ fn write_files(
 ) -> Result<Outputs, StoreError> {
     let end = *closing.blocks().end();
     let opened = applied_state(store, &published, closing, head)?;
-    let Captured { published: captured, revisions, state_pending, execution_pending } =
+    let Captured { published: captured, revisions, execution_pending } =
         captures(store, origin, closing, head)?;
     let mut entries = merkle_entries(&published, &opened.state, origin, closing)?;
     drop((published, counting));
     settled_entries(&opened.state, origin, closing, &mut entries)?;
-    let indices =
-        typed_schemas(store, &captured, state_pending, execution_pending, since(closing)..=end)?;
+    let indices = typed_schemas(store, &captured, execution_pending, since(closing)..=end)?;
     // Interval proofs need raw snapshots even for declared key sources with no writes.
     for run in indices.values().flatten().filter_map(|(_, run)| run.as_ref()) {
         entries.extend(run.sources.keys().cloned());
@@ -352,7 +345,7 @@ fn write_files(
 }
 
 /// The first unclosed point, the head to close through and the range to close, when one awaits.
-pub(crate) fn awaiting(
+fn awaiting(
     store: &Store,
     published: &crate::store::Committed,
 ) -> Result<Option<(HistoryStart, u32, file::Range)>, StoreError> {
@@ -427,7 +420,6 @@ fn applied_state(
 struct Captured {
     published: Arc<crate::store::Committed>,
     revisions: Revisions,
-    state_pending: crate::code::Unchecked,
     execution_pending: crate::code::Unchecked,
 }
 
@@ -449,13 +441,6 @@ fn captures(
         (revisions, committed_head)
     };
     let from = since(closing);
-    let state_pending = crate::code::capture(
-        store,
-        &committed_head,
-        from..=end,
-        sp_core::traits::CallContext::Offchain,
-        None,
-    )?;
     let execution_pending = crate::code::capture(
         store,
         &committed_head,
@@ -463,7 +448,7 @@ fn captures(
         sp_core::traits::CallContext::Onchain,
         None,
     )?;
-    Ok(Captured { published: captured, revisions, state_pending, execution_pending })
+    Ok(Captured { published: captured, revisions, execution_pending })
 }
 
 fn merkle_entries(
@@ -519,27 +504,19 @@ fn settled_entries(
 fn typed_schemas(
     store: &Store,
     captured: &crate::store::Committed,
-    state_pending: crate::code::Unchecked,
     execution_pending: crate::code::Unchecked,
     blocks: RangeInclusive<u32>,
 ) -> Result<changes::Indices, StoreError> {
-    let (state_capture, execution_capture) =
-        (state_pending.check(store)?, execution_pending.check(store)?);
-    let mut code = state_capture.charge()?;
-    let state_code = crate::code::prepare(
-        state_capture.sources(),
-        sp_core::traits::CallContext::Offchain,
-        &mut code,
-    )?;
+    let execution_capture = execution_pending.check(store)?;
+    let mut code = execution_capture.charge()?;
     let execution_code = crate::code::prepare(
         execution_capture.sources(),
         sp_core::traits::CallContext::Onchain,
         &mut code,
     )?;
-    drop((state_capture, execution_capture));
+    drop(execution_capture);
     // reason: the prepared runtimes serve only the typing, and drop with it.
     changes::prepared(
-        &state_code,
         &execution_code,
         |block| crate::code::history::heap_pages(&captured.read, block),
         blocks,
@@ -573,7 +550,7 @@ fn written_files(
         store.core().lease(origin.flat)
     });
     let groups = if matches!(closing, file::Range::Changes(_)) && origin.changes() <= end {
-        partitions(&entries, closing)
+        partitions(&entries)
     } else {
         BTreeMap::new()
     };
@@ -1063,12 +1040,12 @@ impl Encoded {
         claim: &file::raw::Claim,
         finished: &file::packed::Finished,
     ) -> Result<Written, StoreError> {
-        let points = match &self.kind {
-            Kind::Storage(storage) if crate::point::keyed(storage) => {
+        let points = match (&self.kind, &self.range) {
+            (Kind::Storage(storage), file::Range::Segment(_)) if crate::point::keyed(storage) => {
                 let reader = finished.reader(&self.region)?;
-                Some(crate::point::ChangesKeys::new(reader, *self.range.blocks().start(), None))
+                Some(crate::point::ChangesKeys::new(reader, *self.range.blocks().start()))
             }
-            Kind::Storage(_) | Kind::Chain(_) => None,
+            (Kind::Storage(_) | Kind::Chain(_), _) => None,
         };
         let record = file_record(&self.kind, self.range, claim, &self.counts)?;
         Ok(Written { kind: self.kind, record, blocks: self.counts, points })
@@ -1670,7 +1647,7 @@ pub(crate) enum Filed {
 
 /// The files of a kind that [`pins`] yields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Selection {
+enum Selection {
     /// The segments of the kind.
     Segments,
     /// Every other file of the kind.
@@ -1678,7 +1655,7 @@ pub(crate) enum Selection {
 }
 
 /// Borrows captured catalogue records and shares their already owned file identities.
-pub(crate) fn pins<'catalogue>(
+fn pins<'catalogue>(
     chain: &sp_core::H256,
     published: &'catalogue crate::store::Published,
     expected: &'catalogue Kind,
@@ -1698,34 +1675,28 @@ pub(crate) fn pins<'catalogue>(
         .map(move |((_, ordinal), record)| (*ordinal, record.held(&genesis, expected).owned()))
 }
 
-/// The windows a range merge reads of `kind`'s segments `pins` within `blocks`: each segment's
-/// blocks, and for Merkle segments, which cover `blocks` contiguously, the first segment's parent
-/// rows too, the inventory the merged file starts from.
-pub(crate) fn windows(
-    kind: &Kind,
+/// The windows a range merge reads of Merkle segments `pins` within `blocks`: each segment's
+/// blocks, and the first segment's parent rows too, the inventory the merged file starts from.
+fn windows(
     blocks: &RangeInclusive<u32>,
     pins: Vec<(u32, crate::pin::Pin<'static>)>,
 ) -> Result<Windows, StoreError> {
-    let merkle = matches!(kind, Kind::Chain(file::Chain::Merkle));
     let mut next = *blocks.start();
     let mut windows = Vec::with_capacity(pins.len());
     for (_, pin) in pins {
         let own = pin.declared_range().blocks();
-        if merkle && *own.start() != next {
+        if *own.start() != next {
             return Err(StoreError::RecordMismatch);
         }
-        let first = if merkle && windows.is_empty() {
-            let Some(parent) = own.start().checked_sub(1) else {
-                return Err(StoreError::RecordMismatch);
-            };
-            parent
+        let first = if windows.is_empty() {
+            own.start().checked_sub(1).ok_or(StoreError::RecordMismatch)?
         } else {
-            (*own.start()).max(*blocks.start())
+            *own.start()
         };
         next = own.end().saturating_add(1);
         windows.push((first..=(*own.end()).min(*blocks.end()), pin));
     }
-    if merkle && next != blocks.end().saturating_add(1) {
+    if next != blocks.end().saturating_add(1) {
         return Err(StoreError::RecordMismatch);
     }
     Ok(windows)
@@ -1826,7 +1797,6 @@ impl<'writer> Writer<'writer> {
             Kind::Chain(file::Chain::Merkle) => match &range {
                 file::Range::Snapshot(point) => Input::Merkle { state, point: *point },
                 file::Range::Changes(_) | file::Range::Segment(_) => Input::Segments(windows(
-                    kind,
                     &blocks,
                     pins(&writing.chain, facts, kind, &blocks, Selection::Segments).collect(),
                 )?),

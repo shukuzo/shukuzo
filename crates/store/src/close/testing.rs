@@ -83,7 +83,7 @@ impl Pending {
                     from,
                     &record,
                 )?;
-                crate::point::derive(row.into_sized()?, storage, from, None)?
+                crate::point::derive(row.into_sized()?, storage, from)?
             }
             Kind::Storage(_) | Kind::Chain(_) => None,
         };
@@ -372,7 +372,11 @@ pub(crate) fn written(
     )?;
     let mut counts = crate::close::snapshot::Counts::new();
     if matches!(kind, Kind::Storage(_)) {
-        reader.logical_counts(|block, rows| count(&mut counts, block, rows))?;
+        reader.logical_counts(|block, rows| {
+            let count = counts.entry(block).or_insert(0);
+            *count = count.checked_add(rows).ok_or(StoreError::CountOverflow)?;
+            Ok(())
+        })?;
     }
     let record = crate::close::file_record(
         &kind,
@@ -383,19 +387,8 @@ pub(crate) fn written(
     Ok(Pending { store: Arc::clone(store), temporary, kind, record })
 }
 
-/// Adds `rows` logical rows to `block`'s count.
-pub(crate) fn count(
-    counts: &mut crate::close::snapshot::Counts,
-    block: u32,
-    rows: u32,
-) -> Result<(), StoreError> {
-    let count = counts.entry(block).or_insert(0);
-    *count = count.checked_add(rows).ok_or(StoreError::CountOverflow)?;
-    Ok(())
-}
-
 /// The newest versions of a main or child storage file's keys.
-fn newest_of(pin: &crate::pin::Pin<'_>) -> Result<Newest, StoreError> {
+pub(crate) fn newest_of(pin: &crate::pin::Pin<'_>) -> Result<Newest, StoreError> {
     let mut newest = Newest::new();
     if matches!(
         pin.kind(),
@@ -415,59 +408,6 @@ fn newest_of(pin: &crate::pin::Pin<'_>) -> Result<Newest, StoreError> {
     Ok(newest)
 }
 
-/// The identities one kept source of a `RuntimeCode` key holds.
-pub(crate) enum Sourced<I> {
-    /// Each version a changes file or segment holds by block.
-    Versions(Vec<(u32, Option<I>)>),
-    /// A snapshot's value at its first block.
-    Snapshot { from: u32, identity: Option<I> },
-}
-
-/// Streams the versions of `key`, which names `F::KEY` in `rows`, once, deriving each value's
-/// identity once; a snapshot at `snapshot` holds its value there, or the key's absence where it
-/// has no row.
-pub(crate) fn sourced<F: crate::code::history::Family>(
-    mut rows: file::raw::paged::rows::KeyRows<'_>,
-    key: Vec<u8>,
-    snapshot: Option<u32>,
-) -> Result<Sourced<F::Identity>, StoreError> {
-    rows.seek_versions(key, crate::generation::Direction::Forward);
-    let mut identities = Vec::new();
-    while let Some(required) = rows.required()? {
-        for row in rows.read(required)?.into_iter().flatten() {
-            let identity = file::storage(row.payload())?
-                .and_then(|StorageBytes { hashed: _, bytes }| F::identity(bytes));
-            identities.push((row.block, identity));
-        }
-    }
-    Ok(match snapshot {
-        Some(from) => Sourced::Snapshot {
-            from,
-            identity: identities.pop().and_then(|(_, identity)| identity),
-        },
-        None => Sourced::Versions(identities),
-    })
-}
-
-/// Records a kept source's identities: each version, and a snapshot's value at its block,
-/// absence included. Sources published in any order record the same rows.
-pub(crate) fn publish<F: crate::code::history::Family>(
-    table: &mut crate::code::history::Table<'_, F>,
-    sourced: Sourced<F::Identity>,
-) -> Result<(), StoreError> {
-    match sourced {
-        Sourced::Versions(identities) => {
-            for (block, identity) in identities {
-                crate::code::history::record::<F>(table, block, identity)?;
-            }
-        }
-        Sourced::Snapshot { from, identity } => {
-            crate::code::history::record::<F>(table, from, identity)?
-        }
-    }
-    Ok(())
-}
-
 /// Seeds an identity whose source was copied without importing its blocks into this store.
 fn publish_identity<F: crate::code::history::Family>(
     transaction: &redb::WriteTransaction,
@@ -482,13 +422,32 @@ fn publish_identity<F: crate::code::history::Family>(
         Kind::Storage(_) | Kind::Chain(_) => return Ok(()),
     }
     let domain = file::domain(kind, pin.declared_range());
-    let rows = file::raw::paged::rows::KeyRows::new(pin.sized()?, domain.blocks(), None);
-    let snapshot = match pin.declared_range() {
-        file::Range::Snapshot(from) => Some(*from),
-        file::Range::Changes(_) | file::Range::Segment(_) => None,
-    };
-    let identities = sourced::<F>(rows, Vec::from(key), snapshot)?;
-    publish::<F>(&mut transaction.open_table(F::TABLE)?, identities)
+    let mut rows = file::raw::paged::rows::KeyRows::new(pin.sized()?, domain.blocks(), None);
+    rows.seek_versions(Vec::from(key), crate::generation::Direction::Forward);
+    let mut identities = Vec::new();
+    while let Some(required) = rows.required()? {
+        for row in rows.read(required)?.into_iter().flatten() {
+            let identity = file::storage(row.payload())?
+                .and_then(|StorageBytes { hashed: _, bytes }| F::identity(bytes));
+            identities.push((row.block, identity));
+        }
+    }
+    let mut table = transaction.open_table(F::TABLE)?;
+    match pin.declared_range() {
+        file::Range::Snapshot(from) => {
+            crate::code::history::record::<F>(
+                &mut table,
+                *from,
+                identities.pop().and_then(|(_, identity)| identity),
+            )?;
+        }
+        file::Range::Changes(_) | file::Range::Segment(_) => {
+            for (block, identity) in identities {
+                crate::code::history::record::<F>(&mut table, block, identity)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes each key's newest version in a file no close applied to its flat row, as the range's

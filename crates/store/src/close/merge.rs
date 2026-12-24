@@ -362,14 +362,17 @@ impl<'segments> Merged<'segments> {
         merging: &mut raw::paged::Merging<'_, '_>,
     ) -> Result<(), StoreError> {
         let segment = raw::paged::SEGMENT;
-        let start = (place.segment / segment + array.segment) * segment;
         let present = if array.full {
             u32::MAX
         } else {
             let (pages, decoding) = readers.reader(place.segment, || pin.raw(close::UNBOUNDED))?;
             pages.array_blocks(decoding, array)?
         };
-        merging.array(start / segment - self.from / segment, array.slot, present)
+        merging.array(
+            place.segment / segment + array.segment - self.from / segment,
+            array.slot,
+            present,
+        )
     }
 
     fn place(

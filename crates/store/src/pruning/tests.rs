@@ -2,7 +2,7 @@
 //! derivation that closing, import and pruning share.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use frame_metadata::{RuntimeMetadata, v14, v15, v16};
@@ -224,7 +224,7 @@ fn sources(metadata: &RuntimeMetadata) -> Result<Sources, StoreError> {
     let pallets = schema::pallets(metadata).expect("portable metadata");
     let types = shukuzo_core::schema::registry(metadata).expect("portable metadata");
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 24).unwrap());
-    crate::pruning::indices(types, &pallets, None, &mut budget.charge(0)?)
+    crate::pruning::indices(types, &pallets, &mut budget.charge(0)?)
 }
 
 #[test]
@@ -335,30 +335,18 @@ fn index_sources_refuse_invalid_metadata() {
 
 #[test]
 fn index_candidates_release_discarded_sources() {
-    let selected = BTreeSet::from([Entry::Index(type_path::<OtherKey>())]);
     for metadata in metadata() {
         let pallets = schema::pallets(&metadata).unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
         let budget = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         let before = budget.remaining();
         let mut charge = budget.charge(0).unwrap();
-        let candidates =
-            crate::pruning::indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
-        assert!(candidates.is_empty(), "a single source is not an index candidate");
-        assert_eq!(charge.bytes(), 0, "discarded candidates retain no charge");
-        assert_eq!(budget.remaining(), before);
-
-        let selected = BTreeSet::from([Entry::Index(type_path::<Key>())]);
-        let kept =
-            crate::pruning::indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
-        let retained = charge.bytes();
-        assert!(retained > 0);
-        let mut all_charge = budget.charge(0).unwrap();
-        let all = crate::pruning::indices(registry, &pallets, None, &mut all_charge).unwrap();
-        assert_eq!(all, kept);
-        assert_eq!(all_charge.bytes(), retained);
-        drop((all, kept));
-        drop((all_charge, charge));
+        let candidates = crate::pruning::indices(registry, &pallets, &mut charge).unwrap();
+        assert!(!candidates.contains_key(&Entry::Index(type_path::<OtherKey>())));
+        assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
+        assert!(charge.bytes() > 0);
+        drop(candidates);
+        drop(charge);
         assert_eq!(budget.remaining(), before);
     }
 }
@@ -388,7 +376,7 @@ fn index_candidates_refuse_and_release_query_admission() {
         for maximum in [1, 2048] {
             limit.store(maximum, Ordering::Relaxed);
             assert_eq!(
-                crate::pruning::indices(registry, &pallets, None, &mut charge).unwrap_err().kind(),
+                crate::pruning::indices(registry, &pallets, &mut charge).unwrap_err().kind(),
                 ErrorKind::Exhausted,
             );
             assert_eq!(charge.bytes(), 0);
@@ -396,7 +384,7 @@ fn index_candidates_refuse_and_release_query_admission() {
             assert_eq!(budget.remaining(), budget.limit());
         }
         limit.store(usize::MAX, Ordering::Relaxed);
-        let candidates = crate::pruning::indices(registry, &pallets, None, &mut charge).unwrap();
+        let candidates = crate::pruning::indices(registry, &pallets, &mut charge).unwrap();
         assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
         assert!(charge.bytes() > 0);
         assert_eq!(current.load(Ordering::Relaxed), charge.bytes());
