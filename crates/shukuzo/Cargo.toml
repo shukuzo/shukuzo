@@ -29,7 +29,7 @@ sp-panic-handler.workspace = true
 substrate-prometheus-endpoint.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+shukuzo-wasm-form.workspace = true
 
 [dev-dependencies]
 shukuzo-node = { workspace = true, features = ["testing"] }

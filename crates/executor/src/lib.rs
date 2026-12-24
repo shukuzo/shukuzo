@@ -35,7 +35,7 @@ use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::util;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use schnellru::{ByLength, LruMap};
-use shukuzo_wasm_form::Directory;
+use shukuzo_wasm_form::{Directory, PeerWeight};
 use shukuzo_wasm_memory::{Access, Bound, BoundStore, FixedView, Growing, InstantiateError, View};
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, FetchRuntimeCode as _, ReadRuntimeVersion,
@@ -134,7 +134,7 @@ struct Shared {
     /// What earlier processes left beside this engine's directory and in it, until a walk ends.
     found: Mutex<Vec<form::Found>>,
     worker: Engine,
-    background: shukuzo_wasm_form::Background,
+    compiler_weight: PeerWeight,
     forms: Mutex<form::Forms>,
     /// The legacy version read's engine: the same values, with one pooling slot.
     uncached: wasmtime::Config,
@@ -551,7 +551,7 @@ impl Executor {
         let _ = config.allocation_strategy(pooling(instances.get()));
         let worker = engine(compiler().parallel_compilation(false))?;
         let engine = engine(&config)?;
-        let background = shukuzo_wasm_form::capture_background();
+        let compiler_weight = PeerWeight::below_caller();
         let directory = cache_path.map(|path| Arc::new(form::directory(path, &engine, &worker)));
         let found = match &directory {
             Some(directory) => form::found(directory)?,
@@ -563,7 +563,7 @@ impl Executor {
                 directory,
                 found: Mutex::new(found),
                 worker,
-                background,
+                compiler_weight,
                 forms: Mutex::default(),
                 uncached,
                 runtimes: Mutex::new(Runtimes {

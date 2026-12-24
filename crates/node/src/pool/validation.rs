@@ -11,6 +11,7 @@ use sc_transaction_pool_api::error::Error;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::Store;
+use shukuzo_wasm_form::PeerWeight;
 use sp_api::{ApiError, ApiExt as _, Core as _, ProvideRuntimeApi};
 use sp_blockchain::HashAndNumber;
 use sp_core::H256;
@@ -30,9 +31,6 @@ use crate::service::Client;
 // `mempool`) so a submission awaiting a permit behind them cannot deadlock the worker loop.
 const WORKERS: usize = 2;
 const JOBS: usize = WORKERS * 2;
-/// Nice increment placing transaction validation at peers' scheduling weight on Linux.
-#[cfg(target_os = "linux")]
-const PEERS_NICE: i32 = 10;
 // reason: includes completion, watch state, shared validity and their Arc allocations.
 const COMPLETION_BYTES: usize = 1024;
 const _: () = assert!(
@@ -280,30 +278,14 @@ pub(crate) struct Queue {
     counts: crate::Counted,
 }
 
-#[cfg(target_os = "linux")]
-fn worker_start() -> impl Fn(usize) + Send + Sync {
-    // reason: reading the calling thread's own priority cannot fail on Linux.
-    let nice =
-        rustix::process::getpriority_process(None).expect("a thread can read its own priority");
-    move |_| {
-        // reason: nice is in [-20, 19], so nice + PEERS_NICE stays at or above the inherited
-        // priority and Linux clamps values above 19.
-        rustix::process::setpriority_process(None, nice + PEERS_NICE)
-            .expect("a thread can lower its own priority");
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn worker_start() -> impl Fn(usize) + Send + Sync {
-    |_| {}
-}
-
-/// Builds the dedicated validation thread pool, running at peers' scheduling weight on Linux.
+/// Builds the dedicated validation thread pool, running at the peers' weight.
 pub(crate) fn threads() -> Result<Arc<rayon::ThreadPool>, PoolError> {
+    let weight = PeerWeight::below_caller();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(WORKERS)
         .thread_name(|index| format!("shukuzo-val-{index}"))
-        .start_handler(worker_start())
+        // reason: a thread can always lower its own priority.
+        .start_handler(move |_| weight.take().expect("a thread can lower its priority"))
         .build()
         .map_err(|error| PoolError::StartValidationThreads(Box::new(error)))?;
     Ok(Arc::new(pool))

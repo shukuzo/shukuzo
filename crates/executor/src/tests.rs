@@ -1166,8 +1166,9 @@ fn worker_form_compiles_when_priority_change_fails() {
         reason = "isolate thread priority mutation to a child thread"
     )]
     std::thread::spawn(move || {
-        shukuzo_wasm_form::background(shukuzo_wasm_form::capture_background()).unwrap();
-        shukuzo_wasm_form::background(shukuzo_wasm_form::capture_background()).unwrap();
+        for _ in 0..2 {
+            shukuzo_wasm_form::PeerWeight::below_caller().take().unwrap();
+        }
         let form = executor.worker_form(&hash, move || Ok(Arc::from(wasm))).unwrap();
         drop(form.wait(None).unwrap());
     })

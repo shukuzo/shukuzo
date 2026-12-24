@@ -36,7 +36,7 @@ use shukuzo_executor::PendingForm;
 use shukuzo_store::frame::{self, FrameError, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{Store, StoreError, ethereum};
-use shukuzo_wasm_form::FormFile;
+use shukuzo_wasm_form::{FormFile, PeerWeight};
 use shukuzo_workers::shared_page::{ChainEventUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::H256;
@@ -89,25 +89,6 @@ const MAX_FLIGHT_REQUEST_BYTES: usize = 1 << 10;
 
 /// Stack size for dedicated boundary lane OS threads.
 const BOUNDARY_THREAD_STACK_BYTES: usize = 2 << 20;
-
-/// Lowers the calling boundary lane thread's scheduling priority by 10 nice points on Linux so
-/// RPC reads yield to consensus and block import.
-fn lower_lane_priority() {
-    cfg_select! {
-        target_os = "linux" => {
-            const LANE_NICE_STEP: i32 = 10;
-            const MAX_NICE: i32 = 19;
-            // reason: reading the calling thread's own priority cannot fail on Linux.
-            let nice = rustix::process::getpriority_process(None)
-                .expect("a thread can read its own priority");
-            let target = nice.saturating_add(LANE_NICE_STEP).min(MAX_NICE);
-            // reason: `target` is at or above the inherited nice value and clamped to `MAX_NICE`.
-            rustix::process::setpriority_process(None, target)
-                .expect("a thread can lower its own priority");
-        }
-        _ => {}
-    }
-}
 
 /// Admitted Flight SQL statement held on an async Flight-lane socket until Reply 2 (`FlightEnding`).
 pub struct AdmittedFlight {
@@ -564,6 +545,7 @@ impl Server {
         let shared = Arc::new(
             Budget::try_new(BOUNDARY_TOTAL_BYTES).expect("boundary total budget is positive"),
         );
+        let weight = PeerWeight::below_caller();
         for (name, stream) in labeled {
             let services_clone = Arc::clone(services);
             let shared_clone = Arc::clone(&shared);
@@ -579,7 +561,8 @@ impl Server {
                 .stack_size(BOUNDARY_THREAD_STACK_BYTES)
                 .spawn(move || {
                     let _disconnect_guard = guard;
-                    lower_lane_priority();
+                    // reason: a thread can always lower its own priority.
+                    weight.take().expect("a thread can lower its priority");
                     serve_connection(&thread_socket, &services_clone, &shared_clone, generation);
                 });
             match spawned {
@@ -3971,19 +3954,5 @@ mod tests {
         lanes.finish();
         drop(services);
         node.shutdown().await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn boundary_lane_nice_lowers_only_worker_thread_priority() {
-        let parent_nice = rustix::process::getpriority_process(None).unwrap();
-        let observed = std::thread::spawn(|| {
-            boundary::server::lower_lane_priority();
-            rustix::process::getpriority_process(None).unwrap()
-        })
-        .join()
-        .unwrap();
-        assert_eq!(observed, parent_nice.saturating_add(10).min(19));
-        assert_eq!(rustix::process::getpriority_process(None).unwrap(), parent_nice);
     }
 }

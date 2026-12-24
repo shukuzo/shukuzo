@@ -51,6 +51,8 @@ use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
 #[cfg(target_os = "linux")]
 use shukuzo_store::frame::ReadGate;
 use shukuzo_store::{SeedableRandomState, Store, StoreError};
+#[cfg(target_os = "linux")]
+use shukuzo_wasm_form::PeerWeight;
 use shukuzo_workers::budget::BudgetError;
 #[cfg(target_os = "linux")]
 use shukuzo_workers::pool::{self, Limits, Pool, Running, Started};
@@ -1631,19 +1633,15 @@ async fn prepare_serving_pool(
     let Some(sockets) = flight else {
         return Ok((None, pool::ServingPool::try_standalone(&limits)?));
     };
-    let nice =
-        rustix::process::getpriority_process(None).expect("a thread can read its own priority");
-    let target = nice.saturating_add(10).min(19_i32);
+    let weight = PeerWeight::below_caller();
     // reason: dropping a runtime in the start's async context panics in Tokio, so the read
     // runtime moves into `SqlReads` as soon as it is built and only `SqlReads` drops it.
     // Sized strictly from `cpus` (`cpus` gated store passes plus declaration/capture headroom).
     let reads_runtime = tokio::runtime::Builder::new_current_thread()
         .thread_name("shukuzo-read")
         .max_blocking_threads(cpus.get().saturating_add(2))
-        .on_thread_start(move || {
-            rustix::process::setpriority_process(None, target)
-                .expect("a thread can lower its own priority");
-        })
+        // reason: a thread can always lower its own priority.
+        .on_thread_start(move || weight.take().expect("a thread can lower its priority"))
         .build()?;
     let reads = reads_runtime.handle().clone();
     let reads_runtime = SqlReads(Some(reads_runtime));

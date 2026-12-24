@@ -120,13 +120,14 @@ sp-trie.workspace = true
 smallvec.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["net", "process", "std"] }
+rustix = { workspace = true, features = ["net", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2.workspace = true
 
 [dev-dependencies]
 nix = { workspace = true, features = ["fs", "signal", "term"] }
+rustix = { workspace = true, features = ["process"] }
 wat.workspace = true
 jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "macros", "server"] }
 shukuzo-test-support = { workspace = true, features = ["node"] }

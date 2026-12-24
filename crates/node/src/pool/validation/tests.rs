@@ -983,14 +983,8 @@ async fn submission_waits_for_a_validation_permit_instead_of_dropping() {
     node.shutdown().await;
 }
 
-#[cfg(target_os = "linux")]
-fn thread_nice() -> Option<i32> {
-    Some(rustix::process::getpriority_process(None).unwrap())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn thread_nice() -> Option<i32> {
-    None
+fn thread_nice() -> i32 {
+    rustix::process::getpriority_process(None).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -999,7 +993,7 @@ async fn validation_threads_run_on_dedicated_workers_at_peers_weight() {
     let queue = node.queue();
     let at = node.at(node.runtime(Some(validity()), 3));
     let tx = transaction(development::extrinsic(37));
-    let parent_nice = thread_nice();
+    let caller = thread_nice();
     let (observed_tx, observed_rx) = oneshot::channel();
     queue.counts.once(crate::probe::Site::Validating, move || {
         let name = String::from(std::thread::current().name().unwrap_or(""));
@@ -1015,11 +1009,10 @@ async fn validation_threads_run_on_dedicated_workers_at_peers_weight() {
     let (name, nice) =
         tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, observed_rx).await.unwrap().unwrap();
     assert!(name.starts_with("shukuzo-val-"), "unexpected validation thread name: {name}");
-    if let Some(parent) = parent_nice {
-        let expected = parent.saturating_add(10).min(19);
-        assert_eq!(nice, Some(expected));
-        assert_eq!(thread_nice(), Some(parent));
+    if cfg!(target_os = "linux") {
+        assert_eq!(nice, (caller + 10).min(19));
     }
+    assert_eq!(thread_nice(), caller);
     drop((completed, tx, at, queue));
     node.shutdown().await;
 }

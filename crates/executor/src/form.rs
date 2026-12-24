@@ -14,7 +14,7 @@ use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::{Condvar, Mutex};
 use rustix::event::{self, PollFd, PollFlags};
 use sc_executor::error::WasmError;
-use shukuzo_wasm_form::{Background, Directory, FormFile};
+use shukuzo_wasm_form::{Directory, FormFile, PeerWeight};
 use sp_version::RuntimeVersion;
 use wasmparser::{Parser, Payload, TypeRef};
 use wasmtime::{Engine, Module};
@@ -350,7 +350,7 @@ impl Compiler {
             None => Arc::new(Directory::temporary().map_err(access)?),
         };
         let pages = shared.heap_pages;
-        let background = shared.background;
+        let weight = shared.compiler_weight;
         let queue =
             Arc::new(Queue { jobs: Mutex::new(Some(VecDeque::new())), ready: Condvar::new() });
         let jobs = Arc::clone(&queue);
@@ -361,7 +361,7 @@ impl Compiler {
         )]
         let _ = thread::Builder::new()
             .name(String::from("runtime-forms"))
-            .spawn(move || compile(&jobs, &engine, pages, background))
+            .spawn(move || compile(&jobs, &engine, pages, weight))
             .map_err(access)?;
         Ok(Self { directory, queue })
     }
@@ -378,8 +378,8 @@ impl Drop for Compiler {
     }
 }
 
-fn compile(queue: &Queue, engine: &Engine, pages: u32, background: Background) {
-    if let Err(error) = shukuzo_wasm_form::background(background) {
+fn compile(queue: &Queue, engine: &Engine, pages: u32, weight: PeerWeight) {
+    if let Err(error) = weight.take() {
         tracing::warn!(
             target: "shukuzo::executor",
             %error,

@@ -32,7 +32,7 @@ use std::sync::Arc;
 use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
 #[cfg(target_os = "linux")]
 use rustix::process::{self, Pid};
-use shukuzo_wasm_form::FormFile;
+use shukuzo_wasm_form::{FormFile, PeerWeight};
 #[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 #[cfg(target_os = "linux")]
@@ -376,7 +376,7 @@ pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
     };
 
     // Clients wait for this process, so it yields to the node and still outweighs the SQL workers.
-    shukuzo_wasm_form::background(shukuzo_wasm_form::capture_background())?;
+    PeerWeight::below_caller().take()?;
     let _ = zygote::install_isolation(grants)?;
     zygote::harden_child(header.parent)?;
     let form_receiver: FormReceiver = Arc::new(|_code_hash, file| {

@@ -9404,7 +9404,6 @@ dependencies = [
  "prost 0.14.4",
  "rayon",
  "redb",
- "rustix 1.1.6",
  "rustyline",
  "sc-block-builder",
  "sc-chain-spec",
@@ -9441,6 +9440,7 @@ dependencies = [
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
+ "shukuzo-wasm-form",
  "shukuzo-workers",
  "sp-api",
  "sp-blockchain",
@@ -10076,7 +10076,7 @@ dependencies = [
 name = "shukuzo-wasm-form"
 version = "0.1.2"
 dependencies = [
- "libc",
+ "rustix 1.1.6",
  "tempfile",
  "wasmtime 50.0.4",
 ]

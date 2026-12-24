@@ -120,75 +120,30 @@ impl FormFile {
     }
 }
 
-#[cfg(target_os = "linux")]
-const MAX_NICE: libc::c_int = 19;
+/// Nice steps between the node's own threads and their peers.
+const PEER_STEPS: i32 = 10;
 
-#[cfg(target_os = "linux")]
-const NICE_STEP: libc::c_int = 10;
+/// The scheduling weight of the threads and processes that work beside the node's own, so that
+/// import and consensus run first.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerWeight(i32);
 
-#[cfg(target_os = "linux")]
-fn current_nice() -> libc::c_int {
-    // SAFETY: __errno_location returns a valid pointer to this thread's errno slot.
-    let errno = unsafe { libc::__errno_location() };
-    // SAFETY: errno points to this thread's writable errno slot.
-    unsafe { *errno = 0_i32 };
-    // SAFETY: PRIO_PROCESS with id zero reads the calling thread's nice value.
-    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-    assert!(
-        nice != -1_i32 || io::Error::last_os_error().raw_os_error() == Some(0_i32),
-        "a thread can read its own priority"
-    );
-    nice
-}
-
-/// Relative background scheduling weight captured from the node thread.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-pub struct Background(libc::c_int);
-
-/// Relative background scheduling weight captured from the node thread.
-#[cfg(not(target_os = "linux"))]
-#[derive(Clone, Copy)]
-pub struct Background;
-
-/// Captures the calling thread's weight so background peers share one relative priority.
-#[cfg(target_os = "linux")]
-pub fn capture_background() -> Background {
-    Background(current_nice().saturating_add(NICE_STEP).min(MAX_NICE))
-}
-
-/// Captures the calling thread's weight so background peers share one relative priority.
-#[cfg(not(target_os = "linux"))]
-pub const fn capture_background() -> Background {
-    Background
-}
-
-/// Lowers the calling thread to `weight`.
-#[cfg(target_os = "linux")]
-pub fn background(weight: Background) -> io::Result<()> {
-    // SAFETY: PRIO_PROCESS with id zero sets the calling thread's nice value on Linux.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, weight.0) } != 0_i32 {
-        return Err(io::Error::last_os_error());
+impl PeerWeight {
+    /// The weight below the calling thread's.
+    pub fn below_caller() -> Self {
+        // reason: a thread can always read its own priority.
+        let caller = rustix::process::getpriority_process(None).expect("a thread has a priority");
+        Self(caller + PEER_STEPS)
     }
-    Ok(())
-}
 
-/// Lowers the calling thread to `weight`.
-#[cfg(target_os = "macos")]
-pub fn background(_weight: Background) -> io::Result<()> {
-    // SAFETY: the background class accepts relative priority zero for the calling thread.
-    let error =
-        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0) };
-    if error != 0_i32 {
-        return Err(io::Error::from_raw_os_error(error));
+    /// Lowers the calling thread, at most to the lowest priority. Elsewhere than on Linux, where a
+    /// node runs, a priority belongs to the whole process and stays.
+    pub fn take(self) -> io::Result<()> {
+        if cfg!(target_os = "linux") {
+            rustix::process::setpriority_process(None, self.0)?;
+        }
+        Ok(())
     }
-    Ok(())
-}
-
-/// Lowers the calling thread to `weight`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn background(_weight: Background) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]
@@ -207,69 +162,28 @@ mod tests {
         assert_eq!(module.exports().count(), 0);
     }
 
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn background_applies_on_a_child_thread() {
-        let captured = crate::capture_background();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "isolate thread priority mutation to a child thread"
-        )]
-        std::thread::spawn(move || crate::background(captured).unwrap()).join().unwrap();
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
-    fn background_applies_relative_nice() {
-        let initial = crate::current_nice();
-        let captured = crate::capture_background();
+    fn a_thread_takes_the_weight_below_its_caller() {
+        let nice = || rustix::process::getpriority_process(None).unwrap();
+        let caller = nice();
+        let weight = crate::PeerWeight::below_caller();
         #[expect(
             clippy::disallowed_methods,
-            reason = "isolate thread priority mutation to a child thread"
+            reason = "isolate the lowered priority to a child thread"
         )]
-        let applied = std::thread::spawn(move || {
-            crate::background(captured).unwrap();
-            crate::current_nice()
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                weight.take().unwrap();
+                assert_eq!(nice(), (caller + 10).min(19));
+            }
+            for _ in 0..4 {
+                crate::PeerWeight::below_caller().take().unwrap();
+            }
+            assert_eq!(nice(), 19);
         })
         .join()
         .unwrap();
-        assert_eq!(applied, (initial + crate::NICE_STEP).min(crate::MAX_NICE));
-        for starting in [initial.max(12), crate::MAX_NICE] {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "isolate lowered nice setup to a child thread"
-            )]
-            let outcome = std::thread::spawn(move || {
-                // SAFETY: PRIO_PROCESS with id zero lowers only this test thread's nice value.
-                assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, starting) }, 0);
-                let weight = crate::capture_background();
-                crate::background(weight).unwrap();
-                crate::current_nice()
-            })
-            .join()
-            .unwrap();
-            assert_eq!(outcome, crate::MAX_NICE);
-        }
-        // A thread spawned from an already-lowered peer stays at the captured weight.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "verify lazy spawn from a lowered thread does not stack nice steps"
-        )]
-        let nested = std::thread::spawn(move || {
-            crate::background(captured).unwrap();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "nested child simulates lazy compiler startup"
-            )]
-            std::thread::spawn(move || {
-                crate::background(captured).unwrap();
-                crate::current_nice()
-            })
-            .join()
-            .unwrap()
-        })
-        .join()
-        .unwrap();
-        assert_eq!(nested, applied);
+        assert_eq!(nice(), caller);
     }
 }
