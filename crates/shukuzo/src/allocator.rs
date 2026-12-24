@@ -14,18 +14,20 @@ static ALLOCATOR: Allocator = Allocator {};
 mod tests {
     use std::fs;
 
+    use shukuzo_test_utils::wait;
+
     #[test]
     fn purges_quiet_arenas_without_huge_pages() {
         let allocation = vec![0_u8; 64 * 1024 * 1024];
         let address = core::hint::black_box(&allocation).as_ptr().addr();
-        let threads = fs::read_dir("/proc/self/task").expect("read process threads");
-        assert!(
+        // The thread names itself once it runs, which can be after this test has started.
+        wait::until("jemalloc has a background thread", wait::STOP, String::new, || {
+            let threads = fs::read_dir("/proc/self/task").expect("read process threads");
             threads.filter_map(Result::ok).any(|thread| {
                 fs::read_to_string(thread.path().join("comm"))
                     .is_ok_and(|name| name.trim_end() == "jemalloc_bg_thd")
-            }),
-            "jemalloc has no background thread"
-        );
+            })
+        });
 
         // Jemalloc skips the advice when its THP option matches the host mode.
         match fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") {
