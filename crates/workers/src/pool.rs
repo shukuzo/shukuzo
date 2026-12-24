@@ -1919,7 +1919,8 @@ impl<K> Supervisor<K> {
         if live >= parent.warm_cap || parent.has_ask() {
             return false;
         }
-        let min_free = if live == warm {
+        // A spare worker leaves a waiting call its bytes, or it would be stopped for them again.
+        let min_free = if live == warm || self.pending.is_some() {
             parent.warm_cost + parent.admit_cost
         } else {
             parent.warm_cost.saturating_mul(2)
