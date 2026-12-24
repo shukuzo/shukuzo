@@ -1,5 +1,7 @@
 //! Source boundaries selected from one committed catalogue and its published intervals.
 
+use core::ops::RangeInclusive;
+
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 
@@ -49,15 +51,16 @@ impl Holding<'_> {
         published.complete.filter(|start| *start <= self.block)
     }
 
-    /// The first block covered by the authenticated source of this body.
-    pub(crate) fn body_start(&self, blocks_per_file: u32) -> Result<Option<u32>, StoreError> {
+    /// The blocks covered by the authenticated source of this body.
+    pub(crate) fn body_span(
+        &self,
+        blocks_per_file: u32,
+    ) -> Result<Option<RangeInclusive<u32>>, StoreError> {
         let body = self.body(blocks_per_file, None)?;
         Ok(body.map(|source| match source {
-            either::Either::Left(FiledBody::Changes(file)) => {
-                *file.row().1.record().range.blocks().start()
-            }
+            either::Either::Left(FiledBody::Changes(file)) => file.row().1.record().range.blocks(),
             either::Either::Left(FiledBody::Genesis | FiledBody::Snapshot(_))
-            | either::Either::Right(_) => self.block,
+            | either::Either::Right(_) => self.block..=self.block,
         }))
     }
 

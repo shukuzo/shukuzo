@@ -3,7 +3,6 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use redb::ReadableTableMetadata as _;
 use shukuzo_core::block::Block;
 use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::memory::{Budget, Charge};
@@ -104,21 +103,16 @@ impl ReadView {
     pub fn finalized(&self, at: Option<&BlockId<Block>>) -> Result<Option<Finalized>, StoreError> {
         let store = &self.store;
         let published = &self.published;
-        let authorities = Arc::clone(&published.published.authorities);
         let head = self.head().map(|(head, _)| head);
-        // reason: KEY_LOOKUP keeps every authenticated header, including closed blocks.
         let number = match at {
             None => head,
             Some(BlockId::Number(number)) => Some(*number),
-            Some(BlockId::Hash(hash)) => {
-                let numbers = published.key_lookup()?;
-                let found = numbers.get(hash.0)?;
-                match found {
-                    Some(number) => Some(number.value()),
-                    None if numbers.is_empty()? => return Ok(None),
-                    None => return Err(StoreError::UnknownBlock { hash: *hash }),
-                }
-            }
+            Some(BlockId::Hash(hash)) if *hash == store.chain().genesis_hash() => Some(0),
+            Some(BlockId::Hash(hash)) => match published.finalized_number(hash)? {
+                Some(number) => Some(number),
+                None if head.is_none() => return Ok(None),
+                None => return Err(StoreError::UnknownBlock { hash: *hash }),
+            },
         };
         let (Some(number), Some(head)) = (number, head) else { return Ok(None) };
         availability::through(&(number..=number), head)?;
@@ -129,7 +123,9 @@ impl ReadView {
                 None,
             )));
         }
-        if let Some(header) = authorities.head().filter(|header| header.header().number == number) {
+        if let Some(header) =
+            published.published.authorities.head().filter(|header| header.header().number == number)
+        {
             return Ok(Some(header.clone()));
         }
         let appended = published.published.appended;
@@ -452,10 +448,13 @@ impl ReadView {
             let floor =
                 facts.first_kept.max(facts.first_body(self.store.pruning(), self.pin_floor));
             let allowed = (*blocks.start()).max(floor)..=*blocks.end();
-            if !allowed.contains(&first) || !self.holds_body_at(first, head.header().number)? {
-                return Err(StoreError::MissingHistory { block: first });
-            }
-            allowed
+            body_extent(
+                &self.published,
+                &allowed,
+                first,
+                direction,
+                self.store.chain().blocks_per_file(),
+            )?
         } else {
             let states = self.published.published.states(head.header().number);
             let origin = self.published.history_start(self.store.chain().blocks_per_file())?;
@@ -691,24 +690,31 @@ impl ReadView {
             self.published.published.committed.map(|head| head.number()),
         )
     }
+}
 
-    fn holds_body_at(&self, block: u32, head: u32) -> Result<bool, StoreError> {
-        let catalogue = &self.published.published.catalogue;
-        let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Extrinsics));
-        if import::index::prepare::covered(catalogue, &changes, block).is_some() {
-            return Ok(true);
-        }
-        let snapshot =
-            crate::file::Kind::Storage(crate::file::Storage::Snapshot(Entry::Extrinsics));
-        if import::index::prepare::covered(catalogue, &snapshot, block).is_some() {
-            return Ok(true);
-        }
-        let rows = self.published.block_rows()?;
-        Ok(crate::block::rows_in(rows, block..=block, head)?
-            .next()
-            .transpose()?
-            .is_some_and(|(_, row)| row.value().body.is_some()))
+/// The run of held bodies in `allowed` from `first` on in `direction`.
+fn body_extent(
+    published: &Committed,
+    allowed: &RangeInclusive<u32>,
+    first: u32,
+    direction: import::Direction,
+    per_file: u32,
+) -> Result<RangeInclusive<u32>, StoreError> {
+    let mut last = None;
+    let mut next = Some(first);
+    // Bound: each step moves at least one block toward the end of `allowed`.
+    while let Some(block) = next.filter(|block| allowed.contains(block)) {
+        let Some(span) = published.holding(block).body_span(per_file)? else { break };
+        (last, next) = match direction {
+            import::Direction::Forward => (Some(*span.end()), span.end().checked_add(1)),
+            import::Direction::Reverse => (Some(*span.start()), span.start().checked_sub(1)),
+        };
     }
+    let last = last.ok_or(StoreError::MissingHistory { block: first })?;
+    Ok(match direction {
+        import::Direction::Forward => first..=last.min(*allowed.end()),
+        import::Direction::Reverse => last.max(*allowed.start())..=first,
+    })
 }
 
 pub(crate) fn selected_runtime_through(

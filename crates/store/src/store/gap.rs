@@ -358,8 +358,8 @@ impl Store {
         // Bound: Skip one held body range until a hole or a block below the floor.
         while top >= floor {
             let holding = committed.holding(top);
-            let Some(first) = holding.body_start(per_file)? else { break };
-            top = first.saturating_sub(1);
+            let Some(span) = holding.body_span(per_file)? else { break };
+            top = span.start().saturating_sub(1);
         }
         if top < floor {
             return Ok(None);
@@ -367,7 +367,7 @@ impl Store {
         let boundary = floor.max(top / per_file * per_file);
         let mut first = top;
         // Bound: Step back one missing body until a held body or the file boundary or floor.
-        while first > boundary && committed.holding(first - 1).body_start(per_file)?.is_none() {
+        while first > boundary && committed.holding(first - 1).body_span(per_file)?.is_none() {
             first -= 1;
         }
         let origin = crate::store::blockchain::Read::owned(self)

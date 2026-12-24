@@ -1369,7 +1369,7 @@ fn require_lookup_input(
     let mut charge = crate::import::charge(Some(budget), 0)?;
     if matches!(entry, Entry::Extrinsics) || occurrence == Occurrence::Signers {
         if !availability::holds_body(store, &published.published, block)
-            || published.holding(block).body_start(store.chain().blocks_per_file())?.is_none()
+            || published.holding(block).body_span(store.chain().blocks_per_file())?.is_none()
         {
             return Err(StoreError::MissingHistory { block });
         }

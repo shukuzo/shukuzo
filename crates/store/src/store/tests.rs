@@ -4953,3 +4953,57 @@ pub(crate) fn warped(path: &Path, target: u32, storage: sp_storage::Storage) -> 
     .unwrap();
     store
 }
+
+#[test]
+fn kept_extent_serves_genesis_and_stops_at_interior_body_holes() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = keyed_through(directory.path(), 5);
+    let hole_hash = sp_blockchain::HeaderBackend::hash(&*store, 3).unwrap().unwrap();
+    let write = store.core.db.begin_write().unwrap();
+    let _ = write
+        .open_table(crate::block::BODIES)
+        .unwrap()
+        .remove(crate::block::Key { number: 3, hash: hole_hash.0 })
+        .unwrap();
+    store.commit_flushed(write, store.core.facts()).unwrap();
+
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    assert_eq!(
+        view.kept_extent(&head, &Entry::Extrinsics, 0..=0, import::Direction::Forward).unwrap().0,
+        0..=0
+    );
+    let (forward, refusal) =
+        view.kept_extent(&head, &Entry::Extrinsics, 0..=5, import::Direction::Forward).unwrap();
+    assert_eq!(forward, 0..=2);
+    assert!(matches!(refusal, Some(StoreError::MissingHistory { block: 3 })), "{refusal:?}");
+    let (reverse, refusal) =
+        view.kept_extent(&head, &Entry::Extrinsics, 0..=5, import::Direction::Reverse).unwrap();
+    assert_eq!(reverse, 4..=5);
+    assert!(matches!(refusal, Some(StoreError::MissingHistory { block: 3 })), "{refusal:?}");
+    assert!(matches!(
+        view.kept_extent(&head, &Entry::Extrinsics, 3..=5, import::Direction::Forward),
+        Err(StoreError::MissingHistory { block: 3 })
+    ));
+}
+
+#[test]
+fn genesis_is_found_by_its_hash_before_the_backfill_ends() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let top = [(b"key".to_vec(), b"value".to_vec())].into();
+    let storage = sp_storage::Storage { top, children_default: Default::default() };
+    let store = warped(directory.path(), 3, storage);
+    let genesis = store.chain().genesis_hash();
+    // reason: a warp records no number for genesis, and the backfill does so only at its end.
+    let write = store.core.db.begin_write().unwrap();
+    let _ = write.open_table(KEY_LOOKUP).unwrap().remove(genesis.0).unwrap().unwrap();
+    store.commit_flushed(write, store.core.facts()).unwrap();
+    let view = store.read_view();
+    let finalized = |hash| view.finalized(Some(&sp_runtime::generic::BlockId::Hash(hash)));
+    assert_eq!(finalized(genesis).unwrap().unwrap().hash(), genesis);
+    let missing = H256::repeat_byte(9);
+    assert!(matches!(
+        finalized(missing),
+        Err(StoreError::UnknownBlock { hash }) if hash == missing
+    ));
+}
