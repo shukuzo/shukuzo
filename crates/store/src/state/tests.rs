@@ -1240,3 +1240,31 @@ fn trie_rows_first_uses_stored_hash_for_v1_and_reads_values_for_v0() {
     let v0_found = flat_first_payload(StateVersion::V0, 0x22);
     assert_eq!(v0_found, Some((v0_key, Payload::Inline(Box::from(v0_bytes.as_slice())))));
 }
+
+#[test]
+fn historical_node_refuses_odd_nibble_prefix_on_hashed_short_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = b"short".to_vec();
+    let value = vec![0x42_u8; 64];
+    let value_hash = BlakeTwo256::hash(&value);
+    let chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(key.clone(), Some(value.clone()))],
+    )]);
+    let store = chain.open(directory.path(), None);
+    let genesis = chain.headers[0].clone();
+    let (next, changes) = chain.child(&store, &genesis, (&b"next"[..], vec![1]), &[]);
+    crate::store::tests::import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
+    crate::store::backend::tests::finalize(&store, &[&next], chain.justify(&next), Vec::new())
+        .unwrap();
+    crate::store::tests::drain(&store);
+    let state = sc_client_api::backend::Backend::state_at(
+        &*store,
+        genesis.hash(),
+        sc_client_api::backend::TrieCacheContext::Untrusted,
+    )
+    .unwrap();
+    crate::nodes::tests::clear(&state.flat().cache);
+    assert_eq!(state.flat().node(None, &value_hash, &(&key, None)).unwrap(), Some(value));
+    assert_eq!(state.flat().node(None, &value_hash, &(&key, Some(0))).unwrap(), None);
+}

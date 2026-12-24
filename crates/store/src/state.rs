@@ -1301,7 +1301,8 @@ impl FlatStorage {
         let entry = Entry::of(prefix.0);
         let element = merkle.position(entry.bytes()).and_then(|index| merkle.elements().get(index));
         // reason: trie-db reads a value node under its whole key.
-        if let Some(Element::Short { key, hashed: true, value }) = element
+        if prefix.1.is_none()
+            && let Some(Element::Short { key, hashed: true, value }) = element
             && value.as_ref() == hash.as_bytes()
         {
             return self.layered(self.layers(&self.branch), None, key, &mut |stored| {
