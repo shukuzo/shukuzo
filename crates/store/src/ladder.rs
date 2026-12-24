@@ -39,10 +39,10 @@ pub struct Page {
 impl Page {
     fn end<E>(&self, prefix: &[u8]) -> Result<End, PageError<E>> {
         if self.complete {
-            return Ok(End::Prefix(Vec::from(prefix)));
+            return Ok(End(crate::state::prefix_end(prefix, Vec::from)));
         }
         let Some((last, _)) = self.rows.last() else { return Err(PageError::Malformed) };
-        Ok(End::Through(last.clone()))
+        Ok(End(Some(after(last))))
     }
 }
 
@@ -198,7 +198,7 @@ impl StateCache {
                 let _ = trie.take(key, &found, ReadKind::Key);
                 return Ok(Some(found));
             }
-            if matches!(covered, Some(End::Prefix(done)) if prefix.starts_with(done)) {
+            if covered.is_some_and(|end| end.covers_prefix(prefix)) {
                 return Ok(None);
             }
             trie.miss(key)
@@ -223,39 +223,25 @@ impl StateCache {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum End {
-    Through(Vec<u8>),
-    Prefix(Vec<u8>),
-}
+/// The first key past one covered interval, which is unbounded where there is none.
+#[derive(Debug)]
+struct End(Option<Vec<u8>>);
 
 impl End {
     fn capacity(&self) -> usize {
-        match self {
-            Self::Through(key) | Self::Prefix(key) => key.capacity(),
-        }
+        self.0.as_ref().map(Vec::capacity).unwrap_or(0)
     }
 
     fn covers(&self, key: &[u8]) -> bool {
-        match self {
-            Self::Through(last) => key <= last.as_slice(),
-            Self::Prefix(prefix) => key.starts_with(prefix),
-        }
+        self.0.as_deref().is_none_or(|end| key < end)
+    }
+
+    fn covers_prefix(&self, prefix: &[u8]) -> bool {
+        self.0.as_deref().is_none_or(|end| prefix < end && !end.starts_with(prefix))
     }
 
     fn is_extended_by(&self, candidate: &Self) -> bool {
-        match (self, candidate) {
-            (Self::Through(current), Self::Through(other)) => other > current,
-            (Self::Through(current), Self::Prefix(prefix)) => {
-                current.starts_with(prefix) || current.as_slice() < prefix.as_slice()
-            }
-            (Self::Prefix(prefix), Self::Through(other)) => {
-                !other.starts_with(prefix) && other.as_slice() > prefix.as_slice()
-            }
-            (Self::Prefix(current), Self::Prefix(other)) => {
-                current.starts_with(other) && current != other
-            }
-        }
+        self.0.as_deref().is_some_and(|end| candidate.covers(end))
     }
 }
 
@@ -612,5 +598,46 @@ mod tests {
         assert_eq!(budget.remaining(), budget.limit());
         assert_eq!(*fetch.gets.lock(), 0);
         assert_eq!(fetch.pages.lock().as_slice(), &[0]);
+    }
+
+    #[test]
+    fn merged_prefix_and_included_pages_keep_full_interval_coverage() {
+        let mut trie = Trie::new(Charge::default());
+        let (reply_id, _) = trie.miss(&[0x01, 0x05]).unwrap();
+        let complete = Page { rows: Vec::new(), complete: true };
+        trie.keep(
+            &[0x01, 0x05],
+            reply_id,
+            &[0x01, 0x05],
+            complete.end::<Infallible>(&[0x01, 0x05]).unwrap(),
+            complete,
+        );
+        let (reply_id, _) = trie.miss(&[0x01, 0x00]).unwrap();
+        let partial = Page { rows: vec![(vec![0x01, 0x05], vec![1])], complete: false };
+        trie.keep(
+            &[0x01, 0x00],
+            reply_id,
+            &[0x01, 0x00],
+            partial.end::<Infallible>(&[]).unwrap(),
+            partial,
+        );
+        assert_eq!(trie.pages.len(), 1);
+        assert!(trie.coverage(&[0x01, 0x02]).is_some());
+        assert!(trie.coverage(&[0x01, 0x05, 0x99]).is_some());
+        assert!(trie.coverage(&[0x01, 0x06]).is_none());
+
+        let fetch = MemoryFetch {
+            rows: BTreeMap::from([(vec![0x01, 0x06], vec![2]), (vec![0x01, 0x07], vec![3])]),
+            gets: Mutex::new(0),
+            pages: Mutex::new(Vec::new()),
+        };
+        let budget = Arc::new(Budget::try_new(frame::CALL_BYTES).unwrap());
+        let cache = StateCache::new(&budget);
+        assert_eq!(
+            cache.next(&fetch, None, &[], &[0x01, 0x05], Seek::At).unwrap(),
+            Some(vec![0x01, 0x06])
+        );
+        assert_eq!(cache.next(&fetch, None, &[0x01, 0x05], &[0x01, 0x05], Seek::At).unwrap(), None);
+        assert_eq!(fetch.pages.lock().len(), 1);
     }
 }
