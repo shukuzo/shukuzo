@@ -64,7 +64,7 @@ pub(crate) fn run() {
         let count = Compact::<u32>::decode(&mut input).unwrap().0;
         let mut found = 0;
         let _ = scanner
-            .scan::<(), _>(&mut input, count, &mut Charge::default(), |_, _, values| {
+            .scan_members::<(), _>(&mut input, count, &mut Charge::default(), |_, _, values| {
                 found += values.len();
                 ControlFlow::Continue(())
             })

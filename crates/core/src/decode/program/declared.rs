@@ -304,7 +304,6 @@ fn member_error(error: AlignmentError, member: &str) -> AlignmentError {
         | AlignmentError::MissingSs58Format
         | AlignmentError::Nesting
         | AlignmentError::OutsideDomain
-        | AlignmentError::Schema(_)
         | AlignmentError::UnexpectedTrailingBytes => return error,
     };
     AlignmentError::Decode(DecodeError::MissingDeclaration { path })
@@ -816,7 +815,7 @@ impl Compiler<'_, '_> {
             Leaf::Bool => Skip::Walk(self.walk(Walk::Bool)),
             Leaf::Char => Skip::Walk(self.walk(Walk::Char)),
             Leaf::Str => Skip::Walk(self.walk(Walk::Prefixed { text: true })),
-            Leaf::Wide => self.fixed(32),
+            Leaf::Wide => self.fixed(program::WIDE_BYTES),
             Leaf::Compact(width) => Skip::Walk(self.walk(Walk::Compact(width))),
             Leaf::Signed(width) | Leaf::Unsigned(width) => self.fixed_codec(width.bytes()),
             Leaf::Account(_) | Leaf::Bytes(_) => return Err(AlignmentError::Incompatible),

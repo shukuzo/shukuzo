@@ -1972,7 +1972,6 @@ fn alignment_error(error: AlignmentError) -> StoreError {
     match error {
         AlignmentError::Memory(error) => StoreError::from(error),
         AlignmentError::Decode(error) => StoreError::from(error).reservation(),
-        AlignmentError::Schema(error) => StoreError::from(error),
         AlignmentError::Arrow(error) => StoreError::from(*error),
         AlignmentError::Nesting => StoreError::from(SchemaError::NestingTooDeep { ty: 0 }),
         AlignmentError::Empty

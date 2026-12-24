@@ -93,7 +93,7 @@ pub(crate) fn run() {
                     let mut cursor = input.as_slice();
                     let mut records = Vec::with_capacity(count);
                     let _ = program
-                        .scan::<(), _>(
+                        .scan_members::<(), _>(
                             &mut cursor,
                             count as u32,
                             &mut Charge::default(),
@@ -101,7 +101,10 @@ pub(crate) fn run() {
                                 records.push(Record {
                                     position,
                                     bytes: record.len(),
-                                    values: values.to_vec(),
+                                    values: values
+                                        .iter()
+                                        .map(|member| (member.ty(), member.range().clone()))
+                                        .collect(),
                                 });
                                 ControlFlow::Continue(())
                             },

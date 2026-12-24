@@ -350,10 +350,6 @@ pub(crate) struct Node {
 }
 
 impl Variant {
-    fn count(&self) -> usize {
-        self.arms.len()
-    }
-
     fn arm(&self, position: usize) -> Option<OpId> {
         *self.arms.get(position).expect("a position names an arm")
     }
@@ -570,31 +566,6 @@ impl Program {
         }
         .skip(self.layout.pass, input, decode::NESTED_TYPES)
         .map_err(|error| self.layout.refusal(None, 0, error))
-    }
-
-    #[cfg(feature = "testing")]
-    /// Passes over `count` values of the root, each validated as an unselected value is, and
-    /// lends each value's position, its bytes and the values of the types this program reports
-    /// to `each`: each as its type and its range in those bytes, in encoding order, a value before
-    /// the values inside it. A callback break returns its value with the input just past that record.
-    /// `admit` holds the count, walk and report allocations.
-    pub fn scan<
-        'input,
-        Stop,
-        Each: FnMut(u32, &'input [u8], &[(u32, Range<usize>)]) -> ControlFlow<Stop>,
-    >(
-        &self,
-        input: &mut &'input [u8],
-        count: u32,
-        admit: &mut Charge,
-        mut each: Each,
-    ) -> Result<ControlFlow<Stop>, DecodeError> {
-        let mut ranges = Vec::new();
-        self.scan_members(input, count, admit, |at, value, members| {
-            ranges.clear();
-            ranges.extend(members.iter().map(|member| (member.ty, member.range.clone())));
-            each(at, value, &ranges)
-        })
     }
 
     /// Validates each value and reports the encoding of each selected member.
@@ -1266,6 +1237,34 @@ fn arm_of(choices: &[usize], start: usize) -> usize {
     *choices.get(start).expect("a start names an input")
 }
 
+/// Counting-sorts `items` by arm index into `ends` (end offsets) and `order`.
+fn group_by_arm<I: ExactSizeIterator<Item = usize> + Clone>(
+    admit: &mut Charge,
+    ends: &mut Vec<usize>,
+    order: &mut Vec<usize>,
+    items: I,
+) -> Result<(), DecodeError> {
+    let choices = items.clone().fold(0, usize::max) + 1;
+    room(admit, ends, choices)?;
+    room(admit, order, items.len())?;
+    ends.resize(choices, 0);
+    for arm in items.clone() {
+        *ends.get_mut(arm).expect("an arm is below the count of arms") += 1;
+    }
+    let mut total = 0;
+    for count in ends.iter_mut() {
+        total += *count;
+        *count = total - *count;
+    }
+    order.resize(items.len(), 0);
+    for (index, arm) in items.enumerate() {
+        let place = ends.get_mut(arm).expect("an arm is below the count of arms");
+        *order.get_mut(*place).expect("a place lies within the order") = index;
+        *place += 1;
+    }
+    Ok(())
+}
+
 /// The rows of its columns an op writes for the inputs it decodes together: consecutive from the
 /// first, or one listed per input in ascending order, the rows between left null.
 #[derive(Clone, Copy)]
@@ -1431,7 +1430,7 @@ fn fields(
     });
 }
 
-const WIDE_BYTES: usize = 32;
+pub(crate) const WIDE_BYTES: usize = 32;
 
 fn wide_values(
     values: &mut FixedSizeBinaryBuilder,
@@ -1704,7 +1703,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
     }
 
     /// Like [`Self::extend`], supplying a block-bound resolver for any selected `ModuleError`.
-    fn extend_with(
+    pub fn extend_with(
         mut self,
         inputs: &mut [&'input [u8]],
         errors: Option<(u32, &mut dyn ErrorResolver)>,
@@ -1769,9 +1768,11 @@ impl<'program, 'input> Decoder<'program, 'input> {
         let at = self.rows;
         self.grow_rows(1, admit)?;
         match program.root.resolve(&program.ops) {
-            Op::Encoded(encoded) => encoded
-                .delimited(&mut self.run(admit), value, at)
-                .map_err(|error| program.refusal(Some(encoded.node()), at, error))?,
+            Op::Encoded(encoded) => {
+                encoded
+                    .delimited(&mut self.run_with(admit, None), value, at)
+                    .map_err(|error| program.refusal(Some(encoded.node()), at, error))?
+            }
             Op::Null { node: _, skip: _ } => {}
             // reason: the caller appends only a root whose type maps as an outer enum.
             Op::Skip(_)
@@ -1788,11 +1789,11 @@ impl<'program, 'input> Decoder<'program, 'input> {
     }
 
     /// The batch's arrays, each column extended with nulls to the batch's rows.
-    pub fn finish(self, admit: &mut Charge) -> Result<Column<'program>, DecodeError> {
+    pub fn finish(self, admit: &mut Charge) -> Result<Column, DecodeError> {
         let program = self.program;
         let mut columns = self.columns;
         let value = build(program, &mut columns, NodeId::new(0), self.rows, admit, decode::ARROW)?;
-        Ok(Column { program: core::marker::PhantomData, field: Arc::clone(&program.field), value })
+        Ok(Column { field: Arc::clone(&program.field), value })
     }
 
     /// Admits and counts `count` more rows. The first row past the batch's capacity
@@ -1805,10 +1806,6 @@ impl<'program, 'input> Decoder<'program, 'input> {
         }
         self.rows = rows;
         Ok(())
-    }
-
-    fn run<'run>(&'run mut self, admit: &'run mut Charge) -> Run<'run, 'program, 'input> {
-        self.run_with(admit, None)
     }
 
     fn run_with<'run>(
@@ -1848,9 +1845,7 @@ fn build(
     let node_entry = node.resolve(&program.nodes);
     let data = node_entry.field.data_type();
     let Some(mut values) = entry_mut(columns, node.get()).take() else {
-        admission::builder(admit, data, depth)?;
-        admission::grow(admit, admission::coefficient(data, depth), rows)?;
-        return Ok(arrow::array::new_null_array(data, rows));
+        return decode::null_column(data, rows, admit);
     };
     values.pad(rows);
     Ok(match values {
@@ -2412,26 +2407,9 @@ impl<'input> Run<'_, '_, 'input> {
             return decode(self, first, inputs, at);
         }
         // The inputs in arm order, each arm's in row order: counted, then placed.
-        let choices = arms.iter().fold(first, |most, &arm| most.max(arm)) + 1;
-        room(self.admit, &mut lists.ends, choices)?;
-        room(self.admit, &mut lists.order, arms.len())?;
+        group_by_arm(self.admit, &mut lists.ends, &mut lists.order, arms.iter().copied())?;
         room(self.admit, &mut lists.rows, arms.len())?;
         room(self.admit, &mut lists.cursors, arms.len())?;
-        lists.ends.resize(choices, 0);
-        for &arm in arms {
-            *lists.ends.get_mut(arm).expect("an arm is below the count of arms") += 1;
-        }
-        let mut total = 0;
-        for count in &mut lists.ends {
-            total += *count;
-            *count = total - *count;
-        }
-        lists.order.resize(arms.len(), 0);
-        for (index, &arm) in arms.iter().enumerate() {
-            let place = lists.ends.get_mut(arm).expect("an arm is below the count of arms");
-            *lists.order.get_mut(*place).expect("a place lies within the order") = index;
-            *place += 1;
-        }
         let mut start = 0;
         for &end in &lists.ends {
             let group = lists.order.get(start..end).expect("a group lies within the order");
@@ -2486,30 +2464,13 @@ impl<'input> Run<'_, '_, 'input> {
         // The runs in arm order, each arm's in row order: counted, then placed. An arm no input
         // chose has no runs and writes nothing, its columns not even created.
         let runs = starts.len() - 1;
-        room(self.admit, &mut lists.ends, variant.count())?;
-        room(self.admit, &mut lists.order, runs)?;
-        lists.ends.resize(variant.count(), 0);
         let heads = starts.get(..runs).expect("the runs are the starts before the end");
-        for &start in heads {
-            *lists
-                .ends
-                .get_mut(arm_of(choices, start))
-                .expect("an arm is below the count of arms") += 1;
-        }
-        let mut total = 0;
-        for count in &mut lists.ends {
-            total += *count;
-            *count = total - *count;
-        }
-        lists.order.resize(runs, 0);
-        for (run, &start) in heads.iter().enumerate() {
-            let place = lists
-                .ends
-                .get_mut(arm_of(choices, start))
-                .expect("an arm is below the count of arms");
-            *lists.order.get_mut(*place).expect("a place lies within the order") = run;
-            *place += 1;
-        }
+        group_by_arm(
+            self.admit,
+            &mut lists.ends,
+            &mut lists.order,
+            heads.iter().map(|&start| arm_of(choices, start)),
+        )?;
         let program = self.program;
         let mut start = 0;
         for (position, &end) in lists.ends.iter().enumerate() {
@@ -2741,11 +2702,8 @@ impl<'input> Run<'_, '_, 'input> {
             Skip::Bytes { size: 0, exact: _ } | Skip::Walk(_) => None,
         };
         let whole = size.is_some_and(|size| fits_whole(inputs, &lists.choices, size));
-        if whole
-            && let Some(fixed) = fixed
-            && let Some(validity) = fixed.validity()
-        {
-            self.fixed(fixed, validity, inputs, &lists.choices, first, &lists.rows)?;
+        if whole && let Some(fixed) = fixed {
+            self.fixed(fixed, fixed.validity(), inputs, &lists.choices, first, &lists.rows)?;
             // reason: the choices hold one count for each input.
             for (input, &count) in inputs.iter_mut().zip(&lists.choices) {
                 *input = input

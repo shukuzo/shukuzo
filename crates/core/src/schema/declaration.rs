@@ -206,14 +206,7 @@ pub fn account_path() -> Path<PortableForm> {
 fn bytes(registry: &PortableRegistry, id: u32, length: u32) -> bool {
     let Some(ty) = registry.resolve(id) else { return false };
     let TypeDef::Array(array) = &ty.type_def else { return false };
-    array.len == length && byte(registry, array.type_param.id)
-}
-
-fn byte(registry: &PortableRegistry, id: u32) -> bool {
-    matches!(
-        registry.resolve(id).map(|ty| &ty.type_def),
-        Some(TypeDef::Primitive(TypeDefPrimitive::U8))
-    )
+    array.len == length && schema::is_bytes(registry, array.type_param.id).unwrap_or(false)
 }
 
 pub(crate) fn account(registry: &PortableRegistry, id: u32) -> bool {
@@ -233,7 +226,8 @@ fn module_error(
     fields: &[Field<PortableForm>],
 ) -> bool {
     let [index, error] = fields else { return false };
-    if !byte(registry, index.ty.id) || !bytes(registry, error.ty.id, 4) {
+    if !schema::is_bytes(registry, index.ty.id).unwrap_or(false) || !bytes(registry, error.ty.id, 4)
+    {
         return false;
     }
     let sdk = sp_runtime::ModuleError::type_info();
@@ -324,6 +318,7 @@ impl<'meta> Runtime<'meta> {
     }
 
     /// Resolves outer enums and prepares the runtime from its metadata.
+    #[cfg(any(test, feature = "testing"))]
     pub fn read(metadata: &'meta RuntimeMetadata) -> Result<Self, SchemaError> {
         let registry = schema::registry(metadata).ok_or(SchemaError::MissingRegistry)?;
         let outer = Outer::read(metadata, registry)?;
@@ -378,12 +373,6 @@ impl<'meta> Runtime<'meta> {
         let mut compiler = Compiler::new(self);
         let payload = compiler.fields_tree(id, fields, schema::COLUMN)?;
         compiler.finish(payload)
-    }
-
-    /// Keeps the account node of the address itself, independently of unrelated registry ids.
-    pub fn address(&self, id: u32) -> Result<Address, SchemaError> {
-        let (_, address) = Compiler::new(self).address(id)?;
-        Ok(address)
     }
 
     /// Whether `id` belongs to a recursive type group.

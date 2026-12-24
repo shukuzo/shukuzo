@@ -102,20 +102,20 @@ impl error::Error for StorageError {
 /// Typed key columns whose reconstruction matches every complete storage suffix.
 /// The schema's first roots and ordered hashers come from one portable `StorageInfo`.
 #[derive(Debug)]
-pub struct KeyBatch<'programs> {
-    parts: Vec<Option<Part<'programs>>>,
+pub struct KeyBatch {
+    parts: Vec<Option<Part>>,
 }
 
 #[derive(Debug)]
-enum Part<'programs> {
-    Value { column: Column<'programs> },
+enum Part {
+    Value { column: Column },
     Hash { value: ArrayRef },
 }
 
-impl<'programs> KeyBatch<'programs> {
+impl KeyBatch {
     #[cfg(feature = "testing")]
     /// Keep the charge alive while the returned arrays are in use.
-    pub fn try_new(
+    pub fn try_new<'programs>(
         keys: &'programs [Program],
         hashers: &[StorageHasher],
         suffixes: &[&[u8]],
@@ -127,7 +127,7 @@ impl<'programs> KeyBatch<'programs> {
 
     /// Validates every suffix and builds the selected parts, resolving block-bound errors.
     pub fn selected_with(
-        keys: &'programs [Program],
+        keys: &[Program],
         hashers: &[StorageHasher],
         suffixes: &[&[u8]],
         keep: Option<&[bool]>,
@@ -142,7 +142,7 @@ impl<'programs> KeyBatch<'programs> {
         }
         let count = admission::multiply(suffixes.len(), 2)?;
         admission::vector::<&[u8]>(admit, count)?;
-        admission::vector::<Option<Part<'_>>>(admit, hashers.len())?;
+        admission::vector::<Option<Part>>(admit, hashers.len())?;
         let mut scratch = Vec::with_capacity(count);
         scratch.resize(suffixes.len(), &[][..]);
         scratch.extend_from_slice(suffixes);
@@ -207,7 +207,7 @@ impl<'programs> KeyBatch<'programs> {
 #[derive(Debug)]
 pub struct KeyColumns<'programs> {
     keys: &'programs [Program],
-    batch: KeyBatch<'programs>,
+    batch: KeyBatch,
 }
 
 #[cfg(feature = "testing")]
@@ -223,7 +223,7 @@ impl KeyColumns<'_> {
 #[derive(Debug)]
 pub struct Columns<'batch> {
     keys: core::slice::Iter<'batch, Program>,
-    parts: core::slice::Iter<'batch, Option<Part<'batch>>>,
+    parts: core::slice::Iter<'batch, Option<Part>>,
 }
 
 #[cfg(feature = "testing")]
@@ -259,12 +259,12 @@ fn skip_part(
     Ok(())
 }
 
-fn reversible_part<'program>(
-    program: &'program Program,
+fn reversible_part(
+    program: &Program,
     cursors: &mut [&[u8]],
     errors: Option<&mut (&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
     admit: &mut Charge,
-) -> Result<Part<'program>, StorageError> {
+) -> Result<Part, StorageError> {
     let resolver = if program.uses_errors() {
         errors.map(|(blocks, resolver)| (*blocks, &mut **resolver))
     } else {
@@ -287,11 +287,7 @@ fn reversible_part<'program>(
 }
 
 /// The raw hash bytes of one key part as a fixed-size binary column.
-fn hash_part<'programs>(
-    width: usize,
-    starts: &[&[u8]],
-    admit: &mut Charge,
-) -> Result<Part<'programs>, StorageError> {
+fn hash_part(width: usize, starts: &[&[u8]], admit: &mut Charge) -> Result<Part, StorageError> {
     let bytes = admission::multiply(width, starts.len())?;
     admission::builder_header(admit)?;
     admission::reserve(admit, admission::multiply(bytes, 3)?)?;

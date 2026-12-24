@@ -673,7 +673,7 @@ impl DeclaredStorage {
         errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
         window: &mut Charge,
-    ) -> Result<KeyBatch<'_>> {
+    ) -> Result<KeyBatch> {
         let error_blocks: Vec<u32>;
         let key_errors = match errors {
             Some(errors) => {
@@ -701,7 +701,7 @@ impl DeclaredStorage {
 
     fn assemble_columns(
         &self,
-        keys: &KeyBatch<'_>,
+        keys: &KeyBatch,
         blocks: &[u32],
         decoded_value: Option<&ArrayRef>,
         client: &Client,

@@ -29,12 +29,7 @@ mod declared;
 mod vectors;
 
 /// The key suffix the inverse rebuilds from `key`'s typed `row`.
-fn reencoded(
-    key: &KeyBatch<'_>,
-    parts: &[Declared],
-    hashers: &[StorageHasher],
-    row: usize,
-) -> Vec<u8> {
+fn reencoded(key: &KeyBatch, parts: &[Declared], hashers: &[StorageHasher], row: usize) -> Vec<u8> {
     let mut output = Vec::new();
     for (column, &hasher) in hashers.iter().enumerate() {
         let value = key.column(column).expect("all parts selected");

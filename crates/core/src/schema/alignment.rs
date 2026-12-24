@@ -16,7 +16,7 @@ use crate::decode::program::{self, Program};
 use crate::decode::{self, DecodeError};
 use crate::memory::{Charge, MemoryError};
 use crate::schema::declaration::{Bits, Tree};
-use crate::schema::{OuterEnum, Place, SchemaError};
+use crate::schema::{OuterEnum, Place};
 use crate::{encode, ss58};
 
 const WIRE_TAGS: usize = 256;
@@ -156,6 +156,7 @@ impl Declaration {
     }
 
     /// The unprojected shape that describes the local wire encoding.
+    #[cfg(any(test, feature = "testing"))]
     pub const fn native(&self) -> &Shape {
         &self.shape
     }
@@ -172,10 +173,10 @@ impl Declaration {
         Ok(Self { shape, program })
     }
 
-    fn shape(&self, paths: &[Vec<String>], charge: &mut Charge) -> Result<Shape, AlignmentError> {
+    fn shape(&self, charge: &mut Charge) -> Result<Shape, AlignmentError> {
         let mut allocation = charge.split(0);
         allocation.grow(self.shape.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
-        Shape { root: self.shape.root.clone(), allocation }.project(paths)
+        Ok(Shape { root: self.shape.root.clone(), allocation })
     }
 }
 
@@ -209,8 +210,6 @@ pub enum AlignmentError {
     Nesting,
     /// An occurrence that decoded under its own declaration is outside the chosen domain.
     OutsideDomain,
-    /// The portable schema refused a selected type.
-    Schema(SchemaError),
     /// The input has bytes after one complete value.
     UnexpectedTrailingBytes,
     /// Neither a caller nor a codec named a declaration of this domain.
@@ -243,9 +242,7 @@ impl fmt::Display for AlignmentError {
                 write!(f, "the declarations of {member} have different logical types")
             }
             Self::InvalidAccount { text, error, format } => match error {
-                ss58::DecodeError::TextTooLong => {
-                    write!(f, "SS58 account exceeds {} characters", ss58::MAX_TEXT)
-                }
+                ss58::DecodeError::TextTooLong => f.write_str(&error.reason(*format)),
                 ss58::DecodeError::ChecksumMismatch
                 | ss58::DecodeError::InvalidDigit
                 | ss58::DecodeError::InvalidLength
@@ -258,7 +255,6 @@ impl fmt::Display for AlignmentError {
             }
             Self::UnknownDeclaration => f.write_str("the alignment has no such declaration"),
             Self::Nesting => f.write_str("the aligned type exceeds the schema nesting limit"),
-            Self::Schema(error) => error.fmt(f),
             Self::Decode(error) => error.fmt(f),
             Self::UnexpectedTrailingBytes => f.write_str("bytes follow the declared value"),
             Self::Arrow(error) => error.fmt(f),
@@ -271,7 +267,6 @@ impl fmt::Display for AlignmentError {
 impl error::Error for AlignmentError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Schema(error) => Some(error),
             Self::Decode(error) => Some(error),
             Self::Arrow(error) => Some(error.as_ref()),
             Self::Memory(error) => Some(error),
@@ -285,12 +280,6 @@ impl error::Error for AlignmentError {
             | Self::UnexpectedTrailingBytes
             | Self::OutsideDomain => None,
         }
-    }
-}
-
-impl From<SchemaError> for AlignmentError {
-    fn from(error: SchemaError) -> Self {
-        Self::Schema(error)
     }
 }
 
@@ -391,7 +380,7 @@ impl Domain {
         newer: &[Declaration],
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        Self::build(older.iter().chain(newer), &[], FieldMode::Public, charge)
+        Self::build(older.iter().chain(newer), charge)
     }
 
     /// Admits the aligned recipe, Arrow field tree, and sources before allocating them.
@@ -401,7 +390,7 @@ impl Domain {
         declarations: &[Declaration],
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        match Self::build(declarations.iter(), &[], FieldMode::Public, charge) {
+        match Self::build(declarations.iter(), charge) {
             Err(AlignmentError::IncompatibleMember(_)) => Err(AlignmentError::Incompatible),
             result => result,
         }
@@ -451,17 +440,15 @@ impl Domain {
 
     fn build<'input, I: Iterator<Item = &'input Declaration> + Clone>(
         declarations: I,
-        paths: &[Vec<String>],
-        mode: FieldMode,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
         let mut remaining = declarations.clone();
         let Some(first) = remaining.next() else { return Err(AlignmentError::Empty) };
-        let mut shape = first.shape(paths, charge)?;
+        let mut shape = first.shape(charge)?;
         for next in remaining {
-            shape = shape.merge(next.shape(paths, charge)?)?;
+            shape = shape.merge(next.shape(charge)?)?;
         }
-        let (field, field_owner) = shape.field(mode)?;
+        let (field, field_owner) = shape.field(FieldMode::Public)?;
         let mut sources = Vec::new();
         shape.allocation.reserve(&mut sources, declarations.clone().count())?;
         sources.extend(declarations.map(|declaration| Source {
@@ -513,7 +500,6 @@ struct Node {
     kind: Kind,
     compact: bool,
     place: Place,
-    identity: Option<Identity>,
 }
 
 #[derive(Debug, Clone)]
@@ -536,11 +522,6 @@ enum Leaf {
     Bits(Bits),
     Outer(OuterEnum),
     Recursive,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Identity {
-    Account,
 }
 
 #[derive(Debug, Clone)]
@@ -659,8 +640,6 @@ impl Node {
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
         let below = descend(depth)?;
-        let mut wrappers = Vec::new();
-        let mut identity = None;
         let kind = match tree {
             Tree::Named { path: _, inner } => {
                 return Self::read_bound(name, inner, place, below, charge);
@@ -684,10 +663,7 @@ impl Node {
             Tree::Primitive(TypeDefPrimitive::U256) => Kind::Wide { signed: false },
             Tree::Primitive(TypeDefPrimitive::I256) => Kind::Wide { signed: true },
             Tree::Primitive(primitive) => Kind::Leaf(Leaf::Primitive(primitive.clone())),
-            Tree::Account => {
-                identity = Some(Identity::Account);
-                Kind::Leaf(Leaf::Account)
-            }
+            Tree::Account => Kind::Leaf(Leaf::Account),
             Tree::ModuleError => Kind::Leaf(Leaf::ModuleError),
             Tree::Bytes(length) => Kind::Leaf(Leaf::Bytes(*length)),
             Tree::Bits(bits) => Kind::Leaf(Leaf::Bits(*bits)),
@@ -707,8 +683,7 @@ impl Node {
             Tree::Enum(variants) => bound_enum(variants, below, charge)?,
         };
         let field = simple_field(name, DataType::Null, charge)?;
-        wrappers.shrink_to_fit();
-        Ok(Self { field, wrappers, kind, compact: false, place, identity })
+        Ok(Self { field, wrappers: Vec::new(), kind, compact: false, place })
     }
 
     fn selection(&self, field: FieldRef) -> Selection {
@@ -864,9 +839,6 @@ impl Node {
         charge: &mut Charge,
     ) -> Result<(), AlignmentError> {
         let below = descend(depth)?;
-        if self.identity != node.identity {
-            return Err(AlignmentError::Incompatible);
-        }
         if !self.wrappers.ends_with(&node.wrappers) && !node.wrappers.ends_with(&self.wrappers) {
             return Err(AlignmentError::Incompatible);
         }
@@ -979,9 +951,6 @@ impl Node {
 
     fn same(&self, other: &Self, depth: Depth) -> bool {
         let Some(below) = depth.descend() else { return false };
-        if self.identity != other.identity {
-            return false;
-        }
         match (&self.kind, &other.kind) {
             (Kind::Leaf(left), Kind::Leaf(right)) => left.same(right),
             (Kind::Wide { signed: left }, Kind::Wide { signed: right }) => left == right,
@@ -1467,7 +1436,6 @@ fn bound_enum(
                 kind: Kind::Unit,
                 compact: false,
                 place: Place::Member,
-                identity: None,
             },
             [(None, single)] => Node::read_bound(&arm.name, single, Place::Member, below, charge)?,
             [_, ..] => Node {
@@ -1476,7 +1444,6 @@ fn bound_enum(
                 kind: bound_record(&arm.fields, below, charge)?,
                 compact: false,
                 place: Place::Root,
-                identity: None,
             },
         };
         arms.push(Arm { tag: u64::from(arm.index), payload, order: Appearance::new(arms.len()) });
@@ -1710,8 +1677,10 @@ fn ordered_fields<
             let suffix =
                 output.get_mut(historical..).expect("the partition lies within the fields");
             suffix.sort_unstable_by_key(|&(first, _)| first);
-            owner.allocation.grow(ARC_HEADER + output.len() * size_of::<FieldRef>())?;
-            return Ok(output.into_iter().map(|(_, field)| field).collect());
+            return Ok(fields(
+                output.into_iter().map(|(_, field)| field).collect(),
+                &mut owner.allocation,
+            )?);
         }
     }
     let mut output = Vec::new();

@@ -184,7 +184,7 @@ fn finney() {
         &mut Charge::default(),
     )
     .unwrap()
-    .scan::<(), _>(&mut input, count, &mut Charge::default(), |_, record, _| {
+    .scan_members::<(), _>(&mut input, count, &mut Charge::default(), |_, record, _| {
         split.push(record);
         ControlFlow::Continue(())
     })

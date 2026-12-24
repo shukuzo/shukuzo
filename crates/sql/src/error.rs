@@ -3,7 +3,6 @@ use core::{error, fmt};
 use arrow::error::ArrowError;
 use datafusion::common::{self, DataFusionError, Diagnostic};
 use datafusion::sql::sqlparser::parser::ParserError;
-use shukuzo_core::schema::SchemaError;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
@@ -25,8 +24,6 @@ pub(crate) enum SqlError {
     ColumnBound(Box<str>),
     /// An invariant failure of this crate, mapped to `Code::Internal` without upstream wording.
     Defect(Box<str>),
-    /// Call inputs do not select a schema; the inner error says why.
-    InvalidSchema(SchemaError),
     /// A `TIMESTAMP AS OF` argument is not a time.
     MalformedTime {
         /// The argument as the statement wrote it.
@@ -83,7 +80,6 @@ impl SqlError {
             | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
-            Self::InvalidSchema(source) => core_kind(source.kind()),
             Self::Read(source) => source.kind(),
         }
     }
@@ -93,7 +89,6 @@ impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
-            Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
             Self::MalformedTime { written } => {
                 write!(
                     f,
@@ -135,7 +130,6 @@ impl error::Error for SqlError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::BuildBatch(source) => Some(source),
-            Self::InvalidSchema(source) => Some(source),
             Self::Read(source) => Some(source),
             Self::BlockNotKept(_)
             | Self::Defect(_)
@@ -158,14 +152,6 @@ impl From<ArrowError> for SqlError {
 impl From<StoreError> for SqlError {
     fn from(source: StoreError) -> Self {
         Self::Read(source)
-    }
-}
-
-/// The transport class of a core failure.
-const fn core_kind(kind: shukuzo_core::error::ErrorKind) -> ErrorKind {
-    match kind {
-        shukuzo_core::error::ErrorKind::Source => ErrorKind::Source,
-        shukuzo_core::error::ErrorKind::Exhausted => ErrorKind::Exhausted,
     }
 }
 

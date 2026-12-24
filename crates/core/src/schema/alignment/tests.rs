@@ -38,13 +38,13 @@ fn wire<T: TypeInfo + 'static>(offset: bool) -> Wire<Tree> {
     Runtime::read(&meta.1).unwrap().tree(id).unwrap()
 }
 
-fn declare<T: TypeInfo + 'static>(_identity: u8, offset: bool) -> Declaration {
+fn declare<T: TypeInfo + 'static>(offset: bool) -> Declaration {
     Declaration::bound("value", &(&wire::<T>(offset)).into(), &mut Charge::default()).unwrap()
 }
 
 #[test]
 fn compact_and_plain_occurrences_share_the_plain_literal_key() {
-    let domains = [declare::<u16>(1, false), declare::<Compact<u16>>(2, true)];
+    let domains = [declare::<u16>(false), declare::<Compact<u16>>(true)];
     let domain = aligned_domain(&domains).unwrap();
     assert_eq!(domain.field().data_type(), &DataType::UInt16);
     let mut charge = Charge::default();
@@ -62,10 +62,10 @@ fn compact_and_plain_occurrences_share_the_plain_literal_key() {
 
 #[test]
 fn widening_preserves_values_and_detects_values_outside_the_narrow_domain() {
-    let old = aligned_domain(&[declare::<u16>(1, false)]).unwrap();
-    let same = aligned_domain(&[declare::<u16>(2, true)]).unwrap();
-    let newer = aligned_domain(&[declare::<u32>(3, true)]).unwrap();
-    let common = aligned_domain(&[declare::<u16>(1, false), declare::<u32>(3, true)]).unwrap();
+    let old = aligned_domain(&[declare::<u16>(false)]).unwrap();
+    let same = aligned_domain(&[declare::<u16>(true)]).unwrap();
+    let newer = aligned_domain(&[declare::<u32>(true)]).unwrap();
+    let common = aligned_domain(&[declare::<u16>(false), declare::<u32>(true)]).unwrap();
     let mut charge = Charge::default();
     assert!(old.same_encoding(&same));
     assert!(!old.same_encoding(&newer));
@@ -96,10 +96,10 @@ enum New {
 
 #[test]
 fn enum_indices_change_the_key_encoding_even_for_an_unaffected_arm() {
-    let old = aligned_domain(&[declare::<Old>(1, false)]).unwrap();
-    let same = aligned_domain(&[declare::<Old>(2, true)]).unwrap();
-    let newer = aligned_domain(&[declare::<New>(3, true)]).unwrap();
-    let common = aligned_domain(&[declare::<Old>(1, false), declare::<New>(3, true)]).unwrap();
+    let old = aligned_domain(&[declare::<Old>(false)]).unwrap();
+    let same = aligned_domain(&[declare::<Old>(true)]).unwrap();
+    let newer = aligned_domain(&[declare::<New>(true)]).unwrap();
+    let common = aligned_domain(&[declare::<Old>(false), declare::<New>(true)]).unwrap();
     let mut charge = Charge::default();
     assert!(old.same_encoding(&same));
     assert!(!old.same_encoding(&newer));
@@ -135,7 +135,7 @@ struct Second {
 
 #[test]
 fn missing_named_members_do_not_encode_as_zero() {
-    let common = aligned_domain(&[declare::<First>(1, false), declare::<Second>(2, true)]).unwrap();
+    let common = aligned_domain(&[declare::<First>(false), declare::<Second>(true)]).unwrap();
     let mut charge = Charge::default();
     let missing = common.occurrence(0, &[7, 0], &mut charge).unwrap();
     let zero = common.occurrence(1, &[0, 7, 0, 0, 0], &mut charge).unwrap();
@@ -155,25 +155,23 @@ fn missing_named_members_do_not_encode_as_zero() {
     );
     assert_eq!(common.literal(&literal, 0, None, &mut charge).unwrap().unwrap(), missing.as_ref());
     assert_eq!(common.literal(&literal, 1, None, &mut charge).unwrap().unwrap(), zero.as_ref());
-    let old = aligned_domain(&[declare::<First>(1, false)]).unwrap();
+    let old = aligned_domain(&[declare::<First>(false)]).unwrap();
     assert_eq!(old.literal(&literal, 0, None, &mut charge).unwrap(), Some(vec![7, 0]));
     assert_eq!(old.literal(&literal, 1, None, &mut charge).unwrap(), None);
 }
 
 #[test]
 fn aligned_lists_preserve_option_depth_and_widen_present_values() {
-    let common = aligned_domain(&[
-        declare::<Vec<Option<u16>>>(1, false),
-        declare::<Vec<Option<u32>>>(2, true),
-    ])
-    .unwrap();
+    let common =
+        aligned_domain(&[declare::<Vec<Option<u16>>>(false), declare::<Vec<Option<u32>>>(true)])
+            .unwrap();
     let mut charge = Charge::default();
     let left = vec![None, Some(7_u16)].encode();
     let right = vec![None, Some(7_u32)].encode();
     assert_eq!(common.occurrence(0, &left, &mut charge).unwrap().as_ref(), right);
     assert_eq!(common.occurrence(1, &right, &mut charge).unwrap().as_ref(), right);
     assert!(matches!(
-        aligned_domain(&[declare::<Option<u16>>(1, false), declare::<u16>(2, false)]),
+        aligned_domain(&[declare::<Option<u16>>(false), declare::<u16>(false)]),
         Err(AlignmentError::Incompatible)
     ));
 }
@@ -183,13 +181,13 @@ fn account_types_do_not_align_with_undistinguished_bytes() {
     let mut charge = Charge::default();
     let source = wire::<sp_core::crypto::AccountId32>(false);
     let account = Declaration::bound("value", &(&source).into(), &mut charge).unwrap();
-    let shape = account.shape(&[], &mut charge).unwrap();
+    let shape = account.shape(&mut charge).unwrap();
     let (selection, _owner) = shape.finish(FieldMode::Public).unwrap();
     assert!(matches!(
         Program::declared(&(&source).into(), &selection, &mut charge),
         Err(AlignmentError::MissingSs58Format)
     ));
-    let bytes = declare::<[u8; 32]>(2, true);
+    let bytes = declare::<[u8; 32]>(true);
     assert!(matches!(aligned_domain(&[account, bytes]), Err(AlignmentError::Incompatible)));
 }
 
@@ -209,7 +207,7 @@ impl TypeInfo for PrimitiveU256 {
 
 #[test]
 fn wide_literals_use_external_order_and_keys_keep_native_order() {
-    let domain = aligned_domain(&[declare::<PrimitiveU256>(1, false)]).unwrap();
+    let domain = aligned_domain(&[declare::<PrimitiveU256>(false)]).unwrap();
     let mut charge = Charge::default();
     let native = sp_core::U256::from(0x0102_u32).encode();
     let mut external = native.clone();
@@ -219,7 +217,7 @@ fn wide_literals_use_external_order_and_keys_keep_native_order() {
     assert_eq!(domain.literal(&literal, 0, None, &mut charge).unwrap(), Some(native.clone()));
     assert_eq!(domain.occurrence(0, &native, &mut charge).unwrap().as_ref(), native);
 
-    let limbs = aligned_domain(&[declare::<sp_core::U256>(1, false)]).unwrap();
+    let limbs = aligned_domain(&[declare::<sp_core::U256>(false)]).unwrap();
     let DataType::FixedSizeList(item, 4) = limbs.field().data_type() else {
         panic!("sp_core::U256 must expose 4 low-first u64 limbs: {:?}", limbs.field().data_type());
     };
@@ -277,7 +275,7 @@ fn domain_admits_clone_merge_and_fields_and_releases_workspace() {
         })
         .unwrap(),
     );
-    let declarations = [declare::<First>(1, false), declare::<Second>(2, true)];
+    let declarations = [declare::<First>(false), declare::<Second>(true)];
     let mut caller = budget.charge(0).unwrap();
     let domain = Domain::new_charged(&declarations, &mut caller).unwrap();
     let peak = first.load(Ordering::Relaxed);
@@ -322,7 +320,7 @@ fn enum_wire(prefix: &str, count: u8) -> Wire<Tree> {
     Runtime::read(&meta.1).unwrap().tree(0).unwrap()
 }
 
-fn enum_declaration(prefix: &str, count: u8, _identity: u8) -> Declaration {
+fn enum_declaration(prefix: &str, count: u8) -> Declaration {
     Declaration::bound("value", &(&enum_wire(prefix, count)).into(), &mut Charge::default())
         .unwrap()
 }
@@ -341,7 +339,7 @@ fn valued_enum_declaration(prefix: &str, count: u8) -> Declaration {
 
 #[test]
 fn a_literal_text_names_a_variant_that_carries_no_value() {
-    let declaration = enum_declaration("A", 3, 1);
+    let declaration = enum_declaration("A", 3);
     let mut charge = Charge::default();
     let names = StringArray::from(vec![Some("A2"), Some("B0"), None]);
     assert_eq!(
@@ -355,14 +353,14 @@ fn a_literal_text_names_a_variant_that_carries_no_value() {
         declaration.native().native_literal(&views, 0, None, &mut charge).unwrap(),
         Some(vec![2])
     );
-    let valued = declare::<Result<u8, bool>>(1, false);
+    let valued = declare::<Result<u8, bool>>(false);
     let ok = StringArray::from(vec!["Ok"]);
     assert_eq!(valued.native().native_literal(&ok, 0, None, &mut charge).unwrap(), None);
 }
 
 #[test]
 fn nested_views_encode_in_declaration_order() {
-    let declaration = declare::<(Vec<String>, Vec<u8>, [u8; 3])>(1, false);
+    let declaration = declare::<(Vec<String>, Vec<u8>, [u8; 3])>(false);
     let words = ["one", "a longer string"];
     let mut list = ListBuilder::new(StringViewBuilder::new());
     list.append_value(words.map(Some));
@@ -380,7 +378,7 @@ fn nested_views_encode_in_declaration_order() {
 
 #[test]
 fn a_literal_gives_an_option_its_value_or_null() {
-    let declaration = declare::<Option<u8>>(1, false);
+    let declaration = declare::<Option<u8>>(false);
     let mut charge = Charge::default();
     let values = UInt8Array::from(vec![Some(7), None]);
     assert_eq!(
@@ -395,36 +393,27 @@ fn a_literal_gives_an_option_its_value_or_null() {
 
 #[test]
 fn range_positional_projection_aligns_one_position_and_checks_arity() {
-    let declarations = [declare::<(u16, u8)>(1, false), declare::<(u32, bool)>(2, false)];
-    let mut charge = Charge::default();
+    let declarations = [declare::<(u16, u8)>(false), declare::<(u32, bool)>(false)];
     let paths = [vec![String::from("_0")]];
-    let aligned =
-        Domain::build(declarations.iter(), &paths, FieldMode::Public, &mut charge).unwrap();
     let budget = Arc::new(Budget::try_new(MAX_BYTES).unwrap());
     let mut caller = budget.charge(0).unwrap();
     let [first, next] = [wire::<(u16, u8)>(false), wire::<(u32, bool)>(false)].map(|wire| {
         Shape::bound("value", &wire.root, &mut caller).unwrap().project(&paths).unwrap()
     });
     let (selection, owner) = first.merge(next).unwrap().finish(FieldMode::Public).unwrap();
-    assert_eq!(selection.field(), aligned.field());
     assert_eq!(budget.remaining(), MAX_BYTES - owner.allocation.bytes());
-    drop((selection, owner));
-    assert_eq!(budget.remaining(), MAX_BYTES);
-    let DataType::Struct(fields) = aligned.field().data_type() else { panic!("tuple shape") };
+    let DataType::Struct(fields) = selection.field().data_type() else { panic!("tuple shape") };
     assert_eq!(fields.len(), 1);
     assert_eq!(fields[0].name(), "_0");
     assert_eq!(fields[0].data_type(), &DataType::UInt32);
+    drop((selection, owner));
+    assert_eq!(budget.remaining(), MAX_BYTES);
     assert!(matches!(aligned_domain(&declarations), Err(AlignmentError::Incompatible)));
-    let longer = declare::<(u32, bool, u8)>(3, false);
-    assert!(matches!(
-        Domain::build(
-            [&declarations[0], &longer].into_iter(),
-            &paths,
-            FieldMode::Public,
-            &mut charge
-        ),
-        Err(AlignmentError::Incompatible)
-    ));
+    let [shorter, longer] =
+        [wire::<(u16, u8)>(false), wire::<(u32, bool, u8)>(false)].map(|wire| {
+            Shape::bound("value", &wire.root, &mut caller).unwrap().project(&paths).unwrap()
+        });
+    assert!(matches!(shorter.merge(longer), Err(AlignmentError::Incompatible)));
 }
 
 #[derive(TypeInfo)]
@@ -442,9 +431,9 @@ struct IndexOnly {
 #[test]
 fn range_record_places_earlier_members_in_first_appearance_order() {
     let aligned = aligned_domain(&[
-        declare::<First>(1, false),
-        declare::<FlagOnly>(2, false),
-        declare::<IndexOnly>(3, false),
+        declare::<First>(false),
+        declare::<FlagOnly>(false),
+        declare::<IndexOnly>(false),
     ])
     .unwrap();
     let DataType::Struct(fields) = aligned.field().data_type() else { panic!("record shape") };
@@ -507,10 +496,9 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
             assert!(keys.insert(key.into_owned()));
         }
     }
-    let same =
-        aligned_domain(&[enum_declaration("A", 129, 3), enum_declaration("B", 129, 4)]).unwrap();
+    let same = aligned_domain(&[enum_declaration("A", 129), enum_declaration("B", 129)]).unwrap();
     let reversed =
-        aligned_domain(&[enum_declaration("B", 129, 4), enum_declaration("A", 129, 3)]).unwrap();
+        aligned_domain(&[enum_declaration("B", 129), enum_declaration("A", 129)]).unwrap();
     assert!(aligned.same_encoding(&same));
     assert!(!aligned.same_encoding(&reversed));
 }
@@ -529,8 +517,8 @@ fn range_fields_have_no_registry_numbers_or_paths() {
         Declaration::bound("value", &(&second).into(), &mut charge).unwrap(),
     ];
     let domains = [
-        aligned_domain(&[declare::<First>(1, false)]).unwrap(),
-        aligned_domain(&[declare::<First>(1, false), declare::<First>(1, false)]).unwrap(),
+        aligned_domain(&[declare::<First>(false)]).unwrap(),
+        aligned_domain(&[declare::<First>(false), declare::<First>(false)]).unwrap(),
         aligned_domain(&declarations).unwrap(),
     ];
     for domain in &domains {
@@ -548,9 +536,9 @@ fn range_fields_have_no_registry_numbers_or_paths() {
 #[test]
 fn range_wide_values_share_their_bytes_without_registry_numbers() {
     let source = wire::<sp_core::U256>(false);
-    let declarations = [declare::<sp_core::U256>(1, false), declare::<sp_core::U256>(2, true)];
+    let declarations = [declare::<sp_core::U256>(false), declare::<sp_core::U256>(true)];
     let mut charge = Charge::default();
-    let aligned = Domain::build(declarations.iter(), &[], FieldMode::Public, &mut charge).unwrap();
+    let aligned = Domain::build(declarations.iter(), &mut charge).unwrap();
     let encoded = sp_core::U256::from(9_u32).encode();
     let program = Program::declared(&(&source).into(), &aligned.selection(), &mut charge).unwrap();
     let decoder = program.decoder(1, &mut charge).unwrap();
@@ -624,7 +612,6 @@ fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
         kind: Kind::Leaf(Leaf::Primitive(TypeDefPrimitive::U32)),
         compact: false,
         place: Place::Root,
-        identity: None,
     };
     for _ in 0..=scale::MAX_DEPTH + 16 {
         deep = Node {
@@ -633,7 +620,6 @@ fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
             kind: Kind::List { item: Box::new(deep), length: None },
             compact: false,
             place: Place::Root,
-            identity: None,
         };
     }
     let wire = Wire { root: Tree::Primitive(TypeDefPrimitive::U32), definitions: Vec::new() };

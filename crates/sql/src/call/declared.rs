@@ -16,9 +16,8 @@ use shukuzo_store::code::declared::{Definition, Held, Method};
 
 use crate::boundary::Client;
 use crate::call::{Descriptor, Function, MethodKind};
-use crate::error::{self, SqlError};
-use crate::relation;
 use crate::storage::{self, Disagreement, Fold};
+use crate::{error, relation};
 
 /// Width in bytes of a view function identifier.
 const VIEW_ID_BYTES: usize = 32;
@@ -489,9 +488,6 @@ fn memory_error(error: MemoryError) -> DataFusionError {
 fn declaration_error(error: AlignmentError) -> DataFusionError {
     match error {
         AlignmentError::Memory(error) => memory_error(error),
-        AlignmentError::Schema(error) => {
-            error::external("runtime call input")(SqlError::InvalidSchema(error))
-        }
         AlignmentError::InvalidAccount { text: _, error: _, format: _ }
         | AlignmentError::MissingSs58Format => DataFusionError::Plan(format!("{error}")),
         AlignmentError::Empty

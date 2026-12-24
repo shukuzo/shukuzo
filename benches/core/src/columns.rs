@@ -139,9 +139,9 @@ pub(crate) fn fill<'p, 'i>(
     (decoder, charge)
 }
 
-pub(crate) fn finish<'p>(
-    (decoder, mut charge): (Decoder<'p, '_>, Charge),
-) -> shukuzo_core::decode::Column<'p> {
+pub(crate) fn finish(
+    (decoder, mut charge): (Decoder<'_, '_>, Charge),
+) -> shukuzo_core::decode::Column {
     decoder.finish(&mut charge).unwrap()
 }
 

@@ -577,8 +577,7 @@ impl DeclaredBody {
     ) -> Result<ArrayRef, ExtrinsicError> {
         let address_col = decoders.address.map(|dec| dec.finish(admit)).transpose()?;
         let signature_col = decoders.signature.map(|dec| dec.finish(admit)).transpose()?;
-        let mut ext_cols: Vec<(u8, Option<Column<'_>>)> =
-            Vec::with_capacity(decoders.extensions.len());
+        let mut ext_cols: Vec<(u8, Option<Column>)> = Vec::with_capacity(decoders.extensions.len());
         for (version, dec) in decoders.extensions {
             ext_cols.push((version, dec.map(|dec| dec.finish(admit)).transpose()?));
         }
@@ -627,7 +626,7 @@ impl DeclaredBody {
     fn assemble_extensions(
         member: &Field,
         versions: &[Option<u8>],
-        decoded: &[(u8, Option<Column<'_>>)],
+        decoded: &[(u8, Option<Column>)],
         admit: &mut Charge,
     ) -> Result<ArrayRef, ExtrinsicError> {
         let DataType::Struct(fields) = member.data_type() else {

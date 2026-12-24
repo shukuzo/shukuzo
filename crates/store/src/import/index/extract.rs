@@ -308,7 +308,6 @@ pub(crate) fn alignment_error(error: AlignmentError) -> StoreError {
     match error {
         AlignmentError::Memory(error) => StoreError::from(error),
         AlignmentError::Decode(error) => StoreError::from(error).reservation(),
-        AlignmentError::Schema(error) => StoreError::from(error),
         cause @ (AlignmentError::Empty
         | AlignmentError::Incompatible
         | AlignmentError::IncompatibleMember(_)

@@ -9,7 +9,6 @@ use arrow::datatypes::{DataType, FieldRef, Fields};
 use shukuzo_kernel::limits::Depth;
 
 use crate::error::ErrorKind;
-use crate::schema::SchemaError;
 
 pub(crate) mod admission;
 pub(crate) mod fixed;
@@ -81,8 +80,6 @@ pub enum DecodeError {
         /// Depth of the path step below the leaf.
         depth: usize,
     },
-    /// The schema refused the root; the inner error says why.
-    InvalidSchema(SchemaError),
     /// A sequence declares more items than `usize` counts.
     LengthOverflow,
     /// A string value is not UTF-8.
@@ -138,7 +135,6 @@ impl DecodeError {
             | Self::UnknownField { depth: _ }
             | Self::UnknownVariant { index: _ }
             | Self::ValueTooDeep => ErrorKind::Source,
-            Self::InvalidSchema(source) => source.kind(),
         }
     }
 
@@ -154,12 +150,6 @@ impl DecodeError {
 impl From<parity_scale_codec::Error> for DecodeError {
     fn from(source: parity_scale_codec::Error) -> Self {
         Self::Decode(source)
-    }
-}
-
-impl From<SchemaError> for DecodeError {
-    fn from(source: SchemaError) -> Self {
-        Self::InvalidSchema(source)
     }
 }
 
@@ -188,7 +178,6 @@ impl fmt::Display for DecodeError {
             Self::InvalidPath { depth } => {
                 write!(f, "field path descends through a leaf at depth {depth}")
             }
-            Self::InvalidSchema(_) => f.write_str("schema root is not decoded"),
             Self::LengthOverflow => f.write_str("sequence length exceeds usize"),
             Self::MalformedText(_) => f.write_str("string is not UTF-8"),
             Self::InvalidModule { block, reason } => {
@@ -217,7 +206,6 @@ impl error::Error for DecodeError {
             Self::Column { source, field: _, position: _ } => Some(source.as_ref()),
             Self::Memory(source) => error::Error::source(source),
             Self::Decode(source) => Some(source),
-            Self::InvalidSchema(source) => Some(source),
             Self::MalformedText(source) => Some(source),
             Self::Extent { items: _ }
             | Self::InsufficientMemory { requested: _ }
@@ -238,15 +226,13 @@ impl error::Error for DecodeError {
 }
 
 /// Reconstructed rows, bound to one schema root.
-///
 #[derive(Debug)]
-pub struct Column<'program> {
-    program: core::marker::PhantomData<&'program ()>,
+pub struct Column {
     field: FieldRef,
     value: ArrayRef,
 }
 
-impl Column<'_> {
+impl Column {
     /// The Arrow field of the rows.
     pub fn field(&self) -> &FieldRef {
         &self.field

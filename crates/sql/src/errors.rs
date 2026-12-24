@@ -260,7 +260,6 @@ fn alignment_refusal(block: u32, pallet: &str, name: &str, error: AlignmentError
         | AlignmentError::MissingSs58Format
         | AlignmentError::Nesting
         | AlignmentError::OutsideDomain
-        | AlignmentError::Schema(_)
         | AlignmentError::UnexpectedTrailingBytes
         | AlignmentError::UnknownDeclaration => DecodeError::InvalidModule {
             block,

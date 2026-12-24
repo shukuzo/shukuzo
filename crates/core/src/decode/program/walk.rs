@@ -45,7 +45,7 @@ pub(crate) struct Graph {
 struct StoredWalks {
     header: Header,
     graph: Box<[u8]>,
-    by_tag: Box<[Option<u8>; TAGS]>,
+    by_tag: [Option<u8>; TAGS],
     length: parity_scale_codec::Compact<u32>,
 }
 
@@ -148,8 +148,7 @@ impl Decode for Stored {
 }
 
 impl Stored {
-    const FIXED_BYTES: usize =
-        size_of::<StoredWalks>() + 2 * size_of::<usize>() + size_of::<[Option<u8>; TAGS]>();
+    const FIXED_BYTES: usize = size_of::<StoredWalks>() + 2 * size_of::<usize>();
 
     /// Decodes a stored outer declaration's header and builds its UTF-8-checked label table once.
     pub fn read(bytes: &[u8], charge: &mut Charge) -> Result<Self, DecodeError> {
@@ -249,7 +248,7 @@ impl Stored {
         if graph.is_empty() {
             return Err(invalid());
         }
-        let mut by_tag = Box::new([None; TAGS]);
+        let mut by_tag = [None; TAGS];
         for (index, &(tag, _, arms)) in header.pallets.iter().enumerate() {
             let slot = by_tag.get_mut(usize::from(tag)).expect("tag byte fits in table");
             if slot.replace(u8::try_from(index).map_err(|_error| invalid())?).is_some() {

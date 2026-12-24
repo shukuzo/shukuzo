@@ -795,12 +795,14 @@ impl Expanded {
             "pallet" => {
                 let outer = self.outer.as_ref().expect("the scan holds outer call labels");
                 let ids = self.pallets.take().expect("the scan projects pallets");
-                bytes::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
+                bytes::outer(outer, ids.iter().copied(), charge)
+                    .map_err(error::external("calls"))?
             }
             "name" => {
                 let outer = self.outer.as_ref().expect("the scan holds outer call labels");
                 let ids = self.names.take().expect("the scan projects names");
-                bytes::outer(outer, ids.into_iter(), charge).map_err(error::external("calls"))?
+                bytes::outer(outer, ids.iter().copied(), charge)
+                    .map_err(error::external("calls"))?
             }
             "encoded" => Arc::new(self.encoded.as_mut().expect("the scan projects bytes").finish()),
             "value" => concatenate(field, &self.parts, charge)?,

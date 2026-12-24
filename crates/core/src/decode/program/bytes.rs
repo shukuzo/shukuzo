@@ -77,15 +77,10 @@ pub(crate) fn tags<'name, Names: ExactSizeIterator<Item = &'name str> + Clone>(
 }
 
 /// Builds one text column from the selected pallet or variant names.
-pub fn outer<I: ExactSizeIterator<Item = u32>>(
+pub fn outer<I: ExactSizeIterator<Item = u32> + Clone>(
     outer: &program::walk::Stored,
     ids: I,
     charge: &mut Charge,
 ) -> Result<ArrayRef, DecodeError> {
-    offsets(ids.len(), charge)?;
-    let mut column = StringBuilder::with_capacity(ids.len(), 0);
-    for id in ids {
-        append(&mut column, outer.label(id), charge)?;
-    }
-    Ok(Arc::new(column.finish()))
+    Ok(Arc::new(tags(ids.map(|id| outer.label(id)), charge)?))
 }

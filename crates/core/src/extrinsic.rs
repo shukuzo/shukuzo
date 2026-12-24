@@ -7,7 +7,6 @@ use parity_scale_codec::{Compact, Decode, Encode};
 
 use crate::decode::DecodeError;
 use crate::error::ErrorKind;
-use crate::schema::SchemaError;
 
 pub mod table;
 
@@ -32,8 +31,6 @@ pub enum ExtrinsicError {
     Decode(parity_scale_codec::Error),
     /// A component of an extrinsic does not decode; the inner error says why.
     InvalidComponent(DecodeError),
-    /// The metadata gives the components no schema; the inner error says why.
-    InvalidSchema(SchemaError),
     /// An extrinsic's compact length differs from the bytes that follow it.
     LengthMismatch {
         /// Length the prefix declares.
@@ -73,7 +70,6 @@ impl ExtrinsicError {
             | Self::UnknownExtension { version: _, index: _ }
             | Self::UnknownVersion { version: _ } => ErrorKind::Source,
             Self::InvalidComponent(source) => source.kind(),
-            Self::InvalidSchema(source) => source.kind(),
         }
     }
 }
@@ -90,18 +86,11 @@ impl From<DecodeError> for ExtrinsicError {
     }
 }
 
-impl From<SchemaError> for ExtrinsicError {
-    fn from(source: SchemaError) -> Self {
-        Self::InvalidSchema(source)
-    }
-}
-
 impl fmt::Display for ExtrinsicError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Decode(_) => f.write_str("extrinsic envelope does not decode"),
             Self::InvalidComponent(_) => f.write_str("extrinsic component does not decode"),
-            Self::InvalidSchema(_) => f.write_str("extrinsic metadata gives no schema"),
             Self::LengthMismatch { declared, available } => {
                 write!(f, "extrinsic length {declared} differs from the {available} bytes after it")
             }
@@ -125,7 +114,6 @@ impl error::Error for ExtrinsicError {
         match self {
             Self::Decode(source) => Some(source),
             Self::InvalidComponent(source) => Some(source),
-            Self::InvalidSchema(source) => Some(source),
             Self::ReadSignature(source) => Some(source.as_ref()),
             Self::LengthMismatch { declared: _, available: _ }
             | Self::MissingCall

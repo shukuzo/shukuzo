@@ -178,7 +178,7 @@ fn trees_have_no_registry_numbers() {
             assert_eq!(arms[1].fields[0].1, Tree::Recursive(u32::from(index == 0)));
         }
         assert_eq!(
-            runtime.address(root).unwrap(),
+            crate::schema::declaration::Compiler::new(&runtime).address(root).unwrap().1,
             crate::schema::declaration::Address::One {
                 path: "address._0".into(),
                 id: runtime.accounts()[0]
