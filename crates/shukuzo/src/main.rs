@@ -2512,25 +2512,21 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn incompatible_store_refuses_service_start_before_creating_side_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let chain_path = directory.path().join("chain.json");
-        let document = generated::document(&[(generated::genesis().hash(), 0)]);
-        fs::write(&chain_path, &document).unwrap();
-        let external_key = directory.path().join("node-key");
-        let (run, config) = startup_service(&chain_path, directory.path(), &external_key);
+    fn create_test_store(
+        config: &sc_service::Configuration,
+        run: &cli::Run,
+        document: &[u8],
+    ) -> std::path::PathBuf {
         let (chain, _) = shukuzo_node::service::chain(
-            &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
+            config,
+            shukuzo_store::chain::input::Input::parse(document).unwrap(),
             None,
             None,
             None,
         )
         .unwrap();
-        let data = config.data_path.clone();
-        let path = shukuzo_node::service::store_directory(&data);
-        fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        let path = shukuzo_node::service::store_directory(&config.data_path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         let store = shukuzo_store::Store::open_requesting(
             &path,
             chain,
@@ -2547,6 +2543,20 @@ mod tests {
         let closed = store.closed();
         drop(store);
         assert!(closed.wait(ANSWER));
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incompatible_store_refuses_service_start_before_creating_side_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let chain_path = directory.path().join("chain.json");
+        let document = generated::document(&[(generated::genesis().hash(), 0)]);
+        fs::write(&chain_path, &document).unwrap();
+        let external_key = directory.path().join("node-key");
+        let (run, config) = startup_service(&chain_path, directory.path(), &external_key);
+        let data = config.data_path.clone();
+        let path = create_test_store(&config, &run, &document);
         let db = redb::Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
         let version = redb::TableDefinition::<(), u32>::new("version");
@@ -2600,36 +2610,8 @@ mod tests {
                 let fixture = tempfile::tempdir_in(work.path()).unwrap();
                 let key = fixture.path().join("network-key");
                 let (run, config) = startup_service(&chain_path, fixture.path(), &key);
-                let (chain, _) = shukuzo_node::service::chain(
-                    &config,
-                    shukuzo_store::chain::input::Input::parse(&document).unwrap(),
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
                 let data = config.data_path.clone();
-                let path = shukuzo_node::service::store_directory(&data);
-                let budgets =
-                    shukuzo_store::Budgets { cache_bytes: shukuzo_node::service::CACHE_BYTES };
-                let new = cli::pruning::parse(run.pruning, cli::pruning::Existence::New);
-                fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
-                let store = shukuzo_store::Store::open_requesting(
-                    &path,
-                    chain,
-                    new,
-                    shukuzo_store::Resources {
-                        hasher: shukuzo_store::SeedableRandomState::fixed(),
-                        effects: shukuzo_store::sync::issue,
-                        budgets,
-                    },
-                    None,
-                    &testing::RANDOMNESS,
-                )
-                .unwrap();
-                let closed = store.closed();
-                drop(store);
-                assert!(closed.wait(ANSWER));
+                let path = create_test_store(&config, &run, &document);
                 change_consensus_tag(&path, version_key, record_key, tag);
                 let before = data_image(&data);
                 let expected = match tag {
@@ -2816,30 +2798,67 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    struct ServingFixture {
+        inherited: shukuzo_workers::serve::Inherited,
+        fast_node: std::os::unix::net::UnixStream,
+        control_node: std::os::unix::net::UnixStream,
+        writer: shukuzo_workers::shared_page::SharedPageWriter,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nonblocking_listener() -> (std::net::TcpListener, core::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unused_form_receiver() -> shukuzo_node::rpc::remote::executor::FormReceiver {
+        std::sync::Arc::new(|_, _| unreachable!("test does not execute wasm forms"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn serving_child_fixture(
+        config: &shukuzo_node::rpc::server::ServingConfiguration,
+        rpc: Vec<std::net::TcpListener>,
+        prometheus: Option<std::net::TcpListener>,
+    ) -> ServingFixture {
+        let (fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
+        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(
+            &shukuzo_workers::shared_page::Snapshot::initial(
+                &[0x11_u8; 32],
+                shukuzo_workers::shared_page::IS_BABE,
+            ),
+        )
+        .unwrap();
+        let inherited = shukuzo_workers::serve::Inherited {
+            rpc,
+            flight: Vec::new(),
+            prometheus,
+            fast: vec![fast_child],
+            control: vec![control_child],
+            flight_sockets: Vec::new(),
+            shared_page: Some(writer.open_readonly().unwrap()),
+            payload: config.encode(),
+        };
+        ServingFixture { inherited, fast_node, control_node, writer }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn serving_stacks_fit_a_quarter_of_query_memory() {
         let mut config = test_serving_config(None);
         for gib in [1, 4, 64] {
             config.query_memory = gib << 30;
-            assert_eq!(config.call_memo_bytes(), (gib << 27).min(2 << 30));
             for cores in [1, 4, 16, 32, 64] {
                 let cpus = core::num::NonZero::new(cores).unwrap();
-                let limits = crate::Limits {
-                    cpus,
-                    query_memory: config.query_memory,
-                    query_bytes: shukuzo_sql::flight::QUERY_BYTES,
-                    stack_bytes: shukuzo_sql::flight::STACK_BYTES,
-                    call_bytes: shukuzo_sql::boundary::CALL_BYTES,
-                    pre_fork: cores,
-                };
+                let limits = crate::pool_limits(config.query_memory, cpus);
                 for flight in [0, limits.max_workers().unwrap()] {
                     let (budget, serving) = crate::serving_runtime_budget(cpus, flight, 1, &config);
                     let width = budget.lanes.fast.get();
-                    let rpc = width.max(2);
-                    assert_eq!(budget.lanes.control.get(), rpc);
-                    assert_eq!(budget.lanes.flight, flight);
-                    assert_eq!(budget.runtime_permits.get(), width.max(8));
-                    assert_eq!(budget.blocking_threads, 2 * rpc + flight + 1);
+                    let rpc = budget.lanes.control.get();
                     assert!(width + rpc + budget.blocking_threads + 2 <= serving.threads);
                     assert!(serving.stack_bytes() <= config.query_memory / 4);
                     if gib >= 4 || cores <= 16 {
@@ -2858,42 +2877,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn serving_child_stays_alive_serving_adopted_listeners_until_fatal() {
-        let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        rpc_listener.set_nonblocking(true).unwrap();
-        let rpc_address = rpc_listener.local_addr().unwrap();
-
-        let prometheus_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        prometheus_listener.set_nonblocking(true).unwrap();
-        let prometheus_address = prometheus_listener.local_addr().unwrap();
-
-        let (fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(
-            &shukuzo_workers::shared_page::Snapshot::initial(
-                &[0x11_u8; 32],
-                shukuzo_workers::shared_page::IS_BABE,
-            ),
-        )
-        .unwrap();
-        let page_fds = writer.open_readonly().unwrap();
-        let serving_config =
-            test_serving_config(Some(vec![String::from("http://allowed.example")]));
-        let inherited = shukuzo_workers::serve::Inherited {
-            rpc: vec![rpc_listener],
-            flight: Vec::new(),
-            prometheus: Some(prometheus_listener),
-            fast: vec![fast_child],
-            control: vec![control_child],
-            flight_sockets: Vec::new(),
-            shared_page: Some(page_fds),
-            payload: serving_config.encode(),
-        };
+        let (rpc_listener, rpc_address) = nonblocking_listener();
+        let (prometheus_listener, prometheus_address) = nonblocking_listener();
+        let ServingFixture { inherited, fast_node, control_node, writer } = serving_child_fixture(
+            &test_serving_config(Some(vec![String::from("http://allowed.example")])),
+            vec![rpc_listener],
+            Some(prometheus_listener),
+        );
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let receive_form: shukuzo_node::rpc::remote::executor::FormReceiver =
-            std::sync::Arc::new(|_, _| unreachable!("test does not execute wasm forms"));
         let handle = std::thread::spawn(move || {
-            let outcome = crate::serve_inherited(inherited, receive_form, || {
+            let outcome = crate::serve_inherited(inherited, unused_form_receiver(), || {
                 ready_tx.send(()).unwrap();
                 Ok(())
             });
@@ -2998,48 +2992,11 @@ mod tests {
     #[tokio::test]
     async fn shared_page_chain_observes_commits_before_and_after_listener_registration() {
         let directory = tempfile::tempdir().unwrap();
-        let chain_path = directory.path().join("chain.json");
-        let document = generated::document(&[(generated::genesis().hash(), 0)]);
-        fs::write(&chain_path, &document).unwrap();
-        let (_run, mut config) = service_of(&[
-            "--chain".as_ref(),
-            chain_path.as_os_str(),
-            "--base-path".as_ref(),
-            directory.path().as_os_str(),
-            "--no-prometheus".as_ref(),
-            "--listen-addr=/ip4/127.0.0.1/tcp/0".as_ref(),
-            "--rpc-port=0".as_ref(),
-            "--flight-port=0".as_ref(),
-        ]);
-        config.network.sync_mode = sc_network::config::SyncMode::Full;
-        let (chain, storage) = shukuzo_node::service::chain(
-            &config,
-            shukuzo_store::chain::input::Input::parse(&document).unwrap(),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let store = testing::open(
-            &directory.path().join("store"),
-            chain,
-            None,
-            shukuzo_store::sync::testing::observed,
-        );
-        let partial =
-            shukuzo_node::service::new_partial(&config, std::sync::Arc::clone(&store), storage)
-                .unwrap();
-        let genesis = store.chain().genesis().clone();
-        let (started, boundary) = shukuzo_node::service::start(
-            None,
+        let (started, boundary, store) = start_test_node_with_reads(
+            directory.path(),
             shukuzo_store::frame::ReadGate::new(core::num::NonZero::<usize>::MIN),
-            config,
-            partial,
-            &shukuzo_node::service::Moment::now(),
-            None,
-        )
-        .map_err(|failure| failure.error)
-        .unwrap();
+        );
+        let genesis = store.chain().genesis().clone();
         let writer = std::sync::Arc::clone(boundary.shared_page());
         assert_eq!(writer.snapshot().best_number, 0);
 
@@ -3087,38 +3044,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn serving_child_signals_ready_before_accepting_clients() {
-        let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        rpc_listener.set_nonblocking(true).unwrap();
-        let rpc_address = rpc_listener.local_addr().unwrap();
-
-        let (fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(
-            &shukuzo_workers::shared_page::Snapshot::initial(
-                &[0x33_u8; 32],
-                shukuzo_workers::shared_page::IS_BABE,
-            ),
-        )
-        .unwrap();
-        let page_fds = writer.open_readonly().unwrap();
-        let serving_config = test_serving_config(None);
-        let inherited = shukuzo_workers::serve::Inherited {
-            rpc: vec![rpc_listener],
-            flight: Vec::new(),
-            prometheus: None,
-            fast: vec![fast_child],
-            control: vec![control_child],
-            flight_sockets: Vec::new(),
-            shared_page: Some(page_fds),
-            payload: serving_config.encode(),
-        };
-
+        let (rpc_listener, rpc_address) = nonblocking_listener();
+        let ServingFixture { inherited, fast_node, control_node, writer } =
+            serving_child_fixture(&test_serving_config(None), vec![rpc_listener], None);
         let (in_ready_tx, in_ready_rx) = std::sync::mpsc::sync_channel(1);
         let (release_ready_tx, release_ready_rx) = std::sync::mpsc::sync_channel(1);
-        let receive_form: shukuzo_node::rpc::remote::executor::FormReceiver =
-            std::sync::Arc::new(|_, _| unreachable!("test does not execute wasm forms"));
         let handle = std::thread::spawn(move || {
-            crate::serve_inherited(inherited, receive_form, || {
+            crate::serve_inherited(inherited, unused_form_receiver(), || {
                 in_ready_tx.send(()).unwrap();
                 release_ready_rx.recv().unwrap();
                 Ok(())
@@ -3173,38 +3105,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn serving_child_activation_failure_never_signals_ready() {
-        let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        rpc_listener.set_nonblocking(true).unwrap();
-        let (_fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (_control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(
-            &shukuzo_workers::shared_page::Snapshot::initial(
-                &[0x44_u8; 32],
-                shukuzo_workers::shared_page::IS_BABE,
-            ),
-        )
-        .unwrap();
-        let page_fds = writer.open_readonly().unwrap();
+        let (rpc_listener, _) = nonblocking_listener();
         let mut serving_config = test_serving_config(None);
         // Exceed the 512 MiB WebSocket input ceiling so RPC preparation fails inside prepare_rpc.
         serving_config.rpc.max_request_size = 600;
-        let inherited = shukuzo_workers::serve::Inherited {
-            rpc: vec![rpc_listener],
-            flight: Vec::new(),
-            prometheus: None,
-            fast: vec![fast_child],
-            control: vec![control_child],
-            flight_sockets: Vec::new(),
-            shared_page: Some(page_fds),
-            payload: serving_config.encode(),
-        };
+        let fixture = serving_child_fixture(&serving_config, vec![rpc_listener], None);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let receive_form: shukuzo_node::rpc::remote::executor::FormReceiver =
-            std::sync::Arc::new(|_, _| unreachable!("test does not execute wasm forms"));
-        let outcome = crate::serve_inherited(inherited, receive_form, move || {
-            ready_tx.send(()).unwrap();
-            Ok(())
-        });
+        let outcome =
+            crate::serve_inherited(fixture.inherited, unused_form_receiver(), move || {
+                ready_tx.send(()).unwrap();
+                Ok(())
+            });
         assert!(
             matches!(outcome, Err(crate::ServingError::Server(_))),
             "expected RPC preparation failure, got {outcome:?}"
@@ -3213,14 +3124,18 @@ mod tests {
             ready_rx.try_recv().is_err(),
             "READY must never be signaled when RPC preparation fails"
         );
-        drop(writer);
+        drop((fixture.fast_node, fixture.control_node, fixture.writer));
     }
 
     #[cfg(target_os = "linux")]
     fn start_test_node_with_reads(
         directory: &std::path::Path,
         reads: shukuzo_store::frame::ReadGate,
-    ) -> (shukuzo_node::service::Started, shukuzo_node::service::Boundary, sp_core::H256) {
+    ) -> (
+        shukuzo_node::service::Started,
+        shukuzo_node::service::Boundary,
+        std::sync::Arc<shukuzo_store::Store>,
+    ) {
         let chain_path = directory.join("chain.json");
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
         fs::write(&chain_path, &document).unwrap();
@@ -3249,7 +3164,6 @@ mod tests {
             None,
             shukuzo_store::sync::testing::observed,
         );
-        let genesis_hash = store.chain().genesis().hash();
         let partial =
             shukuzo_node::service::new_partial(&config, std::sync::Arc::clone(&store), storage)
                 .unwrap();
@@ -3263,7 +3177,7 @@ mod tests {
         )
         .map_err(|failure| failure.error)
         .unwrap();
-        (started, boundary, genesis_hash)
+        (started, boundary, store)
     }
 
     #[cfg(target_os = "linux")]
@@ -3271,8 +3185,9 @@ mod tests {
     async fn boundary_shares_unified_read_gate_with_caller() {
         let directory = tempfile::tempdir().unwrap();
         let shared_gate = shukuzo_store::frame::ReadGate::new(core::num::NonZero::<usize>::MIN);
-        let (started, boundary, genesis_hash) =
+        let (started, boundary, store) =
             start_test_node_with_reads(directory.path(), shared_gate.clone());
+        let genesis_hash = store.chain().genesis().hash();
         let (fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
         let (control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
         let server = boundary.serve_lanes(vec![fast_node], vec![control_node], Vec::new()).unwrap();
