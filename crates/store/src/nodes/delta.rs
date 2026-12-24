@@ -13,16 +13,10 @@ type Codec = NodeCodec<BlakeTwo256>;
 
 pub(crate) type Values = Vec<Option<trie_db::triedbmut::Value<sp_trie::LayoutV1<BlakeTwo256>>>>;
 
-/// A delta's first refusal of a read or a write, and whether a panic began in the store's code
-/// that the trie calls back since the last write.
-struct Working {
-    refused: Option<StoreError>,
-    unwound: bool,
-}
-
 pub(crate) struct Delta<F, K: sp_trie::KeyFunction<BlakeTwo256>, S> {
     read: F,
-    working: Mutex<Working>,
+    /// The delta's first refusal of a read.
+    refused: Mutex<Option<StoreError>>,
     /// A key's count is the positions holding it less those its parent held, over the tries one
     /// delta writes, so it stays far inside `i32`. A prefixed key has one position per trie, and
     /// sharing it among 2^31 tries takes 2^61 bytes of child keyspaces nested in one another. A
@@ -72,7 +66,7 @@ where
     }
 
     pub(crate) fn finish<T>(&mut self, result: Result<T, StoreError>) -> Result<T, StoreError> {
-        match self.working.get_mut().refused.take() {
+        match self.refused.get_mut().take() {
             Some(error) => Err(error),
             None => result,
         }
@@ -85,47 +79,11 @@ where
     fn new(read: F, hasher: S) -> Self {
         Self {
             read,
-            working: Mutex::new(Working { refused: None, unwound: false }),
+            refused: Mutex::new(None),
             nodes: sp_trie::GenericMemoryDB::with_hasher(hasher),
         }
     }
 
-    /// Runs the store's code that the trie calls back. A panic that begins in it is the store's,
-    /// so `apply` resumes it.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the panic passes through to the trie's caller after it is marked as the store's"
-    )]
-    fn own<R, B: FnOnce(&mut Self) -> R>(&mut self, body: B) -> R {
-        match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| body(self))) {
-            Ok(value) => value,
-            Err(payload) => {
-                self.working.get_mut().unwound = true;
-                std::panic::resume_unwind(payload)
-            }
-        }
-    }
-
-    /// `own` for the reads, which hold the delta by reference.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the panic passes through to the trie's caller after it is marked as the store's"
-    )]
-    fn own_shared<R, B: FnOnce() -> R>(&self, body: B) -> R {
-        match std::panic::catch_unwind(core::panic::AssertUnwindSafe(body)) {
-            Ok(value) => value,
-            Err(payload) => {
-                self.working.lock().unwound = true;
-                std::panic::resume_unwind(payload)
-            }
-        }
-    }
-
-    /// Applies one SDK trie update while distinguishing store callback panics from trie refusals.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the trie panic refuses its update and the store's own panics resume"
-    )]
     fn apply<
         L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = Codec>,
         G: FnMut(Option<trie_db::triedbmut::Value<sp_trie::LayoutV1<BlakeTwo256>>>),
@@ -136,22 +94,8 @@ where
         changes: &[(&[u8], Option<&[u8]>)],
         receive: G,
     ) -> Result<H256, StoreError> {
-        // reason: trie-db 0.30 panics on an absent key removed at the slot of a branch with a
-        // non-empty partial, a value and one child (`fix`, triedbmut.rs:1629). The SDK's trie
-        // defines the chain, so its failure refuses the block.
-        let written = {
-            let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
-            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                let mut db = sp_trie::KeySpacedDBMut::new(self, namespace);
-                batch::apply(&mut db, root, changes, L::MAX_INLINE_VALUE, receive)
-            }))
-        };
-        let unwound = core::mem::take(&mut self.working.get_mut().unwound);
-        let result = match written {
-            Ok(result) => result,
-            Err(payload) if unwound => std::panic::resume_unwind(payload),
-            Err(_) => Err(StoreError::UnsupportedChange),
-        };
+        let mut db = sp_trie::KeySpacedDBMut::new(self, namespace);
+        let result = batch::apply(&mut db, root, changes, L::MAX_INLINE_VALUE, receive);
         self.finish(result)
     }
 }
@@ -177,7 +121,7 @@ impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sy
         read: F,
         nodes: sp_state_machine::BackendTransaction<BlakeTwo256>,
     ) -> Self {
-        Self { read, working: Mutex::new(Working { refused: None, unwound: false }), nodes }
+        Self { read, refused: Mutex::new(None), nodes }
     }
 }
 
@@ -211,19 +155,17 @@ where
         {
             return Some(node.clone());
         }
-        self.own_shared(|| {
-            let mut working = self.working.lock();
-            if working.refused.is_some() {
-                return None;
+        let mut refused = self.refused.lock();
+        if refused.is_some() {
+            return None;
+        }
+        match (self.read)(key, prefix) {
+            Ok(node) => node,
+            Err(error) => {
+                *refused = Some(error);
+                None
             }
-            match (self.read)(key, prefix) {
-                Ok(node) => node,
-                Err(error) => {
-                    working.refused = Some(error);
-                    None
-                }
-            }
-        })
+        }
     }
 
     fn contains(&self, key: &H256, prefix: Prefix<'_>) -> bool {
@@ -231,33 +173,27 @@ where
     }
 
     fn insert(&mut self, prefix: Prefix<'_>, value: &[u8]) -> H256 {
-        self.own(|this| {
-            if value == Codec::empty_node() {
-                return shukuzo_core::merkle::EMPTY_TRIE_ROOT;
-            }
-            let hash = BlakeTwo256::hash(value);
-            if this.working.get_mut().refused.is_none() {
-                this.nodes.emplace(hash, prefix, Vec::from(value));
-            }
-            hash
-        })
+        if value == Codec::empty_node() {
+            return shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+        }
+        let hash = BlakeTwo256::hash(value);
+        if self.refused.get_mut().is_none() {
+            self.nodes.emplace(hash, prefix, Vec::from(value));
+        }
+        hash
     }
 
     fn emplace(&mut self, key: H256, prefix: Prefix<'_>, value: Vec<u8>) {
-        self.own(|this| {
-            if value != Codec::empty_node() && this.working.get_mut().refused.is_none() {
-                this.nodes.emplace(key, prefix, value);
-            }
-        });
+        if value != Codec::empty_node() && self.refused.get_mut().is_none() {
+            self.nodes.emplace(key, prefix, value);
+        }
     }
 
     fn remove(&mut self, key: &H256, prefix: Prefix<'_>) {
-        self.own(|this| {
-            if this.working.get_mut().refused.is_some() {
-                return;
-            }
-            this.nodes.remove(key, prefix);
-        });
+        if self.refused.get_mut().is_some() {
+            return;
+        }
+        self.nodes.remove(key, prefix);
     }
 }
 

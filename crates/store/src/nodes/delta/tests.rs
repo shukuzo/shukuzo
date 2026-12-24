@@ -251,3 +251,15 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
         nodes.nodes.raw(&updated, hash_db::EMPTY_PREFIX).map(|(node, _)| BlakeTwo256::hash(node));
     assert_eq!(node, Some(updated));
 }
+
+#[test]
+#[should_panic(expected = "receiver panic must unwind")]
+fn delta_apply_does_not_swallow_panics_as_unsupported_change() {
+    let mut nodes = Delta::over(|_, _| Ok(None), crate::SeedableRandomState::fixed());
+    let _ = nodes.apply::<LayoutV1<BlakeTwo256>, _>(
+        &[],
+        &shukuzo_core::merkle::EMPTY_TRIE_ROOT,
+        &[(b"key", Some(b"val"))],
+        |_| panic!("receiver panic must unwind"),
+    );
+}
