@@ -16,9 +16,8 @@ use sp_runtime::generic::{Preamble, UncheckedExtrinsic};
 use crate::extrinsic::{self, Call, Ledger};
 use crate::support::extrinsic::Body;
 
-/// A runtime of the protected V14 vector: spec version, metadata, the identity a store gives
-/// it and its bodies by block.
-pub(crate) type Runtime = (u64, Arc<RuntimeMetadataPrefixed>, [u8; 32], Vec<(u64, Vec<Vec<u8>>)>);
+/// A runtime of the protected V14 vector: spec version, metadata and its bodies by block.
+pub(crate) type Runtime = (u64, Arc<RuntimeMetadataPrefixed>, Vec<(u64, Vec<Vec<u8>>)>);
 
 pub(crate) fn runtimes() -> Vec<Runtime> {
     shukuzo_test_utils::vectors::v14_bodies()
@@ -32,7 +31,7 @@ pub(crate) fn runtimes() -> Vec<Runtime> {
                 .iter()
                 .map(|block| (u64::from(block.number), block.extrinsics()))
                 .collect();
-            (spec, Arc::new(metadata), sp_crypto_hashing::blake2_256(&bytes), blocks)
+            (spec, Arc::new(metadata), blocks)
         })
         .collect()
 }
@@ -48,7 +47,7 @@ fn field<'a>(value: &'a ArrayRef, name: &str) -> &'a ArrayRef {
 
 #[test]
 fn v14_rows_match_frame_decode() {
-    for (spec, metadata, _identity, blocks) in runtimes() {
+    for (spec, metadata, blocks) in runtimes() {
         let declared = declared(&metadata);
         let runtime = declaration::Runtime::read(&metadata.1).unwrap();
         let raw = shukuzo_core::extrinsic::table::envelope(&runtime).unwrap();
@@ -59,9 +58,15 @@ fn v14_rows_match_frame_decode() {
             raw.versions[0].1.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
             extensions.extension_ids.iter().map(|extension| extension.id).collect::<Vec<_>>()
         );
-        let table = Body::try_new(&metadata.1).unwrap().unwrap();
+        let table = Body::try_new(&metadata.1).unwrap();
         let mut signed = 0;
         for (number, extrinsics) in blocks {
+            let encoded: Vec<_> = extrinsics.iter().map(|bytes| Some(&bytes[..])).collect();
+            let rows = table.decode(&encoded, &mut Charge::default()).unwrap();
+            let calls = rows.as_struct().column_by_name("call").unwrap().as_struct();
+            let pallets = calls.column_by_name("pallet").unwrap().as_string::<i32>();
+            let names = calls.column_by_name("name").unwrap().as_string::<i32>();
+            let call_bytes = calls.column_by_name("encoded").unwrap().as_binary::<i32>();
             for (index, bytes) in extrinsics.iter().enumerate() {
                 let at = format!("spec {spec} block {number} extrinsic {index}");
                 let decoded = frame_decode::extrinsics::decode_extrinsic(
@@ -70,10 +75,14 @@ fn v14_rows_match_frame_decode() {
                     &declared.types,
                 )
                 .unwrap();
-                let row = table.decode(&[Some(bytes)], &mut Charge::default()).unwrap();
-                assert_eq!(table.encode(row.as_ref(), 0).unwrap(), *bytes, "{at}");
+                assert_eq!(table.encode(rows.as_ref(), index).unwrap(), *bytes, "{at}");
                 let call = &bytes[decoded.call_data_range()];
                 assert_eq!(call[..2], [decoded.pallet_index(), decoded.call_index()], "{at}");
+                assert_eq!(
+                    (pallets.value(index), names.value(index), call_bytes.value(index)),
+                    (decoded.pallet_name(), decoded.call_name(), call),
+                    "{at}"
+                );
                 let expected = decoded.signature_payload().map(|payload| {
                     signed += 1;
                     let address = &bytes[payload.address_range()];
@@ -93,7 +102,7 @@ fn v14_rows_match_frame_decode() {
 
 #[test]
 fn v14_tables_equal_their_v15_declaration() {
-    for (spec, metadata, _identity, blocks) in runtimes() {
+    for (spec, metadata, blocks) in runtimes() {
         let declared = declared(&metadata).clone();
         let parameter = |name: &str| {
             let ty = declared.types.resolve(declared.extrinsic.ty.id).unwrap();
@@ -158,8 +167,8 @@ fn v14_tables_equal_their_v15_declaration() {
                 types: declared.types,
             }),
         );
-        let first = Body::try_new(&metadata.1).unwrap().unwrap();
-        let second = Body::try_new(&v15.1).unwrap().unwrap();
+        let first = Body::try_new(&metadata.1).unwrap();
+        let second = Body::try_new(&v15.1).unwrap();
         assert_eq!(first.field(), second.field(), "spec {spec}");
         assert_eq!(first.wire, second.wire, "spec {spec}");
         for (_, extrinsics) in blocks {
@@ -340,7 +349,7 @@ fn a_body_ends_at_its_last_active_selected_root() {
 fn v14_extrinsics_with_a_call_require_address_and_signature_types() {
     let metadata =
         declaring(scale_info::meta_type::<UncheckedExtrinsic<[u8; 32], Call, [u8; 64], ()>>());
-    let complete = Body::try_new(&metadata.1).unwrap().unwrap();
+    let complete = Body::try_new(&metadata.1).unwrap();
     let mut payload = Preamble::<_, _, _>::Signed([7_u8; 32], [9_u8; 64], ()).encode();
     payload.extend(Call::Ledger(Ledger::Empty).encode());
     let encoded = payload.encode();

@@ -6,12 +6,12 @@ use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Runtime, Tree};
 
 use crate::catalog_cases;
-use crate::support::schema::metadata;
+use crate::support::schema;
 
 #[test]
 fn schema_roots_preserve_the_portable_graph_declarations() {
     catalog_cases::cases(|count, shape, registry| {
-        let metadata = metadata::metadata(Arc::new(registry));
+        let metadata = schema::metadata(registry);
         let runtime = Runtime::read(&metadata.1).unwrap();
         let recursive = catalog_cases::graph(runtime.registry());
         assert_eq!(recursive.len(), count, "{count} {shape}");

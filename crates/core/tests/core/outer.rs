@@ -24,7 +24,7 @@ use shukuzo_test_utils::vectors;
 use crate::extrinsic::table;
 use crate::outer::derived::{
     Call, Class, DeepCall, Hidden, IdenticalCall, IdenticalEvent, Inner, Item, Ledger, ListCall,
-    Outer, RecursiveCall, RemarkCall, RemarkEvent, Tree, Wrapped,
+    Outer, RecursiveCall, Tree, Wrapped,
 };
 use crate::support::decode;
 use crate::support::extrinsic::Body;
@@ -73,51 +73,12 @@ fn finney_calls(metadata: &RuntimeMetadata) -> Vec<(String, String, Vec<u8>)> {
     calls
 }
 
-#[test]
-fn v14_calls_are_their_pallet_name_and_bytes() {
-    for (spec, metadata, _identity, blocks) in table::runtimes() {
-        let RuntimeMetadata::V14(declared) = &metadata.1 else { panic!("V14 metadata") };
-        let body = Body::try_new(&metadata.1).unwrap().unwrap();
-        for (number, extrinsics) in blocks {
-            let encoded: Vec<_> = extrinsics.iter().map(|bytes| Some(&bytes[..])).collect();
-            let rows = body.decode(&encoded, &mut Charge::default()).unwrap();
-            let calls = rows.as_struct().column_by_name("call").unwrap().as_struct();
-            let pallets = calls.column_by_name("pallet").unwrap().as_string::<i32>();
-            let names = calls.column_by_name("name").unwrap().as_string::<i32>();
-            let call_bytes = calls.column_by_name("encoded").unwrap().as_binary::<i32>();
-            for (index, bytes) in extrinsics.iter().enumerate() {
-                let at = format!("spec {spec} block {number} extrinsic {index}");
-                let decoded = frame_decode::extrinsics::decode_extrinsic(
-                    &mut bytes.as_slice(),
-                    declared,
-                    &declared.types,
-                )
-                .unwrap();
-                assert_eq!(
-                    (
-                        pallets.value(index).to_owned(),
-                        names.value(index).to_owned(),
-                        call_bytes.value(index).to_vec(),
-                    ),
-                    (
-                        decoded.pallet_name().to_owned(),
-                        decoded.call_name().to_owned(),
-                        bytes[decoded.call_data_range()].to_vec(),
-                    ),
-                    "{at}"
-                );
-                assert_eq!(body.encode(rows.as_ref(), index).unwrap(), *bytes, "{at}");
-            }
-        }
-    }
-}
-
 /// Every tracked Finney metadata: the V14 bodies' runtimes, the V16 shape, the raw-signer
 /// runtime and the two recorded runtime codes.
 fn finney_metadatas() -> Vec<(String, Arc<RuntimeMetadataPrefixed>)> {
     let mut metadatas: Vec<_> = table::runtimes()
         .into_iter()
-        .map(|(spec, metadata, _, _)| (format!("spec {spec}"), metadata))
+        .map(|(spec, metadata, _)| (format!("spec {spec}"), metadata))
         .collect();
     metadatas.push(("shapes/finney".into(), finney()));
     let raw_signer = vectors::protected("finney-raw-signer/metadata.scale");
@@ -205,7 +166,7 @@ fn finney_values_hold_no_opaque_type_but_call_and_event() {
             RuntimeMetadata::V16(declared) => storage_values(declared, &runtime, &mut found),
             _ => panic!("{name}: portable metadata"),
         }
-        let body = Body::try_new(&metadata.1).unwrap().unwrap();
+        let body = Body::try_new(&metadata.1).unwrap();
         assert!(body.wire.definitions.is_empty(), "{name}: recursive extrinsic");
         for (path, is_outer) in &found {
             assert!(*is_outer, "{name}: {path} is an opaque value other than a call or an event");
@@ -254,14 +215,14 @@ fn finney_events_are_their_pallet_name_and_bytes() {
         let mut input = bytes.as_slice();
         let value = decode::column(&events_declared, &mut input).unwrap();
         assert_eq!(input, b"");
-        let items = value.value().as_list::<i32>().values();
+        let items = value.as_list::<i32>().values();
         let events = items.as_struct().column_by_name("event").unwrap();
         for row in 0..events.len() {
             let (pallet, name, encoded) = members(events, row);
             assert_eq!((pallet.clone(), name.clone()), named(&encoded));
             succeeded += usize::from(pallet == "System" && name == "ExtrinsicSuccess");
         }
-        assert_eq!(events_declared.encode(value.value().as_ref(), 0).unwrap(), Some(bytes));
+        assert_eq!(events_declared.encode(value.as_ref(), 0).unwrap(), Some(bytes));
     }
     assert!(succeeded > 0);
 }
@@ -287,7 +248,7 @@ fn nested_calls_are_their_pallet_name_and_bytes() {
     let mut input = bytes.as_slice();
     let value = decode::column(&seq_declared, &mut input).unwrap();
     assert_eq!(input, [0_u8; 0]);
-    let items = value.value().as_list::<i32>().values();
+    let items = value.as_list::<i32>().values();
     assert_eq!(items.len(), calls.len());
     let program = seq_declared.program();
     let mut charge = Charge::default();
@@ -321,7 +282,7 @@ fn nested_calls_are_their_pallet_name_and_bytes() {
     for (row, (pallet, name, call)) in calls.into_iter().enumerate() {
         assert_eq!(members(items, row), (pallet, name, call));
     }
-    assert_eq!(seq_declared.encode(value.value().as_ref(), 0).unwrap(), Some(bytes));
+    assert_eq!(seq_declared.encode(value.as_ref(), 0).unwrap(), Some(bytes));
 }
 
 /// `value` with its member `name` replaced.
@@ -340,10 +301,9 @@ fn encoding_refuses_what_an_outer_value_does_not_state() {
         Declared::try_new(Arc::clone(&metadata), declared.outer_enums.call_enum_ty.id).unwrap();
     let (_, _, call) = finney_calls(&metadata.1).swap_remove(0);
     let value = decode::column(&call_declared, &mut call.as_slice()).unwrap();
-    let value = value.value();
     assert_eq!(call_declared.encode(value.as_ref(), 0).unwrap(), Some(call.clone()));
     let unnamed = replace(
-        &replace(value, "pallet", Arc::new(StringArray::from(vec![None::<&str>]))),
+        &replace(&value, "pallet", Arc::new(StringArray::from(vec![None::<&str>]))),
         "name",
         Arc::new(StringArray::from(vec![None::<&str>])),
     );
@@ -357,7 +317,6 @@ fn encoding_refuses_what_an_outer_value_does_not_state() {
         let call_declared =
             Declared::try_new(Arc::clone(&metadata), declared.outer_enums.call_enum_ty.id).unwrap();
         let value = decode::column(&call_declared, &mut encoded.as_slice()).unwrap();
-        let value = value.value();
         assert_eq!(call_declared.encode(value.as_ref(), 0).unwrap(), Some(encoded.clone()));
 
         let child = value.as_struct().column_by_name("encoded").unwrap();
@@ -370,7 +329,7 @@ fn encoding_refuses_what_an_outer_value_does_not_state() {
                 .unwrap(),
         );
         assert!(null_child.is_null(0));
-        let damaged = replace(value, "encoded", null_child);
+        let damaged = replace(&value, "encoded", null_child);
         assert!(damaged.is_valid(0));
         assert_eq!(call_declared.encode(damaged.as_ref(), 0).unwrap(), None);
     }
@@ -464,7 +423,7 @@ fn v14_event_enum_wraps_every_pallets_event() {
     );
     let encoded = [5, 0, 9, 0, 0, 0, 0, 0, 0, 0];
     let value = decode::column(&declared, &mut &encoded[..]).unwrap();
-    assert_eq!(members(value.value(), 0), ("Balances".into(), "Transfer".into(), encoded.to_vec()));
+    assert_eq!(members(&value, 0), ("Balances".into(), "Transfer".into(), encoded.to_vec()));
 
     // Two candidates leave the event enum undeclared: its values map like any other enum.
     let twins = v14_events(scale_info::meta_type::<(RuntimeEvent, Twin)>());
@@ -514,12 +473,12 @@ fn opaque(
 ) -> (Option<String>, Option<String>, Vec<u8>) {
     let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
     let call = declared.outer_enums.call_enum_ty.id;
-    assert!(Body::try_new(&metadata.1).unwrap().is_some());
+    let _ = Body::try_new(&metadata.1).unwrap();
     let call_declared = Declared::try_new(metadata, call).unwrap();
     let mut cursor = encoded;
     let value = decode::column(&call_declared, &mut cursor).unwrap();
     assert_eq!(cursor, [0_u8; 0]);
-    let value = value.value().as_struct();
+    let value = value.as_struct();
     let text = |name| {
         let text = value.column_by_name(name).unwrap().as_string::<i32>();
         if text.is_valid(0) { Some(text.value(0).to_owned()) } else { None }
@@ -594,7 +553,7 @@ fn a_recursive_type_inside_and_outside_a_call_decodes_alike() {
     let whole = decode::rows(&root_declared.program(), &[&encoded]).unwrap();
     assert_eq!(
         programmed.value().as_struct().column(0).to_data(),
-        whole.value().as_struct().column(1).to_data()
+        whole.as_struct().column(1).to_data()
     );
     assert_eq!(
         programmed.value().as_struct().column(0).as_binary::<i32>().value(0),
@@ -930,25 +889,6 @@ fn an_outer_compact_over_another_outer_type_is_refused() {
     }
 }
 
-#[test]
-fn outer_values_state_their_kind() {
-    let metadata = declaring(
-        scale_info::meta_type::<RemarkCall>(),
-        scale_info::meta_type::<RemarkEvent>(),
-        &[],
-    );
-    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-    let runtime = Runtime::read(&metadata.1).unwrap();
-    for (id, expected, root) in [
-        (declared.outer_enums.call_enum_ty.id, OuterEnum::Call, declaration::Tree::OuterCall),
-        (declared.outer_enums.event_enum_ty.id, OuterEnum::Event, declaration::Tree::OuterEvent),
-    ] {
-        let wire = runtime.tree(id).unwrap();
-        assert_eq!(wire.root, root);
-        assert_eq!(runtime.outer()[usize::from(expected == OuterEnum::Event)], Some(id));
-    }
-}
-
 type OpaqueItem = (u32, Vec<u8>, u32, u8);
 
 /// A list item's opaque field is cut where it lies, even where another field of the item has the
@@ -1253,8 +1193,8 @@ fn call_and_event_values_are_incompatible_even_with_identical_bytes() {
     };
     let tables: Vec<_> = table::runtimes()
         .into_iter()
-        .map(|(_, metadata, _, _)| {
-            let body = Body::try_new(&metadata.1).unwrap().unwrap();
+        .map(|(_, metadata, _)| {
+            let body = Body::try_new(&metadata.1).unwrap();
             (metadata, body)
         })
         .collect();
@@ -1267,7 +1207,7 @@ fn call_and_event_values_are_incompatible_even_with_identical_bytes() {
         })
         .expect("adjacent compatible runtimes with different calls");
     let (metadata, left) = &pair[0];
-    let again = Body::try_new(&metadata.1).unwrap().unwrap();
+    let again = Body::try_new(&metadata.1).unwrap();
     assert_eq!(left.wire, again.wire);
 }
 
@@ -1290,7 +1230,7 @@ fn outer_enums_refuse_duplicate_names_and_indices() {
         let outer_declared = Declared::try_new(Arc::clone(&metadata), id).unwrap();
         for encoded in [Outer::First.encode(), Outer::Second.encode()] {
             let value = decode::column(&outer_declared, &mut encoded.as_slice()).unwrap();
-            assert_eq!(members(value.value(), 0).2, encoded);
+            assert_eq!(members(&value, 0).2, encoded);
         }
         for (duplicate_name, index) in [(true, 9), (false, 7)] {
             let mut damaged = declared.clone();

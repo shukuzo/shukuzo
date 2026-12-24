@@ -1,32 +1,14 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::FieldRef;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
 use crate::support::schema::Declared;
 
-/// One root's rows, decoded by the root's program.
-#[derive(Debug)]
-pub struct Decoded {
-    field: FieldRef,
-    value: ArrayRef,
-}
-
-impl Decoded {
-    pub fn field(&self) -> &FieldRef {
-        &self.field
-    }
-
-    pub fn value(&self) -> &ArrayRef {
-        &self.value
-    }
-}
-
 /// `program`'s rows of `inputs`, each consumed whole.
-pub fn rows(program: &Program, inputs: &[&[u8]]) -> Result<Decoded, DecodeError> {
+pub fn rows(program: &Program, inputs: &[&[u8]]) -> Result<ArrayRef, DecodeError> {
     let mut charge = Charge::default();
     let mut decoder = program.decoder(0, &mut charge)?;
     for input in inputs {
@@ -35,17 +17,17 @@ pub fn rows(program: &Program, inputs: &[&[u8]]) -> Result<Decoded, DecodeError>
         decoder = next;
     }
     let column = decoder.finish(&mut charge)?;
-    Ok(Decoded { field: Arc::clone(column.field()), value: Arc::clone(column.value()) })
+    Ok(Arc::clone(column.value()))
 }
 
 /// The first value of `input` at `declared`; `input` keeps the bytes after it.
-pub fn column(declared: &Declared, input: &mut &[u8]) -> Result<Decoded, DecodeError> {
+pub fn column(declared: &Declared, input: &mut &[u8]) -> Result<ArrayRef, DecodeError> {
     let program = declared.program();
     let mut charge = Charge::default();
     let (decoder, rest) = program.decoder(0, &mut charge)?.append(input, &mut charge)?;
     let column = decoder.finish(&mut charge)?;
     *input = rest;
-    Ok(Decoded { field: Arc::clone(column.field()), value: Arc::clone(column.value()) })
+    Ok(Arc::clone(column.value()))
 }
 
 /// Strips column-location wrappers to inspect the underlying decode error.

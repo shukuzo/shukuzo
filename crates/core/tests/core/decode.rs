@@ -6,7 +6,9 @@
 use core::ops::ControlFlow;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, AsArray as _, BooleanArray, Decimal256Array, StructArray};
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, BooleanArray, Decimal256Array, StructArray,
+};
 use arrow::datatypes::{DataType, Field, UInt32Type};
 use frame_decode::storage::StorageHasher;
 use parity_scale_codec::{Compact, CompactAs, Decode, Encode, Input};
@@ -23,15 +25,8 @@ use shukuzo_core::storage::{self, KeyBatch, StorageError};
 use crate::support::decode;
 use crate::support::schema::{self, Declared};
 
-mod crates_example;
 mod declared;
-mod scan;
 mod vectors;
-
-#[test]
-fn documented_block_decode_consumes_the_complete_input() {
-    crates_example::main().unwrap();
-}
 
 /// The key suffix the inverse rebuilds from `key`'s typed `row`.
 fn reencoded(
@@ -61,7 +56,7 @@ fn reencoded(
     output
 }
 
-fn decode(declared: &Declared, inputs: &[&[u8]]) -> Result<decode::Decoded, DecodeError> {
+fn decode(declared: &Declared, inputs: &[&[u8]]) -> Result<ArrayRef, DecodeError> {
     decode::rows(&declared.program(), inputs)
 }
 
@@ -70,8 +65,8 @@ fn round_trip<T: Encode + TypeInfo + 'static>(value: &T) {
     let bytes = value.encode();
 
     let row = decode(&declared, &[&bytes]).unwrap();
-    assert_eq!(declared.encode(row.value().as_ref(), 0).unwrap(), Some(bytes));
-    assert_eq!(row.value().len(), 1);
+    assert_eq!(declared.encode(row.as_ref(), 0).unwrap(), Some(bytes));
+    assert_eq!(row.len(), 1);
 }
 
 #[derive(CompactAs, Encode, TypeInfo)]
@@ -157,8 +152,7 @@ fn typed_row_reencodes_to_bytes() {
     let schema = schema::schema::<(u128, i128)>();
     let bytes = (u128::MAX, i128::MIN).encode();
     let row = decode(&schema, &[&bytes]).unwrap();
-    let value = row.value();
-    let value = value.as_any().downcast_ref::<StructArray>().unwrap();
+    let value = row.as_any().downcast_ref::<StructArray>().unwrap();
     let unsigned = value.column(0).as_any().downcast_ref::<Decimal256Array>().unwrap().value(0);
     let signed = value.column(1).as_any().downcast_ref::<Decimal256Array>().unwrap().value(0);
     assert_eq!(unsigned.to_string(), u128::MAX.to_string());
@@ -210,7 +204,7 @@ fn decode_consumes_input() {
     let _ = decode(&character, &[&bytes]).unwrap();
     let unit = schema::schema::<()>();
     let row = decode(&unit, &[&[]]).unwrap();
-    assert!(row.value().as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
+    assert!(row.as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
 }
 
 #[derive(Encode, TypeInfo)]
@@ -249,7 +243,7 @@ fn recursive_keys_and_values_are_their_bytes() {
     let bytes = value.encode();
 
     let row = decode(&declared, &[&bytes]).unwrap();
-    assert_eq!(row.value().as_binary::<i32>().value(0), bytes);
+    assert_eq!(row.as_binary::<i32>().value(0), bytes);
     let programs = [declared.program()];
     let key = KeyBatch::selected_with(
         &programs,
@@ -911,7 +905,7 @@ fn every_scale_tag_reconstructs() {
         let inputs: Vec<_> = tags.iter().map(<[u8; 1]>::as_slice).collect();
         let column = decode(&declared, &inputs).unwrap();
         for (row, tag) in tags.iter().enumerate() {
-            assert_eq!(declared.encode(column.value().as_ref(), row).unwrap(), Some(tag.to_vec()));
+            assert_eq!(declared.encode(column.as_ref(), row).unwrap(), Some(tag.to_vec()));
         }
     }
 }

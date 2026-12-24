@@ -43,18 +43,6 @@ pub(crate) enum DeepCall {
     Deep(u8),
 }
 
-#[expect(dead_code, reason = "only the declaration is mapped")]
-#[derive(Encode, TypeInfo)]
-pub(crate) enum RemarkCall {
-    Remark(Vec<u8>),
-}
-
-#[expect(dead_code, reason = "only the declaration is mapped")]
-#[derive(Encode, TypeInfo)]
-pub(crate) enum RemarkEvent {
-    Remarked(u32),
-}
-
 #[expect(dead_code, reason = "only the declaration is decoded")]
 #[derive(Encode, TypeInfo)]
 pub(crate) enum ListCall {

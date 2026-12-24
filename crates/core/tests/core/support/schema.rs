@@ -1,10 +1,9 @@
-pub mod metadata;
-
 use std::sync::Arc;
 
 use arrow::array::Array;
 use arrow::datatypes::{DataType, Field, FieldRef};
-use frame_metadata::RuntimeMetadataPrefixed;
+use frame_metadata::v14::{ExtrinsicMetadata, RuntimeMetadataV14};
+use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use scale_info::{PortableRegistry, Registry, TypeInfo};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
@@ -56,7 +55,6 @@ pub struct Declared {
     pub wire: Arc<Wire<Tree>>,
     pub outer: [Option<Stored>; 2],
     pub declaration: Declaration,
-    pub domain: Domain,
     pub field: FieldRef,
 }
 
@@ -74,7 +72,7 @@ impl Declared {
         let declaration = Declaration::bound("value", &binding, &mut charge).unwrap();
         let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
         let field = Arc::clone(domain.field());
-        Ok(Self { metadata, id, wire, outer, declaration, domain, field })
+        Ok(Self { metadata, id, wire, outer, declaration, field })
     }
 
     pub fn binding(&self) -> Binding<'_> {
@@ -116,12 +114,33 @@ pub fn scan_selection() -> Selection {
     Selection::new(Arc::new(Field::new("scan", DataType::Null, true)))
 }
 
-pub fn schema<T: TypeInfo + 'static>() -> Declared {
+pub fn metadata(registry: PortableRegistry) -> Arc<RuntimeMetadataPrefixed> {
+    Arc::new(RuntimeMetadataPrefixed(
+        frame_metadata::META_RESERVED,
+        RuntimeMetadata::V14(RuntimeMetadataV14 {
+            types: registry,
+            pallets: Vec::new(),
+            extrinsic: ExtrinsicMetadata {
+                ty: 0.into(),
+                version: 4,
+                signed_extensions: Vec::new(),
+            },
+            ty: 0.into(),
+        }),
+    ))
+}
+
+pub fn registry<T: TypeInfo + 'static>() -> (PortableRegistry, u32) {
     let mut registry = Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<T>()).id;
-    from_registry(registry.into(), id)
+    (registry.into(), id)
+}
+
+pub fn schema<T: TypeInfo + 'static>() -> Declared {
+    let (registry, id) = registry::<T>();
+    from_registry(registry, id)
 }
 
 pub fn from_registry(registry: PortableRegistry, root: u32) -> Declared {
-    Declared::try_new(metadata::metadata(Arc::new(registry)), root).unwrap()
+    Declared::try_new(metadata(registry), root).unwrap()
 }

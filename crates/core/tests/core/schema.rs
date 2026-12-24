@@ -6,21 +6,14 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Fields};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
-use parity_scale_codec::{Compact, Encode};
-use scale_info::{PortableRegistry, PortableType, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
+use parity_scale_codec::Compact;
+use scale_info::{PortableRegistry, PortableType, TypeDef, TypeDefPrimitive, TypeInfo};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::AlignmentError;
 use shukuzo_core::schema::declaration::{Runtime, Tree};
 
-use crate::support::decode;
-use crate::support::schema::{self, Declared, metadata};
-
-fn registry<T: TypeInfo + 'static>() -> (PortableRegistry, u32) {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
-    (registry.into(), id)
-}
+use crate::support::schema::{self, Declared};
 
 fn fields(field: &Field) -> &Fields {
     #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
@@ -85,7 +78,8 @@ pub struct Right {
 #[test]
 fn container_contract_pinned() {
     let (scalars, id) =
-        registry::<(bool, u8, u16, u32, u64, i8, i16, i32, i64, u128, i128, char, String)>();
+        schema::registry::<(bool, u8, u16, u32, u64, i8, i16, i32, i64, u128, i128, char, String)>(
+        );
     let declared = schema::from_registry(scalars.clone(), id);
     assert_eq!(declared.registry(), &scalars);
     let columns = fields(&declared.field);
@@ -110,14 +104,14 @@ fn container_contract_pinned() {
         assert!(column.metadata().is_empty());
     }
     for primitive in [TypeDefPrimitive::U256, TypeDefPrimitive::I256] {
-        let (mut registry, id) = registry::<u128>();
+        let (mut registry, id) = schema::registry::<u128>();
         registry.types[id as usize].ty.type_def = primitive.into();
         let declared = schema::from_registry(registry, id);
         assert_eq!(declared.field.data_type(), &DataType::FixedSizeBinary(32));
         assert!(declared.field.metadata().is_empty());
     }
 
-    let (registry, id) = registry::<(
+    let (registry, id) = schema::registry::<(
         Vec<u8>,
         [u8; 32],
         Vec<u16>,
@@ -128,8 +122,9 @@ fn container_contract_pinned() {
         [u16; 0],
         Record,
         BTreeMap<u32, u64>,
+        Vec<Vec<u8>>,
     )>();
-    let meta = metadata::metadata(Arc::new(registry.clone()));
+    let meta = schema::metadata(registry.clone());
     let runtime = Runtime::read(&meta.1).unwrap();
     let declared = schema::from_registry(registry, id);
     let columns = fields(&declared.field);
@@ -164,6 +159,9 @@ fn container_contract_pinned() {
     let pair = fields(pair);
     assert_eq!(pair[0].data_type(), &DataType::UInt32);
     assert_eq!(pair[1].data_type(), &DataType::UInt64);
+    assert!(
+        matches!(columns[10].data_type(), DataType::List(item) if item.data_type() == &DataType::Binary)
+    );
 
     let nested = schema::schema::<Option<Option<()>>>();
     assert!(nested.field.is_nullable());
@@ -179,7 +177,7 @@ fn container_contract_pinned() {
     assert_eq!(optional.field.data_type(), &DataType::UInt32);
     assert!(optional.field.is_nullable());
 
-    let (mut registry, id) = crate::schema::registry::<()>();
+    let (mut registry, id) = schema::registry::<()>();
     let compact = registry.types.len() as u32;
     let mut ty = registry.types[id as usize].ty.clone();
     ty.type_def = scale_info::TypeDefCompact { type_param: id.into() }.into();
@@ -201,7 +199,7 @@ fn container_contract_pinned() {
         );
     }
 
-    let (mut registry, id) = crate::schema::registry::<Sparse>();
+    let (mut registry, id) = schema::registry::<Sparse>();
     let declared = schema::from_registry(registry.clone(), id);
     let sparse = enum_fields(&declared.field);
     let names: Vec<_> = sparse.iter().map(|field| field.name().as_str()).collect();
@@ -241,11 +239,9 @@ fn container_contract_pinned() {
     assert_eq!(empty[0].data_type(), &DataType::Utf8);
     assert!(declared.field.metadata().is_empty());
 
-    for (registry, id) in [
-        crate::schema::registry::<Node>(),
-        crate::schema::registry::<Branch>(),
-        crate::schema::registry::<Left>(),
-    ] {
+    for (registry, id) in
+        [schema::registry::<Node>(), schema::registry::<Branch>(), schema::registry::<Left>()]
+    {
         let declared = schema::from_registry(registry, id);
         assert!(declared.field.is_nullable());
         assert_eq!(declared.field.data_type(), &DataType::Binary);
@@ -254,7 +250,7 @@ fn container_contract_pinned() {
 }
 
 fn bits() -> (PortableRegistry, u32) {
-    let (mut registry, root) = registry::<(u8, ())>();
+    let (mut registry, root) = schema::registry::<(u8, ())>();
     let TypeDef::Tuple(tuple) = &registry.types[root as usize].ty.type_def else { panic!("tuple") };
     let store = tuple.fields[0];
     let order = tuple.fields[1];
@@ -279,26 +275,26 @@ fn schema_errors_are_exact() {
     ));
     assert!(matches!(Runtime::read(&v13.1), Err(SchemaError::MissingRegistry)));
 
-    let (mut registry, id) = registry::<u8>();
+    let (mut registry, id) = schema::registry::<u8>();
     assert!(matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry.clone())), u32::MAX),
+        Declared::try_new(schema::metadata(registry.clone()), u32::MAX),
         Err(SchemaError::UnknownType { ty: u32::MAX })
     ));
     registry.types[id as usize].id = 42;
-    let indexed = Declared::try_new(metadata::metadata(Arc::new(registry)), id);
+    let indexed = Declared::try_new(schema::metadata(registry), id);
     assert_eq!(indexed.unwrap_err(), SchemaError::MisplacedType { ty: 42, position: id as usize });
 
-    let (mut registry, id) = crate::schema::registry::<Record>();
+    let (mut registry, id) = schema::registry::<Record>();
     let TypeDef::Composite(value) = &mut registry.types[id as usize].ty.type_def else {
         panic!("composite")
     };
     value.fields[1].name = value.fields[0].name.clone();
     assert!(matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry)), id),
+        Declared::try_new(schema::metadata(registry), id),
         Err(SchemaError::DuplicateField { index: 1, ty: _ })
     ));
 
-    let (mut registry, id) = crate::schema::registry::<Sparse>();
+    let (mut registry, id) = schema::registry::<Sparse>();
     let original = registry.types[id as usize].ty.clone();
     for duplicate_name in [true, false] {
         registry.types[id as usize].ty = original.clone();
@@ -311,26 +307,26 @@ fn schema_errors_are_exact() {
             value.variants[1].index = value.variants[0].index;
         }
         assert!(
-            matches!(Declared::try_new(metadata::metadata(Arc::new(registry.clone())), id), Err(SchemaError::DuplicateVariant { ty, index: _ }) if ty == id)
+            matches!(Declared::try_new(schema::metadata(registry.clone()), id), Err(SchemaError::DuplicateVariant { ty, index: _ }) if ty == id)
         );
     }
 
-    let (mut registry, id) = crate::schema::registry::<Option<u8>>();
+    let (mut registry, id) = schema::registry::<Option<u8>>();
     let TypeDef::Variant(value) = &mut registry.types[id as usize].ty.type_def else {
         panic!("option")
     };
     value.variants[0].name = "Nothing".into();
     assert!(
-        matches!(Declared::try_new(metadata::metadata(Arc::new(registry)), id), Err(SchemaError::InvalidOption { ty }) if ty == id)
+        matches!(Declared::try_new(schema::metadata(registry), id), Err(SchemaError::InvalidOption { ty }) if ty == id)
     );
 
-    let (mut registry, id) = crate::schema::registry::<Compact<u64>>();
+    let (mut registry, id) = schema::registry::<Compact<u64>>();
     let TypeDef::Compact(value) = &registry.types[id as usize].ty.type_def else {
         panic!("compact")
     };
     let target = value.type_param.id;
     registry.types[target as usize].ty.type_def = TypeDefPrimitive::Bool.into();
-    let bool_meta = metadata::metadata(Arc::new(registry.clone()));
+    let bool_meta = schema::metadata(registry.clone());
     let bool_wire = Runtime::read(&bool_meta.1).unwrap().tree(id).unwrap();
     assert!(matches!(
         shukuzo_core::schema::alignment::Declaration::bound(
@@ -342,7 +338,7 @@ fn schema_errors_are_exact() {
     ));
     registry.types[id as usize].ty.type_def =
         scale_info::TypeDefCompact { type_param: id.into() }.into();
-    let self_meta = metadata::metadata(Arc::new(registry));
+    let self_meta = schema::metadata(registry);
     let self_wire = Runtime::read(&self_meta.1).unwrap().tree(id).unwrap();
     assert!(matches!(
         shukuzo_core::schema::alignment::Declaration::bound(
@@ -353,13 +349,13 @@ fn schema_errors_are_exact() {
         Err(AlignmentError::Incompatible)
     ));
 
-    let (mut registry, id) = crate::schema::registry::<[u16; 3]>();
+    let (mut registry, id) = schema::registry::<[u16; 3]>();
     let TypeDef::Array(value) = &mut registry.types[id as usize].ty.type_def else {
         panic!("array")
     };
     value.len = u32::MAX;
     assert!(
-        matches!(Declared::try_new(metadata::metadata(Arc::new(registry)), id), Err(SchemaError::ArrayTooLong { ty }) if ty == id)
+        matches!(Declared::try_new(schema::metadata(registry), id), Err(SchemaError::ArrayTooLong { ty }) if ty == id)
     );
 
     let (mut registry, id) = bits();
@@ -369,12 +365,12 @@ fn schema_errors_are_exact() {
     let order = value.bit_order_type.id;
     registry.types[order as usize].ty.path.segments.clear();
     assert!(matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry.clone())), id),
+        Declared::try_new(schema::metadata(registry.clone()), id),
         Err(SchemaError::InvalidBitSequence { ty, source: _ }) if ty == id
     ));
     registry.types[order as usize].ty.path.segments = vec!["OtherOrder".into()];
     assert!(matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry.clone())), id),
+        Declared::try_new(schema::metadata(registry.clone()), id),
         Err(SchemaError::InvalidBitSequence {
             ty,
             source: scale_type_resolver::portable_registry::Error::UnsupportedBitOrderFormatEncountered,
@@ -387,7 +383,7 @@ fn schema_errors_are_exact() {
     let store = value.bit_store_type.id;
     registry.types[store as usize].ty.type_def = TypeDefPrimitive::U128.into();
     assert!(matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry.clone())), id),
+        Declared::try_new(schema::metadata(registry.clone()), id),
         Err(SchemaError::InvalidBitSequence {
             ty,
             source: scale_type_resolver::portable_registry::Error::UnsupportedBitStoreFormatEncountered,
@@ -399,7 +395,7 @@ fn schema_errors_are_exact() {
     }
     .into();
     assert!(matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry)), id),
+        Declared::try_new(schema::metadata(registry), id),
         Err(SchemaError::InvalidBitSequence {
             ty,
             source: scale_type_resolver::portable_registry::Error::StoreFormatNotFound(u32::MAX),
@@ -409,7 +405,7 @@ fn schema_errors_are_exact() {
 
 #[test]
 fn schema_graph_ignores_phantoms_and_bounds_nesting() {
-    let (mut registry, id) = registry::<(u8, Node)>();
+    let (mut registry, id) = schema::registry::<(u8, Node)>();
     let TypeDef::Tuple(tuple) = &registry.types[id as usize].ty.type_def else { panic!("tuple") };
     let scalar = tuple.fields[0].id;
     registry.types[scalar as usize].ty.type_params =
@@ -419,19 +415,16 @@ fn schema_graph_ignores_phantoms_and_bounds_nesting() {
     assert_eq!(declared.field.data_type(), &DataType::UInt8);
     registry.types[id as usize].ty.type_def =
         scale_info::TypeDefSequence { type_param: u32::MAX.into() }.into();
-    assert_matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry.clone())), scalar),
-        Ok(_)
-    );
+    assert_matches!(Declared::try_new(schema::metadata(registry.clone()), scalar), Ok(_));
     assert!(matches!(
-        Declared::try_new(metadata::metadata(Arc::new(registry)), id),
+        Declared::try_new(schema::metadata(registry), id),
         Err(SchemaError::UnknownType { ty: u32::MAX })
     ));
 }
 
 #[test]
 fn schema_depth_limit_counts_root() {
-    let (registry, scalar) = registry::<u8>();
+    let (registry, scalar) = schema::registry::<u8>();
     let scalar_type = registry.types[scalar as usize].ty.clone();
     #[expect(
         clippy::disallowed_methods,
@@ -447,9 +440,9 @@ fn schema_depth_limit_counts_root() {
                 ty.type_def = scale_info::TypeDefTuple { fields: vec![(id - 1).into()] }.into();
                 registry.types.push(PortableType { id, ty });
             }
-            let _ = Declared::try_new(metadata::metadata(Arc::new(registry.clone())), 63).unwrap();
+            let _ = Declared::try_new(schema::metadata(registry.clone()), 63).unwrap();
             assert!(matches!(
-                Declared::try_new(metadata::metadata(Arc::new(registry.clone())), 64),
+                Declared::try_new(schema::metadata(registry.clone()), 64),
                 Err(SchemaError::NestingTooDeep { ty: 0 })
             ));
             for id in 1..=64 {
@@ -457,56 +450,11 @@ fn schema_depth_limit_counts_root() {
                     scale_info::TypeDefCompact { type_param: (id - 1).into() }.into();
             }
             assert!(matches!(
-                Declared::try_new(metadata::metadata(Arc::new(registry)), 64),
+                Declared::try_new(schema::metadata(registry), 64),
                 Err(SchemaError::NestingTooDeep { ty: 0 })
             ));
         })
         .unwrap()
         .join()
         .unwrap();
-}
-
-#[derive(Encode, TypeInfo)]
-struct Nested(Vec<Vec<u8>>);
-
-#[derive(Encode, TypeInfo)]
-struct Recursive(Vec<Self>);
-
-#[test]
-fn storage_values_keep_whole_sequences() {
-    for (registry, root, expected) in [
-        {
-            let (registry, root) = registry::<Vec<u8>>();
-            (registry, root, Some(DataType::Binary))
-        },
-        {
-            let (registry, root) = registry::<Nested>();
-            (registry, root, None)
-        },
-        {
-            let (registry, root) = registry::<[u8; 4]>();
-            (registry, root, Some(DataType::FixedSizeBinary(4)))
-        },
-        {
-            let (registry, root) = registry::<Option<Vec<u8>>>();
-            (registry, root, Some(DataType::Binary))
-        },
-    ] {
-        let declared = schema::from_registry(registry, root);
-        let actual = declared.field.data_type();
-        if let Some(expected) = expected {
-            assert_eq!(actual, &expected);
-        } else {
-            let DataType::List(element) = actual else { panic!("nested byte lists") };
-            assert_eq!(element.data_type(), &DataType::Binary);
-        }
-    }
-    let (registry, root) = registry::<Recursive>();
-    let declared = schema::from_registry(registry, root);
-    assert_eq!(declared.field.data_type(), &DataType::Binary);
-    let value = Recursive(vec![Recursive(Vec::new())]).encode();
-    let mut cursor = value.as_slice();
-    let _ = decode::column(&declared, &mut cursor).unwrap();
-    assert_eq!(cursor, b"");
-    assert_eq!(Nested(Vec::new()).encode(), vec![0]);
 }

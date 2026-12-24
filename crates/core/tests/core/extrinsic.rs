@@ -123,7 +123,7 @@ fn metadata(address: MetaType) -> RuntimeMetadata {
 }
 
 fn body(metadata: RuntimeMetadata) -> Body {
-    Body::try_new(&metadata).unwrap().unwrap()
+    Body::try_new(&metadata).unwrap()
 }
 
 fn round_trip(table: &Body, payload: Vec<u8>, named: bool) -> ArrayRef {
@@ -304,7 +304,7 @@ fn kept_extrinsics_reconstruct() {
     )
     .unwrap();
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("kept V16 metadata") };
-    let table = Body::try_new(&metadata.1).unwrap().unwrap();
+    let table = Body::try_new(&metadata.1).unwrap();
     let mut count = 0;
     for (number, sample) in [(8_870_129, Some(17)), (8_870_204, Some(11)), (8_874_603, None)] {
         let vector: serde_json::Value =

@@ -11,7 +11,7 @@ use shukuzo_core::extrinsic::table::{self, DeclaredBody, Signer};
 use shukuzo_core::extrinsic::{Envelope, ExtrinsicError};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
-use shukuzo_core::schema::declaration::{Address, Compiler, Runtime, Tree, Wire};
+use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree, Wire};
 use shukuzo_core::ss58;
 use sp_runtime::generic::Preamble;
 
@@ -19,7 +19,6 @@ use sp_runtime::generic::Preamble;
 pub struct Body {
     pub wire: Wire<Envelope<Tree>>,
     pub outer: [Option<shukuzo_core::decode::program::walk::Stored>; 2],
-    pub address_info: Address,
     pub body: DeclaredBody,
     pub signer: Signer,
     pub selected: Fields,
@@ -30,30 +29,30 @@ pub struct Body {
 }
 
 impl Body {
-    pub fn try_new(metadata: &RuntimeMetadata) -> Result<Option<Self>, ExtrinsicError> {
-        if shukuzo_core::schema::registry(metadata).is_none() {
-            return Ok(None);
-        }
-        let runtime = Runtime::read(metadata)?;
+    pub fn try_new(metadata: &RuntimeMetadata) -> Result<Self, ExtrinsicError> {
+        let runtime = Runtime::read(metadata).expect("valid runtime");
         let raw = table::envelope(&runtime)?;
         let mut compiler = Compiler::new(&runtime);
-        let (address_tree, address_info) = compiler.address(raw.components[0])?;
-        let sig_tree = compiler.tree(raw.components[1])?;
-        let call_tree = compiler.tree(raw.components[2])?;
+        let (address_tree, address_info) =
+            compiler.address(raw.components[0]).expect("valid address");
+        let sig_tree = compiler.tree(raw.components[1]).expect("valid signature");
+        let call_tree = compiler.tree(raw.components[2]).expect("valid call");
         let mut versions = Vec::with_capacity(raw.versions.len());
         for (version, members) in &raw.versions {
             let mut trees = Vec::with_capacity(members.len());
             for (name, id) in members {
-                trees.push((name.clone(), compiler.tree(*id)?));
+                trees.push((name.clone(), compiler.tree(*id).expect("valid extension")));
             }
             versions.push((*version, trees));
         }
-        let wire = compiler.finish(Envelope {
-            general: raw.general,
-            components: [address_tree, sig_tree, call_tree],
-            versions,
-        })?;
-        let outer = crate::support::schema::stored_outers(&runtime)?;
+        let wire = compiler
+            .finish(Envelope {
+                general: raw.general,
+                components: [address_tree, sig_tree, call_tree],
+                versions,
+            })
+            .expect("valid envelope");
+        let outer = crate::support::schema::stored_outers(&runtime).expect("valid outer enums");
         let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
         let mut charge = Charge::default();
         let bind = |tree| Binding { tree, definitions: &wire.definitions, outer: outer_refs };
@@ -126,10 +125,9 @@ impl Body {
             &mut charge,
         )
         .unwrap();
-        Ok(Some(Self {
+        Ok(Self {
             wire,
             outer,
-            address_info,
             body,
             signer,
             selected,
@@ -137,7 +135,7 @@ impl Body {
             signature_decl,
             call_decl,
             extension_decls,
-        }))
+        })
     }
 
     pub fn field(&self) -> &FieldRef {

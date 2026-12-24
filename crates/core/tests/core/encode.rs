@@ -158,7 +158,7 @@ fn encoding_fixed_items_refuses_values_in_row_order() {
     let declared = schema::schema::<Vec<(u128, char)>>();
     let encoded = vec![(7_u128, u32::from('a')), (11, u32::from('b'))].encode();
     let column = decode::column(&declared, &mut encoded.as_slice()).unwrap();
-    let list = column.value().as_any().downcast_ref::<ListArray>().unwrap();
+    let list = column.as_any().downcast_ref::<ListArray>().unwrap();
     let entries = list.values().as_any().downcast_ref::<StructArray>().unwrap();
     let DataType::List(field) = list.data_type() else { panic!("a list of pairs") };
     for (numbers, characters) in [
@@ -183,7 +183,7 @@ fn encoding_zero_byte_items_refuses_false_units() {
     let declared = schema::schema::<Vec<()>>();
     let encoded = vec![(), ()].encode();
     let column = decode::column(&declared, &mut encoded.as_slice()).unwrap();
-    let list = column.value().as_any().downcast_ref::<ListArray>().unwrap();
+    let list = column.as_any().downcast_ref::<ListArray>().unwrap();
     let DataType::List(field) = list.data_type() else { panic!("a list of units") };
     let values = Arc::new(BooleanArray::from(vec![true, false]));
     let list = ListArray::new(Arc::clone(field), list.offsets().clone(), values, None);
@@ -307,7 +307,7 @@ fn arrow_values_encode_without_traps() {
     }
     .encode();
     let original = decode::column(&nested, &mut bytes.as_slice()).unwrap();
-    assert_eq!(nested.encode(original.value().as_ref(), 0).unwrap(), Some(bytes));
+    assert_eq!(nested.encode(original.as_ref(), 0).unwrap(), Some(bytes));
 
     let boolean = schema::schema::<bool>();
     assert!(matches!(
@@ -346,9 +346,9 @@ fn arrow_values_encode_without_traps() {
 
     let branch = schema::schema::<Branch>();
     let original = decode::column(&branch, &mut Branch::More(7).encode().as_slice()).unwrap();
-    let unknown = replace(original.value(), 0, Arc::new(StringArray::from(vec!["Unknown"])));
+    let unknown = replace(&original, 0, Arc::new(StringArray::from(vec!["Unknown"])));
     assert_eq!(branch.encode(unknown.as_ref(), 0).unwrap(), None);
-    let mismatched = replace(original.value(), 0, Arc::new(StringArray::from(vec!["End"])));
+    let mismatched = replace(&original, 0, Arc::new(StringArray::from(vec!["End"])));
     assert_eq!(branch.encode(mismatched.as_ref(), 0).unwrap(), None);
 
     for hasher in
@@ -398,10 +398,10 @@ fn encoding_options_of_uninhabited_types_preserves_none() {
             assert_eq!(fields.len(), 1);
             assert_eq!(fields[0].data_type(), &empty_enum);
         } else {
-            assert_eq!(decoded.value().data_type(), &empty_enum);
+            assert_eq!(decoded.data_type(), &empty_enum);
         }
         let supplied = arrow::array::new_null_array(data_type, 1);
-        for value in [decoded.value(), &supplied] {
+        for value in [&decoded, &supplied] {
             assert_eq!(declared.encode(value.as_ref(), 0).unwrap(), Some(bytes.clone()));
         }
         for invalid in [&[1][..], &[1, 0], &[2]] {
@@ -417,7 +417,7 @@ fn encoding_options_of_uninhabited_types_preserves_none() {
     let optional = schema::schema::<Option<Option<Void>>>();
     for bytes in [None::<Option<Void>>.encode(), Some(None::<Void>).encode()] {
         let decoded = decode::column(&optional, &mut bytes.as_slice()).unwrap();
-        assert_eq!(optional.encode(decoded.value().as_ref(), 0).unwrap(), Some(bytes));
+        assert_eq!(optional.encode(decoded.as_ref(), 0).unwrap(), Some(bytes));
     }
     let declared = schema::schema::<Void>();
     let invalid = NullArray::new(1);

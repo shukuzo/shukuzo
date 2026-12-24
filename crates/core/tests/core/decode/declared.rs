@@ -108,8 +108,8 @@ fn stored_and_nested_options_keep_all_states() {
     let stored = rows.finish(&mut charge).unwrap();
     let nested = program(&Tree::Option(Box::new(inner)), &field);
     let results = decode::rows(&nested, &[&[0], &[1, 0], &[1, 1, 9, 0]]).unwrap();
-    assert_eq!(stored.value(), results.value());
-    let values = results.value().as_struct();
+    assert_eq!(stored.value(), &results);
+    let values = results.as_struct();
     assert!(values.is_null(0));
     assert!(values.is_valid(1) && values.is_valid(2));
     assert_eq!(
@@ -155,7 +155,7 @@ fn declared_arms_write_flat_tags_and_reserve_null_for_inactive_payloads() {
     let rows =
         decode::rows(&program(&tree, &value), &[&[3], &[129, 0], &[129, 1, 42], &last, &last])
             .unwrap();
-    let results = rows.value().as_struct();
+    let results = rows.as_struct();
     assert_eq!(results.num_columns(), 3);
     let tags = results.column(0).as_string::<i32>();
     assert_eq!(
@@ -285,7 +285,7 @@ fn both_indices_are_tested_before_reading_a_payload() {
     ));
     let calls = Program::declared(&source, &fields, &mut charge).unwrap();
     let rows = decode::rows(&calls, &[&[1, 2, 1, 1, 77], &[3, 9], &[2, 1, 55]]).unwrap();
-    let record = rows.value().as_struct();
+    let record = rows.as_struct();
     assert_eq!(
         record.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("First"), Some("Byte"), Some("Second")]
@@ -307,7 +307,7 @@ fn both_indices_are_tested_before_reading_a_payload() {
     let call = Binding { outer: [Some(&unit), None], ..source };
     let unit_program = Program::declared(&call, &fields, &mut charge).unwrap();
     let unit_row = decode::rows(&unit_program, &[&[]]).unwrap();
-    let no_labels = unit_row.value().as_struct();
+    let no_labels = unit_row.as_struct();
     assert!(no_labels.column(0).is_null(0));
     assert!(no_labels.column(1).is_null(0));
     assert_eq!(no_labels.column(2).as_binary::<i32>().iter().collect::<Vec<_>>(), [Some(&[][..])]);
@@ -415,7 +415,7 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
     let calls = Program::declared(&source, &fields, &mut charge).unwrap();
     let rows = decode::rows(&calls, &inputs).unwrap();
     assert_eq!(
-        rows.value().as_struct().column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
+        rows.as_struct().column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
         [Some("None"), Some("Some")]
     );
 }
@@ -447,7 +447,7 @@ fn list_items_widen_and_empty_arrays_consume_no_bytes() {
         ],
     );
     let rows = decode::rows(&program(&tree, &value), &[&vec![i32::MIN, 5].encode(), &[0]]).unwrap();
-    let values = rows.value().as_struct();
+    let values = rows.as_struct();
     let first = values.column(0).as_list::<i32>();
     assert_eq!(first.value_offsets(), [0, 2, 2]);
     assert_eq!(
@@ -466,7 +466,7 @@ fn empty_enums_have_no_discriminant_even_inside_a_record() {
     let output = record("value", vec![Arc::clone(&member)]);
     let program = program(&tree, &output);
     let absent = decode::rows(&program, &[&[0]]).unwrap();
-    let value = absent.value().as_struct();
+    let value = absent.as_struct();
     assert!(value.is_valid(0));
     assert_eq!(value.column(0).logical_null_count(), 1);
     assert!(matches!(
@@ -557,7 +557,7 @@ fn multi_field_arms_spend_the_record_level_before_execution() {
             let mut input = [1, 0].repeat(levels);
             input.resize(3 * levels + 1, 0);
             let result = decode::rows(&program(&tree, &output), &[&input]).unwrap();
-            assert_eq!(result.value().as_struct().column(0).as_string::<i32>().value(0), "A");
+            assert_eq!(result.as_struct().column(0).as_string::<i32>().value(0), "A");
         }
     }
     assert!(matches!(
@@ -582,7 +582,7 @@ fn nested_lists_keep_empty_items_and_require_their_length() {
     let program = program(&tree, &output);
     let bytes = [8, 8, 1, 0, 2, 0, 0];
     let rows = decode::rows(&program, &[&bytes]).unwrap();
-    let outer = rows.value().as_list::<i32>();
+    let outer = rows.as_list::<i32>();
     assert_eq!(outer.value_offsets(), [0, 2]);
     let inner = outer.values().as_list::<i32>();
     assert_eq!(inner.value_offsets(), [0, 2, 2]);
@@ -672,7 +672,7 @@ fn reordered_and_widened_array_items_write_the_selected_destinations() {
     let item = record("item", vec![field("b", DataType::UInt16), field("a", DataType::UInt64)]);
     let array = field("array", DataType::FixedSizeList(item, 2));
     let rows = decode::rows(&program(&source, &array), &[&[1, 2, 0, 3, 4, 0]]).unwrap();
-    let values = rows.value().as_fixed_size_list().values().as_struct();
+    let values = rows.as_fixed_size_list().values().as_struct();
     assert_eq!(values.column(0).as_primitive::<UInt16Type>().values(), &[2, 4]);
     assert_eq!(values.column(1).as_primitive::<UInt64Type>().values(), &[1, 3]);
 }
@@ -741,7 +741,7 @@ fn a_skipped_enum_with_every_index_fits_its_charge() {
         Program::declared(&(&source).into(), &Selection::new(output), &mut charge).unwrap();
     let result = decode::rows(&program, &[&[255, 42]]).unwrap();
     assert_eq!(
-        result.value().as_struct().column(0).as_primitive::<arrow::datatypes::UInt8Type>().value(0),
+        result.as_struct().column(0).as_primitive::<arrow::datatypes::UInt8Type>().value(0),
         42
     );
 }
@@ -760,13 +760,13 @@ fn recursive_members_end_before_the_next_selected_field() {
     let output = record("value", vec![field("_0", DataType::Binary), Arc::clone(&tail)]);
     let all = Program::declared(&(&source).into(), &Selection::new(output), &mut charge).unwrap();
     let rows = decode::rows(&all, &[&[1, 1, 0, 9], &[0, 8]]).unwrap();
-    let record_values = rows.value().as_struct();
+    let record_values = rows.as_struct();
     assert_eq!(record_values.column(0).as_binary::<i32>().value(0), &[1, 1, 0]);
     assert_eq!(record_values.column(0).as_binary::<i32>().value(1), &[0]);
     let selection = Selection::new(record("value", vec![tail]));
     let projected = Program::declared(&(&source).into(), &selection, &mut charge).unwrap();
     let rows = decode::rows(&projected, &[&[1, 1, 0, 9], &[0, 8]]).unwrap();
-    let result = rows.value().as_struct().column(0);
+    let result = rows.as_struct().column(0);
     assert_eq!(result, record_values.column(1));
     assert_eq!(result.as_primitive::<UInt16Type>().values(), &[9, 8]);
     let _ = decode::rows(&projected, &[&[1, 2, 9]]).unwrap_err();
@@ -797,7 +797,7 @@ fn a_symbolic_outer_uses_its_own_recursive_directory() {
     let selection = Selection::new(record("value", vec![field("_2", DataType::UInt16)]));
     let program = Program::declared(&source, &selection, &mut Charge::default()).unwrap();
     let rows = decode::rows(&program, &[&[6, 7, 5, 1, 5, 0, 42]]).unwrap();
-    assert_eq!(rows.value().as_struct().column(0).as_primitive::<UInt16Type>().value(0), 42);
+    assert_eq!(rows.as_struct().column(0).as_primitive::<UInt16Type>().value(0), 42);
     let _ = decode::rows(&program, &[&[6, 7, 5, 1, 4, 0, 42]]).unwrap_err();
 }
 

@@ -96,7 +96,7 @@ fn entries() {
                 .unwrap();
             assert!(cursor.is_empty(), "{}.{} trailing value bytes", pallet.name, entry.name);
             assert_eq!(
-                value_declared.encode(column.value().as_ref(), 0).unwrap(),
+                value_declared.encode(column.as_ref(), 0).unwrap(),
                 Some(value),
                 "{}.{} value round-trip",
                 pallet.name,
@@ -161,25 +161,33 @@ fn finney_event_scans_report_compact_u64_values() {
         definitions: &record_declared.wire.definitions,
         outer: [outer[0].as_ref(), outer[1].as_ref()],
     };
+    let account_id = native
+        .types
+        .types
+        .iter()
+        .find(|ty| ty.ty.path.segments.last().is_some_and(|name| name == "AccountId32"))
+        .unwrap()
+        .id;
+    let integer_tag = account_id.wrapping_add(1);
     let scanner = Program::reporting(
         &binding,
         &crate::support::schema::scan_selection(),
         Report::Members(&mut |site| match site {
             Site::Local(site) => match site.tree {
-                Tree::Account => Ok(Some(0)),
-                Tree::Primitive(TypeDefPrimitive::U64) => Ok(Some(1)),
+                Tree::Account => Ok(Some(account_id)),
+                Tree::Primitive(TypeDefPrimitive::U64) => Ok(Some(integer_tag)),
                 Tree::Compact(inner)
                     if matches!(inner.as_ref(), Tree::Primitive(TypeDefPrimitive::U64)) =>
                 {
-                    Ok(Some(1))
+                    Ok(Some(integer_tag))
                 }
                 _ => Ok(None),
             },
             Site::Stored(names) => {
                 if names.iter().any(|(path, _)| path == "account") {
-                    Ok(Some(0))
+                    Ok(Some(account_id))
                 } else if names.iter().any(|(path, _)| path == "u64") {
-                    Ok(Some(1))
+                    Ok(Some(integer_tag))
                 } else {
                     Ok(None)
                 }
@@ -188,10 +196,15 @@ fn finney_event_scans_report_compact_u64_values() {
         &mut Charge::default(),
     )
     .unwrap();
+    let recorded = [
+        (8_870_129, 186, 148, "ee2cef8b6b509b683702932f80ad124437c023bc24f5b20adefcf89648ee6de2"),
+        (8_870_204, 174, 164, "70917506882ede1ec90c4bd4cb24833b42eeb860f88d600d80b34afad66aba86"),
+        (8_874_603, 128, 124, "ad1db88cc943688f472a0a47f96b32a82d78804ef0ee42f72fbe6020a81c6abd"),
+    ];
     let mut records = 0;
     let mut account_matches = 0_usize;
     let mut integer_matches = 0_usize;
-    for number in [8_870_129, 8_870_204, 8_874_603] {
+    for (number, expected_records, expected_accounts, digest) in recorded {
         let vector: serde_json::Value =
             serde_json::from_slice(&vectors::protected(format!("shapes/finney/{number}.json")))
                 .unwrap();
@@ -199,7 +212,9 @@ fn finney_event_scans_report_compact_u64_values() {
         let mut input = bytes.as_slice();
         let count = Compact::<u32>::decode(&mut input).unwrap().0;
         let mut reconstructed = Compact(count).encode();
+        let mut encoded_reports = Compact(count).encode();
         let mut seen = 0;
+        let mut block_accounts = 0;
         let _ = scanner
             .scan_members::<(), _>(
                 &mut input,
@@ -212,17 +227,25 @@ fn finney_event_scans_report_compact_u64_values() {
                     let _ = decode::column(&record_declared, &mut cursor).unwrap();
                     assert_eq!(cursor, [0_u8; 0]);
                     reconstructed.extend_from_slice(record);
+                    let mut accounts = Vec::new();
                     for member in found {
                         let range = member.range();
                         assert!(range.start <= range.end && range.end <= record.len());
-                        if member.ty() == 0 {
+                        if member.ty() == account_id {
                             assert_eq!(range.len(), 32);
+                            accounts.push((
+                                account_id,
+                                u32::try_from(range.start).unwrap(),
+                                u32::try_from(range.end).unwrap(),
+                            ));
                             account_matches += 1;
+                            block_accounts += 1;
                         } else {
-                            assert_eq!(member.ty(), 1);
+                            assert_eq!(member.ty(), integer_tag);
                             integer_matches += 1;
                         }
                     }
+                    (position, &accounts).encode_to(&mut encoded_reports);
                     ControlFlow::Continue(())
                 },
             )
@@ -230,6 +253,10 @@ fn finney_event_scans_report_compact_u64_values() {
         assert_eq!(seen, count);
         assert_eq!(input, [0_u8; 0]);
         assert_eq!(reconstructed, bytes);
+        assert_eq!(
+            (seen, block_accounts, hex::encode(sp_crypto_hashing::blake2_256(&encoded_reports))),
+            (expected_records, expected_accounts, digest.to_owned())
+        );
         records += seen;
     }
     assert_eq!(records, 488);
