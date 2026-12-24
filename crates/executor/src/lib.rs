@@ -250,45 +250,45 @@ impl Refused {
 /// reaches: one runtime compiles once however small the cache is.
 struct Runtimes {
     ready: LruMap<Id<Vec<u8>>, Arc<Runtime>, ByLength, BuildHasherDefault<DefaultHasher>>,
-    preparing: HashMap<Id<Vec<u8>>, Arc<Prepared>, BuildHasherDefault<DefaultHasher>>,
+    preparing: HashMap<Id<Vec<u8>>, Preparing, BuildHasherDefault<DefaultHasher>>,
     /// The code refused for imports the host lacks, by code hash, in place of its runtime under
     /// any heap; never evicted, so the refusal answers every later call in this process, and a
     /// newer binary prepares the code again.
     refused: HashMap<Vec<u8>, Arc<Unpreparable>, BuildHasherDefault<DefaultHasher>>,
 }
 
+struct Preparing {
+    prepared: Arc<Prepared>,
+    waiters: usize,
+}
+
 impl Runtimes {
-    /// Ends `prepared`, the preparation of `id`, with its `result`.
+    /// Records what ended the preparation of `id`, for later calls and in `state` for the callers
+    /// already waiting on it.
     fn settle(
         &mut self,
-        id: Id<Vec<u8>>,
-        prepared: &Arc<Prepared>,
+        id: &Id<Vec<u8>>,
+        state: &mut Option<Result<Arc<Runtime>, Arc<Unpreparable>>>,
         result: Result<Arc<Runtime>, Refused>,
     ) -> Result<Arc<Runtime>, CallError> {
-        match result {
+        let settled = match result {
             Ok(runtime) => {
-                let _ = self.preparing.remove(&id);
-                let _ = self.ready.insert(id, Arc::clone(&runtime));
-                let _ = prepared.runtime.get_or_init(|| Arc::clone(&runtime));
+                let _ = self.ready.insert(id.clone(), Arc::clone(&runtime));
                 Ok(runtime)
             }
             // reason: the refused code is held in place of its runtime, so its preparation ends
             // with it, and every later caller reads the refusal.
             Err(Refused::Imports(imports)) => {
-                let _ = self.preparing.remove(&id);
                 let refusal = Arc::new(Unpreparable::new(imports));
-                let _ = self.refused.insert(id.code_hash, Arc::clone(&refusal));
-                Err(CallError::Unpreparable(refusal))
+                let _ = self.refused.insert(id.code_hash.clone(), Arc::clone(&refusal));
+                Err(refusal)
             }
             // Every caller holding this preparation tries it again in turn, as each SDK caller
             // does after a failure; the last removes it, so no second one exists beside it.
-            Err(Refused::Wasm(error)) => {
-                if Arc::strong_count(prepared) == 2 {
-                    let _ = self.preparing.remove(&id);
-                }
-                Err(CallError::Prepare(error))
-            }
-        }
+            Err(Refused::Wasm(error)) => return Err(CallError::Prepare(error)),
+        };
+        let _ = self.preparing.remove(id);
+        state.insert(settled).clone().map_err(CallError::Unpreparable)
     }
 }
 
@@ -304,16 +304,33 @@ impl PartialEq<Id<Vec<u8>>> for Id<&[u8]> {
     }
 }
 
-/// A runtime being prepared. Its first caller holds `preparing` while it prepares, and the others
-/// wait on it and read the runtime again; nobody waits on the cache's lock.
+/// A runtime being prepared. Its first caller holds `state` while it prepares, and the others wait
+/// on it and read how the preparation ended; nobody waits on the cache's lock.
 struct Prepared {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the callers that join one preparation share the runtime its first caller prepares"
-    )]
-    runtime: std::sync::OnceLock<Arc<Runtime>>,
-    /// Held while the runtime is prepared, so one runtime compiles once.
-    preparing: Mutex<()>,
+    state: Mutex<Option<Result<Arc<Runtime>, Arc<Unpreparable>>>>,
+}
+
+/// One caller of a preparation. The last to leave an unsettled one removes it, also by unwinding.
+#[clippy::has_significant_drop]
+struct Waiter<'exec> {
+    runtimes: &'exec Mutex<Runtimes>,
+    id: &'exec Id<Vec<u8>>,
+    prepared: &'exec Arc<Prepared>,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut runtimes = self.runtimes.lock();
+        // A settled preparation has left the map, where another of the same code may follow it.
+        if let Some(entry) = runtimes.preparing.get_mut(self.id)
+            && Arc::ptr_eq(&entry.prepared, self.prepared)
+        {
+            entry.waiters -= 1;
+            if entry.waiters == 0 {
+                let _ = runtimes.preparing.remove(self.id);
+            }
+        }
+    }
 }
 
 struct Runtime {
@@ -752,26 +769,24 @@ impl Executor {
             }
             let id = Id { code_hash: code.hash.clone(), heap_pages };
             let prepared = match runtimes.preparing.entry(id.clone()) {
-                Entry::Occupied(entry) => Arc::clone(entry.get()),
+                Entry::Occupied(mut entry) => {
+                    entry.get_mut().waiters += 1;
+                    Arc::clone(&entry.get().prepared)
+                }
                 Entry::Vacant(entry) => {
-                    #[expect(
-                        clippy::disallowed_types,
-                        reason = "the cell that the `runtime` field of `Prepared` declares"
-                    )]
-                    let runtime = std::sync::OnceLock::new();
-                    Arc::clone(
-                        entry.insert(Arc::new(Prepared { runtime, preparing: Mutex::new(()) })),
-                    )
+                    let prepared = Arc::new(Prepared { state: Mutex::new(None) });
+                    let _ = entry.insert(Preparing { prepared: Arc::clone(&prepared), waiters: 1 });
+                    prepared
                 }
             };
             (id, prepared)
         };
-        if let Some(runtime) = prepared.runtime.get() {
-            return Ok(Arc::clone(runtime));
-        }
-        let preparing = prepared.preparing.lock();
-        if let Some(runtime) = prepared.runtime.get() {
-            return Ok(Arc::clone(runtime));
+        // Declared before `state`, so `state` is released before the waiter locks `runtimes`.
+        let _waiter_guard =
+            Waiter { runtimes: &self.shared.runtimes, id: &id, prepared: &prepared };
+        let mut state = prepared.state.lock();
+        if let Some(settled) = state.as_ref() {
+            return settled.clone().map_err(CallError::Unpreparable);
         }
         #[expect(
             clippy::disallowed_methods,
@@ -797,9 +812,7 @@ impl Executor {
                 tracing::warn!(target: "wasm-runtime", ?error, "Cannot create a runtime");
             }
         }
-        let result = self.shared.runtimes.lock().settle(id, &prepared, result);
-        drop(preparing);
-        result
+        self.shared.runtimes.lock().settle(&id, &mut state, result)
     }
 }
 

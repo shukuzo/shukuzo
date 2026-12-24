@@ -772,25 +772,29 @@ impl FetchRuntimeCode for Fetch {
     }
 }
 
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test owns bounded worker completion and its deadline only fails a stalled caller"
-)]
-fn preparation_failures_release_waiters_and_allow_later_calls() {
-    let executor = executor();
-    let invalid = r#"(module
-        (memory (export "memory") 1)
-        (global (export "__heap_base") i32 (i32.const 1024))
-        (func (export "Core_version") (param i32 i32) (result i64) (i64.const 0)))"#;
-    let held = MODULE.replace("empty", "held");
-    for (module, succeeds) in [(invalid, false), (held.as_str(), true)] {
-        let (entered, preparing) = mpsc::sync_channel(1);
+type Answer = std::thread::Result<Result<Arc<crate::Runtime>, CallError>>;
+
+/// Two calls sharing one preparation of `module`, the first held in its fetch and the second
+/// waiting on it.
+struct Pair {
+    fetcher: Arc<Fetch>,
+    entered: Receiver<usize>,
+    release: SyncSender<()>,
+    answers: [Receiver<Answer>; 2],
+}
+
+impl Pair {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test owns bounded worker completion and its deadline only fails a stalled caller"
+    )]
+    fn start(executor: &Executor, module: &str) -> Self {
+        let (enter, entered) = mpsc::sync_channel(1);
         let (release, released) = mpsc::sync_channel(1);
         let fetcher = Arc::new(Fetch {
             wasm: wat::parse_str(module).expect("module"),
             count: AtomicUsize::new(0),
-            entered,
+            entered: enter,
             released: parking_lot::Mutex::new(released),
         });
         let id = crate::Id {
@@ -813,19 +817,13 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
             receive
         };
         let first = start();
-        assert_eq!(preparing.recv_timeout(DEADLINE).expect("first preparation entered"), 1);
+        assert_eq!(entered.recv_timeout(DEADLINE).expect("first preparation entered"), 1);
         let second = start();
         let deadline = Instant::now() + DEADLINE;
-        loop {
-            // The map and both callers must hold the same pending cell before the first fetch returns.
-            let joined = executor.shared.runtimes.try_lock().is_some_and(|runtimes| {
-                runtimes.preparing.get(&id).is_some_and(|prepared| {
-                    prepared.runtime.get().is_none() && Arc::strong_count(prepared) == 3
-                })
-            });
-            if joined {
-                break;
-            }
+        // The map must hold both callers before the first fetch returns.
+        while !executor.shared.runtimes.try_lock().is_some_and(|runtimes| {
+            runtimes.preparing.get(&id).is_some_and(|entry| entry.waiters == 2)
+        }) {
             assert!(
                 Instant::now() < deadline,
                 "second caller did not join the pending preparation"
@@ -833,6 +831,24 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
             std::thread::yield_now();
         }
         assert_eq!(fetcher.count.load(Ordering::SeqCst), 1);
+        Self { fetcher, entered, release, answers: [first, second] }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test owns bounded worker completion and its deadline only fails a stalled caller"
+)]
+fn preparation_failures_release_waiters_and_allow_later_calls() {
+    let executor = executor();
+    let invalid = r#"(module
+        (memory (export "memory") 1)
+        (global (export "__heap_base") i32 (i32.const 1024))
+        (func (export "Core_version") (param i32 i32) (result i64) (i64.const 0)))"#;
+    let held = MODULE.replace("empty", "held");
+    for (module, succeeds) in [(invalid, false), (held.as_str(), true)] {
+        let Pair { fetcher: pending, entered, release, answers } = Pair::start(&executor, module);
         if succeeds {
             let wasm = wat::parse_str(MODULE).expect("other module");
             let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
@@ -850,7 +866,7 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
         }
         release.send(()).expect("first preparation released");
         let mut shared = None;
-        for (number, result) in (1..=2).zip([first, second]) {
+        for (number, result) in (1..=2).zip(answers) {
             let answer = match result.recv_timeout(DEADLINE).expect("caller completed") {
                 Ok(answer) => answer,
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -871,13 +887,13 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
             );
             if number == 1 {
                 assert_eq!(
-                    preparing.recv_timeout(DEADLINE).expect("waiting caller retries preparation"),
+                    entered.recv_timeout(DEADLINE).expect("waiting caller retries preparation"),
                     2
                 );
                 release.send(()).expect("second preparation released");
             }
         }
-        assert_eq!(fetcher.count.load(Ordering::SeqCst), if succeeds { 1 } else { 2 });
+        assert_eq!(pending.count.load(Ordering::SeqCst), if succeeds { 1 } else { 2 });
         assert!(executor.shared.runtimes.lock().preparing.is_empty());
     }
     let (send, completion) = mpsc::sync_channel(1);
@@ -899,6 +915,46 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
         completion.recv_timeout(DEADLINE).expect("later caller completed").expect("later call"),
         Vec::<u8>::new()
     );
+}
+
+#[test]
+fn concurrent_import_refusal_settles_once() {
+    let executor = executor();
+    let missing = r#"(module
+        (import "env" "missing_host_fn" (func))
+        (memory (export "memory") 1)
+        (global (export "__heap_base") i32 (i32.const 1024)))"#;
+    let pair = Pair::start(&executor, missing);
+    pair.release.send(()).expect("first preparation released");
+    let [first, second] = pair.answers.map(|answer| {
+        match answer.recv_timeout(DEADLINE).expect("caller completed").expect("no panic") {
+            Err(CallError::Unpreparable(refusal)) => refusal,
+            _ => panic!("expected import refusal"),
+        }
+    });
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(pair.fetcher.count.load(Ordering::SeqCst), 1);
+    assert!(executor.shared.runtimes.lock().preparing.is_empty());
+}
+
+struct Panicking;
+
+impl FetchRuntimeCode for Panicking {
+    fn fetch_runtime_code(&self) -> Option<Cow<'_, [u8]>> {
+        panic!("simulated fetch panic")
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "the test verifies unwind cleanup on fetch panic")]
+fn prepare_panic_clears_preparing_entry() {
+    let executor = executor();
+    let code = RuntimeCode { code_fetcher: &Panicking, hash: vec![7; 32], heap_pages: None };
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        executor.runtime(&mut BasicExternalities::default(), &code, 2)
+    }));
+    assert!(unwound.is_err());
+    assert!(executor.shared.runtimes.lock().preparing.is_empty());
 }
 
 type Subtensor = (
