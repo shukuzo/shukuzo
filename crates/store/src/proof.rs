@@ -1,6 +1,6 @@
 //! Finality and storage proofs the store produces.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read as _};
 
 use either::Either;
 use parity_scale_codec::{Decode, Encode};
@@ -45,11 +45,15 @@ impl Proof {
     /// Decodes one complete proof from `input`, charging each allocation to `held` before it is
     /// made, so a proof past the budget is refused before it is read whole.
     pub fn read<Source: BufRead>(mut input: Source, held: &mut Charge) -> Result<Self, StoreError> {
-        check_version(shukuzo_core::scale::decode_prefix(
-            &mut input.fill_buf().map_err(StoreError::Read)?,
-        )?)?;
+        let mut version = Vec::with_capacity(size_of::<u32>());
+        let _ = input
+            .by_ref()
+            .take(crate::cast::widen_usize_to_u64(size_of::<u32>()))
+            .read_to_end(&mut version)
+            .map_err(StoreError::Read)?;
+        check_version(shukuzo_core::scale::decode_prefix(&mut version.as_slice())?)?;
         let proof = shukuzo_core::scale::decode_prefix_with(
-            &mut parity_scale_codec::IoReader(&mut input),
+            &mut parity_scale_codec::IoReader(version.as_slice().chain(&mut input)),
             |bytes| held.grow(bytes).map_err(StoreError::from),
             StoreError::InvalidScale,
         )?;

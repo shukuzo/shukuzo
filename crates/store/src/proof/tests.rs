@@ -102,3 +102,12 @@ fn interval_proof_preserves_the_complete_version_one_envelope() {
     assert_eq!(proof.encode(), bytes);
     assert_eq!(Proof::read(&bytes[..], &mut Charge::default()).unwrap().encode(), bytes);
 }
+
+#[test]
+fn proof_read_accepts_short_buffered_chunks() {
+    let bytes = envelope(&[0, 7, 0, 0, 0, 0, 4, 4, b'k', 1, 4, b'v', 4, 8, 0xAB, 0xCD]);
+    for capacity in [1, 2, 3] {
+        let reader = std::io::BufReader::with_capacity(capacity, &bytes[..]);
+        assert_eq!(Proof::read(reader, &mut Charge::default()).unwrap().encode(), bytes);
+    }
+}
