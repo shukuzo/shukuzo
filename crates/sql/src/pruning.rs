@@ -11,22 +11,70 @@ use datafusion::physical_expr::expressions::{
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, utils};
-use datafusion::physical_plan::filter_pushdown::ChildPushdownResult;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPropagation, PushedDown,
+};
 
 use crate::block::set::BlockSet;
+use crate::predicate::Predicate;
 use crate::relation;
+use crate::session::execution;
 
 /// Filters that the parents of a scan apply to its rows.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Pruning(Vec<Arc<dyn PhysicalExpr>>);
 
 impl Pruning {
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Answers `pushed` with `scan` holding the filters on its `named` columns in its `pruning`.
+    pub(crate) fn pushdown<
+        Scan: ExecutionPlan + 'static,
+        Named: Fn(&str) -> bool,
+        Held: FnOnce(&mut Scan) -> &mut Self,
+    >(
+        mut scan: Scan,
+        pushed: &ChildPushdownResult,
+        named: Named,
+        pruning: Held,
+    ) -> FilterPushdownPropagation<Arc<dyn ExecutionPlan>> {
+        let limited = scan.fetch().is_some();
+        let kept = pruning(&mut scan);
+        for filter in &pushed.parent_filters {
+            // reason: a limit counts the rows its parents then reject, so the scan keeps those; a
+            // join's dynamic filter is one expression over every key until it resolves, so its
+            // conjuncts are split when the scan reads them, not here.
+            let columns = utils::collect_columns(&filter.filter);
+            if !limited && columns.iter().any(|column| named(column.name())) {
+                kept.0.push(Arc::clone(&filter.filter));
+            }
+        }
+        // reason: the scan only skips blocks and keys the filters reject; answering `No` leaves
+        // every filter with the parent, which applies it to the rows the scan keeps.
+        FilterPushdownPropagation {
+            filters: vec![PushedDown::No; pushed.parent_filters.len()],
+            updated_node: Some(Arc::new(scan)),
+        }
     }
 
-    pub(crate) fn filters(&self) -> impl Iterator<Item = &Arc<dyn PhysicalExpr>> {
-        self.0.iter()
+    /// Shows `each` the filters, and then the scan's `own`.
+    pub(crate) fn visit(
+        &self,
+        own: Option<&Predicate>,
+        each: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        for filter in self.0.iter().chain(own.map(|own| &own.expression)) {
+            match each(filter)? {
+                TreeNodeRecursion::Continue => {}
+                recursion @ (TreeNodeRecursion::Jump | TreeNodeRecursion::Stop) => {
+                    return Ok(recursion);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// The filters over `schema`, with what the statement has computed of them in its place.
@@ -50,6 +98,23 @@ impl Pruning {
             }
         }
         Ok(wanted)
+    }
+
+    /// How a report names the blocks of `wanted` to read; none when there are none.
+    pub(crate) fn describe(&self, wanted: BlockSet, schema: &Schema) -> Result<Option<String>> {
+        let keys = self.computed_keys(|name| name == "block")?;
+        if keys == Some(1) {
+            return Ok(Some(String::from("blocks depend on a filter computed during execution")));
+        }
+        let wanted = self.blocks(wanted, schema)?;
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let mut detail = execution::blocks(&wanted);
+        if keys.is_some() {
+            detail.push_str(", filter on several keys computed during execution");
+        }
+        Ok(Some(detail))
     }
 
     /// The number of columns in a filter computed during execution that reads a `named` one.
@@ -82,21 +147,6 @@ impl Pruning {
             }
         }
         Ok(count)
-    }
-
-    /// Keeps the filters among `pushed` that read a column `named`.
-    pub(crate) fn keep<Named: Fn(&str) -> bool>(
-        &mut self,
-        pushed: &ChildPushdownResult,
-        named: Named,
-    ) {
-        for filter in &pushed.parent_filters {
-            // reason: a join's dynamic filter is one expression over every key until it resolves,
-            // so its conjuncts are split when the scan reads them, not here.
-            if utils::collect_columns(&filter.filter).iter().any(|column| named(column.name())) {
-                self.0.push(Arc::clone(&filter.filter));
-            }
-        }
     }
 }
 

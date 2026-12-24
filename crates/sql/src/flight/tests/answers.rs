@@ -216,6 +216,7 @@ async fn the_recorded_slice_answers_as_declared() {
     discovery_lists_the_installed_catalogs_and_declared_point_keys(&built.store).await;
     analyze_reports_the_same_measurements_as_the_trailer(&built.store).await;
     a_scan_reads_only_the_blocks_its_filters_want(&built.store).await;
+    a_join_reads_no_more_blocks_than_its_limit_wants(&built.store).await;
 }
 
 async fn every_table_declares_offset_strings_and_bytes_at_every_depth(store: &Arc<Store>) {
@@ -504,6 +505,17 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
     let keys = format!("SELECT block FROM keys(X'{}') WHERE block = {first}", "03".repeat(32));
     let detail = format!("keys block {first} (1 block), index key given");
     explain(store, &keys, &[("reads", &detail), ("holds", "nothing")]).await;
+    for (relation, key) in [("events", "index key given, index only"), ("keys", "index key given")]
+    {
+        let sql = format!(
+            "SELECT block FROM {relation}(X'{}') \
+             WHERE block = (SELECT max(block) FROM blocks WHERE block > {first})",
+            "03".repeat(32)
+        );
+        let detail =
+            format!("{relation} blocks depend on a filter computed during execution, {key}");
+        explain(store, &sql, &[("reads", &detail), ("holds", "nothing")]).await;
+    }
 
     let first = first.next_multiple_of(32);
     let last = first + 99;
@@ -557,8 +569,11 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys(store: &
 }
 
 async fn a_scan_reads_only_the_blocks_its_filters_want(store: &Arc<Store>) {
-    let first = shukuzo_test_support::slice::slice().first.0.number + 1;
+    let slice = shukuzo_test_support::slice::slice();
+    let first = slice.first.0.number + 1;
+    let last = store.finalized(None).unwrap().unwrap().header().number;
     let [low, middle, high] = [first + 3, first + 40, first + 90];
+    let head = format!("(SELECT max(block) FROM blocks WHERE block > {low})");
     for (relation, column) in [
         ("blocks", "hash"),
         ("events", "event"),
@@ -568,35 +583,102 @@ async fn a_scan_reads_only_the_blocks_its_filters_want(store: &Arc<Store>) {
         ("calls.Timestamp.set", "value"),
         ("changes.Timestamp.Now", "value"),
     ] {
-        for (selected, wanted) in [
-            (format!("block IN ({low}, {middle}, {high}, {middle})"), vec![low, middle, high]),
+        let sql = |filter: &str| {
+            format!("SELECT block, {column} FROM {relation} {filter} ORDER BY block")
+        };
+        for (filter, wanted) in [
             (
-                format!("block = {high} OR block BETWEEN {low} AND {low} + 1"),
+                format!("WHERE block IN ({low}, {middle}, {high}, {middle})"),
+                vec![low, middle, high],
+            ),
+            (
+                format!("WHERE block = {high} OR block BETWEEN {low} AND {low} + 1"),
                 vec![low, low + 1, high],
             ),
             (
                 format!(
-                    "block BETWEEN {low} AND {low} + 3 AND block NOT IN ({low} + 1, {low} + 2)"
+                    "WHERE block BETWEEN {low} AND {low} + 3 AND block NOT IN ({low} + 1, {low} + 2)"
                 ),
                 vec![low, low + 3],
             ),
+            (format!("WHERE block = {head} - 5"), vec![last - 5]),
+            (format!("WHERE block >= {head} - 1"), vec![last - 1, last]),
+            (format!("WHERE block BETWEEN {head} - 4 AND {head} - 3"), vec![last - 4, last - 3]),
+            (
+                String::from("WHERE block <> (SELECT max(block) FROM blocks WHERE block < 0)"),
+                vec![],
+            ),
+            (
+                format!("JOIN (VALUES ({low}), ({high})) AS wanted (w) ON block = w"),
+                vec![low, high],
+            ),
+            (
+                format!(
+                    "WHERE block IN (SELECT block FROM blocks WHERE block > {low} \
+                     ORDER BY block DESC LIMIT 2)"
+                ),
+                vec![last - 1, last],
+            ),
+            (
+                format!(
+                    "WHERE block IN (SELECT block FROM blocks WHERE block > {low} \
+                     AND (block = {middle} OR block % 1000 = {high} % 1000))"
+                ),
+                vec![middle, high],
+            ),
         ] {
-            let sql = |filter: &str| {
-                format!("SELECT block, {column} FROM {relation} WHERE {filter} ORDER BY block")
-            };
-            let (rows, (blocks, _, _)) = statement(store, &sql(&selected)).await;
-            assert_eq!(blocks, u64::try_from(wanted.len()).unwrap(), "{relation}: {selected}");
+            let (rows, (blocks, _, _)) = statement(store, &sql(&filter)).await;
+            assert_eq!(blocks, u64::try_from(wanted.len()).unwrap(), "{relation}: {filter}");
             let mut expected = Vec::new();
             for block in wanted {
-                expected.extend(statement(store, &sql(&format!("block = {block}"))).await.0);
+                let rows = statement(store, &sql(&format!("WHERE block = {block}"))).await.0;
+                assert!(!rows.is_empty(), "{relation}: {block}");
+                expected.extend(rows);
             }
-            let schema = expected[0].schema();
+            let Some(schema) = expected.first().map(RecordBatch::schema) else {
+                assert!(rows.is_empty(), "{relation}: {filter}");
+                continue;
+            };
             assert_eq!(
                 compute::concat_batches(&schema, &rows).unwrap(),
                 compute::concat_batches(&schema, &expected).unwrap(),
-                "{relation}: {selected}"
+                "{relation}: {filter}"
             );
         }
+        let limited = format!(
+            "SELECT * FROM (SELECT block, {column} FROM {relation} \
+             WHERE block >= {low} ORDER BY block LIMIT 1) WHERE block = {head}"
+        );
+        assert_eq!(statement(store, &limited).await.0, [], "{relation}");
+        let sql = sql(&format!(
+            "WHERE block = (SELECT block FROM blocks WHERE block IN ({low}, {high}))"
+        ));
+        let payload = QueryPayload::Sql { sql, parameters: Vec::new() };
+        let (_, terminal) = tests::execute_frames(store, None, payload).await;
+        let Terminal::Refusal { code: _, message } = terminal else {
+            panic!("{relation}: {terminal:?}")
+        };
+        assert!(message.contains("more than one row"), "{relation}: {message}");
+    }
+}
+
+async fn a_join_reads_no_more_blocks_than_its_limit_wants(store: &Arc<Store>) {
+    let first = shukuzo_test_support::slice::slice().first.0.number + 1;
+    let last = store.finalized(None).unwrap().unwrap().header().number;
+    for (relation, on) in [
+        ("SubtensorModule.Tempo", "e.event = held.key_0"),
+        ("SubtensorModule.Tempo", "e.event % 7 = held.key_0"),
+        ("SubtensorModule.SubnetTAO", "e.event = held.value - held.value + 1"),
+        ("runtimes", "e.block BETWEEN held.first_block AND held.last_block"),
+        ("metadata", "e.block >= held.first_block"),
+    ] {
+        let sql = format!(
+            "SELECT e.block FROM {relation} held JOIN events e ON {on} \
+             WHERE e.block >= {first} LIMIT 1"
+        );
+        let (rows, (blocks, _, _)) = statement(store, &sql).await;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "{sql}");
+        assert!(blocks < u64::from(last - first), "{sql}: {blocks}");
     }
 }
 

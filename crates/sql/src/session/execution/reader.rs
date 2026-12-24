@@ -4,14 +4,19 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{Result, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::SchedulingType;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
+};
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SortOrderPushdownResult, coop,
@@ -19,8 +24,8 @@ use datafusion::physical_plan::{
 use shukuzo_store::import::Direction;
 
 use crate::block::set::BlockSet;
+use crate::pruning::Pruning;
 use crate::relation::Fixed;
-use crate::session::execution;
 use crate::{index, order, runtime};
 
 #[derive(Debug, Clone)]
@@ -34,6 +39,7 @@ pub(crate) enum Source {
 pub(crate) struct Reader {
     source: Source,
     blocks: BlockSet,
+    pruning: Pruning,
     properties: Arc<PlanProperties>,
     fetch: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
@@ -49,6 +55,7 @@ impl Reader {
         Self {
             source,
             blocks,
+            pruning: Pruning::default(),
             properties: Arc::new(properties.with_scheduling_type(SchedulingType::Cooperative)),
             fetch,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -59,8 +66,12 @@ impl Reader {
         Self::new(Source::Keys { input, direction: Direction::Forward }, blocks, None)
     }
 
-    pub(crate) fn describe(&self) -> Result<String> {
-        let mut description = format!("{} {}", self.name(), execution::blocks(&self.blocks));
+    pub(crate) fn describe(&self) -> Result<Option<String>> {
+        let schema = ExecutionPlan::schema(self);
+        let Some(blocks) = self.pruning.describe(self.blocks.clone(), &schema)? else {
+            return Ok(None);
+        };
+        let mut description = format!("{} {blocks}", self.name());
         if let Source::Keys { input, direction } = &self.source {
             description.push_str(", index key given");
             crate::predicate::describe(
@@ -70,7 +81,7 @@ impl Reader {
                 input.predicate(),
             )?;
         }
-        Ok(description)
+        Ok(Some(description))
     }
 }
 
@@ -152,12 +163,32 @@ impl ExecutionPlan for Reader {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        if let Source::Keys { input, direction: _ } = &self.source
-            && let Some(predicate) = input.predicate()
-        {
-            return f(&predicate.expression);
-        }
-        Ok(TreeNodeRecursion::Continue)
+        let own = match &self.source {
+            Source::Keys { input, direction: _ } => input.predicate(),
+            Source::Metadata(_) | Source::Runtimes(_) => None,
+        };
+        self.pruning.visit(own, f)
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        Ok(Pruning::pushdown(
+            self.clone(),
+            &child_pushdown_result,
+            |name| name == "block",
+            |scan| &mut scan.pruning,
+        ))
+    }
+
+    // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut scan = self.as_ref().clone();
+        scan.pruning = Pruning::default();
+        Ok(Arc::new(scan))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -171,6 +202,9 @@ impl ExecutionPlan for Reader {
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let mut reader = self.clone();
         reader.fetch = order::fetch(self.fetch, fetch);
+        if fetch.is_some() {
+            reader.pruning = Pruning::default();
+        }
         Some(Arc::new(reader))
     }
 
@@ -187,6 +221,18 @@ impl ExecutionPlan for Reader {
             reader.properties = properties;
             Arc::new(reader)
         })
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _inputs: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&ExecutionPlan::schema(self));
+        if let Source::Keys { input: _, direction: _ } = &self.source {
+            statistics.num_rows = crate::relation::expected(&self.blocks, None, self.fetch);
+        }
+        Ok(Arc::new(statistics))
     }
 
     fn execute(
@@ -206,6 +252,7 @@ impl ExecutionPlan for Reader {
                 return Ok(coop::make_cooperative(input.execute(
                     context,
                     self.blocks.clone(),
+                    self.pruning.clone(),
                     *direction,
                     self.fetch,
                 )));

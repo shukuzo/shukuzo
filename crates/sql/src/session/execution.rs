@@ -126,9 +126,9 @@ impl Report {
             } else if let Some(scan) = node.downcast_ref::<crate::history::Scan>() {
                 reads.extend(scan.describe()?);
             } else if let Some(scan) = node.downcast_ref::<crate::events::EventsScan>() {
-                reads.push(scan.describe()?);
+                reads.extend(scan.describe()?);
             } else if let Some(source) = node.downcast_ref::<reader::Reader>() {
-                reads.push(source.describe()?);
+                reads.extend(source.describe()?);
             } else {
                 holds.extend(holder(node.as_ref()));
             }

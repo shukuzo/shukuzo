@@ -20,7 +20,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::statistics::StatisticsArgs;
@@ -811,27 +811,12 @@ impl Scan {
             None if self.source.extrinsics() => String::from("extrinsics "),
             None => String::from("history "),
         };
-        let point = first.point_read();
-        let keys = if point.is_none() {
-            self.pruning.computed_keys(|name| name == "block")?
-        } else {
-            None
+        let blocks = match first.point_read() {
+            Some(block) => Some(session::execution::blocks(&BlockSet::from(block..=block))),
+            None => self.pruning.describe(self.source.blocks(), &self.source.schema)?,
         };
-        if keys == Some(1) {
-            detail.push_str("blocks depend on a filter computed during execution");
-        } else {
-            let selected = match point {
-                Some(block) => BlockSet::from(block..=block),
-                None => self.pruning.blocks(self.source.blocks(), &self.source.schema)?,
-            };
-            if selected.is_empty() {
-                return Ok(None);
-            }
-            detail.push_str(&session::execution::blocks(&selected));
-            if keys.is_some() {
-                detail.push_str(", filter on several keys computed during execution");
-            }
-        }
+        let Some(blocks) = blocks else { return Ok(None) };
+        detail.push_str(&blocks);
         if self.source.inputs.iter().any(Input::indexed) {
             detail.push_str(", index key given");
         } else if let Read::Point { entry, block: _, blocks: _, provenance: _ } = &first.read {
@@ -910,16 +895,7 @@ impl ExecutionPlan for Scan {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        for filter in self.pruning.filters().chain(self.predicate.iter().map(|own| &own.expression))
-        {
-            match f(filter)? {
-                TreeNodeRecursion::Continue => {}
-                recursion @ (TreeNodeRecursion::Jump | TreeNodeRecursion::Stop) => {
-                    return Ok(recursion);
-                }
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
+        self.pruning.visit(self.predicate.as_deref(), f)
     }
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let mut scan = self.clone();
@@ -950,19 +926,13 @@ impl ExecutionPlan for Scan {
         child_pushdown_result: ChildPushdownResult,
         _config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        let mut scan = self.clone();
         let point = self.source.inputs.iter().any(|input| input.point_read().is_some());
-        if self.fetch.is_none() {
-            scan.pruning.keep(&child_pushdown_result, |name| {
-                name == "block" || (point && name.starts_with("key_"))
-            });
-        }
-        // reason: the scan only skips blocks and keys the filters reject; answering `No` leaves
-        // every filter with the parent, which applies it to the rows the scan keeps.
-        Ok(FilterPushdownPropagation {
-            filters: vec![PushedDown::No; child_pushdown_result.parent_filters.len()],
-            updated_node: Some(Arc::new(scan)),
-        })
+        Ok(Pruning::pushdown(
+            self.clone(),
+            &child_pushdown_result,
+            |name| name == "block" || (point && name.starts_with("key_")),
+            |scan| &mut scan.pruning,
+        ))
     }
     // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
@@ -985,11 +955,15 @@ impl ExecutionPlan for Scan {
             self.source.inputs.as_slice()
         {
             let targets = self.targets(entry, typed.as_deref())?;
-            // reason: a join builds on the side of fewer rows only when both sides state some, and
-            // a prefix bounds none.
-            let exact = targets.iter().all(|target| target.exact);
+            // reason: a prefix bounds no rows, and a join keeps the order written when a side states
+            // none.
+            if targets.iter().all(|target| target.exact) {
+                statistics.num_rows = Precision::Inexact(targets.len());
+            }
+        } else {
+            let whole = self.unfiltered_blocks();
             statistics.num_rows =
-                Precision::Inexact(if exact { targets.len() } else { usize::MAX });
+                relation::expected(&self.source.blocks(), whole.as_ref(), self.fetch);
         }
         Ok(Arc::new(statistics))
     }

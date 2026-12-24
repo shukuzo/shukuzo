@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::logical_expr::expr::BinaryExpr;
@@ -359,6 +360,17 @@ pub(crate) fn narrowed(wanted: BlockSet, filters: &[Expr], name: &str) -> BlockS
         .iter()
         .filter_map(|filter| blocks(filter, name))
         .fold(wanted, |wanted, (admitted, _)| wanted.intersect(&admitted))
+}
+
+/// The rows of a scan of `blocks` as a join compares them to choose the side it holds: some in each
+/// block, and more of them in the `whole` ones, where no filter leaves any out.
+pub(crate) fn expected(
+    blocks: &BlockSet,
+    whole: Option<&BlockSet>,
+    fetch: Option<usize>,
+) -> Precision<usize> {
+    let rows = blocks.count() + whole.map(BlockSet::count).unwrap_or(0);
+    Precision::Inexact(rows.min(fetch.unwrap_or(usize::MAX)))
 }
 
 /// Whether explicit upper block bounds above `base.end()` are clamped or preserved for coverage

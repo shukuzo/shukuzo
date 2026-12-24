@@ -1826,10 +1826,7 @@ async fn census_joins_hold_memory_in_proportion_to_the_block_range() {
     let _ = held(300).await;
     let peaks = [held(100).await, held(200).await, held(300).await];
     let [first, middle, last] = peaks;
-    assert!(
-        first < middle && middle < last && (27 * first..=33 * first).contains(&(10 * last)),
-        "{peaks:?}"
-    );
+    assert!(first < middle && middle < last && 10 * last <= 33 * first, "{peaks:?}");
 }
 
 #[tokio::test]

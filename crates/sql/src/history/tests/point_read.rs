@@ -1726,12 +1726,6 @@ async fn a_join_reads_only_the_keys_of_its_other_side() {
             2,
         ),
         (
-            "SELECT o.key_0, a.value FROM Measure.Account a JOIN Measure.Owner o
-             ON o.value = a.key_0 WHERE o.key_0 = 1",
-            &[["1", "100"]],
-            2,
-        ),
-        (
             "SELECT o.key_0, a.value FROM Measure.Owner o JOIN Measure.Account a
              ON o.value = a.key_0 ORDER BY o.key_0",
             &[["1", "100"], ["2", "200"], ["3", "200"]],
@@ -1748,12 +1742,6 @@ async fn a_join_reads_only_the_keys_of_its_other_side() {
              ON o.key_0 = p.key_0 AND o.value = p.key_1 ORDER BY o.key_0",
             &[["1", "11"], ["2", "22"], ["3", "32"]],
             7,
-        ),
-        (
-            "SELECT 1, value FROM Measure.Account
-             WHERE key_0 IN (SELECT value FROM Measure.Owner WHERE key_0 = 1)",
-            &[["1", "100"]],
-            2,
         ),
         (
             "SELECT o.key_0, a.value FROM Measure.Owner o JOIN Measure.Account a

@@ -8,13 +8,18 @@ use arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
+use datafusion::common::{DataFusionError, Result, ScalarValue, Statistics, TableReference};
 use datafusion::datasource;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
+};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
@@ -38,9 +43,10 @@ use crate::boundary::{Client, ReplyBuffer};
 use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
+use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, error, history, session, status, storage, table};
+use crate::{block, error, history, status, storage, table};
 
 /// Maximum same-run blocks resolved in one batched `AsOf` pair lookup.
 const INDEXED_PAIR_BATCH_LEN: usize = 64;
@@ -868,6 +874,7 @@ impl TableProvider for EventsTable {
             )?,
             name,
             blocks: selected,
+            pruning: Pruning::default(),
             direction: Direction::Forward,
             limit,
             properties,
@@ -883,6 +890,7 @@ pub(crate) struct EventsScan {
     predicate: Option<Arc<Predicate>>,
     name: Option<calls::Name>,
     blocks: BlockSet,
+    pruning: Pruning,
     direction: Direction,
     limit: Option<usize>,
     properties: Arc<PlanProperties>,
@@ -922,10 +930,28 @@ impl ExecutionPlan for EventsScan {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        match &self.predicate {
-            Some(predicate) => f(&predicate.expression),
-            None => Ok(TreeNodeRecursion::Continue),
-        }
+        self.pruning.visit(self.predicate.as_deref(), f)
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        Ok(Pruning::pushdown(
+            self.clone(),
+            &child_pushdown_result,
+            |name| name == "block",
+            |scan| &mut scan.pruning,
+        ))
+    }
+
+    // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut scan = self.as_ref().clone();
+        scan.pruning = Pruning::default();
+        Ok(Arc::new(scan))
     }
 
     fn with_new_children(
@@ -958,7 +984,21 @@ impl ExecutionPlan for EventsScan {
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let mut scan = self.clone();
         scan.limit = crate::order::fetch(self.limit, limit);
+        if limit.is_some() {
+            scan.pruning = Pruning::default();
+        }
         Some(Arc::new(scan))
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _inputs: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&self.output.schema);
+        statistics.num_rows =
+            crate::relation::expected(&self.blocks, self.unfiltered_blocks(), self.limit);
+        Ok(Arc::new(statistics))
     }
 
     fn execute(
@@ -988,14 +1028,20 @@ fn posted(schema: &SchemaRef) -> bool {
 
 impl EventsScan {
     pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
-        if self.predicate.is_some() || matches!(self.mode, ScanMode::Indexed(_)) {
+        if self.predicate.is_some()
+            || !self.pruning.is_empty()
+            || matches!(self.mode, ScanMode::Indexed(_))
+        {
             return None;
         }
         Some(&self.blocks)
     }
 
-    pub(crate) fn describe(&self) -> Result<String> {
-        let mut detail = format!("events {}", session::execution::blocks(&self.blocks));
+    pub(crate) fn describe(&self) -> Result<Option<String>> {
+        let Some(blocks) = self.pruning.describe(self.blocks.clone(), &self.output.schema)? else {
+            return Ok(None);
+        };
+        let mut detail = format!("events {blocks}");
         if matches!(self.mode, ScanMode::Indexed(_)) {
             detail.push_str(", index key given");
         }
@@ -1005,7 +1051,13 @@ impl EventsScan {
         } else if self.predicate.is_none() && self.output.schema.fields().is_empty() {
             detail.push_str(", no column decoded");
         }
-        Ok(detail)
+        Ok(Some(detail))
+    }
+
+    /// The scan of the blocks that the filters of its parents leave.
+    fn pruned(mut self) -> Result<Self> {
+        self.blocks = self.pruning.blocks(self.blocks, &self.output.schema)?;
+        Ok(self)
     }
 
     /// Whether every column read is one the index postings hold.
@@ -1023,7 +1075,7 @@ impl EventsScan {
         let scan = self.clone();
         let batch_size = table::batch_size(&context);
         table::stream(Arc::clone(&self.output.schema), context, move || {
-            let mut stream = EventsStream::open(scan, control, batch_size);
+            let mut stream = EventsStream::open(scan.pruned()?, control, batch_size);
             Ok(core::iter::from_fn(move || stream.next_result()))
         })
     }
@@ -1034,10 +1086,11 @@ impl EventsScan {
         context: Arc<TaskContext>,
         control: Option<Arc<StatementControl>>,
     ) -> SendableRecordBatchStream {
-        let mut scan = self.clone();
+        let scan = self.clone();
         let batch_rows =
             schema::batch_rows(&self.output.schema).min(table::batch_size(&context).get());
         table::stream(Arc::clone(&self.output.schema), context, move || {
+            let mut scan = scan.pruned()?;
             let mut state = IndexedCursor {
                 prepared: indexed.prepare(scan.blocks.clone(), scan.direction),
                 cursor: None,

@@ -8,6 +8,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ColumnStatistics, DataFusionError, Result, Statistics};
@@ -16,6 +17,9 @@ use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPush
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::SchedulingType;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
+};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
@@ -34,8 +38,9 @@ use sp_core::H256;
 use crate::block::set::BlockSet;
 use crate::boundary::Client;
 use crate::predicate::{self, Predicate};
+use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
-use crate::{history, relation, session, table};
+use crate::{history, relation, table};
 
 pub(crate) mod set;
 pub(crate) mod time;
@@ -229,6 +234,7 @@ impl TableProvider for BlocksTable {
                 limit,
             },
             predicate,
+            pruning: Pruning::default(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }))
@@ -239,6 +245,7 @@ impl TableProvider for BlocksTable {
 pub(crate) struct Scan {
     source: BlocksTable,
     predicate: Option<Arc<Predicate>>,
+    pruning: Pruning,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -252,7 +259,11 @@ impl DisplayAs for Scan {
 
 impl Scan {
     pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
-        if self.predicate.is_some() { None } else { Some(&self.source.blocks) }
+        if self.predicate.is_some() || !self.pruning.is_empty() {
+            None
+        } else {
+            Some(&self.source.blocks)
+        }
     }
 
     pub(crate) fn describe(&self) -> Result<Option<String>> {
@@ -266,7 +277,10 @@ impl Scan {
         {
             return Ok(None);
         }
-        let mut detail = session::execution::blocks(&self.source.blocks);
+        let blocks = self.source.blocks.clone();
+        let Some(mut detail) = self.pruning.describe(blocks, &self.source.schema)? else {
+            return Ok(None);
+        };
         predicate::describe(
             &mut detail,
             self.source.direction(),
@@ -301,10 +315,26 @@ impl ExecutionPlan for Scan {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        if let Some(predicate) = &self.predicate {
-            return f(&predicate.expression);
-        }
-        Ok(TreeNodeRecursion::Continue)
+        self.pruning.visit(self.predicate.as_deref(), f)
+    }
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        Ok(Pruning::pushdown(
+            self.clone(),
+            &child_pushdown_result,
+            |name| name == "block",
+            |scan| &mut scan.pruning,
+        ))
+    }
+    // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut scan = self.as_ref().clone();
+        scan.pruning = Pruning::default();
+        Ok(Arc::new(scan))
     }
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
@@ -318,9 +348,10 @@ impl ExecutionPlan for Scan {
         // literal that cannot be null, where the statement's declared schema says it can.
         let rows = self.source.blocks.count().min(self.source.limit.unwrap_or(usize::MAX));
         Ok(Arc::new(Statistics {
-            num_rows: if self.predicate.is_some() {
-                Precision::Absent
-            } else if self.source.kept(&self.source.blocks.hull()) {
+            num_rows: if self
+                .unfiltered_blocks()
+                .is_some_and(|blocks| self.source.kept(&blocks.hull()))
+            {
                 Precision::Exact(rows)
             } else {
                 Precision::Inexact(rows)
@@ -335,6 +366,9 @@ impl ExecutionPlan for Scan {
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let mut scan = self.clone();
         scan.source.limit = crate::order::fetch(self.source.limit, limit);
+        if limit.is_some() {
+            scan.pruning = Pruning::default();
+        }
         Some(Arc::new(scan))
     }
     fn try_pushdown_sort(
@@ -360,6 +394,7 @@ impl ExecutionPlan for Scan {
             context,
             &self.metrics,
             self.predicate.clone(),
+            self.pruning.clone(),
         )))
     }
 }
@@ -440,13 +475,15 @@ impl BlocksTable {
         context: Arc<TaskContext>,
         metrics: &ExecutionPlanMetricsSet,
         predicate: Option<Arc<Predicate>>,
+        pruning: Pruning,
     ) -> SendableRecordBatchStream {
         let counters = ["header_bytes_fetched", "header_payloads_read", "header_logical_decodes"]
             .map(|name| MetricBuilder::new(metrics).counter(name, 0));
-        let source = self.clone();
+        let mut source = self.clone();
         let batch_size = context.session_config().batch_size();
         let control = context.session_config().get_extension::<StatementControl>();
         table::stream(Arc::clone(&self.schema), Arc::clone(&context), move || {
+            source.blocks = pruning.blocks(source.blocks, &source.schema)?;
             let filter_columns: Vec<_> = BlocksColumn::filtered(predicate.as_deref()).collect();
             let width = source
                 .columns

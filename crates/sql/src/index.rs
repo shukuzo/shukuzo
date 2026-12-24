@@ -22,6 +22,7 @@ use shukuzo_store::import::{Direction, Occurrence};
 use crate::block::set::BlockSet;
 use crate::lookup::{self, Request};
 use crate::predicate::Predicate;
+use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::session::execution::reader::Reader;
 use crate::status;
@@ -105,6 +106,7 @@ impl Relation {
         &self,
         context: Arc<TaskContext>,
         blocks: BlockSet,
+        pruning: Pruning,
         direction: Direction,
         fetch: Option<usize>,
     ) -> SendableRecordBatchStream {
@@ -114,7 +116,7 @@ impl Relation {
         let batch_rows = crate::table::batch_size(&context);
         let control = context.session_config().get_extension::<StatementControl>();
         crate::table::stream(Arc::clone(&schema), context, move || {
-            let prepared = request.prepare(blocks, direction);
+            let prepared = request.prepare(pruning.blocks(blocks, &schema)?, direction);
             Ok(KeyBatches {
                 prepared,
                 cursor: None,
