@@ -2,7 +2,7 @@
 //! configuration.
 
 mod babe;
-pub(crate) mod differential;
+mod differential;
 mod ethereum;
 mod keystore;
 mod payment;
@@ -550,11 +550,8 @@ fn executing_code() -> Vec<u8> {
 }
 
 fn gauge_samples(registry: &Registry, name: &str) -> Vec<f64> {
-    registry
-        .gather()
+    crate::setup::metric_samples(registry, name)
         .iter()
-        .filter(|family| family.get_name() == name)
-        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
         .map(|metric| metric.get_gauge().get_value())
         .collect()
 }
@@ -1604,21 +1601,12 @@ async fn busy(node: &Node) {
 }
 
 fn reads(registry: &Registry) -> u64 {
-    registry
-        .gather()
-        .iter()
-        .filter(|family| family.get_name().ends_with("shukuzo_state_read_seconds"))
-        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
-        .map(|metric| metric.get_histogram().get_sample_count())
-        .sum()
+    crate::setup::histogram_count(registry, "shukuzo_state_read_seconds", |_| true)
 }
 
 fn closed_sessions(registry: &Registry) -> f64 {
-    registry
-        .gather()
+    crate::setup::metric_samples(registry, "substrate_rpc_sessions_closed")
         .iter()
-        .filter(|family| family.get_name() == "substrate_rpc_sessions_closed")
-        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
         .map(|metric| metric.get_counter().get_value())
         .sum()
 }
@@ -2368,21 +2356,15 @@ fn install_warp_target(path: &Path, flags: &[&str], head: &Header) -> Arc<Store>
     let document = genesis_document();
     let (config, command) = node::configuration(&document, path, flags, 32);
     let (store, storage) = node::store(&config, &command, &document).unwrap();
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-    let fragment = shukuzo_store::finality::WarpSyncFragment {
-        header: head.clone(),
-        justification: shukuzo_test_support::justification::justification(head, &[key], 1, 0),
-    };
-    store.warp(&[fragment]).unwrap();
-    let mut operation = store.begin_operation().unwrap();
-    assert_eq!(
-        operation.reset_storage(storage.into_storage(), StateVersion::V1).unwrap(),
-        head.state_root
+    let root = crate::setup::warp_state(
+        &store,
+        &[crate::setup::warp_fragment(head)],
+        head,
+        storage.into_storage(),
+        Vec::new(),
+        None,
     );
-    operation
-        .set_block_data(head.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
+    assert_eq!(root, head.state_root);
     store
 }
 
@@ -2488,32 +2470,20 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
         }
         headers.push(header);
     }
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let head = headers.last().unwrap();
     let (store, storage) = node::store(&config, &command, &document).unwrap();
     assert_eq!(config.network.boot_nodes, []);
     {
         let _import = store.import_lock().write();
-        store
-            .warp(&[shukuzo_store::finality::WarpSyncFragment {
-                header: head.clone(),
-                justification: shukuzo_test_support::justification::justification(
-                    head,
-                    core::slice::from_ref(&key),
-                    1,
-                    0,
-                ),
-            }])
-            .unwrap();
-        let mut operation = store.begin_operation().unwrap();
-        assert_eq!(
-            operation.reset_storage(storage.into_storage(), StateVersion::V1).unwrap(),
-            head.state_root
+        let root = crate::setup::warp_state(
+            &store,
+            &[crate::setup::warp_fragment(head)],
+            head,
+            storage.into_storage(),
+            Vec::new(),
+            None,
         );
-        operation
-            .set_block_data(head.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
+        assert_eq!(root, head.state_root);
     }
     assert_eq!(
         shukuzo_store::testing::record_ancestry(
@@ -2661,7 +2631,7 @@ async fn executed_runtime_facts_match_sdk_and_reopen() {
         if first {
             node.client.finalize_block(blocks[3].hash(), None, true).unwrap();
         }
-        let sql = crate::setup::SqlServer::start(Arc::clone(&node.store), 1 << 30, None).await;
+        let sql = crate::setup::SqlServer::start(Arc::clone(&node.store), None).await;
         let (_, batches) = sql
             .execute(
                 None,

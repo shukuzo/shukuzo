@@ -1,17 +1,12 @@
 //! The SDK client the node assembles over `Store`.
 
-use core::mem::ManuallyDrop;
-use core::panic::AssertUnwindSafe;
 use core::task::{Context, Poll, Waker};
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
-#[cfg(target_os = "macos")]
-use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, RecordBatch};
@@ -332,23 +327,10 @@ async fn check_cell(
     recorded: bool,
     closed: bool,
 ) -> bool {
-    let cache_bytes: u64 = 8 << 20;
     let (parent, target, following) = (&history.parent, &history.target, &history.following);
     let version = history.version;
     let config = history.config(path);
-    let store = Store::open(
-        &service::store_directory(&config.data_path),
-        shukuzo_store::chain::Request::from(Arc::clone(&history.chain)),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes },
-        },
-        None,
-        &shukuzo_store::testing::RANDOMNESS,
-    )
-    .unwrap();
+    let store = history.open(path);
     assert!(store.chain().is_file_range_end(following.number));
     if closed {
         store.close_all().unwrap();
@@ -947,12 +929,10 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
 }
 
 /// The rows of `sql` at the store's finalized head.
-async fn query(store: &Arc<Store>, sql: &str) -> Result<RecordBatch, String> {
+async fn query(server: &crate::setup::SqlServer, sql: &str) -> Result<RecordBatch, String> {
     wait::completed("the SQL query returns its batch", async {
-        let server = crate::setup::SqlServer::start(Arc::clone(store), 1 << 30, None).await;
-        let result = server.execute(None, sql).await;
-        drop(server);
-        let (_, batches) = result.map_err(|status| status.message().to_owned())?;
+        let (_, batches) =
+            server.execute(None, sql).await.map_err(|status| status.message().to_owned())?;
         let [batch] = batches.try_into().unwrap();
         Ok(batch)
     })
@@ -992,13 +972,14 @@ fn any_proxy_type(code: &[u8]) -> (String, String) {
 async fn runtime_calls_are_typed_by_metadata() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, client, _tasks, [_, block]) = upgraded(directory.path());
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), None).await;
     let call = |method: &str, input: &[u8]| {
         client.executor().call(block, method, input, CallContext::Offchain).unwrap()
     };
 
     let version = RuntimeVersion::decode_all(&mut call("Core_version", &[]).as_slice()).unwrap();
     let rows = query(
-        &store,
+        &server,
         "SELECT value.spec_name, value.spec_version, cardinality(value.apis), value.apis[1]['_1'] \
          FROM (SELECT Core.version(block => 1) AS value)",
     )
@@ -1016,7 +997,7 @@ async fn runtime_calls_are_typed_by_metadata() {
 
     let versions =
         Vec::<u32>::decode_all(&mut call("Metadata_metadata_versions", &[]).as_slice()).unwrap();
-    let rows = query(&store, "SELECT CAST(Metadata.metadata_versions(block => 1) AS VARCHAR)")
+    let rows = query(&server, "SELECT CAST(Metadata.metadata_versions(block => 1) AS VARCHAR)")
         .await
         .unwrap();
     assert_eq!(
@@ -1028,7 +1009,7 @@ async fn runtime_calls_are_typed_by_metadata() {
     let nonce =
         u32::decode_all(&mut call("AccountNonceApi_account_nonce", &account).as_slice()).unwrap();
     let rows = query(
-        &store,
+        &server,
         &format!("SELECT AccountNonceApi.account_nonce(X'{}', block => 1)", hex::encode(account)),
     )
     .await
@@ -1042,22 +1023,25 @@ async fn runtime_calls_are_typed_by_metadata() {
         &sp_core::crypto::AccountId32::new(account),
         42_u16.into(),
     );
-    let rows =
-        query(&store, &format!("SELECT AccountNonceApi.account_nonce('{address}')")).await.unwrap();
+    let rows = query(&server, &format!("SELECT AccountNonceApi.account_nonce('{address}')"))
+        .await
+        .unwrap();
     assert_eq!(text(&rows, 0), nonce.to_string());
 
     let dynamic = call("SubnetInfoRuntimeApi_get_dynamic_info", &1_u16.encode());
-    let rows = query(&store, "SELECT SubnetInfoRuntimeApi.get_dynamic_info(1, block => 1) IS NULL")
-        .await
-        .unwrap();
+    let rows =
+        query(&server, "SELECT SubnetInfoRuntimeApi.get_dynamic_info(1, block => 1) IS NULL")
+            .await
+            .unwrap();
     assert_eq!(text(&rows, 0), (dynamic == [0]).to_string());
 
     let error =
-        query(&store, "SELECT AccountNonceApi.account_nonce(block => 1)").await.unwrap_err();
+        query(&server, "SELECT AccountNonceApi.account_nonce(block => 1)").await.unwrap_err();
     assert_eq!(
         error,
         "AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"
     );
+    drop(server);
 }
 
 /// The callable runtime APIs and view functions are those the metadata at each block declares, so
@@ -1069,6 +1053,7 @@ async fn runtime_call_set_follows_upgrades() {
     let (subtensor, ..) = support::subtensor();
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _client, _tasks, _) = upgraded(directory.path());
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), None).await;
     let (any, name) = any_proxy_type(subtensor);
     let account = hex::encode([7; 32]);
 
@@ -1154,17 +1139,18 @@ async fn runtime_call_set_follows_upgrades() {
             Err("takes at most one final named argument, block or timestamp"),
         ),
     ] {
-        match (query(&store, &sql).await, expected) {
+        match (query(&server, &sql).await, expected) {
             (Ok(rows), Ok(expected)) => assert_eq!(text(&rows, 0), expected, "{sql}"),
             (Err(error), Err(expected)) => assert!(error.contains(expected), "{sql}: {error}"),
             (actual, expected) => panic!("{sql}: {actual:?}, expected {expected:?}"),
         }
     }
     let call = format!("SELECT Proxy.is_superset({any}, {any}, block => 1) AS value");
-    let fields = query(&store, &format!("DESCRIBE {call}")).await.unwrap();
+    let fields = query(&server, &format!("DESCRIBE {call}")).await.unwrap();
     assert_eq!(text(&fields, 0), "value");
     assert_eq!(fields.num_rows(), 1);
-    let _ = query(&store, &format!("EXPLAIN {call}")).await.unwrap();
+    let _ = query(&server, &format!("EXPLAIN {call}")).await.unwrap();
+    drop(server);
 }
 
 /// A Flight statement holds no store view between requests and never pins a block: under
@@ -1258,9 +1244,9 @@ async fn calls_do_not_pin_their_block() {
         import(header);
     }
     let call = |block: u32| format!("SELECT Core.version(block => {block})['spec_version']");
-    let retained = query(&store, &call(1)).await.unwrap();
+    let server = crate::setup::SqlServer::start(Arc::clone(&store), None).await;
+    let retained = query(&server, &call(1)).await.unwrap();
     assert_eq!(text(&retained, 0), "447");
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
     let pinned_sql = format!(
         "SELECT ({}) AS ver FROM generate_series(1, 50000)",
         call(2).trim_start_matches("SELECT ")
@@ -1302,20 +1288,18 @@ async fn calls_do_not_pin_their_block() {
         );
     }
     drop(decoder);
-    drop(server);
     let status = refused.expect("reading past the pruning window must fail loudly");
     assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
     assert!(status.message().contains("block 2"), "{status}");
-    let discarded = query(&store, &call(2)).await.unwrap_err();
+    let discarded = query(&server, &call(2)).await.unwrap_err();
+    drop(server);
     assert!(discarded.to_string().contains('2'), "{discarded}");
     assert!(!store.have_state_at(pruned, 2));
 }
 
-const CHILD: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_BASE";
 const BLOCKED: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_BLOCKED";
 const PASS: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_PASS";
 const CACHE_TEST: &str = "client::compiled_runtimes_are_kept_for_later_processes";
-const WAIT: Duration = Duration::from_secs(60);
 
 /// Each compiled module file by its path, with the inode, the modification time and the length.
 type Files = BTreeMap<String, (u64, i64, i64, u64)>;
@@ -1360,11 +1344,11 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         "2": format!("0x{}", hex::encode(runtime::metadata_code(3, 1, runtime::empty_metadata())))
     });
     let document = serde_json::to_vec(&document).unwrap();
-    if let Some(path) = std::env::var_os(CHILD) {
-        let (config, _) = node::configuration(&document, Path::new(&path), &["--sync=full"], 32);
+    if let Some(path) = shukuzo_test_utils::process::handed_directory() {
+        let (config, _) = node::configuration(&document, &path, &["--sync=full"], 32);
         sc_tracing::logging::LoggerBuilder::new("warn").init().unwrap();
         let cache = if std::env::var_os(BLOCKED).is_some() {
-            Path::new(&path).join("blocked")
+            path.join("blocked")
         } else {
             config.data_path.join("executor")
         };
@@ -1433,7 +1417,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
         drop(writeln!(std::io::stderr(), "runtime cache state before offline: {}", state(&cache)));
         drop(writeln!(std::io::stderr(), "runtime cache phase: offline"));
-        let (config, _) = node::configuration(&document, Path::new(&path), &["--sync=full"], 32);
+        let (config, _) = node::configuration(&document, &path, &["--sync=full"], 32);
         let (chain, _) = service::chain(
             &config,
             shukuzo_store::chain::input::Input::parse(&document).unwrap(),
@@ -1460,7 +1444,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             assert_eq!(version.spec_version, code.version().spec_version);
         }
         let offline = store.closed();
-        let server = crate::setup::SqlServer::start(store, 1 << 30, None).await;
+        let server = crate::setup::SqlServer::start(store, None).await;
         let (_, batches) = server
             .execute(None, "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version")
             .await
@@ -1477,8 +1461,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         return;
     }
 
-    let directory = ManuallyDrop::new(shukuzo_test_utils::directory::scratch());
-    eprintln!("cache test directory {}", directory.path().display());
+    let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().join("base");
     let (config, _) = node::configuration(&document, &base, &[], 32);
     let cache = config.data_path.join("executor");
@@ -1497,89 +1480,35 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
     };
     let mut kept = Files::new();
     for pass in ["first", "second", "blocked"] {
-        let output_path = directory.path().join(format!("{pass}.log"));
-        let output = fs::File::create(&output_path).unwrap();
-        let executable = std::env::current_exe().unwrap();
-        let mut command = if cfg!(target_os = "macos") {
-            let mut command = Command::new("/usr/bin/time");
-            let _ = command.arg("-l").arg(executable);
-            command
-        } else {
-            Command::new(executable)
-        };
-        #[cfg(target_os = "macos")]
-        {
-            let _ = command.process_group(0);
-        }
+        let mut command = shukuzo_test_utils::process::test_command_in(CACHE_TEST, &base).unwrap();
+        let _ = command.env(PASS, pass).stdin(Stdio::null());
         if pass == "blocked" {
             fs::write(base.join("blocked"), b"a file cannot be a cache directory").unwrap();
             let _ = command.env(BLOCKED, "1");
         }
-        let mut child = command
-            .args(["--exact", CACHE_TEST, "--nocapture", "--test-threads=1"])
-            .env(CHILD, &base)
-            .env(PASS, pass)
-            .stdin(Stdio::null())
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap();
-        let status =
-            match std::panic::catch_unwind(AssertUnwindSafe(|| wait::exit(&mut child, WAIT))) {
-                Ok(status) => status,
-                Err(primary) => {
-                    if cfg!(target_os = "macos") {
-                        drop(
-                            Command::new("/bin/kill")
-                                .args(["-KILL", "--", &format!("-{}", child.id())])
-                                .status(),
-                        );
-                    }
-                    if let Err(error) = child.kill() {
-                        drop(writeln!(
-                            std::io::stderr(),
-                            "cache test child {} stop: {error}",
-                            child.id()
-                        ));
-                    }
-                    let _reaped = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        wait::exit(&mut child, wait::STOP)
-                    }));
-                    drop(writeln!(
-                        std::io::stderr(),
-                        "retained cache test directory {}",
-                        directory.path().display()
-                    ));
-                    std::panic::resume_unwind(primary);
-                }
-            };
+        let output = shukuzo_test_utils::process::output(
+            "the runtime cache child finishes",
+            &mut command,
+            shukuzo_test_utils::process::PROGRESS,
+            None,
+        )
+        .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         if pass == "blocked" {
             // reason: the Shukuzo executor refuses a cache it cannot set up, where the SDK's logged
             // and compiled without one (`sc-executor-wasmtime` `runtime.rs:577-584`).
-            let log = fs::read_to_string(&output_path).unwrap();
-            assert!(!status.success(), "{log}");
+            assert!(!output.status.success(), "{log}");
             assert!(
                 log.contains("cannot access compiled runtime"),
                 "the cache setup failure refuses the executor: {log}"
             );
             continue;
         }
-        assert!(status.success(), "{pass}: {status}: {}", fs::read_to_string(output_path).unwrap());
-        let log = fs::read_to_string(&output_path).unwrap();
-        let instructions = log.lines().find_map(|line| {
-            line.trim()
-                .strip_suffix(" instructions retired")
-                .map(|value| value.trim().parse::<u64>().unwrap())
-        });
-        eprintln!(
-            "runtime cache {pass}: whole-process instructions including setup, start, offline query and shutdown: {instructions:?}"
-        );
-        if cfg!(target_os = "macos") {
-            assert!(
-                instructions.is_some_and(|instructions| instructions > 0),
-                "native Mac instruction counter unavailable: {log}"
-            );
-        }
+        assert!(output.status.success(), "{pass}: {}: {log}", output.status);
         let states = ["start", "offline", "finished"].map(|phase| logged(&log, phase));
         let phases = [("start", &states[0], &states[1]), ("offline", &states[1], &states[2])];
         let compiles: usize =
@@ -1608,10 +1537,6 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
                     Vec::<String>::new(),
                     "{pass} {phase}: actual compile miss: {log}"
                 );
-                eprintln!(
-                    "runtime cache {pass} {phase}: actual modules {}, compiles 0",
-                    kept.len()
-                );
             }
         } else {
             assert_eq!(
@@ -1623,7 +1548,6 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         }
         kept = now;
     }
-    drop(ManuallyDrop::into_inner(directory));
 }
 
 const SUPERVISION_TEST: &str = "client::supervised_pending_restores_the_sdk_panic_policy";
@@ -2080,31 +2004,7 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         ],
         &calls,
     );
-    let header = history::header(
-        0,
-        H256::zero(),
-        BlakeTwo256::trie_root(
-            vec![(well_known_keys::CODE.to_vec(), code.clone())],
-            StateVersion::V1,
-        ),
-    );
-    let document = serde_json::to_vec(&spec::document(
-        "view-function",
-        [(well_known_keys::CODE.to_vec(), code.clone())],
-        &[spec::fork(0, (header.hash(), 0))],
-    ))
-    .unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::setup::store(directory.path(), &document, 32);
-    let finalized =
-        store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    let code_row = shukuzo_store::Row {
-        child: None,
-        key: well_known_keys::CODE.to_vec(),
-        value: StorageBytes::hashed(code),
-    };
-    shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+    let (_directory, server) = bootstrapped_sql("view-function", code).await;
     let read = |argument| {
         let server = &server;
         async move {
@@ -2139,6 +2039,38 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         );
     }
     drop(server);
+}
+
+async fn bootstrapped_sql(
+    name: &str,
+    code: Vec<u8>,
+) -> (shukuzo_test_utils::directory::Scratch, crate::setup::SqlServer) {
+    let header = history::header(
+        0,
+        H256::zero(),
+        BlakeTwo256::trie_root(
+            vec![(well_known_keys::CODE.to_vec(), code.clone())],
+            StateVersion::V1,
+        ),
+    );
+    let document = serde_json::to_vec(&spec::document(
+        name,
+        [(well_known_keys::CODE.to_vec(), code.clone())],
+        &[spec::fork(0, (header.hash(), 0))],
+    ))
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = crate::setup::store(directory.path(), &document, 32);
+    let finalized =
+        store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
+    let code_row = shukuzo_store::Row {
+        child: None,
+        key: well_known_keys::CODE.to_vec(),
+        value: StorageBytes::hashed(code),
+    };
+    shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
+    let server = crate::setup::SqlServer::start(store, None).await;
+    (directory, server)
 }
 
 #[derive(scale_info::TypeInfo)]
@@ -2225,31 +2157,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
         ],
         &calls,
     );
-    let header = history::header(
-        0,
-        H256::zero(),
-        BlakeTwo256::trie_root(
-            vec![(well_known_keys::CODE.to_vec(), code.clone())],
-            StateVersion::V1,
-        ),
-    );
-    let document = serde_json::to_vec(&spec::document(
-        "runtime-call",
-        [(well_known_keys::CODE.to_vec(), code.clone())],
-        &[spec::fork(0, (header.hash(), 0))],
-    ))
-    .unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::setup::store(directory.path(), &document, 32);
-    let finalized =
-        store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    let code_row = shukuzo_store::Row {
-        child: None,
-        key: well_known_keys::CODE.to_vec(),
-        value: StorageBytes::hashed(code),
-    };
-    shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
-    let server = crate::setup::SqlServer::start(Arc::clone(&store), 1 << 30, None).await;
+    let (_directory, server) = bootstrapped_sql("runtime-call", code).await;
     let read = |method: &'static str, argument: &'static str| {
         let server = &server;
         async move {

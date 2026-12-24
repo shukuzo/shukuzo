@@ -72,7 +72,7 @@ static VERSION: std::sync::LazyLock<StateVersion> = std::sync::LazyLock::new(|| 
 });
 
 /// The slice's runtime state version, prepared once with its immutable recorded code.
-pub(crate) fn state_version() -> StateVersion {
+fn state_version() -> StateVersion {
     *VERSION
 }
 
@@ -416,15 +416,14 @@ fn finality(built: &Built, blocks_per_file: u32) {
     let _ = warped(&[fragment(first), fragment(&tampered)]).unwrap_err();
 }
 
-async fn query(store: &Arc<Store>, sql: String) -> Vec<RecordBatch> {
-    query_at(store, None, sql).await
+async fn query(server: &setup::SqlServer, sql: String) -> Vec<RecordBatch> {
+    query_at(server, None, sql).await
 }
 
 /// The rows of `sql` at block `at`, the finalized head where `None`.
-async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<RecordBatch> {
+async fn query_at(server: &setup::SqlServer, at: Option<u32>, sql: String) -> Vec<RecordBatch> {
     shukuzo_test_utils::wait::completed(&format!("the query {sql:?} returns its rows"), async {
         let block = at.map(sp_runtime::generic::BlockId::Number);
-        let server = setup::SqlServer::start(Arc::clone(store), 1 << 30, None).await;
         server.execute(block.as_ref(), &sql).await.unwrap().1
     })
     .await
@@ -450,7 +449,7 @@ fn numbers(batches: &[RecordBatch]) -> Vec<(u32, u64)> {
 /// replayed: `System.Number` and `Timestamp.Now` at every block, and the number of events
 /// `System.Events` holds at each. The Index of an account that signs extrinsics in the slice names
 /// every block signed by that account and none signed only by others.
-async fn sql(built: &Built) {
+async fn sql(built: &Built, server: &setup::SqlServer) {
     let slice = slice::slice();
     let first = built.headers[0].number;
     let key = |pallet: &str, entry: &str| {
@@ -505,7 +504,7 @@ async fn sql(built: &Built) {
             events,
         ),
     ] {
-        let found = numbers(&query(store, sql.clone()).await);
+        let found = numbers(&query(server, sql.clone()).await);
         if found != expected {
             let mut repeated = BTreeSet::new();
             for pair in found.windows(2).filter(|pair| pair[0].0 == pair[1].0) {
@@ -526,7 +525,7 @@ async fn sql(built: &Built) {
     )
     .expect("Finney declares a valid ss58Format");
     let signed = query(
-        store,
+        server,
         format!(
             "SELECT block, address.\"Id\" FROM extrinsics WHERE block > {first} AND address.\"Id\" IS NOT NULL"
         ),
@@ -573,7 +572,7 @@ async fn sql(built: &Built) {
         format.encode(account_bytes.as_slice().try_into().unwrap(), &mut ss58_buf).to_owned();
     let account = hex::encode(account_bytes);
     let indexed: BTreeSet<u32> = query(
-        store,
+        server,
         format!(
             "SELECT block FROM extrinsics WHERE block BETWEEN {from} AND {head} AND address.\"Id\" = '{account_ss58}'"
         ),
@@ -589,7 +588,6 @@ async fn sql(built: &Built) {
     }
     assert!(signing.len() < slice.blocks.len());
 
-    let server = setup::SqlServer::start(Arc::clone(store), 1 << 30, None).await;
     let sql = format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}");
     let refused = server
         .execute(None, &sql)
@@ -608,7 +606,7 @@ async fn sql(built: &Built) {
 /// Decoded reads at an older block answer the slice replayed there: a plain value and a map of
 /// over half a million accounts counted whole. Their capture holds `:code`, whose latest snapshot is
 /// the first history point, so it starts there while each read resolves absence for its own block.
-async fn older_reads(built: &Built) {
+async fn older_reads(built: &Built, server: &setup::SqlServer) {
     let slice = slice::slice();
     let at = *built.closed[1].start() + 8;
     let replayed = usize::try_from(at - built.headers[0].number).unwrap();
@@ -626,17 +624,17 @@ async fn older_reads(built: &Built) {
         ("SELECT value FROM \"System\".\"Number\"", at.to_string()),
         ("SELECT count(*) FROM \"System\".\"Account\"", accounts.to_string()),
     ] {
-        let batches = query_at(&built.store, Some(at), sql.into()).await;
+        let batches = query_at(server, Some(at), sql.into()).await;
         let [batch] = &batches[..] else { panic!("{sql}: {} batches", batches.len()) };
         let found = arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap();
         assert_eq!(found, expected, "{sql} at {at}");
     }
 }
 
-/// The slice at 32 blocks per file, then over the same build: decoded reads at an older block, the
-/// documented queries and the Index. One build serves every check, which only reads it.
+/// The slice at 64 and 32 blocks per file, then over the 32-block build: decoded reads at an older
+/// block, the documented queries and the Index. One build serves every check, which only reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slice_at_32_blocks_per_file() {
+async fn slice_at_32_and_64_blocks_per_file() {
     for blocks_per_file in [64, 32] {
         let built = build(blocks_per_file);
         assert_eq!(built.closed, complete(&built.headers, blocks_per_file));
@@ -652,10 +650,11 @@ async fn slice_at_32_blocks_per_file() {
         assert_eq!(changes(&built, &system("Number")), built.headers.len() - 1);
         assert_eq!(changes(&built, &[system("Number"), vec![0]].concat()), 0);
         finality(&built, blocks_per_file);
-        sql(&built).await;
+        let server = setup::SqlServer::start(Arc::clone(&built.store), None).await;
+        sql(&built, &server).await;
         if blocks_per_file == 32 {
-            older_reads(&built).await;
-            documented_queries_answer_over_the_slice(&built.store).await;
+            older_reads(&built, &server).await;
+            documented_queries_answer_over_the_slice(&built.store, &server).await;
             // The bootstrap point has no held parent for key-membership changes.
             let first = built.headers[1].number + 1;
             let head = built.headers.last().unwrap().number;
@@ -668,7 +667,7 @@ async fn slice_at_32_blocks_per_file() {
             let sql = format!(
                 "SELECT * FROM keys(X'{account}') WHERE block BETWEEN {first} AND {head} ORDER BY pallet, name, key, block"
             );
-            let answer = query(&built.store, sql).await;
+            let answer = query(&server, sql).await;
             assert!(
                 answer.iter().any(|batch| {
                     let blocks = batch.column(0).as_primitive::<UInt32Type>();
@@ -691,17 +690,17 @@ async fn slice_at_32_blocks_per_file() {
 }
 
 /// The guide prints the slice answer and the catalog gives the stored runtime version.
-async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
+async fn documented_queries_answer_over_the_slice(store: &Arc<Store>, server: &setup::SqlServer) {
     let code = store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap();
     let version = store.runtime(&code).unwrap().version().clone();
     let guide = include_str!("../../../../website/src/content/docs/block-examples.md");
     let section = guide.split_once("\n## When each block was produced\n").unwrap().1;
     let query_sql = section.split_once("```sql\n").unwrap().1.split_once("\n```").unwrap().0;
-    let rows = query(store, query_sql.to_owned()).await;
+    let rows = query(server, query_sql.to_owned()).await;
     let count: usize = rows.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(count, 5);
     let versions = query(
-        store,
+        server,
         format!(
             "SELECT spec_version FROM runtimes WHERE code_hash = X'{}'",
             hex::encode(sp_crypto_hashing::blake2_256(&code))

@@ -10,15 +10,18 @@ use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
 use frame_metadata::v14;
 use futures::TryStreamExt as _;
 use prost::Message as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_node::service;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
-use shukuzo_test_support::{history, runtime, spec};
+use shukuzo_test_support::{generated, history, justification, runtime, spec};
 use sp_core::Pair as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV0, PrefixedMemoryDB};
+use substrate_prometheus_endpoint::Registry;
+use substrate_prometheus_endpoint::prometheus::proto::Metric;
 
 pub(crate) fn chain(document: &[u8], blocks_per_file: u32) -> Request {
     Request::try_new(
@@ -77,7 +80,7 @@ pub(crate) struct Generated {
     pub headers: Vec<Header>,
 }
 
-pub(crate) fn value(first: u32, number: u32) -> Vec<u8> {
+fn value(first: u32, number: u32) -> Vec<u8> {
     parity_scale_codec::Encode::encode(&((number - (first - 1)) * 10))
 }
 
@@ -137,11 +140,7 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
             // reason: the authority from `SEED` signs each fork's justification in a warp proof.
             let mut fork = spec::fork(index as u64, (header.hash(), header.number));
             fork.authorities = vec![(
-                sp_consensus_grandpa::AuthorityPair::from_seed(
-                    &shukuzo_test_support::generated::SEED,
-                )
-                .public()
-                .into(),
+                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(),
                 1,
             )];
             fork
@@ -222,12 +221,11 @@ pub(crate) struct SqlServer {
 impl SqlServer {
     pub(crate) async fn start(
         store: Arc<Store>,
-        query_memory: usize,
         metrics: Option<shukuzo_sql::flight::Metrics>,
     ) -> Self {
         let cpus = core::num::NonZero::new(2).unwrap();
         let limits = shukuzo_workers::pool::Limits {
-            query_memory: query_memory.max(1 << 30),
+            query_memory: 1 << 30,
             query_bytes: shukuzo_sql::flight::QUERY_BYTES,
             stack_bytes: shukuzo_sql::flight::STACK_BYTES,
             call_bytes: shukuzo_sql::boundary::CALL_BYTES,
@@ -352,4 +350,56 @@ pub(crate) async fn close(partial: service::Service) {
 pub(crate) fn full(path: &Path, document: &[u8]) -> (Arc<Store>, service::Service) {
     let (_, partial) = service(path, document, &["--sync=full"]);
     (Arc::clone(&partial.parts.backend), partial)
+}
+
+/// A warp proof fragment for `head`, signed by the generated test authority in set 0, round 1.
+pub(crate) fn warp_fragment(head: &Header) -> shukuzo_store::finality::WarpSyncFragment {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+    shukuzo_store::finality::WarpSyncFragment {
+        header: head.clone(),
+        justification: justification::justification(head, &[key], 1, 0),
+    }
+}
+
+/// Installs `fragments` and `head`'s finalized warp state into `store`, returning the computed
+/// state root.
+pub(crate) fn warp_state(
+    store: &Store,
+    fragments: &[shukuzo_store::finality::WarpSyncFragment],
+    head: &Header,
+    storage: sp_storage::Storage,
+    body: Vec<sp_runtime::OpaqueExtrinsic>,
+    justifications: Option<sp_runtime::Justifications>,
+) -> sp_core::H256 {
+    store.warp(fragments).unwrap();
+    let mut operation = store.begin_operation().unwrap();
+    let root = operation.reset_storage(storage, sp_storage::StateVersion::V1).unwrap();
+    operation
+        .set_block_data(head.clone(), Some(body), None, justifications, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    root
+}
+
+/// Every Prometheus metric sample recorded under family `name`.
+pub(crate) fn metric_samples(registry: &Registry, name: &str) -> Vec<Metric> {
+    registry
+        .gather()
+        .into_iter()
+        .filter(|family| family.get_name() == name)
+        .flat_map(|family| family.get_metric().to_vec())
+        .collect()
+}
+
+/// The total histogram sample count of family `name` across samples matching `selected`.
+pub(crate) fn histogram_count(
+    registry: &Registry,
+    name: &str,
+    selected: impl Fn(&Metric) -> bool,
+) -> u64 {
+    metric_samples(registry, name)
+        .iter()
+        .filter(|metric| selected(metric))
+        .map(|metric| metric.get_histogram().get_sample_count())
+        .sum()
 }

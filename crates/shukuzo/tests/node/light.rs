@@ -15,12 +15,17 @@ use sc_client_api::{
     ProofProvider as _,
 };
 use sc_executor::{HeapAllocStrategy, WasmExecutor};
-use sc_network::config::MultiaddrWithPeerId;
+use sc_network::config::{
+    FullNetworkConfiguration, MultiaddrWithPeerId, NetworkConfiguration, NodeKeyConfig,
+    NotificationHandshake, Params, PeerStore as _, ProtocolId, SetConfig, TransportConfig,
+};
+use sc_network::service::traits::{NetworkService, NotificationEvent, ValidationResult};
 use sc_network::{
     IfDisconnected, Litep2pNetworkBackend, NetworkBackend, NetworkPeers as _, NetworkRequest as _,
-    NetworkStateInfo as _, ProtocolName, RequestFailure,
+    NetworkStateInfo as _, PeerId, ProtocolName, RequestFailure,
 };
-use sc_network_common::sync::message::BlockAttributes;
+use sc_network_common::role::Roles;
+use sc_network_common::sync::message::{BlockAnnouncesHandshake, BlockAttributes};
 use sc_network_sync::block_request::FromBlock;
 use sc_network_sync::{BlockData, BlockRequest, BlockResponse, Direction};
 use sc_rpc_api::state::StateApiServer as _;
@@ -38,7 +43,166 @@ use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 use sp_trie::StorageProof;
 
 use crate::node::{self, Running};
-use crate::{queue, relay, sync};
+use crate::{queue, sync};
+
+static EXECUTOR: std::sync::LazyLock<WasmExecutor<HostFunctions>> =
+    std::sync::LazyLock::new(|| {
+        WasmExecutor::<HostFunctions>::builder()
+            .with_offchain_heap_alloc_strategy(HeapAllocStrategy::Static {
+                extra_pages: shukuzo_node::service::HEAP_PAGES,
+            })
+            .build()
+    });
+
+/// Minimal in-process litep2p peer that accepts block-announce handshakes and sends requests on
+/// supplied request-response protocols.
+struct LightPeer {
+    network: Arc<dyn NetworkService>,
+    connected: tokio::sync::watch::Receiver<Option<PeerId>>,
+    tasks: tokio::task::JoinSet<&'static str>,
+    #[expect(dead_code, reason = "the executor keeps network tasks alive until the peer drops")]
+    executor: sc_service::TaskManager,
+}
+
+impl LightPeer {
+    fn start(
+        genesis: H256,
+        known: &[&MultiaddrWithPeerId],
+        fork_id: Option<&str>,
+        protocols: Vec<
+            <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig,
+        >,
+    ) -> Self {
+        let mut network =
+            NetworkConfiguration::new("relay", "shukuzo-test", NodeKeyConfig::default(), None);
+        network.listen_addresses = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        network.transport = TransportConfig::Normal { enable_mdns: false, allow_private_ip: true };
+        network.allow_non_globals_in_dht = true;
+        network.boot_nodes = known.iter().copied().cloned().collect();
+        let mut config =
+            FullNetworkConfiguration::<Block, H256, Litep2pNetworkBackend>::new(&network, None);
+        for protocol in protocols {
+            config.add_request_response_protocol(protocol);
+        }
+        let metrics =
+            <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::register_notification_metrics(
+                None,
+            );
+        let block_announce_protocol = match fork_id {
+            Some(fork) => format!("/{}/{fork}/block-announces/1", hex::encode(genesis)),
+            None => format!("/{}/block-announces/1", hex::encode(genesis)),
+        };
+        let (block_announce_config, mut announces) =
+            <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::notification_config(
+                block_announce_protocol.into(),
+                Vec::new(),
+                1 << 20,
+                Some(NotificationHandshake::new(BlockAnnouncesHandshake::<Block>::build(
+                    Roles::FULL,
+                    0,
+                    genesis,
+                    genesis,
+                ))),
+                SetConfig::default(),
+                metrics.clone(),
+                config.peer_store_handle(),
+            );
+        let mut tasks = tokio::task::JoinSet::new();
+        let store = config.take_peer_store();
+        let _ = tasks.spawn(async move {
+            store.run().await;
+            "peer store"
+        });
+        let executor =
+            sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+        let spawn = executor.spawn_handle();
+        let backend = Litep2pNetworkBackend::new(Params::<Block, H256, Litep2pNetworkBackend> {
+            role: Role::Full,
+            executor: Box::new(move |future| {
+                spawn.spawn("network", None, future);
+            }),
+            network_config: config,
+            protocol_id: ProtocolId::from("shukuzo-test"),
+            genesis_hash: genesis,
+            fork_id: fork_id.map(str::to_owned),
+            metrics_registry: None,
+            block_announce_config,
+            bitswap_config: None,
+            notification_metrics: metrics,
+        })
+        .unwrap();
+        let network =
+            <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::network_service(&backend);
+        let _ = tasks.spawn(async move {
+            <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::run(backend).await;
+            "network"
+        });
+        let (connected, opened) = tokio::sync::watch::channel(None);
+        let _ = tasks.spawn(async move {
+            while let Some(event) = announces.next_event().await {
+                match event {
+                    NotificationEvent::ValidateInboundSubstream {
+                        result_tx,
+                        peer: _,
+                        handshake: _,
+                    } => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a substream whose validation was abandoned needs no result"
+                        )]
+                        let _: Result<(), ValidationResult> =
+                            result_tx.send(ValidationResult::Accept);
+                    }
+                    NotificationEvent::NotificationStreamOpened {
+                        peer,
+                        direction: _,
+                        handshake: _,
+                        negotiated_fallback: _,
+                    } => {
+                        let _previous = connected.send_replace(Some(peer));
+                    }
+                    NotificationEvent::NotificationStreamClosed { peer: _ }
+                    | NotificationEvent::NotificationReceived { peer: _, notification: _ } => {}
+                }
+            }
+            "block announces"
+        });
+        Self { network, connected: opened, tasks, executor }
+    }
+
+    async fn stop(mut self) {
+        wait::completed("the light peer tasks stop", self.tasks.shutdown()).await;
+    }
+
+    fn watch(&mut self) -> node::Watch<'_> {
+        let died = Box::pin(async move {
+            match self.tasks.join_next().await {
+                Some(ended) => format!("its task ended ({ended:?})"),
+                None => "the light peer has no running tasks".to_owned(),
+            }
+        });
+        node::Watch { standing: Box::new(|| "light peer".to_owned()), died }
+    }
+}
+
+fn verify_read_response(
+    response: &[u8],
+    expected: &StorageProof,
+    root: H256,
+    child: Option<&ChildInfo>,
+    keys: &[&[u8]],
+) -> HashMap<Vec<u8>, Option<Vec<u8>>> {
+    assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
+    let proof = decode(&decode(response, 2), 2);
+    let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
+    match child {
+        None => sp_state_machine::read_proof_check::<BlakeTwo256, _>(root, proof, keys),
+        Some(child) => {
+            sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(root, proof, child, keys)
+        }
+    }
+    .unwrap()
+}
 
 // reason: the SDK's light protobuf module is private; prost encodes its length-delimited fields.
 fn encode(fields: &[(u32, Vec<u8>)]) -> Vec<u8> {
@@ -249,7 +413,6 @@ fn malformed_light_requests_are_refused() {
             .await
             .unwrap();
         assert_eq!(response, encode(&[(2, Vec::new())]));
-        assert_eq!(decode(&response, 2), Vec::<u8>::new());
         let mut hash = header.hash().encode();
         hash.extend_from_slice(&[7, 8, 9]);
         let response = pair
@@ -261,16 +424,14 @@ fn malformed_light_requests_are_refused() {
             .client
             .read_proof(header.hash(), &mut [well_known_keys::CODE].into_iter())
             .unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
         assert_eq!(
-            sp_state_machine::read_proof_check::<BlakeTwo256, _>(
+            verify_read_response(
+                &response,
+                &expected,
                 header.state_root,
-                proof,
-                [well_known_keys::CODE]
-            )
-            .unwrap(),
+                None,
+                &[well_known_keys::CODE]
+            ),
             HashMap::from([(well_known_keys::CODE.to_vec(), Some(generated::code()))]),
         );
         let child = ChildInfo::new_default(b"light").prefixed_storage_key();
@@ -357,8 +518,8 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                         wait::ANSWER,
                         None,
                     );
-                let mut requester = relay::peer(
-                    Arc::clone(&pair.sdk.client),
+                let mut requester = LightPeer::start(
+                    genesis.hash(),
                     &[&pair.address],
                     pair.fork_id.as_deref(),
                     vec![config],
@@ -404,16 +565,14 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                     .client
                     .read_proof(header.hash(), &mut [well_known_keys::CODE].into_iter())
                     .unwrap();
-                assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-                let proof = decode(&decode(&response, 2), 2);
-                let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
                 assert_eq!(
-                    sp_state_machine::read_proof_check::<BlakeTwo256, _>(
+                    verify_read_response(
+                        &response,
+                        &expected,
                         header.state_root,
-                        proof,
-                        [well_known_keys::CODE]
-                    )
-                    .unwrap(),
+                        None,
+                        &[well_known_keys::CODE]
+                    ),
                     HashMap::from([(well_known_keys::CODE.to_vec(), Some(generated::code()))]),
                 );
             }
@@ -513,21 +672,7 @@ impl Pair {
         };
         fields.extend(keys.iter().map(|key| (key_tag, key.to_vec())));
         let response = self.request(encode(&[(tag, encode(&fields))])).await.unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-        match child {
-            None => {
-                sp_state_machine::read_proof_check::<BlakeTwo256, _>(header.state_root, proof, keys)
-            }
-            Some(child) => sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(
-                header.state_root,
-                proof,
-                child,
-                keys,
-            ),
-        }
-        .unwrap()
+        verify_read_response(&response, &expected, header.state_root, child, keys)
     }
 
     async fn execution_proof(
@@ -567,17 +712,12 @@ impl Pair {
             hash: BlakeTwo256::hash(code).as_bytes().to_vec(),
             heap_pages: None,
         };
-        let executor = WasmExecutor::<HostFunctions>::builder()
-            .with_offchain_heap_alloc_strategy(HeapAllocStrategy::Static {
-                extra_pages: shukuzo_node::service::HEAP_PAGES,
-            })
-            .build();
         let mut overlay = Default::default();
         let replayed = sp_state_machine::execution_proof_check::<BlakeTwo256, _>(
             header.state_root,
             proof,
             &mut overlay,
-            &executor,
+            &*EXECUTOR,
             method,
             data,
             &runtime,
@@ -748,7 +888,6 @@ fn trapping_call_returns_no_proof() {
                 }
                 let response = pair.request(request(invalid)).await.unwrap();
                 assert_eq!(response, encode(&[(1, Vec::new())]));
-                assert_eq!(decode(&response, 1), Vec::<u8>::new());
             }
             if trap {
                 assert_eq!(
@@ -765,8 +904,6 @@ fn trapping_call_returns_no_proof() {
                 );
                 let response = pair.request(request(data)).await.unwrap();
                 assert_eq!(response, encode(&[(1, encode(&[(2, proof.encode())]))]));
-                let encoded = decode(&decode(&response, 1), 2);
-                assert_eq!(StorageProof::decode_all(&mut encoded.as_slice()).unwrap(), proof);
             }
             assert_eq!(pair.client.info().finalized_hash, header.hash());
             pair.stop().await;
@@ -834,7 +971,6 @@ fn call_proofs_select_code_across_an_upgrade() {
                 .await
                 .unwrap();
             assert_eq!(response, encode(&[(1, Vec::new())]));
-            assert_eq!(decode(&response, 1), Vec::<u8>::new());
         }
         assert_eq!(pair.client.info().finalized_hash, header.hash());
         pair.stop().await;
@@ -925,7 +1061,6 @@ fn header_ranges_match_sdk_headers_and_limits() {
             };
             let response = pair.request(request.encode_to_vec()).await.unwrap();
             assert_eq!(response, BlockResponse { blocks: Vec::new() }.encode_to_vec());
-            assert_eq!(BlockResponse::decode(response.as_slice()).unwrap().blocks, []);
         }
         let hash = pair.client.info().finalized_hash;
         assert_eq!(hash, first.hash());
@@ -947,12 +1082,6 @@ fn header_ranges_match_sdk_headers_and_limits() {
                 }],
             };
             assert_eq!(response, expected.encode_to_vec());
-            let response = BlockResponse::decode(response.as_slice()).unwrap();
-            assert_eq!(response.blocks.len(), 1);
-            assert_eq!(
-                Header::decode_all(&mut response.blocks[0].header.as_slice()).unwrap(),
-                header,
-            );
         }
         let mut headers = vec![genesis.clone(), first];
         for slot in 2..=129 {
@@ -1013,14 +1142,6 @@ fn header_ranges_match_sdk_headers_and_limits() {
                         expected.encode_to_vec(),
                         "{direction:?}, number={by_number}, max={maximum}"
                     );
-                    let response = BlockResponse::decode(response.as_slice()).unwrap();
-                    assert_eq!(response.blocks.len(), count);
-                    for (block, header) in response.blocks.iter().zip(selected) {
-                        assert_eq!(
-                            Header::decode_all(&mut block.header.as_slice()).unwrap(),
-                            *header
-                        );
-                    }
                 }
             }
         }
@@ -1030,12 +1151,31 @@ fn header_ranges_match_sdk_headers_and_limits() {
 
 impl Pair {
     async fn import(&mut self, header: &Header, fork_choice: sc_consensus::ForkChoiceStrategy) {
-        let params = || {
+        self.import_both(|| {
             let mut block = sc_consensus::BlockImportParams::new(BlockOrigin::File, header.clone());
             block.body = Some(Vec::new());
             block.fork_choice = Some(fork_choice);
             block
-        };
+        })
+        .await;
+    }
+
+    async fn import_unexecuted(
+        &mut self,
+        header: &Header,
+        body: Option<Vec<sp_runtime::OpaqueExtrinsic>>,
+    ) {
+        self.import_both(|| {
+            let mut block = sc_consensus::BlockImportParams::new(BlockOrigin::File, header.clone());
+            block.body = body.clone();
+            block.state_action = sc_consensus::StateAction::Skip;
+            block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(false));
+            block
+        })
+        .await;
+    }
+
+    async fn import_both(&self, params: impl Fn() -> sc_consensus::BlockImportParams<Block>) {
         let client = &*self.client;
         let imported = sc_consensus::BlockImport::import_block(&client, params()).await.unwrap();
         assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
@@ -1096,11 +1236,6 @@ fn fork_header_ranges_follow_sdk_traversal() {
             };
             let response = pair.request(request.encode_to_vec()).await.unwrap();
             assert_eq!(response, expected.encode_to_vec(), "{direction:?}");
-            let response = BlockResponse::decode(response.as_slice()).unwrap();
-            assert_eq!(response.blocks.len(), selected.len());
-            for (block, header) in response.blocks.iter().zip(selected) {
-                assert_eq!(Header::decode_all(&mut block.header.as_slice()).unwrap(), *header);
-            }
         }
         assert_eq!(pair.client.info().best_hash, canonical_third.hash());
         assert_eq!(pair.sdk.client.info().best_hash, canonical_third.hash());
@@ -1118,22 +1253,7 @@ fn missing_body_stops_header_and_body_responses() {
         let missing = sync::aura(&first, 2, Vec::new());
         let tip = sync::aura(&missing, 3, Vec::new());
         for (header, body) in [(&missing, None), (&tip, Some(Vec::new()))] {
-            let params = || {
-                let mut block =
-                    sc_consensus::BlockImportParams::new(BlockOrigin::File, header.clone());
-                block.body = body.clone();
-                block.state_action = sc_consensus::StateAction::Skip;
-                block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(false));
-                block
-            };
-            let client = &*pair.client;
-            let imported =
-                sc_consensus::BlockImport::import_block(&client, params()).await.unwrap();
-            assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
-            let client = &*pair.sdk.client;
-            let imported =
-                sc_consensus::BlockImport::import_block(&client, params()).await.unwrap();
-            assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
+            pair.import_unexecuted(header, body).await;
         }
         assert_eq!(pair.client.header(missing.hash()).unwrap(), Some(missing.clone()));
         assert_eq!(pair.sdk.client.header(missing.hash()).unwrap(), Some(missing.clone()));
@@ -1172,7 +1292,6 @@ fn missing_body_stops_header_and_body_responses() {
             };
             let response = pair.request(request.encode_to_vec()).await.unwrap();
             assert_eq!(response, expected.encode_to_vec(), "{fields:?}");
-            assert_eq!(BlockResponse::decode(response.as_slice()).unwrap(), expected);
         }
         pair.stop().await;
     });
@@ -1232,7 +1351,6 @@ impl Pair {
         ] {
             let response = self.request(request).await.unwrap();
             assert_eq!(response, encode(&[(tag, Vec::new())]));
-            assert_eq!(decode(&response, tag), Vec::<u8>::new());
         }
     }
 }
@@ -1269,20 +1387,7 @@ fn unexecuted_block_returns_no_light_proofs() {
             Vec::new(),
         );
         assert_ne!(unexecuted.state_root, first.state_root);
-        let params = || {
-            let mut block =
-                sc_consensus::BlockImportParams::new(BlockOrigin::File, unexecuted.clone());
-            block.body = Some(Vec::new());
-            block.state_action = sc_consensus::StateAction::Skip;
-            block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(false));
-            block
-        };
-        let client = &*pair.client;
-        let imported = sc_consensus::BlockImport::import_block(&client, params()).await.unwrap();
-        assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
-        let client = &*pair.sdk.client;
-        let imported = sc_consensus::BlockImport::import_block(&client, params()).await.unwrap();
-        assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
+        pair.import_unexecuted(&unexecuted, Some(Vec::new())).await;
         let hash = unexecuted.hash();
         assert_eq!(pair.client.header(hash).unwrap(), Some(unexecuted.clone()));
         assert_eq!(pair.sdk.client.header(hash).unwrap(), Some(unexecuted));
@@ -1707,16 +1812,8 @@ fn incomplete_imported_history_returns_no_light_proofs() {
             .request(encode(&[(2, encode(&[(2, checkpoint.hash().encode()), (3, key.clone())]))]))
             .await
             .unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let encoded = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut encoded.as_slice()).unwrap();
         assert_eq!(
-            sp_state_machine::read_proof_check::<BlakeTwo256, _>(
-                checkpoint.state_root,
-                proof,
-                [&key]
-            )
-            .unwrap(),
+            verify_read_response(&response, &expected, checkpoint.state_root, None, &[&key]),
             HashMap::from([(key, Some(vec![1; 64]))]),
         );
         pair.stop().await;

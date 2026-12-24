@@ -348,12 +348,11 @@ async fn babe_authorship_preserves_sdk_policy_in_babe_mode() {
             Started::start(directory.path(), AllowedSlots::PrimaryAndSecondaryPlainSlots, flag);
         let _ = started.select().await;
         let keys: sp_keystore::KeystorePtr = Arc::new(sp_keystore::testing::MemoryKeystore::new());
-        let mut sdk = Sdk::start(&started, keys, policy);
+        let sdk = Sdk::start(&started, keys, policy);
         for params in [json!([]), json!({}), json!([1])] {
             let actual = started.call("babe_epochAuthorship", params.clone()).await;
             assert_eq!(actual, sdk.answer(params.clone()).await, "{flag}");
             if matches!(policy, DenyUnsafe::No) {
-                let _ = sdk.module.extensions_mut().insert(DenyUnsafe::No);
                 let request = json!({
                     "jsonrpc": "2.0", "id": 1, "method": "babe_epochAuthorship", "params": params,
                 })
@@ -363,7 +362,6 @@ async fn babe_authorship_preserves_sdk_policy_in_babe_mode() {
                     serde_json::from_str::<Value>(&local).unwrap(),
                     sdk.answer(params).await
                 );
-                let _ = sdk.module.extensions_mut().insert(policy);
             }
         }
         let methods = started.call("rpc_methods", json!([])).await;

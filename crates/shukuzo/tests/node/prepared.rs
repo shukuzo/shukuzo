@@ -83,22 +83,7 @@ fn params(block: &Block) -> BlockImportParams<Block> {
 }
 
 async fn wait<T>(service: &mut service::Service, what: &str, event: impl Future<Output = T>) -> T {
-    let store = &service.parts.backend;
-    shukuzo_test_utils::wait::value(
-        what,
-        shukuzo_test_utils::process::PROGRESS,
-        || format!("committed head {:?}", store.head()),
-        async {
-            let error = tokio::select! {
-                biased;
-                failed = crate::node::failed(store) => failed,
-                died = crate::node::essential(&mut service.task_manager) => died,
-            };
-            format!("{error} while waiting until {what}")
-        },
-        event,
-    )
-    .await
+    crate::node::alive(what, &mut [("prepared", crate::node::service_watch(service))], event).await
 }
 
 /// A block branching below the committed head, whose parent's state the Client still holds, is

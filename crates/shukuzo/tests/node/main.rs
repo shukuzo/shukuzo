@@ -5,7 +5,6 @@
 mod author;
 mod node;
 mod queue;
-mod relay;
 mod setup;
 mod support;
 

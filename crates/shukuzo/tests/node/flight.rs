@@ -134,11 +134,6 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
     (store, chain, heads)
 }
 
-fn store(path: &Path) -> (Arc<Store>, Vec<Finalized>) {
-    let (store, _, heads) = build_store(path);
-    (store, heads)
-}
-
 struct Image {
     chain: shukuzo_store::chain::Request,
     heads: Vec<Finalized>,
@@ -222,16 +217,71 @@ impl Drop for Serving {
     }
 }
 
-async fn start(store: Arc<Store>, bytes: usize) -> (String, Serving) {
+async fn start(store: Arc<Store>) -> (String, Serving) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
-    let sql = crate::setup::SqlServer::start(store, bytes, None).await;
+    let sql = crate::setup::SqlServer::start(store, None).await;
     let task = Serving::new(async move {
         let server = sql.server();
         let _keep = sql;
         flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await.unwrap();
     });
     (uri, task)
+}
+
+async fn create_prepared_descriptor(
+    client: &mut FlightSqlServiceClient<Channel>,
+    task: &Serving,
+    query: &str,
+) -> FlightDescriptor {
+    let action = ActionCreatePreparedStatementRequest { query: query.into(), transaction_id: None };
+    let mut response = task
+        .wait(
+            "the prepared statement is created",
+            client.inner_mut().do_action(Action {
+                // plainstyle-allow(raw-identifier): `Action` is Arrow Flight's struct and spells this field `type`
+                r#type: "CreatePreparedStatement".into(),
+                body: action.as_any().encode_to_vec().into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let body = task
+        .wait("the prepared statement's handle arrives", response.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .body;
+    let prepared = Any::decode(body)
+        .unwrap()
+        .unpack::<ActionCreatePreparedStatementResult>()
+        .unwrap()
+        .unwrap();
+    FlightDescriptor::new_cmd(
+        CommandPreparedStatementQuery {
+            prepared_statement_handle: prepared.prepared_statement_handle,
+        }
+        .as_any()
+        .encode_to_vec(),
+    )
+}
+
+fn parameter_messages(descriptor: &FlightDescriptor, column: ArrayRef) -> Vec<FlightData> {
+    let options = IpcWriteOptions::default();
+    let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
+    let mut dictionaries = DictionaryTracker::new(false);
+    let mut schema: FlightData = IpcDataGenerator::default()
+        .schema_to_bytes_with_dictionary_tracker(batch.schema().as_ref(), &mut dictionaries, &options)
+        .into();
+    schema.flight_descriptor = Some(descriptor.clone());
+    let (encoded, data) = IpcDataGenerator::default()
+        .encode(&batch, &mut dictionaries, &options, &mut IpcWriteContext::default())
+        .unwrap();
+    core::iter::once(schema)
+        .chain(encoded.into_iter().map(FlightData::from))
+        .chain([FlightData::from(data)])
+        .collect()
 }
 
 async fn client(uri: &str, serving: &Serving) -> FlightSqlServiceClient<Channel> {
@@ -312,10 +362,10 @@ async fn released(store: &Arc<Store>, owners: usize, serving: &Serving) {
 async fn flight_sql() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, heads) = restored(directory.path());
-    let (uri, task) = start(Arc::clone(&store), 64 << 20).await;
+    let (uri, task) = start(Arc::clone(&store)).await;
     let mut client = client(&uri, &task).await;
     let sql = "SELECT key_0, value FROM \"Ledger\".\"Packets\" ORDER BY key_0";
-    let local = crate::setup::SqlServer::start(Arc::clone(&store), 64 << 20, None).await;
+    let local = crate::setup::SqlServer::start(Arc::clone(&store), None).await;
     let refusal = local.execute(None, "SELECT * FROM \"Ledger\".\"Packets\"").await.unwrap_err();
     let message = refusal.message();
     assert!(
@@ -593,59 +643,15 @@ async fn flight_sql() {
 async fn flight_forwards_parameter_bindings_to_the_worker() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = restored(directory.path());
-    let (uri, task) = start(store, 64 << 20).await;
+    let (uri, task) = start(store).await;
     let mut client = client(&uri, &task).await;
-    let action = ActionCreatePreparedStatementRequest {
-        query: "SELECT $1 WHERE ($1 || '') IS NOT NULL".into(),
-        transaction_id: None,
-    };
-    let mut result = task
-        .wait(
-            "the Flight action response starts",
-            client.inner_mut().do_action(Action {
-                // plainstyle-allow(raw-identifier): `Action` is Arrow Flight's struct and spells this field `type`
-                r#type: "CreatePreparedStatement".into(),
-                body: action.as_any().encode_to_vec().into(),
-            }),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-    let body = task
-        .wait("the Flight parameter response message", result.message())
-        .await
-        .unwrap()
-        .unwrap()
-        .body;
-    let prepared = Any::decode(body)
-        .unwrap()
-        .unpack::<ActionCreatePreparedStatementResult>()
-        .unwrap()
-        .unwrap();
-    let command = CommandPreparedStatementQuery {
-        prepared_statement_handle: prepared.prepared_statement_handle,
-    };
-    let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
-    let messages = |column: ArrayRef| {
-        let options = &IpcWriteOptions::default();
-        let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
-        let mut dictionaries = DictionaryTracker::new(false);
-        let mut schema: FlightData = IpcDataGenerator::default()
-            .schema_to_bytes_with_dictionary_tracker(
-                batch.schema().as_ref(),
-                &mut dictionaries,
-                options,
-            )
-            .into();
-        schema.flight_descriptor = Some(descriptor.clone());
-        let (encoded, data) = IpcDataGenerator::default()
-            .encode(&batch, &mut dictionaries, options, &mut IpcWriteContext::default())
-            .unwrap();
-        core::iter::once(schema)
-            .chain(encoded.into_iter().map(FlightData::from))
-            .chain([FlightData::from(data)])
-            .collect::<Vec<_>>()
-    };
+    let descriptor = create_prepared_descriptor(
+        &mut client,
+        &task,
+        "SELECT $1 WHERE ($1 || '') IS NOT NULL",
+    )
+    .await;
+    let messages = |column: ArrayRef| parameter_messages(&descriptor, column);
     let binary: ArrayRef = Arc::new(BinaryArray::from(vec![[7_u8; 64].as_slice()]));
     let struct_column: ArrayRef = Arc::new(StructArray::new(
         vec![Field::new("data", DataType::Binary, false)].into(),
@@ -789,7 +795,7 @@ async fn flight_selects_authenticated_heads() {
     for head in &heads[1..] {
         shukuzo_store::testing::commit_empty(&store, head).unwrap();
     }
-    let (uri, task) = start(store, 64 << 20).await;
+    let (uri, task) = start(store).await;
     for head in &heads {
         for at in [head.header().number.to_string(), format!("{:#x}", head.header().hash())] {
             let mut client = client(&uri, &task).await;
@@ -860,7 +866,7 @@ async fn flight_selects_authenticated_heads() {
 async fn flight_reads_a_client_ticket_twice() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = restored(directory.path());
-    let (uri, task) = start(store, 64 << 20).await;
+    let (uri, task) = start(store).await;
     let mut client = client(&uri, &task).await;
     let command = CommandStatementQuery {
         query: "SELECT max(block) FROM blocks WHERE block >= 100".into(),
@@ -880,13 +886,14 @@ async fn flight_reads_a_client_ticket_twice() {
     }
     drop(client);
     task.abort();
+    assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_messages_respect_client_limits() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
-    let (uri, task) = start(Arc::clone(&store), 64 << 20).await;
+    let (store, _) = restored(directory.path());
+    let (uri, task) = start(store).await;
     let mut client = client(&uri, &task).await;
     let info = task
         .wait(
@@ -902,13 +909,14 @@ async fn flight_messages_respect_client_limits() {
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 10_000);
     drop(client);
     task.abort();
+    assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_errors_preserve_class() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
-    let (uri, task) = start(Arc::clone(&store), 64 << 20).await;
+    let (store, _) = restored(directory.path());
+    let (uri, task) = start(store).await;
     let unknown = sp_core::H256::repeat_byte(0xAB);
     for (at, sql, code) in [
         (None, "SELEC 1", Code::InvalidArgument),
@@ -954,12 +962,6 @@ async fn wire_errors_preserve_class() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
-    drop(client);
-    task.abort();
-    assert!(task.stopped().await.unwrap_err().is_cancelled());
-
-    let (uri, task) = start(store, 1 << 30).await;
-    let mut client = crate::flight::client(&uri, &task).await;
     let oversized =
         format!("SELECT '{}'", "x".repeat(shukuzo_sql::flight::MAX_MESSAGE_BYTES - 110));
     let error = task
@@ -978,8 +980,8 @@ async fn wire_errors_preserve_class() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tables_match_with_and_without_schema() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
-    let (uri, task) = start(store, 64 << 20).await;
+    let (store, _) = restored(directory.path());
+    let (uri, task) = start(store).await;
     let mut client = client(&uri, &task).await;
     for (schema, table, types) in [
         (None, None, Vec::new()),
@@ -1023,147 +1025,93 @@ async fn tables_match_with_and_without_schema() {
     }
     drop(client);
     task.abort();
+    assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
-    let (uri, task) = tokio::time::timeout(wait::START, start(store, 64 << 20)).await.unwrap();
-    tokio::time::timeout(wait::ANSWER, async {
-        let mut client = client(&uri, &task).await;
-        let error = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap_err();
-        let FlightError::Tonic(status) = error else { panic!("{error}") };
-        assert_eq!(status.code(), Code::InvalidArgument);
-        assert!(status.message().contains("$1"));
-        let action = ActionCreatePreparedStatementRequest {
-            query: "SELECT $1 WHERE $1 <> X'00'".into(),
-            transaction_id: None,
-        };
-        let mut response = task
-            .wait(
-                "the prepared statement is created",
-                client.inner_mut().do_action(Action {
-                    // plainstyle-allow(raw-identifier): `Action` is Arrow Flight's struct and spells this field `type`
-                    r#type: "CreatePreparedStatement".into(),
-                    body: action.as_any().encode_to_vec().into(),
-                }),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        let body = task
-            .wait("the prepared statement's handle arrives", response.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .body;
-        let prepared = Any::decode(body)
-            .unwrap()
-            .unpack::<ActionCreatePreparedStatementResult>()
-            .unwrap()
-            .unwrap();
-        let descriptor = FlightDescriptor::new_cmd(
-            CommandPreparedStatementQuery {
-                prepared_statement_handle: prepared.prepared_statement_handle,
-            }
+    let (store, _) = restored(directory.path());
+    let (uri, task) = wait::completed("the Flight server starts", start(store)).await;
+    let mut client = client(&uri, &task).await;
+    let error = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap_err();
+    let FlightError::Tonic(status) = error else { panic!("{error}") };
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(status.message().contains("$1"));
+    let descriptor =
+        create_prepared_descriptor(&mut client, &task, "SELECT $1 WHERE $1 <> X'00'").await;
+    let messages = |value: &[u8]| {
+        parameter_messages(&descriptor, Arc::new(BinaryArray::from(vec![value])))
+    };
+    let mut bound = task
+        .wait(
+            "the previous parameters are uploaded",
+            client.inner_mut().do_put(futures::stream::iter(messages(b"previous"))),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let reply = task
+        .wait("the previous parameter binding is acknowledged", bound.message())
+        .await
+        .unwrap()
+        .unwrap();
+    let updated = arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
+        .unwrap()
+        .prepared_statement_handle
+        .unwrap();
+    let bound_descriptor = FlightDescriptor::new_cmd(
+        CommandPreparedStatementQuery { prepared_statement_handle: updated }
             .as_any()
             .encode_to_vec(),
-        );
-        let messages = |value: &[u8]| {
-            let column: ArrayRef = Arc::new(BinaryArray::from(vec![value]));
-            let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
-            let options = IpcWriteOptions::default();
-            let mut dictionaries = DictionaryTracker::new(false);
-            let mut schema: FlightData = IpcDataGenerator::default()
-                .schema_to_bytes_with_dictionary_tracker(
-                    batch.schema().as_ref(),
-                    &mut dictionaries,
-                    &options,
-                )
-                .into();
-            schema.flight_descriptor = Some(descriptor.clone());
-            let (dictionaries, data) = IpcDataGenerator::default()
-                .encode(&batch, &mut dictionaries, &options, &mut IpcWriteContext::default())
-                .unwrap();
-            assert!(dictionaries.is_empty());
-            vec![schema, FlightData::from(data)]
-        };
-        let mut bound = task
-            .wait(
-                "the previous parameters are uploaded",
-                client.inner_mut().do_put(futures::stream::iter(messages(b"previous"))),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        let reply = task
-            .wait("the previous parameter binding is acknowledged", bound.message())
-            .await
-            .unwrap()
-            .unwrap();
-        let updated = arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
-            .unwrap()
-            .prepared_statement_handle
-            .unwrap();
-        let bound_descriptor = FlightDescriptor::new_cmd(
-            CommandPreparedStatementQuery { prepared_statement_handle: updated }
-                .as_any()
-                .encode_to_vec(),
-        );
+    );
 
-        let mut wire = messages(b"wire");
-        for message in &mut wire {
-            message.app_metadata = vec![0; shukuzo_sql::flight::MAX_MESSAGE_BYTES / 2].into();
-        }
-        assert!(
-            wire.iter().map(Message::encoded_len).sum::<usize>()
-                > shukuzo_sql::flight::MAX_MESSAGE_BYTES
-        );
+    let mut wire = messages(b"wire");
+    for message in &mut wire {
+        message.app_metadata = vec![0; shukuzo_sql::flight::MAX_MESSAGE_BYTES / 2].into();
+    }
+    assert!(
+        wire.iter().map(Message::encoded_len).sum::<usize>()
+            > shukuzo_sql::flight::MAX_MESSAGE_BYTES
+    );
 
-        let limit = shukuzo_sql::flight::MAX_MESSAGE_BYTES;
-        let refused = format!("Flight request exceeds {limit} bytes.");
-        assert!(
-            wire.iter()
-                .all(|message| message.encoded_len() < shukuzo_sql::flight::MAX_MESSAGE_BYTES)
-        );
-        let error = task
-            .wait(
-                "the oversized parameter binding is refused",
-                client.inner_mut().do_put(futures::stream::iter(wire)),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), Code::ResourceExhausted);
-        assert_eq!(error.message(), refused);
-        let info = task
-            .wait(
-                "the previous parameter binding executes",
-                client.inner_mut().get_flight_info(bound_descriptor.clone()),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        let batches = rows(&mut client, info, &task).await;
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].num_rows(), 1);
-        assert_eq!(batches[0].column(0).as_binary::<i32>().value(0), b"previous");
-        drop(client);
-        task.abort();
-        assert!(task.stopped().await.unwrap_err().is_cancelled());
-    })
-    .await
-    .unwrap();
+    let limit = shukuzo_sql::flight::MAX_MESSAGE_BYTES;
+    let refused = format!("Flight request exceeds {limit} bytes.");
+    assert!(
+        wire.iter().all(|message| message.encoded_len() < shukuzo_sql::flight::MAX_MESSAGE_BYTES)
+    );
+    let error = task
+        .wait(
+            "the oversized parameter binding is refused",
+            client.inner_mut().do_put(futures::stream::iter(wire)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(error.message(), refused);
+    let info = task
+        .wait(
+            "the previous parameter binding executes",
+            client.inner_mut().get_flight_info(bound_descriptor.clone()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let batches = rows(&mut client, info, &task).await;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_rows(), 1);
+    assert_eq!(batches[0].column(0).as_binary::<i32>().value(0), b"previous");
+    drop(client);
+    task.abort();
+    assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_cancellation_leaves_tickets_usable() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
+    let (store, _) = restored(directory.path());
     let sql =
-        tokio::time::timeout(wait::START, crate::setup::SqlServer::start(store, 1 << 30, None))
-            .await
-            .unwrap();
+        wait::completed("the SQL server starts", crate::setup::SqlServer::start(store, None)).await;
     tokio::time::timeout(wait::ANSWER, async {
         let server = sql.server();
         let command =
@@ -1215,11 +1163,9 @@ fn checked<T>(result: Result<T, Status>, transactional: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
+    let (store, _) = restored(directory.path());
     let sql =
-        tokio::time::timeout(wait::START, crate::setup::SqlServer::start(store, 1 << 30, None))
-            .await
-            .unwrap();
+        wait::completed("the SQL server starts", crate::setup::SqlServer::start(store, None)).await;
     tokio::time::timeout(wait::ANSWER, async {
         let server = sql.server();
         for transaction_id in

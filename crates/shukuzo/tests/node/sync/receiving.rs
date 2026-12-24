@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use futures::{FutureExt as _, StreamExt as _};
 use parity_scale_codec::Encode as _;
-use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use sc_client_api::backend::Backend as _;
 use sc_consensus::ImportQueue as _;
 use sc_consensus::import_queue::ImportQueueService;
 use sc_network::service::traits::{NetworkService, RequestResponseConfig as _};
@@ -26,9 +26,8 @@ use shukuzo_core::block::{Block, Header};
 use shukuzo_node::execution::state::{Peers, Reception};
 use shukuzo_node::service::{self, Client, Service};
 use shukuzo_store::execution::{Pool, Requests};
-use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_store::{Materialized, Store};
-use shukuzo_test_support::{capture, generated, history, justification};
+use shukuzo_test_support::{capture, generated, history};
 use shukuzo_test_utils::wait;
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus::BlockOrigin;
@@ -211,7 +210,7 @@ fn stored(store: &Store, header: &Header) -> Option<Vec<u8>> {
 
 /// The providers of history's record a lookup through `network` names, looked up again until
 /// `ready` holds of them, while `nodes` live.
-async fn providers(
+pub(crate) async fn providers(
     nodes: &mut [(&str, node::Watch<'_>)],
     network: &Arc<dyn NetworkService>,
     ready: impl Fn(&BTreeSet<PeerId>) -> bool,
@@ -595,15 +594,14 @@ fn only_a_complete_archive_provides_history() {
             node::configuration(&plain, late.path(), &args, sync::BLOCKS_PER_FILE);
         let (store, storage) = node::store(&config, &command, &plain).unwrap();
         let warped = &headers[5];
-        let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-        let justification = justification::justification(warped, &[key], 1, 0);
-        store.warp(&[WarpSyncFragment { header: warped.clone(), justification }]).unwrap();
-        let mut operation = store.begin_operation().unwrap();
-        let _ = operation.reset_storage(storage.pairs().clone(), StateVersion::V1).unwrap();
-        operation
-            .set_block_data(warped.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
+        let _ = crate::setup::warp_state(
+            &store,
+            &[crate::setup::warp_fragment(warped)],
+            warped,
+            storage.pairs().clone(),
+            Vec::new(),
+            None,
+        );
         let service = service::new_partial(&config, store, storage).unwrap();
         let mut late = Node::start(config, service);
         assert_eq!(late.store.first_history_point().unwrap(), warped.number + 1);

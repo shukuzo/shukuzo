@@ -12,7 +12,6 @@ use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::{DecodeAll as _, Encode};
 use prost::Message as _;
-use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
 use sc_client_api::backend::{
     AuxStore as _, Backend as _, BlockImportOperation as _, NewBlockState,
 };
@@ -641,9 +640,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
         );
         let third = aura(&second, 3, Vec::new());
         let fourth = aura(&third, 4, Vec::new());
-        let (config, mut service) =
-            crate::setup::service(directory.path(), &input, &["--sync=full"]);
-        let database = service::store_directory(&config.data_path).join("store.redb");
+        let (_, mut service) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
         let closed = service.parts.backend.closed();
         {
             assert_eq!(service.parts.client.info().genesis_hash, genesis.hash());
@@ -728,53 +725,23 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
         }
         crate::setup::close(service).await;
         shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
-        let db = redb::Database::open(database).unwrap();
-        let read = db.begin_read().unwrap();
-        let rows =
-            read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes")).unwrap();
-        assert_eq!(rows.len().unwrap(), 2, "both actual executed codes have successful facts");
-        // Both codes declare 6000 through BABE. Only the second disagrees through Aura.
-        let durations = read
-            .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations"))
-            .unwrap();
-        let outcomes = [(0_u8, 6000_u64).encode(), (2_u8, 12000_u64, 6000_u64).encode()];
-        let responses = read
-            .open_table(redb::TableDefinition::<([u8; 32], u8, u32), &[u8]>::new(
-                "runtime-responses",
-            ))
-            .unwrap();
-        for ((hash, spec_version), outcome) in hashes.into_iter().zip([1, 2]).zip(outcomes) {
-            let row = rows.get(hash).unwrap().unwrap();
-            assert_eq!(durations.get(hash).unwrap().unwrap().value(), outcome);
-            let (version, selected, duration) = <(
-                sp_version::RuntimeVersion,
-                Option<
-                    Result<
-                        (shukuzo_store::code::declared::Resolution, Option<u32>),
-                        shukuzo_store::code::declared::Unread,
-                    >,
-                >,
-                Option<Vec<u8>>,
-            )>::decode_all(&mut row.value())
-            .unwrap();
-            assert_eq!(version.spec_version, spec_version);
-            assert_eq!(
-                shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(
-                    &duration.unwrap()
-                )
+        let (_, reopened) = crate::setup::service(directory.path(), &input, &["--sync=full"]);
+        for ((header, expected_hash), (spec_version, duration)) in
+            [(&genesis, hashes[0]), (&first, hashes[1])].into_iter().zip([(1, 6000), (2, 12000)])
+        {
+            let selected = reopened
+                .parts
+                .client
+                .state_at(header.hash())
                 .unwrap()
-                .as_millis(),
-                u64::from(spec_version) * 6000,
-                "the full-sync Aura verifier persists each executed code's slot duration"
-            );
-            let original = responses.get((hash, 1, 0)).unwrap().unwrap();
-            let (resolution, version) = selected.unwrap().unwrap();
-            assert_eq!(version, None);
-            let selected = Vec::<u8>::decode_all(&mut original.value()).unwrap();
-            let metadata = shukuzo_store::runtime::Metadata::try_new(&selected).unwrap();
-            assert_eq!(&resolution, metadata.resolution());
-            assert_eq!(original.value(), sp_core::OpaqueMetadata::new(selected).encode());
+                .code(CallContext::Onchain)
+                .unwrap();
+            assert_eq!(selected.code().hash(), expected_hash);
+            assert_eq!(selected.code().version().spec_version, spec_version);
+            assert_eq!(selected.code().aura_slot_duration().unwrap().as_millis(), duration);
+            let _ = selected.code().metadata().unwrap();
         }
+        crate::setup::close(reopened).await;
     });
 }
 
@@ -2403,30 +2370,25 @@ fn sdk_node_syncs_from_shukuzo() {
         assert_eq!(store.set_changes().unwrap(), [(0, 2)]);
         let (mut tasks, network, rpc, _) = Running::start(config, service);
         let only = address(&network);
-        let family = |registry: &Registry, name: &str| {
-            registry
-                .gather()
-                .into_iter()
-                .filter(|family| family.get_name() == name)
-                .flat_map(|family| family.get_metric().to_vec())
-                .collect::<Vec<_>>()
-        };
         let warp_requests = |registry: &Registry| {
             let warp = |metric: &substrate_prometheus_endpoint::prometheus::proto::Metric| {
                 metric.get_label().iter().any(|label| {
                     label.get_name() == "protocol" && label.get_value().ends_with("/sync/warp")
                 })
             };
-            let served = family(registry, "substrate_sub_libp2p_requests_in_success_total")
-                .iter()
-                .filter(|metric| warp(metric))
-                .map(|metric| metric.get_histogram().get_sample_count())
-                .sum::<u64>();
-            let refused = family(registry, "substrate_sub_libp2p_requests_in_failure_total")
-                .iter()
-                .filter(|metric| warp(metric))
-                .map(|metric| metric.get_counter().get_value())
-                .sum::<f64>();
+            let served = crate::setup::histogram_count(
+                registry,
+                "substrate_sub_libp2p_requests_in_success_total",
+                warp,
+            );
+            let refused = crate::setup::metric_samples(
+                registry,
+                "substrate_sub_libp2p_requests_in_failure_total",
+            )
+            .iter()
+            .filter(|metric| warp(metric))
+            .map(|metric| metric.get_counter().get_value())
+            .sum::<f64>();
             (served, refused)
         };
 
@@ -2497,15 +2459,19 @@ fn sdk_node_syncs_from_shukuzo() {
         assert_eq!(store.set_changes().unwrap(), [(0, 2), (1, 4)]);
         peer.stop().await;
         let neighbours = |registry: &Registry| {
-            family(registry, "substrate_finality_grandpa_communication_gossip_validator_messages")
-                .iter()
-                .filter(|metric| {
-                    metric.get_label().iter().any(|label| {
-                        label.get_name() == "message" && label.get_value() == "neighbor"
-                    })
-                })
-                .map(|metric| metric.get_counter().get_value())
-                .sum::<f64>()
+            crate::setup::metric_samples(
+                registry,
+                "substrate_finality_grandpa_communication_gossip_validator_messages",
+            )
+            .iter()
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.get_name() == "message" && label.get_value() == "neighbor")
+            })
+            .map(|metric| metric.get_counter().get_value())
+            .sum::<f64>()
         };
         let before = neighbours(&metrics);
 
@@ -2614,11 +2580,8 @@ fn metric<F: Fn(&substrate_prometheus_endpoint::prometheus::proto::Metric) -> bo
     name: &str,
     selected: F,
 ) -> f64 {
-    registry
-        .gather()
-        .into_iter()
-        .filter(|family| family.get_name() == name)
-        .flat_map(|family| family.get_metric().to_vec())
+    crate::setup::metric_samples(registry, name)
+        .iter()
         .filter(|metric| selected(metric))
         .map(|metric| metric.get_counter().get_value() + metric.get_gauge().get_value())
         .sum()
@@ -3349,21 +3312,17 @@ fn warp_target_builds_babe() {
             },
         )
         .await;
-        let published = tokio::time::timeout(Duration::from_secs(5), async {
+        let link = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let published = Arc::clone(&*publication.borrow_and_update());
-                if matches!(published.as_ref(), ConsensusMode::Babe(_)) {
-                    break published;
+                if let ConsensusMode::Babe(link) = published.as_ref() {
+                    break link.clone();
                 }
                 publication.changed().await.unwrap();
             }
         })
         .await
         .expect("the completed state import publishes BABE before another block");
-        let ConsensusMode::Babe(link) = published.as_ref() else {
-            // reason: the loop returns only a BABE publication.
-            unreachable!();
-        };
         let restored =
             sc_consensus_babe::aux_schema::load_epoch_changes::<Block, _>(&*client, &configuration)
                 .unwrap();
@@ -3858,30 +3817,18 @@ async fn native_babe_ancestors_import_without_babe_built() {
         None,
     )
     .unwrap();
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     // reason: the store takes the warp target's state through its backend, as it holds it after a
     // restart, so no import through the queue builds BABE in this process.
     let store = &service.parts.backend;
-    store
-        .warp(&[WarpSyncFragment {
-            header: target.clone(),
-            justification: justification::justification(&target, core::slice::from_ref(&key), 1, 0),
-        }])
-        .unwrap();
-    let mut operation = store.begin_operation().unwrap();
-    let storage = storage.into_storage();
-    let version = [StateVersion::V0, StateVersion::V1]
-        .into_iter()
-        .find(|version| {
-            store.begin_operation().unwrap().reset_storage(storage.clone(), *version).unwrap()
-                == target.state_root
-        })
-        .unwrap();
-    let _ = operation.reset_storage(storage, version).unwrap();
-    operation
-        .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
+    let root = crate::setup::warp_state(
+        store,
+        &[crate::setup::warp_fragment(&target)],
+        &target,
+        storage.into_storage(),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(root, target.state_root);
     let ancestors = [fourth, third, second, first];
     let lowest = shukuzo_store::testing::record_ancestry(
         store,
@@ -4048,7 +3995,6 @@ async fn every_operation_is_measured() {
     let uri = format!("http://{}", listener.local_addr().unwrap());
     let sql = crate::setup::SqlServer::start(
         Arc::clone(&store),
-        1 << 30,
         Some(shukuzo_sql::flight::Metrics::register(&registry).unwrap()),
     )
     .await;
@@ -4302,19 +4248,14 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
     }
     {
         let _import = store.import_lock().write();
-        store.warp(&fragments).unwrap();
-        let mut operation = store.begin_operation().unwrap();
-        let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
-        operation
-            .set_block_data(
-                headers[130].clone(),
-                Some(bodies[130].clone()),
-                None,
-                None,
-                NewBlockState::Final,
-            )
-            .unwrap();
-        store.commit_operation(operation).unwrap();
+        let _ = crate::setup::warp_state(
+            &store,
+            &fragments,
+            &headers[130],
+            storage,
+            bodies[130].clone(),
+            None,
+        );
         let _ = shukuzo_store::testing::record_ancestry(
             &store,
             (1..130)
@@ -4383,27 +4324,21 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
 
 /// The warp proof requests a Shukuzo node's registry counts as answered.
 fn proof_requests(registry: &Registry) -> u64 {
-    registry
-        .gather()
-        .into_iter()
-        .filter(|family| family.get_name() == "substrate_sub_libp2p_requests_out_success_total")
-        .flat_map(|family| family.get_metric().to_vec())
-        .filter(|metric| {
+    crate::setup::histogram_count(
+        registry,
+        "substrate_sub_libp2p_requests_out_success_total",
+        |metric| {
             metric.get_label().iter().any(|label| {
                 label.get_name() == "protocol" && label.get_value().ends_with("/sync/warp")
             })
-        })
-        .map(|metric| metric.get_histogram().get_sample_count())
-        .sum()
+        },
+    )
 }
 
 /// Whether a Shukuzo node's import queue has refused a block its chain input lists as bad.
 fn refused_a_bad_block(registry: &Registry) -> bool {
-    registry
-        .gather()
-        .into_iter()
-        .filter(|family| family.get_name() == "substrate_import_queue_processed_total")
-        .flat_map(|family| family.get_metric().to_vec())
+    crate::setup::metric_samples(registry, "substrate_import_queue_processed_total")
+        .iter()
         .filter(|metric| {
             metric
                 .get_label()

@@ -1,16 +1,15 @@
 //! History an archive from genesis serves a peer over loopback, and the provider record that
 //! names it.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use futures::StreamExt as _;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::ProofProvider as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_network::service::traits::RequestResponseConfig as _;
 use sc_network::{
-    DhtEvent, Event, IfDisconnected, KademliaKey, Litep2pNetworkBackend, NetworkDHTProvider as _,
-    NetworkEventStream as _, NetworkRequest as _, NetworkStateInfo as _, ProtocolName,
+    IfDisconnected, Litep2pNetworkBackend, NetworkRequest as _, NetworkStateInfo as _, ProtocolName,
 };
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
@@ -146,34 +145,17 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
             states.0[0].key_values.contains(&(b"key".to_vec(), history::noise(63, VALUE_BYTES)))
         );
 
-        let key = KademliaKey::new(&sp_core::hashing::blake2_256(protocol.as_bytes()));
-        let mut events = network.event_stream("history-providers");
-        network.get_providers(key.clone());
-        let providers = crate::node::alive(
-            "the peer's provider lookup ends",
+        let providers = crate::sync::receiving::providers(
             &mut [("archive", archive.watch()), ("peer", peer.watch())],
-            async {
-                let mut found = Vec::new();
-                while let Some(event) = events.next().await {
-                    match event {
-                        Event::Dht(DhtEvent::ProvidersFound(of, providers)) if of == key => {
-                            found.extend(providers);
-                        }
-                        Event::Dht(
-                            DhtEvent::NoMoreProviders(of) | DhtEvent::ProvidersNotFound(of),
-                        ) if of == key => return found,
-                        _ => {}
-                    }
-                }
-                panic!("the peer's network events ended before its lookup did");
-            },
+            &network,
+            |_| true,
         )
         .await;
-        assert_eq!(providers, [archive_peer]);
+        assert_eq!(providers, BTreeSet::from([archive_peer]));
 
         // reason: the JSON-RPC handlers hold the transaction pool, whose background task serves
         // it until its last handle drops.
-        drop((events, network, rpc, archive_network, archive_rpc));
+        drop((network, rpc, archive_network, archive_rpc));
         peer.stop().await;
         archive.stop().await;
     });

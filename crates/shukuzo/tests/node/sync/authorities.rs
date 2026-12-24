@@ -4,7 +4,6 @@
 use core::task::Poll;
 
 use parity_scale_codec::Encode as _;
-use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use sc_client_api::{AuxStore as _, BlockBackend as _, HeaderBackend as _};
 use sc_consensus::{BlockImportStatus, ImportQueue as _, Link};
 use shukuzo_core::block::{Block, Header};
@@ -603,42 +602,20 @@ fn babe_state_import_records_its_epochs_with_the_state() {
         let third = sync::babe(&second, 3, Vec::new());
         {
             let (_, service) = crate::setup::service(directory.path(), &input, &["--sync=warp"]);
-            service
-                .parts
-                .backend
-                .warp(&[shukuzo_store::finality::WarpSyncFragment {
-                    header: third.clone(),
-                    justification: shukuzo_test_support::justification::justification(
-                        &third,
-                        &[sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED)],
-                        1,
-                        0,
-                    ),
-                }])
-                .unwrap();
-            let mut operation = service.parts.backend.begin_operation().unwrap();
-            let _ = operation
-                .reset_storage(
-                    sp_storage::Storage {
-                        top: [(well_known_keys::CODE.to_vec(), generated::code())].into(),
-                        children_default: Default::default(),
-                    },
-                    sp_storage::StateVersion::V1,
-                )
-                .unwrap();
-            operation
-                .set_block_data(
-                    third.clone(),
-                    Some(Vec::new()),
-                    None,
-                    Some(Justifications::from((
-                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                        sync::justify(&third, &generated::SEED, 0),
-                    ))),
-                    sc_client_api::backend::NewBlockState::Final,
-                )
-                .unwrap();
-            service.parts.backend.commit_operation(operation).unwrap();
+            let _ = crate::setup::warp_state(
+                &service.parts.backend,
+                &[crate::setup::warp_fragment(&third)],
+                &third,
+                sp_storage::Storage {
+                    top: [(well_known_keys::CODE.to_vec(), generated::code())].into(),
+                    children_default: Default::default(),
+                },
+                Vec::new(),
+                Some(Justifications::from((
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                    sync::justify(&third, &generated::SEED, 0),
+                ))),
+            );
             assert!(service.parts.client.get_aux(b"babe_epoch_changes").unwrap().is_some());
             crate::setup::close(service).await;
         }

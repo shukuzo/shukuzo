@@ -260,13 +260,6 @@ async fn rotate_keys_preserve_sdk_unsafe_and_parameter_errors() {
             } else {
                 assert_eq!(actual, expected, "{policy:?}: {params}");
                 if matches!(policy, DenyUnsafe::No) {
-                    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
-                    let expected = tokio::time::timeout(
-                        ANSWER,
-                        answer(&sdk, "author_rotateKeys", params.clone()),
-                    )
-                    .await
-                    .unwrap();
                     assert_eq!(
                         local(&node, "author_rotateKeys", params.clone()).await,
                         expected,

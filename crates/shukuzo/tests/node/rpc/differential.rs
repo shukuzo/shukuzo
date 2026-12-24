@@ -15,7 +15,7 @@ use std::sync::Arc;
 use jsonrpsee::core::traits::IdProvider;
 use jsonrpsee::types::SubscriptionId;
 use sc_client_api::Finalizer as _;
-use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use sc_client_api::backend::{Backend as _, NewBlockState};
 use sc_rpc_server::RpcEndpoint;
 use sc_rpc_spec_v2::chain_head::{ChainHead, ChainHeadApiServer as _, ChainHeadConfig};
 use sc_service::config::RpcBatchRequestConfig;
@@ -23,13 +23,12 @@ use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_test_support::{generated, history};
 use shukuzo_test_utils::wait;
-use sp_core::Pair as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend};
 use sp_storage::StateVersion;
 
-use crate::rpc::differential::wire::{Answer, Connection, Fin};
 use crate::rpc::{self, Node};
+use wire::{Answer, Connection, Fin};
 
 /// Blocks per file of the served store, so the chain's first ranges close.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -1040,25 +1039,18 @@ impl Pair {
         let (store, _) = crate::node::store(&config, &command, &document).unwrap();
         {
             let _import = store.import_lock().write();
-            let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-            store
-                .warp(&[shukuzo_store::finality::WarpSyncFragment {
-                    header: head.clone(),
-                    justification: shukuzo_test_support::justification::justification(
-                        &head,
-                        &[key],
-                        1,
-                        0,
-                    ),
-                }])
-                .unwrap();
-            let mut operation = store.begin_operation().unwrap();
             let storage = sp_storage::Storage { top, children_default: Default::default() };
-            assert_eq!(operation.reset_storage(storage, StateVersion::V1).unwrap(), root);
-            operation
-                .set_block_data(head.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-                .unwrap();
-            store.commit_operation(operation).unwrap();
+            assert_eq!(
+                crate::setup::warp_state(
+                    &store,
+                    &[crate::setup::warp_fragment(&head)],
+                    &head,
+                    storage,
+                    Vec::new(),
+                    None,
+                ),
+                root
+            );
         }
         let below = &headers[1..usize::try_from(WARPED).unwrap()];
         let _ = shukuzo_store::testing::record_ancestry(

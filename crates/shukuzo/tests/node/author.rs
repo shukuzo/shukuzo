@@ -17,7 +17,7 @@ use shukuzo_core::block::Block;
 use shukuzo_node::service;
 use shukuzo_test_support::generated::development;
 use shukuzo_test_support::history;
-use shukuzo_test_utils::{process, wait};
+use shukuzo_test_utils::wait;
 use sp_consensus::BlockOrigin;
 use sp_core::traits::CallContext;
 use sp_inherents::InherentDataProvider as _;
@@ -41,45 +41,29 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
             let directory = shukuzo_test_utils::directory::scratch();
             let (store, mut partial) =
                 crate::setup::full(directory.path(), &development::document());
-            let standing = || {
-                let info = partial.parts.client.info();
-                format!("best {}, finalized {}", info.best_number, info.finalized_number)
-            };
-            let mut failed = async || {
-                tokio::select! {
-                    failure = crate::node::failed(&store) => failure,
-                    ended = crate::node::essential(&mut partial.task_manager) => ended,
-                }
-            };
             let parent = store.chain().genesis().clone();
             let parent_state = partial.parts.client.state_at(parent.hash()).unwrap();
             assert_eq!(parent_state.storage(development::VALUE).unwrap(), None);
             let mut built = {
                 let parent = partial.parts.client.info().best_hash;
                 let pool = Arc::clone(&partial.parts.transaction_pool);
-                wait::value(
+                crate::node::alive(
                     "the transaction pool maintains the proposed block's parent",
-                    process::PROGRESS,
-                    standing,
-                    failed(),
+                    &mut [("author", crate::node::service_watch(&mut partial))],
                     pool.maintain(ChainEvent::NewBestBlock { hash: parent, tree_route: None }),
                 )
                 .await;
                 let extrinsic = development::extrinsic(value);
-                let hash = wait::value(
+                let hash = crate::node::alive(
                     "the transaction pool accepts the proposed block's call",
-                    process::PROGRESS,
-                    standing,
-                    failed(),
+                    &mut [("author", crate::node::service_watch(&mut partial))],
                     pool.submit_one(parent, TransactionSource::External, extrinsic.clone()),
                 )
                 .await
                 .unwrap();
-                let mut ready = wait::value(
+                let mut ready = crate::node::alive(
                     "the proposed block's ready transactions are available",
-                    process::PROGRESS,
-                    standing,
-                    failed(),
+                    &mut [("author", crate::node::service_watch(&mut partial))],
                     pool.ready_at(parent),
                 )
                 .await;
@@ -180,11 +164,9 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
                 built.storage_changes,
             ));
             params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
-            let imported = wait::value(
+            let imported = crate::node::alive(
                 "the proposed block's import returns its result",
-                process::PROGRESS,
-                standing,
-                failed(),
+                &mut [("author", crate::node::service_watch(&mut partial))],
                 import.import_block(params),
             )
             .await;

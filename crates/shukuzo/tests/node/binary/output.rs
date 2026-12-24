@@ -59,11 +59,29 @@ fn chain() -> (shukuzo_test_utils::directory::Scratch, std::path::PathBuf, std::
 fn generated_chain()
 -> (shukuzo_test_utils::directory::Scratch, std::path::PathBuf, std::path::PathBuf) {
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain = directory.path().join("chain.json");
-    let genesis = shukuzo_test_support::generated::genesis();
-    fs::write(&chain, shukuzo_test_support::generated::document(&[(genesis.hash(), 0)])).unwrap();
+    let chain = binary::generated_chain(directory.path());
     let base = directory.path().join("base");
     (directory, chain, base)
+}
+
+/// Asserts that a `SIGTERM` stop logged only `Stopping on SIGTERM` followed immediately by
+/// `Stopped after ..., store at #0`, with no error or respawn lines.
+fn assert_clean_sigterm_log(last: &[String], context: &str) {
+    no_error(last);
+    for forbidden in ["respawning", "query zygote stopped", "DataFusion"] {
+        assert!(
+            !last.iter().any(|line| line.contains(forbidden)),
+            "unexpected shutdown line containing {forbidden:?} ({context}): {last:#?}"
+        );
+    }
+    let stopping = last.iter().position(|line| line.ends_with(" Stopping on SIGTERM"));
+    let stopped = last
+        .iter()
+        .position(|line| line.contains(" Stopped after ") && line.ends_with(", store at #0"));
+    assert!(
+        matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopped == stopping + 1 && last.len() == stopped + 1),
+        "expected only Stopping and Stopped ({context}): {last:#?}"
+    );
 }
 
 /// The table, CSV and JSON print the same text for each cell of one statement over the genesis
@@ -278,21 +296,7 @@ fn node_starts_and_stops() {
         signal(&running, &["-TERM"]);
         let (status, last) = ended(running, &lines, SERVICE_STOP);
         assert!(status.success(), "{status}: {last:#?}");
-        no_error(&last);
-        for forbidden in ["respawning", "query zygote stopped", "DataFusion"] {
-            assert!(
-                !last.iter().any(|line| line.contains(forbidden)),
-                "unexpected shutdown line containing {forbidden:?}: {last:#?}"
-            );
-        }
-        let stopping = last.iter().position(|line| line.ends_with(" Stopping on SIGTERM"));
-        let stopped = last
-            .iter()
-            .position(|line| line.contains(" Stopped after ") && line.ends_with(", store at #0"));
-        assert!(
-            matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopped == stopping + 1 && last.len() == stopped + 1),
-            "expected only Stopping and Stopped on SIGTERM: {last:#?}"
-        );
+        assert_clean_sigterm_log(&last, "SIGTERM");
     }
 }
 
@@ -754,36 +758,6 @@ fn listening(id: u32) -> Vec<u16> {
     ports
 }
 
-#[cfg(target_os = "linux")]
-fn descendants(root: u32) -> Vec<u32> {
-    let mut children: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
-    for entry in fs::read_dir("/proc").unwrap() {
-        let Some(pid) =
-            entry.unwrap().file_name().to_str().and_then(|text| text.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        let Some((_, rest)) = stat.rsplit_once(") ") else { continue };
-        let Some(ppid) = rest.split_whitespace().nth(1).and_then(|text| text.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        children.entry(ppid).or_default().push(pid);
-    }
-    let mut found = Vec::new();
-    let mut queue = std::collections::VecDeque::from([root]);
-    while let Some(parent) = queue.pop_front() {
-        if let Some(next) = children.get(&parent) {
-            for &child in next {
-                found.push(child);
-                queue.push_back(child);
-            }
-        }
-    }
-    found
-}
-
 /// Simulates systemd `KillMode=control-group`: every child (serving child, query zygote, and
 /// pre-forked workers) receives `SIGTERM` alongside the node itself, yet shutdown prints only
 /// `Stopping on SIGTERM` and `Stopped after ...` with no respawn or zygote error lines.
@@ -794,7 +768,7 @@ fn group_sigterm_prints_only_stopping_and_stopped() {
     let (running, lines) = binary::node(&chain, &base);
     let _ = binary::announced(&lines);
     let root = running.0.as_ref().unwrap().id();
-    let children = descendants(root);
+    let children = binary::descendants(root);
     assert!(
         children.len() >= 2,
         "expected serving child and query zygote under {root}: {children:?}"
@@ -805,21 +779,7 @@ fn group_sigterm_prints_only_stopping_and_stopped() {
     signal(&running, &["-TERM"]);
     let (status, last) = ended(running, &lines, SERVICE_STOP);
     assert!(status.success(), "{status}: {last:#?}");
-    no_error(&last);
-    for forbidden in ["respawning", "query zygote stopped", "DataFusion"] {
-        assert!(
-            !last.iter().any(|line| line.contains(forbidden)),
-            "unexpected shutdown line containing {forbidden:?}: {last:#?}"
-        );
-    }
-    let stopping = last.iter().position(|line| line.ends_with(" Stopping on SIGTERM"));
-    let stopped = last
-        .iter()
-        .position(|line| line.contains(" Stopped after ") && line.ends_with(", store at #0"));
-    assert!(
-        matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopped == stopping + 1 && last.len() == stopped + 1),
-        "expected only Stopping and Stopped after group SIGTERM: {last:#?}"
-    );
+    assert_clean_sigterm_log(&last, "group SIGTERM");
 }
 
 /// Each child process names itself via `PR_SET_NAME` while the node keeps its executable's name,
@@ -838,7 +798,7 @@ fn child_processes_name_themselves_without_renaming_node() {
         "node process must keep its executable name, got {root_comm:?}"
     );
     let child_names = || {
-        descendants(root)
+        binary::descendants(root)
             .into_iter()
             .filter_map(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok())
             .map(|comm| comm.trim().to_owned())

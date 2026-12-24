@@ -257,6 +257,20 @@ pub(crate) async fn essential(tasks: &mut TaskManager) -> String {
     format!("an essential task ended ({:?})", tasks.future().await)
 }
 
+pub(crate) fn service_watch(service: &mut service::Service) -> Watch<'_> {
+    let chain: Chain = service.parts.client.clone();
+    let store = &service.parts.backend;
+    let tasks = &mut service.task_manager;
+    let died = async move {
+        tokio::select! {
+            biased;
+            failed = failed(store) => failed,
+            died = essential(tasks) => died,
+        }
+    };
+    Watch { standing: standing(&chain), died: died.boxed() }
+}
+
 pub(crate) fn importing(tasks: &mut TaskManager) -> Watch<'_> {
     Watch {
         standing: Box::new(|| "a task manager without a chain".to_owned()),

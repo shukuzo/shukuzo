@@ -2,7 +2,7 @@ mod output;
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -522,7 +522,7 @@ fn accept_errors_do_not_end_service() {
         "RPC service recovery after connection release",
         wait::ANSWER,
         || format!("JSON-RPC at {rpc} did not accept requests after releasing held connections"),
-        || rpc_ready(&rpc),
+        || try_rpc(&rpc, "system_health", serde_json::json!([]), Duration::from_secs(1)).is_ok(),
     );
     #[cfg(target_os = "linux")]
     {
@@ -548,41 +548,45 @@ fn accept_errors_do_not_end_service() {
     assert!(process.stop("-INT", wait::STOP).success());
 }
 
-fn rpc_ready(address: &str) -> bool {
-    let Ok(mut stream) = TcpStream::connect(address) else { return false };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}"#;
-    let request = format!(
-        "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
+#[cfg(target_os = "linux")]
+fn process_tree() -> BTreeMap<u32, Vec<u32>> {
+    let mut tree: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for entry in fs::read_dir("/proc").unwrap() {
+        let Some(pid) =
+            entry.unwrap().file_name().to_str().and_then(|text| text.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some((_, rest)) = stat.rsplit_once(") ") else { continue };
+        let Some(ppid) = rest.split_whitespace().nth(1).and_then(|text| text.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        tree.entry(ppid).or_default().push(pid);
     }
-    let mut response = String::new();
-    stream.read_to_string(&mut response).is_ok()
-        && response.starts_with("HTTP/1.1 200")
-        && response.contains("\"result\"")
+    tree
 }
 
 #[cfg(target_os = "linux")]
-fn direct_children(id: u32) -> Vec<u32> {
-    let mut pids = Vec::new();
-    if let Ok(tasks) = fs::read_dir(Path::new("/proc").join(id.to_string()).join("task")) {
-        for task in tasks.flatten() {
-            if let Ok(children) = fs::read_to_string(task.path().join("children")) {
-                for word in children.split_whitespace() {
-                    if let Ok(child) = word.parse::<u32>()
-                        && !pids.contains(&child)
-                    {
-                        pids.push(child);
-                    }
-                }
+fn direct_children(root: u32) -> Vec<u32> {
+    process_tree().remove(&root).unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn descendants(root: u32) -> Vec<u32> {
+    let tree = process_tree();
+    let mut found = Vec::new();
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(next) = tree.get(&parent) {
+            for &child in next {
+                found.push(child);
+                queue.push_back(child);
             }
         }
     }
-    pids
+    found
 }
 
 #[test]
@@ -1040,31 +1044,27 @@ fn every_address_before<const N: usize>(
     found.map(Option::unwrap)
 }
 
-/// The result of the JSON-RPC call `method` with `params` at `address`.
-fn rpc(
+/// Sends a JSON-RPC request to `address` within `limit`, returning its `"result"` field.
+fn try_rpc(
     address: &str,
     method: &str,
     params: serde_json::Value,
     limit: Duration,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         .to_string();
     let address: core::net::SocketAddr = address.parse().unwrap();
     let deadline = wait::Deadline::new(limit);
-    let mut stream = TcpStream::connect_timeout(&address, deadline.remaining())
-        .map_err(|error| format!("{method} at {address} within {limit:?}: {error}; request {body}"))
-        .unwrap();
+    let mut stream = TcpStream::connect_timeout(&address, deadline.remaining()).map_err(|error| {
+        format!("{method} at {address} within {limit:?}: {error}; request {body}")
+    })?;
     let request = format!(
         "POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     deadline
-        .write(
-            &format!("{method} at {address} request is written"),
-            &mut stream,
-            request.as_bytes(),
-        )
-        .unwrap();
+        .write(&format!("{method} at {address} request is written"), &mut stream, request.as_bytes())
+        .map_err(|error| format!("{method} at {address}: {error}"))?;
     let mut received = Vec::new();
     loop {
         let mut bytes = [0; 4096];
@@ -1085,19 +1085,30 @@ fn rpc(
                     "{method} at {address} within {limit:?}: {error}; received {} bytes for {body}",
                     received.len()
                 )
-            })
-            .unwrap();
+            })?;
         if count == 0 {
             break;
         }
         received.extend_from_slice(&bytes[..count]);
     }
-    let response = String::from_utf8(received).unwrap();
-    let (_, reply) = response.split_once("\r\n\r\n").unwrap();
-    serde_json::from_str::<serde_json::Value>(reply)
-        .map_err(|error| format!("{error}: {response}"))
-        .unwrap()["result"]
-        .clone()
+    let response = String::from_utf8(received).map_err(|error| error.to_string())?;
+    let (head, reply) = response.split_once("\r\n\r\n").ok_or_else(|| response.clone())?;
+    if !head.starts_with("HTTP/1.1 200") {
+        return Err(response);
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(reply).map_err(|error| format!("{error}: {response}"))?;
+    parsed.get("result").cloned().ok_or(response)
+}
+
+/// The result of the JSON-RPC call `method` with `params` at `address`.
+fn rpc(
+    address: &str,
+    method: &str,
+    params: serde_json::Value,
+    limit: Duration,
+) -> serde_json::Value {
+    try_rpc(address, method, params, limit).unwrap()
 }
 /// A busy requested address stops startup before the store opens, naming the listener and
 /// address on IPv4 and IPv6 alike.
@@ -1116,15 +1127,7 @@ fn bind_errors_name_the_listener() {
     let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let p2p_port = wildcard.local_addr().unwrap().port().to_string();
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain = directory.path().join("chain.json");
-    fs::write(
-        &chain,
-        shukuzo_test_support::generated::document(&[(
-            shukuzo_test_support::generated::genesis().hash(),
-            0,
-        )]),
-    )
-    .unwrap();
+    let chain = generated_chain(directory.path());
     let named = |name: &str| format!("bind the {name} listener at 127.0.0.1:{port}");
     let named6 = |name: &str| format!("bind the {name} listener at [::1]:{port6}");
     let (p2p, p2p6) = (format!("/ip4/127.0.0.1/tcp/{port}"), format!("/ip6/::1/tcp/{port6}"));
@@ -1215,7 +1218,7 @@ fn an_immediate_restart_binds_its_p2p_port() {
 }
 
 /// The generated chain input written to `directory`.
-fn generated_chain(directory: &Path) -> PathBuf {
+pub(crate) fn generated_chain(directory: &Path) -> PathBuf {
     let chain = directory.join("chain.json");
     fs::write(
         &chain,
@@ -1695,12 +1698,8 @@ fn listed_telemetry_endpoint_sees_no_connection() {
 #[test]
 fn first_service_start_creates_its_key_and_cache() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain = directory.path().join("chain.json");
-    let document = shukuzo_test_support::generated::document(&[(
-        shukuzo_test_support::generated::genesis().hash(),
-        0,
-    )]);
-    fs::write(&chain, &document).unwrap();
+    let chain = generated_chain(directory.path());
+    let document = fs::read(&chain).unwrap();
     let base = directory.path().join("base");
     let key = directory.path().join("node-key");
     let store_dir = setup::store_directory(&base, &document);
