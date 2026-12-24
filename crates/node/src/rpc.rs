@@ -258,11 +258,6 @@ impl Serving {
 }
 
 impl Listeners {
-    /// How many workers each server starts.
-    pub const fn width(&self) -> NonZero<usize> {
-        self.serving.rpc.width()
-    }
-
     /// Bound JSON-RPC socket addresses, including assigned ephemeral ports.
     pub fn rpc_addresses(&self) -> &[core::net::SocketAddr] {
         self.serving.rpc.addresses()
@@ -338,7 +333,7 @@ impl RemoteRpc {
         Self { module, entries, hasher }
     }
 
-    /// Borrows the complete method table before `server::start_serving` strips entry-backed methods.
+    /// Borrows the complete method table before `server::prepare_serving` strips entry-backed methods.
     pub const fn module(&self) -> &RpcModule<()> {
         &self.module
     }

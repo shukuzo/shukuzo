@@ -536,11 +536,6 @@ impl SharedPageWriter {
         });
     }
 
-    /// Returns the most recently published snapshot.
-    pub fn snapshot(&self) -> Snapshot {
-        self.lock().snapshot
-    }
-
     /// Reopens the `memfd` read-only and duplicates the wakeup `eventfd` for a serving process.
     pub fn open_readonly(&self) -> Result<(OwnedFd, OwnedFd), Errno> {
         let path = format!("/proc/self/fd/{}", self.memfd.as_raw_fd());
@@ -621,11 +616,6 @@ impl SharedPageWriter {
 
     /// Publishes major-sync, listener, and connected-peer status, bumping `sync_seq` on change.
     pub const fn publish_sync(&self, _update: SyncUpdate) {
-        match self.0 {}
-    }
-
-    /// Returns the most recently published snapshot.
-    pub const fn snapshot(&self) -> Snapshot {
         match self.0 {}
     }
 

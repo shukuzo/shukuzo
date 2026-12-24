@@ -352,11 +352,6 @@ impl RemoteCallExecutor {
         })
     }
 
-    /// Borrows the underlying `RemoteBackend`.
-    pub const fn backend(&self) -> &Arc<RemoteBackend> {
-        &self.backend
-    }
-
     pub(crate) fn extensions_for(
         &self,
         at_hash: &H256,

@@ -580,25 +580,10 @@ pub(crate) enum WatcherPoll {
 }
 
 #[cfg(target_os = "linux")]
-impl WakeupThread {
-    /// Signals the wakeup thread to exit and joins it, returning its completion status.
-    pub fn stop(mut self) -> Result<(), BoundaryError> {
-        match self.shutdown_and_take() {
-            Some(handle) => handle.join().expect("remote wakeup thread panicked unexpectedly"),
-            None => Ok(()),
-        }
-    }
-
-    fn shutdown_and_take(&mut self) -> Option<std::thread::JoinHandle<Result<(), BoundaryError>>> {
-        self.shutdown = None;
-        self.handle.take()
-    }
-}
-
-#[cfg(target_os = "linux")]
 impl Drop for WakeupThread {
     fn drop(&mut self) {
-        if let Some(handle) = self.shutdown_and_take() {
+        self.shutdown = None;
+        if let Some(handle) = self.handle.take() {
             let (Ok(_) | Err(_)) = handle.join();
         }
     }
@@ -816,15 +801,6 @@ impl RemoteClient {
         &self.shared_page
     }
 
-    /// Returns `true` iff at least one storage-change subscription is currently registered.
-    ///
-    /// Probes `StorageNotifications::trigger` with an empty iterator: when no listeners exist,
-    /// `trigger` returns before polling the iterator; when listeners exist, it polls once and
-    /// returns without emitting an empty notification.
-    pub fn has_storage_subscribers(&self) -> bool {
-        self.feeds.lock().has_storage_subscribers() || self.has_legacy_storage_subscribers()
-    }
-
     /// Spawns a dedicated OS thread that owns `SharedPageReader::wakeup_fd()` and `RemotePool::wait_for_watcher()`.
     ///
     /// Running the drain loop on its own OS thread rather than on the serving Tokio runtime
@@ -851,7 +827,7 @@ impl RemoteClient {
         let wakeup = WakeupLoop { client: Arc::clone(self), pool, system, on_fatal, tracker };
         #[expect(
             clippy::disallowed_methods,
-            reason = "WakeupThread owns and joins its dedicated OS thread on stop and drop"
+            reason = "WakeupThread owns and joins its dedicated OS thread on drop"
         )]
         let handle = std::thread::Builder::new()
             .name(String::from("remote-wakeup"))

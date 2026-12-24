@@ -2962,8 +2962,8 @@ mod tests {
             shukuzo_store::frame::ReadGate::new(core::num::NonZero::<usize>::MIN),
         );
         let genesis = store.chain().genesis().clone();
-        let writer = std::sync::Arc::clone(boundary.shared_page());
-        assert_eq!(writer.snapshot().best_number, 0);
+        let page = boundary.shared_page().reader().unwrap();
+        assert_eq!(page.snapshot().best_number, 0);
 
         // Commit block 1 before the current-thread runtime polls the spawned `shared-page-chain`
         // task, so the commit precedes `watched_store.changed()` registration.
@@ -2977,7 +2977,7 @@ mod tests {
         store.commit_operation(operation).unwrap();
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while writer.snapshot().best_number != 1 {
+            while page.snapshot().best_number != 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -2995,7 +2995,7 @@ mod tests {
         store.commit_operation(operation).unwrap();
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while writer.snapshot().best_number != 2 {
+            while page.snapshot().best_number != 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })

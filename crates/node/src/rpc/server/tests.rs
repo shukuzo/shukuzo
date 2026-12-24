@@ -88,6 +88,11 @@ impl Server {
     }
 }
 
+/// The root budget of a one-CPU serving process.
+pub(crate) fn input() -> Result<Arc<Budget>, StoreError> {
+    root_budget(Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes())
+}
+
 fn start(
     bound: Bound,
     registry: Option<&Registry>,
@@ -97,7 +102,7 @@ fn start(
     serving: Arc<Semaphore>,
     first_request: Duration,
 ) -> Result<(Server, Arc<Methods>), BoxError> {
-    let (server, _failed) = start_serving(
+    let (server, _failed) = prepare_serving(
         bound,
         registry,
         runtime,
@@ -105,7 +110,8 @@ fn start(
         None,
         serving,
         first_request,
-    )?;
+    )?
+    .start();
     let methods = Arc::clone(server.methods());
     Ok((server, methods))
 }
@@ -1683,7 +1689,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         eth_filters: Arc::new(
             Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap(),
         ),
-        sockets: sockets::Sockets::shared(4, sockets::FIRST_REQUEST),
+        sockets: Arc::new(sockets::Sockets::new(4, sockets::FIRST_REQUEST)),
         subscriptions: Arc::new(Semaphore::new(64)),
         max_global_subscriptions: 64,
         pool_exempt: Arc::default(),
@@ -1791,7 +1797,7 @@ async fn start_serving_adopts_inherited_listeners_without_store() {
         try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN).unwrap();
     let mut module = RpcModule::new(());
     let _ = module.register_method("ping", |_, _, _| "pong").unwrap();
-    let (server, _failed) = start_serving(
+    let (server, _failed) = prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
@@ -1800,7 +1806,8 @@ async fn start_serving_adopts_inherited_listeners_without_store() {
         Arc::new(Semaphore::new(2)),
         sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     assert_eq!(server.listen_addrs(), &[address]);
     let body = Bytes::from(r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":[]}"#);
     let response = http(address, http::Method::POST, "/", &address.to_string(), body).await;
@@ -1896,7 +1903,7 @@ async fn root_budget_scales_with_query_memory_and_admits_stock_response_limit() 
         let bound = try_from_listeners(&stock_limit, vec![listener], NonZero::<usize>::MIN)
             .unwrap()
             .with_budget(budget);
-        let (server, _failed) = start_serving(
+        let (server, _failed) = prepare_serving(
             bound,
             None,
             &tokio::runtime::Handle::current(),
@@ -1905,7 +1912,8 @@ async fn root_budget_scales_with_query_memory_and_admits_stock_response_limit() 
             Arc::new(Semaphore::new(2)),
             sockets::FIRST_REQUEST,
         )
-        .unwrap();
+        .unwrap()
+        .start();
         drop(server);
     }
 }
@@ -1933,7 +1941,7 @@ async fn large_answers_do_not_starve_system_health_and_health_endpoint() {
     let bound = try_from_listeners(&config, vec![listener], NonZero::<usize>::MIN)
         .unwrap()
         .with_budget(Arc::clone(&root));
-    let (server, _failed) = start_serving(
+    let (server, _failed) = prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
@@ -1942,7 +1950,8 @@ async fn large_answers_do_not_starve_system_health_and_health_endpoint() {
         Arc::new(Semaphore::new(4)),
         sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     let address = server.listen_addrs()[0];
 
     // Saturate the entire 240 MiB large pool (4 x 56 MiB answers + 16 MiB) while leaving the
@@ -2031,7 +2040,7 @@ async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
     let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
         .unwrap()
         .with_budget(Arc::clone(&root));
-    let (server, _failed) = start_serving(
+    let (server, _failed) = prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
@@ -2040,7 +2049,8 @@ async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
         Arc::new(Semaphore::new(2)),
         sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     let address = server.listen_addrs()[0];
     let drain = http(
         address,
@@ -2083,7 +2093,7 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
         .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     second_listener.set_nonblocking(true).unwrap();
-    let sockets = sockets::Sockets::shared(2, sockets::FIRST_REQUEST);
+    let sockets = Arc::new(sockets::Sockets::new(2, sockets::FIRST_REQUEST));
     let root = root_budget(256 << 20).unwrap();
     let config = RpcConfiguration { max_connections: 2, ..configuration() };
     let bound =
@@ -2091,7 +2101,7 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
             .unwrap()
             .with_budget(Arc::clone(&root))
             .with_sockets(Arc::clone(&sockets));
-    let (server, _failed) = start_serving(
+    let (server, _failed) = prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
@@ -2100,7 +2110,8 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
         Arc::new(Semaphore::new(2)),
         sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     let [first_address, second_address] = server.listen_addrs() else {
         panic!("expected two listeners");
     };
@@ -2186,7 +2197,7 @@ async fn stalled_notification_admission_closes_websocket_connection() {
     let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
         .unwrap()
         .with_budget(Arc::clone(&root));
-    let (server, _failed) = start_serving(
+    let (server, _failed) = prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
@@ -2195,7 +2206,8 @@ async fn stalled_notification_admission_closes_websocket_connection() {
         Arc::new(Semaphore::new(2)),
         sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     let address = server.listen_addrs()[0];
     let mut socket =
         wait::completed("the RPC socket connects", TcpStream::connect(address)).await.unwrap();

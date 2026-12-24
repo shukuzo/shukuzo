@@ -700,7 +700,7 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
         Arc::new(tasks.spawn_handle()),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
-            budget: crate::rpc::server::input().unwrap(),
+            budget: crate::rpc::server::tests::input().unwrap(),
         },
         crate::rpc::tests::clock,
         [7, 19],
@@ -752,7 +752,7 @@ async fn pending_transaction_subscribers_share_one_filter_execution() {
         Arc::clone(&node.remote.system),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
-            budget: crate::rpc::server::input().unwrap(),
+            budget: crate::rpc::server::tests::input().unwrap(),
         },
         crate::rpc::tests::clock,
     )

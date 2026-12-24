@@ -919,9 +919,7 @@ impl HeaderMetadata<Block> for RemoteBlockchain {
 
     fn insert_header_metadata(&self, _hash: H256, _header_metadata: CachedHeaderMetadata<Block>) {}
 
-    fn remove_header_metadata(&self, hash: H256) {
-        self.source.cache.remove_header(&hash);
-    }
+    fn remove_header_metadata(&self, _hash: H256) {}
 }
 
 impl sp_blockchain::Backend<Block> for RemoteBlockchain {

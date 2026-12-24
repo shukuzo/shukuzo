@@ -58,15 +58,6 @@ impl Sockets {
         Self::seeded(limit, timeout, SeedableRandomState::fixed())
     }
 
-    /// Creates a shared socket pool suitable for sharing across IPv4, IPv6, and Flight SQL listeners.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `limit` exceeds [`Semaphore::MAX_PERMITS`].
-    pub fn shared(limit: usize, timeout: Duration) -> Arc<Self> {
-        Arc::new(Self::new(limit, timeout))
-    }
-
     /// Creates a shared socket pool whose idle-eviction peer map uses `hasher`.
     ///
     /// # Panics

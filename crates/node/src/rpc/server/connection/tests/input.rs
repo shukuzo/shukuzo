@@ -794,7 +794,7 @@ fn share(
         None => {
             let state = Arc::get_mut(&mut connection.shared).unwrap();
             state.budget = Arc::clone(root);
-            state.sockets = Sockets::shared(CONNECTIONS, wait::START);
+            state.sockets = Arc::new(Sockets::new(CONNECTIONS, wait::START));
             *shared = Some(Arc::clone(&connection.shared));
         }
     }
@@ -994,7 +994,7 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
     #[expect(clippy::disallowed_types, reason = "the listener callbacks count entries and answers")]
     let (entered, completed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let release = Arc::new(Semaphore::new(0));
-    let (server, _failed) = crate::rpc::server::start_serving(
+    let (server, _failed) = crate::rpc::server::prepare_serving(
         bound,
         None,
         &tokio::runtime::Handle::current(),
@@ -1006,7 +1006,8 @@ async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
         Arc::new(Semaphore::new(2)),
         crate::sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     let [first, second] = server.listen_addrs() else { panic!("two listeners") };
     let mut http = TcpStream::connect(*first).await.unwrap();
     let mut ws = TcpStream::connect(*second).await.unwrap();

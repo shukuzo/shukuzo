@@ -1,5 +1,6 @@
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -154,7 +155,7 @@ async fn accept_with_applies_linger_recv_and_send_caps() {
 #[tokio::test]
 async fn clean_close_holds_permit_until_eof_and_drop_resets_immediately() {
     let (address, listener) = bind_test_listener();
-    let sockets = Sockets::shared(2, crate::sockets::FIRST_REQUEST);
+    let sockets = Arc::new(Sockets::new(2, crate::sockets::FIRST_REQUEST));
     assert_eq!(sockets.limit(), 2);
 
     // Clean close delivers payload + FIN and holds the Sockets permit until peer closes.
@@ -163,7 +164,7 @@ async fn clean_close_holds_permit_until_eof_and_drop_resets_immediately() {
     let permit = sockets.admit().unwrap();
     assert_eq!(sockets.available(), 1);
     server.write_all(b"hello").await.unwrap();
-    let sockets_check = std::sync::Arc::clone(&sockets);
+    let sockets_check = Arc::clone(&sockets);
     let closing = tokio::spawn(async move {
         let _permit_guard = permit;
         listener::clean_close(&mut server, Duration::from_secs(2)).await;

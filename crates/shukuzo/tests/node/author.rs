@@ -218,12 +218,11 @@ async fn a_warp_authority_starts_before_genesis_state_and_keeps_its_worker_key()
         let keystore = partial.parts.keystore_container.keystore();
         assert_eq!(keystore.sr25519_public_keys(key), keys);
         let listeners = crate::rpc::rpc_listeners(&config, &command.run);
-        let width = listeners.width();
         let (serving_listeners, p2p_flag) = listeners.release();
         drop(serving_listeners);
         let (service::Started { task_manager, shutdown, network: _ }, boundary) = service::start(
             p2p_flag,
-            service::read_gate(width),
+            service::read_gate(core::num::NonZero::<usize>::MIN),
             config,
             partial,
             &service::Moment::now(),

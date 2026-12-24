@@ -1331,7 +1331,7 @@ pub async fn serve_serving(
 ) -> Result<(), tonic::transport::Error> {
     let connections = usize::try_from(shukuzo_workers::budget::MOST_CONNECTIONS)
         .expect("the connection limit fits usize");
-    let sockets = Sockets::shared(connections, first_request);
+    let sockets = Arc::new(Sockets::new(connections, first_request));
     let budget = Arc::new(Budget::try_new(MEMORY).expect("the default memory is positive"));
     serve_shared(listeners, server, first_request, sockets, budget).await
 }
@@ -1629,7 +1629,7 @@ mod tests {
     fn policy(connections: usize, bytes: usize) -> Policy {
         Policy {
             first_request: sockets::FIRST_REQUEST,
-            sockets: Sockets::shared(connections, sockets::FIRST_REQUEST),
+            sockets: Arc::new(Sockets::new(connections, sockets::FIRST_REQUEST)),
             budget: budget(bytes),
             age: crate::flight::CONNECTION_AGE,
             grace: crate::flight::CONNECTION_GRACE,
@@ -2187,7 +2187,7 @@ mod tests {
     ) -> (crate::flight::Socket, tokio::net::TcpStream, Arc<Sockets>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let places = Sockets::shared(1, sockets::FIRST_REQUEST);
+        let places = Arc::new(Sockets::new(1, sockets::FIRST_REQUEST));
         let mut listeners = crate::flight::accepting(vec![listener]);
         let (client, accepted) = tokio::join!(
             async { tokio::net::TcpStream::connect(address).await.unwrap() },

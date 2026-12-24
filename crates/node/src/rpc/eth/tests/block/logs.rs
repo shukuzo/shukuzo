@@ -223,7 +223,7 @@ async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_i
         Arc::new(tasks.spawn_handle()),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
-            budget: crate::rpc::server::input().unwrap(),
+            budget: crate::rpc::server::tests::input().unwrap(),
         },
         crate::rpc::tests::clock,
         [7, 19],
@@ -353,7 +353,7 @@ fn subscriptions_with(
         Arc::clone(&node.remote.system),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
-            budget: crate::rpc::server::input().unwrap(),
+            budget: crate::rpc::server::tests::input().unwrap(),
         },
         clock,
     )
@@ -440,7 +440,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let node = tests::native();
     let number = installed(&node, 11, Some(receipts(11)));
     let pool = Arc::new(Semaphore::new(2));
-    let input = crate::rpc::server::input().unwrap();
+    let input = crate::rpc::server::tests::input().unwrap();
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.remote.pool),
@@ -931,7 +931,7 @@ async fn pool_exempt_reads_wait_for_serving_pool_permits() {
         Arc::new(tasks.spawn_handle()),
         crate::rpc::eth::filters::Owner {
             maximum: 4,
-            budget: crate::rpc::server::input().unwrap(),
+            budget: crate::rpc::server::tests::input().unwrap(),
         },
         crate::rpc::tests::clock,
         [7, 19],
@@ -1167,7 +1167,7 @@ fn eth_harness() -> EthHarness {
         Arc::clone(&system),
         crate::rpc::eth::filters::Owner {
             maximum: 512,
-            budget: crate::rpc::server::input().unwrap(),
+            budget: crate::rpc::server::tests::input().unwrap(),
         },
         crate::rpc::tests::clock,
     )

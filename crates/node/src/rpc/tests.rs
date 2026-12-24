@@ -405,7 +405,7 @@ impl RemoteFixture {
                 form_store.worker_form(code_hash).unwrap().wait(None).unwrap()
             });
         let remote = crate::rpc::serving::Services::try_new(
-            &crate::rpc::server::input().unwrap(),
+            &crate::rpc::server::tests::input().unwrap(),
             &boundary,
             &reader,
             receive_form,
@@ -564,7 +564,7 @@ pub(crate) fn start_test_server(
     entries: crate::rpc::server::Entries,
     serving: Arc<tokio::sync::Semaphore>,
 ) -> (crate::rpc::server::Server, Arc<jsonrpsee::Methods>) {
-    let (server, _failed) = crate::rpc::server::start_serving(
+    let (server, _failed) = crate::rpc::server::prepare_serving(
         bound,
         None,
         runtime,
@@ -573,7 +573,8 @@ pub(crate) fn start_test_server(
         serving,
         crate::sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     let methods = Arc::clone(server.methods());
     (server, methods)
 }
@@ -2585,7 +2586,7 @@ fn a_json_rpc_listener_that_cannot_register_reports_failure() {
     .unwrap();
     // reason: a runtime without its IO driver refuses the listener's registration.
     let serving = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let (server, mut failed) = crate::rpc::server::start_serving(
+    let (server, mut failed) = crate::rpc::server::prepare_serving(
         bound,
         None,
         serving.handle(),
@@ -2594,7 +2595,8 @@ fn a_json_rpc_listener_that_cannot_register_reports_failure() {
         Arc::new(tokio::sync::Semaphore::new(1)),
         crate::sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     let error = serving.block_on(failed.recv()).expect("acceptor failure reported");
     assert_eq!(error.to_string(), "task `json-rpc` panicked");
     drop(server);
@@ -3077,7 +3079,7 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
         spawner,
         serving: Arc::new(tokio::sync::Semaphore::new(2)),
         runtime_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-        budget: crate::rpc::server::input().unwrap(),
+        budget: crate::rpc::server::tests::input().unwrap(),
         chain_spec,
         impl_name: String::from("shukuzo"),
         impl_version: String::from("0.1.0"),
@@ -3214,7 +3216,7 @@ async fn point_result(
     entry: &crate::rpc::point::Point,
     params: &str,
 ) -> (Vec<u8>, Result<(), crate::rpc::RpcError>) {
-    let root = crate::rpc::server::input().unwrap();
+    let root = crate::rpc::server::tests::input().unwrap();
     let connection =
         crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1);
     let request = crate::rpc::answer::Request::admitted(16 << 20, params.len(), connection, &root)

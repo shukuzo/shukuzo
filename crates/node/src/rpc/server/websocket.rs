@@ -1888,7 +1888,7 @@ mod tests {
                 }
             })
             .unwrap();
-        let answers = crate::rpc::server::input().unwrap();
+        let answers = crate::rpc::server::tests::input().unwrap();
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
@@ -1969,7 +1969,7 @@ mod tests {
                 }
             })
             .unwrap();
-        let answers = crate::rpc::server::input().unwrap();
+        let answers = crate::rpc::server::tests::input().unwrap();
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {

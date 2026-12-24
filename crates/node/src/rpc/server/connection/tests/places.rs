@@ -41,7 +41,8 @@ impl Listener {
         let listener = socket.listen(8).unwrap();
         let address = listener.local_addr().unwrap();
         let endpoint = tests::endpoint(address.port());
-        let shared = tests::shared_with(Sockets::shared(limit, crate::sockets::FIRST_REQUEST));
+        let shared =
+            tests::shared_with(Arc::new(Sockets::new(limit, crate::sockets::FIRST_REQUEST)));
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let methods = Arc::new(Methods::from(module));

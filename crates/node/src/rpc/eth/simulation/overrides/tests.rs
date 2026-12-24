@@ -122,7 +122,7 @@ async fn dense_code_account_charges_cover_the_live_overlay() {
 }
 
 fn input_limit() -> usize {
-    crate::rpc::server::input().unwrap().limit()
+    crate::rpc::server::tests::input().unwrap().limit()
 }
 
 async fn measure_override(node: &Native, text: String, rows: usize, body: usize, limit: usize) {
@@ -353,7 +353,7 @@ async fn run_account_override(
     address: sp_core::H160,
     json_body: String,
 ) -> Result<(sp_core::U256, sp_core::U256), RpcError> {
-    let input = crate::rpc::server::input().unwrap();
+    let input = crate::rpc::server::tests::input().unwrap();
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.remote.pool),

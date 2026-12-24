@@ -485,13 +485,6 @@ impl ReadCache {
         &self.pending
     }
 
-    /// Removes `Header(hash)` from the cache (for `HeaderMetadata::remove_header_metadata`).
-    pub(crate) fn remove_header(&self, hash: &H256) {
-        let key = CacheKey::Header(*hash);
-        let (_, shard_index) = self.hash_key(&key);
-        self.entries.remove(shard_index, &key);
-    }
-
     /// Returns the finalized canonical block number of `block` if provable purely from `snap` or cache.
     pub(crate) fn known_finalized_canonical(&self, block: &H256, snap: &Snapshot) -> Option<u32> {
         if block.is_zero() {

@@ -419,7 +419,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
         let configuration = crate::rpc::server::tests::configuration();
         let handle = tokio::runtime::Handle::current();
         let registry = substrate_prometheus_endpoint::Registry::new();
-        let (server, _failed) = crate::rpc::server::start_serving(
+        let (server, _failed) = crate::rpc::server::prepare_serving(
             crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
             Some(&registry),
             &handle,
@@ -428,7 +428,8 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             Arc::clone(&node.pool),
             crate::sockets::FIRST_REQUEST,
         )
-        .unwrap();
+        .unwrap()
+        .start();
         let methods = Arc::clone(server.methods());
         let address = server.listen_addrs()[0];
         let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});

@@ -908,7 +908,7 @@ mod tests {
             }
             #[cfg(target_os = "linux")]
             {
-                let snap = self.writer.snapshot();
+                let snap = self.writer.reader().unwrap().snapshot();
                 let (best_hash, best_number) = best
                     .map_or((snap.best_hash, snap.best_number), |header| {
                         (header.hash().0, header.number)
@@ -1158,7 +1158,6 @@ mod tests {
         );
         assert_eq!(test.counters.state_get_batch.load(Ordering::Relaxed), 0);
         assert_eq!(test.counters.state_get.load(Ordering::Relaxed), 0);
-        assert!(!test.client.has_storage_subscribers());
 
         let mut wildcard = test
             .module
@@ -1240,7 +1239,6 @@ mod tests {
 
         drop((matching_subs, wildcard, quiet_sub, empty_sub));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!test.client.has_storage_subscribers());
         let block2 = make_header(&b1_hash, 2, 8);
         test.publish_store_state(Some(&block2), None);
         test.import_live(block2, HeadRole::NewBest);

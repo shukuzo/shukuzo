@@ -135,7 +135,7 @@ impl Native {
             self.calls(),
             Arc::clone(&self.remote.pool),
             Arc::clone(&self.pool),
-            crate::rpc::server::input().unwrap(),
+            crate::rpc::server::tests::input().unwrap(),
         )
     }
 
@@ -174,7 +174,7 @@ pub(crate) fn native() -> Native {
         calls.clone(),
         Arc::clone(&remote.pool),
         Arc::clone(&pool),
-        crate::rpc::server::input().unwrap(),
+        crate::rpc::server::tests::input().unwrap(),
     );
     let mut module = module(
         &simulation,
@@ -190,7 +190,7 @@ pub(crate) fn native() -> Native {
     .unwrap();
     let _ = module.extensions_mut().insert(crate::rpc::eth::filters::Owner {
         maximum: 4,
-        budget: crate::rpc::server::input().unwrap(),
+        budget: crate::rpc::server::tests::input().unwrap(),
     });
     let _ = module.extensions_mut().insert(response_limit());
     Native {

@@ -1,6 +1,7 @@
 //! Run both sides of the serving boundary in one process for tests and benchmarks.
 
 use core::net::SocketAddr;
+use core::num::NonZero;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -174,7 +175,7 @@ pub fn start(
     serving_registry: Option<&Registry>,
 ) -> Result<(service::Started, ServingRpc), BoxError> {
     let store = Arc::clone(&partial.parts.backend);
-    let width = listeners.width();
+    let width = rpc::serving_width(NonZero::<usize>::MIN);
     let id_provider = config.rpc.id_provider.take();
     let serving_config = serving_config(&config, run, &store)?;
     let chain_spec = serving_config.chain_spec()?;
@@ -199,7 +200,7 @@ pub fn start(
         rpc::server::root_budget(Serving::of(width, serving_config.query_memory).budget_bytes())?;
     let bound = rpc::server::try_from_listeners(&serving_config.rpc, rpc_listeners, width)?
         .with_budget(Arc::clone(&memory));
-    let count = bound.width().get();
+    let count = width.get();
     let Connected { services, client_boundary, wakeup, boundary_pool, boundary_server } =
         connect(&memory, &boundary, store, count, &serving_config)?;
     let serving = Arc::new(tokio::sync::Semaphore::new(count));

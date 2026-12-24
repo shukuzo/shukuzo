@@ -80,13 +80,6 @@ pub fn root_budget(limit: usize) -> Result<Arc<Budget>, StoreError> {
     Ok(Arc::new(budget))
 }
 
-/// Builds the default single-CPU root `Budget` with `SMALL_RESERVE_BYTES` reserved for small
-/// requests.
-pub fn input() -> Result<Arc<Budget>, StoreError> {
-    let limit = Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes();
-    root_budget(limit)
-}
-
 /// Builds a bounded Ethereum filter budget backed by `root` through non-blocking growth so
 /// filter state is capped at `FILTER_BUDGET_BYTES` and accounted in the serving root budget.
 pub(crate) fn filter_budget(root: &Arc<Budget>) -> Result<Arc<Budget>, StoreError> {
@@ -396,12 +389,6 @@ pub struct Bound {
 }
 
 impl Bound {
-    /// Number of dedicated JSON-RPC serving threads started for these bound listeners.
-    #[must_use]
-    pub const fn width(&self) -> NonZero<usize> {
-        self.width
-    }
-
     /// Bound socket addresses for every reserved endpoint, including assigned ephemeral ports.
     #[must_use]
     pub fn addresses(&self) -> &[SocketAddr] {
@@ -769,20 +756,6 @@ pub fn prepare_serving(
         endpoints.push((listener, endpoint));
     }
     Ok(PreparedServer { shared, threads, stopping, failed_tx, failed_rx, server, endpoints })
-}
-
-/// Starts serving `bound` endpoints over the assembled serving-process JSON-RPC surface, reporting
-/// any acceptor failure over the returned channel so a serving process can exit and respawn cleanly.
-pub fn start_serving(
-    bound: Bound,
-    registry: Option<&Registry>,
-    runtime: &tokio::runtime::Handle,
-    rpc: crate::rpc::RemoteRpc,
-    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
-    serving: Arc<Semaphore>,
-    first_request: Duration,
-) -> Result<(Server, mpsc::Receiver<BoxError>), BoxError> {
-    Ok(prepare_serving(bound, registry, runtime, rpc, id_provider, serving, first_request)?.start())
 }
 
 /// The largest answer, in whole MiB, whose SDK completion for requests of up to `request` MiB

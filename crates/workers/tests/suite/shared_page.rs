@@ -100,7 +100,6 @@ fn round_trip_and_flags() {
     assert!(got.is_listening());
     assert!(got.has_state_floor());
     assert_eq!(got.first_kept_state(), Some(8));
-    assert_eq!(writer.snapshot(), got);
 
     // Closing a block gap and raising first_kept_state via publish_store_state updates the page
     // immediately without any import/finality event (`chain_seq` stays unchanged) and wakes readers.

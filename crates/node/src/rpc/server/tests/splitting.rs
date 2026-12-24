@@ -30,7 +30,7 @@ async fn changes_no_answer() {
                 .map_err(|error| crate::rpc::RpcError::Refuse(Box::new(error)))
         })
         .unwrap();
-    let served = server::start_serving(
+    let served = server::prepare_serving(
         server::bind(&config, core::num::NonZero::<usize>::MIN).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
@@ -39,7 +39,8 @@ async fn changes_no_answer() {
         Arc::new(tokio::sync::Semaphore::new(4)),
         crate::sockets::FIRST_REQUEST,
     )
-    .unwrap();
+    .unwrap()
+    .start();
     splitting(&served.0.listen_addrs()[0]);
     let stopped = served.0.handle().clone();
     drop(served);

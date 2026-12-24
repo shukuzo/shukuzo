@@ -66,7 +66,7 @@ async fn lost_worker_fails_the_acceptor() {
     let error = crate::rpc::server::accept(
         listener.into_std().unwrap(),
         endpoint(address.port()),
-        shared_with(Sockets::shared(1, Duration::from_secs(1))),
+        shared_with(Arc::new(Sockets::new(1, Duration::from_secs(1)))),
         Arc::downgrade(&methods),
         Arc::from([Thread { sender, open: Arc::default() }]),
         stopping,
@@ -77,7 +77,7 @@ async fn lost_worker_fails_the_acceptor() {
 }
 
 pub(crate) fn shared_with(sockets: Arc<Sockets>) -> Arc<Shared> {
-    let root = crate::rpc::server::input().unwrap();
+    let root = crate::rpc::server::tests::input().unwrap();
     let eth_filters = Arc::new(
         Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES)
             .expect("positive filter cap"),
@@ -104,7 +104,7 @@ pub(crate) fn connection(
     timeout: Duration,
 ) -> (Connection, Owner) {
     let endpoint = endpoint(stream.local_addr().unwrap().port());
-    let shared = shared_with(Sockets::shared(1, timeout));
+    let shared = shared_with(Arc::new(Sockets::new(1, timeout)));
     let socket = shared.sockets.admit().unwrap();
     let (stop, stopping) = watch::channel(false);
     let open = Arc::new(AtomicUsize::new(1));
@@ -320,7 +320,7 @@ async fn pipelined_input_preserves_disconnect_cancellation() {
         let _owner = owner;
         core::future::pending::<()>().await;
     };
-    let root = crate::rpc::server::input().unwrap();
+    let root = crate::rpc::server::tests::input().unwrap();
     let mut queued = Buffer::default();
     let mut output = Output::default();
     let mut waiting = Box::pin(connection::in_flight(
@@ -361,7 +361,7 @@ async fn pipelined_input_preserves_stop_cancellation() {
         let _owner = owner;
         core::future::pending::<()>().await;
     };
-    let root = crate::rpc::server::input().unwrap();
+    let root = crate::rpc::server::tests::input().unwrap();
     let mut queued = Buffer::default();
     let mut output = Output::default();
     let mut waiting = Box::pin(connection::in_flight(
@@ -398,7 +398,7 @@ async fn pipelined_input_keeps_the_completed_call_and_bytes() {
     let (_stop, mut stopped) = watch::channel(false);
     let (answer, ready) = tokio::sync::oneshot::channel();
     let call = async move { ready.await.unwrap() };
-    let root = crate::rpc::server::input().unwrap();
+    let root = crate::rpc::server::tests::input().unwrap();
     let mut queued = Buffer::default();
     let mut output = Output::default();
     let mut waiting = Box::pin(connection::in_flight(
@@ -440,7 +440,7 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
             core::future::pending::<()>().await;
         };
         let input = vec![b'x'; maximum + 1];
-        let root = crate::rpc::server::input().unwrap();
+        let root = crate::rpc::server::tests::input().unwrap();
         let mut queued = Buffer::default();
         let mut output = Output::default();
         let waiting = connection::in_flight(
@@ -473,7 +473,7 @@ fn default_input_completion_fits_the_shared_ceiling() {
         * crate::rpc::server::MEGABYTE as usize
         + framing::HEAD_BYTES;
     assert_eq!(maximum, 16_146_432);
-    let root = crate::rpc::server::input().unwrap();
+    let root = crate::rpc::server::tests::input().unwrap();
     assert!(crate::rpc::server::input::completion(maximum) <= root.limit());
 }
 
