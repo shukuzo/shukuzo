@@ -1074,10 +1074,11 @@ async fn an_entry_before_its_first_file_reads_absent() {
                 &entry,
                 &[(Some(&key), block)],
                 shukuzo_store::availability::Provenance::Reported,
+                usize::MAX,
                 &mut shukuzo_core::memory::Charge::default(),
             )
             .unwrap();
-        let row = rows.remove(0);
+        let row = rows.remove(0).unwrap();
         assert_eq!(row.is_some(), expected == 1, "{block}");
         let hash = store
             .finalized(Some(&sp_runtime::generic::BlockId::Number(block)))

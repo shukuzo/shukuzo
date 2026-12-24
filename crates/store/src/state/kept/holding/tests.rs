@@ -79,12 +79,13 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
             &entry,
             &[(Some(&key(1)), 31)],
             Provenance::Applied,
+            usize::MAX,
             &mut charge,
         );
         let (exact, _) = capture.point_row(&entry, 31, &key(1), Provenance::Applied, &mut charge);
         let available = capture.require(&requested.entries, requested.blocks, None);
         if held {
-            let row = point.unwrap().0.remove(0);
+            let row = point.unwrap().0.remove(0).unwrap();
             let value = row.unwrap().into_stored().unwrap().unwrap().bytes;
             assert_eq!(value, vec![129; 40]);
             assert_eq!(kept, core::slice::from_ref(&(31..=31)));

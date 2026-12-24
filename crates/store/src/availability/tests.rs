@@ -826,12 +826,14 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
                     &entry,
                     &[(Some(key), number)],
                     Provenance::Applied,
+                    usize::MAX,
                     &mut shukuzo_core::memory::Charge::default(),
                 )
                 .unwrap();
-            let value = rows[0]
-                .as_ref()
-                .map(|row| crate::file::storage(row.payload()).unwrap().unwrap().bytes.to_vec());
+            let value =
+                rows[0].as_ref().unwrap().as_ref().map(|row| {
+                    crate::file::storage(row.payload()).unwrap().unwrap().bytes.to_vec()
+                });
             assert_eq!(&value, expected, "block {number}");
         }
         let proof = crate::proof::produce::point(&store, number, None, &keys, None).unwrap();
@@ -1006,6 +1008,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
                     &entry,
                     &[(Some(key), number)],
                     Provenance::Applied,
+                    usize::MAX,
                     &mut shukuzo_core::memory::Charge::default(),
                 );
                 if !expected {
@@ -1021,7 +1024,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
                     sdk.as_ref() == oracle.get(key),
                     "{parameters:?}: block {number}, key {key:?}"
                 );
-                let actual = rows.unwrap().0.remove(0).map(|row| {
+                let actual = rows.unwrap().0.remove(0).unwrap().map(|row| {
                     crate::file::storage(row.payload()).unwrap().unwrap().bytes.to_vec()
                 });
                 assert!(actual == sdk, "{parameters:?}: block {number}, key {key:?}");

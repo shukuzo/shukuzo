@@ -32,10 +32,9 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
 };
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
+use shukuzo_store::file;
 use shukuzo_store::import::{Direction, Occurrence};
-use shukuzo_store::{StoreError, file};
 
 use crate::boundary::{Client, Handle, ReplyBuffer};
 use crate::predicate::{self, Predicate};
@@ -169,19 +168,6 @@ pub(crate) fn as_of_blocks<'reply, Blocks: Iterator<Item = u32>>(
         control.record_blocks(rows.iter().flatten().map(|row| row.block));
     }
     Ok(rows)
-}
-
-pub(crate) fn point_keys(
-    pairs: &[(Option<&[u8]>, u32)],
-) -> impl FnMut(&mut Charge) -> Result<Option<(Option<bytes::Bytes>, u32)>> {
-    let mut pairs = pairs.iter();
-    move |charge| {
-        let Some(&(key, block)) = pairs.next() else { return Ok(None) };
-        if let Some(key) = key {
-            charge.grow(key.len()).map_err(StoreError::from).map_err(error::external("point"))?;
-        }
-        Ok(Some((key.map(bytes::Bytes::copy_from_slice), block)))
-    }
 }
 
 pub(crate) fn row_limit(bound: NonZeroUsize) -> NonZeroU32 {

@@ -77,7 +77,7 @@ pub use crate::generation::Direction;
 pub use crate::import::blocks::{Blocks, HeaderProof, HeaderSteps};
 pub(crate) mod history;
 pub(crate) mod index;
-pub use crate::import::history::point::{Admitted, AdmittedBatch, Rows};
+pub use crate::import::history::point::{Admitted, AdmittedBatch, Answer, Rows, Unread};
 pub use crate::import::history::{History, Requested, indexed_from, keys_after};
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;

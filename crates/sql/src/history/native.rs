@@ -9,6 +9,7 @@ use std::vec;
 use arrow::array::{BinaryArray, BooleanArray, RecordBatch, UInt32Array};
 use arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field};
+use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
@@ -17,7 +18,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::{Row, Storage, Version};
-use shukuzo_store::import::{Direction, cursor};
+use shukuzo_store::import::{Direction, Unread, cursor};
 use shukuzo_store::{StoreError, schema};
 
 use crate::boundary::{self, Client, Failure};
@@ -373,25 +374,30 @@ impl PointRows {
                 self.keys.push(target.key);
             }
         }
-        let page = if self.exact {
-            self.read_keys()?
-        } else {
-            self.read_prefixes().map_err(|error| error.into_error().context("storage"))?
-        };
-        Ok(Some(page))
+        if self.exact { self.read_keys() } else { self.read_prefixes() }
+            .map(Some)
+            .map_err(|error| error.into_error().context("storage"))
     }
 
-    fn read_keys(&mut self) -> Result<(Vec<Row>, Reads)> {
-        let keys = mem::take(&mut self.keys);
-        let pairs: Vec<_> = keys.iter().map(|key| (Some(key.as_slice()), self.block)).collect();
-        let (rows, reads) = self.client.point_pairs(
-            &self.entry,
-            history::point_keys(&pairs),
+    fn read_keys(&mut self) -> Result<(Vec<Row>, Reads), Failure> {
+        let keys = self.keys.iter();
+        let (answers, reads) = self.client.point_pairs(
+            self.entry.clone(),
+            keys.map(|key| (Some(Bytes::copy_from_slice(key)), self.block)).collect(),
+            false,
             self.provenance,
-            "storage",
-            &mut Charge::default(),
         )?;
-        Ok((rows.into_iter().flatten().collect(), reads))
+        let mut rows = Vec::new();
+        let mut unread = Vec::new();
+        // reason: the node answers every key sent.
+        for (key, answer) in mem::take(&mut self.keys).into_iter().zip(answers) {
+            match answer {
+                Ok(row) => rows.extend(row),
+                Err(Unread) => unread.push(key),
+            }
+        }
+        self.keys = unread;
+        Ok((rows, reads))
     }
 
     fn read_prefixes(&mut self) -> Result<(Vec<Row>, Reads), Failure> {

@@ -1777,3 +1777,63 @@ async fn a_join_reads_only_the_keys_of_its_other_side() {
         assert!(reads.contains(", filter on keys computed during execution"), "{sql}: {reads}");
     }
 }
+
+/// Keys named by a list or by a join read the rows a scan reads, also where their values together
+/// are larger than one call may hold.
+#[tokio::test]
+async fn named_keys_page_through_large_values() {
+    let ids = 0..12_u8;
+    let bytes = 4 << 20;
+    let number = scale_info::meta_type::<u8>();
+    let map = |name, key, hashers, value| {
+        tests::entry(name, v14::StorageEntryType::Map { hashers, key, value }, None)
+    };
+    let twox = v14::StorageHasher::Twox64Concat;
+    let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![tests::pallet(
+        ("Measure", 7),
+        "Physical",
+        vec![
+            map("Blob", number, vec![twox.clone()], scale_info::meta_type::<Vec<u8>>()),
+            map(
+                "Pair",
+                scale_info::meta_type::<(u8, u8)>(),
+                vec![twox.clone(), twox],
+                scale_info::meta_type::<Vec<u8>>(),
+            ),
+        ],
+    )]);
+    let part = |id: u8| [&hashing::twox_64(&[id])[..], &[id]].concat();
+    let prefix = |name| frame_decode::storage::encode_storage_key_prefix("Physical", name);
+    let mut state = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+    )]);
+    for id in ids.clone() {
+        let blob = [&prefix("Blob")[..], &part(id)].concat();
+        let _ = state.insert(blob, vec![id; bytes].encode());
+        for second in [1, 2] {
+            let pair = [&prefix("Pair")[..], &part(id), &part(second)].concat();
+            let _ = state.insert(pair, vec![second; bytes / 2].encode());
+        }
+    }
+    let states = [state.clone(), state];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    let mut session = tests::session(&store).await;
+    let list: Vec<_> = ids.clone().map(|id| id.to_string()).collect();
+    let list = list.join(", ");
+    for (table, each, size) in [("Blob", 1, bytes), ("Pair", 2, bytes / 2)] {
+        for sql in [
+            format!("SELECT octet_length(value) FROM Measure.{table} WHERE key_0 IN ({list})"),
+            format!(
+                "SELECT octet_length(m.value) FROM Measure.{table} m JOIN Measure.Blob b \
+                 ON m.key_0 = b.key_0 WHERE b.key_0 < {}",
+                ids.end
+            ),
+        ] {
+            let rows = tests::rows(&mut session, &sql).await;
+            assert_eq!(cells(&rows), vec![[size.to_string()]; each * ids.len()], "{sql}");
+        }
+    }
+}

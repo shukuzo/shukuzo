@@ -270,6 +270,7 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let request = WorkerFrame::Request(Request::Pairs(Pairs {
         entry: entry(),
         pairs: vec![(None, FIRST); 800_000],
+        whole: false,
         provenance: Provenance::Applied,
     }));
     // The trailing byte would be malformed if the decoder ever reached it.
@@ -288,34 +289,12 @@ fn point_batches_preserve_order_across_the_frame_limit() {
     let (socket, server) = socket_pair(store);
     let requests = crate::probe::tests::Watch::requests(&socket);
     let client = Client::connect(socket).unwrap().unwrap();
-    let wide = vec![7; MAX_REQUEST_BYTES / 2];
-    let key = key();
-    let pairs = [(Some(wide.as_slice()), LAST), (Some(&wide), LAST), (Some(&key), LAST)];
-    let fetch = |owner| {
-        client.point_pairs(
-            &entry(),
-            crate::history::point_keys(&pairs),
-            Provenance::Applied,
-            "point",
-            owner,
-        )
-    };
-    let tight = Arc::new(Budget::try_new(MAX_REQUEST_BYTES).unwrap());
-    let mut denied = tight.charge(0).unwrap();
-    let refusal = fetch(&mut denied).unwrap_err();
-    assert_eq!(Status::from(crate::error::wording(&refusal)).code(), Code::ResourceExhausted);
-    assert_eq!(requests.passes(), 0);
-    assert_eq!(tight.remaining(), tight.limit());
-
-    let budget = Arc::new(Budget::try_new(2 * MAX_REQUEST_BYTES).unwrap());
-    let mut owner = budget.charge(0).unwrap();
-    let (rows, reads) = fetch(&mut owner).unwrap();
+    let wide = Bytes::from(vec![7; MAX_REQUEST_BYTES / 2]);
+    let pairs = [wide.clone(), wide, Bytes::from(key())].map(|key| (Some(key), LAST));
+    let (rows, _) = client.rows_at(&entry(), &pairs, Provenance::Applied).unwrap();
     let [None, None, Some(row)] = rows.as_slice() else { panic!("out of order: {rows:?}") };
-    assert_eq!(
-        owner.bytes(),
-        size_of_val(rows.as_slice()) + size_of_val(reads.as_slice()) + row.capacity()
-    );
-    assert_eq!(requests.passes(), 2);
+    assert_eq!(row.key(), key());
+    assert_eq!(requests.passes(), 3);
     drop(client);
     server.join().unwrap().unwrap();
 }

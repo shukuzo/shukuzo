@@ -77,6 +77,7 @@ fn reads(cache_bytes: u64) {
                     &entry,
                     &[(Some(key), block)],
                     shukuzo_store::availability::Provenance::Applied,
+                    usize::MAX,
                     &mut shukuzo_core::memory::Charge::default(),
                 )
                 .unwrap()

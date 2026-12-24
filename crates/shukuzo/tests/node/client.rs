@@ -1907,10 +1907,11 @@ fn authenticated_bodies_precede_the_starting_state() {
                 &entry,
                 &[(Some(well_known_keys::CODE), probe.number)],
                 shukuzo_store::availability::Provenance::Reported,
+                usize::MAX,
                 &mut shukuzo_core::memory::Charge::default(),
             );
             if held {
-                let row = read.unwrap().0.remove(0).unwrap();
+                let row = read.unwrap().0.remove(0).unwrap().unwrap();
                 assert_eq!(
                     shukuzo_store::file::storage(row.payload()).unwrap().unwrap().bytes,
                     history.code

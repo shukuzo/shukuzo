@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use either::Either;
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode, Encode};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 
@@ -2741,6 +2741,33 @@ enum FlatCache {
     Found(Box<crate::state::flat::Found>),
 }
 
+/// A pair whose batch ended before it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub struct Unread;
+
+/// The row of one pair, with `None` for an absent or deleted value.
+pub type Answer = Result<Option<file::Row>, Unread>;
+
+/// The bytes of the rows a batch has read, and how many of them end it.
+struct Filled {
+    bytes: usize,
+    end: usize,
+}
+
+impl Filled {
+    const fn full(&self) -> bool {
+        self.bytes >= self.end
+    }
+
+    fn add(&mut self, row: &file::Row) {
+        self.bytes += file::raw::RowFacts::capacity(row);
+    }
+
+    fn remove(&mut self, row: &file::Row) {
+        self.bytes -= file::raw::RowFacts::capacity(row);
+    }
+}
+
 struct PairBatch<'batch> {
     catalogue: &'batch crate::store::Catalogue,
     entry: &'batch Entry,
@@ -2748,7 +2775,8 @@ struct PairBatch<'batch> {
     chain: H256,
     blocks_per_file: u32,
     provenance: Provenance,
-    resolved: Vec<Option<file::Row>>,
+    resolved: Vec<Answer>,
+    filled: Filled,
     stats: Reads,
     segments: BTreeMap<u32, Vec<SegmentWork<'batch>>>,
     ranges: BTreeMap<u32, Vec<RangeWork<'batch>>>,
@@ -2781,6 +2809,7 @@ struct RangeWork<'key> {
     after_flat: bool,
     history_ranges: Vec<u8>,
     best: Option<(u32, file::Row, shukuzo_core::memory::Charge)>,
+    unread: bool,
 }
 
 impl<'key> RangeWork<'key> {
@@ -2804,7 +2833,15 @@ impl<'key> RangeWork<'key> {
                 None => Vec::new(),
             },
             best: None,
+            unread: false,
         }
+    }
+
+    /// Whether a file of `blocks` may hold a later version than the one found.
+    fn wants(&self, blocks: &RangeInclusive<u32>) -> bool {
+        !self.unread
+            && *blocks.start() <= self.below
+            && self.best.as_ref().is_none_or(|(best, _, _)| blocks.end() > best)
     }
 }
 
@@ -2827,16 +2864,14 @@ fn scan_range_items(
     reader: &mut file::raw::paged::Pages<'_>,
     decoding: &mut file::raw::paged::Decoding,
     region: &crate::pin::CheckedRegion,
-    blocks: RangeInclusive<u32>,
+    blocks: &RangeInclusive<u32>,
     items: &mut [RangeWork<'_>],
     readers: &mut shukuzo_core::memory::Charge,
+    filled: &mut Filled,
 ) -> Result<(), StoreError> {
-    let (from, file_end) = (*blocks.start(), *blocks.end());
     for item in items {
-        if from > item.below
-            || item.best.as_ref().is_some_and(|(best, _, _)| file_end <= *best)
-            || region.excludes(item.key)
-        {
+        item.unread |= item.best.is_none() && filled.full();
+        if !item.wants(blocks) || region.excludes(item.key) {
             continue;
         }
         let Some(chosen) = reader.select(decoding, item.key, item.below)? else { continue };
@@ -2856,7 +2891,10 @@ fn scan_range_items(
         )? {
             let mut held = readers.split(0);
             admit_retained(&row, readers, &mut held)?;
-            item.best = Some((written, row, held));
+            filled.add(&row);
+            if let Some((_, older, _)) = item.best.replace((written, row, held)) {
+                filled.remove(&older);
+            }
         }
     }
     Ok(())
@@ -2869,6 +2907,7 @@ impl<'batch> PairBatch<'batch> {
         entry: &'batch Entry,
         child: Option<&'batch [u8]>,
         provenance: Provenance,
+        max_bytes: usize,
     ) -> Self {
         Self {
             catalogue,
@@ -2878,6 +2917,7 @@ impl<'batch> PairBatch<'batch> {
             blocks_per_file: core.chain.blocks_per_file(),
             provenance,
             resolved: Vec::new(),
+            filled: Filled { bytes: 0, end: max_bytes },
             stats: Reads::new(),
             segments: BTreeMap::new(),
             ranges: BTreeMap::new(),
@@ -2925,9 +2965,12 @@ impl<'batch> PairBatch<'batch> {
         scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         let OrderedPair { key, block, slot, seed } = *pair;
+        if self.leaves([slot]) {
+            return Ok(());
+        }
         match branch_row(published, self.child, key, block, admit)? {
             BranchAnswer::Hit(row) => {
-                self.store(slot, Some(row));
+                self.store(slot, row);
                 return Ok(());
             }
             BranchAnswer::Deleted => return Ok(()),
@@ -2941,7 +2984,7 @@ impl<'batch> PairBatch<'batch> {
                 && let Some(row) =
                     live_flat_row(found, key, facts.view.applied, self.provenance, admit)?
             {
-                self.store(slot, Some(row));
+                self.store(slot, row);
             }
             return Ok(());
         }
@@ -3003,7 +3046,7 @@ impl<'batch> PairBatch<'batch> {
             }
             let seeded = snapshot.filter(|at| *at >= history.block);
             let row = flat_row(key, seeded.unwrap_or(history.block), value.as_ref(), admit)?;
-            self.store(slot, Some(if seeded.is_some() { row.seed() } else { row }));
+            self.store(slot, if seeded.is_some() { row.seed() } else { row });
             return Ok(());
         }
         let range = last.and_then(|last| history.latest(last));
@@ -3026,6 +3069,9 @@ impl<'batch> PairBatch<'batch> {
         let segments = mem::take(&mut self.segments);
         for (segment, items) in segments {
             crate::import::check(admit)?;
+            if self.leaves(items.iter().map(|item| item.slot)) {
+                continue;
+            }
             let key_id = (Kind::Storage(Storage::Changes(self.entry.clone())), segment);
             let Some(((kind, _), kept)) = self.catalogue.row(&key_id) else {
                 return Err(StoreError::MissingSegment { block: segment });
@@ -3056,6 +3102,9 @@ impl<'batch> PairBatch<'batch> {
         admit: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for item in items {
+            if self.leaves([item.slot]) {
+                continue;
+            }
             let chosen = indexed_version(reader, decoding, &item.place, item.block)?;
             let written = chosen.block();
             if item.boundary.is_some_and(|bound| written <= bound) {
@@ -3076,7 +3125,7 @@ impl<'batch> PairBatch<'batch> {
                 && file::storage(row.payload())?.is_some()
             {
                 admit_retained(&row, readers, admit)?;
-                self.store(item.slot, Some(row));
+                self.store(item.slot, row);
             }
         }
         Ok(())
@@ -3093,6 +3142,9 @@ impl<'batch> PairBatch<'batch> {
         // Bound: each pass pops the highest pending file range and only requeues strictly lower ranges.
         while let Some((range, mut items)) = self.ranges.pop_last() {
             crate::import::check(admit)?;
+            if self.leaves(items.iter().map(|item| item.slot)) {
+                continue;
+            }
             self.scan_range(range, &mut items, admit, scratch)?;
             for item in items {
                 self.settle_range(published, &mut fallback_flat, item, range, admit, scratch)?;
@@ -3111,12 +3163,8 @@ impl<'batch> PairBatch<'batch> {
         for file in sources(self.catalogue, self.entry, range).rev() {
             crate::import::check(admit)?;
             let ((kind, from), kept) = file.row();
-            let file_end = *kept.record().range.blocks().end();
-            let wanted = items.iter().any(|item| {
-                *from <= item.below
-                    && item.best.as_ref().is_none_or(|(best, _, _)| file_end > *best)
-            });
-            if !wanted {
+            let blocks = *from..=*kept.record().range.blocks().end();
+            if !items.iter().any(|item| item.wants(&blocks)) {
                 continue;
             }
             let found;
@@ -3127,12 +3175,7 @@ impl<'batch> PairBatch<'batch> {
                     (&*found.0, found.1)
                 }
             };
-            let matching = items.iter().any(|item| {
-                *from <= item.below
-                    && item.best.as_ref().is_none_or(|(best, _, _)| file_end > *best)
-                    && !region.excludes(item.key)
-            });
-            if !matching {
+            if !items.iter().any(|item| item.wants(&blocks) && !region.excludes(item.key)) {
                 if opening.requested_bytes > 0 || opening.unit_decodes > 0 || opening.cache_hits > 0
                 {
                     self.merge_reads(&kept.record().file, &opening, scratch)?;
@@ -3150,9 +3193,10 @@ impl<'batch> PairBatch<'batch> {
                 &mut reader,
                 &mut decoding,
                 region,
-                *from..=file_end,
+                &blocks,
                 items,
                 &mut readers,
+                &mut self.filled,
             );
             let recorded = self.record_reader_reads(&kept.record().file, reader.reads());
             result?;
@@ -3171,12 +3215,20 @@ impl<'batch> PairBatch<'batch> {
         scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         if let Some((written, row, held)) = item.best.take() {
+            self.filled.remove(&row);
             if item.boundary.is_some_and(|bound| written <= bound) {
                 self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
             } else if file::storage(row.payload())?.is_some() {
                 admit.absorb(held);
-                self.store(item.slot, Some(row));
+                self.store(item.slot, row);
             }
+            return Ok(());
+        }
+        if item.unread {
+            *self.answer(item.slot) = Err(Unread);
+            return Ok(());
+        }
+        if self.leaves([item.slot]) {
             return Ok(());
         }
         if !item.after_flat {
@@ -3234,6 +3286,9 @@ impl<'batch> PairBatch<'batch> {
         let snapshots = mem::take(&mut self.snapshots);
         for (snap_block, items) in snapshots {
             crate::import::check(admit)?;
+            if self.leaves(items.iter().map(|item| item.slot)) {
+                continue;
+            }
             let Catalogued { key: (kind, _), held } =
                 crate::import::history::exact_snapshot(self.catalogue, self.entry, snap_block)
                     .expect("the selected snapshot belongs to this publication");
@@ -3276,7 +3331,7 @@ impl<'batch> PairBatch<'batch> {
         admit: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for item in items {
-            if region.excludes(item.key) {
+            if region.excludes(item.key) || self.leaves([item.slot]) {
                 continue;
             }
             let point = KeyAt { key: item.key, block: item.block };
@@ -3293,7 +3348,7 @@ impl<'batch> PairBatch<'batch> {
                 && file::storage(row.payload())?.is_some()
             {
                 admit_retained(&row, readers, admit)?;
-                self.store(item.slot, Some(row));
+                self.store(item.slot, row);
             }
         }
         Ok(())
@@ -3311,8 +3366,24 @@ impl<'batch> PairBatch<'batch> {
         }
     }
 
-    fn store(&mut self, slot: usize, row: Option<file::Row>) {
-        *self.resolved.get_mut(slot).expect("every pair slot is within resolved") = row;
+    fn store(&mut self, slot: usize, row: file::Row) {
+        self.filled.add(&row);
+        *self.answer(slot) = Ok(Some(row));
+    }
+
+    fn answer(&mut self, slot: usize) -> &mut Answer {
+        self.resolved.get_mut(slot).expect("every pair slot is within resolved")
+    }
+
+    /// Leaves the pairs of `slots` unread when the batch is full.
+    fn leaves<Slots: IntoIterator<Item = usize>>(&mut self, slots: Slots) -> bool {
+        let full = self.filled.full();
+        if full {
+            for slot in slots {
+                *self.answer(slot) = Err(Unread);
+            }
+        }
+        full
     }
 
     fn record_reader_reads(
@@ -3351,24 +3422,26 @@ impl<'batch> PairBatch<'batch> {
     }
 }
 
-/// Reads each `(key, block)` pair of `entry` in this publication, looking up each distinct key's
-/// flat row once and opening at most one file reader at a time across the batch.
+/// Reads the `(key, block)` pairs of `entry` in this publication until their rows take
+/// `max_bytes`, looking up each distinct key's flat row once and opening at most one file reader
+/// at a time across the batch. At least one pair is read.
 pub(crate) fn pairs(
     core: &Core,
     published: &Committed,
     entry: &Entry,
     pairs: &[(Option<&[u8]>, u32)],
     provenance: Provenance,
+    max_bytes: usize,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<(Vec<Option<file::Row>>, Reads), StoreError> {
+) -> Result<(Vec<Answer>, Reads), StoreError> {
     if pairs.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
     let child = StorageEntry::try_from_entry(entry)?.child();
     let facts = &published.published;
-    let mut batch = PairBatch::new(core, &facts.catalogue, entry, child, provenance);
+    let mut batch = PairBatch::new(core, &facts.catalogue, entry, child, provenance, max_bytes);
     admit.reserve(&mut batch.resolved, pairs.len())?;
-    batch.resolved.resize_with(pairs.len(), || None);
+    batch.resolved.resize_with(pairs.len(), || Ok(None));
     let mut ordered: Vec<OrderedPair<'_>> = Vec::new();
     let mut scratch = admit.split(0);
     scratch.reserve(&mut ordered, pairs.len())?;
@@ -3406,14 +3479,11 @@ pub(crate) fn one(
     provenance: Provenance,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> (Result<Option<file::Row>, StoreError>, Reads) {
-    match pairs(core, published, entry, &[(Some(key), block)], provenance, admit) {
+    match pairs(core, published, entry, &[(Some(key), block)], provenance, usize::MAX, admit) {
         Ok((mut rows, reads)) => {
-            let row = match rows.pop() {
-                Some(row) => row,
-                None => None,
-            };
-            admit.shrink(rows.capacity() * size_of::<Option<file::Row>>());
-            (Ok(row), reads)
+            let row = rows.pop().expect("one pair has one answer");
+            admit.shrink(rows.capacity() * size_of::<Answer>());
+            (Ok(row.expect("a batch without an end reads every pair")), reads)
         }
         Err(error) => (Err(error), Vec::new()),
     }
@@ -4859,6 +4929,30 @@ pub(crate) mod tests {
             let head = store.authority_set().head().unwrap().clone();
             let view = store.read_view();
             let mut admit = shukuzo_core::memory::Charge::default();
+            // Every pair's row, over as many batches of `max_bytes` as they take.
+            let answered = |entry: &Entry,
+                            pairs: &[(Option<&[u8]>, u32)],
+                            provenance: Provenance,
+                            max_bytes: usize| {
+                let mut rows: Vec<Answer> = Vec::new();
+                rows.resize_with(pairs.len(), || Err(Unread));
+                loop {
+                    let mut left: Vec<_> =
+                        pairs.iter().zip(&mut rows).filter(|(_, row)| row.is_err()).collect();
+                    if left.is_empty() {
+                        return rows.into_iter().map(Result::unwrap).collect::<Vec<_>>();
+                    }
+                    let asked: Vec<_> = left.iter().map(|(pair, _)| **pair).collect();
+                    let mut charge = shukuzo_core::memory::Charge::default();
+                    let (found, _) = view
+                        .point_pairs(&head, entry, &asked, provenance, max_bytes, &mut charge)
+                        .unwrap();
+                    assert!(found.iter().any(Result::is_ok), "a batch reads a pair");
+                    for ((_, row), answer) in left.iter_mut().zip(found) {
+                        **row = answer;
+                    }
+                }
+            };
             for &block in blocks {
                 let (expected_main, expected_child) = &snapshots[&block];
                 for (entry, scan_prefix, keys, model) in [
@@ -4904,9 +4998,7 @@ pub(crate) mod tests {
 
                         let pair_reqs: Vec<_> =
                             keys.iter().map(|key| (Some(key.as_slice()), block)).collect();
-                        let (pair_rows, _) = view
-                            .point_pairs(&head, entry, &pair_reqs, provenance, &mut admit)
-                            .unwrap();
+                        let pair_rows = answered(entry, &pair_reqs, provenance, usize::MAX);
                         let mut pairs_meta = Vec::new();
                         let pairs_live: Vec<(Vec<u8>, Vec<u8>)> = pair_rows
                             .into_iter()
@@ -5038,19 +5130,22 @@ pub(crate) mod tests {
                         expected_mixed.push(model.get(key).cloned());
                     }
                 }
-                let (mixed_rows, _) = view
-                    .point_pairs(&head, entry, &mixed_reqs, Provenance::Reported, &mut admit)
-                    .unwrap();
-                let actual_mixed: Vec<Option<(u32, Vec<u8>)>> = mixed_rows
-                    .into_iter()
-                    .map(|row| {
-                        row.map(|row| {
-                            let stored = file::storage(row.payload()).unwrap().unwrap();
-                            (row.block, stored.bytes.to_vec())
+                for max_bytes in [usize::MAX, 64, 1] {
+                    let mixed = answered(entry, &mixed_reqs, Provenance::Reported, max_bytes);
+                    let actual_mixed: Vec<Option<(u32, Vec<u8>)>> = mixed
+                        .into_iter()
+                        .map(|row| {
+                            row.map(|row| {
+                                let stored = file::storage(row.payload()).unwrap().unwrap();
+                                (row.block, stored.bytes.to_vec())
+                            })
                         })
-                    })
-                    .collect();
-                assert_eq!(actual_mixed, expected_mixed, "mixed blocks pairs {entry:?}");
+                        .collect();
+                    assert_eq!(
+                        actual_mixed, expected_mixed,
+                        "mixed blocks pairs {entry:?} in {max_bytes} bytes"
+                    );
+                }
             }
         };
 

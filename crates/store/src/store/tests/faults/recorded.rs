@@ -1790,6 +1790,7 @@ fn reads(store: &Arc<Store>, headers: &[Header], key: &[u8], cut: u64) {
             &entry,
             &[(Some(key), number)],
             crate::availability::Provenance::Reported,
+            usize::MAX,
             &mut shukuzo_core::memory::Charge::default(),
         );
         let state =
@@ -1798,6 +1799,8 @@ fn reads(store: &Arc<Store>, headers: &[Header], key: &[u8], cut: u64) {
             let expected = Some(value.to_vec());
             let (rows, _) = point.unwrap();
             let actual = rows[0]
+                .as_ref()
+                .unwrap()
                 .as_ref()
                 .map(|row| file::storage(row.payload()).unwrap().unwrap().bytes.to_vec());
             assert_eq!(actual, expected, "cut {cut}: point at {number}");

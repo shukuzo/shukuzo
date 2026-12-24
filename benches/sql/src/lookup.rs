@@ -117,9 +117,18 @@ fn direct(
         let mut reading = admit.split(0);
         let (mut rows, _) = store
             .read_view()
-            .point_pairs(head, &entry, &[(Some(key), block)], Provenance::Applied, &mut reading)
+            .point_pairs(
+                head,
+                &entry,
+                &[(Some(key), block)],
+                Provenance::Applied,
+                usize::MAX,
+                &mut reading,
+            )
             .unwrap();
-        let Some(row) = rows.remove(0).filter(|row| row.version().unwrap().value.is_some()) else {
+        let Some(row) =
+            rows.remove(0).unwrap().filter(|row| row.version().unwrap().value.is_some())
+        else {
             continue;
         };
         let version = [row.version().unwrap()];

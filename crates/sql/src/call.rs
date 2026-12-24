@@ -519,7 +519,7 @@ impl Scope {
             return Ok(None);
         }
         let blocks =
-            self.client.resolve(core::iter::once(Ok(instant(time))), error::remote("timestamp"))?;
+            self.client.resolve(vec![instant(time)]).map_err(error::remote("timestamp"))?;
         let [block] = blocks.as_slice() else { return Err(Failure::Malformed.into_error()) };
         Ok(Some(*block))
     }
@@ -542,10 +542,11 @@ impl Scope {
     }
 
     fn timestamps(&self, times: &ArrayRef) -> Result<UInt32Array> {
-        let instants = (0..times.len())
+        let instants: Result<Vec<_>> = (0..times.len())
             .filter(|&row| times.is_valid(row))
-            .map(|row| ScalarValue::try_from_array(times, row).map(|time| instant(&time)));
-        let resolved = self.client.resolve(instants, error::remote("timestamp"))?;
+            .map(|row| ScalarValue::try_from_array(times, row).map(|time| instant(&time)))
+            .collect();
+        let resolved = self.client.blocks_at(instants?).map_err(error::remote("timestamp"))?;
         if resolved.len() != times.len() - times.null_count() {
             return Err(Failure::Malformed.into_error());
         }

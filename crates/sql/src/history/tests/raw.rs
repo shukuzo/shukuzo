@@ -524,12 +524,10 @@ async fn relations_match_sdk_trie_reads() {
                 let entry = Entry::Main(Entry::of(key).into_owned());
                 let (rows, _) = session
                     .client()
-                    .point_pairs(
+                    .rows_at(
                         &entry,
-                        history::point_keys(&[(Some(key), block)]),
+                        &[(Some(bytes::Bytes::copy_from_slice(key)), block)],
                         shukuzo_store::availability::Provenance::Reported,
-                        "point",
-                        &mut shukuzo_core::memory::Charge::default(),
                     )
                     .unwrap();
                 let actual: Vec<_> = rows

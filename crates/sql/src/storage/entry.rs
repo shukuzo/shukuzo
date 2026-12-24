@@ -159,9 +159,8 @@ impl Reader<'_> {
         declared: &Declaration,
         run: usize,
         values: &mut [Option<Slot>],
-        charge: &mut Charge,
+        work: &mut Charge,
     ) -> Result<()> {
-        let mut work = charge.split(0);
         let Entry::Main(prefix) = &declared.entry else {
             unreachable!("pallet storage is in the main trie")
         };
@@ -170,47 +169,43 @@ impl Reader<'_> {
         work.reserve(&mut parts, keys.len()).map_err(lookup::memory)?;
         // reason: the signature has one input for every declared hasher.
         for (root, (hasher, key)) in declared.storage().hashers().zip(keys).enumerate() {
-            parts.push(KeyPart::bind(declared, root, hasher, key, KeyUse::Argument, &mut work)?);
+            parts.push(KeyPart::bind(declared, root, hasher, key, KeyUse::Argument, work)?);
         }
         let shared = if keys.iter().all(|key| matches!(key, ColumnarValue::Scalar(_))) {
-            Some(encoded_key(prefix.bytes(), &parts, 0, format, &mut work)?.map(Bytes::from))
+            Some(encoded_key(prefix.bytes(), &parts, 0, format, work)?.map(Bytes::from))
         } else {
             None
         };
-        let mut pending = requests.iter();
-        let (rows, reads) = self.history.client().point_pairs(
-            &declared.entry,
-            |batch| {
-                let Some(request) = pending.next() else { return Ok(None) };
-                let key = match &shared {
-                    Some(key) => key.clone(),
-                    None => encoded_key(prefix.bytes(), &parts, request.index, format, batch)?
-                        .map(Bytes::from),
-                };
-                if key.is_some() {
-                    let slot = values.get_mut(request.index).expect("one slot per input row");
-                    *slot = Some(Slot { run, block: request.block, stored: None });
-                }
-                Ok(Some((key, request.block)))
-            },
-            Provenance::Applied,
-            "point",
-            charge,
-        )?;
-        let temporary = size_of_val(rows.as_slice()) + size_of_val(reads.as_slice());
+        let mut pairs = Vec::new();
+        for request in requests {
+            let key = match &shared {
+                Some(key) => key.clone(),
+                None => encoded_key(prefix.bytes(), &parts, request.index, format, work)?
+                    .map(Bytes::from),
+            };
+            if key.is_some() {
+                let slot = values.get_mut(request.index).expect("one slot per input row");
+                *slot = Some(Slot { run, block: request.block, stored: None });
+            }
+            pairs.push((key, request.block));
+        }
+        let (rows, reads) = self
+            .history
+            .client()
+            .rows_at(&declared.entry, &pairs, Provenance::Applied)
+            .map_err(error::remote("point"))?;
         let mut bytes: u64 = 0;
         for read in reads {
             bytes = bytes.saturating_add(read.bytes);
         }
         self.control.add_bytes_fetched(bytes);
         self.control.record_blocks(rows.iter().flatten().map(|row| row.block));
-        // reason: each request has one pair and the store returns one slot per pair in order.
+        // reason: each request has one pair and gets one row in order.
         for (request, stored) in requests.iter().zip(rows) {
             if let Some(slot) = values.get_mut(request.index).expect("one slot per input row") {
                 slot.stored = stored;
             }
         }
-        charge.shrink(temporary);
         Ok(())
     }
 

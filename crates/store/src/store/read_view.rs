@@ -573,17 +573,19 @@ impl ReadView {
         )
     }
 
-    /// Checks every block and returns one row per pair in input order, with `None` for a missing
-    /// key or an absent or deleted value. Distinct keys read flat state once and historical
-    /// range files open at most one reader at a time across the batch.
+    /// Checks every block and answers every pair in input order, with `None` for a missing key or
+    /// an absent or deleted value. The pairs after rows of `max_bytes` stay unread, and at least
+    /// one is read. Distinct keys read flat state once and historical range files open at most
+    /// one reader at a time across the batch.
     pub fn point_pairs(
         &self,
         head: &Finalized,
         entry: &Entry,
         pairs: &[(Option<&[u8]>, u32)],
         provenance: availability::Provenance,
+        max_bytes: usize,
         admit: &mut Charge,
-    ) -> Result<(Vec<Option<crate::file::Row>>, Vec<import::cursor::FileReads>), StoreError> {
+    ) -> Result<(Vec<import::Answer>, Vec<import::cursor::FileReads>), StoreError> {
         let mut scratch = admit.split(0);
         scratch.grow(availability::tree_bytes::<u32>(pairs.len())?)?;
         let mut checked = BTreeSet::new();
@@ -606,6 +608,7 @@ impl ReadView {
             entry,
             pairs,
             provenance,
+            max_bytes,
             admit,
         )
     }

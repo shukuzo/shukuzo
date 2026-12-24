@@ -351,7 +351,11 @@ fn borrowed_rows(mut reply: &[u8]) -> Result<(Vec<Option<RowRef<'_>>>, Reads), S
     let count = Compact::<u32>::decode(&mut reply)?.0;
     let mut rows = Vec::new();
     for _ in 0..count {
-        rows.push(if bool::decode(&mut reply)? { Some(RowRef::read(&mut reply)?) } else { None });
+        // reason: the request asked for the whole answer.
+        let Ok(found) = Result::<bool, import::Unread>::decode(&mut reply)? else {
+            return Err(StoreError::RecordMismatch);
+        };
+        rows.push(if found { Some(RowRef::read(&mut reply)?) } else { None });
     }
     Ok((rows, scale::decode_all(reply)?))
 }
@@ -473,46 +477,52 @@ impl Client {
         send_sized(&mut wire, &frame.encode(), MAX_CALL_FRAME_BYTES)
     }
 
-    pub(crate) fn resolve<
-        Items: Iterator<Item = Result<(i128, String), DataFusionError>>,
-        Report: Fn(Failure) -> DataFusionError + Copy,
-    >(
-        &self,
-        mut instants: Items,
-        failure: Report,
-    ) -> Result<Vec<u32>, DataFusionError> {
-        self.batches(
-            &mut Charge::default(),
-            |_| instants.next().transpose(),
-            |instants| Request::Resolve(Resolve { instants }),
-            failure,
-            append,
-        )
+    /// The block of each of `instants`, over as many requests as they take.
+    pub(crate) fn blocks_at(&self, instants: Vec<(i128, String)>) -> Result<Vec<u32>, Failure> {
+        let mut blocks = Vec::new();
+        let mut left = instants.into_iter();
+        // Bound: each request takes at least one instant.
+        while !left.as_slice().is_empty() {
+            let count = fitting(left.as_slice());
+            blocks.extend(self.resolve(left.by_ref().take(count).collect())?);
+        }
+        Ok(blocks)
     }
 
-    pub(crate) fn point_pairs<
-        Next: FnMut(&mut Charge) -> Result<Option<(Option<Bytes>, u32)>, DataFusionError>,
-    >(
+    /// The row at each of `pairs`, over as many requests as the keys and the rows take.
+    pub(crate) fn rows_at(
         &self,
         entry: &Entry,
-        next: Next,
+        pairs: &[(Option<Bytes>, u32)],
         provenance: Provenance,
-        operation: &'static str,
-        charge: &mut Charge,
-    ) -> Result<(Vec<Option<Row>>, Reads), DataFusionError> {
-        self.batches(
-            charge,
-            next,
-            |pairs| Request::Pairs(Pairs { entry: entry.clone(), pairs, provenance }),
-            crate::error::remote(operation),
-            |(rows, reads): &mut (Vec<Option<Row>>, Reads), (found, files), owner| {
-                append(rows, found, owner)?;
-                append(reads, files, owner)
-            },
-        )
+    ) -> Result<(Vec<Option<Row>>, Reads), Failure> {
+        let mut rows = Vec::new();
+        rows.resize_with(pairs.len(), || None);
+        let mut reads = Reads::new();
+        // reason: `rows` was just given one row for each pair.
+        let mut left: Vec<_> = pairs.iter().zip(&mut rows).collect();
+        // Bound: each request reads at least one pair.
+        while !left.is_empty() {
+            let count = fitting(left.iter().map(|(pair, _)| *pair));
+            let mut rest = left.into_iter();
+            let sent: Vec<_> = rest.by_ref().take(count).collect();
+            let asked = sent.iter().map(|(pair, _)| (*pair).clone()).collect();
+            let (answers, files) = self.point_pairs(entry.clone(), asked, false, provenance)?;
+            reads.extend(files);
+            left = Vec::new();
+            // reason: the node answers every pair sent.
+            for ((pair, row), answer) in sent.into_iter().zip(answers) {
+                match answer {
+                    Ok(found) => *row = found,
+                    Err(import::Unread) => left.push((pair, row)),
+                }
+            }
+            left.extend(rest);
+        }
+        Ok((rows, reads))
     }
 
-    /// Answers one request of [`Self::point_pairs`] with rows that borrow `reply`.
+    /// The row at each of `pairs`, all of one reply that the rows borrow.
     pub(crate) fn borrow_pairs<'reply>(
         &self,
         entry: &Entry,
@@ -520,7 +530,7 @@ impl Client {
         provenance: Provenance,
         reply: &'reply mut ReplyBuffer,
     ) -> Result<(Vec<Option<RowRef<'reply>>>, Reads), Failure> {
-        let request = Pairs { entry: entry.clone(), pairs, provenance };
+        let request = Pairs { entry: entry.clone(), pairs, whole: true, provenance };
         let request = WorkerFrame::Request(Request::Pairs(request)).encode();
         exchange(&mut self.wire.lock(), &request, &mut reply.bytes)?;
         reply.charge.resize(reply.bytes.capacity())?;
@@ -530,87 +540,19 @@ impl Client {
     fn new(open: Open, wire: Wire) -> Self {
         Self { format: crate::ss58::format(open.ss58_format), open, wire: Mutex::new(wire) }
     }
-
-    fn batches<
-        T: Encode,
-        R: Decode + Default,
-        Next: FnMut(&mut Charge) -> Result<Option<T>, DataFusionError>,
-        Make: Fn(Vec<T>) -> Request,
-        Report: Fn(Failure) -> DataFusionError + Copy,
-        Merge: Fn(&mut R, R, &mut Charge) -> Result<(), MemoryError>,
-    >(
-        &self,
-        owner: &mut Charge,
-        mut next: Next,
-        request: Make,
-        failure: Report,
-        merge: Merge,
-    ) -> Result<R, DataFusionError> {
-        let envelope = WorkerFrame::Request(request(Vec::new())).encoded_size()
-            - Compact(0_u32).encoded_size();
-        let mut result = None;
-        let mut work = owner.split(0);
-        let mut pending = next(&mut work)?;
-        // Bound: each request consumes at least the first pending item.
-        while pending.is_some() {
-            let mut batch = Vec::new();
-            let mut bytes = envelope;
-            let mut encoded_len = 0;
-            let mut carry = work.split(0);
-            let mut before = 0;
-            // Bound: take the next item until the frame fills or the input ends.
-            while let Some(item) = pending.take() {
-                let size = item.encoded_size();
-                let count = u32::try_from(batch.len() + 1)
-                    .expect("a frame holds fewer than u32::MAX items");
-                let len = bytes + size + Compact(count).encoded_size();
-                if frame::check_request_len(len, MAX_REQUEST_BYTES).is_err() {
-                    carry = work.split(work.bytes() - before);
-                    pending = Some(item);
-                    break;
-                }
-                if batch.len() == batch.capacity() {
-                    let growth = batch.len().max(1);
-                    work.reserve(&mut batch, growth)
-                        .map_err(|error| failure(Failure::from(error)))?;
-                }
-                encoded_len = len;
-                bytes += size;
-                batch.push(item);
-                before = work.bytes();
-                pending = next(&mut work)?;
-            }
-            if batch.is_empty() {
-                return Err(failure(Failure::Oversized));
-            }
-            let mut encoded = Vec::new();
-            work.reserve(&mut encoded, encoded_len)
-                .map_err(|error| failure(Failure::from(error)))?;
-            WorkerFrame::Request(request(batch)).encode_to(&mut encoded);
-            let mut payload = Vec::new();
-            exchange(&mut self.wire.lock(), &encoded, &mut payload).map_err(failure)?;
-            drop(encoded);
-            work = carry;
-            let reply = charged_reply(&payload, owner).map_err(failure)?;
-            if let Some(all) = &mut result {
-                merge(all, reply, owner).map_err(|error| failure(Failure::from(error)))?;
-            } else {
-                result = Some(reply);
-            }
-        }
-        Ok(match result {
-            Some(all) => all,
-            None => R::default(),
-        })
-    }
 }
 
-fn append<T>(all: &mut Vec<T>, batch: Vec<T>, owner: &mut Charge) -> Result<(), MemoryError> {
-    let bytes = size_of_val(batch.as_slice());
-    owner.reserve(all, batch.len())?;
-    all.extend(batch);
-    owner.shrink(bytes);
-    Ok(())
+/// How many of `items`, from the first, go in one request; one that is too large goes alone.
+fn fitting<'item, T: Encode + 'item, Items: IntoIterator<Item = &'item T>>(items: Items) -> usize {
+    let (mut count, mut bytes) = (0, 0);
+    for item in items {
+        bytes += item.encoded_size();
+        if count > 0 && bytes > MAX_REQUEST_BYTES / 2 {
+            break;
+        }
+        count += 1;
+    }
+    count
 }
 
 struct DefinitionsCursor {
@@ -1123,8 +1065,6 @@ type Answer<T> = Result<<T as Reply>::Value, Failure>;
 
 /// Each row declares a request, its client method and reply.
 macro_rules! requests {
-    (@method Pairs $name:ident ($($arg:ident: $ty:ty),*) -> $reply:ty) => {};
-    (@method Resolve $name:ident ($($arg:ident: $ty:ty),*) -> $reply:ty) => {};
     (@method $variant:ident $name:ident ($($arg:ident: $ty:ty),* $(; $charge:ident)?) -> $reply:ty) => {
         #[doc = concat!("Reads `", stringify!($name), "` from this statement's publication.")]
         pub fn $name(&self, $($arg: $ty),* $(, $charge: &mut Charge)?) -> Result<$reply, Failure> {
@@ -1207,7 +1147,7 @@ requests! {
     Layouts layouts(id: Handle, values: Vec<LayoutRequest>; charge) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
     Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
-    Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, provenance: Provenance) -> (Vec<Option<Row>>, Reads);
+    Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
     Writes key_write_ranges(entry: Entry, key: Vec<u8>, blocks: Blocks) -> Vec<Blocks>;
     AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, rows: NonZeroU32, provenance: Provenance) -> (Vec<Row>, Reads, bool);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
@@ -1422,11 +1362,12 @@ impl Node {
     }
 
     fn point_pairs(&self, request: Pairs, charge: &mut Charge) -> Answer<Pairs> {
-        let Pairs { entry, pairs, provenance } = request;
+        let Pairs { entry, pairs, whole, provenance } = request;
         let mut refs = Vec::new();
         charge.reserve(&mut refs, pairs.len())?;
         refs.extend(pairs.iter().map(|(key, block)| (key.as_deref(), *block)));
-        Ok(self.view().point_pairs(&self.head, &entry, &refs, provenance, charge)?)
+        let bytes = if whole { usize::MAX } else { crate::table::BATCH_BYTES };
+        Ok(self.view().point_pairs(&self.head, &entry, &refs, provenance, bytes, charge)?)
     }
 
     fn key_write_ranges(&self, request: Writes, charge: &mut Charge) -> Answer<Writes> {

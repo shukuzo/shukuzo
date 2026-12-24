@@ -352,11 +352,12 @@ fn unknown_block_names_the_block() {
             &entry("Written"),
             &[(Some(&key("Written", 0)), 4091)],
             Provenance::Applied,
+            usize::MAX,
             &mut shukuzo_core::memory::Charge::default(),
         )
         .unwrap();
     assert_eq!(
-        rows[0].as_ref().map(|row| crate::file::storage(row.payload())
+        rows[0].as_ref().unwrap().as_ref().map(|row| crate::file::storage(row.payload())
             .unwrap()
             .unwrap()
             .bytes
@@ -426,10 +427,11 @@ fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
             &entry,
             &[(Some(&key), 2)],
             Provenance::Applied,
+            usize::MAX,
             &mut shukuzo_core::memory::Charge::default(),
         )
         .unwrap();
-    assert!(ordinary[0].is_none());
+    assert!(ordinary[0].as_ref().unwrap().is_none());
     let captured = store
         .read_view()
         .history(

@@ -570,10 +570,10 @@ fn time_version(
     let Some(instant) = time::value_nanos(&value) else {
         return Err(invalid_time_version(expression));
     };
-    let blocks = statement.client.resolve(
-        core::iter::once(Ok((instant, format!("TIMESTAMP AS OF {expression}")))),
-        crate::boundary::Failure::into_error,
-    )?;
+    let blocks = statement
+        .client
+        .resolve(vec![(instant, format!("TIMESTAMP AS OF {expression}"))])
+        .map_err(crate::boundary::Failure::into_error)?;
     let [block] = blocks.as_slice() else {
         return Err(crate::boundary::Failure::Malformed.into_error());
     };
