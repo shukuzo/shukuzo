@@ -1,12 +1,12 @@
 use core::iter::Peekable;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::vec;
 
 use arrow::array::{BinaryArray, BooleanArray, RecordBatch, UInt32Array};
-use arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
@@ -16,7 +16,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::{Row, Storage, Version};
-use shukuzo_store::import::{Direction, Posting, cursor};
+use shukuzo_store::import::{Direction, cursor};
 use shukuzo_store::{StoreError, schema};
 
 use crate::boundary::{self, Client, Failure};
@@ -207,6 +207,8 @@ pub(crate) struct IndexedRows {
     blocks: RangeInclusive<u32>,
     bodies: Option<Capture>,
     cursor: lookup::GroupedCursor,
+    /// The blocks and positions named and not yet read.
+    posted: VecDeque<(u32, u32)>,
     counters: Counters,
     control: Option<Arc<StatementControl>>,
 }
@@ -240,135 +242,65 @@ impl IndexedRows {
         charge: &mut Charge,
     ) -> Result<Option<RecordBatch>> {
         let direction = self.cursor.direction();
-        let mut batch = IndexedBatch {
-            ordinals: Vec::new(),
-            blocks: Vec::new(),
-            offsets: Vec::new(),
-            values: Vec::new(),
-            charge,
-        };
-        let mut body_reads = 0;
-        // Bound: consumes one block's postings per pass until the row or byte limit is reached.
-        while let Some(lookup::Group { block, rows }) = self.cursor.next_group()? {
-            let bodies = match &self.bodies {
-                Some(bodies) => bodies,
-                None => self.bodies.insert(Capture::history(
-                    &self.client,
-                    &Entry::Extrinsics,
-                    self.blocks.clone(),
-                    "indexed body",
-                )?),
-            };
-            let (mut values, bytes) = self
-                .client
-                .bodies(bodies.id, vec![block])
-                .map_err(|error| error.into_error().context("indexed body"))?;
-            body_reads += bytes;
-            let Some(Some(body)) = values.pop() else {
-                return Err(error::external("indexed body")(StoreError::MissingHistory { block }));
-            };
-            read_indexed_group(&body, block, rows, direction, &mut batch)?;
-            if batch.ordinals.len() >= bound.get()
-                || batch.values.len() >= crate::table::BATCH_BYTES
-            {
-                break;
-            }
+        // Bound: consumes one block's postings per pass until the row limit is reached.
+        while self.posted.len() < bound.get()
+            && let Some(lookup::Group { block, rows }) = self.cursor.next_group()?
+        {
+            let positions = lookup::ordered(rows, direction).map(|posting| (block, posting.index));
+            self.posted.extend(positions);
         }
-        if batch.ordinals.is_empty() {
+        if self.posted.is_empty() {
             return Ok(None);
         }
-        let rows = batch.ordinals.len();
+        let bodies = match &self.bodies {
+            Some(bodies) => bodies,
+            None => self.bodies.insert(Capture::history(
+                &self.client,
+                &Entry::Extrinsics,
+                self.blocks.clone(),
+                "indexed body",
+            )?),
+        };
+        let (lengths, values, read) = self
+            .client
+            .extrinsics(bodies.id, self.posted.iter().copied().collect(), charge)
+            .map_err(|error| error.into_error().context("indexed body"))?;
+        let rows = lengths.len();
+        // The batch adds a block, a position, an offset and a deletion bit to each extrinsic.
+        charge.grow(rows * 3 * size_of::<u32>() + rows.div_ceil(8)).map_err(lookup::memory)?;
+        let sizes = lengths.iter().flatten();
+        let offsets = OffsetBuffer::from_lengths(
+            sizes.map(|size| usize::try_from(*size).expect("a reply fits memory")),
+        );
+        let mut blocks = Vec::with_capacity(rows);
+        let mut ordinals = Vec::with_capacity(rows);
+        for length in lengths {
+            let (block, ordinal) = self.posted.pop_front().expect("a length answers a position");
+            if length.is_none() {
+                return Err(DataFusionError::Execution(format!(
+                    "indexed extrinsic {ordinal} has no source at block {block}"
+                )));
+            }
+            blocks.push(block);
+            ordinals.push(ordinal);
+        }
         self.counters.rows.add(rows);
         if let Some(control) = &self.control {
-            control.record_blocks(batch.blocks.iter().copied());
-            control.add_bytes_fetched(body_reads);
+            control.record_blocks(blocks.iter().copied());
+            control.add_bytes_fetched(read);
         }
-        batch.charge.grow(rows.div_ceil(8)).map_err(lookup::memory)?;
-        let encoded = BinaryArray::new(
-            OffsetBuffer::new(ScalarBuffer::from(batch.offsets)),
-            Buffer::from_vec(batch.values),
-            None,
-        );
+        let encoded = BinaryArray::new(offsets, Buffer::from_vec(values), None);
         let result = RecordBatch::try_new(
             schema::extrinsics(&Field::new("value", DataType::Binary, true)),
             vec![
-                Arc::new(UInt32Array::from(batch.ordinals)),
-                Arc::new(UInt32Array::from(batch.blocks)),
+                Arc::new(UInt32Array::from(ordinals)),
+                Arc::new(UInt32Array::from(blocks)),
                 Arc::new(BooleanArray::new(BooleanBuffer::new_unset(rows), None)),
                 Arc::new(encoded),
             ],
         )?;
         Ok(Some(result))
     }
-}
-
-struct IndexedBatch<'charge> {
-    ordinals: Vec<u32>,
-    blocks: Vec<u32>,
-    offsets: Vec<i32>,
-    values: Vec<u8>,
-    charge: &'charge mut Charge,
-}
-
-fn reserve_slots<T>(charge: &mut Charge, items: &mut Vec<T>, needed: usize) -> Result<()> {
-    let additional =
-        if items.len() + needed > items.capacity() { needed.max(items.capacity()) } else { 0 };
-    charge.reserve(items, additional).map_err(lookup::memory)
-}
-
-fn read_indexed_group(
-    body: &[Vec<u8>],
-    block: u32,
-    group: &[Posting],
-    direction: Direction,
-    batch: &mut IndexedBatch<'_>,
-) -> Result<()> {
-    let mut scratch = batch.charge.split(0);
-    let mut held = size_of_val(body);
-    for value in body {
-        held += value.capacity();
-    }
-    scratch.grow(held).map_err(StoreError::from).map_err(error::external("indexed body"))?;
-    let mut group_bytes: usize = 0;
-    for posting in lookup::ordered(group, direction) {
-        let ordinal = posting.index;
-        let found = usize::try_from(ordinal).ok().and_then(|at| body.get(at));
-        let Some(encoded) = found else {
-            return Err(DataFusionError::Execution(format!(
-                "indexed extrinsic {ordinal} has no source at block {block}"
-            )));
-        };
-        group_bytes += encoded.len();
-    }
-    let wanted = batch.values.len() + group_bytes;
-    let target = if wanted > batch.values.capacity() {
-        wanted.max((batch.values.capacity() * 2).min(crate::table::BATCH_BYTES))
-    } else {
-        wanted
-    };
-    let additional = target - batch.values.len();
-    batch.charge.reserve(&mut batch.values, additional).map_err(lookup::memory)?;
-    let count = group.len();
-    let initial = usize::from(batch.offsets.is_empty());
-    reserve_slots(batch.charge, &mut batch.offsets, count + initial)?;
-    reserve_slots(batch.charge, &mut batch.ordinals, count)?;
-    reserve_slots(batch.charge, &mut batch.blocks, count)?;
-    if initial == 1 {
-        batch.offsets.push(0_i32);
-    }
-    for posting in lookup::ordered(group, direction) {
-        let ordinal = posting.index;
-        let at = usize::try_from(ordinal).expect("every ordinal was validated above");
-        let encoded = body.get(at).expect("every extrinsic was validated above");
-        batch.ordinals.push(ordinal);
-        batch.blocks.push(block);
-        batch.values.extend_from_slice(encoded);
-        let Ok(end) = i32::try_from(batch.values.len()) else {
-            return Err(exhausted("indexed body"));
-        };
-        batch.offsets.push(end);
-    }
-    Ok(())
 }
 
 fn require_writes(rows: &[Row], first: u32) -> Result<()> {
@@ -651,6 +583,7 @@ pub(crate) fn indexed_rows(
         blocks: covered,
         bodies: None,
         cursor: cursor.grouped(),
+        posted: VecDeque::new(),
         counters,
         control,
     })))

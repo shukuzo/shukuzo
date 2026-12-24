@@ -403,12 +403,12 @@ fn a_body_larger_than_a_frame_arrives_whole() {
     let (socket, server) = pair(store.read_view());
     let client = Client::connect(socket).unwrap().unwrap();
     let id = client.history(history()).unwrap();
-    // A later failure discards even the frames already sent for the first block.
-    let error = client.bodies(id, vec![FIRST, LAST + 1]).unwrap_err();
+    let error = client.extrinsics(id, vec![(LAST + 1, 0)], &mut Charge::default()).unwrap_err();
     assert!(matches!(error, Failure::MissingHistory(_) | Failure::Status { code: _, message: _ }));
-    let (bodies, _) = client.bodies(id, vec![FIRST]).unwrap();
-    assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0].as_deref(), Some(&[bytes][..]));
+    let (lengths, values, _) =
+        client.extrinsics(id, vec![(FIRST, 0), (FIRST, 1)], &mut Charge::default()).unwrap();
+    assert_eq!(lengths, [Some(u32::try_from(bytes.len()).unwrap()), None]);
+    assert_eq!(values, bytes);
     drop(client);
     server.join().unwrap().unwrap();
 }

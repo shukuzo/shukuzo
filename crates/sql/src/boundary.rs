@@ -1244,7 +1244,7 @@ requests! {
     Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Batch<Version>, Progress);
     Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
     BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Batch<Vec<u8>>, (u64, u64, u64));
-    BlockBodies bodies(id: Handle, blocks: Vec<u32>) -> (Vec<Option<Vec<Vec<u8>>>>, u64);
+    Extrinsics extrinsics(id: Handle, posted: Vec<(u32, u32)>; charge) -> (Vec<Option<u32>>, Vec<u8>, u64);
     Indexed indexed_from(entry: Entry, occurrence: Occurrence, first: u32) -> Option<u32>;
     IndexSpan index_span(entry: Entry, occurrence: Occurrence, block: u32) -> Blocks;
     Extent kept_extent(entry: Entry, blocks: Blocks, direction: Direction) -> (Blocks, Option<Failure>);
@@ -1610,13 +1610,13 @@ impl Node {
         Ok(Opened { handle, root, hash, version, form })
     }
 
-    fn bodies(&mut self, request: BlockBodies, charge: &mut Charge) -> Answer<BlockBodies> {
-        let BlockBodies { id, blocks } = request;
+    fn extrinsics(&mut self, request: Extrinsics, charge: &mut Charge) -> Answer<Extrinsics> {
+        let Extrinsics { id, posted } = request;
         let inputs = self.history_inputs(id)?;
         let view = self.view();
         let capture = view.history(&self.head, &inputs, Some(&self.budget))?;
         let source = capture.blocks();
-        scan::bodies(&source, blocks, charge)
+        scan::extrinsics(&source, &posted, charge)
     }
 
     fn handle(&mut self) -> Result<Handle, Failure> {

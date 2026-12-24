@@ -12,7 +12,7 @@ use shukuzo_store::import::{self, Direction, Occurrence, Requested};
 use shukuzo_store::{ReadView, file};
 
 use crate::boundary::{
-    Answer, BlockBodies, BlockHeaders, Blocks, Count, Failure, NextOrdinals, NextPostings, Reads,
+    Answer, BlockHeaders, Blocks, Count, Extrinsics, Failure, NextOrdinals, NextPostings, Reads,
     Visit,
 };
 
@@ -402,15 +402,22 @@ pub(crate) fn headers(
     Ok((Batch(encoded), (reads.requested_bytes, reads.unit_decodes, reads.logical_decodes)))
 }
 
-pub(crate) fn bodies(
+/// The lengths and bytes of the extrinsics at `posted`, each a block and a position in it, up to
+/// the block whose extrinsics pass `BATCH_BYTES`; no length for a position past its block's end.
+pub(crate) fn extrinsics(
     source: &import::Blocks,
-    blocks: Vec<u32>,
+    posted: &[(u32, u32)],
     charge: &mut Charge,
-) -> Answer<BlockBodies> {
+) -> Answer<Extrinsics> {
     let mut reads = file::Reads::default();
-    let mut result = Vec::new();
-    charge.reserve(&mut result, blocks.len())?;
-    for block in blocks {
+    let mut lengths = Vec::new();
+    let mut values = Vec::new();
+    charge.reserve(&mut lengths, posted.len())?;
+    for group in posted.chunk_by(|(left, _), (right, _)| left == right) {
+        if values.len() >= crate::table::BATCH_BYTES {
+            break;
+        }
+        let block = group.first().expect("a chunk holds a position").0;
         if !source.blocks().contains(&block) {
             return Err(Failure::MissingHistory(block));
         }
@@ -424,14 +431,21 @@ pub(crate) fn bodies(
             Some(&|| charge.active()),
             Some(&mut reads),
         )?;
-        let body = match held {
-            Some((_, mut map)) => {
-                charge.absorb(scratch);
-                map.remove(&block)
+        let body = held
+            .and_then(|(_, mut bodies)| bodies.remove(&block))
+            .ok_or(Failure::MissingHistory(block))?;
+        for (_, position) in group {
+            let found = usize::try_from(*position).ok().and_then(|at| body.get(at));
+            let encoded = found.map(Vec::as_slice).unwrap_or(&[]);
+            if encoded.len() > values.capacity() - values.len() {
+                let additional = encoded.len().max(values.capacity());
+                charge.reserve(&mut values, additional)?;
             }
-            None => None,
-        };
-        result.push(body);
+            values.extend_from_slice(encoded);
+            lengths.push(
+                found.map(|value| u32::try_from(value.len()).expect("an extrinsic fits a block")),
+            );
+        }
     }
-    Ok((result, reads.requested_bytes))
+    Ok((lengths, values, reads.requested_bytes))
 }
