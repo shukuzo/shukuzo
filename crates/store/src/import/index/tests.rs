@@ -607,7 +607,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let budget = Arc::new(Budget::try_new(32 << 20).unwrap());
     let snapshot = from_state(&store, &state, &index, &schemas, &budget, None).unwrap();
     let actual = snapshot
-        .indexed_rows(crate::file::READ_BYTES)
+        .indexed_rows()
         .unwrap()
         .map(|row| {
             let row = row.unwrap();
@@ -794,7 +794,7 @@ fn earlier_declaration_change_rederives_snapshot() {
         let snapshot =
             index::snapshot_from_state(builder, &state, &index, &declarations, None, None).unwrap();
         let actual = snapshot
-            .indexed_rows(usize::MAX)
+            .indexed_rows()
             .unwrap()
             .map(|row| {
                 let row = row.unwrap();

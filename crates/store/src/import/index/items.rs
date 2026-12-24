@@ -367,7 +367,7 @@ pub(crate) fn snapshot(
     let sources = sources(run);
     let mut current = Vec::new();
     let mut items = Vec::new();
-    for row in runs.indexed_rows(usize::MAX)? {
+    for row in runs.indexed_rows()? {
         let row = row?;
         let mut input = row.key();
         let member = bytes(&mut input)?;

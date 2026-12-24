@@ -48,30 +48,6 @@ pub(crate) struct Sorted {
     rows: Vec<raw::Row>,
 }
 
-impl Sorted {
-    /// The sorted terms: the rows in memory as they are, or merged with the spilled runs.
-    fn terms<'sorted>(
-        &'sorted self,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<Box<dyn Iterator<Item = Result<Term<'sorted>, StoreError>> + 'sorted>, StoreError>
-    {
-        if self.runs.is_empty() {
-            return Ok(Box::new(self.rows.iter().map(|row| Term::try_new(Cow::Borrowed(row), 0))));
-        }
-        let mut charge = crate::import::charge(budget, 0)?;
-        let mut leaves = Vec::new();
-        charge.reserve(&mut leaves, self.runs.len() + usize::from(!self.rows.is_empty()))?;
-        for run in &self.runs {
-            charge.grow(IO_BUFFER)?;
-            leaves.push(Leaf::Run(read_run(&run.path)?));
-        }
-        if !self.rows.is_empty() {
-            leaves.push(Leaf::Rows(self.rows.iter()));
-        }
-        Ok(Box::new(merge(leaves, charge, Leaf::next)?))
-    }
-}
-
 /// The sorted rows of one index file or snapshot, with the scratch their runs spilled to.
 #[expect(dead_code, reason = "keeps the run directory and snapshot lease until the readers drop")]
 pub(crate) struct Runs {
@@ -81,20 +57,13 @@ pub(crate) struct Runs {
     lease: Arc<crate::store::Lease>,
 }
 
-/// One merge term: a row, whether it stores a value, and the input it came from.
+/// One merge term: a row and the input it came from.
 struct Term<'row> {
     row: Cow<'row, raw::Row>,
-    present: bool,
     source: usize,
 }
 
-impl<'row> Term<'row> {
-    // plainstyle-allow(cow-position): a term keeps a row borrowed from a file or owned from a page
-    fn try_new(row: Cow<'row, raw::Row>, source: usize) -> Result<Self, StoreError> {
-        let present = crate::file::storage(row.payload())?.is_some();
-        Ok(Self { row, present, source })
-    }
-
+impl Term<'_> {
     fn same_row(&self, other: &Self) -> bool {
         self.row.key() == other.row.key() && self.row.block == other.row.block
     }
@@ -157,7 +126,8 @@ fn write_run<'row, I: Iterator<Item = Result<Term<'row>, StoreError>>>(
         std::fs::File::create_new(&path).map_err(crate::error::access(&path))?,
     );
     for term in rows {
-        let Term { row, present, source: _ } = term?;
+        let Term { row, source: _ } = term?;
+        let present = crate::file::storage(row.payload())?.is_some();
         let key = row.key();
         let Ok(length) = u32::try_from(key.len()) else { return Err(StoreError::KeyTooLong) };
         output.write_all(&length.to_le_bytes()).map_err(StoreError::Write)?;
@@ -180,14 +150,11 @@ fn next_run<'row, R: BufRead>(
     input: &mut R,
     source: usize,
 ) -> Result<Option<Term<'row>>, StoreError> {
-    let mut header = [0; TERM_HEADER_BYTES];
-    let first = input.read(&mut header[..1]).map_err(StoreError::Read)?;
-    match first {
-        0 => return Ok(None),
-        1 => read_whole(input, &mut header[1..])?,
-        // reason: a read cannot return more than the one byte supplied above.
-        _ => unreachable!("one byte was requested"),
+    if input.fill_buf().map_err(StoreError::Read)?.is_empty() {
+        return Ok(None);
     }
+    let mut header = [0; TERM_HEADER_BYTES];
+    read_whole(input, &mut header)?;
     let [length0, length1, length2, length3, block0, block1, block2, block3, present] = header;
     let Ok(length) = usize::try_from(u32::from_le_bytes([length0, length1, length2, length3]))
     else {
@@ -200,9 +167,8 @@ fn next_run<'row, R: BufRead>(
     };
     key.resize(length, 0);
     read_whole(input, &mut key)?;
-    let (present, presence) =
-        if present == 0 { (false, Presence::Absent) } else { (true, Presence::Present) };
-    Ok(Some(Term { row: Cow::Owned(raw::presence(key, block, presence)), present, source }))
+    let presence = if present == 0 { Presence::Absent } else { Presence::Present };
+    Ok(Some(Term { row: Cow::Owned(raw::presence(key, block, presence)), source }))
 }
 
 fn merged_runs<'row>(
@@ -436,7 +402,7 @@ impl RunBuilder {
         let mut rows = core::mem::take(&mut self.rows);
         sort(&mut rows, &mut self.charge)?;
         self.charge.reserve(&mut self.runs, 1)?;
-        let terms = rows.iter().map(|row| Term::try_new(Cow::Borrowed(row), 0));
+        let terms = rows.iter().map(|row| Ok(Term { row: Cow::Borrowed(row), source: 0 }));
         let run = write_run(directory.path(), self.next_run, 0, terms, budget)?;
         let held = rows.iter().map(raw::Row::capacity).sum::<usize>()
             + rows.capacity() * size_of::<raw::Row>();
@@ -464,26 +430,27 @@ impl RunBuilder {
 impl Runs {
     pub(crate) fn indexed_rows<'runs>(
         &'runs self,
-        allowance: usize,
     ) -> Result<Box<dyn Iterator<Item = Result<raw::Row, StoreError>> + 'runs>, StoreError> {
-        Ok(terms_to_rows(self.source.terms(self.charge.budget())?, allowance))
+        if self.source.runs.is_empty() {
+            return Ok(Box::new(self.source.rows.iter().cloned().map(Ok)));
+        }
+        let mut charge = crate::import::charge(self.charge.budget(), 0)?;
+        let mut leaves = Vec::new();
+        charge.reserve(
+            &mut leaves,
+            self.source.runs.len() + usize::from(!self.source.rows.is_empty()),
+        )?;
+        for run in &self.source.runs {
+            charge.grow(IO_BUFFER)?;
+            leaves.push(Leaf::Run(read_run(&run.path)?));
+        }
+        if !self.source.rows.is_empty() {
+            leaves.push(Leaf::Rows(self.source.rows.iter()));
+        }
+        Ok(Box::new(
+            merge(leaves, charge, Leaf::next)?.map(|term| term.map(|term| term.row.into_owned())),
+        ))
     }
-}
-
-fn terms_to_rows<'rows>(
-    rows: Box<dyn Iterator<Item = Result<Term<'rows>, StoreError>> + 'rows>,
-    allowance: usize,
-) -> Box<dyn Iterator<Item = Result<raw::Row, StoreError>> + 'rows> {
-    Box::new(rows.map(move |term| term.and_then(|term| owned_row(term, allowance))))
-}
-
-/// The row of `term` owned, refused past `allowance` bytes.
-fn owned_row(term: Term<'_>, allowance: usize) -> Result<raw::Row, StoreError> {
-    let Term { row, present: _, source: _ } = term;
-    if row.bytes() > allowance {
-        return Err(StoreError::InsufficientMemory);
-    }
-    Ok(row.into_owned())
 }
 
 /// One merge input's reader: one spilled run, or the rows still in memory.
@@ -496,9 +463,7 @@ impl<'sorted> Leaf<'sorted> {
     fn next(&mut self, source: usize) -> Result<Option<Term<'sorted>>, StoreError> {
         match self {
             Leaf::Run(input) => next_run(input, source),
-            Leaf::Rows(rows) => {
-                rows.next().map(|row| Term::try_new(Cow::Borrowed(row), source)).transpose()
-            }
+            Leaf::Rows(rows) => Ok(rows.next().map(|row| Term { row: Cow::Borrowed(row), source })),
         }
     }
 }
@@ -544,26 +509,34 @@ pub(crate) mod tests {
         raw::presence(key.to_vec(), block, Presence::Present)
     }
 
-    #[test]
-    fn changes_ordering_preserves_each_block_and_presence() {
+    fn test_store() -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>) {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+        (directory, store)
+    }
+
+    fn builder(store: &crate::Store, budget: &Arc<Budget>, fan_in: usize) -> RunBuilder {
         let lease = {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
+        RunBuilder::new_in(
+            Scratch { directory: store.pending().unwrap(), fan_in },
             11,
-            Some(&budget),
+            Some(budget),
             Arc::new(lease),
         )
-        .unwrap();
-        ordered.scratch.fan_in = 1;
+        .unwrap()
+    }
+
+    #[test]
+    fn changes_ordering_preserves_each_block_and_presence() {
+        let (_directory, store) = test_store();
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+        let mut ordered = builder(&store, &budget, 1);
         let term = |value: u8| (vec![value], Entry::Extrinsics, vec![0_u8]).encode();
         let row = |value, block, present: bool| {
             raw::storage(
@@ -580,35 +553,16 @@ pub(crate) mod tests {
         ordered.batch(&[expected[2].clone(), expected[0].clone(), expected[1].clone()]).unwrap();
         assert!(ordered.runs.len() <= 1);
         let ordered = ordered.finish().unwrap();
-        let actual = ordered
-            .indexed_rows(crate::import::BATCH_BYTES)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let actual = ordered.indexed_rows().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(actual, expected);
     }
 
     #[test]
     fn run_builder_rewrites_rows_logarithmically() {
         let batches = 64_u8;
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
+        let (_directory, store) = test_store();
         let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-        let lease = {
-            let _files = store.core().files.read();
-            store.core().lease(0)
-        };
-        let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
-            11,
-            Some(&budget),
-            Arc::new(lease),
-        )
-        .unwrap();
-        ordered.scratch.fan_in = 2;
+        let mut ordered = builder(&store, &budget, 2);
         assert_eq!(ordered.charge.bytes(), 0);
         for batch in 0..batches {
             ordered.batch(&[key(&[batch], 11)]).unwrap();
@@ -617,11 +571,7 @@ pub(crate) mod tests {
         let ordered = ordered.finish().unwrap();
         assert!(ordered.source.runs.len() <= 2);
         assert_eq!(ordered.charge.bytes(), ordered.source.runs.capacity() * size_of::<Run>());
-        let actual = ordered
-            .indexed_rows(crate::import::BATCH_BYTES)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let actual = ordered.indexed_rows().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         let expected = (0..batches)
             .map(|batch| {
                 raw::storage(
@@ -638,28 +588,10 @@ pub(crate) mod tests {
 
     #[test]
     fn cross_batch_last_insertion_wins_through_repartitioning() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
+        let (_directory, store) = test_store();
         let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
         for fan_in in [1, 2] {
-            let lease = {
-                let _files = store.core().files.read();
-                store.core().lease(0)
-            };
-            let mut ordered = RunBuilder::new_in(
-                Scratch {
-                    directory: store.pending().unwrap(),
-                    fan_in: crate::store::SCRATCH_FAN_IN,
-                },
-                11,
-                Some(&budget),
-                Arc::new(lease),
-            )
-            .unwrap();
-            ordered.scratch.fan_in = fan_in;
+            let mut ordered = builder(&store, &budget, fan_in);
             for (batch, present) in [true, false, true, false].into_iter().enumerate() {
                 let expected = raw::storage(
                     b"term",
@@ -673,7 +605,8 @@ pub(crate) mod tests {
                     .unwrap()
                     .map(|term| {
                         let term = term.unwrap();
-                        (term.row.key().to_vec(), term.row.block, term.present)
+                        let present = crate::file::storage(term.row.payload()).unwrap().is_some();
+                        (term.row.key().to_vec(), term.row.block, present)
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(
@@ -683,17 +616,7 @@ pub(crate) mod tests {
                 );
             }
         }
-        let lease = {
-            let _files = store.core().files.read();
-            store.core().lease(0)
-        };
-        let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
-            11,
-            Some(&budget),
-            Arc::new(lease),
-        )
-        .unwrap();
+        let mut ordered = builder(&store, &budget, crate::store::SCRATCH_FAN_IN);
         let row = |present: bool| {
             raw::storage(
                 b"term",
@@ -705,23 +628,14 @@ pub(crate) mod tests {
         };
         ordered.push(row(true)).unwrap();
         ordered.push(row(false)).unwrap();
-        let actual = ordered
-            .finish()
-            .unwrap()
-            .indexed_rows(crate::import::BATCH_BYTES)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let finished = ordered.finish().unwrap();
+        let actual = finished.indexed_rows().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(actual, [row(false)]);
     }
 
     #[test]
     fn snapshot_refusal_precedes_allocation() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
+        let (directory, store) = test_store();
         let ceiling = Arc::new(atomic::AtomicUsize::new(usize::MAX));
         let admitted = Arc::clone(&ceiling);
         let budget = Arc::new(
@@ -733,17 +647,7 @@ pub(crate) mod tests {
             })
             .unwrap(),
         );
-        let lease = {
-            let _files = store.core().files.read();
-            store.core().lease(0)
-        };
-        let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
-            11,
-            Some(&budget),
-            Arc::new(lease),
-        )
-        .unwrap();
+        let mut ordered = builder(&store, &budget, crate::store::SCRATCH_FAN_IN);
         ceiling.store(ordered.charge.bytes(), atomic::Ordering::Relaxed);
         assert!(ordered.push(key(&[1], 11)).is_err());
 
@@ -767,17 +671,7 @@ pub(crate) mod tests {
         assert_eq!(refused_bytes, boundary_bytes, "run name/path allocated before admission");
 
         let normal = Arc::new(Budget::try_new(32 << 20).unwrap());
-        let lease = {
-            let _files = store.core().files.read();
-            store.core().lease(0)
-        };
-        let mut ordered = RunBuilder::new_in(
-            Scratch { directory: store.pending().unwrap(), fan_in: crate::store::SCRATCH_FAN_IN },
-            11,
-            Some(&normal),
-            Arc::new(lease),
-        )
-        .unwrap();
+        let mut ordered = builder(&store, &normal, crate::store::SCRATCH_FAN_IN);
         ordered.batch(&[key(&[1], 11)]).unwrap();
         let buffer = Arc::new(
             Budget::with_reservation(32 << 20, |used| {
