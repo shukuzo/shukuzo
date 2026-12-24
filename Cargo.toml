@@ -60,7 +60,13 @@ shukuzo-allocator = { path = "crates/allocator" }
 shukuzo-wasm-form = { path = "crates/wasm-form" }
 shukuzo-wasm-memory = { path = "crates/wasm-memory" }
 shukuzo-executor = { path = "crates/executor" }
-shukuzo-kernel = { path = "crates/kernel", default-features = false, features = [] }
+shukuzo-kernel = { path = "crates/kernel" }
+shukuzo-core = { path = "crates/core" }
+shukuzo-workers = { path = "crates/workers" }
+shukuzo-store = { path = "crates/store" }
+shukuzo-sql = { path = "crates/sql" }
+shukuzo-node = { path = "crates/node" }
+shukuzo-flight = { path = "crates/flight" }
 shukuzo-test-support = { path = "crates/test-support" }
 shukuzo-test-utils = { path = "crates/test-utils" }
 http = { version = "=1.3.1", default-features = false }
@@ -149,7 +155,7 @@ substrate-frame-rpc-system = { git = "https://github.com/RaoFoundation/subtensor
 substrate-prometheus-endpoint = { git = "https://github.com/RaoFoundation/subtensor.git", rev = "c105acbefb108ef76170fcffeedd01a676ae2b40", default-features = false }
 jsonrpsee = { version = "=0.24.11", default-features = false }
 forwarded-header-value = { version = "=0.1.1", default-features = false }
-governor = { version = "=0.6.3", default-features = false, features = ["std", "dashmap", "jitter", "quanta"] }
+governor = { version = "=0.6.3", default-features = false, features = ["std", "jitter", "quanta"] }
 frame-metadata = { version = "=23.0.1", default-features = false }
 parity-scale-codec = { version = "=3.7.5", default-features = false }
 scale-info = { version = "=2.11.6", default-features = false }
@@ -254,6 +260,10 @@ opt-level = 3
 # workspace's tests do not check.
 [profile.dev.package.redb]
 debug-assertions = false
+
+# Backtraces name a dependency's functions; the line tables of a thousand crates were most of the binary.
+[profile.release.package."*"]
+debug = false
 
 [profile.release-test.package."*"]
 debug = false

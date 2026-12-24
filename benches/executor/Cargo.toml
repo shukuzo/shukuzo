@@ -20,7 +20,7 @@ sc-executor.workspace = true
 sc-executor-common.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
-shukuzo-executor = { path = "../../crates/executor" }
+shukuzo-executor.workspace = true
 shukuzo-test-utils.workspace = true
 sp-core = { workspace = true, features = ["std"] }
 sp-crypto-hashing = { workspace = true, features = ["std"] }

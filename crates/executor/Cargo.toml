@@ -19,7 +19,7 @@ hex = { workspace = true, features = ["std"] }
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 rayon.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "process"] }
+rustix = { workspace = true, features = ["event"] }
 sp-maybe-compressed-blob.workspace = true
 rustc-demangle.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
@@ -45,6 +45,7 @@ tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 log.workspace = true
 shukuzo-test-utils.workspace = true
@@ -56,7 +57,7 @@ sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 zstd.workspace = true
 wat.workspace = true
-shukuzo-workers = { path = "../workers" }
+shukuzo-workers.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

@@ -15,7 +15,7 @@ node = ["dep:futures", "dep:sc-network", "dep:sc-service", "dep:tokio"]
 
 [dependencies]
 futures = { workspace = true, features = ["std"], optional = true }
-shukuzo-core = { path = "../core" }
+shukuzo-core.workspace = true
 shukuzo-executor.workspace = true
 shukuzo-test-utils.workspace = true
 finality-grandpa.workspace = true

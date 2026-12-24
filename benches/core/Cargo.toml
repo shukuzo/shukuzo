@@ -14,7 +14,7 @@ bench = false
 [dependencies]
 arrow.workspace = true
 frame-decode.workspace = true
-frame-metadata = { workspace = true, features = ["current", "legacy", "std"] }
+frame-metadata = { workspace = true, features = ["current", "decode"] }
 hash-db.workspace = true
 hex = { workspace = true, features = ["std"] }
 parity-scale-codec = { workspace = true, features = ["derive", "std"] }
@@ -24,7 +24,7 @@ scale-decode.workspace = true
 scale-info = { workspace = true, features = ["decode", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
-shukuzo-core = { path = "../../crates/core", features = ["testing"] }
+shukuzo-core = { workspace = true, features = ["testing"] }
 shukuzo-test-utils.workspace = true
 sp-core.workspace = true
 sp-crypto-hashing.workspace = true

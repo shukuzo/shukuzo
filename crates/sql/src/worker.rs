@@ -47,7 +47,7 @@ pub enum WorkerError {
     /// SQL template or declaration load failure.
     DataFusion(DataFusionError),
     /// Wasmtime worker executor setup failure.
-    Wasm(sc_executor::error::WasmError),
+    Wasm(sc_executor_common::error::WasmError),
 }
 
 impl fmt::Display for WorkerError {
@@ -82,8 +82,8 @@ impl From<DataFusionError> for WorkerError {
     }
 }
 
-impl From<sc_executor::error::WasmError> for WorkerError {
-    fn from(error: sc_executor::error::WasmError) -> Self {
+impl From<sc_executor_common::error::WasmError> for WorkerError {
+    fn from(error: sc_executor_common::error::WasmError) -> Self {
         Self::Wasm(error)
     }
 }
@@ -114,7 +114,7 @@ pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
     Ok(loaded)
 }
 
-fn load_with<F: FnOnce() -> Result<Worker, sc_executor::error::WasmError>>(
+fn load_with<F: FnOnce() -> Result<Worker, sc_executor_common::error::WasmError>>(
     socket: UnixStream,
     build_worker: F,
 ) -> Result<Loaded, WorkerError> {

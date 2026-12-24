@@ -20,8 +20,8 @@ sc-client-db = { workspace = true, features = ["test-helpers"] }
 scale-info = { workspace = true, features = ["derive", "serde"] }
 serde_json = { workspace = true, features = ["raw_value", "std"] }
 shukuzo-allocator.workspace = true
-shukuzo-core = { path = "../../crates/core" }
-shukuzo-store = { path = "../../crates/store", features = ["testing"] }
+shukuzo-core.workspace = true
+shukuzo-store = { workspace = true, features = ["testing"] }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 sp-blockchain.workspace = true

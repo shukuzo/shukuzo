@@ -20,7 +20,7 @@ sp-core = { workspace = true }
 sp-storage = { workspace = true }
 scale-info = { workspace = true, features = ["decode"] }
 sp-crypto-hashing = { workspace = true }
-frame-metadata = { workspace = true, features = ["current", "std", "legacy"] }
+frame-metadata = { workspace = true, features = ["current"] }
 arrow = { workspace = true }
 petgraph = { workspace = true }
 scale-type-resolver = { workspace = true, features = ["scale-info"] }
@@ -35,10 +35,11 @@ shukuzo-kernel.workspace = true
 testing = []
 
 [dev-dependencies]
+frame-metadata = { workspace = true, features = ["legacy", "std"] }
 scale-decode = { workspace = true }
 shukuzo-test-utils.workspace = true
 # Integration tests share the store tests' trie and allocation helpers.
-shukuzo-core = { path = ".", features = ["testing"] }
+shukuzo-core = { workspace = true, features = ["testing"] }
 scale-info = { workspace = true, features = ["derive"] }
 zstd.workspace = true
 serde_json = { workspace = true, features = ["std"] }

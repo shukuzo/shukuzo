@@ -18,9 +18,9 @@ rustix = { workspace = true, features = ["time"] }
 sc-client-api.workspace = true
 sc-executor-common.workspace = true
 shukuzo-allocator.workspace = true
-shukuzo-core = { path = "../../crates/core" }
+shukuzo-core.workspace = true
 shukuzo-executor.workspace = true
-shukuzo-store = { path = "../../crates/store", features = ["testing"] }
+shukuzo-store = { workspace = true, features = ["testing"] }
 sp-blockchain.workspace = true
 sp-runtime.workspace = true
 sp-storage.workspace = true

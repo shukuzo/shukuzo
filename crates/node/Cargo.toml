@@ -33,15 +33,15 @@ tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "
 chrono = { workspace = true, features = ["clock", "std"] }
 fdlimit.workspace = true
 sp-panic-handler.workspace = true
-shukuzo-store = { path = "../store" }
+shukuzo-store.workspace = true
 shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true
 shukuzo-wasm-form.workspace = true
-shukuzo-workers = { path = "../workers" }
+shukuzo-workers.workspace = true
 sc-executor-common.workspace = true
 futures = { workspace = true, features = ["std", "executor"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 sc-executor.workspace = true
 sc-service.workspace = true
 sc-chain-spec.workspace = true
@@ -72,7 +72,7 @@ sp-rpc.workspace = true
 sc-rpc-spec-v2.workspace = true
 array-bytes.workspace = true
 serde = { workspace = true, features = ["derive", "rc", "std"] }
-jsonrpsee = { workspace = true, features = ["client-core", "jsonrpsee-types", "server-core"] }
+jsonrpsee = { workspace = true, features = ["jsonrpsee-types", "server-core"] }
 sp-blockchain.workspace = true
 sp-consensus.workspace = true
 sp-timestamp = { workspace = true, features = ["std"] }
@@ -86,7 +86,7 @@ hex.workspace = true
 rustc-hex = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }
 either.workspace = true
-shukuzo-core = { path = "../core" }
+shukuzo-core.workspace = true
 sp-core = { workspace = true, features = ["std", "serde"] }
 sp-runtime = { workspace = true, features = ["std"] }
 sp-consensus-grandpa = { workspace = true, features = ["std"] }
@@ -108,7 +108,7 @@ sp-version = { workspace = true, features = ["std"] }
 parity-scale-codec = { workspace = true }
 ethereum = { workspace = true, features = ["with-scale", "with-serde"] }
 sp-io = { workspace = true, features = ["std"] }
-frame-metadata = { workspace = true, features = ["current"] }
+frame-metadata = { workspace = true, features = ["current", "decode"] }
 scale-value.workspace = true
 evm-core = { workspace = true, features = ["with-codec"] }
 rlp.workspace = true
@@ -120,7 +120,7 @@ sp-trie.workspace = true
 smallvec.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "net", "process", "std", "time"] }
+rustix = { workspace = true, features = ["net", "process", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2.workspace = true
@@ -131,7 +131,7 @@ wat.workspace = true
 jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "macros", "server"] }
 shukuzo-test-support = { workspace = true, features = ["node"] }
 shukuzo-test-utils.workspace = true
-shukuzo-store = { path = "../store", features = ["testing"] }
+shukuzo-store = { workspace = true, features = ["testing"] }
 sp-crypto-hashing.workspace = true
 redb = { workspace = true }
 scale-info.workspace = true

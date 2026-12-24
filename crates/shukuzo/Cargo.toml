@@ -8,22 +8,22 @@ publish.workspace = true
 
 [dependencies]
 tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
-shukuzo-store = { path = "../store" }
-shukuzo-sql = { path = "../sql" }
+shukuzo-store.workspace = true
+shukuzo-sql.workspace = true
 arrow.workspace = true
 arrow-flight.workspace = true
 tonic.workspace = true
 futures = { workspace = true, features = ["std", "executor"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "macros"] }
 sc-service.workspace = true
 sc-client-api.workspace = true
 sc-network.workspace = true
 rustyline.workspace = true
 shukuzo-allocator.workspace = true
-shukuzo-workers = { path = "../workers" }
-shukuzo-flight = { path = "../flight" }
-shukuzo-node = { path = "../node" }
-shukuzo-core = { path = "../core" }
+shukuzo-workers.workspace = true
+shukuzo-flight.workspace = true
+shukuzo-node.workspace = true
+shukuzo-core.workspace = true
 sp-runtime = { workspace = true, features = ["std"] }
 sp-panic-handler.workspace = true
 substrate-prometheus-endpoint.workspace = true
@@ -32,7 +32,7 @@ substrate-prometheus-endpoint.workspace = true
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
-shukuzo-node = { path = "../node", features = ["testing"] }
+shukuzo-node = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 either.workspace = true
 sp-storage = { workspace = true }
@@ -44,7 +44,7 @@ wat.workspace = true
 jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "server"] }
 shukuzo-test-support = { workspace = true, features = ["node"] }
 shukuzo-test-utils.workspace = true
-shukuzo-store = { path = "../store", features = ["testing"] }
+shukuzo-store = { workspace = true, features = ["testing"] }
 fdlimit.workspace = true
 sc-client-db = { workspace = true, features = ["test-helpers"] }
 sp-crypto-hashing.workspace = true
@@ -54,7 +54,7 @@ prost.workspace = true
 scale-info = { workspace = true, features = ["derive"] }
 sp-runtime-interface.workspace = true
 sc-tracing.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util", "time"] }
 bytes.workspace = true
 parking_lot.workspace = true
 shukuzo-executor = { workspace = true, features = ["testing"] }
@@ -76,7 +76,6 @@ sc-rpc.workspace = true
 sc-rpc-server.workspace = true
 sc-rpc-api.workspace = true
 sc-rpc-spec-v2.workspace = true
-serde = { workspace = true, features = ["derive", "std"] }
 sp-blockchain.workspace = true
 sp-consensus.workspace = true
 sp-timestamp = { workspace = true, features = ["std"] }

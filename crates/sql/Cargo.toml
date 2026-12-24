@@ -15,13 +15,13 @@ either.workspace = true
 parking_lot.workspace = true
 datafusion = { workspace = true, features = ["sql", "nested_expressions", "encoding_expressions", "datetime_expressions", "recursive_protection"] }
 shukuzo-allocator.workspace = true
-shukuzo-core = { path = "../core" }
+shukuzo-core.workspace = true
 shukuzo-executor.workspace = true
 shukuzo-wasm-form.workspace = true
-shukuzo-workers = { path = "../workers" }
+shukuzo-workers.workspace = true
 sp-externalities.workspace = true
 shukuzo-kernel.workspace = true
-shukuzo-store = { path = "../store" }
+shukuzo-store.workspace = true
 arrow.workspace = true
 chrono.workspace = true
 arrow-flight.workspace = true
@@ -31,20 +31,18 @@ prost.workspace = true
 bytes.workspace = true
 arrow-json.workspace = true
 parquet = { workspace = true, features = ["arrow", "zstd"] }
-futures = { workspace = true, features = ["std", "executor"] }
+futures = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync"] }
-rustix = { workspace = true, features = ["fs", "net", "std"] }
+rustix = { workspace = true, features = ["net", "std"] }
 sp-state-machine.workspace = true
 sp-storage.workspace = true
 sp-trie.workspace = true
-sp-core = { workspace = true, features = ["serde"] }
+sp-core.workspace = true
 sp-runtime.workspace = true
 parity-scale-codec = { workspace = true, features = ["bytes", "derive"] }
 scale-info.workspace = true
-frame-metadata = { workspace = true, features = ["current"] }
 frame-decode.workspace = true
-sc-client-api.workspace = true
-sc-executor.workspace = true
+sc-executor-common.workspace = true
 serde_json.workspace = true
 sp-panic-handler.workspace = true
 hex = { workspace = true, features = ["std"] }
@@ -53,13 +51,16 @@ hex = { workspace = true, features = ["std"] }
 sp-consensus-grandpa.workspace = true
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
-shukuzo-store = { path = "../store", features = ["testing"] }
+shukuzo-store = { workspace = true, features = ["testing"] }
+sc-client-api.workspace = true
 sc-consensus-grandpa = { workspace = true }
+futures = { workspace = true, features = ["executor"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 redb.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util", "time"] }
 scale-info = { workspace = true, features = ["derive"] }
-frame-metadata = { workspace = true, features = ["legacy"] }
+frame-metadata = { workspace = true, features = ["current", "legacy", "std"] }
 sp-runtime = { workspace = true, features = ["serde"] }
 sp-crypto-hashing.workspace = true
 

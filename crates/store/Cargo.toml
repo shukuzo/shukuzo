@@ -42,7 +42,7 @@ sp-maybe-compressed-blob = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }
 blake2b_simd = { workspace = true }
-shukuzo-core = { path = "../core" }
+shukuzo-core.workspace = true
 shukuzo-executor.workspace = true
 shukuzo-kernel.workspace = true
 redb = { workspace = true }
@@ -57,7 +57,7 @@ sp-trie = { workspace = true }
 trie-db = { workspace = true }
 hash-db = { workspace = true }
 parity-scale-codec = { workspace = true }
-frame-metadata = { workspace = true, features = ["current"] }
+frame-metadata = { workspace = true, features = ["current", "decode"] }
 frame-decode = { workspace = true }
 scale-info = { workspace = true, features = ["serde"] }
 arrow = { workspace = true }
@@ -71,7 +71,7 @@ testing = ["shukuzo-core/testing"]
 
 [dev-dependencies]
 # Every test target reads the test support, so a plain `cargo test` runs them all.
-shukuzo-store = { path = ".", features = ["testing"] }
+shukuzo-store = { workspace = true, features = ["testing"] }
 crc = { workspace = true }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
@@ -81,11 +81,9 @@ sp-runtime-interface = { workspace = true, features = ["std"] }
 sp-wasm-interface = { workspace = true }
 wat = { workspace = true }
 wasmparser = { workspace = true }
-frame-metadata = { workspace = true, features = ["legacy"] }
+frame-metadata = { workspace = true, features = ["legacy", "std"] }
 scale-info = { workspace = true, features = ["derive"] }
 sp-runtime = { workspace = true, features = ["serde"] }
-serde_json = { workspace = true, features = ["std"] }
-hex = { workspace = true, features = ["std"] }
 smallvec.workspace = true
 rayon = { workspace = true }
 

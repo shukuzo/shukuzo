@@ -17,7 +17,7 @@ arrow.workspace = true
 arrow-flight.workspace = true
 datafusion = { workspace = true, features = ["datetime_expressions", "encoding_expressions", "nested_expressions", "recursive_protection", "sql"] }
 frame-decode.workspace = true
-frame-metadata = { workspace = true, features = ["current", "legacy"] }
+frame-metadata = { workspace = true, features = ["current"] }
 futures = { workspace = true, features = ["executor", "std"] }
 hex = { workspace = true, features = ["std"] }
 parity-scale-codec = { workspace = true, features = ["derive"] }
@@ -26,11 +26,11 @@ prost.workspace = true
 scale-info = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 shukuzo-allocator.workspace = true
-shukuzo-core = { path = "../../crates/core" }
-shukuzo-flight = { path = "../../crates/flight" }
-shukuzo-sql = { path = "../../crates/sql" }
-shukuzo-store = { path = "../../crates/store", features = ["testing"] }
-shukuzo-workers = { path = "../../crates/workers" }
+shukuzo-core.workspace = true
+shukuzo-flight.workspace = true
+shukuzo-sql.workspace = true
+shukuzo-store = { workspace = true, features = ["testing"] }
+shukuzo-workers.workspace = true
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 sp-core = { workspace = true, features = ["serde"] }
