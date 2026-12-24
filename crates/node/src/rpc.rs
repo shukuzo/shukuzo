@@ -555,9 +555,11 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         module = answer::pool_exempt(module, &["grandpa_genRecoveryWarpSyncCheckpoint"]);
     }
 
-    module
-        .merge(eth::submit::module(calls.clone(), Arc::clone(&pool)).map_err(application)?)
-        .map_err(application)?;
+    replace(
+        &mut module,
+        eth::submit::module(calls.clone(), Arc::clone(&pool)).map_err(application)?,
+    )
+    .map_err(application)?;
 
     let internal_filters = eth::filters::Owner {
         maximum: usize::try_from(max_subs_per_conn).expect("subscription limit fits usize"),

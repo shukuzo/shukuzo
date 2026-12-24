@@ -313,8 +313,11 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
         Arc::new(Budget::try_new(1 << 20).unwrap()),
     );
     let mut rpc = tests::reads(&simulation);
-    rpc.merge(crate::rpc::eth::submit::module(node.calls(), Arc::clone(&simulation.pool)).unwrap())
-        .unwrap();
+    crate::rpc::replace(
+        &mut rpc,
+        crate::rpc::eth::submit::module(node.calls(), Arc::clone(&simulation.pool)).unwrap(),
+    )
+    .unwrap();
     let mut fixture = tests::block::raw::typed(11);
     let TransactionV3::EIP1559(mut creation) = fixture.transactions.remove(2) else {
         panic!("the third fixture transaction must be type 2");

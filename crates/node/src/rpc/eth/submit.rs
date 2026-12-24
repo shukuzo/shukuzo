@@ -72,7 +72,8 @@ pub(crate) fn module(
                 .transpose()
         },
     )?;
-    Ok(module.remove_context())
+    let names: Vec<_> = module.method_names().collect();
+    Ok(crate::rpc::answer::pool_exempt(module.remove_context(), &names))
 }
 
 /// The ready and queued Ethereum transactions at one native pool publication.

@@ -10,6 +10,7 @@ use shukuzo_core::block::Header;
 use shukuzo_test_support::{history, runtime};
 use sp_core::traits::CallContext;
 use sp_core::{H160, H256, U256};
+use sp_runtime::transaction_validity::{TransactionValidity, ValidTransaction};
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::StateVersion;
 
@@ -490,5 +491,93 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         assert_eq!(node.memo.executions(), index + 1);
         assert_eq!(node.pool.available_permits(), 1);
     }
+    drop((server, methods));
+}
+
+#[tokio::test]
+async fn submit_methods_answer_uncached_with_one_serving_permit() {
+    let node = tests::native(false);
+    let tx = ethereum::TransactionV3::Legacy(tests::block::transaction(1));
+    let tx_hash = tx.hash();
+    let raw_tx = sp_core::Bytes(ethereum::EnvelopedEncodable::encode(&tx).to_vec());
+    let extrinsic = shukuzo_test_support::generated::development::extrinsic(1);
+    let version = runtime::version(
+        "ethereum",
+        1,
+        1,
+        &[
+            ("Core", 5),
+            ("EthereumRuntimeRPCApi", 6),
+            ("ConvertTransactionRuntimeApi", 2),
+            ("TaggedTransactionQueue", 3),
+        ],
+    );
+    let exports = [
+        ("Core_version", version.encode()),
+        ("ConvertTransactionRuntimeApi_convert_transaction", extrinsic.encode()),
+        (
+            "TaggedTransactionQueue_validate_transaction",
+            TransactionValidity::Ok(ValidTransaction {
+                provides: vec![vec![1]],
+                ..ValidTransaction::default()
+            })
+            .encode(),
+        ),
+        ("EthereumRuntimeRPCApi_extrinsic_filter", vec![tx].encode()),
+    ];
+    let code = runtime::checking(&exports, &[]);
+    let head = import(&node, code.clone());
+    node.maintain_best(head.hash()).await;
+
+    let configuration = crate::rpc::server::tests::configuration();
+    let handle = tokio::runtime::Handle::current();
+    let (server, methods) = crate::rpc::tests::start_test_server(
+        crate::rpc::server::bind(&configuration, core::num::NonZero::<usize>::MIN).unwrap(),
+        &handle,
+        node.module.clone(),
+        Vec::new(),
+        Arc::clone(&node.pool),
+    );
+    let address = server.listen_addrs()[0];
+
+    let send = |method: &str, params: Value| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        async move {
+            let answer = tokio::time::timeout(
+                tests::ANSWER,
+                crate::rpc::server::tests::http(
+                    address,
+                    http::Method::POST,
+                    "/",
+                    &address.to_string(),
+                    bytes::Bytes::from(request),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer.status(), http::StatusCode::OK);
+            serde_json::from_slice::<Value>(answer.body()).unwrap()
+        }
+    };
+
+    let submitted = send("eth_sendRawTransaction", json!([raw_tx])).await;
+    assert_eq!(submitted["result"], json!(tx_hash), "{submitted}");
+    assert_eq!(node.memo.executions(), 1);
+    assert_eq!(node.pool.available_permits(), 1);
+
+    let pending = send("eth_pendingTransactions", json!([])).await;
+    assert_eq!(pending["result"].as_array().unwrap().len(), 1, "{pending}");
+    assert_eq!(pending["result"][0]["hash"], json!(tx_hash), "{pending}");
+    assert_eq!(node.memo.executions(), 2);
+    assert_eq!(node.pool.available_permits(), 1);
+
+    // Advance best so `eth_getTransactionByHash` also takes a cold memo miss.
+    let next = import(&node, code);
+    node.maintain_best(next.hash()).await;
+    let by_hash = send("eth_getTransactionByHash", json!([tx_hash])).await;
+    assert_eq!(by_hash["result"]["hash"], json!(tx_hash), "{by_hash}");
+    assert_eq!(node.memo.executions(), 3);
+    assert_eq!(node.pool.available_permits(), 1);
+
     drop((server, methods));
 }

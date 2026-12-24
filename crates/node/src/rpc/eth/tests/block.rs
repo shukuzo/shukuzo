@@ -21,7 +21,7 @@ mod receipts;
 mod simulation;
 mod transactions;
 
-fn transaction(nonce: u64) -> LegacyTransaction {
+pub(super) fn transaction(nonce: u64) -> LegacyTransaction {
     LegacyTransaction {
         nonce: nonce.into(),
         gas_price: 10.into(),

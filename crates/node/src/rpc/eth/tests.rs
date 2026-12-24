@@ -183,9 +183,11 @@ pub(crate) fn native(listening: bool) -> Native {
         crate::rpc::tests::clock,
     )
     .unwrap();
-    module
-        .merge(crate::rpc::eth::submit::module(calls, Arc::clone(&simulation.pool)).unwrap())
-        .unwrap();
+    crate::rpc::replace(
+        &mut module,
+        crate::rpc::eth::submit::module(calls, Arc::clone(&simulation.pool)).unwrap(),
+    )
+    .unwrap();
     let _ = module.extensions_mut().insert(crate::rpc::eth::filters::Owner {
         maximum: 4,
         budget: crate::rpc::server::input().unwrap(),
