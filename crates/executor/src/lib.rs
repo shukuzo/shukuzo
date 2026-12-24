@@ -1392,7 +1392,7 @@ fn malloc<V: View>(mut caller: Caller<'_, Bound<Guest, V>>, size: u32) -> wasmti
     allocator_call(
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
         || match HostCall(Access::new(&mut caller)).allocate(size) {
-            Ok(pointer) => Ok(u32::from(pointer)),
+            Ok((pointer, _)) => Ok(u32::from(pointer)),
             Err(error) => refused(error, |result| {
                 result.map_err(|cause| format!("{cause}")).expect("Failed to allocate memory")
             }),
@@ -1429,8 +1429,12 @@ macro_rules! hashing {
                     )
                 };
                 let word = WordSize::try_from(digest.len()).expect("a digest length fits a word size");
-                let address = context.allocate(word)?;
-                context.write_bytes(address, &digest)?;
+                let (address, slot) = context.allocate_slice(word)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "allocate_slice returns exactly digest.len() bytes"
+                )]
+                slot.copy_from_slice(&digest);
                 Ok(u32::from(address))
             })
         }
@@ -1555,10 +1559,10 @@ macro_rules! recovery {
                     .read_array(Pointer::new(message))
                     .map_err(|cause| error(cause, "msg"))?;
                 let result = sp_io::crypto::$method(signature, message);
-                let length = result.encoded_size();
-                let word = WordSize::try_from(length).expect("an encoded result fits a word size");
-                let address = context.allocate(word)?;
-                result.encode_to(&mut context.write(address, length)?);
+                let word = WordSize::try_from(result.encoded_size())
+                    .expect("an encoded result fits a word size");
+                let (address, mut output) = context.allocate_slice(word)?;
+                result.encode_to(&mut output);
                 Ok(sp_runtime_interface::pack_ptr_and_len(u32::from(address), word))
             })
         }
@@ -1587,10 +1591,9 @@ fn storage_get<V: View>(
                 )
             },
         );
-        let encoded_length = value.encoded_size();
-        let word = WordSize::try_from(encoded_length).expect("an encoded value fits a word size");
-        let address = context.allocate(word)?;
-        let mut output = context.write(address, encoded_length)?;
+        let word =
+            WordSize::try_from(value.encoded_size()).expect("an encoded value fits a word size");
+        let (address, mut output) = context.allocate_slice(word)?;
         value.encode_to(&mut output);
         Ok(sp_runtime_interface::pack_ptr_and_len(u32::from(address), word))
     })
@@ -1691,30 +1694,27 @@ impl<V: View> HostCall<'_, V> {
         self.read(address, N)?.first_chunk().ok_or(HostError::InvalidReadRange)
     }
 
+    /// Allocates `size` bytes and returns their address with the whole memory.
     #[inline]
-    fn write(&mut self, address: Pointer<u8>, length: usize) -> Result<&mut [u8], HostError> {
-        let (bytes, _) = self.heap()?;
-        let slice = util::checked_range(usize::from(address), length, bytes.len())
-            .and_then(move |range| bytes.get_mut(range))
-            .ok_or(HostError::InvalidWriteRange)?;
-        Ok(slice)
-    }
-
-    /// Writes `data` at `address`.
-    fn write_bytes(&mut self, address: Pointer<u8>, data: &[u8]) -> Result<(), HostError> {
-        let slot = self.write(address, data.len())?;
-        #[expect(clippy::disallowed_methods, reason = "write returns exactly data.len() bytes")]
-        slot.copy_from_slice(data);
-        Ok(())
-    }
-
-    #[inline]
-    fn allocate(&mut self, size: WordSize) -> Result<Pointer<u8>, HostError> {
+    fn allocate(&mut self, size: WordSize) -> Result<(Pointer<u8>, &mut [u8]), HostError> {
         V::grow(&mut self.0, |state| {
             state.heap.as_ref().map(|heap| heap.required_end(size)).unwrap_or(0)
         });
         let (bytes, heap) = self.heap()?;
-        heap.allocate(bytes, size).map_err(HostError::Allocate)
+        let address = heap.allocate(bytes, size).map_err(HostError::Allocate)?;
+        Ok((address, bytes))
+    }
+
+    #[inline]
+    fn allocate_slice(&mut self, size: WordSize) -> Result<(Pointer<u8>, &mut [u8]), HostError> {
+        let (address, bytes) = self.allocate(size)?;
+        let start = usize::from(address);
+        let length = usize::try_from(size).expect("a usize holds every u32 length");
+        let slice = start
+            .checked_add(length)
+            .and_then(|end| bytes.get_mut(start..end))
+            .ok_or(HostError::InvalidWriteRange)?;
+        Ok((address, slice))
     }
 
     #[inline]
@@ -1742,12 +1742,23 @@ impl<V: View> FunctionContext for HostCall<'_, V> {
 
     // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn write_memory(&mut self, address: Pointer<u8>, data: &[u8]) -> Result<(), String> {
-        self.write_bytes(address, data).map_err(|error| format!("{error}"))
+        let (bytes, _) = self.heap().map_err(|error| format!("{error}"))?;
+        let Some(slot) = util::checked_range(usize::from(address), data.len(), bytes.len())
+            .and_then(move |range| bytes.get_mut(range))
+        else {
+            return Err(format!("{}", HostError::InvalidWriteRange));
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "checked_range returns exactly data.len() bytes"
+        )]
+        slot.copy_from_slice(data);
+        Ok(())
     }
 
     // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn allocate_memory(&mut self, size: WordSize) -> Result<Pointer<u8>, String> {
-        self.allocate(size).map_err(|error| format!("{error}"))
+        self.allocate(size).map(|(address, _)| address).map_err(|error| format!("{error}"))
     }
 
     // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
