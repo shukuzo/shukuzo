@@ -959,6 +959,31 @@ pub(crate) fn check_clean_reuse() {
             assert_eq!((pid, parent), (new_pid, new_parent));
             let upgraded_baseline = measure_free_for(&pool, 2, &limits).await;
             assert_eq!(measure_free_for(&pool, 2, &limits).await, upgraded_baseline);
+
+            // Clean workers stay past the pre-fork count until a call needs their memory.
+            let mut pairs = Vec::new();
+            for _ in 0..2 {
+                let calls = [crate::take(&pool, 2).await, crate::take(&pool, 2).await];
+                pairs.push(calls.each_ref().map(|(_, pid, _)| pid.as_raw_nonzero()));
+                for (call, _, _) in calls {
+                    call.request.socket().write_all(b"R").unwrap();
+                    let _ = read_u64(&call).await;
+                    assert_eq!(read_u64(&call).await, 6);
+                    assert!(call.status.await.unwrap().status.success());
+                    drop(call.request);
+                    call.released.await.unwrap_or(());
+                }
+                pairs.last_mut().unwrap().sort_unstable();
+            }
+            assert_eq!(pairs[0], pairs[1]);
+            let (call, grown, _) = crate::take(&pool, 2).await;
+            let kept = pairs[0].into_iter().find(|pid| *pid != grown.as_raw_nonzero()).unwrap();
+            call.request.socket().write_all(b"g").unwrap();
+            let ending = call.status.await.unwrap();
+            assert_eq!(ending.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
+            drop(call.request);
+            wait_reaped(&[grown, Pid::from_raw(kept.get()).unwrap()]).await;
+            assert_eq!(measure_free_for(&pool, 2, &limits).await, upgraded_baseline);
             drop(pool);
         };
         let (outcome, ()) =

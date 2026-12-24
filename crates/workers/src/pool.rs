@@ -1600,11 +1600,11 @@ impl Parent {
     }
 
     async fn handle_idle(&mut self, index: usize, reuse: Reuse) -> io::Result<()> {
-        let warm = count_warm(&self.workers);
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
-        let room = reuse == Reuse::Allowed && warm < self.warm_cap && worker.refusal.is_none();
-        if room
+        // A kept worker's charge returns through `reclaim_warm` when another call needs it.
+        if reuse == Reuse::Allowed
+            && worker.refusal.is_none()
             && let Phase::Serving { send: sender, admitted: _ } = &worker.state
             && !sender.is_closed()
         {
