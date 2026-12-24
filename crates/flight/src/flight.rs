@@ -2074,6 +2074,8 @@ mod tests {
                             Ok((&head, worker_serving.as_fd())),
                         )
                         .unwrap();
+                        // A call refused before its task is seen only once this copy is closed.
+                        drop(worker_serving);
                         let worker = Arc::new(worker_node);
                         let mut replies = Frames::new(Arc::clone(&worker), |sock| sock);
                         let task = frame::read_request::<Task>(
@@ -2081,7 +2083,6 @@ mod tests {
                             shukuzo_sql::boundary::MAX_REQUEST_BYTES,
                             &mut Default::default(),
                         );
-                        drop(worker_serving);
                         let sent = match &task {
                             Ok(Some(Task::Execute { query: _ })) => &answers.1[..],
                             Ok(Some(_)) => core::slice::from_ref(&answers.0),
