@@ -168,11 +168,6 @@ pub(crate) struct Validation {
     result: OnceLock<Result<Validity, ApiError>>,
     completed: watch::Receiver<()>,
     charge: Arc<Mutex<Charge>>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the blocking job sets the retained workspace once on an operational failure"
-    )]
-    retained_workspace: OnceLock<Charge>,
     /// The table of the queue that made it, which the tests count and hold at a named point.
     counts: crate::Counted,
 }
@@ -409,7 +404,6 @@ impl Queue {
             result: OnceLock::new(),
             completed: receiver,
             charge: Arc::new(Mutex::new(charge)),
-            retained_workspace: OnceLock::new(),
             counts: self.shared_counts(),
         });
         self.dispatch(&validation, sender, job);
@@ -479,21 +473,10 @@ impl Drop for Queue {
 }
 
 fn complete(running: &Validation, workspace: &Arc<Budget>) -> Result<Validity, PoolError> {
-    let output =
-        workspace.charge(OUTPUT_BYTES + running.transaction.encoded_len() + ARGUMENT_BYTES);
+    let _output_guard =
+        workspace.charge(OUTPUT_BYTES + running.transaction.encoded_len() + ARGUMENT_BYTES)?;
     running.reach(crate::probe::Site::Validating);
-    let (result, retained) = match output {
-        Ok(output) => match validate(running) {
-            Ok(result) => (Ok(result.map(|validity| Arc::new(running.valid(validity)))), None),
-            Err(error) => (Err(error), Some(output)),
-        },
-        Err(error) => (Err(PoolError::from(error)), None),
-    };
-    if let Some(retained) = retained {
-        // reason: the blocking closure that calls this is the completion's sole producer.
-        running.retained_workspace.set(retained).expect("one operational failure owner");
-    }
-    result
+    validate(running).map(|result| result.map(|validity| Arc::new(running.valid(validity))))
 }
 
 fn validate(validation: &Validation) -> Result<TransactionValidity, PoolError> {

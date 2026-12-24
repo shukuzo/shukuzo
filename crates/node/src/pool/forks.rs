@@ -1364,15 +1364,20 @@ impl Forks {
         updates: &mut Updates,
     ) {
         for (hash, completed) in answers {
-            if completed.accepted().is_none() && self.best.graph.contains(hash) {
-                refused.push(*hash);
+            if completed.accepted().is_some() || !self.best.graph.contains(hash) {
+                continue;
             }
+            // reason: a call that failed judged nothing, so its transaction may come again at once.
+            if completed.result().is_ok() {
+                // reason: resubmit reserved one record for each of the fork's transactions.
+                ban(&mut self.best.bans, slice::from_ref(hash))
+                    .expect("the reserved ban of a refusal");
+            }
+            refused.push(*hash);
         }
         if refused.is_empty() {
             return;
         }
-        // reason: resubmit reserved one record for each of the fork's transactions.
-        ban(&mut self.best.bans, refused).expect("the reserved bans of refusals");
         self.best.graph.remove_into(refused, updates);
     }
 

@@ -1166,3 +1166,48 @@ async fn revalidation_keeps_sdk_unlock_order_after_sibling_invalidation() {
         node.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operational_revalidation_errors_release_workspace_and_stay_unbanned() {
+    let node = Node::new();
+    let rows = [
+        (1, sdk::validity(30, &[], &[10])),
+        (2, sdk::validity(20, &[], &[20])),
+        (3, sdk::validity(10, &[], &[30])),
+    ];
+    let parent = node.runtime_table(&rows);
+    let options = Options::default();
+    let mut forks = new_forks(node.at(parent), &[], &options, node.queue());
+    let mut submitted = Vec::new();
+    for id in 1..=3 {
+        submitted.push(submit(&mut forks, id).await.result.unwrap());
+    }
+    let next = node.runtime_at(parent, None, 3);
+    let at = node.at(next);
+    let number = at.block().number;
+    let enactment = Enactment { parent: forks.best().hash, reorg: false, restored: &[] };
+    assert_eq!(forks.advance(&at, &[], &[], &[], &enactment).unwrap().removed, []);
+    forks.forget(number);
+    let mut stale = forks.stale(&[]).unwrap();
+    let mut answers = Vec::new();
+    while let Some(StaleTransaction { transaction, source }) = stale.transactions.pop() {
+        let validation = forks.try_validate(&transaction, source).unwrap();
+        let completed = tokio::time::timeout(
+            shukuzo_test_utils::wait::ANSWER,
+            crate::pool::validation::Validation::wait(validation),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(completed.result().is_err());
+        answers.push((transaction.hash, completed));
+    }
+    assert_eq!(answers.len(), 3);
+    assert_eq!(forks.queue.workspace_used(), 0);
+    let changed = forks.resubmit(&answers).unwrap();
+    assert_eq!(changed.removed.len(), 3);
+    assert_eq!(ready(&forks), []);
+    assert!(submitted.iter().all(|hash| !forks.best.bans.contains(hash)));
+    drop((answers, at, forks));
+    node.shutdown().await;
+}

@@ -560,25 +560,33 @@ async fn failed_runtime_completions_can_retry_while_the_old_result_is_retained()
     let queue = node.queue();
     let transaction = transaction(development::extrinsic(37));
     let at = node.at(node.runtime(None, 3));
-    let first_pending =
-        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
-    let first =
-        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(first_pending))
+    let mut retained = Vec::new();
+    for _ in 0..=validation::WORKERS {
+        let pending = queue
+            .validate(&transaction, TransactionSource::External, Arc::clone(&at))
             .await
-            .unwrap()
             .unwrap();
-    assert!(first.result().is_err());
-    let second_pending =
-        queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).await.unwrap();
-    let second =
-        tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(second_pending))
-            .await
-            .unwrap()
-            .unwrap();
-    assert!(second.result().is_err());
-    assert!(!Arc::ptr_eq(&first.0, &second.0));
-    assert_eq!(queue.calls(), 2);
-    drop((first, second, at, transaction, queue));
+        let completed =
+            tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, Validation::wait(pending))
+                .await
+                .unwrap()
+                .unwrap();
+        let Err(ApiError::Application(error)) = completed.result() else {
+            panic!("failing validation call must return an operational failure");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::pool::PoolError>(),
+                Some(crate::pool::PoolError::ValidateTransaction(_))
+            ),
+            "{error}"
+        );
+        retained.push(completed);
+    }
+    assert_eq!(queue.workspace_used(), 0);
+    assert!(!Arc::ptr_eq(&retained[0].0, &retained[1].0));
+    assert_eq!(queue.calls(), validation::WORKERS + 1);
+    drop((retained, at, transaction, queue));
     node.shutdown().await;
 }
 
