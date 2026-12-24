@@ -89,6 +89,8 @@ ORDER BY block
 | 8870578 | 693731471802 | 205258762605787 |
 | 8870579 | 693731702261 | 205258830793394 |
 
+To sample a longer range, read from `generate_series(8000000, 8870703, 50000) AS t(block)` instead of `blocks` and drop the `WHERE`. [Functions](/docs/functions) shows the same by time.
+
 ## What subnet 1's tempo and neuron count are
 
 [`Tempo`](/docs/glossary#tempo) is the epoch length in blocks. `SubnetworkN` is the registered neuron count.

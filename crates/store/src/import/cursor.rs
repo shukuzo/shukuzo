@@ -263,7 +263,6 @@ impl Rows {
         }
         self.direction = direction;
         self.first = self.initial();
-        self.file = None;
         Ok(())
     }
 
@@ -287,7 +286,6 @@ impl Rows {
                 self.after = after;
             }
         }
-        self.file = None;
         Ok(())
     }
 
@@ -300,7 +298,6 @@ impl Rows {
             return Err(StoreError::InvalidPrefix);
         }
         self.prefix = Some(prefix);
-        self.file = None;
         Ok(())
     }
 
@@ -529,13 +526,9 @@ impl Rows {
             if self.direction == Direction::Reverse { *self.blocks.start() } else { self.first },
         )?;
         let Some((source, blocks)) = self.next_source(&published.published) else {
-            self.file = None;
             self.done = true;
             return Ok(Turn::Ended);
         };
-        if !matches!(&source, Source::File { kind: _, record: _ }) {
-            self.file = None;
-        }
         match source {
             Source::Generation(generation) => {
                 let lineage = Arc::clone(published.lineage(&generation));
@@ -655,7 +648,6 @@ impl Rows {
         blocks: RangeInclusive<u32>,
     ) -> Result<Turn, StoreError> {
         let file = record.record().file;
-        self.file = None;
         self.reserve_reads(call, &file)?;
         let pin = record.held(&self.chain, kind);
         let (region, opening) = pin.region()?;

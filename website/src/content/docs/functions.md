@@ -48,6 +48,24 @@ WHERE block BETWEEN 8870576 AND 8870580
 ORDER BY block
 ```
 
+Sample a long range with `generate_series(start, stop, step)`, which looks up its points alone instead of scanning `blocks` or `changes.*`:
+
+```sql
+SELECT b AS block, SubtensorModule.TotalIssuance(block => b) AS total_issuance
+FROM generate_series(7126600, 9754600, 105120) AS t(b)
+```
+
+By time, the step is an interval:
+
+```sql
+SELECT ts AS timestamp, SubtensorModule.TotalIssuance(timestamp => ts) AS total_issuance
+FROM generate_series(
+  TIMESTAMP '2025-12-24T00:00:00Z',
+  TIMESTAMP '2026-12-01T00:00:00Z',
+  INTERVAL '14 days'
+) AS t(ts)
+```
+
 Compare two blocks. Subtracting unsigned values gives a signed difference:
 
 ```sql
