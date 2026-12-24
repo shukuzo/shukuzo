@@ -9926,7 +9926,6 @@ version = "0.1.2"
 dependencies = [
  "arc-swap",
  "arrow",
- "arrow-buffer",
  "blake2b_simd",
  "crc",
  "crc32c",

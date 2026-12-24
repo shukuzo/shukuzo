@@ -9,7 +9,7 @@ use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::{StoreError, code, file, schema};
+use shukuzo_store::{StoreError, code, file};
 
 use crate::session::control::StatementControl;
 use crate::storage::declared::selection;
@@ -46,15 +46,6 @@ impl Slot {
     }
 }
 
-fn empty_values(
-    data_type: &arrow::datatypes::DataType,
-    len: usize,
-    mut charge: Charge,
-) -> Result<ArrayRef> {
-    let empty = shukuzo_core::decode::null_column(data_type, len, &mut charge).map_err(invalid)?;
-    schema::output::array(&empty, charge).map_err(error::external("entry value"))
-}
-
 impl Reader<'_> {
     /// Reads each group of keys once, restoring argument order before decoding their values.
     pub(crate) fn values(&self, keys: &[ColumnarValue], blocks: &UInt32Array) -> Result<ArrayRef> {
@@ -86,7 +77,7 @@ impl Reader<'_> {
             runs.push((program, declared.storage().default_value()));
         }
         let Some((first, _)) = runs.first() else {
-            return empty_values(domain.field().data_type(), blocks.len(), charge);
+            return Ok(arrow::array::new_null_array(domain.field().data_type(), blocks.len()));
         };
         let mut errors = if domain.uses_errors() {
             Some(errors::Errors::new(client, errors::ResolutionPoint::Execution, work.split(0)))
@@ -125,8 +116,7 @@ impl Reader<'_> {
             }
             decoder = next;
         }
-        let column = decoder.finish(&mut charge).map_err(invalid)?;
-        schema::output::array(&column, charge).map_err(error::external("entry value"))
+        decoder.finish(&mut charge).map_err(invalid)
     }
 
     fn requests(&self, blocks: &UInt32Array, work: &mut Charge) -> Result<Vec<Request>> {

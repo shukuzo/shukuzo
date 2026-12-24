@@ -22,8 +22,8 @@ use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::memory::Charge;
 use shukuzo_executor::Worker;
+use shukuzo_store::StoreError;
 use shukuzo_store::code::declared::Kind;
-use shukuzo_store::{StoreError, schema};
 use shukuzo_wasm_form::FormFile;
 
 use crate::boundary::{Calls, Client, Failure};
@@ -837,7 +837,7 @@ fn values(
         drop(input_charge);
         outputs.push(Some((block, index, output)));
     }
-    decode(methods, request, scope, outputs, workspace, charge)
+    decode(methods, request, scope, outputs, charge)
 }
 
 fn decode(
@@ -845,7 +845,6 @@ fn decode(
     request: &Descriptor,
     scope: &Scope,
     outputs: Vec<Option<(u32, usize, Vec<u8>)>>,
-    held: Charge,
     mut charge: Charge,
 ) -> Result<ArrayRef> {
     let mut workspace = charge.split(0);
@@ -860,11 +859,7 @@ fn decode(
     };
     let programs = methods.programs(&outputs, &mut workspace)?;
     let Some((first_span, first_index, first)) = programs.first() else {
-        let rows = outputs.len();
-        drop((outputs, held));
-        let empty = arrow::array::new_null_array(methods.field().data_type(), rows);
-        return schema::output::array(&empty, charge)
-            .map_err(error::external("runtime call result"));
+        return Ok(arrow::array::new_null_array(methods.field().data_type(), outputs.len()));
     };
     let mut active = (first_span.clone(), *first_index);
     let mut builder = first.decoder(outputs.len(), &mut charge).map_err(invalid_result)?;
@@ -899,7 +894,5 @@ fn decode(
         }
         builder = next;
     }
-    let column = builder.finish(&mut charge).map_err(invalid_result)?;
-    drop((outputs, held));
-    schema::output::array(&column, charge).map_err(error::external("runtime call result"))
+    builder.finish(&mut charge).map_err(invalid_result)
 }

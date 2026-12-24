@@ -12,7 +12,6 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
 
 pub(crate) mod events;
-pub mod output;
 
 /// A storage declaration: its name, entry and native storage information.
 #[derive(Debug)]

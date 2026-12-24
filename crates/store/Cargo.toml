@@ -61,7 +61,6 @@ frame-metadata = { workspace = true, features = ["current", "decode"] }
 frame-decode = { workspace = true }
 scale-info = { workspace = true, features = ["serde"] }
 arrow = { workspace = true }
-arrow-buffer = { workspace = true }
 hex = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
 
