@@ -17,7 +17,7 @@ pub(crate) mod membership;
 pub(crate) mod prepare;
 pub(crate) mod snapshot;
 use core::ops::RangeInclusive;
-use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use parity_scale_codec::Encode;
@@ -35,14 +35,15 @@ use crate::{ErrorKind, StoreError, availability, file, import};
 #[derive(Clone)]
 pub(crate) struct IndexRun {
     pub domain: Arc<domain::TypeDomain>,
-    pub sources: BTreeMap<Entry, Source>,
+    pub sources: BTreeMap<Entry, KeySource>,
 }
 
-/// One source entry posting into an index run.
+/// One storage key source posting into an index run.
 #[derive(Clone)]
-pub(crate) enum Source {
-    Keys { storage: Resolved, positions: Vec<(usize, usize)>, keys: Arc<[Program]> },
-    Events { storage: Resolved },
+pub(crate) struct KeySource {
+    pub storage: Resolved,
+    pub positions: Vec<(usize, usize)>,
+    pub keys: Arc<[Program]>,
 }
 
 /// The first history point, which every store holding history has.
@@ -80,8 +81,7 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
         return Err(StoreError::RecordMismatch);
     }
     let declared = run.as_ref().ok_or(StoreError::UnknownIndex { block: point })?;
-    for (entry, source) in &declared.sources {
-        let Source::Keys { storage, positions, keys } = source else { continue };
+    for (entry, KeySource { storage, positions, keys }) in &declared.sources {
         import::require_active(active)?;
         // reason: index storage sources are always main storage prefixes.
         let Entry::Main(Key::Prefix(prefix)) = entry else { unreachable!("index storage source") };
@@ -133,7 +133,8 @@ pub(crate) fn schemas(
     selected: Option<&BTreeSet<Entry>>,
     charge: &mut Charge,
 ) -> Result<BTreeMap<Entry, IndexRun>, StoreError> {
-    let event = point.event_storage(charge)?;
+    // reason: a runtime whose event records cannot be read has no indices at all.
+    let _ = point.event_storage(charge)?;
     let mut scratch = charge.split(0);
     let wanted = match selected {
         Some(entries) => availability::entries(
@@ -177,20 +178,10 @@ pub(crate) fn schemas(
             }
             let source_entry = Entry::Main(Key::Prefix(name.prefix));
             charge.grow(
-                availability::tree_bytes::<(Entry, Source)>(1)?
+                availability::tree_bytes::<(Entry, KeySource)>(1)?
                     + availability::entry_bytes(&source_entry)?,
             )?;
-            let _ = sources.insert(source_entry, Source::Keys { storage, positions, keys });
-        }
-        if let Some((event_name, event_storage)) = &event {
-            let event_entry = Entry::Main(Key::Prefix(event_name.prefix));
-            if let btree_map::Entry::Vacant(slot) = sources.entry(event_entry) {
-                charge.grow(
-                    availability::tree_bytes::<(Entry, Source)>(1)?
-                        + availability::entry_bytes(slot.key())?,
-                )?;
-                let _ = slot.insert(Source::Events { storage: event_storage.clone() });
-            }
+            let _ = sources.insert(source_entry, KeySource { storage, positions, keys });
         }
         charge.grow(
             availability::tree_bytes::<(Entry, IndexRun)>(1)? + availability::entry_bytes(&entry)?,

@@ -14,7 +14,7 @@ use crate::code::declared::{self, Runtime};
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::identity::Occurrence;
 use crate::import::index::membership::{KeyDeclaration, KeyPresence, Transition};
-use crate::import::index::{Block, IndexRun, Rows, Source, extract, items};
+use crate::import::index::{Block, IndexRun, KeySource, Rows, extract, items};
 use crate::state::BlockTrie;
 use crate::unfinalized::Materialized;
 use crate::{StoreError, block, file, generation};
@@ -158,24 +158,8 @@ impl Schema {
         let indices = supported(crate::import::index::schemas(point, None, &mut charge))?
             .unwrap_or(BTreeMap::new());
         let mut events = None;
-        let event = if let Some((_, run)) = indices.first_key_value() {
-            run.sources
-                .iter()
-                .filter_map(|(entry, source)| match source {
-                    Source::Events { storage } => Some((entry.clone(), storage.clone())),
-                    Source::Keys { storage: _, positions: _, keys: _ } => None,
-                })
-                .next()
-        } else {
-            let selected = supported(point.event_storage(&mut charge))?;
-            match selected {
-                Some(Some((name, storage))) => {
-                    Some((Entry::Main(Key::Prefix(name.prefix)), storage))
-                }
-                Some(None) | None => None,
-            }
-        };
-        if let Some((entry, storage)) = event {
+        let event = supported(point.event_storage(&mut charge))?;
+        if let Some(Some((name, storage))) = event {
             let mut paths = Vec::with_capacity(indices.len());
             for item in indices.keys() {
                 let Entry::Index(path) = item else { unreachable!("indices are named by a path") };
@@ -189,7 +173,7 @@ impl Schema {
             let compiled = supported(extract::Events::try_new(&storage, &domains, &mut charge))?;
             if let Some(scan) = compiled {
                 events = Some(EventSource {
-                    entry,
+                    entry: Entry::Main(Key::Prefix(name.prefix)),
                     scan,
                     default: storage.storage().root.default_value().map(Arc::from),
                 });
@@ -398,10 +382,8 @@ pub(crate) fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
     if !prior.domain.same_encoding(&run.domain) {
         return Ok(true);
     }
-    for (entry, source) in &prior.sources {
-        let Source::Keys { storage, positions, keys: _ } = source else { continue };
-        let Some(Source::Keys { storage: next, positions: current, keys: _ }) =
-            run.sources.get(entry)
+    for (entry, KeySource { storage, positions, keys: _ }) in &prior.sources {
+        let Some(KeySource { storage: next, positions: current, keys: _ }) = run.sources.get(entry)
         else {
             return Ok(true);
         };
@@ -409,11 +391,8 @@ pub(crate) fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
             return Ok(true);
         }
     }
-    for entry in items::sources(run) {
-        if matches!(
-            prior.sources.get(entry),
-            Some(Source::Keys { storage: _, positions: _, keys: _ })
-        ) {
+    for entry in run.sources.keys() {
+        if prior.sources.contains_key(entry) {
             continue;
         }
         let Entry::Main(prefix) = entry else { return Err(StoreError::InvalidSource) };
@@ -434,8 +413,12 @@ pub(crate) fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use frame_metadata::{RuntimeMetadata, v15};
+    use parity_scale_codec::{Compact, Encode as _};
+    use scale_info::TypeInfo as _;
     use shukuzo_core::extrinsic::table::{Payload, Signer};
     use shukuzo_core::merkle::Entry;
+    use sp_core::crypto::AccountId32;
 
     use crate::import::index::domain::TypeDomain;
     use crate::import::index::identity::Occurrence;
@@ -467,5 +450,47 @@ pub(crate) mod tests {
             rows.push(Occurrence::Signers, member, block, position, &[]);
         }
         Ok(rows.finish().pop_first())
+    }
+
+    #[test]
+    fn event_indexing_survives_key_source_sharing_event_prefix() {
+        let mut raw = tests::prefixed::<
+            tests::RuntimeEvent,
+            sp_runtime::MultiAddress<AccountId32, u32>,
+        >(false, true, false);
+        let RuntimeMetadata::V15(ref mut v15) = raw.1 else { unreachable!() };
+        let map_ty = v15.pallets[0].storage.as_ref().unwrap().entries[0].ty.clone();
+        v15.pallets.push(v15::PalletMetadata {
+            name: String::from("Colliding"),
+            storage: Some(v15::PalletStorageMetadata {
+                prefix: String::from("Keys"),
+                entries: vec![v15::StorageEntryMetadata {
+                    name: String::from("Events"),
+                    modifier: v15::StorageEntryModifier::Default,
+                    ty: map_ty,
+                    default: 0_u32.encode(),
+                    docs: Vec::new(),
+                }],
+            }),
+            calls: None,
+            event: None,
+            constants: Vec::new(),
+            error: None,
+            index: 1,
+            docs: Vec::new(),
+        });
+        let metadata = crate::tests::prepared::decoded(raw);
+        let mut point = crate::code::declared::reader::Point::fresh(&metadata).unwrap();
+        let schema = derive::Schema::try_new(&mut point).unwrap();
+        assert!(schema.events.is_some());
+        let alice = [3_u8; 32];
+        let value = [Compact(1_u32).encode(), vec![1, 0, 0], alice.to_vec(), vec![0]].concat();
+        let mut output = derive::Block::default();
+        schema.event_rows(10, Some(&value), &mut output).unwrap();
+        let account = Entry::Index(tests::path(AccountId32::type_info()));
+        assert!(output.0.contains_key(&Occurrence::Events.entry(&account).unwrap()));
+        assert!(output.0.contains_key(
+            &Occurrence::EventNames.entry(&schema.events.as_ref().unwrap().entry).unwrap()
+        ));
     }
 }

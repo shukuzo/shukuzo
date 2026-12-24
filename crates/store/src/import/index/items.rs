@@ -8,7 +8,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::blocks::{self, Presence};
 
 use crate::import::index::identity::Occurrence;
-use crate::import::index::{IndexRun, Source, batch};
+use crate::import::index::{IndexRun, batch};
 use crate::{StoreError, file};
 
 pub(crate) type Members = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -22,13 +22,7 @@ fn bytes<'input>(input: &mut &'input [u8]) -> Result<&'input [u8], StoreError> {
 }
 
 pub(crate) fn sources(run: &IndexRun) -> Vec<&Entry> {
-    run.sources
-        .iter()
-        .filter_map(|(entry, source)| match source {
-            Source::Keys { storage: _, positions: _, keys: _ } => Some(entry),
-            Source::Events { storage: _ } => None,
-        })
-        .collect()
+    run.sources.keys().collect()
 }
 
 fn tag(sources: &[&Entry], entry: &Entry, presence: Presence) -> Result<u32, StoreError> {

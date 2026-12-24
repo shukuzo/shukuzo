@@ -11,7 +11,7 @@ use crate::code::declared::Resolved;
 use crate::file::raw::Presence;
 use crate::import::index::boundary::{self, Boundary, Member};
 use crate::import::index::domain::TypeDomain;
-use crate::import::index::{IndexRun, Source, extract};
+use crate::import::index::{IndexRun, KeySource, extract};
 
 #[derive(Clone, Copy)]
 pub(crate) struct KeyDeclaration<'source> {
@@ -23,9 +23,7 @@ pub(crate) struct KeyDeclaration<'source> {
 
 impl<'source> KeyDeclaration<'source> {
     pub(crate) fn get(run: &'source IndexRun, entry: &Entry) -> Option<Self> {
-        let Source::Keys { storage, positions, keys } = run.sources.get(entry)? else {
-            return None;
-        };
+        let KeySource { storage, positions, keys } = run.sources.get(entry)?;
         Some(Self { storage, keys, positions, domain: &run.domain })
     }
 }

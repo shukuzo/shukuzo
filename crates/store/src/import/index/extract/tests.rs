@@ -13,13 +13,10 @@ use sp_core::crypto::AccountId32;
 use crate::code::declared::Resolved;
 use crate::import::index::items::{Event, Ordinals};
 use crate::import::index::tests::{self, Alias, Posting, RuntimeEvent, UnkeyedRuntimeEvent};
-use crate::import::index::{IndexRun, Source, extract};
+use crate::import::index::{IndexRun, extract};
 use crate::{ErrorKind, IndexInput, StoreError};
 
-fn scanner(source: &Entry, runs: &[(String, IndexRun)]) -> extract::Events {
-    let Some(Source::Events { storage }) = runs.first().unwrap().1.sources.get(source) else {
-        panic!("an events source")
-    };
+fn scanner(storage: &Resolved, runs: &[(String, IndexRun)]) -> extract::Events {
     let domains = runs.iter().map(|(path, run)| (path.as_str(), &run.domain)).collect::<Vec<_>>();
     extract::Events::try_new(storage, &domains, &mut tests::admission()).unwrap()
 }
@@ -45,7 +42,7 @@ fn collect(
 /// The events of block 10 under the `RuntimeEvent` metadata, as one events region derives them.
 struct Evented {
     path: String,
-    source: Entry,
+    storage: Resolved,
     run: IndexRun,
 }
 
@@ -54,15 +51,12 @@ impl Evented {
         let path = tests::path(AccountId32::type_info());
         let index = Entry::Index(path.clone());
         let metadata = tests::evented::<RuntimeEvent>(false, true, false);
-        let source = metadata.resolution().as_ref().unwrap().event().unwrap();
+        let storage = tests::event_storage(&metadata).unwrap().unwrap();
         let run = tests::schema(&metadata, &index).unwrap().unwrap();
-        Self { path: path.to_string(), source, run }
+        Self { path: path.to_string(), storage, run }
     }
     fn compile(&self, charge: &mut Charge) -> Result<extract::Events, StoreError> {
-        let Some(Source::Events { storage }) = self.run.sources.get(&self.source) else {
-            panic!("an events source")
-        };
-        extract::Events::try_new(storage, &[(self.path.as_str(), &self.run.domain)], charge)
+        extract::Events::try_new(&self.storage, &[(self.path.as_str(), &self.run.domain)], charge)
     }
 }
 
@@ -71,10 +65,9 @@ fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
     let path = tests::path(AccountId32::type_info());
     let index = Entry::Index(path.clone());
     let metadata = tests::evented::<UnkeyedRuntimeEvent>(false, true, false);
-    let source = metadata.resolution().as_ref().unwrap().event().unwrap();
+    let storage = tests::event_storage(&metadata).unwrap().unwrap();
     let declaration = tests::schema(&metadata, &index).unwrap();
-    assert!(declaration.as_ref().unwrap().sources.contains_key(&source));
-    let scan = scanner(&source, &[(path.to_string(), declaration.unwrap())]);
+    let scan = scanner(&storage, &[(path.to_string(), declaration.unwrap())]);
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
     // `ApplyExtrinsic(1)` then `Keys(Moved(alice))`; `Finalization` then `Loose(bob)` at variant
@@ -118,12 +111,8 @@ fn event_value_its_metadata_does_not_decode_refuses_its_region() {
 #[test]
 fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     let region = Evented::new();
-    let source = &region.source;
-    let run = &region.run;
-    let Some(Source::Events { storage }) = run.sources.get(source) else {
-        panic!("the event source is declared");
-    };
-    let domain = &run.domain;
+    let storage = &region.storage;
+    let domain = &region.run.domain;
     let alone = Arc::new(Budget::try_new(32 << 20).unwrap());
     let mut charge = alone.charge(0).unwrap();
     let scanner =
@@ -321,7 +310,7 @@ enum PairedRuntimeEvent {
 /// The events of block 10 under the `PairedRuntimeEvent` metadata, as the events regions of an
 /// `AccountId32` index and an `Alias` index derive them.
 struct Paired {
-    source: Entry,
+    storage: Resolved,
     runs: [(String, IndexRun); 2],
 }
 
@@ -330,12 +319,12 @@ impl Paired {
         let paths = [tests::path(AccountId32::type_info()), tests::path(Alias::type_info())];
         // reason: the upgraded `First` map is keyed by `Alias`, a second source of its index.
         let metadata = tests::evented::<PairedRuntimeEvent>(true, true, false);
-        let source = metadata.resolution().as_ref().unwrap().event().unwrap();
+        let storage = tests::event_storage(&metadata).unwrap().unwrap();
         let runs = paths.map(|path| {
             let name = path.to_string();
             (name, tests::schema(&metadata, &Entry::Index(path)).unwrap().unwrap())
         });
-        Self { source, runs }
+        Self { storage, runs }
     }
 
     /// `Moved(alice)`, `Met(alias)` and `Moved(bob)` in `Finalization`, each with no topics.
@@ -360,7 +349,7 @@ impl Paired {
         runs: &[(String, IndexRun)],
         value: &[u8],
     ) -> (Vec<Vec<Posting>>, Result<bool, StoreError>) {
-        let scan = scanner(&self.source, runs);
+        let scan = scanner(&self.storage, runs);
         let mut rows = vec![Vec::new(); runs.len()];
         let result =
             scan.values(10, value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
@@ -408,7 +397,7 @@ fn event_walk_failure_refuses_each_reader_and_a_refused_index_no_other() {
     let value = Paired::value();
     let mut rows = [Vec::new(), Vec::new()];
     assert!(
-        scanner(&paired.source, &paired.runs)
+        scanner(&paired.storage, &paired.runs)
             .values(10, &value, &mut Ordinals::default(), &mut tests::admission(), |at, row| {
                 if at == 1 {
                     rows[at].push(posting(10, row?));
@@ -443,12 +432,8 @@ fn store_outer(
     shukuzo_core::decode::program::walk::Stored::read(&bytes, &mut Charge::default()).unwrap()
 }
 
-fn synthetic_events_storage(
-    payload: Tree,
-    candidates: &[(&str, &[Wire<Tree>])],
-) -> (Entry, Resolved) {
+fn synthetic_events_storage(payload: Tree, candidates: &[(&str, &[Wire<Tree>])]) -> Resolved {
     let prefix = frame_decode::storage::encode_storage_key_prefix("System", "Events");
-    let source = Entry::Main(shukuzo_core::merkle::Key::Prefix(prefix));
     let inner = Tree::Enum(vec![Arm {
         index: 0,
         name: String::from("Happened"),
@@ -477,17 +462,16 @@ fn synthetic_events_storage(
         },
         docs: Vec::new(),
     };
-    let resolved = crate::code::declared::reader::tests::resolved(
+    crate::code::declared::reader::tests::resolved(
         Arc::new(crate::code::declared::Definition::Storage {
             prefix,
             entry: Wire { root: storage, definitions: Vec::new() },
         }),
         [None, Some(Ok(outer))],
-    );
-    (source, resolved)
+    )
 }
 
-fn synthetic_run(source: &Entry, storage: &Resolved, candidates: Vec<Wire<Tree>>) -> IndexRun {
+fn synthetic_run(candidates: Vec<Wire<Tree>>) -> IndexRun {
     let index = crate::code::declared::reader::tests::resolved(
         Arc::new(crate::code::declared::Definition::Index(crate::code::declared::Domain {
             sources: Vec::new(),
@@ -497,13 +481,7 @@ fn synthetic_run(source: &Entry, storage: &Resolved, candidates: Vec<Wire<Tree>>
     );
     let domain =
         crate::import::index::domain::TypeDomain::try_new(&index, &mut Charge::default()).unwrap();
-    IndexRun {
-        domain,
-        sources: std::collections::BTreeMap::from([(
-            source.clone(),
-            Source::Events { storage: storage.clone() },
-        )]),
-    }
+    IndexRun { domain, sources: std::collections::BTreeMap::new() }
 }
 
 #[test]
@@ -517,14 +495,14 @@ fn event_scanner_follows_an_upgraded_domain_under_equal_event_storage() {
     };
     let u8_wire = Wire { root: u8_tree.clone(), definitions: Vec::new() };
     let u16_wire = Wire { root: u16_tree, definitions: Vec::new() };
-    let (source, storage) =
+    let storage =
         synthetic_events_storage(u8_tree, &[("demo::Foo", core::slice::from_ref(&u8_wire))]);
-    let run_one = synthetic_run(&source, &storage, vec![u8_wire.clone()]);
-    let run_two = synthetic_run(&source, &storage, vec![u8_wire, u16_wire]);
+    let run_one = synthetic_run(vec![u8_wire.clone()]);
+    let run_two = synthetic_run(vec![u8_wire, u16_wire]);
     let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
     let mut rows = Vec::new();
     for (block, run) in [(10, run_one), (11, run_two)] {
-        let scan = scanner(&source, &[(String::from("demo::Foo"), run)]);
+        let scan = scanner(&storage, &[(String::from("demo::Foo"), run)]);
         assert!(collect(&scan, block, &value, &mut tests::admission(), &mut rows).unwrap());
     }
     let expected = |term: &[u8], block: u8| (term.encode(), vec![block, 0, 0, 0]);
@@ -537,14 +515,14 @@ fn overlapping_non_equal_event_domains_both_post() {
     let u16_wire = Wire { root: Tree::Primitive(TypeDefPrimitive::U16), definitions: Vec::new() };
     let cand_a = [u8_wire.clone(), u16_wire.clone()];
     let cand_b = [u8_wire.clone()];
-    let (source, storage) = synthetic_events_storage(
+    let storage = synthetic_events_storage(
         Tree::Primitive(TypeDefPrimitive::U8),
         &[("demo::A", &cand_a), ("demo::B", &cand_b)],
     );
-    let run_a = synthetic_run(&source, &storage, vec![u8_wire.clone(), u16_wire]);
-    let run_b = synthetic_run(&source, &storage, vec![u8_wire]);
+    let run_a = synthetic_run(vec![u8_wire.clone(), u16_wire]);
+    let run_b = synthetic_run(vec![u8_wire]);
     let scan =
-        scanner(&source, &[(String::from("demo::A"), run_a), (String::from("demo::B"), run_b)]);
+        scanner(&storage, &[(String::from("demo::A"), run_a), (String::from("demo::B"), run_b)]);
     let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
     let mut rows = [Vec::new(), Vec::new()];
     assert!(
@@ -581,7 +559,6 @@ fn sparse_event_reports_only_its_members() {
         definitions: Vec::new(),
     };
     let prefix = [0; 32];
-    let source = Entry::Main(shukuzo_core::merkle::Key::Prefix(prefix));
     let record =
         Tree::Record(vec![(None, key.clone()), (None, Tree::OuterEvent), (None, Tree::OuterCall)]);
     let storage = crate::code::declared::Storage {
@@ -603,8 +580,8 @@ fn sparse_event_reports_only_its_members() {
         }),
         [Some(Ok(call)), Some(Ok(event))],
     );
-    let run = synthetic_run(&source, &storage, vec![key_wire]);
-    let scan = scanner(&source, &[(String::from("demo::Key"), run)]);
+    let run = synthetic_run(vec![key_wire]);
+    let scan = scanner(&storage, &[(String::from("demo::Key"), run)]);
     let call = |value: u16| (201_u8, 42_u8, Compact(value));
     let value = vec![(17_u16, 219_u8, 71_u8, vec![call(5), call(130)], call(29))].encode();
     let _ = scan

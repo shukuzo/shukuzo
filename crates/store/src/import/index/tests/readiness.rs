@@ -23,7 +23,7 @@ use crate::file::packed::{self, Binding, RegionKey};
 use crate::file::{Kind, Range, Row, Storage};
 use crate::import::index::items::Ordinals;
 use crate::import::index::tests::{self, RuntimeEvent};
-use crate::import::index::{Source, derive, extract, prepare};
+use crate::import::index::{KeySource, derive, extract, prepare};
 use crate::import::{Direction, Occurrence};
 use crate::{IndexInput, StoreError};
 
@@ -34,22 +34,19 @@ fn event_rows(
     index: &Entry,
     bytes: &[u8],
 ) -> Result<crate::import::index::items::Members, StoreError> {
-    let source = metadata.resolution().as_ref().unwrap().event().ok_or_else(|| {
-        extract::at_input(10, IndexInput::Event(None), StoreError::UnsupportedMetadata)
-    })?;
-    let run = tests::schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
-    let Some(Source::Events { storage }) = run.sources.get(&source) else {
+    let Some(storage) = tests::event_storage(metadata)? else {
         return Err(extract::at_input(
             10,
             IndexInput::Event(None),
             StoreError::UnsupportedMetadata,
         ));
     };
+    let run = tests::schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
     let domain = &run.domain;
     let mut admit = tests::admission();
     let Entry::Index(path) = index else { unreachable!("index entry") };
     let path = path.to_string();
-    let events = extract::Events::try_new(storage, &[(path.as_str(), domain)], &mut admit)?;
+    let events = extract::Events::try_new(&storage, &[(path.as_str(), domain)], &mut admit)?;
     let mut rows = Ordinals::default();
     assert!(events.values(10, bytes, &mut Ordinals::default(), &mut admit, |_, row| {
         rows.event(10, row?);
@@ -375,7 +372,7 @@ fn prepared_lookup_refuses_a_bad_concat_hash() {
         tests::storage_key(&tests::entry("Repeated"), &[alice.as_slice(), &hash, &bob].concat());
     let source = tests::entry("Repeated");
     let run = tests::schema(&metadata, &index).unwrap().unwrap();
-    let Some(Source::Keys { storage, keys, positions }) = run.sources.get(&source) else {
+    let Some(KeySource { storage, keys, positions }) = run.sources.get(&source) else {
         unreachable!()
     };
     assert!(matches!(
@@ -467,10 +464,7 @@ fn prepared_lookup_matches_plain_and_compact_members() {
     let index = Entry::Index(path.clone());
     let declaration = tests::schema(&metadata, &index).unwrap().unwrap();
     let repeated = tests::entry("Repeated");
-    let Source::Keys { storage, positions, keys: programs } = &declaration.sources[&repeated]
-    else {
-        panic!("Repeated is a key source");
-    };
+    let KeySource { storage, positions, keys: programs } = &declaration.sources[&repeated];
     let first = tests::Blob(vec![3; 62]);
     let second = tests::Blob(vec![5; 63]);
     for padding in [64 << 10, 128 << 10, 256 << 10] {

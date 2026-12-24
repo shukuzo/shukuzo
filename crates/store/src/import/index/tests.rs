@@ -39,10 +39,7 @@ pub(crate) fn storage(
 ) -> Result<Vec<Row>, StoreError> {
     let mut members = BTreeSet::new();
     let domain = &run.domain;
-    for (entry, source) in &run.sources {
-        let index::Source::Keys { storage, positions, keys: programs } = source else {
-            continue;
-        };
+    for (entry, index::KeySource { storage, positions, keys: programs }) in &run.sources {
         for suffix in keys.get(entry).expect("required source keys") {
             let key = storage_key(entry, suffix);
             for member in index::extract::storage_members(
@@ -210,7 +207,7 @@ pub(crate) fn evented<E: TypeInfo + 'static>(
 }
 
 /// The runtime metadata `evented` decodes.
-fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
+pub(crate) fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
     upgraded: bool,
     events: bool,
     padded: bool,
@@ -314,6 +311,13 @@ pub(crate) fn schema(
         .remove(entry))
 }
 
+pub(crate) fn event_storage(
+    metadata: &crate::runtime::Metadata,
+) -> Result<Option<crate::code::declared::Resolved>, StoreError> {
+    let mut point = crate::code::declared::reader::Point::fresh(metadata)?;
+    Ok(point.event_storage(&mut admission())?.map(|(_, storage)| storage))
+}
+
 pub(crate) fn signer_of(
     metadata: &crate::runtime::Metadata,
 ) -> Option<Arc<shukuzo_core::extrinsic::table::Signer>> {
@@ -330,7 +334,7 @@ fn event_type_change_keeps_written_membership() {
     assert_eq!(after.resolution().as_ref().unwrap().event(), Some(events.clone()));
     let prior = schema(&before, &index).unwrap().unwrap();
     let current = schema(&after, &index).unwrap().unwrap();
-    assert!(prior.sources.contains_key(&events));
+    assert!(event_storage(&before).unwrap().is_some());
     let mut parent = Some(|| panic!("unchanged storage needs no parent read"));
     assert!(!derive::changed(Some(&prior), &current, &mut None, &mut parent).unwrap());
     let alice = [3_u8; 32];

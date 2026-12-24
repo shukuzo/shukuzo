@@ -185,7 +185,7 @@ pub(crate) struct Declaration {
 type Step = Option<Arc<Declaration>>;
 
 /// A declared storage entry with its physical key prefix.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
 pub struct StorageName {
     /// The declaring pallet.
     pub pallet: String,

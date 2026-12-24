@@ -871,7 +871,7 @@ pub(crate) struct Point<'read> {
     outcomes: Outcomes,
     charge: Charge,
     outers: OuterCache,
-    storages: BTreeMap<[u8; code::HASH_BYTES], Resolved>,
+    storages: BTreeMap<StorageName, Resolved>,
 }
 
 impl<'read> Point<'read> {
@@ -983,13 +983,17 @@ impl<'read> Point<'read> {
         name: &StorageName,
         charge: &mut Charge,
     ) -> Result<Resolved, StoreError> {
-        if let Some(cached) = self.storages.get(&name.prefix) {
+        if let Some(cached) = self.storages.get(name) {
             return Ok(cached.clone());
         }
         let resolved = self.input.storage(name, &mut self.outers, charge)?;
-        self.charge
-            .grow(crate::availability::tree_bytes::<([u8; code::HASH_BYTES], Resolved)>(1)?)?;
-        let _ = self.storages.insert(name.prefix, resolved.clone());
+        let name = name.clone();
+        self.charge.grow(
+            crate::availability::tree_bytes::<(StorageName, Resolved)>(1)?
+                + name.pallet.capacity()
+                + name.name.capacity(),
+        )?;
+        let _ = self.storages.insert(name, resolved.clone());
         Ok(resolved)
     }
 
