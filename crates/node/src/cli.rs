@@ -43,7 +43,7 @@ use sc_service::{
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::chain::input::Input;
-use sp_core::crypto::SecretString;
+use sp_core::crypto::{SecretString, Zeroize as _};
 use sp_core::storage::Storage;
 use sp_runtime::BuildStorage;
 use sp_runtime::generic::BlockId;
@@ -907,7 +907,7 @@ fn secret(hex: &str) -> Result<sc_network::config::ed25519::SecretKey, Configura
         .map_err(|error| ConfigurationError::NodeKey(format!("{error}")))?;
     let key = sc_network::config::ed25519::SecretKey::try_from_bytes(&mut bytes)
         .map_err(|error| ConfigurationError::NodeKey(format!("{error}")));
-    bytes.fill(0);
+    bytes.zeroize();
     key
 }
 

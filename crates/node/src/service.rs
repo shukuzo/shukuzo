@@ -57,6 +57,7 @@ use shukuzo_workers::shared_page::{
 use sp_consensus::SyncOracle as _;
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
+use sp_core::crypto::Zeroize as _;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
 use substrate_prometheus_endpoint::PrometheusError;
 
@@ -615,8 +616,8 @@ pub fn existing_node_key(config: &NodeKeyConfig) -> Result<Option<NodeKeyConfig>
         bytes.as_mut_slice()
     };
     let result = ed25519::SecretKey::try_from_bytes(key);
-    bytes.fill(0);
-    raw.fill(0);
+    bytes.zeroize();
+    raw.zeroize();
     let secret =
         // plainstyle-allow(io-error-constructor): an enum would rewrap the decoder in InvalidData.
         result.map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;

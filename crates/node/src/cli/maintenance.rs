@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use sc_network::config::{NodeKeyConfig, Secret, ed25519};
 use sc_service::config::KeystoreConfig;
 use sc_service::{Error, KeystoreContainer};
-use sp_core::crypto::{ExposeSecret as _, KeyTypeId, SecretString};
+use sp_core::crypto::{ExposeSecret as _, KeyTypeId, SecretString, Zeroize as _};
 
 use crate::cli::options::{Kind, Misuse, Reader, Token, UsageError};
 use crate::cli::{Keystore, Location, NodeKey};
@@ -248,7 +248,7 @@ impl Action {
                     hex::encode(key.to_bytes()).into_bytes()
                 };
                 write_key(location, destination, &bytes, output)?;
-                bytes.fill(0);
+                bytes.zeroize();
                 let pair = NodeKeyConfig::Ed25519(Secret::Input(key))
                     .into_keypair()
                     .map_err(Error::from)?;
