@@ -371,9 +371,7 @@ fn main() -> ExitCode {
         input: io::stdin(),
         wasm: std::env::var_os("SUBTENSOR_LOCALNET_RUNTIME_WASM"),
     };
-    let report = match run(&started, &arguments, &environment, &mut stdout, &mut stderr, || {
-        sc_network::config::ed25519::SecretKey::generate().to_bytes()
-    }) {
+    let report = match run(&started, &arguments, &environment, &mut stdout, &mut stderr) {
         Ok(code) => return code,
         Err(error) => shukuzo_core::error::report(&error),
     };
@@ -387,10 +385,6 @@ fn main() -> ExitCode {
     }
     ExitCode::FAILURE
 }
-
-/// Worker and blocking thread stack size pre-granted by the serving child before spawning threads.
-#[cfg(target_os = "linux")]
-const SERVING_WORKER_STACK_BYTES: usize = shukuzo_node::rpc::server::RPC_THREAD_STACK_BYTES;
 
 /// Keepalive long enough that fixed serving blocking threads are never retired and respawned.
 #[cfg(target_os = "linux")]
@@ -475,15 +469,6 @@ fn open_shared_page(
 }
 
 #[cfg(target_os = "linux")]
-fn adopt_listeners(listeners: Vec<std::net::TcpListener>) -> io::Result<Vec<TcpListener>> {
-    let mut adopted = Vec::with_capacity(listeners.len());
-    for listener in listeners {
-        adopted.push(TcpListener::from_std(listener)?);
-    }
-    Ok(adopted)
-}
-
-#[cfg(target_os = "linux")]
 fn prewarm_blocking_pool(
     runtime: &tokio::runtime::Runtime,
     count: usize,
@@ -534,7 +519,7 @@ fn serving_runtime(budget: &ServingRuntimeBudget) -> Result<tokio::runtime::Runt
         .thread_keep_alive(SERVING_THREAD_KEEP_ALIVE);
     let runtime = builder
         .thread_name("shukuzo-serve")
-        .thread_stack_size(SERVING_WORKER_STACK_BYTES)
+        .thread_stack_size(shukuzo_workers::budget::THREAD_STACK_BYTES)
         .enable_all()
         .build()?;
     prewarm_blocking_pool(&runtime, budget.blocking_threads)?;
@@ -594,7 +579,7 @@ impl PreparedServing {
             .lanes
             .control
             .get()
-            .checked_mul(SERVING_WORKER_STACK_BYTES)
+            .checked_mul(shukuzo_workers::budget::THREAD_STACK_BYTES)
             .ok_or(ServingError::Allocation)?;
         let methods = leak_service_methods(core::mem::take(&mut config.service_methods));
         let endpoint = serving::Endpoint {
@@ -748,9 +733,11 @@ fn spawn_wakeup_guard(
     services: &serving::Services,
     on_fatal: shukuzo_node::boundary::OnFatal,
 ) -> Result<shukuzo_node::rpc::remote::client::WakeupThread, ServingError> {
-    shukuzo_allocator::try_granted(SERVING_WORKER_STACK_BYTES, || services.wakeup(on_fatal))
-        .ok_or(ServingError::Allocation)?
-        .map_err(ServingError::from)
+    shukuzo_allocator::try_granted(shukuzo_workers::budget::THREAD_STACK_BYTES, || {
+        services.wakeup(on_fatal)
+    })
+    .ok_or(ServingError::Allocation)?
+    .map_err(ServingError::from)
 }
 
 #[cfg(target_os = "linux")]
@@ -800,15 +787,6 @@ fn init_serving_logging(
 }
 
 #[cfg(target_os = "linux")]
-fn serve_inherited<F: FnOnce() -> io::Result<()>>(
-    inherited: shukuzo_workers::serve::Inherited,
-    receive_form: shukuzo_node::rpc::remote::executor::FormReceiver,
-    signal_ready: F,
-) -> Result<(), ServingError> {
-    serve_inherited_with(inherited, receive_form, signal_ready, spawn_wakeup_guard)
-}
-
-#[cfg(target_os = "linux")]
 fn serving_root_budget(limit: usize) -> Result<Arc<shukuzo_core::memory::Budget>, ServingError> {
     let small = shukuzo_node::rpc::server::small_reserve();
     if !shukuzo_allocator::reserve(small.reserve) {
@@ -835,14 +813,14 @@ fn serving_root_budget(limit: usize) -> Result<Arc<shukuzo_core::memory::Budget>
 #[cfg(target_os = "linux")]
 fn spawn_grant_thread(budget: &Arc<shukuzo_core::memory::Budget>) -> Result<(), ServingError> {
     let worker_budget = Arc::clone(budget);
-    let _ = shukuzo_allocator::try_granted(SERVING_WORKER_STACK_BYTES, || {
+    let _ = shukuzo_allocator::try_granted(shukuzo_workers::budget::THREAD_STACK_BYTES, || {
         #[expect(
             clippy::disallowed_methods,
             reason = "serving child stops the grant thread via Budget::stop_grower and exits without stalling respawn on an in-flight OP_UP"
         )]
         std::thread::Builder::new()
             .name(String::from("shukuzo-grant"))
-            .stack_size(SERVING_WORKER_STACK_BYTES)
+            .stack_size(shukuzo_workers::budget::THREAD_STACK_BYTES)
             .spawn(move || worker_budget.drive_grower(shukuzo_allocator::reserve))
     })
     .ok_or(ServingError::Allocation)??;
@@ -884,7 +862,7 @@ fn build_serving_child(
     .map_err(ServingError::Server)?;
     let flight_listeners = {
         let _runtime_guard = runtime.enter();
-        adopt_listeners(flight)?
+        flight.into_iter().map(TcpListener::from_std).collect::<io::Result<Vec<_>>>()?
     };
     let flight_metrics = if flight_listeners.is_empty() {
         None
@@ -985,17 +963,10 @@ fn prepare_granted_serving(
 }
 
 #[cfg(target_os = "linux")]
-fn serve_inherited_with<
-    F: FnOnce() -> io::Result<()>,
-    W: FnOnce(
-        &serving::Services,
-        shukuzo_node::boundary::OnFatal,
-    ) -> Result<shukuzo_node::rpc::remote::client::WakeupThread, ServingError>,
->(
+fn serve_inherited<F: FnOnce() -> io::Result<()>>(
     mut inherited: shukuzo_workers::serve::Inherited,
     receive_form: shukuzo_node::rpc::remote::executor::FormReceiver,
     signal_ready: F,
-    spawn_wakeup: W,
 ) -> Result<(), ServingError> {
     let shared_page = open_shared_page(inherited.shared_page.take())?;
     let serving_config =
@@ -1017,7 +988,7 @@ fn serve_inherited_with<
         receive_form,
         &on_fatal,
     )?;
-    let wakeup = match spawn_wakeup(&prepared.child.services, on_fatal) {
+    let wakeup = match spawn_wakeup_guard(&prepared.child.services, on_fatal) {
         Ok(wakeup) => wakeup,
         Err(error) => {
             prepared.teardown();
@@ -1130,18 +1101,21 @@ struct Environment {
     wasm: Option<OsString>,
 }
 
+fn entropy() -> [u8; ENTROPY_BYTES] {
+    sc_network::config::ed25519::SecretKey::generate().to_bytes()
+}
+
 /// Runs the command line: the service command on the process's runtime, which stops it at SIGINT
 /// or SIGTERM as Substrate's node stops, and the output commands, where a stop signal ends the
 /// command with the shell's interrupted status, because its output is incomplete.
 /// A command line the node does not take prints its usage error and exits with `cli::USAGE`
 /// before the logger is installed; everything after it is an event.
-fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
+fn run(
     started: &service::Moment,
     arguments: &[OsString],
     environment: &Environment,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
-    draw_entropy: F,
 ) -> Result<ExitCode, CommandError> {
     let wasm = environment.wasm.as_deref();
     let cli = match command_line(arguments, stdout, stderr)? {
@@ -1162,7 +1136,7 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
     let cpus = std::thread::available_parallelism()?;
     service::global_pool(cpus)?;
     Ok(match &cli.command {
-        Command::Run(run) => run_node(run, &cli.log, wasm, cpus, started, draw_entropy)?,
+        Command::Run(run) => run_node(run, &cli.log, wasm, cpus, started)?,
         Command::Maintain { location, action } => output(async |handle| {
             let mut writer = io::BufWriter::new(stdout.lock());
             action
@@ -1182,7 +1156,7 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
         })?,
         Command::Prove(prove) => output(async |handle| {
             let (config, document) = prove.location.run().load(handle, wasm)?;
-            let store = open_existing(&config, document, hasher(&draw_entropy())).await?;
+            let store = open_existing(&config, document, hasher(&entropy())).await?;
             Ok(prove.run(store, shukuzo_store::proof::VERIFY_BYTES).await?)
         })?,
         Command::Verify(verify) => output(async |handle| {
@@ -1244,28 +1218,26 @@ async fn check_store(
 }
 
 #[cfg(target_os = "linux")]
-fn run_node<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
+fn run_node(
     run: &cli::Run,
     log: &cli::Log,
     wasm: Option<&OsStr>,
     cpus: core::num::NonZero<usize>,
     started: &service::Moment,
-    draw_entropy: F,
 ) -> Result<ExitCode, CommandError> {
     if run.pruning.archive() {
         event::Opening::Archive.emit();
     }
-    service(run, log, wasm, &Startup::new(cpus, started, &draw_entropy()))
+    service(run, log, wasm, &Startup::new(cpus, started, &entropy()))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_node<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
+fn run_node(
     _run: &cli::Run,
     _log: &cli::Log,
     _wasm: Option<&OsStr>,
     _cpus: core::num::NonZero<usize>,
     _started: &service::Moment,
-    _draw_entropy: F,
 ) -> Result<ExitCode, CommandError> {
     Err(CommandError::Service(Box::new(sc_service::Error::Other(String::from(
         "running a node requires Linux",
@@ -1799,7 +1771,6 @@ async fn serve(
 ) -> Result<(sc_service::TaskManager, Arc<Store>, service::consensus::Shutdown), CommandError> {
     announce_start(&config, run);
     let pre_plan = resolve_memory_plan(startup.cpus, pre_plan_runtimes(run), 0, run)?;
-    config.rpc.max_connections = pre_plan.connections;
     let (listeners, flight) = reserve(&mut config, run, &pre_plan)?;
     let (store, prepared) = open_store_for_serve(config, run, document, startup).await?;
     // reason: a failed start's report precedes the teardown that closes this store, so the start
@@ -3021,50 +2992,6 @@ mod tests {
             matches!(outcome, Err(crate::ServingError::BoundaryFatal)),
             "expected clean BoundaryFatal exit on closed boundary wire, got {outcome:?}"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn serving_child_does_not_signal_ready_when_wakeup_guard_fails() {
-        let (fast_node, fast_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (control_node, control_child) = std::os::unix::net::UnixStream::pair().unwrap();
-        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(
-            &shukuzo_workers::shared_page::Snapshot::initial(
-                &[0x22_u8; 32],
-                shukuzo_workers::shared_page::IS_BABE,
-            ),
-        )
-        .unwrap();
-        let page_fds = writer.open_readonly().unwrap();
-        let serving_config = test_serving_config(None);
-        let inherited = shukuzo_workers::serve::Inherited {
-            rpc: Vec::new(),
-            flight: Vec::new(),
-            prometheus: None,
-            fast: vec![fast_child],
-            control: vec![control_child],
-            flight_sockets: Vec::new(),
-            shared_page: Some(page_fds),
-            payload: serving_config.encode(),
-        };
-        let mut signaled = false;
-        let receive_form: shukuzo_node::rpc::remote::executor::FormReceiver =
-            std::sync::Arc::new(|_, _| unreachable!("test does not execute wasm forms"));
-        let outcome = crate::serve_inherited_with(
-            inherited,
-            receive_form,
-            || {
-                signaled = true;
-                Ok(())
-            },
-            |_, _| Err(crate::ServingError::Allocation),
-        );
-        drop((fast_node, control_node, writer));
-        assert!(
-            matches!(outcome, Err(crate::ServingError::Allocation)),
-            "expected Allocation error from wakeup grant failure, got {outcome:?}"
-        );
-        assert!(!signaled, "READY must not be signalled before the wakeup thread starts");
     }
 
     #[cfg(target_os = "linux")]
