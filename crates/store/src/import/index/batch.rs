@@ -27,7 +27,7 @@ pub(crate) fn offset(block: u32) -> u8 {
 }
 
 pub(crate) fn block(version: u32, offset: u8) -> Result<u32, StoreError> {
-    let block = (version & !MASK) + u32::from(offset);
+    let block = (version & !MASK) | u32::from(offset);
     if u32::from(offset) > MASK || block < version {
         return Err(StoreError::MalformedRecord);
     }
@@ -136,4 +136,20 @@ fn versions<'block, I: Iterator<Item = (u32, &'block Members)>>(
         rows.push(file::raw::storage(member, version, Some(value), usize::MAX)?);
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_refuses_out_of_range_offset_near_u32_max() {
+        let base = !MASK;
+        assert_eq!(block(base, u8::try_from(MASK).unwrap()).unwrap(), u32::MAX);
+        assert!(matches!(
+            block(base, u8::try_from(limits::SEGMENT_BLOCKS).unwrap()),
+            Err(StoreError::MalformedRecord)
+        ));
+        assert!(matches!(block(base + 1, 0), Err(StoreError::MalformedRecord)));
+    }
 }
