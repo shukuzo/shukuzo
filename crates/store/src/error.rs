@@ -389,8 +389,6 @@ pub enum StoreError {
     MalformedTrie,
     /// The caller's memory pool refused a reservation; the source gives its reason.
     MemoryAdmission(Box<dyn error::Error + Send + Sync>),
-    /// A read needs a memory admission it was not given.
-    MissingAdmission,
     /// The store keeps no authenticated ancestry for the range.
     MissingAncestry,
     /// The store keeps no authority set below the warp target.
@@ -783,7 +781,6 @@ impl StoreError {
             | Self::InvalidPrefix
             | Self::InvalidRange
             | Self::InvalidSource
-            | Self::MissingAdmission
             | Self::MissingStore { path: _ }
             | Self::MissingWarpTarget
             | Self::OccupiedPath { path: _ }
@@ -1127,7 +1124,6 @@ impl StoreError {
             Self::MalformedPage => output.write_str("kept page or row does not decode"),
             Self::MalformedRecord => output.write_str("database record does not decode"),
             Self::MalformedTrie => output.write_str("trie holds a value at an incomplete key"),
-            Self::MissingAdmission => output.write_str("read lacks its memory admission"),
             Self::MissingAncestry => output.write_str("no authenticated ancestry is kept"),
             Self::MissingAuthoritySet => {
                 output.write_str("no authority set is kept below the warp target")
@@ -1460,7 +1456,6 @@ impl error::Error for StoreError {
             | Self::MalformedPage
             | Self::MalformedRecord
             | Self::MalformedTrie
-            | Self::MissingAdmission
             | Self::MissingAncestry
             | Self::MissingAuthoritySet
             | Self::MissingBody { block: _ }
@@ -1557,16 +1552,15 @@ impl From<ExtrinsicError> for StoreError {
     }
 }
 
-// plainstyle-allow(error-from): one variant would erase the six distinct memory failures.
+// plainstyle-allow(error-from): one variant would erase the five distinct memory failures.
 impl From<MemoryError> for StoreError {
     fn from(source: MemoryError) -> Self {
         match source {
             MemoryError::InvalidLimit => Self::InvalidLimit,
-            MemoryError::Exhausted => Self::InsufficientMemory,
+            MemoryError::Exhausted | MemoryError::CannotWait => Self::InsufficientMemory,
             MemoryError::Reservation(source) => Self::MemoryAdmission(source),
             MemoryError::Overflow => Self::SizeOverflow,
             MemoryError::Allocation => Self::OutOfMemory,
-            MemoryError::CannotWait => Self::MissingAdmission,
         }
     }
 }

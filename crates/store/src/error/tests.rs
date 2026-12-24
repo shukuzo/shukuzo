@@ -82,6 +82,14 @@ fn kind_classifies_each_failure() {
             StoreError::from(arrow::error::ArrowError::ComputeError("arrays".into())),
             ErrorKind::Source,
         ),
+        (StoreError::from(shukuzo_core::memory::MemoryError::CannotWait), ErrorKind::Exhausted),
+        (
+            StoreError::InvalidValue(shukuzo_core::decode::DecodeError::Memory(
+                shukuzo_core::memory::MemoryError::CannotWait,
+            ))
+            .reservation(),
+            ErrorKind::Exhausted,
+        ),
     ] {
         let shown = error.to_string();
         assert_eq!(error.kind(), kind, "{shown}");
