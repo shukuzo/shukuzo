@@ -193,28 +193,21 @@ pub(crate) fn module(
         spawner,
         running: Arc::new(Mutex::new(BTreeMap::new())),
     });
-    let _ = module.register_async_method(
-        "transaction_v1_broadcast",
-        async |params, broadcasts, extensions| {
+    let _ =
+        module.register_method("transaction_v1_broadcast", |params, broadcasts, extensions| {
             let BroadcastParams { bytes } = crate::rpc::parameters(&params, |sequence| {
                 Ok(BroadcastParams { bytes: sequence.next().map_err(Box::new)? })
-            })
-            .map_err(RpcError::Refuse)?;
+            })?;
             let extrinsic = OpaqueExtrinsic::decode(&mut &*bytes).ok();
             let peer = extensions.get::<Connection>().cloned();
-            Ok::<_, RpcError>(broadcasts.start(connection(&extensions), peer, extrinsic))
-        },
-    )?;
-    let _ = module.register_async_method(
-        "transaction_v1_stop",
-        async |params, broadcasts, extensions| {
-            let StopParams { operation_id } = crate::rpc::parameters(&params, |sequence| {
-                Ok(StopParams { operation_id: sequence.next().map_err(Box::new)? })
-            })
-            .map_err(RpcError::Refuse)?;
-            broadcasts.stop(connection(&extensions), &operation_id)
-        },
-    )?;
+            Ok::<_, RpcError>(broadcasts.start(connection(extensions), peer, extrinsic))
+        })?;
+    let _ = module.register_method("transaction_v1_stop", |params, broadcasts, extensions| {
+        let StopParams { operation_id } = crate::rpc::parameters(&params, |sequence| {
+            Ok(StopParams { operation_id: sequence.next().map_err(Box::new)? })
+        })?;
+        broadcasts.stop(connection(extensions), &operation_id)
+    })?;
     Ok(module.remove_context())
 }
 
@@ -232,6 +225,7 @@ mod tests {
     };
     use crate::boundary::{BoundaryClient, BoundaryError};
     use crate::rpc::remote::tests;
+    use crate::rpc::server::call::{self, Inline, Shape};
 
     fn running(broadcasts: &Broadcasts, owner: usize, count: usize) {
         let mut running = broadcasts.running.lock();
@@ -351,5 +345,47 @@ mod tests {
                 assert_eq!(next.as_ref(), Some(removed));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn broadcast_and_stop_run_inline_without_serving_permits() {
+        let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+        let (client, pool) = RemoteClient::point_client_with_pool();
+        let module = module(client, pool, tasks.spawn_handle()).unwrap();
+        let calls = call::tests::calls(module, Vec::new(), 4096);
+        let _ = calls.extensions.borrow_mut().insert(calls.id);
+        let _held = calls.connection.acquire().await;
+
+        let start_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "transaction_v1_broadcast",
+            "params": ["0x"],
+        })
+        .to_string();
+        let Inline::Answered(Some(reply)) =
+            calls.inline(Shape::Single, start_body.as_bytes(), None)
+        else {
+            panic!("transaction_v1_broadcast must answer inline without waiting for a permit")
+        };
+        let started: serde_json::Value = serde_json::from_slice(&reply.into_bytes()).unwrap();
+        let operation = started["result"].as_str().unwrap();
+
+        let stop_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "transaction_v1_stop",
+            "params": [operation],
+        })
+        .to_string();
+        let Inline::Answered(Some(reply)) = calls.inline(Shape::Single, stop_body.as_bytes(), None)
+        else {
+            panic!("transaction_v1_stop must answer inline without waiting for a permit")
+        };
+        let stopped: serde_json::Value = serde_json::from_slice(&reply.into_bytes()).unwrap();
+        assert_eq!(
+            stopped["error"]["code"],
+            ErrorObjectOwned::from(ErrorBroadcast::InvalidOperationID).code()
+        );
     }
 }
