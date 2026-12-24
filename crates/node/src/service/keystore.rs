@@ -46,14 +46,8 @@ pub(crate) fn location(
         KeystoreConfig::Path { path, password } => (path.clone(), password.clone()),
         KeystoreConfig::InMemory => (config.data_path.join("keystore"), None),
     };
-    // reason: the SDK's keystore opening would report the existing file without naming the path's role.
-    if path.exists() && !path.is_dir() {
-        // plainstyle-allow(io-error-constructor): an enum still needs InvalidData for inputs.
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "keystore path must be a directory",
-        ));
-    }
+    // reason: the SDK's keystore opening would report an unusable path only after creating directories.
+    let _ = crate::service::existing_directory(&path)?;
     Ok((path, password))
 }
 

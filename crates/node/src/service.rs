@@ -409,7 +409,7 @@ pub fn resources(
 
 /// Whether a directory is at `path`, following a link; a missing name is none, and any other
 /// entry, a link to nothing among them, is refused by its path.
-fn existing_directory(path: &Path) -> Result<bool, std::io::Error> {
+pub(crate) fn existing_directory(path: &Path) -> Result<bool, std::io::Error> {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(true),
         Ok(_) => Err(not_a_directory(path)),

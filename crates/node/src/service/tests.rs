@@ -725,7 +725,7 @@ async fn a_store_behind_a_link_below_the_base_path_starts() {
     assert!(std::fs::symlink_metadata(&chains).unwrap().is_symlink());
 }
 
-/// A start whose keystore path is a file is refused before any directory is made.
+/// A start whose keystore path is a file or dangling link is refused before any directory is made.
 #[tokio::test]
 async fn an_unusable_keystore_refuses_a_start_before_any_directory_is_made() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -733,11 +733,17 @@ async fn an_unusable_keystore_refuses_a_start_before_any_directory_is_made() {
     let base = root.join("base");
     let file = root.join("keystore-file");
     std::fs::write(&file, b"file").unwrap();
-    let (mut config, document) = configured(&root, &base);
-    config.keystore = sc_service::config::KeystoreConfig::Path { path: file, password: None };
-    let Err(refused) = started(&config, &document) else { panic!("a start over the keystore") };
-    assert!(refused.contains("keystore path must be a directory"), "{refused}");
-    assert!(!base.exists(), "{refused}");
+    let dangling = root.join("keystore-link");
+    std::os::unix::fs::symlink(root.join("missing-keystore"), &dangling).unwrap();
+    for (path, expected) in
+        [(file, "is not a directory"), (dangling, "is a link whose target is missing")]
+    {
+        let (mut config, document) = configured(&root, &base);
+        config.keystore = sc_service::config::KeystoreConfig::Path { path, password: None };
+        let Err(refused) = started(&config, &document) else { panic!("a start over the keystore") };
+        assert!(refused.contains(expected), "{refused}");
+        assert!(!base.exists(), "{refused}");
+    }
 }
 
 /// A file where a new store's executor cache goes is refused before the store is created.
