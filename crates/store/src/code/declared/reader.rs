@@ -646,6 +646,10 @@ impl Definitions {
                 crate::import::check_batch(charge, *offset)?;
                 let _ = self.rows.next();
             }
+            // reason: a failed read is not the end of the run.
+            if let Some((_, failed)) = self.rows.next_if(|(_, taken)| taken.is_err()) {
+                let _ = failed?;
+            }
             return Ok(Some(DefinitionRun { key, step, states: state..=end }));
         }
     }
@@ -1505,9 +1509,47 @@ pub(crate) fn errors_at(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use redb::ReadableDatabase as _;
+    use redb::backends::InMemoryBackend;
+
     use super::*;
 
     pub(crate) fn resolved(definition: Arc<Definition>, outer: [Outer; 2]) -> Resolved {
         Resolved { definition, outer }
+    }
+
+    #[test]
+    fn a_failed_read_past_a_definition_is_not_its_end() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let backend = code::tests::Fault { bytes: InMemoryBackend::new(), read: Arc::clone(&fail) };
+        let db = redb::Builder::new().set_cache_size(0).create_with_backend(backend).unwrap();
+        // reason: retained bytes after the step spread its unchanged rows over several pages.
+        let step = Some(Declaration { prefix: None, data: Err(Unread::Version(13)) });
+        let row = (step, [0_u8; 64]).encode();
+        let write = db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(code::declared::DECLARATIONS).unwrap();
+            for state in 0_u32..512 {
+                let key = ((Kind::Storage.code(), "Alpha"), ("Item", state));
+                let _ = table.insert(key, row.as_slice()).unwrap();
+            }
+        }
+        write.commit().unwrap();
+        for failing in [false, true] {
+            let table = db.begin_read().unwrap().open_table(code::declared::DECLARATIONS).unwrap();
+            let rows = table.range(((Kind::Storage.code(), ""), ("", 0))..).unwrap();
+            let mut definitions =
+                Definitions { table, rows: rows.enumerate().peekable(), through: 1000 };
+            assert!(definitions.rows.peek().is_some());
+            fail.store(failing, Ordering::Relaxed);
+            let run = definitions.next_run(&mut Charge::default());
+            if failing {
+                assert!(matches!(run, Err(StoreError::AccessDatabase(_))));
+            } else {
+                assert_eq!(run.unwrap().unwrap().states(), &(0..=1000));
+            }
+        }
     }
 }

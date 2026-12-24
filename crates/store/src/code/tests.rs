@@ -111,9 +111,9 @@ fn captures_without_files_keep_core() {
 }
 
 #[derive(Debug)]
-struct Fault {
-    bytes: InMemoryBackend,
-    read: Arc<AtomicBool>,
+pub(crate) struct Fault {
+    pub bytes: InMemoryBackend,
+    pub read: Arc<AtomicBool>,
 }
 
 impl StorageBackend for Fault {
