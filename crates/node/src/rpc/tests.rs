@@ -22,12 +22,17 @@ use sc_rpc_api::state::StateApiServer as _;
 use sc_rpc_spec_v2::archive::ArchiveApiServer as _;
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::{allocations, wait};
+use shukuzo_workers::shared_page::Snapshot;
 use sp_blockchain::HeaderBackend as _;
+use sp_core::crypto::AccountId32;
 use sp_runtime::traits::Hash as _;
 use sp_state_machine::Backend as _;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::boundary::wire::{Request, WireError};
+use crate::boundary::{BoundaryClient, BoundaryError};
 use crate::rpc::memo::tests::{memo, rendered};
+use crate::rpc::remote::services::RemotePool;
 use crate::rpc::{ArchiveCallParams, ArchiveStorageDiffEvent, StorageDiffParams};
 
 impl crate::rpc::RemoteRpc {
@@ -167,10 +172,10 @@ pub(crate) fn runtime_client_at_fork() -> (
 #[clippy::has_significant_drop]
 pub(crate) struct RemoteFixture {
     pub client: Arc<crate::rpc::remote::client::RemoteClient>,
-    pub pool: Arc<crate::rpc::remote::services::RemotePool>,
+    pub pool: Arc<RemotePool>,
     pub system: Arc<crate::rpc::remote::services::RemoteSystem>,
     pub service_methods: Vec<&'static str>,
-    pub boundary: crate::boundary::BoundaryClient,
+    pub boundary: BoundaryClient,
     pub local_pool: Arc<crate::service::TransactionPool>,
     #[cfg(target_os = "linux")]
     pub store: Arc<shukuzo_store::Store>,
@@ -305,8 +310,7 @@ impl RemoteFixture {
         {
             initial_flags |= shukuzo_workers::shared_page::IS_BABE;
         }
-        let mut initial =
-            shukuzo_workers::shared_page::Snapshot::initial(&info.genesis_hash.0, initial_flags);
+        let mut initial = Snapshot::initial(&info.genesis_hash.0, initial_flags);
         initial.best_hash = info.best_hash.0;
         initial.best_number = info.best_number;
         initial.finalized_hash = info.finalized_hash.0;
@@ -394,7 +398,7 @@ impl RemoteFixture {
         );
         let transport: Arc<dyn crate::boundary::BoundaryTransport> =
             Arc::<crate::boundary::BoundaryPool>::clone(&boundary_pool);
-        let boundary = crate::boundary::BoundaryClient::new(transport);
+        let boundary = BoundaryClient::new(transport);
         let form_store = Arc::clone(&store);
         let receive_form: shukuzo_workers::serve::FormReceiver =
             Arc::new(move |code_hash, _file| {
@@ -842,7 +846,7 @@ pub(crate) fn clock() -> std::time::Instant {
 
 pub(crate) fn simulation(
     calls: crate::rpc::RuntimeCalls,
-    remote_pool: Arc<crate::rpc::remote::services::RemotePool>,
+    remote_pool: Arc<RemotePool>,
     serving: Arc<tokio::sync::Semaphore>,
     input: Arc<shukuzo_core::memory::Budget>,
 ) -> Arc<crate::rpc::eth::simulation::Simulation> {
@@ -3211,4 +3215,45 @@ pub(crate) async fn point_permits() -> crate::rpc::concurrency::Permits {
     crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1)
         .acquire()
         .await
+}
+
+#[tokio::test]
+async fn author_pool_methods_return_busy_on_boundary_limit() {
+    let transport = crate::rpc::remote::tests::scripted(|request, _| match request {
+        Request::PoolSnapshot(_) | Request::PoolRemove(_) => {
+            Err(BoundaryError::Remote(WireError::Limit))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let reader = crate::rpc::remote::tests::make_reader(&Snapshot::initial(&[1; 32], 0));
+    let pool = Arc::new(RemotePool::new(BoundaryClient::new(transport), reader));
+    let client = crate::rpc::remote::client::RemoteClient::point_client();
+    let serving = Arc::new(tokio::sync::Semaphore::new(1));
+    let runtime = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut module = crate::rpc::blocking_runtime_methods(client, pool, serving, runtime).unwrap();
+    let _ = module.extensions_mut().insert(DenyUnsafe::No);
+
+    for (method, params) in [
+        ("author_pendingExtrinsics", serde_json::json!([])),
+        (
+            "author_removeExtrinsic",
+            serde_json::json!([[{"hash": format!("{:#x}", sp_core::H256::repeat_byte(1))}]]),
+        ),
+        ("system_accountNextIndex", serde_json::json!([AccountId32::new([0; 32])])),
+    ] {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        let (answer, _) = module.raw_json_request(&request, 1).await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            body["error"]["code"],
+            jsonrpsee::types::ErrorCode::ServerIsBusy.code(),
+            "{method}: {body}"
+        );
+    }
 }

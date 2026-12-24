@@ -122,8 +122,8 @@ async fn broadcast(
                 end = &mut ended => {
                     if matches!(end, Ok(Ok(()))) {
                         let invalid = core::iter::once((pool.hash_of(&extrinsic), None)).collect();
-                        let removal = move || pool.report_invalid(None, invalid);
-                        // Only the runtime's shutdown cancels the removal.
+                        let removal = move || pool.remove_invalid(None, invalid);
+                        // Only runtime shutdown or a boundary refusal skips the removal.
                         let _ = crate::blocking::run(removal).await.ok();
                     }
                     return;

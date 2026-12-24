@@ -11,4 +11,4 @@ mod metadata;
 pub mod services;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

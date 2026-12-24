@@ -33,16 +33,16 @@ use jsonrpsee::core::server::MethodCallback;
 use jsonrpsee::core::{BoxError, RegisterMethodError};
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Params, ParamsSequence};
 use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionCloseResponse};
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
 use sc_client_api::backend::TrieCacheContext;
 use sc_client_api::{Backend as _, CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
 use sc_rpc::utils::Subscription;
-use sc_rpc_api::author::AuthorApiServer as _;
 use sc_rpc_api::chain;
 use sc_rpc_api::state::Error;
 use sc_rpc_spec_v2::archive;
 use sc_service::config::{Multiaddr, PrometheusConfig};
 use sc_service::{ChainSpec, SpawnTaskHandle};
+use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shukuzo_core::block::{Block, Header};
@@ -60,7 +60,7 @@ use sp_core::traits::CallContext;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
 use sp_storage::ChildInfo;
-use substrate_frame_rpc_system::SystemApiServer as _;
+use substrate_frame_rpc_system::{AccountNonceApi as _, SystemApiServer as _};
 use substrate_prometheus_endpoint::Registry;
 use tokio::sync::{mpsc, oneshot};
 
@@ -532,8 +532,6 @@ pub fn build(params: RemoteRpcParams<'_, '_>) -> Result<RemoteRpc, sc_service::E
         blocking_runtime_methods(
             Arc::clone(&client),
             Arc::clone(&pool),
-            keystore_ptr,
-            Arc::new(spawner.clone()),
             Arc::clone(&serving),
             Arc::clone(&runtime_slots),
         )
@@ -840,9 +838,17 @@ async fn admitted<T: Send + 'static, F: FnOnce() -> Result<T, RpcError> + Send +
     .map_err(RpcError::Task)?
 }
 
+fn pool_boundary_error(error: BoundaryError) -> RpcError {
+    if matches!(error, BoundaryError::Remote(WireError::Limit)) {
+        return RpcError::Busy;
+    }
+    RpcError::Boundary(Box::new(error))
+}
+
 struct BlockingRuntime {
+    client: Arc<RemoteClient>,
     system: substrate_frame_rpc_system::System<RemotePool, RemoteClient, Block>,
-    author: sc_rpc::author::Author<RemotePool, RemoteClient>,
+    pool: Arc<RemotePool>,
     serving: Arc<tokio::sync::Semaphore>,
     runtime: Arc<tokio::sync::Semaphore>,
 }
@@ -863,15 +869,8 @@ impl BlockingRuntime {
             async |params, context, ext| {
                 let AccountParams { account } = parameters(&params, |sequence| {
                     Ok(AccountParams { account: sequence.next().map_err(Box::new)? })
-                })
-                .map_err(RpcError::Refuse)?;
-                context
-                    .run(&ext, move |runtime| {
-                        // reason: `System::nonce` has no `.await` points; it executes `account_nonce` inline.
-                        futures::executor::block_on(runtime.system.nonce(account))
-                            .map_err(|error| RpcError::Refuse(Box::new(error)))
-                    })
-                    .await
+                })?;
+                context.run(&ext, move |runtime| runtime.next_index(&account)).await
             },
         )?;
         module.register_alias("account_nextIndex", "system_accountNextIndex")?;
@@ -881,8 +880,7 @@ impl BlockingRuntime {
                     extrinsic: sequence.next().map_err(Box::new)?,
                     at: sequence.optional_next().map_err(Box::new)?,
                 })
-            })
-            .map_err(RpcError::Refuse)?;
+            })?;
             let ext_for_work = ext.clone();
             context
                 .run(&ext, move |runtime| {
@@ -901,45 +899,97 @@ impl BlockingRuntime {
     }
 
     fn register_author(module: &mut RpcModule<Self>) -> Result<(), RegisterMethodError> {
-        let _ =
-            module.register_blocking_method("author_removeExtrinsic", |params, context, ext| {
-                let RemoveExtrinsicParams { bytes_or_hash } = parameters(&params, |sequence| {
-                    Ok(RemoveExtrinsicParams { bytes_or_hash: sequence.next().map_err(Box::new)? })
-                })
-                .map_err(RpcError::Refuse)?;
-                context
-                    .author
-                    .remove_extrinsic(&ext, bytes_or_hash)
-                    .map_err(|error| RpcError::Refuse(Box::new(ErrorObjectOwned::from(error))))
+        let _ = module.register_blocking_method("author_pendingExtrinsics", |_, context, _| {
+            context.pending_extrinsics()
+        })?;
+        let _ = module
+            .register_blocking_method("author_removeExtrinsic", |params, context, ext| {
+                context.remove_extrinsic(&params, &ext)
             })?;
         Ok(())
+    }
+
+    fn next_index(&self, account: &AccountId32) -> Result<u32, RpcError> {
+        let ready = self.pool.ready_transactions().map_err(pool_boundary_error)?;
+        let best = self.client.info().best_hash;
+        let mut nonce =
+            self.client.runtime_api().account_nonce(best, account.clone()).map_err(|error| {
+                RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
+                    i32::from(substrate_frame_rpc_system::Error::RuntimeError),
+                    "Unable to query nonce.",
+                    Some(format!("{error}")),
+                )))
+            })?;
+        let mut tag = (account, nonce).encode();
+        // reason: ready transactions of one account come in nonce order.
+        for transaction in ready {
+            if transaction.provides().first() == Some(&tag) {
+                nonce += 1;
+                tag = (account, nonce).encode();
+            }
+        }
+        Ok(nonce)
+    }
+
+    fn pending_extrinsics(&self) -> Result<Vec<sp_core::Bytes>, RpcError> {
+        let ready = self.pool.ready_transactions().map_err(pool_boundary_error)?;
+        Ok(ready.into_iter().map(|tx| sp_core::Bytes(tx.data().encode())).collect())
+    }
+
+    fn remove_extrinsic(
+        &self,
+        params: &Params<'_>,
+        ext: &Extensions,
+    ) -> Result<Vec<H256>, RpcError> {
+        let RemoveExtrinsicParams { bytes_or_hash } = parameters(params, |sequence| {
+            Ok(RemoveExtrinsicParams { bytes_or_hash: sequence.next().map_err(Box::new)? })
+        })?;
+        sc_rpc_api::check_if_safe(ext).map_err(|error| {
+            RpcError::Refuse(Box::new(ErrorObjectOwned::from(
+                sc_rpc_api::author::error::Error::from(error),
+            )))
+        })?;
+        let mut invalid = sc_transaction_pool_api::TxInvalidityReportMap::new();
+        for item in bytes_or_hash {
+            let hash = match item {
+                sc_rpc_api::author::hash::ExtrinsicOrHash::Hash(hash) => hash,
+                sc_rpc_api::author::hash::ExtrinsicOrHash::Extrinsic(bytes) => {
+                    let extrinsic =
+                        sp_runtime::OpaqueExtrinsic::decode(&mut &bytes[..]).map_err(|error| {
+                            RpcError::Refuse(Box::new(ErrorObjectOwned::from(
+                                sc_rpc_api::author::error::Error::BadFormat(error),
+                            )))
+                        })?;
+                    self.pool.hash_of(&extrinsic)
+                }
+            };
+            let _ = invalid.insert(hash, None);
+        }
+        let removed = self.pool.remove_invalid(None, invalid).map_err(pool_boundary_error)?;
+        Ok(removed.into_iter().map(|tx| *tx.hash()).collect())
     }
 }
 
 /// SDK methods that call the runtime or block on the transaction pool worker directly on the
-/// caller's thread (`system_accountNextIndex`, `system_dryRun`, `author_removeExtrinsic`): the
-/// runtime-calling methods are pool-exempt async methods that acquire an off-chain runtime slot
-/// before a serving-pool permit and run on a blocking thread, while `author_removeExtrinsic` uses
-/// normal pool admission on a blocking thread.
+/// caller's thread (`system_accountNextIndex`, `system_dryRun`, `author_pendingExtrinsics`,
+/// `author_removeExtrinsic`): the runtime-calling methods are pool-exempt async methods that
+/// acquire an off-chain runtime slot before a serving-pool permit and run on a blocking thread,
+/// while the author pool methods use normal pool admission on a blocking thread.
 fn blocking_runtime_methods(
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
-    keystore: sp_keystore::KeystorePtr,
-    spawner: sc_rpc::SubscriptionTaskExecutor,
     serving: Arc<tokio::sync::Semaphore>,
     runtime: Arc<tokio::sync::Semaphore>,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
-    let context = BlockingRuntime {
-        system: substrate_frame_rpc_system::System::new(Arc::clone(&client), Arc::clone(&pool)),
-        author: sc_rpc::author::Author::new(client, pool, keystore, spawner),
-        serving,
-        runtime,
-    };
+    let system = substrate_frame_rpc_system::System::new(Arc::clone(&client), Arc::clone(&pool));
+    let context = BlockingRuntime { client, system, pool, serving, runtime };
     let mut module = RpcModule::new(context);
     BlockingRuntime::register_system(&mut module)?;
     BlockingRuntime::register_author(&mut module)?;
-    let pool_exempt: Vec<_> =
-        module.method_names().filter(|name| *name != "author_removeExtrinsic").collect();
+    let pool_exempt: Vec<_> = module
+        .method_names()
+        .filter(|name| !matches!(*name, "author_removeExtrinsic" | "author_pendingExtrinsics"))
+        .collect();
     Ok(answer::pool_exempt(module.remove_context(), &pool_exempt))
 }
 

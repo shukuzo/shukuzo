@@ -241,6 +241,37 @@ impl RemotePool {
         Ok(self.try_cached_snapshot()?.ready.clone())
     }
 
+    /// Removes invalid or cancelled transactions via `PoolRemove`, propagating boundary errors.
+    pub(crate) fn remove_invalid(
+        &self,
+        at: Option<&H256>,
+        invalid_tx_errors: TxInvalidityReportMap<H256>,
+    ) -> Result<Vec<Arc<RemoteTransaction>>, BoundaryError> {
+        let report = PoolRemoveRequest::from_invalidity(at, invalid_tx_errors);
+        if report.is_noop() {
+            return Ok(Vec::new());
+        }
+        let mut output = Vec::new();
+        let mut momentary = report.momentary.into_iter().peekable();
+        let mut invalid = report.invalid.into_iter().peekable();
+        // Bound: each iteration drains up to DEFAULT_POOL_COUNT hashes across both lists.
+        while momentary.peek().is_some() || invalid.peek().is_some() {
+            let chunk_momentary: Vec<H256> =
+                momentary.by_ref().take(pool::DEFAULT_POOL_COUNT).collect();
+            let remaining = pool::DEFAULT_POOL_COUNT - chunk_momentary.len();
+            let chunk_invalid: Vec<H256> = invalid.by_ref().take(remaining).collect();
+            let removed = self.client.call(PoolRemoveRequest {
+                at: report.at,
+                momentary: chunk_momentary,
+                invalid: chunk_invalid,
+            })?;
+            for wire in removed {
+                output.push(Arc::new(RemoteTransaction::decode(wire)?));
+            }
+        }
+        Ok(output)
+    }
+
     /// Returns the native block hash and all ready + future transactions from one pool publication,
     /// or `None` when the pool is parked.
     pub fn inventory(&self) -> Result<Option<PoolInventory>, BoundaryError> {
@@ -749,34 +780,8 @@ impl TransactionPool for RemotePool {
         at: Option<H256>,
         invalid_tx_errors: TxInvalidityReportMap<Self::Hash>,
     ) -> Vec<Arc<Self::InPoolTransaction>> {
-        let report = PoolRemoveRequest::from_invalidity(at.as_ref(), invalid_tx_errors);
-        if report.is_noop() {
-            return Vec::new();
-        }
-        let mut output = Vec::new();
-        let mut momentary = report.momentary.into_iter().peekable();
-        let mut invalid = report.invalid.into_iter().peekable();
-        // Bound: each iteration drains up to DEFAULT_POOL_COUNT hashes across both lists.
-        while momentary.peek().is_some() || invalid.peek().is_some() {
-            let chunk_momentary: Vec<H256> =
-                momentary.by_ref().take(pool::DEFAULT_POOL_COUNT).collect();
-            let remaining = pool::DEFAULT_POOL_COUNT - chunk_momentary.len();
-            let chunk_invalid: Vec<H256> = invalid.by_ref().take(remaining).collect();
-            let removed = self
-                .client
-                .call(PoolRemoveRequest {
-                    at: report.at,
-                    momentary: chunk_momentary,
-                    invalid: chunk_invalid,
-                })
-                .expect("boundary pool remove call succeeds on live connection");
-            for wire in removed {
-                let tx = RemoteTransaction::decode(wire)
-                    .expect("boundary pool remove reply carries valid encoded extrinsics");
-                output.push(Arc::new(tx));
-            }
-        }
-        output
+        self.remove_invalid(at.as_ref(), invalid_tx_errors)
+            .expect("boundary pool remove call succeeds on live connection")
     }
 
     async fn ready_at_with_timeout(
@@ -882,7 +887,11 @@ impl fmt::Debug for RemoteSystem {
 
 #[cfg(test)]
 mod tests {
+    use shukuzo_workers::shared_page::Snapshot;
+
     use super::*;
+    use crate::boundary::wire::Request;
+    use crate::rpc::remote::tests;
 
     #[test]
     fn a_watcher_without_a_reader_still_reaches_its_terminal_status() {
@@ -905,5 +914,23 @@ mod tests {
             assert!(!deliver_step(&mut watcher, &step(last, true), &mut false));
         }
         drop(unread);
+    }
+
+    #[test]
+    fn remove_invalid_and_ready_transactions_propagate_boundary_limit() {
+        let transport = tests::scripted(|request, _| match request {
+            Request::PoolSnapshot(_) | Request::PoolRemove(_) => {
+                Err(BoundaryError::Remote(WireError::Limit))
+            }
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let reader = tests::make_reader(&Snapshot::initial(&[1; 32], 0));
+        let pool = RemotePool::new(BoundaryClient::new(transport), reader);
+
+        assert!(matches!(pool.ready_transactions(), Err(BoundaryError::Remote(WireError::Limit))));
+        assert!(matches!(
+            pool.remove_invalid(None, core::iter::once((H256::repeat_byte(7), None)).collect()),
+            Err(BoundaryError::Remote(WireError::Limit))
+        ));
     }
 }
