@@ -1134,7 +1134,7 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
     let (store, _) = restored(directory.path());
     let sql =
         wait::completed("the SQL server starts", crate::setup::SqlServer::start(store, None)).await;
-    tokio::time::timeout(wait::ANSWER, async {
+    wait::completed("every statement entry answers", async {
         let server = sql.server();
         for transaction_id in
             [None, Some(bytes::Bytes::new()), Some(bytes::Bytes::from_static(&[1, 2, 3])), None]
@@ -1164,8 +1164,7 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
             );
         }
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
