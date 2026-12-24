@@ -1169,15 +1169,19 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
     assert_eq!(rows.column(0).as_fixed_size_binary().value(0), digest);
     assert_eq!(rows.column(1).as_fixed_size_binary().value(0), value);
 
-    let in_list = tests::rows(
-        &mut session,
-        "SELECT value IN ('0x01020304', '0x00000000') FROM Measure.Digest",
-    )
-    .await;
-    assert_eq!(
-        ScalarValue::try_from_array(in_list.column(0), 0).unwrap(),
-        ScalarValue::Boolean(Some(true))
-    );
+    for list in [
+        "value IN ('0x01020304', '0x00000000')",
+        "'0x01020304' IN (value, '0x00000000')",
+        "'0x01020304' IN ('0x00000000', value)",
+    ] {
+        let in_list =
+            tests::rows(&mut session, &format!("SELECT {list} FROM Measure.Digest")).await;
+        assert_eq!(
+            ScalarValue::try_from_array(in_list.column(0), 0).unwrap(),
+            ScalarValue::Boolean(Some(true)),
+            "{list}"
+        );
+    }
 
     let sql = "EXPLAIN SELECT value FROM chain.Measure.Digest VERSION AS OF 4095";
     let plan = session.execute(sql, Vec::new()).await.unwrap();

@@ -383,20 +383,17 @@ impl Comparisons {
 
 fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let mut changed = false;
-    if convertible(&input.expr, schema)? {
-        for value in &input.list {
-            if let Some(width) = conversion(&input.expr, value, schema)? {
-                *input.expr = convert(*input.expr, width)?;
-                changed = true;
-            }
+    for value in &input.list {
+        if let Some(width) = conversion(&input.expr, value, schema)? {
+            *input.expr = convert(*input.expr, width)?;
+            changed = true;
         }
-    } else {
-        for value in &mut input.list {
-            if let Some(width) = conversion(value, &input.expr, schema)? {
-                let text = core::mem::replace(value, Expr::Literal(ScalarValue::Null, None));
-                *value = convert(text, width)?;
-                changed = true;
-            }
+    }
+    for value in &mut input.list {
+        if let Some(width) = conversion(value, &input.expr, schema)? {
+            let text = core::mem::replace(value, Expr::Literal(ScalarValue::Null, None));
+            *value = convert(text, width)?;
+            changed = true;
         }
     }
     Ok(Transformed::new(
