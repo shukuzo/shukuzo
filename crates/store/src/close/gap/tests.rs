@@ -1327,6 +1327,7 @@ fn stale_gap_rows_are_not_recorded() {
                 .unwrap()
                 .map(|row| row.value())
         };
+        let written_file = written.record.file;
         let before = (crate::store::tests::finalization::snapshot(&store), catalogue_revision());
         let published = store.core().published.load_full();
         let recorded = gap::record(
@@ -1350,6 +1351,10 @@ fn stale_gap_rows_are_not_recorded() {
                 before
             );
             assert!(Arc::ptr_eq(&store.core().published.load_full(), &published));
+            assert!(
+                !store.core().shared.directory.join(written_file.name()).exists(),
+                "outdated gap::record must unlink orphaned written file"
+            );
         }
         if retry {
             gap::bodies(&store, range.clone()).unwrap();
@@ -1388,4 +1393,38 @@ fn failed_proof_commit_ends_store_progress_with_its_error() {
         .append_justification(headers[0].hash(), (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))
         .unwrap_err();
     crate::store::tests::ended_with(&store, &error);
+}
+
+#[test]
+fn gap_record_marks_written_files_checked() {
+    let (_directory, store, _, _, headers, _) = finalized_rows();
+    let range = headers[0].number..=headers[1].number;
+    let state = store.state().unwrap();
+    let written = gap::headers(&store, &state, range).unwrap();
+    drop(state);
+    let file = written.record.file;
+    store.core().shared.checked.lock().damaged(&file.hash());
+    assert!(store.core().shared.checked.lock().is_damaged(&file.hash()));
+    assert!(gap::record(&store, vec![written], None, |_, _, _, _, _| Ok(())).unwrap());
+    assert!(!store.core().shared.checked.lock().is_damaged(&file.hash()));
+}
+
+/// A proof whose block file another writer replaced meanwhile is refused, not dropped, and leaves
+/// the file the other writer recorded.
+#[test]
+fn a_proof_for_a_replaced_block_file_is_refused() {
+    let (_directory, store, _, from, [first, last], proof) = finalized_rows();
+    assert!(crate::testing::close_gap_blocks(&store, from..=last.number).unwrap());
+    let number = first.number;
+    let proved = [gap::Proved { hash: first.hash(), header: first, proof }];
+    let appended = gap::advanced_appended(&store).unwrap();
+    let directory = &store.core().shared.directory;
+    let other = gap::prepare_justifications(&store, directory, &proved, appended).unwrap();
+    let writer = Arc::clone(&store);
+    store.inject(crate::store::Site::Written, move || {
+        assert!(gap::record(&writer, other, None, |_, _, _, _, _| Ok(())).unwrap());
+    });
+    let refused = gap::justifications(&store, &proved, |_, _, _, _, _| Ok(()));
+    assert!(matches!(refused, Err(crate::StoreError::CatalogueMismatch)), "{refused:?}");
+    assert_eq!(proof_counts(&file_proofs(&store, number)), [u64::from(appended)]);
 }

@@ -296,10 +296,26 @@ pub(crate) fn record<
     if !written.is_empty() {
         crate::close::synced(&store.core().shared.directory, &store.core().writes);
     }
-    let _files_guard = store.core().files.write();
+    let mut generated = Vec::with_capacity(written.len());
+    for file in &written {
+        crate::close::checked(store.core(), &file.record.file);
+        generated.push(crate::pin::identity(
+            store.core(),
+            &(file.kind.clone(), *file.record.range.blocks().start()),
+            &file.record.file,
+        )?);
+    }
+    store.core().reach(crate::store::Site::Written);
+    let files_guard = store.core().files.write();
     let writing = store.core().writing.lock();
     let transaction = store.core().db.begin_write()?;
     if crate::close::outdated(&transaction, revisions, written.iter().map(|file| &file.removed))? {
+        drop(transaction);
+        drop(writing);
+        for identity in generated {
+            identity.retire();
+        }
+        crate::prune::retired(store, &files_guard)?;
         return Ok(false);
     }
     crate::close::publish(store, transaction, |transaction, next, files, metadata, revision| {
@@ -403,7 +419,7 @@ pub(crate) fn justifications<
     let appended = advanced_appended(store)?;
     let written = prepare_justifications(store, &store.core().shared.directory, proofs, appended)?;
     let kind = Kind::Chain(file::Chain::Block);
-    let _ = record(store, written, None, |transaction, next, files, rows, metadata| {
+    if !record(store, written, None, |transaction, next, files, rows, metadata| {
         if !proofs.is_empty() {
             let _ = metadata.insert(crate::store::APPENDED, appended)?;
         }
@@ -427,7 +443,9 @@ pub(crate) fn justifications<
             }
         }
         also(transaction, files, rows, &mut bodies, metadata)
-    })?;
+    })? {
+        return Err(StoreError::CatalogueMismatch);
+    }
     Ok(())
 }
 
