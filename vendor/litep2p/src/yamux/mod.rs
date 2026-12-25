@@ -40,3 +40,47 @@ pub const DEFAULT_CREDIT: u32 = 256 * 1024; // as per yamux specification
 ///
 /// This enables a very basic form of backpressure on the creation of streams.
 const MAX_ACK_BACKLOG: usize = 256;
+
+/// Streams a connection may have open at once.
+const MAX_STREAMS: usize = 128;
+
+/// `config` with a bound on the unread data one peer can make this node hold: the window every
+/// stream starts with, and as much again for the streams that need a larger one.
+pub(crate) fn bounded(mut config: Config) -> Config {
+    config
+        .set_max_num_streams(MAX_STREAMS)
+        .set_max_connection_receive_window(Some(2 * MAX_STREAMS * DEFAULT_CREDIT as usize));
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{AsyncWriteExt, StreamExt};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn streams_of_a_peer_are_bounded() {
+        let (near, far) = tokio::io::duplex(1024);
+        let (mut control, mut near) = Control::new(Connection::new(
+            near.compat(),
+            Config::default(),
+            Mode::Client,
+        ));
+        let mut far = Connection::new(far.compat(), bounded(Config::default()), Mode::Server);
+        tokio::spawn(async move { while near.next().await.is_some() {} });
+        tokio::spawn(async move {
+            for _ in 0..=MAX_STREAMS {
+                let mut stream = control.open_stream().await.unwrap();
+                stream.write_all(b"held").await.unwrap();
+                std::mem::forget(stream);
+            }
+        });
+
+        let mut accepted = Vec::new();
+        while let Some(Ok(stream)) = std::future::poll_fn(|cx| far.poll_next_inbound(cx)).await {
+            accepted.push(stream);
+        }
+        assert_eq!(accepted.len(), MAX_STREAMS);
+    }
+}

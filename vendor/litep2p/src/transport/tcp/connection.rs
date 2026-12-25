@@ -467,7 +467,11 @@ impl TcpConnection {
                 .await?;
         tracing::trace!(target: LOG_TARGET, "`yamux` negotiated");
 
-        let connection = crate::yamux::Connection::new(stream.inner(), yamux_config, role.into());
+        let connection = crate::yamux::Connection::new(
+            stream.inner(),
+            crate::yamux::bounded(yamux_config),
+            role.into(),
+        );
         let (control, connection) = crate::yamux::Control::new(connection);
 
         let address = match address {

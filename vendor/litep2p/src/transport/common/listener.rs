@@ -51,10 +51,6 @@ const LOG_TARGET: &str = "litep2p::transport::listener";
 /// Backoff delay before retrying accept after a listener-level failure such as `EMFILE`.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// Receive buffer bound requested on accepted P2P TCP sockets (256 KiB requested; doubled and
-/// clamped by Linux `net.core.rmem_max`, e.g. 425,984 B effective at default 212,992 B `rmem_max`).
-const ACCEPTED_RECV_BUFFER_BYTES: usize = 256 * 1024;
-
 /// Probes that end a connection whose peer went away without closing it, which is how every
 /// connection looks to a machine that wakes from sleep.
 const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
@@ -545,9 +541,7 @@ fn multiaddr_to_socket_address(
 fn configure_accepted_socket(stream: &TcpStream) -> io::Result<()> {
     let sock = socket2::SockRef::from(stream);
     sock.set_linger(Some(Duration::ZERO))?;
-    sock.set_recv_buffer_size(ACCEPTED_RECV_BUFFER_BYTES)?;
-    sock.set_tcp_keepalive(&KEEPALIVE)?;
-    Ok(())
+    sock.set_tcp_keepalive(&KEEPALIVE)
 }
 
 /// Upper bound spent waiting for peer EOF and send-queue ACK on a clean disconnect before
@@ -572,7 +566,7 @@ pub(crate) async fn graceful_shutdown<
     .await;
 }
 
-const CLEAN_CLOSE_DRAIN_CAP: usize = ACCEPTED_RECV_BUFFER_BYTES;
+const CLEAN_CLOSE_DRAIN_CAP: usize = 256 * 1024;
 const CLEAN_CLOSE_SCRATCH_BYTES: usize = 256;
 const CLEAN_CLOSE_DRAIN_POLL: Duration = Duration::from_millis(5);
 
@@ -1203,7 +1197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_socket_sets_linger_and_bounded_recv_buffer() {
+    async fn accepted_socket_sets_linger_and_leaves_its_buffer_to_the_kernel() {
         let address: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
         let (mut listener, listen_addresses, _) =
             SocketListener::new::<TcpAddress>(vec![address], true, true);
@@ -1219,10 +1213,16 @@ mod tests {
         assert_eq!(sock.linger().unwrap(), Some(Duration::ZERO));
         assert!(sock.keepalive().unwrap());
         assert_eq!(sock.keepalive_time().unwrap(), Duration::from_secs(30));
-        let rcvbuf = sock.recv_buffer_size().unwrap();
-        assert!(
-            (ACCEPTED_RECV_BUFFER_BYTES..=2 * ACCEPTED_RECV_BUFFER_BYTES).contains(&rcvbuf),
-            "SO_RCVBUF={rcvbuf} outside expected bounded range",
+
+        let plain = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (accepted, client) = tokio::join!(
+            plain.accept(),
+            TcpStream::connect(plain.local_addr().unwrap())
+        );
+        let _client = client.unwrap();
+        assert_eq!(
+            sock.recv_buffer_size().unwrap(),
+            socket2::SockRef::from(&accepted.unwrap().0).recv_buffer_size().unwrap(),
         );
         assert!(is_descriptor_exhaustion(&io::Error::from_raw_os_error(libc::EMFILE)));
         assert!(is_descriptor_exhaustion(&io::Error::from_raw_os_error(libc::ENFILE)));
