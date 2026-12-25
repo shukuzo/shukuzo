@@ -70,8 +70,9 @@ async fn response(module: &RpcModule<()>, method: &str, params: Value) -> Value 
 }
 
 async fn raw_response(module: &RpcModule<()>, request: &str) -> Value {
+    let answer = module.raw_json_request(request, 1);
     let (response, _) =
-        tokio::time::timeout(ANSWER, module.raw_json_request(request, 1)).await.unwrap().unwrap();
+        shukuzo_test_utils::wait::completed("the module answers", answer).await.unwrap();
     let response: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(response["jsonrpc"], "2.0");
     assert_eq!(response["id"], 1);
