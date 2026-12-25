@@ -251,7 +251,10 @@ impl Substream {
             substream,
             codec,
             substream_id,
-            read_buffer: BytesMut::zeroed(1024),
+            read_buffer: match codec {
+                ProtocolCodec::Identity(payload_size) => BytesMut::zeroed(payload_size),
+                _ => BytesMut::new(),
+            },
             offset: 0usize,
             pending_frames: VecDeque::new(),
             current_frame_size: None,
@@ -548,17 +551,15 @@ impl Stream for Substream {
                                 return Poll::Ready(None);
                             }
 
-                            if nread == payload_size {
-                                let mut payload = std::mem::replace(
+                            this.offset += nread;
+                            if this.offset == payload_size {
+                                let payload = std::mem::replace(
                                     &mut this.read_buffer,
                                     BytesMut::zeroed(payload_size),
                                 );
-                                payload.truncate(payload_size);
                                 this.offset = 0usize;
 
                                 return Poll::Ready(Some(Ok(payload)));
-                            } else {
-                                this.offset += read_buf.filled().len();
                             }
                         }
                         Err(error) => return Poll::Ready(Some(Err(error.into()))),
@@ -905,6 +906,19 @@ mod tests {
             ),
             remote,
         )
+    }
+
+    #[tokio::test]
+    async fn payload_of_fixed_size_arrives_in_parts() {
+        let (mut substream, mut remote) = substream(ProtocolCodec::Identity(2000)).await;
+        tokio::spawn(async move {
+            for part in [[1u8; 1000], [2u8; 1000]] {
+                futures::AsyncWriteExt::write_all(&mut remote, &part).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        let payload = substream.next().await.unwrap().unwrap();
+        assert_eq!(payload, [[1u8; 1000], [2u8; 1000]].concat());
     }
 
     #[tokio::test]
