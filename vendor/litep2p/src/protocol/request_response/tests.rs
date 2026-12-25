@@ -30,7 +30,7 @@ use crate::{
     },
     substream::Substream,
     transport::{
-        manager::{limits::ConnectionLimitsConfig, TransportManager},
+        manager::{limits::ConnectionLimitsConfig, SupportedTransport, TransportManager},
         KEEP_ALIVE_TIMEOUT,
     },
     types::{RequestId, SubstreamId},
@@ -51,7 +51,7 @@ fn protocol() -> (
 ) {
     let (manager, handle) = TransportManager::new(
         Keypair::generate(),
-        HashSet::new(),
+        HashSet::from_iter([SupportedTransport::Tcp]),
         BandwidthSink::new(),
         8usize,
         ConnectionLimitsConfig::default(),
@@ -304,4 +304,47 @@ async fn request_failure_reported_once() {
         event => panic!("read an unexpected event from handle: {event:?}"),
     })
     .await;
+}
+
+// every request made while the peer is being dialed is answered, also when the dial fails
+#[tokio::test]
+async fn requests_waiting_for_a_dial_all_fail() {
+    for connected in [false, true] {
+        let (mut protocol, mut handle, manager, _tx) = protocol();
+        let mut manager = Some(manager);
+        let peer = PeerId::random();
+        protocol.service.add_known_address(
+            &peer,
+            std::iter::once("/ip4/127.0.0.1/tcp/8888".parse().unwrap()),
+        );
+
+        for request_id in [1usize, 2] {
+            protocol
+                .on_send_request(
+                    peer,
+                    RequestId::from(request_id),
+                    vec![1, 2, 3, 4],
+                    DialOptions::Dial,
+                    None,
+                )
+                .unwrap();
+            // Only the first request asks the manager for a dial.
+            manager.take();
+        }
+
+        // The service does not know the connection, so opening the substreams fails.
+        if connected {
+            protocol.on_connection_established(peer).await.unwrap();
+        } else {
+            protocol.on_dial_failure(peer).await;
+        }
+
+        for expected in [1usize, 2] {
+            match futures::poll!(handle.next()) {
+                Poll::Ready(Some(RequestResponseEvent::RequestFailed { request_id, .. })) =>
+                    assert_eq!(request_id, RequestId::from(expected)),
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
+    }
 }

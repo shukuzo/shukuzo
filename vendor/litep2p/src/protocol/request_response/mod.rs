@@ -173,7 +173,7 @@ pub(crate) struct RequestResponseProtocol {
     >,
 
     /// Pending dials for outbound requests.
-    pending_dials: HashMap<PeerId, RequestContext>,
+    pending_dials: HashMap<PeerId, Vec<RequestContext>>,
 
     /// TX channel for sending events to the user protocol.
     event_tx: Sender<InnerRequestResponseEvent>,
@@ -231,64 +231,15 @@ impl RequestResponseProtocol {
             return Err(Error::PeerAlreadyExists(peer));
         };
 
-        match self.pending_dials.remove(&peer) {
-            None => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?peer,
-                    protocol = %self.protocol,
-                    "peer connected without pending dial",
-                );
-                entry.insert(PeerContext::new());
+        entry.insert(PeerContext::new());
+
+        for context in self.pending_dials.remove(&peer).unwrap_or_default() {
+            let request_id = context.request_id;
+
+            // The connection may already have been closed by the keep-alive timeout.
+            if let Err(error) = self.open_request_substream(context) {
+                self.report_request_failure(peer, request_id, error).await?;
             }
-            Some(context) => match self.service.open_substream(peer) {
-                Ok(substream_id) => {
-                    tracing::trace!(
-                        target: LOG_TARGET,
-                        ?peer,
-                        protocol = %self.protocol,
-                        request_id = ?context.request_id,
-                        ?substream_id,
-                        "dial succeeded, open substream",
-                    );
-
-                    entry.insert(PeerContext {
-                        active: HashSet::from_iter([context.request_id]),
-                        active_inbound: HashMap::new(),
-                    });
-                    self.pending_outbound.insert(
-                        substream_id,
-                        RequestContext::new(
-                            peer,
-                            context.request_id,
-                            context.request,
-                            context.fallback,
-                        ),
-                    );
-                }
-                // only reason the substream would fail to open would be that the connection
-                // would've been reported to the protocol with enough delay that the keep-alive
-                // timeout had expired and no other protocol had opened a substream to it, causing
-                // the connection to be closed
-                Err(error) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        ?peer,
-                        protocol = %self.protocol,
-                        request_id = ?context.request_id,
-                        ?error,
-                        "failed to open substream",
-                    );
-
-                    return self
-                        .report_request_failure(
-                            peer,
-                            context.request_id,
-                            RequestResponseError::Rejected(error.into()),
-                        )
-                        .await;
-                }
-            },
         }
 
         Ok(())
@@ -305,7 +256,7 @@ impl RequestResponseProtocol {
             tracing::error!(
                 target: LOG_TARGET,
                 ?peer,
-                "Peer does not exist or substream open failed during connection establishment",
+                "peer does not exist",
             );
             return;
         };
@@ -624,13 +575,9 @@ impl RequestResponseProtocol {
     }
 
     async fn on_dial_failure(&mut self, peer: PeerId) {
-        if let Some(context) = self.pending_dials.remove(&peer) {
+        for context in self.pending_dials.remove(&peer).unwrap_or_default() {
             tracing::debug!(target: LOG_TARGET, ?peer, protocol = %self.protocol, "failed to dial peer");
 
-            let _ = self
-                .peers
-                .get_mut(&peer)
-                .map(|peer_context| peer_context.active.remove(&context.request_id));
             let _ = self
                 .report_request_failure(
                     peer,
@@ -727,7 +674,9 @@ impl RequestResponseProtocol {
             "send request to remote peer",
         );
 
-        let Some(context) = self.peers.get_mut(&peer) else {
+        let context = RequestContext::new(peer, request_id, request, fallback);
+
+        if !self.peers.contains_key(&peer) {
             match dial_options {
                 DialOptions::Reject => {
                     tracing::debug!(
@@ -741,6 +690,10 @@ impl RequestResponseProtocol {
 
                     return Err(RequestResponseError::NotConnected);
                 }
+                DialOptions::Dial if self.pending_dials.contains_key(&peer) => {
+                    self.pending_dials.entry(peer).or_default().push(context);
+                    return Ok(());
+                }
                 DialOptions::Dial => match self.service.dial(&peer) {
                     Ok(_) => {
                         tracing::trace!(
@@ -751,10 +704,7 @@ impl RequestResponseProtocol {
                             "started dialing peer",
                         );
 
-                        self.pending_dials.insert(
-                            peer,
-                            RequestContext::new(peer, request_id, request, fallback),
-                        );
+                        self.pending_dials.entry(peer).or_default().push(context);
                         return Ok(());
                     }
                     Err(error) => {
@@ -772,19 +722,28 @@ impl RequestResponseProtocol {
                     }
                 },
             }
-        };
+        }
 
-        // open substream and push it pending outbound substreams
-        // once the substream is opened, send the request.
+        self.open_request_substream(context)
+    }
+
+    /// Open the substream on which the request is sent once it is open.
+    fn open_request_substream(
+        &mut self,
+        context: RequestContext,
+    ) -> Result<(), RequestResponseError> {
+        let RequestContext {
+            peer, request_id, ..
+        } = context;
+
         match self.service.open_substream(peer) {
             Ok(substream_id) => {
-                let unique_request_id = context.active.insert(request_id);
-                debug_assert!(unique_request_id);
-
-                self.pending_outbound.insert(
-                    substream_id,
-                    RequestContext::new(peer, request_id, request, fallback),
-                );
+                self.peers
+                    .get_mut(&peer)
+                    .expect("requests are sent to connected peers")
+                    .active
+                    .insert(request_id);
+                self.pending_outbound.insert(substream_id, context);
 
                 Ok(())
             }
