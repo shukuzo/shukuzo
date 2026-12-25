@@ -540,6 +540,7 @@ fn main() {
         workers::check_small_6g();
         workers::check_ask_before_new();
         workers::check_ask_after_refused();
+        workers::check_dead_asker();
     }
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();
     let mut output = Vec::new();

@@ -947,6 +947,7 @@ struct Worker {
     ask: Option<Ask>,
     grant_buf: [u8; shukuzo_allocator::MESSAGE_BYTES],
     grant_len: usize,
+    /// Whether its asks are read. Not once it ends, and then its bytes are about to return.
     grants_open: bool,
 }
 
@@ -959,13 +960,8 @@ impl Worker {
         matches!(self.state, Phase::Warm)
     }
 
-    const fn is_live(&self) -> bool {
-        matches!(self.state, Phase::Warm | Phase::Serving { send: _, admitted: _, passed: _ })
-    }
-
     fn transition_to_stopping(&mut self) {
         self.ask = None;
-        self.grants_open = false;
         self.state = Phase::Stopping;
     }
 }
@@ -1367,9 +1363,9 @@ impl Parent {
         self.workers.iter().flatten().any(|worker| worker.ask.is_some())
     }
 
-    /// Whether a stopped worker's bytes are about to return.
+    /// Whether an ending worker's bytes are about to return.
     fn is_draining(&self) -> bool {
-        self.workers.iter().flatten().any(|worker| !worker.is_live())
+        self.workers.iter().flatten().any(|worker| !worker.grants_open)
     }
 
     async fn reclaim_warm(&mut self, skip: Option<usize>, deficit: usize) -> io::Result<bool> {
@@ -1440,6 +1436,9 @@ impl Parent {
     }
 
     async fn kill(&mut self, index: usize) -> io::Result<()> {
+        if let Some(Some(worker)) = self.workers.get_mut(index) {
+            worker.grants_open = false;
+        }
         self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await
     }
 
@@ -1568,7 +1567,6 @@ impl Parent {
         };
         worker.state = Phase::Preempting { send, refusal };
         worker.ask = None;
-        worker.grants_open = false;
         self.kill(index).await?;
         Ok(PreemptOutcome::Preempted)
     }
@@ -1643,7 +1641,6 @@ impl Parent {
             }
         };
         if write_reply(&asker.grants, answer).await.is_err() {
-            asker.transition_to_stopping();
             self.kill(index).await?;
         }
         Ok(())
@@ -1688,7 +1685,6 @@ impl Parent {
         }
         worker.grants_open = false;
         if write_bytes(&worker.grants, &[0]).await.is_err() {
-            worker.transition_to_stopping();
             self.kill(index).await?;
         }
         Ok(())
@@ -1715,9 +1711,10 @@ impl Parent {
                     .get_mut(index)
                     .and_then(Option::as_mut)
                     .ok_or(ErrorKind::InvalidData)?;
-                if let Some(answer) = handle_worker_down(&self.memory, worker, first)
-                    && write_reply(&worker.grants, answer).await.is_ok()
-                {
+                if let Some(answer) = handle_worker_down(&self.memory, worker, first) {
+                    if write_reply(&worker.grants, answer).await.is_err() {
+                        self.kill(index).await?;
+                    }
                     return Ok(());
                 }
                 index
@@ -1845,7 +1842,7 @@ fn count_warm(workers: &[Option<Worker>]) -> usize {
 }
 
 fn count_live(workers: &[Option<Worker>]) -> usize {
-    workers.iter().filter(|worker| worker.as_ref().is_some_and(Worker::is_live)).count()
+    workers.iter().filter(|worker| worker.as_ref().is_some_and(|worker| worker.grants_open)).count()
 }
 
 fn record_retiring<W: Write>(

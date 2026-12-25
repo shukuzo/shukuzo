@@ -781,6 +781,38 @@ pub(crate) fn check_ask_after_refused() {
     });
 }
 
+/// A worker that is dead when its ask is answered ends its call with its own status.
+pub(crate) fn check_dead_asker() {
+    let limits = Limits { pre_fork: 1, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let (running, _, _) = crate::take(&pool, 1).await;
+            let (asker, pid, parent) = crate::take(&pool, 1).await;
+            let hold = pool.serving().reserve_initial().await.unwrap();
+            leave(&pool, &hold, 232 << 20);
+            asker.request.socket().write_all(b"c").unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // A stopped zygote reports the end only after the ask was answered.
+            process::kill_process(parent.pid, Signal::STOP).unwrap();
+            process::kill_process(pid, Signal::KILL).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(hold);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            process::kill_process(parent.pid, Signal::CONT).unwrap();
+            let ending = asker.status.await.expect("a call must end with its dead worker");
+            assert_eq!(ending.status.signal(), Some(libc::SIGKILL));
+            drop(asker.request);
+            crate::finish(running).await;
+            drop(pool);
+        };
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
+    });
+}
+
 pub(crate) async fn reply(call: &Call) -> Option<u8> {
     let request = Arc::clone(&call.request);
     tokio::task::spawn_blocking(move || {
