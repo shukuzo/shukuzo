@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Barrier};
 
 use shukuzo_allocator::Mapping;
+use shukuzo_platform::memory;
 
 #[test]
 fn refused_grants_never_start_the_mapping() {
@@ -25,8 +26,6 @@ fn refused_grants_never_start_the_mapping() {
 
 const BUDGET_BYTES: usize = 1 << 30;
 const POOL_BYTES: usize = 512 << 20;
-/// The serving process's own allocator settings.
-const JEMALLOC: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 const RESERVING_CHILD: &str = "SHUKUZO_TEST_RESERVING";
 
 /// Answers grant requests within [`POOL_BYTES`] and counts them. It runs while the asking thread
@@ -86,7 +85,7 @@ fn reserved_bytes_are_granted_before_they_are_mapped() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "reserved_bytes_are_granted_before_they_are_mapped", "--nocapture"])
             .env(RESERVING_CHILD, "1")
-            .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, JEMALLOC)
+            .env(memory::JEMALLOC_OPTIONS, memory::BOUNDED_JEMALLOC)
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -176,7 +175,7 @@ fn covered_calls_and_record_do_not_block_on_withheld_op_up() {
                 "--nocapture",
             ])
             .env(WITHHELD_CHILD, "1")
-            .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, JEMALLOC)
+            .env(memory::JEMALLOC_OPTIONS, memory::BOUNDED_JEMALLOC)
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -224,7 +223,7 @@ fn refused_grant_does_not_block_reset_to_frozen() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "refused_grant_does_not_block_reset_to_frozen", "--nocapture"])
             .env(RESET_CHILD, "1")
-            .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, JEMALLOC)
+            .env(memory::JEMALLOC_OPTIONS, memory::BOUNDED_JEMALLOC)
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -261,4 +260,41 @@ fn refused_grant_does_not_block_reset_to_frozen() {
         !shukuzo_allocator::reset_to_frozen(),
         "an accepted grant must keep blocking reset to frozen after shrinking back"
     );
+}
+
+const KEPT_CHILD: &str = "SHUKUZO_TEST_KEPT";
+
+/// An armed process keeps what it frees while it has grown little, gives all of it back when it
+/// grows, and holds none of it after the reset.
+#[test]
+fn freed_memory_is_kept_until_the_process_grows() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test re-runs itself to own a fresh grant ledger"
+    )]
+    let parent = std::env::var_os(KEPT_CHILD).is_none();
+    if parent {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "freed_memory_is_kept_until_the_process_grows", "--nocapture"])
+            .env(KEPT_CHILD, "1")
+            .env(memory::JEMALLOC_OPTIONS, memory::BOUNDED_JEMALLOC)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let (bootstrap, _bootstrap_peer) = UnixStream::pair().unwrap();
+    // The closed peer ends the process at its first request.
+    let (grants, _) = UnixStream::pair().unwrap();
+    shukuzo_allocator::install(bootstrap, 32 << 20, BUDGET_BYTES).unwrap();
+    let image = shukuzo_allocator::freeze().unwrap();
+    shukuzo_allocator::arm(grants).unwrap();
+    for _ in 0..2 {
+        drop(vec![1_u8; 1 << 20]);
+        assert!(shukuzo_allocator::data_bytes().unwrap() >= image + (1 << 20));
+        drop(vec![1_u8; 2 << 20]);
+        assert!(shukuzo_allocator::data_bytes().unwrap() < image + (1 << 20));
+        assert!(shukuzo_allocator::reset_to_frozen());
+        shukuzo_allocator::rearm().unwrap();
+    }
 }

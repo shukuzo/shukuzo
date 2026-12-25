@@ -29,6 +29,14 @@ pub const COUNTS_ADDRESS_SPACE: bool = cfg!(target_os = "macos");
 pub const JEMALLOC_OPTIONS: &str =
     if cfg!(target_os = "macos") { "_RJEM_MALLOC_CONF" } else { "MALLOC_CONF" };
 
+/// jemalloc's options in a process whose memory is bounded. It leaves huge pages to the kernel,
+/// which gives none after [`crate::process::refuse_huge_pages`], and which macOS does not have.
+pub const BOUNDED_JEMALLOC: &str = if cfg!(target_os = "macos") {
+    "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0"
+} else {
+    "thp:default,narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0"
+};
+
 /// Stack buffer size for one `pread` of `/proc/self/statm`.
 #[cfg(target_os = "linux")]
 const STATM_BYTES: usize = 128;

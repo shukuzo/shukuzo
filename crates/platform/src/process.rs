@@ -214,6 +214,24 @@ pub fn harden_child(parent: Pid) -> io::Result<()> {
     }
 }
 
+/// Has the kernel give this process and its children no huge pages, so that nothing need refuse
+/// them for each mapping.
+#[cfg(target_os = "linux")]
+pub fn refuse_huge_pages() -> io::Result<()> {
+    // SAFETY: the call takes numbers alone.
+    match unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1_u64, 0_u64, 0_u64, 0_u64) } {
+        0_i32 => Ok(()),
+        _ => Err(Error::last_os_error()),
+    }
+}
+
+/// Does nothing: macOS has no huge pages to refuse.
+#[cfg(target_os = "macos")]
+#[expect(clippy::unnecessary_wraps, reason = "Linux can refuse the same call")]
+pub fn refuse_huge_pages() -> io::Result<()> {
+    Ok(())
+}
+
 /// Where the stack ended when a signal came.
 ///
 /// # Safety

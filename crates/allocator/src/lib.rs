@@ -326,6 +326,10 @@ struct Ledger {
     /// What the kernel counts beside granted memory, which the limit covers above `soft_bytes`.
     apart: usize,
     grew: bool,
+    /// Whether the threads' arena keeps what the process frees. It does up to [`GRANT_BYTES`]
+    /// above the image: a kept byte is reused without a hook, which leaves less of the limit to
+    /// the mappings that have none, such as a grown stack.
+    keeps_freed: bool,
     /// What the process maps beside its charged bytes, or zero until [`account`] states it.
     fixed_bytes: usize,
     charged_bytes: usize,
@@ -342,6 +346,7 @@ static GRANT: Lock<Ledger> = Lock::new(Ledger {
     in_flight: 0,
     apart: 0,
     grew: false,
+    keeps_freed: false,
     fixed_bytes: 0,
     charged_bytes: 0,
 });
@@ -364,6 +369,7 @@ enum Plan {
     Inactive,
     Refused,
     Done(usize),
+    GiveBack(usize),
     Up { fd: std::os::fd::RawFd, needed: usize, target: usize, count: usize },
     Down { fd: std::os::fd::RawFd, target: usize },
 }
@@ -373,6 +379,11 @@ impl Ledger {
         self.apply_limit(self.floor_bytes)?;
         self.tracked_bytes = current;
         self.grew = false;
+        let kept = decay_after(-1);
+        if kept != 0_i32 {
+            return Err(Error::from_raw_os_error(kept));
+        }
+        self.keeps_freed = true;
         // reason: each admission records the frozen baseline before measuring growth.
         BASELINE_BYTES.store(current, Ordering::Relaxed);
         // reason: each admission starts its own high-water mark from the frozen baseline.
@@ -414,6 +425,9 @@ impl Ledger {
         }
         let effective = if self.in_flight == 0 { count } else { count.max(self.tracked_bytes) };
         let Some(sum) = effective.checked_add(want) else { return Plan::Refused };
+        if self.keeps_freed && sum > self.frozen_image.saturating_add(GRANT_BYTES) {
+            return Plan::GiveBack(count);
+        }
         let Some(head) = head_bytes(effective) else { return Plan::Refused };
         let reserve = if want == 0 { 0 } else { reserve_bytes() };
         let Some(minimum) = sum.checked_add(reserve) else { return Plan::Refused };
@@ -516,6 +530,14 @@ fn settle_with<F: Fn(&Ledger, usize) -> usize>(
                 lock.update_tracked(count, 0);
                 return Settlement::Ready { lock, count };
             }
+            Plan::GiveBack(count) => {
+                lock.update_tracked(count, 0);
+                lock.keeps_freed = false;
+                drop(lock);
+                if decay_after(0) != 0_i32 {
+                    exit_grant();
+                }
+            }
             Plan::Up { fd, needed, target, count } => {
                 // Record the already-mapped count before raising `soft_bytes` so a `MAP_FIXED`
                 // jump above the old limit is not misattributed to a jemalloc `base` block on retry.
@@ -613,6 +635,45 @@ fn ctl(
     unsafe { tikv_jemalloc_sys::mallctl(name.as_ptr(), old, old_len, new, new_len) }
 }
 
+/// Parts of the name of an arena's option.
+const ARENA_PARTS: usize = 3;
+
+/// Sets the option of the threads' arena that `name` calls by arena 0.
+fn configure_arena<T>(name: &CStr, mut value: T) -> i32 {
+    let mut mib = [0; ARENA_PARTS];
+    let mut len = mib.len();
+    // SAFETY: the name ends in a zero byte, and jemalloc writes at most `len` numbers.
+    let named = unsafe {
+        tikv_jemalloc_sys::mallctlnametomib(name.as_ptr(), mib.as_mut_ptr(), &raw mut len)
+    };
+    if named != 0_i32 {
+        return named;
+    }
+    // reason: written before the process has a second thread.
+    let Ok(arena) = usize::try_from(ARENA.load(Ordering::Relaxed)) else { return libc::EINVAL };
+    mib[1] = arena;
+    let new = (&raw mut value).cast::<c_void>();
+    // SAFETY: jemalloc copies the value and refuses one of another size.
+    unsafe {
+        tikv_jemalloc_sys::mallctlbymib(
+            mib.as_ptr(),
+            len,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new,
+            size_of::<T>(),
+        )
+    }
+}
+
+/// Has the threads' arena keep what the process frees, with -1, or unmap it at once, with 0, and
+/// all that it kept.
+///
+/// Jemalloc holds no lock over a hook that this takes.
+fn decay_after(milliseconds: isize) -> i32 {
+    configure_arena(c"arena.0.dirty_decay_ms", milliseconds)
+}
+
 #[cfg(feature = "testing")]
 fn read_ctl_usize(name: &CStr) -> Option<usize> {
     let mut value: usize = 0;
@@ -670,34 +731,26 @@ pub fn image_bytes() -> usize {
     ledger().frozen_image
 }
 
-/// Whether jemalloc asks the hooks for its `base` blocks too.
-#[cfg(feature = "testing")]
-pub fn hooks_base() -> bool {
-    // reason: written before the process has a second thread.
-    ARENA.load(Ordering::Relaxed) != 0
-}
-
 /// Puts `hooks` on the arena that every thread allocates from.
 ///
 /// On macOS jemalloc allocates a thread's own state from arena 0, and looks for that state again
 /// before it calls a hook: a hooked arena 0 would allocate it without end. So the threads get an
-/// arena of their own there, which asks the hooks for its `base` blocks too.
-fn hook_extents(mut hooks: *mut extent_hooks_t) -> i32 {
-    let new = (&raw mut hooks).cast::<c_void>();
-    let new_len = size_of::<*mut extent_hooks_t>();
-    if !shukuzo_platform::process::begin_threads::<HookedArena>() {
-        return ctl(c"arena.0.extent_hooks", ptr::null_mut(), ptr::null_mut(), new, new_len);
-    }
-    let mut arena: c_uint = 0;
-    let mut len = size_of::<c_uint>();
-    let created =
-        ctl(c"arenas.create", (&raw mut arena).cast::<c_void>(), &raw mut len, new, new_len);
-    if created == 0_i32 {
+/// arena of their own there. It is made without the hooks, because jemalloc asks those that an
+/// arena is made with for its `base` blocks too, and holds locks then.
+fn hook_extents(hooks: *mut extent_hooks_t) -> i32 {
+    if shukuzo_platform::process::begin_threads::<HookedArena>() {
+        let mut arena: c_uint = 0;
+        let mut len = size_of::<c_uint>();
+        let old = (&raw mut arena).cast::<c_void>();
+        let created = ctl(c"arenas.create", old, &raw mut len, ptr::null_mut(), 0);
+        if created != 0_i32 {
+            return created;
+        }
         // reason: written before the process has a second thread.
         ARENA.store(arena, Ordering::Relaxed);
         HookedArena::begin();
     }
-    created
+    configure_arena(c"arena.0.extent_hooks", hooks)
 }
 
 /// Wrap the threads' arena and bound the process to `floor` bytes, before loading a declaration or
@@ -1108,9 +1161,10 @@ unsafe extern "C" fn extent_dalloc(
                 false
             }
             Plan::Down { fd: _, target: _ } => true,
-            Plan::Inactive | Plan::Refused | Plan::Up { fd: _, needed: _, target: _, count: _ } => {
-                false
-            }
+            Plan::Inactive
+            | Plan::Refused
+            | Plan::GiveBack(_)
+            | Plan::Up { fd: _, needed: _, target: _, count: _ } => false,
         }
     };
     if need_settle {

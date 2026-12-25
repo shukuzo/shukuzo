@@ -267,7 +267,6 @@ const SMALL_WALK_TARGET: usize = 6 << 30;
 
 pub(crate) fn walk_small_6g(mut socket: UnixStream) {
     let initial = shukuzo_allocator::limit_bytes();
-    let hooked = shukuzo_allocator::hooks_base();
     let mut max_rise = 0_usize;
     let mut batch = 0_usize;
     // Bound: each batch allocates 1 MiB of 64-byte objects until writable data reaches 6 GiB.
@@ -282,7 +281,7 @@ pub(crate) fn walk_small_6g(mut socket: UnixStream) {
         }
         let after = shukuzo_allocator::data_bytes().unwrap();
         let non_hook = after.saturating_sub(before).saturating_sub(SMALL_BATCH_BYTES);
-        if non_hook > 0 && !hooked {
+        if non_hook > 0 {
             assert!(
                 non_hook + shukuzo_allocator::GRANT_BYTES <= reserve,
                 "64-byte unhooked rise {non_hook} plus alignment exceeded reserve {reserve} at batch {batch} (count {before})"
@@ -302,12 +301,12 @@ pub(crate) fn walk_small_6g(mut socket: UnixStream) {
     );
     assert_settle_bounds(initial);
     assert_single_thread();
-    socket.write_all(if hooked { b"H" } else { b"S" }).unwrap();
+    socket.write_all(b"S").unwrap();
 }
 
 pub(crate) fn walk_exact_need(mut socket: UnixStream) {
     // Phase 1: allocate 64-byte objects until block 12 (32 MiB) raises reserve to 42 MiB.
-    // Bound: 32 MiB base block is reached well below 6 GiB of 64-byte objects.
+    // Bound: the 32 MiB base block is reached below 7 GiB of 64-byte objects, also with 16 KiB pages.
     while shukuzo_allocator::reserve_bytes() < (42 << 20) {
         for _ in 0..SMALL_BATCH_OBJECTS {
             let block = Box::<[u8; SMALL_OBJECT_BYTES]>::new_uninit();
@@ -334,7 +333,7 @@ pub(crate) fn walk_exact_need(mut socket: UnixStream) {
     }
     socket.write_all(b"D").unwrap();
     // Phase 2: step 32 MiB per turn while less than its head (84 MiB) is free.
-    // Bound: crossing the 40 MiB block takes at most 1 GiB (32 turns) from block 12.
+    // Bound: crossing the 40 MiB block takes at most 2 GiB (64 turns) from block 12.
     while socket.read_exact(&mut command).is_ok() && command[0] == b'+' {
         for _ in 0..32 {
             let count = shukuzo_allocator::data_bytes().unwrap();
@@ -616,7 +615,7 @@ pub(crate) fn check_walk_128g() {
 
 pub(crate) fn check_small_6g() {
     let limits = Limits {
-        query_memory: 7 << 30,
+        query_memory: 9 << 30,
         query_bytes: 64 << 20,
         stack_bytes: 8 << 20,
         call_bytes: 32 << 20,
@@ -629,19 +628,13 @@ pub(crate) fn check_small_6g() {
         let test = async {
             let (call, _, parent) = crate::take(&pool, 1).await;
             call.request.socket().write_all(b"S").unwrap();
-            let walked = reply(&call).await;
-            assert!(matches!(walked, Some(b'S' | b'H')), "{walked:?}");
+            assert_eq!(reply(&call).await, Some(b'S'));
             let ending = call.status.await.unwrap();
             assert!(ending.status.success());
             assert!(ending.refusal.is_none());
             drop(call.request);
             call.released.await.unwrap_or(());
             assert_idle_pool(&pool, parent, &limits).await;
-            if walked == Some(b'H') {
-                // No block comes without a grant, so none can find too little room.
-                drop(pool);
-                return;
-            }
             // The serving process holds the rest, so the walker finds room for a turn, and less than
             // the 42 MiB its head would add.
             let room = 36 << 20;
@@ -653,7 +646,7 @@ pub(crate) fn check_small_6g() {
             walker.request.socket().write_all(b"D").unwrap();
             assert_eq!(reply(&walker).await, Some(b'D'));
             let mut exhausted_on_block = false;
-            for _ in 0..48 {
+            for _ in 0..64 {
                 walker.request.socket().write_all(b"+").unwrap();
                 match reply(&walker).await {
                     Some(b'+') => {}
@@ -666,7 +659,7 @@ pub(crate) fn check_small_6g() {
                 let used = room.saturating_sub(pool.free_bytes());
                 let _ = hold.down(hold.granted_bytes() - used).unwrap();
             }
-            assert!(exhausted_on_block, "walker did not hit the 40 MiB block within 48 turns");
+            assert!(exhausted_on_block, "walker did not hit the 40 MiB block within 64 turns");
             let exhausted = walker.status.await.unwrap();
             assert_eq!(exhausted.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
             let Some(refusal) = exhausted.refusal else {

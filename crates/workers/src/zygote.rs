@@ -220,6 +220,7 @@ fn redirect_output() -> io::Result<()> {
 pub(crate) fn enter_child(name: &core::ffi::CStr) -> io::Result<UnixStream> {
     ignore_stop_signals()?;
     shukuzo_platform::process::name(name)?;
+    shukuzo_platform::process::refuse_huge_pages()?;
     close_inherited()?;
     let socket = UnixStream::from(stdio::stdin().try_clone_to_owned()?);
     stdio::dup2_stdin(File::open("/dev/null")?)?;

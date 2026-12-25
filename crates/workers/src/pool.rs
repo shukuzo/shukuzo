@@ -908,8 +908,6 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
     Ok((Pool { requests, key, memory }, supervisor))
 }
 
-const JEMALLOC: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
-
 enum Phase {
     Warm,
     /// Darwin drops a socket whose last open descriptor closes before the peer has received it, so
@@ -1270,7 +1268,7 @@ pub(crate) fn child_command(
     let _ = command
         .env(zygote::QUERY, format!("{query}"))
         .env(zygote::BUDGET, format!("{budget}"))
-        .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, JEMALLOC)
+        .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, shukuzo_platform::memory::BOUNDED_JEMALLOC)
         .env(role_env, "0");
     let _ = command.kill_on_drop(true).stdin(Stdio::from(OwnedFd::from(inherited)));
     command
