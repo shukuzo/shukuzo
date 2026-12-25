@@ -67,7 +67,6 @@ mod types;
 
 pub(crate) mod handle;
 
-// TODO: https://github.com/paritytech/litep2p/issues/268 Periodically clean up idle peers.
 // TODO: https://github.com/paritytech/litep2p/issues/344 add lots of documentation
 
 /// Logging target for the file.
@@ -452,7 +451,7 @@ impl TransportManager {
         }
         let mut peers = self.peers.write();
 
-        let context = peers.entry(peer).or_default();
+        let context = peers.get_mut(&peer).ok_or(Error::NoAddressAvailable(peer))?;
 
         // Check if dialing is possible before allocating addresses.
         match context.state.can_dial() {
@@ -825,6 +824,9 @@ impl TransportManager {
         }
 
         let mut peers = self.peers.write();
+        if !peers.contains_key(&peer) {
+            types::make_room(&mut peers);
+        }
         let context = peers.entry(peer).or_default();
 
         let previous_state = context.state.clone();
@@ -3939,6 +3941,29 @@ mod tests {
             records.iter().map(|record| (record.address(), record.source())).collect();
         assert_eq!(sources[&named], AddressSource::Operator);
         assert_eq!(sources[&reported], AddressSource::Peer);
+    }
+
+    #[tokio::test]
+    async fn peers_that_connect_are_bounded() {
+        let (mut manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::new(),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut last = None;
+        for id in 0..=types::MAX_PEERS {
+            let (peer, connection_id) = (PeerId::random(), ConnectionId::from(id));
+            let endpoint = Endpoint::listener(Multiaddr::empty(), connection_id);
+            manager.on_connection_established(peer, &endpoint).unwrap();
+            manager.on_connection_closed(peer, connection_id).unwrap();
+            last = Some(peer);
+        }
+
+        let peers = manager.peers.read();
+        assert_eq!(peers.len(), types::MAX_PEERS);
+        assert!(peers.contains_key(&last.unwrap()));
     }
 
     #[tokio::test]

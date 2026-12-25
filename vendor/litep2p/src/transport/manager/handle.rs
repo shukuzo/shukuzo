@@ -27,7 +27,7 @@ use crate::{
     transport::manager::{
         address::{AddressRecord, AddressSource},
         peer_state::StateDialResult,
-        types::{PeerContext, SupportedTransport},
+        types::{make_room, PeerContext, SupportedTransport},
         ProtocolContext, TransportManagerEvent, LOG_TARGET,
     },
     types::{protocol::ProtocolName, ConnectionId},
@@ -227,7 +227,14 @@ impl TransportManagerHandle {
             "add known addresses",
         );
 
+        if num_added == 0 {
+            return 0;
+        }
+
         let mut peers = self.peers.write();
+        if !peers.contains_key(peer) && !make_room(&mut peers) && source == AddressSource::Peer {
+            return 0;
+        }
         let entry = peers.entry(*peer).or_default();
 
         // All addresses should be valid at this point, since the peer ID was either added or
@@ -325,8 +332,9 @@ impl TransportHandle {
 #[cfg(test)]
 mod tests {
     use crate::transport::manager::{
-        address::AddressStore,
+        address::{scores, AddressStore},
         peer_state::{ConnectionRecord, PeerState},
+        types::MAX_PEERS,
     };
 
     use super::*;
@@ -352,6 +360,53 @@ mod tests {
             },
             cmd_rx,
         )
+    }
+
+    #[test]
+    fn reported_peers_are_bounded() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+        let address: Multiaddr = "/ip4/192.0.2.1/tcp/30333".parse().unwrap();
+        let peers = handle.peers.clone();
+        let mut add = |peer, source| {
+            handle.add_known_address(&peer, std::iter::once(address.clone()), source)
+        };
+
+        let named = PeerId::random();
+        add(named, AddressSource::Operator);
+        let failed = [PeerId::random(), PeerId::random()];
+        for peer in failed {
+            add(peer, AddressSource::Peer);
+            peers.write().get_mut(&peer).unwrap().addresses.insert(AddressRecord::new(
+                &peer,
+                address.clone(),
+                scores::CONNECTION_FAILURE,
+            ));
+        }
+        while peers.read().len() < MAX_PEERS {
+            add(PeerId::random(), AddressSource::Peer);
+        }
+
+        // The worst peer leaves for each new one.
+        for left in [1, 0] {
+            let new = PeerId::random();
+            add(new, AddressSource::Peer);
+            let peers = peers.read();
+            assert_eq!(peers.len(), MAX_PEERS);
+            assert!(peers.contains_key(&new) && peers.contains_key(&named));
+            assert_eq!(
+                failed.iter().filter(|peer| peers.contains_key(peer)).count(),
+                left
+            );
+        }
+
+        // Nobody leaves among the peers of the operator.
+        let known: Vec<_> = peers.read().keys().copied().collect();
+        for peer in known {
+            add(peer, AddressSource::Operator);
+        }
+        assert_eq!(add(PeerId::random(), AddressSource::Peer), 0);
+        assert_eq!(add(PeerId::random(), AddressSource::Operator), 1);
     }
 
     #[tokio::test]

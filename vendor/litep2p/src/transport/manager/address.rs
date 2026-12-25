@@ -234,7 +234,7 @@ impl AddressStore {
     /// Create new [`AddressStore`].
     pub fn new() -> Self {
         Self {
-            addresses: HashMap::with_capacity(MAX_ADDRESSES),
+            addresses: HashMap::new(),
             max_capacity: MAX_ADDRESSES,
         }
     }
@@ -303,9 +303,19 @@ impl AddressStore {
         self.best(limit).map(|record| record.address.clone()).collect()
     }
 
+    /// Return the score of the best address.
+    pub fn best_score(&self) -> Option<i32> {
+        self.addresses.values().map(|record| record.score).max()
+    }
+
     /// Whether an address did not fail its last attempt.
     pub fn has_usable(&self) -> bool {
-        self.addresses.values().any(|record| record.score >= 0)
+        self.best_score() >= Some(0)
+    }
+
+    /// Whether the operator named an address.
+    pub fn has_operator_address(&self) -> bool {
+        self.addresses.values().any(|record| record.source == AddressSource::Operator)
     }
 
     /// Return the addresses to dial, without failed ones. Once all have failed, all are untried
