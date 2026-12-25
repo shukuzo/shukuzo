@@ -235,7 +235,7 @@ fn read_env_usize(name: &str) -> io::Result<usize> {
 
 #[cfg(target_os = "linux")]
 fn close_inherited() -> io::Result<()> {
-    let mut descriptors = Dir::new(File::open("/proc/self/fd")?)?;
+    let mut descriptors = Dir::new(File::open("/dev/fd")?)?;
     let directory = descriptors.fd()?.as_raw_fd();
     for entry in &mut descriptors {
         let entry = entry?;

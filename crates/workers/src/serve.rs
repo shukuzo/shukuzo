@@ -16,23 +16,21 @@ use std::io::Write;
 #[cfg(not(target_os = "linux"))]
 use std::io::Write as _;
 #[cfg(target_os = "linux")]
-use std::io::{Error, ErrorKind, IoSliceMut, Read as _};
+use std::io::{Error, ErrorKind, Read as _};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::net::UnixStream;
 #[cfg(target_os = "linux")]
-use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::process::ExitStatus;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
-use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
-#[cfg(target_os = "linux")]
 use rustix::process::{self, Pid};
-use shukuzo_wasm_form::{FormFile, PeerWeight};
+use shukuzo_wasm_form::FormFile;
+#[cfg(target_os = "linux")]
+use shukuzo_wasm_form::PeerWeight;
 #[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 #[cfg(target_os = "linux")]
@@ -40,8 +38,6 @@ use tokio::process::Child;
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 
-#[cfg(target_os = "linux")]
-use crate::control;
 #[cfg(target_os = "linux")]
 use crate::pool::{self, ServingPool, ServingReservation};
 #[cfg(target_os = "linux")]
@@ -51,14 +47,6 @@ use crate::zygote;
 
 /// Environment variable selecting the serving-child role on standard input before CLI parsing.
 pub const SOCKET: &str = "SHUKUZO_SERVE_FD";
-
-/// Maximum descriptors passed in one `SCM_RIGHTS` control message.
-#[cfg(target_os = "linux")]
-const FD_CHUNK: usize = 8;
-
-/// Ancillary buffer size for one chunk of `FD_CHUNK` descriptors.
-#[cfg(target_os = "linux")]
-const CMSG_SPACE: usize = rustix::cmsg_space!(ScmRights(FD_CHUNK));
 
 /// Number of little-endian `u32` words in the bootstrap header.
 #[cfg(target_os = "linux")]
@@ -201,12 +189,12 @@ impl GroupCounts {
 #[cfg(target_os = "linux")]
 fn send_fd_chunk(pipe: &tokio::net::UnixStream, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
     let marker = [u8::try_from(rights.len()).map_err(Error::other)?];
-    control::send_bytes::<CMSG_SPACE, _>(pipe, &marker, rights)
+    shukuzo_platform::socket::send(pipe, &marker, rights)
 }
 
 #[cfg(target_os = "linux")]
 async fn send_fds(pipe: &tokio::net::UnixStream, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
-    let (chunks, remainder) = rights.as_chunks::<FD_CHUNK>();
+    let (chunks, remainder) = rights.as_chunks::<{ shukuzo_platform::socket::RIGHTS }>();
     for chunk in chunks {
         pipe.async_io(Interest::WRITABLE, || send_fd_chunk(pipe, chunk)).await?;
     }
@@ -219,40 +207,22 @@ async fn send_fds(pipe: &tokio::net::UnixStream, rights: &[BorrowedFd<'_>]) -> i
 #[cfg(target_os = "linux")]
 fn receive_fds(pipe: &UnixStream, expected: usize) -> io::Result<Vec<OwnedFd>> {
     let mut descriptors = Vec::with_capacity(expected);
-    // Bound: each recvmsg yields one non-empty chunk until all `expected` descriptors arrive.
+    // Bound: each message yields a non-empty chunk until all `expected` descriptors arrive.
     while descriptors.len() < expected {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "rustix takes ancillary storage as MaybeUninit bytes"
-        )]
-        let mut space = [mem::MaybeUninit::uninit(); CMSG_SPACE];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let mut marker = [0_u8; 1];
-        let message = rustix::io::retry_on_intr(|| {
-            net::recvmsg(
-                pipe,
-                &mut [IoSliceMut::new(&mut marker)],
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            )
-        })?;
-        let before = descriptors.len();
-        for ancillary in control.drain() {
-            let RecvAncillaryMessage::ScmRights(rights) = ancillary else { continue };
-            descriptors.extend(rights);
-        }
-        if message.flags.contains(ReturnFlags::CTRUNC) {
-            return Err(Error::other("truncated serving child descriptors"));
-        }
-        if message.bytes == 0 {
+        let mut marker = [0];
+        let (count, received) = shukuzo_platform::socket::receive(pipe, &mut marker)?;
+        if count == 0 {
             return Err(Error::from(ErrorKind::UnexpectedEof));
         }
-        let want = usize::from(marker[0]);
-        let received = descriptors.len() - before;
-        let valid_chunk = want > 0 && want <= FD_CHUNK && received == want;
-        if !valid_chunk || descriptors.len() > expected {
+        let before = descriptors.len();
+        descriptors.extend(received.into_iter().flatten());
+        let added = descriptors.len() - before;
+        if added == 0 || added != usize::from(marker[0]) {
             return Err(Error::from(ErrorKind::InvalidData));
         }
+    }
+    if descriptors.len() > expected {
+        return Err(Error::from(ErrorKind::InvalidData));
     }
     Ok(descriptors)
 }
@@ -398,7 +368,7 @@ fn socket_pairs(count: usize) -> io::Result<(Vec<UnixStream>, Vec<UnixStream>)> 
     let mut node = Vec::with_capacity(count);
     let mut child = Vec::with_capacity(count);
     for _ in 0..count {
-        let (left, right) = UnixStream::pair()?;
+        let (left, right) = shukuzo_platform::socket::pair()?;
         node.push(left);
         child.push(right);
     }
@@ -742,7 +712,7 @@ async fn spawn_generation(
     let grants = tokio::net::UnixStream::from_std(grants_node)?;
 
     let mut child = pool::spawn_child(
-        Path::new("/proc/self/exe"),
+        pool.image(),
         pool.query_bytes(),
         pool.stack_bytes(),
         pool.budget_bytes(),

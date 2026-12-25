@@ -1,0 +1,20 @@
+[package]
+name = "shukuzo-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+rustix = { workspace = true, features = ["net", "std"] }
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true

@@ -151,9 +151,10 @@ pub fn admitter(
         let reads = reads.clone();
         let blocking = blocking.clone();
         Box::pin(async move {
-            let (server_stream, client_stream) = UnixStream::pair().map_err(|error| {
-                WireError::Internal(format!("create flight socketpair: {error}"))
-            })?;
+            let (server_stream, client_stream) =
+                shukuzo_platform::socket::pair().map_err(|error| {
+                    WireError::Internal(format!("create flight socketpair: {error}"))
+                })?;
             let call = tokio::select! {
                 biased;
                 acquired = pool.acquire() => match acquired {

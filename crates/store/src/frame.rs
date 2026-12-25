@@ -2,18 +2,13 @@
 
 use core::fmt;
 use core::num::NonZeroUsize;
-use std::io::{self, IoSlice, IoSliceMut, Read as _};
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::io::{self, IoSlice, Read as _};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode, Output};
 use parking_lot::{Condvar, Mutex};
-use rustix::io::Errno;
-use rustix::net::{
-    self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
-};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::scale;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Interest};
@@ -33,7 +28,6 @@ const MAX_FRAME_PAYLOAD: usize = FRAME_BYTES - PREFIX_BYTES;
 const LAST: u32 = 1 << 31;
 const ERROR: u32 = 1 << 30;
 const LENGTH_MASK: u32 = !(LAST | ERROR);
-const SPACE: usize = rustix::cmsg_space!(ScmRights(1));
 
 /// Whether a reply frame carries normal reply bytes or an error payload superseding earlier frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +104,6 @@ impl FrameError {
             return Self::Closed;
         }
         Self::Io(error)
-    }
-
-    fn from_errno(error: Errno) -> Self {
-        Self::from_io(io::Error::from_raw_os_error(error.raw_os_error()))
     }
 
     fn from_memory(_error: MemoryError) -> Self {
@@ -340,7 +330,9 @@ pub async fn send_descriptor_async(
     descriptor: BorrowedFd<'_>,
 ) -> Result<(), FrameError> {
     stream
-        .async_io(Interest::WRITABLE, || send_descriptor_once(stream.as_fd(), descriptor))
+        .async_io(Interest::WRITABLE, || {
+            shukuzo_platform::socket::send(stream, &[0], &[descriptor])
+        })
         .await
         .map_err(FrameError::from_io)
 }
@@ -388,7 +380,7 @@ impl<S> Frames<S> {
 
     /// Sends one file descriptor over the underlying Unix socket via `SCM_RIGHTS`.
     pub fn send_descriptor(&self, descriptor: BorrowedFd<'_>) -> Result<(), FrameError> {
-        send_descriptor_once((self.stream)(&self.socket).as_fd(), descriptor)
+        shukuzo_platform::socket::send((self.stream)(&self.socket), &[0], &[descriptor])
             .map_err(FrameError::from_io)
     }
 
@@ -528,15 +520,17 @@ impl Wire {
         &self.socket
     }
 
-    /// Receives one `SCM_RIGHTS` file descriptor expected after a reply.
+    /// Receives the one file descriptor that follows a reply.
+    ///
+    /// A process out of descriptors fails with `EMFILE` and can go on with the lane.
     pub fn receive_descriptor(&self) -> Result<OwnedFd, FrameError> {
-        receive_scm_rights(&self.socket, FrameError::Malformed)
-    }
-
-    /// Receives one `SCM_RIGHTS` file descriptor, classifying `MSG_CTRUNC` as `EMFILE` descriptor
-    /// exhaustion so boundary lanes can recover per call without tripping fatal wire handling.
-    pub fn receive_descriptor_or_exhausted(&self) -> Result<OwnedFd, FrameError> {
-        receive_scm_rights(&self.socket, FrameError::from_errno(Errno::MFILE))
+        let (count, descriptors) = shukuzo_platform::socket::receive(&self.socket, &mut [0])
+            .map_err(FrameError::from_io)?;
+        if count == 0 {
+            return Err(FrameError::Closed);
+        }
+        let [Some(descriptor), None, ..] = descriptors else { return Err(FrameError::Malformed) };
+        Ok(descriptor)
     }
 
     /// Reads one server-initiated framed reply without sending a request first.
@@ -655,80 +649,4 @@ pub fn read_prefix(socket: &mut &UnixStream) -> Result<Option<u32>, FrameError> 
         .read_exact(prefix.get_mut(read..).expect("initial read fits within prefix"))
         .map_err(FrameError::from_io)?;
     Ok(Some(u32::from_le_bytes(prefix)))
-}
-
-/// Performs one `sendmsg` transfer of a single `SCM_RIGHTS` file descriptor with a 1-byte marker.
-///
-/// Retries `EINTR` internally and returns raw `io::Error` (including `WouldBlock` on non-blocking
-/// sockets) so both blocking `Frames` and async Tokio socket adapters share one implementation.
-fn send_descriptor_once(socket: BorrowedFd<'_>, descriptor: BorrowedFd<'_>) -> io::Result<()> {
-    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
-    let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
-    let rights = [descriptor];
-    let sent = rustix::io::retry_on_intr(|| {
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)), "space for one descriptor");
-        net::sendmsg(socket, &[IoSlice::new(&[0_u8])], &mut control, SendFlags::empty())
-    })
-    .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
-    if sent != 1 {
-        return Err(io::Error::from_raw_os_error(Errno::PIPE.raw_os_error()));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-const fn recv_scm_flags() -> RecvFlags {
-    RecvFlags::CMSG_CLOEXEC
-}
-
-#[cfg(not(target_os = "linux"))]
-const fn recv_scm_flags() -> RecvFlags {
-    RecvFlags::empty()
-}
-
-fn receive_scm_rights(
-    socket: &UnixStream,
-    on_truncation: FrameError,
-) -> Result<OwnedFd, FrameError> {
-    let flags = recv_scm_flags();
-    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
-    let mut space = [core::mem::MaybeUninit::uninit(); SPACE];
-    let mut marker = [0_u8; 1];
-    // Bound: retry only interrupted recvmsg calls before the kernel delivers the marker and FD.
-    loop {
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        match net::recvmsg(socket, &mut [IoSliceMut::new(&mut marker)], &mut control, flags) {
-            Err(Errno::INTR) => {}
-            Err(error) => return Err(FrameError::from_errno(error)),
-            Ok(message) => {
-                if message.bytes == 0 {
-                    return Err(FrameError::Closed);
-                }
-                if message.flags.contains(ReturnFlags::CTRUNC) {
-                    drain_scm_rights(&mut control);
-                    return Err(on_truncation);
-                }
-                let Some(RecvAncillaryMessage::ScmRights(mut rights)) = control.drain().next()
-                else {
-                    return Err(FrameError::Malformed);
-                };
-                let descriptor = rights.next().ok_or(FrameError::Malformed)?;
-                if rights.next().is_some() {
-                    return Err(FrameError::Malformed);
-                }
-                return Ok(descriptor);
-            }
-        }
-    }
-}
-
-fn drain_scm_rights(control: &mut RecvAncillaryBuffer<'_>) {
-    for ancillary in control.drain() {
-        if let RecvAncillaryMessage::ScmRights(rights) = ancillary {
-            for descriptor in rights {
-                drop(descriptor);
-            }
-        }
-    }
 }

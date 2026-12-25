@@ -853,29 +853,11 @@ fn fatal_lane_closure_wakes_blocked_waiters_with_closed() {
     server_thread.join().unwrap();
 }
 
-/// Descriptor count exceeding `cmsg_space!(ScmRights(1))` on both 64-bit Linux (32 B = 4 FDs
-/// max) and macOS (20 B = 2 FDs max), forcing real kernel `MSG_CTRUNC`.
-const OVERFLOW_DESCRIPTOR_COUNT: usize = 6;
-const OVERFLOW_SCM_RIGHTS_SPACE: usize = rustix::cmsg_space!(ScmRights(OVERFLOW_DESCRIPTOR_COUNT));
-
-/// Sends `OVERFLOW_DESCRIPTOR_COUNT` descriptors in one message so the 1-descriptor receiver trips
-/// real kernel `MSG_CTRUNC` while still delivering the 1-byte marker.
+/// Sends more descriptors than a message may carry, which a receiver sees as it sees the exhaustion
+/// of its own.
 fn send_overflow_descriptors(socket: &UnixStream, fd: std::os::fd::BorrowedFd<'_>) {
-    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
-    let mut space = [core::mem::MaybeUninit::uninit(); OVERFLOW_SCM_RIGHTS_SPACE];
-    let rights = [fd; OVERFLOW_DESCRIPTOR_COUNT];
-    let sent = rustix::io::retry_on_intr(|| {
-        let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
-        assert!(control.push(rustix::net::SendAncillaryMessage::ScmRights(&rights)));
-        rustix::net::sendmsg(
-            socket,
-            &[std::io::IoSlice::new(&[0_u8])],
-            &mut control,
-            rustix::net::SendFlags::empty(),
-        )
-    })
-    .unwrap();
-    assert_eq!(sent, 1);
+    shukuzo_platform::socket::send(socket, &[0], &[fd; 3 * shukuzo_platform::socket::RIGHTS])
+        .unwrap();
 }
 
 #[test]

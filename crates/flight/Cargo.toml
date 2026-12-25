@@ -17,6 +17,7 @@ http.workspace = true
 hyper.workspace = true
 prost.workspace = true
 shukuzo-node.workspace = true
+shukuzo-platform.workspace = true
 shukuzo-sql.workspace = true
 shukuzo-store.workspace = true
 shukuzo-workers.workspace = true

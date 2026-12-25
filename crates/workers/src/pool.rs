@@ -21,7 +21,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::{control, zygote};
+use crate::zygote;
 
 /// Maximum workers alive at once per available CPU.
 pub const PER_CORE: usize = 32;
@@ -456,6 +456,12 @@ impl ServingPool {
         Ok(Self { memory: Memory::try_new(limits, None)? })
     }
 
+    /// The program that the serving child runs.
+    #[must_use]
+    pub fn image(&self) -> &Path {
+        &self.memory.image
+    }
+
     /// Initial writable data floor passed to the serving child (`RLIMIT_DATA` soft limit).
     #[must_use]
     pub fn query_bytes(&self) -> usize {
@@ -699,6 +705,8 @@ struct PreemptRequest {
 }
 
 struct Memory {
+    /// The running program, which every child runs too.
+    image: PathBuf,
     budget: usize,
     query: usize,
     stack: usize,
@@ -756,6 +764,7 @@ impl Memory {
             reason = "one shared pool counter for zygotes and serving"
         )]
         Ok(Arc::new(Self {
+            image: shukuzo_platform::process::own_image()?,
             budget: limits.query_memory,
             query: limits.query_bytes,
             stack: limits.stack_bytes,
@@ -906,7 +915,6 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
     Ok((Pool { requests, key, memory }, supervisor))
 }
 
-#[cfg(target_os = "linux")]
 const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 
 enum Phase {
@@ -985,7 +993,10 @@ struct Parent {
 }
 
 async fn pass(pipe: &net::UnixStream, value: u32, rights: &[BorrowedFd<'_>]) -> io::Result<()> {
-    pipe.async_io(Interest::WRITABLE, || control::send(pipe, value, rights)).await
+    pipe.async_io(Interest::WRITABLE, || {
+        shukuzo_platform::socket::send(pipe, &value.to_le_bytes(), rights)
+    })
+    .await
 }
 
 async fn write_bytes(stream: &net::UnixStream, bytes: &[u8]) -> io::Result<()> {
@@ -1240,7 +1251,6 @@ fn handle_worker_down(memory: &Memory, worker: &Worker, target: usize) -> Option
     request.slot.down(worker.warm_hold.held(), base, target).ok()
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn spawn_child(
     executable: &Path,
     query: usize,
@@ -1264,23 +1274,8 @@ fn spawn_zygote(
     memory: &Memory,
     inherited: UnixStream,
 ) -> io::Result<Child> {
-    cfg_select! {
-        target_os = "linux" => spawn_child(
-            match binary {
-                Some(path) => path,
-                None => Path::new("/proc/self/exe"),
-            },
-            memory.query,
-            memory.stack,
-            memory.budget,
-            zygote::SOCKET,
-            inherited,
-        ),
-        _ => {
-            let _ = (binary, memory, inherited);
-            Err(Error::new(ErrorKind::Unsupported, "query workers require Linux"))
-        }
-    }
+    let image = binary.unwrap_or(&memory.image);
+    spawn_child(image, memory.query, memory.stack, memory.budget, zygote::SOCKET, inherited)
 }
 
 impl Parent {
@@ -1439,10 +1434,12 @@ impl Parent {
     ) -> io::Result<Option<oneshot::Sender<Call>>> {
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
-        let (node_calls, worker_calls) = UnixStream::pair()?;
+        let (node_calls, worker_calls) = shukuzo_platform::socket::pair()?;
         let grants = &worker.grants;
         let sent = grants
-            .async_io(Interest::WRITABLE, || control::send_fd(grants, 1, worker_calls.as_fd()))
+            .async_io(Interest::WRITABLE, || {
+                shukuzo_platform::socket::send(grants, &[1], &[worker_calls.as_fd()])
+            })
             .await;
         if sent.is_err() {
             drop(guard);

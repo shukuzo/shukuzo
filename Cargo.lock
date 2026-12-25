@@ -9548,6 +9548,7 @@ dependencies = [
  "prost 0.14.4",
  "shukuzo-allocator",
  "shukuzo-node",
+ "shukuzo-platform",
  "shukuzo-sql",
  "shukuzo-store",
  "shukuzo-test-support",
@@ -9633,6 +9634,7 @@ dependencies = [
  "shukuzo-core",
  "shukuzo-executor",
  "shukuzo-kernel",
+ "shukuzo-platform",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
@@ -9728,6 +9730,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shukuzo-platform"
+version = "0.1.4"
+dependencies = [
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "shukuzo-replay"
 version = "0.1.4"
 dependencies = [
@@ -9785,6 +9794,7 @@ dependencies = [
  "shukuzo-core",
  "shukuzo-executor",
  "shukuzo-kernel",
+ "shukuzo-platform",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
@@ -9873,6 +9883,7 @@ dependencies = [
  "shukuzo-core",
  "shukuzo-executor",
  "shukuzo-kernel",
+ "shukuzo-platform",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
@@ -10013,6 +10024,7 @@ dependencies = [
  "libc",
  "rustix 1.1.6",
  "shukuzo-allocator",
+ "shukuzo-platform",
  "shukuzo-wasm-form",
  "signal-hook",
  "tempfile",

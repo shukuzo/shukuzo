@@ -5,7 +5,6 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use rustix::net::{self, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::memory::{Budget, MemoryError};
 use shukuzo_store::{Store, testing};
@@ -446,24 +445,11 @@ fn a_truncated_form_transfer_is_refused() {
     let sender = Arc::new(sender);
     let mut frames = Frames::new(sender.clone(), |socket| socket);
     boundary::send_reply(&mut frames, &Ok(&opened)).unwrap();
-    let rights = [opened.form.as_ref().unwrap().as_fd(); 8];
-    #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
-    let mut space = [core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
-    assert_eq!(
-        net::sendmsg(
-            sender.as_ref(),
-            &[std::io::IoSlice::new(&[0])],
-            &mut control,
-            SendFlags::empty()
-        )
-        .unwrap(),
-        1
-    );
+    let rights = [opened.form.as_ref().unwrap().as_fd(); 3 * shukuzo_platform::socket::RIGHTS];
+    shukuzo_platform::socket::send(&*sender, &[0], &rights).unwrap();
     let request = StateOpen { block: tests::FIRST, have: None };
     assert!(matches!(
         boundary::open_state(&mut Wire::new(socket), request),
-        Err(Failure::Malformed)
+        Err(Failure::Status { code: _, message: _ })
     ));
 }

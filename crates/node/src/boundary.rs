@@ -508,7 +508,7 @@ impl PendingFlightHandle for PooledPendingFlight {
                 return Err(lease.fail(error));
             }
         };
-        let worker = match lease.wire().receive_descriptor_or_exhausted() {
+        let worker = match lease.wire().receive_descriptor() {
             Ok(fd) => fd,
             Err(FrameError::Io(io_error))
                 if crate::listener::is_descriptor_exhaustion(&io_error) =>
@@ -617,7 +617,7 @@ fn drain_flight_lease(lease: &mut Lease) -> Result<(), FrameError> {
         FlightDrain::Clean => Ok(()),
         FlightDrain::PendingAdmit => {
             if lease.wire_mut().read_raw()?.is_ok() {
-                match lease.wire().receive_descriptor_or_exhausted() {
+                match lease.wire().receive_descriptor() {
                     Ok(descriptor) => drop(descriptor),
                     Err(FrameError::Io(io_error))
                         if crate::listener::is_descriptor_exhaustion(&io_error) => {}
@@ -649,7 +649,7 @@ impl BoundaryTransport for BoundaryPool {
         lane: CallLane,
     ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
         let (lease, bytes) = self.exchange_inner(encoded_request, lane)?;
-        let passed = match lease.wire().receive_descriptor_or_exhausted() {
+        let passed = match lease.wire().receive_descriptor() {
             Ok(fd) => fd,
             Err(FrameError::Io(io_error))
                 if crate::listener::is_descriptor_exhaustion(&io_error) =>

@@ -126,6 +126,7 @@ rustix = { workspace = true, features = ["net", "std"] }
 socket2.workspace = true
 
 [dev-dependencies]
+shukuzo-platform.workspace = true
 nix = { workspace = true, features = ["fs", "signal", "term"] }
 rustix = { workspace = true, features = ["process"] }
 wat.workspace = true

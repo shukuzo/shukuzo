@@ -895,7 +895,7 @@ pub fn send_message(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize)
     while sent < MESSAGE_BYTES {
         let slice = message.get(sent..)?;
         let written =
-            rustix::io::retry_on_intr(|| net::send(socket, slice, SendFlags::NOSIGNAL)).ok()?;
+            rustix::io::retry_on_intr(|| net::send(socket, slice, SendFlags::empty())).ok()?;
         if written == 0 {
             return None;
         }
