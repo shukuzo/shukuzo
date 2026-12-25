@@ -284,10 +284,11 @@ pub(crate) fn point(
     statement: &Statement,
     entry: Entry,
     block: u32,
-    declared: Option<Arc<crate::storage::Declaration>>,
-    aligned: Option<Arc<crate::storage::Aligned>>,
+    declared: Arc<crate::storage::Declaration>,
+    aligned: Arc<crate::storage::Aligned>,
 ) -> Result<LogicalPlan> {
-    let (schema, typed) = point_schema(block, declared, aligned)?;
+    let schema = block::time::fields(&aligned.fields());
+    let typed = Some(point_typed(declared, Some(aligned)));
     let ss58 = statement.client.format();
     let read = Read::Point {
         entry,
@@ -313,28 +314,6 @@ pub(crate) fn point(
 /// The key of `entry` that `suffix` completes.
 pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
     [entry_prefix(entry), suffix].concat()
-}
-
-/// The schema of a point read and the typing of its values: `declared` decodes them, and the
-/// rows are raw without it.
-fn point_schema(
-    block: u32,
-    declared: Option<Arc<crate::storage::Declaration>>,
-    aligned: Option<Arc<crate::storage::Aligned>>,
-) -> Result<(SchemaRef, Option<Arc<Typed>>)> {
-    let Some(declared) = declared else {
-        return Ok((shukuzo_store::schema::raw("key", "value"), None));
-    };
-    let aligned = match aligned {
-        Some(aligned) => aligned,
-        None => crate::storage::shape(
-            &datafusion::common::TableReference::bare("point"),
-            block..=block,
-            core::slice::from_ref(&declared),
-        )?,
-    };
-    let fields = aligned.fields();
-    Ok((block::time::fields(&fields), Some(point_typed(declared, Some(aligned)))))
 }
 
 /// What types the values of a point read.
@@ -795,6 +774,19 @@ impl Scan {
             }
         }
         self.source.ordered().map(|_| self.source.blocks())
+    }
+
+    /// The stored columns its schema, predicate and value literal read.
+    fn columns(&self) -> shukuzo_store::import::Columns {
+        let filter = self.predicate.as_ref().map(|predicate| &predicate.schema);
+        let mut names = [Some(&self.source.schema), filter]
+            .into_iter()
+            .flatten()
+            .flat_map(|schema| schema.fields().iter().map(|field| field.name().as_str()));
+        shukuzo_store::import::Columns {
+            keys: names.clone().any(|name| name.starts_with("key_")),
+            values: self.value_literal.is_some() || names.any(|name| name == "value"),
+        }
     }
 
     pub(crate) fn describe(&self) -> Result<Option<String>> {

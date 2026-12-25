@@ -1032,6 +1032,15 @@ impl Charge {
         Ok(())
     }
 
+    /// Adds `added` to `items`, whose capacity at least doubles where it is too small.
+    pub fn extend<T: Copy>(&mut self, items: &mut Vec<T>, added: &[T]) -> Result<(), MemoryError> {
+        if added.len() > items.capacity() - items.len() {
+            self.reserve(items, added.len().max(items.capacity()))?;
+        }
+        items.extend_from_slice(added);
+        Ok(())
+    }
+
     /// Adjusts the bytes held to the new absolute size, leaving them intact on refusal.
     pub fn resize(&mut self, bytes: usize) -> Result<(), MemoryError> {
         if bytes > self.bytes {

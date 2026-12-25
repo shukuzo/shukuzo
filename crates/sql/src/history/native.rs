@@ -13,10 +13,11 @@ use bytes::Bytes;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::metrics::Count;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::file::{Row, Storage, Version};
-use shukuzo_store::import::{Direction, Unread, cursor};
+use shukuzo_store::file::{Storage, Version};
+use shukuzo_store::import::{Columns, Direction, Page, Unread, cursor};
 use shukuzo_store::{StoreError, schema};
 
 use crate::block::set::BlockSet;
@@ -296,12 +297,11 @@ impl IndexedRows {
     }
 }
 
-fn require_writes(rows: &[Row], first: u32) -> Result<()> {
-    // The imported state writes every value at its own block.
-    if rows
-        .iter()
-        .any(|row| row.block < first || (row.block != first && row.write_block().is_none()))
-    {
+/// Refuses a page with a row whose write block the store does not hold: the imported state writes
+/// every value at its own block, `first`.
+fn require_writes(page: &Page, first: u32) -> Result<()> {
+    let early = page.blocks.iter().any(|block| *block < first);
+    if early || page.seeded.is_some_and(|block| block != first) {
         return Err(DataFusionError::Execution(format!(
             "storage row has no held write; writes are held from block {first}"
         )));
@@ -320,6 +320,7 @@ pub(crate) struct PointRows {
     keys: Vec<Vec<u8>>,
     exact: bool,
     after: Option<Vec<u8>>,
+    columns: Columns,
     batch_size: NonZeroUsize,
     blocks: Option<BlockSet>,
     first_write: Option<u32>,
@@ -328,33 +329,55 @@ pub(crate) struct PointRows {
 }
 
 impl PointRows {
-    pub(crate) fn advance(&mut self) -> Result<Option<(usize, Vec<Row>)>> {
-        // Bound: each pass consumes one point-row batch from the finite iterator until it ends.
+    pub(crate) const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Hands `receive` the next rows, a column the scan does not read left empty, until it answers
+    /// or the input ends.
+    pub(crate) fn visit<T, Receive: for<'row> FnMut(&[Version<'row>]) -> Result<Option<T>>>(
+        &mut self,
+        mut receive: Receive,
+    ) -> Result<Option<T>> {
+        // Bound: each pass consumes one page of the finite targets until they end or receive
+        // answers.
         loop {
-            let Some((mut rows, reads)) = self.read()? else { return Ok(None) };
+            let Some((page, reads)) = self.read()? else { return Ok(None) };
             self.count_reads(reads)?;
-            self.counters.rows.add(rows.len());
-            // Authenticated winners keep tombstones until all older versions lose.
-            rows.retain(|row| row.payload() != [0]);
-            if let Some(control) = &self.control
-                && !rows.is_empty()
-            {
-                control.record_blocks(rows.iter().map(|row| row.block));
+            let count = usize::try_from(page.rows).expect("a page fits memory");
+            self.counters.rows.add(count);
+            if count == 0 {
+                continue;
+            }
+            if let Some(control) = &self.control {
+                match self.provenance {
+                    Provenance::Reported => control.record_blocks(page.blocks.iter().copied()),
+                    Provenance::Applied => control.record_blocks([self.block]),
+                }
             }
             if let Some(first) = self.first_write {
-                require_writes(&rows, first)?;
+                require_writes(&page, first)?;
             }
-            if let Some(blocks) = &self.blocks {
-                rows.retain(|row| blocks.contains(row.block));
+            let (mut keys, mut values) = (page.keys.iter(), page.values.iter());
+            let mut blocks = page.blocks.iter();
+            let mut versions = Vec::with_capacity(count);
+            for _ in 0..count {
+                let key = keys.next().unwrap_or_default();
+                let bytes = values.next().unwrap_or_default();
+                let block = blocks.next().copied().unwrap_or(self.block);
+                if self.blocks.as_ref().is_none_or(|blocks| blocks.contains(block)) {
+                    let value = Some(StorageBytes { hashed: false, bytes });
+                    versions.push(Version { key, block, value });
+                }
             }
-            if !rows.is_empty() {
-                return Ok(Some((self.index, rows)));
+            if !versions.is_empty() {
+                return receive(&versions);
             }
         }
     }
 
     /// The next page of the rows under the targets. Whole keys go out together, and so do prefixes.
-    fn read(&mut self) -> Result<Option<(Vec<Row>, Reads)>> {
+    fn read(&mut self) -> Result<Option<(Page, Reads)>> {
         if self.keys.is_empty() {
             let Some(first) = self.targets.next() else { return Ok(None) };
             let mut bytes = first.key.len();
@@ -376,7 +399,7 @@ impl PointRows {
             .map_err(|error| error.into_error().context("storage"))
     }
 
-    fn read_keys(&mut self) -> Result<(Vec<Row>, Reads), Failure> {
+    fn read_keys(&mut self) -> Result<(Page, Reads), Failure> {
         let keys = self.keys.iter();
         let (answers, reads) = self.client.point_pairs(
             self.entry.clone(),
@@ -384,34 +407,36 @@ impl PointRows {
             false,
             self.provenance,
         )?;
-        let mut rows = Vec::new();
+        let mut page = Page::default();
+        let mut charge = Charge::default();
         let mut unread = Vec::new();
         // reason: the node answers every key sent.
         for (key, answer) in mem::take(&mut self.keys).into_iter().zip(answers) {
             match answer {
-                Ok(row) => rows.extend(row),
+                Ok(Some(row)) => page.push(&row, &mut charge)?,
+                Ok(None) => {}
                 Err(Unread) => unread.push(key),
             }
         }
         self.keys = unread;
-        Ok((rows, reads))
+        Ok((page, reads))
     }
 
-    fn read_prefixes(&mut self) -> Result<(Vec<Row>, Reads), Failure> {
-        let (rows, reads, finished) = self.client.as_of_rows(
+    fn read_prefixes(&mut self) -> Result<(Page, Reads), Failure> {
+        let (mut page, reads) = self.client.as_of_rows(
             self.entry.clone(),
             self.block,
             self.keys.clone(),
             self.after.take(),
+            self.columns,
             history::row_limit(self.batch_size),
             self.provenance,
         )?;
-        if finished {
+        self.after = page.after.take();
+        if self.after.is_none() {
             self.keys.clear();
-        } else {
-            self.after = rows.last().map(|row| Vec::from(row.key()));
         }
-        Ok((rows, reads))
+        Ok((page, reads))
     }
 
     fn count_reads(&self, reads: Reads) -> Result<()> {
@@ -494,6 +519,7 @@ pub(crate) fn rows(
                 keys: Vec::new(),
                 exact: false,
                 after: None,
+                columns: reading.scan.columns(),
                 batch_size: reading.batch_size.min(decoded),
                 blocks: if reported { Some(blocks.clone()) } else { None },
                 first_write,
@@ -668,22 +694,29 @@ impl KeyWrites {
 
 #[cfg(test)]
 mod tests {
+    use shukuzo_store::file::Row;
     use shukuzo_store::file::raw::StorageRow as _;
 
     use super::*;
 
+    fn page(row: &Row) -> Page {
+        let mut page = Page::default();
+        page.push(row, &mut Charge::default()).unwrap();
+        page
+    }
+
     #[test]
     fn only_the_imported_snapshot_carries_its_own_write_block() {
-        let snapshot = |at| Row::try_new(b"key", at, b"value", 64).unwrap().seed();
-        require_writes(&[snapshot(4092)], 4092).unwrap();
-        let error = require_writes(&[snapshot(4093)], 4092).unwrap_err();
+        let snapshot = |at| page(&Row::try_new(b"key", at, b"\x01\0\0\0\0", 64).unwrap().seed());
+        require_writes(&snapshot(4092), 4092).unwrap();
+        let error = require_writes(&snapshot(4093), 4092).unwrap_err();
         assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
     }
 
     #[test]
     fn writes_before_the_imported_state_are_refused() {
-        let early = Row::try_new(b"key", 4091, b"value", 64).unwrap();
-        let error = require_writes(&[early], 4092).unwrap_err();
+        let early = page(&Row::try_new(b"key", 4091, b"\x01\0\0\0\0", 64).unwrap());
+        let error = require_writes(&early, 4092).unwrap_err();
         assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
     }
 }

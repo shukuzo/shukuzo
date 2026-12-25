@@ -5,7 +5,7 @@ use arrow::array::RecordBatch;
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::file::{Row, Storage};
+use shukuzo_store::file::Storage;
 use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::block::set::BlockSet;
@@ -72,20 +72,15 @@ impl Projection {
         rows: &mut native::PointRows,
         mut decoding: decode::Decoding<'_>,
     ) -> Result<Option<decode::Batches>> {
-        let Some((index, native)) = rows.advance()? else { return Ok(None) };
-        let versions: core::result::Result<Vec<_>, _> = native.iter().map(Row::version).collect();
-        let versions = versions.map_err(crate::error::external("history"))?;
-        let input = decoding
-            .scan
-            .source
-            .inputs
-            .get(index)
-            .expect("native rows are tagged with a source input");
+        let source = &decoding.scan.source;
+        let input = source.inputs.get(rows.index()).expect("the rows index a source input");
         let Read::Point { entry, block, blocks: _, provenance: _ } = &input.read else {
-            unreachable!("only point reads deliver owned rows")
+            unreachable!("only point reads deliver pages")
         };
         decoding.point_block = Some(*block);
-        decode::versions(&versions, entry, input.typed.as_deref(), &mut decoding).map(Some)
+        rows.visit(|versions| {
+            decode::versions(versions, entry, input.typed.as_deref(), &mut decoding).map(Some)
+        })
     }
 
     /// Enter the declaration before checking the coverage the scan is certain to need.

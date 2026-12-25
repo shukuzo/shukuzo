@@ -11,7 +11,6 @@ use sp_storage::ChildInfo;
 use crate::StoreError;
 use crate::file::raw::StorageRow;
 use crate::file::{self, Kind};
-use crate::import::history::point::handout::Handout as _;
 use crate::import::history::point::{Catalogued, FlatPosition, Handed};
 use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::store::{Committed, Core, Stored};

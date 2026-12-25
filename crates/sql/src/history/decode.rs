@@ -477,9 +477,6 @@ impl DeclaredStorage {
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let prefix = crate::history::entry_prefix(entry);
-        if rows.iter().any(|row| !row.key.starts_with(prefix)) {
-            return Err(error::external("history")(StoreError::UnexpectedKey));
-        }
         let step = self
             .limit
             .min(decoding.batch_size.get())
@@ -550,19 +547,24 @@ impl DeclaredStorage {
         client: &Client,
     ) -> Result<RecordBatch> {
         let mut value = self.value.as_ref().map(|program| program.decoder(slice.len()));
-        let mut suffixes = Vec::with_capacity(slice.len());
         let mut blocks = Vec::with_capacity(slice.len());
         for row in slice {
             Self::decode_row(row, &mut value, errors.as_deref_mut(), point_block)?;
-            suffixes.push(
-                row.key.get(prefix.len()..).expect("each row starts with the checked entry prefix"),
-            );
             blocks.push(row.block);
         }
         let decoded_value =
             value.map(Decoder::finish).transpose().map_err(error::external("history"))?;
-        let keys = self.decode_keys(&suffixes, &blocks, errors, point_block)?;
-        let columns = self.assemble_columns(&keys, &blocks, decoded_value.as_ref(), client)?;
+        let keys = if self.key_mask.contains(&true) {
+            let suffixes = slice.iter().map(|row| row.key.strip_prefix(prefix));
+            let suffixes: Option<Vec<_>> = suffixes.collect();
+            let suffixes = suffixes.ok_or(StoreError::UnexpectedKey);
+            let suffixes = suffixes.map_err(error::external("history"))?;
+            Some(self.decode_keys(&suffixes, &blocks, errors, point_block)?)
+        } else {
+            None
+        };
+        let columns =
+            self.assemble_columns(keys.as_ref(), &blocks, decoded_value.as_ref(), client)?;
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(&self.fields),
             columns,
@@ -626,7 +628,7 @@ impl DeclaredStorage {
 
     fn assemble_columns(
         &self,
-        keys: &KeyBatch,
+        keys: Option<&KeyBatch>,
         blocks: &[u32],
         decoded_value: Option<&ArrayRef>,
         client: &Client,
@@ -635,7 +637,8 @@ impl DeclaredStorage {
         for (position, &slot) in self.columns.iter().enumerate() {
             let col: ArrayRef = match slot {
                 StorageColumn::Key(index) => {
-                    Arc::clone(keys.column(index).expect("a selected key has a column"))
+                    let column = keys.and_then(|keys| keys.column(index));
+                    Arc::clone(column.expect("a selected key has a column"))
                 }
                 StorageColumn::Block => Arc::new(UInt32Array::from(Vec::from(blocks))),
                 StorageColumn::Timestamp => timestamps(client, blocks)?,

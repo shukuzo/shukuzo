@@ -772,6 +772,13 @@ impl WalkedBytes {
         shukuzo_core::merkle::StorageBytes { hashed: self.hashed, bytes: self.bytes.bytes() }
     }
 
+    /// Gives an assembled value's buffer back to `spare` for the next.
+    pub(crate) fn recycle(self, spare: &mut Vec<u8>) {
+        if let Held::Owned(bytes) = self.bytes {
+            *spare = bytes;
+        }
+    }
+
     /// Hands the assembled bytes to an owned caller, copying only a borrowed payload.
     pub(crate) fn into_value(self) -> shukuzo_core::merkle::StorageBytes<Vec<u8>> {
         match self.bytes {
@@ -1949,23 +1956,6 @@ impl<'file> Pages<'file> {
             let next = loaded.next;
             Ok(Walked { loaded, chosen, next })
         })
-    }
-
-    /// The row of the run `walked` reached, its chosen version's native payload written once
-    /// into the row's own buffer within `allowance`.
-    pub(crate) fn walked_row<R: raw::StorageRow>(
-        &mut self,
-        decoding: &mut Decoding,
-        walked: &Walked,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        // reason: a walked run's row is asked only for a run that chose a version.
-        let (version, block, payload) = walked.chosen.expect("a walked run's version");
-        let row = R::filled(walked.key(), block, payload, allowance, |output| {
-            self.native_into(decoding, &walked.loaded, version, output)
-        })?;
-        self.reads.logical_decodes += 1;
-        Ok(row)
     }
 
     /// The version at this position, sharing one decoded page where it contains the value.

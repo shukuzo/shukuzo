@@ -633,12 +633,12 @@ impl ReadView {
         )
     }
 
-    /// Streams all live rows of `entry` under `prefixes` at `block` in key order, optionally
-    /// resuming strictly after `after`, each batch bounded by `max_rows` and `max_bytes`. The
-    /// prefixes are in order and none of them starts another.
+    /// One page of the live rows of `entry` under `prefixes` at `block` in key order, holding
+    /// `columns`, from strictly after `after` where one is given. It reads at most `max_rows` keys
+    /// and stops at `max_bytes`. The prefixes are in order and none of them starts another.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the stream accepts the head, entry, block, prefixes, resume key, batch bounds, provenance and memory charge"
+        reason = "the read accepts the head, entry, block, prefixes, resume key, columns, page bounds, provenance and memory charge"
     )]
     pub fn as_of_rows(
         &self,
@@ -647,11 +647,12 @@ impl ReadView {
         block: u32,
         prefixes: Arc<[Vec<u8>]>,
         after: Option<&[u8]>,
+        columns: import::Columns,
         max_rows: usize,
         max_bytes: usize,
         provenance: availability::Provenance,
-        admit: Charge,
-    ) -> Result<import::Rows<crate::file::Row>, StoreError> {
+        admit: &mut Charge,
+    ) -> Result<(import::Page, Vec<import::cursor::FileReads>), StoreError> {
         self.require_point(head, &entry, block)?;
         import::history::point::as_of_rows(
             &self.store.core,
@@ -660,6 +661,7 @@ impl ReadView {
             block,
             prefixes,
             after,
+            columns,
             max_rows,
             max_bytes,
             provenance,

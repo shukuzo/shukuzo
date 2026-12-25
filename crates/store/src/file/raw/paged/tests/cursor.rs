@@ -264,10 +264,10 @@ fn damaged_pages_refuse_through_the_reader() {
             let walked = pages.walk(&mut decoding, at, 2)?;
             next = walked.next;
             if walked.chosen().is_some() {
-                rows.push(pages.walked_row::<Row>(
+                rows.push(crate::file::raw::paged::tests::walked_row(
+                    &mut pages,
                     &mut decoding,
                     &walked,
-                    crate::file::raw::paged::tests::BUDGET,
                 )?);
             }
         }

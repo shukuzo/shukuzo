@@ -232,7 +232,6 @@ pub(crate) fn table(
     own: &Arc<Declaration>,
 ) -> Result<ViewTable> {
     let entry = own.entry.clone();
-    let plan =
-        history::point(statement, entry.clone(), block, Some(Arc::clone(own)), Some(aligned))?;
+    let plan = history::point(statement, entry.clone(), block, Arc::clone(own), aligned)?;
     status::table(statement, plan, BTreeSet::from([entry]), block..=block)
 }

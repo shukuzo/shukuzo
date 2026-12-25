@@ -2353,6 +2353,17 @@ fn a_pass_skips_an_irrelevant_final_runs_page_without_decoding() {
     assert_eq!(walked.key(), b"key", "a bound still stops the pass");
 }
 
+/// The row of the run `walked` reached, from its chosen version.
+fn walked_row(
+    pages: &mut Pages<'_>,
+    decoding: &mut Decoding,
+    walked: &paged::Walked,
+) -> Result<Row, StoreError> {
+    let (block, _) = walked.chosen().expect("a walked run's version");
+    let value = pages.walked_position(decoding, walked, &mut Vec::new())?;
+    raw::storage(walked.key(), block, value.as_ref().map(paged::WalkedBytes::value), BUDGET)
+}
+
 /// A key-order walk that passes the runs holding no version in a block window reaches exactly
 /// the runs a walk loading every run keeps, and loads only those: the runs it passes inside a
 /// held page cost no entry load and no page decode.
@@ -2371,7 +2382,7 @@ fn passed_runs_load_no_entry() {
         while let Some(at) = next {
             let walked = all.walk(&mut decoding, at, window.block).unwrap();
             if walked.chosen().is_some_and(|(block, _)| block >= window.lower) {
-                kept.push(all.walked_row::<Row>(&mut decoding, &walked, BUDGET).unwrap());
+                kept.push(walked_row(&mut all, &mut decoding, &walked).unwrap());
             }
             next = walked.next;
         }
@@ -2388,7 +2399,7 @@ fn passed_runs_load_no_entry() {
             };
             stops += 1;
             if walked.chosen().is_some_and(|(block, _)| block >= window.lower) {
-                reached.push(passing.walked_row::<Row>(&mut decoding, &walked, BUDGET).unwrap());
+                reached.push(walked_row(&mut passing, &mut decoding, &walked).unwrap());
             }
             next = walked.next;
         }

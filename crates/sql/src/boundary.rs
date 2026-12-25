@@ -1123,7 +1123,7 @@ requests! {
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
     Writes key_write_ranges(entry: Entry, key: Vec<u8>, blocks: Blocks) -> Vec<Blocks>;
-    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, rows: NonZeroU32, provenance: Provenance) -> (Vec<Row>, Reads, bool);
+    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32, provenance: Provenance) -> (import::Page, Reads);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
@@ -1598,24 +1598,19 @@ impl Node {
     }
 
     fn as_of_rows(&self, request: AsOf, charge: &mut Charge) -> Answer<AsOf> {
-        let AsOf { entry, block, prefixes, after, rows, provenance } = request;
-        let mut cursor = self.view().as_of_rows(
+        let AsOf { entry, block, prefixes, after, columns, rows, provenance } = request;
+        Ok(self.view().as_of_rows(
             &self.head,
             entry,
             block,
             Arc::from(prefixes),
             after.as_deref(),
+            columns,
             scan::size(rows).get(),
             crate::table::BATCH_BYTES,
             provenance,
-            charge.split(0),
-        )?;
-        let Some((batch, reads)) = cursor.next_admitted() else {
-            return Ok((Vec::new(), Vec::new(), true));
-        };
-        let (found, held) = batch?.into_parts();
-        charge.absorb(held);
-        Ok((found, reads, cursor.finished()))
+            charge,
+        )?)
     }
 
     fn history(&mut self, request: StartHistory, _charge: &Charge) -> Answer<StartHistory> {
