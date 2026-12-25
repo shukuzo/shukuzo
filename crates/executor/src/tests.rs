@@ -1155,7 +1155,6 @@ fn a_failed_install_can_be_requested_again() {
     assert!(Arc::ptr_eq(&error, &old));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn worker_form_compiles_when_priority_change_fails() {
     let executor = Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, None).unwrap();

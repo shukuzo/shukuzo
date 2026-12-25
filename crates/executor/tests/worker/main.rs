@@ -1,6 +1,5 @@
 //! A worker has its own signal handlers, rayon registry and only the main thread.
 
-#[cfg(target_os = "linux")]
 mod grants;
 
 use core::num::NonZeroU32;
@@ -10,6 +9,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use shukuzo_executor::{Executor, Worker};
+use shukuzo_platform::testing;
 use sp_core::traits::{CallContext, Externalities as _, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
@@ -45,9 +45,7 @@ const MODULE: &str = r#"(module
                    (i64.or (i64.const 0x4800000000) (i64.extend_i32_u (i32.add (local.get $input) (i32.const 200)))))))"#;
 
 fn alone() {
-    if cfg!(target_os = "linux") {
-        assert_eq!(std::fs::read_dir("/proc/self/task").unwrap().count(), 1);
-    }
+    assert_eq!(testing::threads(rustix::process::getpid()), 1);
 }
 
 #[derive(Clone, Default)]
@@ -58,9 +56,7 @@ impl Layer<Registry> for Events {
         let name = event.metadata().name();
         if matches!(name, "compile_worker_form" | "refuse_worker_form") {
             if cfg!(target_os = "linux") {
-                let sched = std::fs::read_to_string("/proc/thread-self/sched").unwrap();
-                let policy = sched.lines().find(|line| line.starts_with("policy")).unwrap();
-                assert_eq!(policy.split_once(':').unwrap().1.trim(), "0");
+                assert!(!testing::is_idle_class());
                 assert_eq!(rustix::process::getpriority_process(None).unwrap(), 10);
             }
             self.0.lock().push((std::thread::current().id(), name));
@@ -107,7 +103,6 @@ fn forms<F: FnMut()>(executor: &Executor, mut read: F) {
 }
 
 fn main() {
-    #[cfg(target_os = "linux")]
     #[expect(clippy::disallowed_methods, reason = "the zygote starts before any threads")]
     if std::env::var_os(shukuzo_workers::zygote::SOCKET).is_some() {
         grants::zygote();
@@ -159,7 +154,6 @@ fn main() {
         std::io::stdout().write_all(&output).unwrap();
         return;
     }
-    #[cfg(target_os = "linux")]
     grants::check_limits();
     let directory = shukuzo_test_utils::directory::scratch();
     let executor =

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 
+use rustix::process::{self, Pid, Resource, Rlimit, Signal};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::net;
 use tokio::process::{Child, Command};
@@ -468,18 +469,6 @@ impl ServingPool {
         self.memory.query
     }
 
-    /// Stack limit passed to the serving child (`RLIMIT_STACK`).
-    #[must_use]
-    pub fn stack_bytes(&self) -> usize {
-        self.memory.stack
-    }
-
-    /// Total `query_memory` budget (`RLIMIT_DATA` hard limit).
-    #[must_use]
-    pub fn budget_bytes(&self) -> usize {
-        self.memory.budget
-    }
-
     /// Reserves the serving child's initial floor, preempting active SQL workers if needed.
     pub async fn reserve_initial(&self) -> io::Result<ServingReservation> {
         if self.memory.budget == 0 {
@@ -899,6 +888,10 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
     let pre_fork = limits.pre_fork.min(max_workers);
     let (preempt_tx, preempt_rx) = mpsc::channel(4);
     let memory = Memory::try_new(limits, Some(preempt_tx))?;
+    // A child's main stack grows as far as this process allowed when it started the child.
+    let stack = Some(u64::try_from(limits.stack_bytes).map_err(Error::other)?);
+    let inherited = process::getrlimit(Resource::Stack);
+    process::setrlimit(Resource::Stack, Rlimit { current: stack, maximum: inherited.maximum })?;
     let (requests, receiver) = mpsc::channel(max_workers);
     let (key, changes) = watch::channel(initial);
     let supervisor = Supervisor {
@@ -977,8 +970,25 @@ impl Worker {
     }
 }
 
-struct Parent {
+/// A started child, which leads its own process group.
+#[clippy::has_significant_drop]
+struct Leader {
     child: Child,
+    group: Pid,
+}
+
+impl Drop for Leader {
+    /// Ends what the leader forked, which can outlive it.
+    fn drop(&mut self) {
+        match process::kill_process_group(self.group, Signal::KILL) {
+            // reason: the group is gone, or only its ended leader is left.
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+struct Parent {
+    zygote: Leader,
     pipe: net::UnixStream,
     workers: Vec<Option<Worker>>,
     cursor: usize,
@@ -1253,31 +1263,35 @@ fn handle_worker_down(memory: &Memory, worker: &Worker, target: usize) -> Option
     request.slot.down(worker.warm_hold.held(), base, target).ok()
 }
 
-pub(crate) fn spawn_child(
+pub(crate) fn child_command(
     executable: &Path,
     query: usize,
-    stack: usize,
     budget: usize,
     role_env: &str,
     inherited: UnixStream,
-) -> io::Result<Child> {
+) -> Command {
     let mut command = Command::new(executable);
     let _ = command
-        .kill_on_drop(true)
         .env(zygote::QUERY, format!("{query}"))
-        .env(zygote::STACK, format!("{stack}"))
         .env(zygote::BUDGET, format!("{budget}"))
-        .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, JEMALLOC);
-    command.env(role_env, "0").stdin(Stdio::from(OwnedFd::from(inherited))).spawn()
+        .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, JEMALLOC)
+        .env(role_env, "0");
+    let _ = command.kill_on_drop(true).stdin(Stdio::from(OwnedFd::from(inherited)));
+    command
 }
 
 fn spawn_zygote(
     binary: Option<&Path>,
     memory: &Memory,
     inherited: UnixStream,
-) -> io::Result<Child> {
+) -> io::Result<Leader> {
     let image = binary.unwrap_or(&memory.image);
-    spawn_child(image, memory.query, memory.stack, memory.budget, zygote::SOCKET, inherited)
+    let child = child_command(image, memory.query, memory.budget, zygote::SOCKET, inherited)
+        .process_group(0)
+        .spawn()?;
+    let id = child.id().ok_or(ErrorKind::UnexpectedEof)?;
+    let group = Pid::from_raw(id.cast_signed()).ok_or(ErrorKind::InvalidData)?;
+    Ok(Leader { child, group })
 }
 
 impl Parent {
@@ -1309,7 +1323,7 @@ impl Parent {
         let (grants_node, grants_zygote) = UnixStream::pair()?;
         grants_node.set_nonblocking(true)?;
         let mut grants_node = net::UnixStream::from_std(grants_node)?;
-        let mut child = spawn_zygote(binary, &memory, inherited)?;
+        let mut zygote = spawn_zygote(binary, &memory, inherited)?;
         let count = u32::try_from(max_workers).map_err(Error::other)?;
         let outcome = async {
             pass(&pipe, count, &[declaration.as_fd(), grants_zygote.as_fd()]).await?;
@@ -1324,7 +1338,7 @@ impl Parent {
             Ok(started) => started,
             Err(error) => {
                 drop(pipe);
-                let status = child.wait().await?;
+                let status = zygote.child.wait().await?;
                 drop(zygote_hold);
                 return Err(Error::other(format!(
                     "query zygote failed at startup ({status}): {error}"
@@ -1333,7 +1347,7 @@ impl Parent {
         };
         let workers = core::iter::repeat_with(|| None).take(max_workers).collect();
         Ok(Self {
-            child,
+            zygote,
             pipe,
             workers,
             cursor: 0,
@@ -1719,7 +1733,8 @@ impl Parent {
 
     async fn finish(mut self) -> io::Result<ExitStatus> {
         drop(self.pipe);
-        let status = self.child.wait().await?;
+        let status = self.zygote.child.wait().await?;
+        drop(self.zygote);
         for mut worker in self.workers.into_iter().flatten() {
             if let Some(active) = &worker.request {
                 drop(active.socket.shutdown(Shutdown::Write));

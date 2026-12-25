@@ -19,23 +19,22 @@ use arrow_flight::sql::{
 };
 use arrow_flight::{Action, FlightData, FlightDescriptor};
 use datafusion::common::ScalarValue;
-#[cfg(target_os = "linux")]
 use frame_metadata::v15;
 use futures::{StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::Encode;
 use prost::Message as _;
+use rustix::process::Pid;
 use shukuzo_allocator::Allocator;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
+use shukuzo_platform::testing;
 use shukuzo_sql::boundary::{AnswerFrame, Failure, ReadGate, Terminal};
 use shukuzo_sql::flight::{self, DeclarationKey, Metrics, Server};
 use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::spec;
 use shukuzo_workers::pool::{self, Limits, Started, Supervisor};
-#[cfg(target_os = "linux")]
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-#[cfg(target_os = "linux")]
 use sp_storage::{StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -101,10 +100,8 @@ fn main() -> ExitCode {
         flight_bridge_aborts_on_worker_exit_during_ack_wait().await;
         read_only_wording_and_decimal_division().await;
         stack_positive_controls().await;
-        if cfg!(target_os = "linux") {
-            allocation_refusal_carries_four_exact_figures().await;
-            clean_worker_reuse_and_retirement().await;
-        }
+        allocation_refusal_carries_four_exact_figures().await;
+        clean_worker_reuse_and_retirement().await;
     });
     println!("shukuzo-sql worker integration tests: ok");
     ExitCode::SUCCESS
@@ -518,12 +515,7 @@ async fn flight_service_end_to_end() {
         ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
         ScalarValue::UInt32(Some(100))
     );
-    if cfg!(target_os = "linux") {
-        assert!(cost.contains("bytes held"), "{cost}");
-        assert!(parse_peak_bytes(&cost) < 4 << 20, "expected incremental allocator peak: {cost}");
-    } else {
-        assert!(cost.ends_with(", memory unmeasured"), "expected unmeasured off Linux: {cost}");
-    }
+    assert!(parse_peak_bytes(&cost) < 4 << 20, "expected incremental allocator peak: {cost}");
 
     // Prepared statement + scalar and nested (List) parameter binding over real DoPut gRPC.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -714,19 +706,15 @@ async fn flight_service_end_to_end() {
     assert!(running.journal.text().is_empty(), "unexpected journal: {}", running.journal.text());
     running.shutdown().await;
 
-    let one_slot_budget = if cfg!(target_os = "linux") {
-        let probe_limits = Limits {
-            query_memory: 0,
-            query_bytes: flight::QUERY_BYTES,
-            stack_bytes: flight::STACK_BYTES,
-            call_bytes: shukuzo_sql::boundary::CALL_BYTES,
-            cpus: core::num::NonZeroUsize::new(2).unwrap(),
-            pre_fork: 2,
-        };
-        pool::minimum_budget(&probe_limits, image).unwrap() + (8 << 20)
-    } else {
-        2 << 30
+    let probe_limits = Limits {
+        query_memory: 0,
+        query_bytes: flight::QUERY_BYTES,
+        stack_bytes: flight::STACK_BYTES,
+        call_bytes: shukuzo_sql::boundary::CALL_BYTES,
+        cpus: core::num::NonZeroUsize::new(2).unwrap(),
+        pre_fork: 2,
     };
+    let one_slot_budget = pool::minimum_budget(&probe_limits, image).unwrap() + (8 << 20);
     let single =
         RunningServer::start(Arc::clone(&store), one_slot_budget, flight::STACK_BYTES).await;
     let endless = "SELECT a.value, b.value FROM generate_series(1, 1000000) AS a(value) \
@@ -737,15 +725,11 @@ async fn flight_service_end_to_end() {
     drop(unread);
     let mut active = single.server.do_get(Request::new(ticket)).await.unwrap().into_inner();
     let _first = active.next().await.unwrap().unwrap();
-    if cfg!(target_os = "linux") {
-        // With only one worker slot in the budget, a second query must wait while `active` holds it.
-        let blocked = tokio::time::timeout(
-            Duration::from_millis(200),
-            run_sql(&single.server, "SELECT 1 AS ok"),
-        )
-        .await;
-        assert!(blocked.is_err(), "expected second query to wait while sole slot is occupied");
-    }
+    // With only one worker slot in the budget, a second query must wait while `active` holds it.
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(200), run_sql(&single.server, "SELECT 1 AS ok"))
+            .await;
+    assert!(blocked.is_err(), "expected second query to wait while sole slot is occupied");
     drop(active);
     let (ok_batches, _) =
         tokio::time::timeout(Duration::from_secs(5), run_sql(&single.server, "SELECT 1 AS ok"))
@@ -811,8 +795,7 @@ async fn stack_positive_controls() {
     let (store, [first, _]) = make_store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
-    let stack_bytes = if cfg!(target_os = "linux") { 2 << 20 } else { flight::STACK_BYTES };
-    let running = RunningServer::start(Arc::clone(&store), 2 << 30, stack_bytes).await;
+    let running = RunningServer::start(Arc::clone(&store), 2 << 30, 2 << 20).await;
     let expected_stack_bytes = running.started.stack_bytes;
 
     let parser_ctrl = format!("{}SELECT 1", "EXPLAIN ".repeat(20_000));
@@ -825,9 +808,7 @@ async fn stack_positive_controls() {
         windows.push_str(&format!("sum(n) OVER (ORDER BY n + {index}) AS w{index}"));
     }
     windows.push_str(" FROM (SELECT 1 AS n)");
-    let drop_depth = if cfg!(target_os = "linux") { 150_000 } else { 180_000 };
-    let drop_ctrl =
-        format!("SELECT * FROM t{}{}", " UNPIVOT(v FOR k IN(a))".repeat(drop_depth), ")");
+    let drop_ctrl = format!("SELECT * FROM t{}{}", " UNPIVOT(v FOR k IN(a))".repeat(150_000), ")");
 
     let controls: [(&str, String); 4] = [
         ("parser", parser_ctrl),
@@ -904,32 +885,15 @@ async fn allocation_refusal_carries_four_exact_figures() {
     running.shutdown().await;
 }
 
-#[cfg(target_os = "linux")]
-fn child_pids(pid: i32) -> Vec<i32> {
-    let mut children = Vec::new();
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return children;
-    };
-    for entry in tasks.flatten() {
-        let path = entry.path().join("children");
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        children.extend(text.split_ascii_whitespace().filter_map(|item| item.parse::<i32>().ok()));
-    }
-    children
-}
-
-#[cfg(target_os = "linux")]
-fn sole_worker_pid() -> Option<(i32, i32)> {
-    let me = rustix::process::getpid().as_raw_pid();
-    let zygotes = child_pids(me);
+fn sole_worker_pid() -> Option<(Pid, Pid)> {
+    let zygotes = testing::children(rustix::process::getpid());
     let &[zygote] = zygotes.as_slice() else { return None };
-    let workers = child_pids(zygote);
+    let workers = testing::children(zygote);
     let &[worker] = workers.as_slice() else { return None };
     Some((zygote, worker))
 }
 
-#[cfg(target_os = "linux")]
-async fn wait_worker<F: Fn(i32, i32) -> bool>(ready: F) -> (i32, i32) {
+async fn wait_worker<F: Fn(Pid, Pid) -> bool>(ready: F) -> (Pid, Pid) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(pair) = sole_worker_pid()
@@ -946,11 +910,10 @@ async fn wait_worker<F: Fn(i32, i32) -> bool>(ready: F) -> (i32, i32) {
 
 fn parse_peak_bytes(cost: &str) -> u64 {
     let tail = cost.rsplit_once(", ").expect("cost line has comma-separated fields").1;
-    let number = tail.strip_suffix(" bytes held").expect("Linux cost line reports bytes held");
+    let number = tail.strip_suffix(" bytes held").expect("cost line reports bytes held");
     number.parse().unwrap()
 }
 
-#[cfg(target_os = "linux")]
 fn reuse_runtime_code() -> Vec<u8> {
     let pallet = v15::PalletMetadata {
         name: "System",
@@ -1016,7 +979,6 @@ fn reuse_runtime_code() -> Vec<u8> {
     )
 }
 
-#[cfg(target_os = "linux")]
 fn make_reuse_store(path: &Path) -> Arc<Store> {
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), reuse_runtime_code())]);
     let root = BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1);
@@ -1060,7 +1022,6 @@ fn make_reuse_store(path: &Path) -> Arc<Store> {
     store
 }
 
-#[cfg(target_os = "linux")]
 async fn clean_worker_reuse_and_retirement() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = make_reuse_store(directory.path());
@@ -1189,9 +1150,6 @@ async fn clean_worker_reuse_and_retirement() {
     assert!(running.journal.text().is_empty(), "unexpected journal: {}", running.journal.text());
     running.shutdown().await;
 }
-
-#[cfg(not(target_os = "linux"))]
-async fn clean_worker_reuse_and_retirement() {}
 
 async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
     let directory = shukuzo_test_utils::directory::scratch();

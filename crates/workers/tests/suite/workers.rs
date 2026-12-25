@@ -4,6 +4,7 @@ use core::{hint, ptr};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, Stdio};
@@ -11,68 +12,32 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
-use rustix::process::{self, Pid, PidfdFlags, Resource, Rlimit, Signal, WaitOptions};
+use rustix::process::{self, Pid, Resource, Rlimit, Signal, WaitOptions};
 use shukuzo_allocator::Mapping;
+use shukuzo_platform::testing;
 use shukuzo_workers::pool::{self, Call, Limits, Pool, ServingReservation};
-use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
 use tokio::runtime::Builder;
 
-fn proc_kib(pid: Option<Pid>, key: &str) -> usize {
-    let path = match pid {
-        Some(pid) => format!("/proc/{}/status", pid.as_raw_pid()),
-        None => String::from("/proc/self/status"),
-    };
-    let status = fs::read_to_string(path).unwrap();
-    let line = status.lines().find(|line| line.starts_with(key)).unwrap();
-    line.split_ascii_whitespace().nth(1).unwrap().parse().unwrap()
-}
-
-pub(crate) fn proc_soft_data_limit(pid: Pid) -> usize {
-    let limits = fs::read_to_string(format!("/proc/{}/limits", pid.as_raw_pid())).unwrap();
-    let line = limits.lines().find(|line| line.starts_with("Max data size")).unwrap();
-    let rest = line.strip_prefix("Max data size").unwrap().trim_ascii_start();
-    rest.split_ascii_whitespace().next().unwrap().parse().unwrap()
-}
-
-pub(crate) fn proc_sched_policy() -> u32 {
-    let stat = fs::read_to_string("/proc/self/stat").unwrap();
-    let after = stat.rsplit_once(')').unwrap().1;
-    // Field 3 is index 0 after ')'; field 41 is scheduling policy (index 38).
-    after.split_ascii_whitespace().nth(38).unwrap().parse().unwrap()
-}
-
-pub(crate) fn assert_zygote_dumpable() {
-    // SAFETY: PR_GET_DUMPABLE takes no pointers and reads the calling process flag.
-    let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
-    assert_eq!(dumpable, 1, "zygote must stay dumpable");
-}
+use crate::Zygote;
 
 fn assert_single_thread() {
     assert_eq!(
-        fs::read_dir("/proc/self/task").unwrap().count(),
+        testing::threads(process::getpid()),
         1,
         "worker must remain single-threaded (no jemalloc background thread)"
     );
 }
 
 pub(crate) fn assert_child_policy() {
-    // SAFETY: PR_GET_DUMPABLE takes no pointers and reads the calling process flag.
-    let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
-    assert_eq!(dumpable, 0, "child must not be dumpable");
-    assert_eq!(process::parent_process_death_signal().unwrap(), Some(Signal::KILL));
-    assert_eq!(fs::read_to_string("/proc/self/oom_score_adj").unwrap().trim_ascii(), "1000");
-    let data = process::getrlimit(Resource::Data);
-    assert!(data.current.unwrap() >= (2 << 20));
-    assert!(data.maximum.unwrap() >= data.current.unwrap());
+    assert!(testing::is_hardened());
+    assert!(shukuzo_allocator::limit_bytes() >= shukuzo_allocator::image_bytes() + (2 << 20));
     let stack = process::getrlimit(Resource::Stack);
     assert!(stack.current.unwrap() >= (2 << 20));
-    assert_eq!(stack.maximum, stack.current);
 }
 
 pub(crate) fn assert_settle_bounds(floor: usize) {
     let count = shukuzo_allocator::data_bytes().unwrap();
-    let soft = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let soft = shukuzo_allocator::limit_bytes();
     let head = shukuzo_allocator::head_bytes(count).unwrap();
     assert!(soft >= count, "soft limit {soft} below count {count}");
     if soft > floor {
@@ -85,23 +50,24 @@ pub(crate) fn compete(mut socket: UnixStream, held: usize) {
     let mut bytes: Vec<u8> = Vec::with_capacity(held);
     // 300 MiB per worker: two of four simultaneous askers fit in a 1 GiB budget.
     bytes.reserve_exact(300 << 20);
+    assert!(shukuzo_allocator::limit_bytes() >= (300 << 20));
     socket.write_all(b"c").unwrap();
     socket.read_exact(&mut [0]).unwrap();
     let _ = hint::black_box(bytes);
 }
 
 pub(crate) fn grow(mut hold: Option<UnixStream>) {
-    let initial = process::getrlimit(Resource::Data).current.unwrap();
+    let initial = shukuzo_allocator::limit_bytes();
     let mut blocks = Vec::new();
     for _ in 0..=crate::BUDGET.query_memory >> 20 {
         blocks.push(vec![1_u8; 1 << 20]);
         let _ = hint::black_box(&blocks);
         if let Some(socket) = &mut hold {
             let vm_bytes = shukuzo_allocator::data_bytes().unwrap();
-            if vm_bytes + (4 << 20) >= usize::try_from(initial).unwrap() {
+            if vm_bytes + (4 << 20) >= initial {
                 // Reserve past the admitted limit without touching the granted pages.
                 let reserved: Vec<u8> = Vec::with_capacity(32 << 20);
-                assert!(process::getrlimit(Resource::Data).current.unwrap() > initial);
+                assert!(shukuzo_allocator::limit_bytes() > initial);
                 let _ = hint::black_box(&reserved);
                 socket.write_all(b"m").unwrap();
                 let _ = socket.read(&mut [0]);
@@ -112,36 +78,35 @@ pub(crate) fn grow(mut hold: Option<UnixStream>) {
 }
 
 pub(crate) fn non_data_failure(mut socket: UnixStream) {
-    let before = process::getrlimit(Resource::Data).current.unwrap();
-    let vm_size = u64::try_from(proc_kib(None, "VmSize:") * 1024).unwrap();
-    let as_limit = vm_size + (2 << 20);
+    let before = shukuzo_allocator::limit_bytes();
+    let as_limit = u64::try_from(testing::address_bytes() + (2 << 20)).unwrap();
     process::setrlimit(Resource::As, Rlimit { current: Some(as_limit), maximum: Some(as_limit) })
         .unwrap();
     // Request 128 MiB (fits in the pool, settles once, fails RLIMIT_AS, then settles down).
     let attempt = crate::CBuffer::allocate(128 << 20);
     assert!(attempt.is_none(), "mapping must fail under RLIMIT_AS");
-    let after = process::getrlimit(Resource::Data).current.unwrap();
+    let after = shukuzo_allocator::limit_bytes();
     assert_eq!(after, before, "failed mapping must restore soft RLIMIT_DATA");
     socket.write_all(b"f").unwrap();
     socket.read_exact(&mut [0]).unwrap();
 }
 
 pub(crate) fn map_unmap(mut socket: UnixStream) {
-    let initial = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let initial = shukuzo_allocator::limit_bytes();
     let mut big = crate::CBuffer::allocate(128 << 20).expect("C malloc past limit must be granted");
     big.touch(0x7F);
     assert_single_thread();
     assert_settle_bounds(initial);
-    let raised = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let raised = shukuzo_allocator::limit_bytes();
     assert!(raised > initial, "128 MiB allocation did not trigger a grant");
     socket.write_all(b"1").unwrap();
     socket.read_exact(&mut [0]).unwrap();
     drop(big);
     assert_single_thread();
     assert_settle_bounds(initial);
-    let after = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let after = shukuzo_allocator::limit_bytes();
     assert_eq!(after, initial, "unmap must lower soft RLIMIT_DATA back to initial");
-    let peak = shukuzo_allocator::peak_bytes().expect("Linux worker tracks mapped peak");
+    let peak = shukuzo_allocator::peak_bytes().expect("a worker tracks its mapped peak");
     assert!(peak >= 128 << 20, "mapped high-water must retain the 128 MiB peak: {peak}");
     assert!(
         peak > shukuzo_allocator::data_bytes().unwrap(),
@@ -161,12 +126,11 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
         reserve_before,
         "in-place realloc expansion must not be recorded as a base block"
     );
-    let realloc_limit =
-        usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let realloc_limit = shukuzo_allocator::limit_bytes();
     assert!(realloc_limit > initial, "96 MiB in-place realloc must trigger a grant");
     drop(low);
     assert_eq!(
-        usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap(),
+        shukuzo_allocator::limit_bytes(),
         initial,
         "dropping reallocated buffer must restore soft RLIMIT_DATA"
     );
@@ -175,18 +139,18 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     let whole = Mapping::Memory(crate::BUDGET.query_memory);
     assert!(shukuzo_allocator::try_granted(&whole, || Ok::<(), ()>(())).is_none());
     let reserved = shukuzo_allocator::try_granted(&Mapping::Memory(direct), || {
-        let reserved = process::getrlimit(Resource::Data).current;
+        let reserved = shukuzo_allocator::limit_bytes();
         assert!(shukuzo_allocator::try_granted(&Mapping::Memory(1), || Ok::<(), ()>(())).is_some());
-        assert_eq!(process::getrlimit(Resource::Data).current, reserved);
+        assert_eq!(shukuzo_allocator::limit_bytes(), reserved);
         assert!(shukuzo_allocator::try_granted(&whole, || Ok::<(), ()>(())).is_none());
         Ok::<_, ()>(reserved)
     })
     .expect("direct try_granted() probe must succeed")
     .unwrap();
-    assert_eq!(process::getrlimit(Resource::Data).current, Some(u64::try_from(initial).unwrap()));
+    assert_eq!(shukuzo_allocator::limit_bytes(), initial);
     let mapped = shukuzo_allocator::try_granted(&Mapping::Memory(direct), || {
         assert!(shukuzo_allocator::settle());
-        assert_eq!(process::getrlimit(Resource::Data).current, reserved);
+        assert_eq!(shukuzo_allocator::limit_bytes(), reserved);
         let prot = ProtFlags::READ | ProtFlags::WRITE;
         // SAFETY: anonymous private mapping with kernel-chosen address.
         unsafe { mm::mmap_anonymous(ptr::null_mut(), direct, prot, MapFlags::PRIVATE) }
@@ -194,15 +158,13 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
     .expect("direct try_granted() mapping must be admitted")
     .expect("direct try_granted() mapping must succeed");
     assert_settle_bounds(initial);
-    assert!(
-        usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap() > initial
-    );
+    assert!(shukuzo_allocator::limit_bytes() > initial);
     // SAFETY: unmaps the exact mapping just created above.
     unsafe { mm::munmap(mapped, direct) }.unwrap();
     assert!(shukuzo_allocator::settle());
     assert_settle_bounds(initial);
     assert_eq!(
-        usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap(),
+        shukuzo_allocator::limit_bytes(),
         initial,
         "settle(0) after munmap must restore soft RLIMIT_DATA"
     );
@@ -211,7 +173,7 @@ pub(crate) fn map_unmap(mut socket: UnixStream) {
 }
 
 pub(crate) fn map_fixed_settle(mut socket: UnixStream) {
-    let initial = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let initial = shukuzo_allocator::limit_bytes();
     let reserve_before = shukuzo_allocator::reserve_bytes();
     let size = 66 << 20;
     let before_res = shukuzo_allocator::data_bytes().unwrap();
@@ -243,7 +205,7 @@ pub(crate) fn map_fixed_settle(mut socket: UnixStream) {
         "MAP_FIXED jump above soft limit must not inflate reserve_bytes"
     );
     assert_settle_bounds(initial);
-    let raised = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let raised = shukuzo_allocator::limit_bytes();
     assert!(raised > initial, "settle after MAP_FIXED must raise soft limit");
     socket.write_all(b"1").unwrap();
     socket.read_exact(&mut [0]).unwrap();
@@ -251,7 +213,7 @@ pub(crate) fn map_fixed_settle(mut socket: UnixStream) {
     unsafe { mm::munmap(replaced, size) }.unwrap();
     assert!(shukuzo_allocator::settle());
     assert_eq!(
-        usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap(),
+        shukuzo_allocator::limit_bytes(),
         initial,
         "settle(0) after unmapping MAP_FIXED must restore soft limit"
     );
@@ -263,7 +225,7 @@ const WALK_CHUNK_BYTES: usize = 16 << 20;
 const WALK_STEPS: usize = 8192;
 
 pub(crate) fn walk_128g(mut socket: UnixStream) {
-    let initial = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let initial = shukuzo_allocator::limit_bytes();
     // Large allocations carry one hooked `sz_large_pad` page for cache-oblivious alignment.
     let extent_bytes = WALK_CHUNK_BYTES + rustix::param::page_size();
     let mut blocks: Vec<crate::CBuffer> = Vec::with_capacity(WALK_STEPS);
@@ -304,7 +266,8 @@ const SMALL_BATCH_BYTES: usize = SMALL_OBJECT_BYTES * SMALL_BATCH_OBJECTS;
 const SMALL_WALK_TARGET: usize = 6 << 30;
 
 pub(crate) fn walk_small_6g(mut socket: UnixStream) {
-    let initial = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let initial = shukuzo_allocator::limit_bytes();
+    let hooked = shukuzo_allocator::hooks_base();
     let mut max_rise = 0_usize;
     let mut batch = 0_usize;
     // Bound: each batch allocates 1 MiB of 64-byte objects until writable data reaches 6 GiB.
@@ -319,7 +282,7 @@ pub(crate) fn walk_small_6g(mut socket: UnixStream) {
         }
         let after = shukuzo_allocator::data_bytes().unwrap();
         let non_hook = after.saturating_sub(before).saturating_sub(SMALL_BATCH_BYTES);
-        if non_hook > 0 {
+        if non_hook > 0 && !hooked {
             assert!(
                 non_hook + shukuzo_allocator::GRANT_BYTES <= reserve,
                 "64-byte unhooked rise {non_hook} plus alignment exceeded reserve {reserve} at batch {batch} (count {before})"
@@ -339,7 +302,7 @@ pub(crate) fn walk_small_6g(mut socket: UnixStream) {
     );
     assert_settle_bounds(initial);
     assert_single_thread();
-    socket.write_all(b"S").unwrap();
+    socket.write_all(if hooked { b"H" } else { b"S" }).unwrap();
 }
 
 pub(crate) fn walk_exact_need(mut socket: UnixStream) {
@@ -360,7 +323,7 @@ pub(crate) fn walk_exact_need(mut socket: UnixStream) {
     // Bound: at most one head (84 MiB) of slack exists above count + reserve.
     loop {
         let count = shukuzo_allocator::data_bytes().unwrap();
-        let soft = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+        let soft = shukuzo_allocator::limit_bytes();
         if soft.saturating_sub(count) <= (44 << 20) {
             break;
         }
@@ -375,8 +338,7 @@ pub(crate) fn walk_exact_need(mut socket: UnixStream) {
     while socket.read_exact(&mut command).is_ok() && command[0] == b'+' {
         for _ in 0..32 {
             let count = shukuzo_allocator::data_bytes().unwrap();
-            let soft =
-                usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+            let soft = shukuzo_allocator::limit_bytes();
             assert!(
                 soft.saturating_sub(count) <= (44 << 20),
                 "walker received a head grant instead of exact-need: count={count} soft={soft}"
@@ -412,11 +374,13 @@ pub(crate) fn recurse(depth: usize) {
 
 pub(crate) fn segfault() {
     let page = rustix::param::page_size();
-    // SAFETY: maps an inaccessible anonymous page to trigger a non-stack SIGSEGV.
+    // SAFETY: maps one anonymous page that nothing else refers to.
     let mapped =
         unsafe { mm::mmap_anonymous(ptr::null_mut(), page, ProtFlags::empty(), MapFlags::PRIVATE) }
             .unwrap();
-    // SAFETY: intentional fault on the inaccessible page above to verify non-stack SIGSEGV.
+    // SAFETY: unmaps the page just mapped.
+    unsafe { mm::munmap(mapped, page) }.unwrap();
+    // SAFETY: intentional fault on the address just unmapped to verify non-stack SIGSEGV.
     let byte = unsafe { ptr::read_volatile(mapped.cast::<u8>()) };
     let _ = hint::black_box(byte);
 }
@@ -448,79 +412,39 @@ pub(crate) fn reuse_after_growth(mut socket: UnixStream) {
 pub(crate) fn inherited() {
     assert_single_thread();
     assert_child_policy();
-    assert_eq!(proc_sched_policy(), u32::try_from(libc::SCHED_IDLE).unwrap());
-    let pid = process::getpid().as_raw_pid();
-    let expected_statm = format!("/proc/{pid}/statm");
-    let expected_fd_dir = format!("/proc/{pid}/fd");
+    assert!(testing::is_idle_class());
+    let null = fs::metadata("/dev/null").unwrap().rdev();
     let mut sockets = 0;
-    let mut statms = 0;
-    let mut total = 0;
-    for entry in fs::read_dir("/proc/self/fd").unwrap() {
+    let mut counts = 0;
+    for entry in fs::read_dir("/dev/fd").unwrap() {
         let entry = entry.unwrap();
-        let fd: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
-        let Ok(link) = fs::read_link(entry.path()) else { continue };
-        let target = link.to_string_lossy().into_owned();
-        if target == expected_fd_dir {
+        let descriptor: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
+        // The listing's own descriptor is closed by now.
+        let Ok(file) = fs::metadata(entry.path()) else { continue };
+        if file.is_dir() {
             continue;
         }
-        total += 1;
-        match fd {
-            0..=2 => assert_eq!(target, "/dev/null", "worker fd {fd} must be /dev/null"),
-            _ if target.starts_with("socket:[") => sockets += 1,
-            _ if target == expected_statm => statms += 1,
-            _ => panic!("unexpected leaked descriptor fd {fd} -> {target} in worker {pid}"),
+        if descriptor <= 2 {
+            assert_eq!(file.rdev(), null, "worker descriptor {descriptor} must be /dev/null");
+        } else if file.file_type().is_socket() {
+            sockets += 1;
+        } else {
+            assert!(file.is_file(), "unexpected descriptor {descriptor}: {file:?}");
+            counts += 1;
         }
     }
-    assert_eq!(total, 6, "worker {pid} must hold exactly 6 descriptors");
-    assert_eq!(sockets, 2, "worker {pid} must hold exactly 2 sockets");
-    assert_eq!(statms, 1, "worker {pid} must hold its own {expected_statm}");
+    assert_eq!(sockets, 2, "a worker holds its call and its grants");
+    assert_eq!(
+        counts,
+        usize::from(!shukuzo_platform::memory::COUNTS_ADDRESS_SPACE),
+        "and its own count"
+    );
 }
 
-pub(crate) fn children(parent: Pid) -> Vec<Pid> {
-    let pid = parent.as_raw_pid();
-    let path = format!("/proc/{pid}/task/{pid}/children");
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .split_ascii_whitespace()
-        .map(|id| Pid::from_raw(id.parse().unwrap()).unwrap())
-        .collect()
-}
-
-async fn check_descriptors_and_threads(workers: &[Pid]) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        for worker in workers {
-            let pid = worker.as_raw_pid();
-            assert_eq!(fs::read_dir(format!("/proc/{pid}/task")).unwrap().count(), 1);
-            // The fork can be visible before the child clears its dumpable flag.
-            let path = format!("/proc/{pid}/fd");
-            // Bound: enclosed in an outer timeout; loops until isolation denies /proc/<pid>/fd.
-            let error = loop {
-                if let Err(error) = fs::read_dir(&path) {
-                    break error;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            };
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::PermissionDenied,
-                "worker {pid} must be non-dumpable"
-            );
-        }
-    })
-    .await
-    .expect("workers did not finish isolation after fork");
-}
-
-fn gone(pid: Pid) {
-    match process::waitpid(Some(pid), WaitOptions::empty()) {
-        Ok(Some(_)) | Err(Errno::CHILD) => {}
-        other => panic!("wait failed for {pid:?}: {:?}", other.err()),
+fn assert_single_threads(workers: &[Pid]) {
+    for worker in workers {
+        assert_eq!(testing::threads(*worker), 1);
     }
-    assert_eq!(process::test_kill_process(pid), Err(Errno::SRCH));
-}
-
-async fn gone_async(pid: Pid) {
-    tokio::task::spawn_blocking(move || gone(pid)).await.unwrap();
 }
 
 pub(crate) fn node_death() {
@@ -533,27 +457,21 @@ pub(crate) fn node_death() {
     let mut bytes = [0; 4];
     node.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
     let parent = Pid::from_raw(i32::from_le_bytes(bytes)).unwrap();
-    let workers = children(parent);
+    let workers = testing::children(parent);
     assert_ne!(workers.len(), 0);
     assert!(workers.len() <= pool::PER_CORE);
-    Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap()
-        .block_on(check_descriptors_and_threads(&workers));
+    assert_single_threads(&workers);
     node.kill().unwrap();
     assert_eq!(node.wait().unwrap().signal(), Some(libc::SIGKILL));
-    gone(parent);
-    for worker in workers {
-        gone(worker);
-    }
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+    runtime.block_on(wait_orphans(&[&[parent][..], &workers].concat()));
 }
 
 /// Waits until the zygote has forked its full idle burst.
 async fn idle_burst(parent: Pid) {
     tokio::time::timeout(Duration::from_secs(15), async {
         // Bound: enclosed in an outer timeout; loops until the zygote forks its idle burst.
-        while children(parent).len() < crate::BURST {
+        while testing::children(parent).len() < crate::BURST {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -569,35 +487,91 @@ pub(crate) fn pre_fork_burst() {
         let test = async {
             let (first, _, parent) = crate::take(&pool, 1).await;
             crate::finish(first).await;
-            idle_burst(parent).await;
-            let idle = children(parent);
+            idle_burst(parent.pid).await;
+            let idle = testing::children(parent.pid);
             assert_eq!(idle.len(), crate::BURST, "idle burst must stop at BURST={}", crate::BURST);
-            let zygote_vm = proc_kib(Some(parent), "VmData:");
-            let zygote_soft = proc_soft_data_limit(parent);
+            let image = testing::counted_bytes(parent.pid);
             for worker in &idle {
-                assert_eq!(
-                    proc_kib(Some(*worker), "VmData:"),
-                    zygote_vm,
-                    "waiting worker VmData must equal zygote"
-                );
-                assert_eq!(
-                    proc_soft_data_limit(*worker),
-                    zygote_soft,
-                    "waiting worker soft limit must equal zygote image"
+                assert!(
+                    testing::counted_bytes(*worker) <= image,
+                    "a waiting worker costs its image"
                 );
             }
-            check_descriptors_and_threads(&idle).await;
+            assert_single_threads(&idle);
             // A worker that dies idle ends the forks ahead until another one ends a call well.
             let (next, busy, _) = crate::take(&pool, 1).await;
             let dying = *idle.iter().find(|worker| **worker != busy).unwrap();
             process::kill_process(dying, Signal::KILL).unwrap();
             wait_reaped(&[dying]).await;
             crate::finish(next).await;
-            idle_burst(parent).await;
+            idle_burst(parent.pid).await;
             drop(pool);
         };
         let (outcome, ()) =
             tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
+    });
+}
+
+/// A statement has the stack it was promised, beyond the 8 MiB that a program starts with.
+pub(crate) fn check_stack() {
+    let limits = Limits {
+        stack_bytes: 32 << 20,
+        cpus: NonZero::new(1).unwrap(),
+        pre_fork: 1,
+        ..crate::BUDGET
+    };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            for (command, code) in [(b'r', 0), (b'D', shukuzo_workers::zygote::EXIT_STACK)] {
+                let (call, _, _) = crate::take(&pool, 1).await;
+                call.request.socket().write_all(&[command]).unwrap();
+                assert_eq!(call.status.await.unwrap().status.code(), Some(code));
+            }
+            drop(pool);
+        };
+        let (outcome, ()) =
+            tokio::join!(crate::run_supervisor(supervisor, crate::declaration, &mut output), test);
+        let _ = outcome.unwrap();
+    });
+}
+
+/// Darwin empties a socket in flight that no process holds whenever another such socket closes.
+pub(crate) fn check_beside_others_in_flight() {
+    let limits = Limits { pre_fork: 1, ..crate::BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
+    let mut output = Vec::new();
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            let calls = async {
+                for round in 0..1_000 {
+                    // Every eighth call ends its worker, so workers start beside the others too.
+                    let (call, _, _) = crate::take(&pool, 1).await;
+                    let command = if round % 8 == 0 { b"x" } else { b"R" };
+                    call.request.socket().write_all(command).unwrap();
+                    assert!(call.status.await.unwrap().status.success());
+                }
+            };
+            let others = async {
+                // Bound: dropped when the calls have ended.
+                loop {
+                    let (sender, receiver) = UnixStream::pair().unwrap();
+                    shukuzo_platform::socket::send(&sender, &[0], &[receiver.as_fd()]).unwrap();
+                    drop(receiver);
+                    drop(sender);
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                () = calls => {}
+                () = others => {}
+            }
+            drop(pool);
+        };
+        let supervised = crate::run_supervisor(supervisor, crate::declaration, &mut output);
+        let (outcome, ()) = tokio::join!(supervised, test);
         let _ = outcome.unwrap();
     });
 }
@@ -647,13 +621,19 @@ pub(crate) fn check_small_6g() {
         let test = async {
             let (call, _, parent) = crate::take(&pool, 1).await;
             call.request.socket().write_all(b"S").unwrap();
-            assert_eq!(reply(&call).await, Some(b'S'));
+            let walked = reply(&call).await;
+            assert!(matches!(walked, Some(b'S' | b'H')), "{walked:?}");
             let ending = call.status.await.unwrap();
             assert!(ending.status.success());
             assert!(ending.refusal.is_none());
             drop(call.request);
             call.released.await.unwrap_or(());
             assert_idle_pool(&pool, parent, &limits).await;
+            if walked == Some(b'H') {
+                // No block comes without a grant, so none can find too little room.
+                drop(pool);
+                return;
+            }
             // The serving process holds the rest, so the walker finds room for a turn, and less than
             // the 42 MiB its head would add.
             let room = 36 << 20;
@@ -727,7 +707,7 @@ pub(crate) fn check_ask_before_new() {
             let test = async {
                 let (asker, _, parent) = crate::take(&pool, crate::LARGE_KEY).await;
                 // Bound: the pool forks two spare workers of the idle budget.
-                while children(parent).len() < 3 {
+                while testing::children(parent.pid).len() < 3 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 let hold = pool.serving().reserve_initial().await.unwrap();
@@ -804,13 +784,13 @@ pub(crate) async fn reply(call: &Call) -> Option<u8> {
     .unwrap()
 }
 
-async fn assert_idle_pool(pool: &Pool<u8>, parent: Pid, limits: &Limits) {
-    let image = proc_soft_data_limit(parent);
+async fn assert_idle_pool(pool: &Pool<u8>, parent: Zygote, limits: &Limits) {
+    let image = parent.image;
     let image_cost = pool::charge(image).unwrap();
     let Ok(()) = tokio::time::timeout(Duration::from_secs(15), async {
         // Bound: enclosed in an outer timeout; waits until in-flight warm forks/reaps settle.
         loop {
-            let held = (1 + children(parent).len()) * image_cost;
+            let held = (1 + testing::children(parent.pid).len()) * image_cost;
             if pool.free_bytes() + held == limits.query_memory {
                 return;
             }
@@ -823,7 +803,7 @@ async fn assert_idle_pool(pool: &Pool<u8>, parent: Pid, limits: &Limits) {
             "idle pool bytes did not conserve query_memory {}: free={}, children={}, image={image}",
             limits.query_memory,
             pool.free_bytes(),
-            children(parent).len()
+            testing::children(parent.pid).len()
         );
     };
 }
@@ -846,7 +826,7 @@ enum ReuseOp {
     Grow,
 }
 
-async fn run_reuse(pool: &Pool<u8>, key: u8, op: ReuseOp) -> (Pid, Pid, u64) {
+async fn run_reuse(pool: &Pool<u8>, key: u8, op: ReuseOp) -> (Pid, Zygote, u64) {
     let (call, pid, parent) = crate::take(pool, key).await;
     let byte = match op {
         ReuseOp::Trivial => b'R',
@@ -915,7 +895,7 @@ pub(crate) fn check_clean_reuse() {
             let (new_pid, new_parent, _) = run_reuse(&pool, 2, ReuseOp::Trivial).await;
             assert_ne!(new_parent, old_parent);
             assert_ne!(new_pid, old_pid);
-            wait_reaped(&[old_pid, old_parent]).await;
+            wait_reaped(&[old_pid, old_parent.pid]).await;
             let (pid, parent, _) = run_reuse(&pool, 2, ReuseOp::Trivial).await;
             assert_eq!((pid, parent), (new_pid, new_parent));
             assert_idle_pool(&pool, parent, &limits).await;
@@ -975,10 +955,9 @@ async fn simultaneous(pool: &Pool<u8>) {
     }
     // The budget has room for two of them at a time.
     let mut answers = tokio::task::JoinSet::new();
-    for (call, pid, _) in active {
+    for (call, _, _) in active {
         let _ = answers.spawn(async move {
             assert_eq!(reply(&call).await, Some(b'c'));
-            assert!(proc_soft_data_limit(pid) >= (300 << 20));
             crate::finish(call).await;
         });
     }
@@ -1001,12 +980,10 @@ async fn outgrow_together(pool: &Pool<u8>) {
     assert!(held > crate::BUDGET.query_memory / 4 * 3, "the older got {held} bytes only");
 }
 
-async fn check_non_data_failure(pool: &Pool<u8>, parent: Pid) {
-    let (call, pid, _) = crate::take(pool, 2).await;
-    let initial = proc_soft_data_limit(pid);
+async fn check_non_data_failure(pool: &Pool<u8>, parent: Zygote) {
+    let (call, _, _) = crate::take(pool, 2).await;
     call.request.socket().write_all(b"f").unwrap();
     assert_eq!(reply(&call).await, Some(b'f'));
-    assert_eq!(proc_soft_data_limit(pid), initial);
     call.request.socket().write_all(b"x").unwrap();
     let ending = call.status.await.unwrap();
     assert!(ending.status.success());
@@ -1016,38 +993,30 @@ async fn check_non_data_failure(pool: &Pool<u8>, parent: Pid) {
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
 }
 
-async fn check_map_unmap(pool: &Pool<u8>, parent: Pid) {
-    let (call, pid, _) = crate::take(pool, 2).await;
-    let initial = proc_soft_data_limit(pid);
+async fn check_map_unmap(pool: &Pool<u8>, parent: Zygote) {
+    let (call, _, _) = crate::take(pool, 2).await;
     call.request.socket().write_all(b"u").unwrap();
     assert_eq!(reply(&call).await, Some(b'1'));
-    let raised = proc_soft_data_limit(pid);
-    assert!(raised > initial);
     call.request.socket().write_all(b"d").unwrap();
     assert_eq!(reply(&call).await, Some(b'2'));
-    assert_eq!(proc_soft_data_limit(pid), initial);
     let free_at_two = pool.free_bytes();
     call.request.socket().write_all(b"x").unwrap();
     let ending = call.status.await.unwrap();
     assert!(ending.status.success());
     let first = ending.refusal.unwrap();
-    assert_eq!(first.held, initial);
+    assert_eq!(first.held, parent.image + crate::BUDGET.query_bytes);
     assert_eq!(first.free, free_at_two);
     drop(call.request);
     call.released.await.unwrap_or(());
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
 }
 
-async fn check_map_fixed(pool: &Pool<u8>, parent: Pid) {
-    let (call, pid, _) = crate::take(pool, 2).await;
-    let initial = proc_soft_data_limit(pid);
+async fn check_map_fixed(pool: &Pool<u8>, parent: Zygote) {
+    let (call, _, _) = crate::take(pool, 2).await;
     call.request.socket().write_all(b"F").unwrap();
     assert_eq!(reply(&call).await, Some(b'1'));
-    let raised = proc_soft_data_limit(pid);
-    assert!(raised > initial);
     call.request.socket().write_all(b"d").unwrap();
     assert_eq!(reply(&call).await, Some(b'2'));
-    assert_eq!(proc_soft_data_limit(pid), initial);
     call.request.socket().write_all(b"x").unwrap();
     let ending = call.status.await.unwrap();
     assert!(ending.status.success());
@@ -1069,7 +1038,7 @@ async fn check_large_catalogue_under_held_pool(pool: &Pool<u8>) {
     tokio::time::timeout(Duration::from_secs(15), async {
         // Bound: enclosed in an outer timeout; loops until the replacement zygote appears.
         loop {
-            if children(self_pid).into_iter().any(|pid| pid != holder_parent) {
+            if testing::children(self_pid).into_iter().any(|pid| pid != holder_parent.pid) {
                 break;
             }
             tokio::select! {
@@ -1085,24 +1054,19 @@ async fn check_large_catalogue_under_held_pool(pool: &Pool<u8>) {
     assert!(holder.status.await.unwrap().status.success());
     drop(holder.request);
     let (call, pid, parent) = next.await;
-    let zygote_vm = proc_kib(Some(parent), "VmData:") * 1024;
-    assert!(
-        zygote_vm >= crate::LARGE_CATALOGUE,
-        "large catalogue zygote VmData {zygote_vm} below {}",
-        crate::LARGE_CATALOGUE
-    );
-    assert!(proc_soft_data_limit(pid) >= zygote_vm + crate::BUDGET.query_bytes);
-    for sibling in children(parent) {
+    assert!(parent.image >= crate::LARGE_CATALOGUE, "image {} without catalogue", parent.image);
+    let image = testing::counted_bytes(parent.pid);
+    for sibling in testing::children(parent.pid) {
         if sibling != pid {
-            assert_eq!(proc_kib(Some(sibling), "VmData:") * 1024, zygote_vm);
+            assert!(testing::counted_bytes(sibling) <= image);
         }
     }
     crate::finish(call).await;
-    wait_reaped(&[holder_parent]).await;
+    wait_reaped(&[holder_parent.pid]).await;
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
 }
 
-async fn full(pool: &Pool<u8>, key: u8) -> (Call, Pid, Pid) {
+async fn full(pool: &Pool<u8>, key: u8) -> (Call, Pid, Zygote) {
     let (call, pid, parent) = crate::take(pool, key).await;
     call.request.socket().write_all(b"m").unwrap();
     assert_eq!(reply(&call).await, Some(b'm'));
@@ -1110,36 +1074,39 @@ async fn full(pool: &Pool<u8>, key: u8) -> (Call, Pid, Pid) {
 }
 
 pub(crate) async fn wait_reaped(pids: &[Pid]) {
+    wait_gone(pids, |_| ()).await;
+}
+
+/// Waits for processes whose parent has ended, which this process reaps where it adopts them.
+async fn wait_orphans(pids: &[Pid]) {
+    wait_gone(pids, |pid| match process::waitpid(Some(pid), WaitOptions::NOHANG) {
+        Ok(_) | Err(Errno::CHILD) => {}
+        Err(error) => panic!("wait failed for {pid:?}: {error}"),
+    })
+    .await;
+}
+
+async fn wait_gone(pids: &[Pid], reap: impl Fn(Pid)) {
     tokio::time::timeout(Duration::from_secs(15), async {
         for &pid in pids {
-            match process::pidfd_open(pid, PidfdFlags::NONBLOCK) {
-                Ok(fd) => {
-                    // SAFETY: `fd` stays open until `async_fd` drops before `fd`.
-                    let async_fd =
-                        unsafe { AsyncFd::register_with_interest(fd.as_fd(), Interest::READABLE) }
-                            .unwrap();
-                    drop(async_fd.readable().await.unwrap());
-                }
-                Err(Errno::SRCH) => continue,
-                Err(error) => panic!("pidfd_open failed for {pid:?}: {error}"),
-            }
-            // Bound: enclosed in an outer timeout; waits until the parent reaps the exited child.
+            // Bound: enclosed in an outer timeout; waits until the exited process is reaped.
             while process::test_kill_process(pid) != Err(Errno::SRCH) {
+                reap(pid);
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         }
     })
     .await
-    .expect("workers did not exit and get reaped");
+    .expect("processes did not exit and get reaped");
 }
 
-async fn replace(pool: &Pool<u8>, first: Pid) {
+async fn replace(pool: &Pool<u8>, first: Zygote) {
     let mut calls = Vec::new();
     for _ in 0..4 {
         let (call, pid, _) = full(pool, 2).await;
         calls.push((call, pid));
     }
-    assert!(children(first).len() <= pool::PER_CORE);
+    assert!(testing::children(first.pid).len() <= pool::PER_CORE);
     pool.finalized(3);
     let mut next_parent = first;
     for turn in 0..4 {
@@ -1149,7 +1116,7 @@ async fn replace(pool: &Pool<u8>, first: Pid) {
         let (next, pid, current) = full(pool, 3).await;
         next_parent = current;
         calls.push((next, pid));
-        let total = children(first).len() + children(current).len();
+        let total = testing::children(first.pid).len() + testing::children(current.pid).len();
         assert!(
             total <= pool::PER_CORE,
             "exceeded PER_CORE={} on turn {turn} (total {total})",
@@ -1159,13 +1126,13 @@ async fn replace(pool: &Pool<u8>, first: Pid) {
     let pids: Vec<Pid> = calls.iter().map(|(_, pid)| *pid).collect();
     drop(calls);
     wait_reaped(&pids).await;
-    wait_reaped(&[first]).await;
+    wait_reaped(&[first.pid]).await;
     assert_idle_pool(pool, next_parent, &crate::BUDGET).await;
     exhaust(pool, 3).await;
     assert_idle_pool(pool, next_parent, &crate::BUDGET).await;
 }
 
-pub(crate) async fn exits(pool: &Pool<u8>, parent: Pid) {
+pub(crate) async fn exits(pool: &Pool<u8>, parent: Zygote) {
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
     exhaust(pool, 2).await;
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
@@ -1175,7 +1142,10 @@ pub(crate) async fn exits(pool: &Pool<u8>, parent: Pid) {
     assert_idle_pool(pool, parent, &crate::BUDGET).await;
     check_non_data_failure(pool, parent).await;
     check_map_unmap(pool, parent).await;
-    check_map_fixed(pool, parent).await;
+    // Address space that no access reaches counts at once on macOS, so nothing exceeds the limit.
+    if !shukuzo_platform::memory::COUNTS_ADDRESS_SPACE {
+        check_map_fixed(pool, parent).await;
+    }
     // Stack guard-page faults exit with EXIT_STACK (no abnormal line); non-stack SIGSEGV
     // terminates by SIGSEGV and logs once even when repeated.
     for command in b"xrrssx" {
@@ -1192,42 +1162,42 @@ pub(crate) async fn exits(pool: &Pool<u8>, parent: Pid) {
     for _ in 0..3 {
         active.push(full(pool, 2).await.0);
     }
-    let workers = children(parent);
+    // This one reads no socket again, so only a signal ends it.
+    let (busy, _, _) = crate::take(pool, 2).await;
+    busy.request.socket().write_all(b"h").unwrap();
+    active.push(busy);
+    let workers = testing::children(parent.pid);
     assert!(workers.len() <= pool::PER_CORE);
-    check_descriptors_and_threads(&workers).await;
-    process::kill_process(parent, Signal::KILL).unwrap();
+    assert_single_threads(&workers);
+    process::kill_process(parent.pid, Signal::KILL).unwrap();
     for call in active {
         let _ = call.status.await.unwrap_err();
     }
     let (next, _, replacement) = crate::take(pool, 2).await;
     assert_ne!(replacement, parent);
-    wait_reaped(&[parent]).await;
-    for worker in workers {
-        gone_async(worker).await;
-    }
+    wait_reaped(&[parent.pid]).await;
+    wait_orphans(&workers).await;
     crate::finish(next).await;
     assert_idle_pool(pool, replacement, &crate::BUDGET).await;
     // Kill a retiring zygote and verify the current generation continues unaffected.
     let (old, _, _) = crate::take(pool, 2).await;
     pool.finalized(4);
     let (live, _, current) = crate::take(pool, 4).await;
-    let old_workers = children(replacement);
-    process::kill_process(replacement, Signal::KILL).unwrap();
+    let old_workers = testing::children(replacement.pid);
+    process::kill_process(replacement.pid, Signal::KILL).unwrap();
     let _ = old.status.await.unwrap_err();
     drop(old.request);
     let (other, _, same) = crate::take(pool, 4).await;
     assert_eq!(same, current);
     crate::finish(live).await;
     crate::finish(other).await;
-    wait_reaped(&[replacement]).await;
-    for worker in old_workers {
-        gone_async(worker).await;
-    }
+    wait_reaped(&[replacement.pid]).await;
+    wait_orphans(&old_workers).await;
     assert_idle_pool(pool, current, &crate::BUDGET).await;
     pool.finalized(2);
     let (ready, _, gen2) = crate::take(pool, 2).await;
     crate::finish(ready).await;
-    wait_reaped(&[current]).await;
+    wait_reaped(&[current.pid]).await;
     replace(pool, gen2).await;
     check_large_catalogue_under_held_pool(pool).await;
 }

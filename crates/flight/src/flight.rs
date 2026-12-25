@@ -1436,124 +1436,14 @@ pub fn loopback_server(
     flight_slots: usize,
     metrics: Option<Metrics>,
 ) -> (Server, LocalFlight) {
-    let slots = flight_slots.max(1);
-    let stack_bytes = pool.serving().stack_bytes();
-    let admit = admitter(store, pool, reads, blocking.clone());
-    let (fast_c, fast_s) = UnixStream::pair().expect("create loopback fast socketpair");
-    let (ctrl_c, ctrl_s) = UnixStream::pair().expect("create loopback control socketpair");
-    let mut flight_clients = Vec::with_capacity(slots);
-    let mut tasks = Vec::with_capacity(slots);
-    for _ in 0..slots {
-        let (client, server) = UnixStream::pair().expect("create loopback flight socketpair");
-        flight_clients.push(client);
-        let _guard = blocking.enter();
-        tasks.push(service::spawn_flight_lane(server, Arc::clone(&admit)));
-    }
-    let boundary_pool = shukuzo_node::boundary::BoundaryPool::try_new(
-        vec![fast_c],
-        vec![ctrl_c],
-        flight_clients,
-        Arc::new(|_| {}),
-    )
-    .expect("construct loopback BoundaryPool with valid sockets");
-    let boundary = BoundaryClient::new(Arc::new(boundary_pool));
-    let server = remote_server(boundary, slots, stack_bytes, metrics, blocking);
-    (server, LocalFlight { tasks, other_lanes: vec![fast_s, ctrl_s] })
-}
-
-impl Connected for Socket {
-    type ConnectInfo = (Arc<Connection>, Arc<Outputs>);
-
-    fn connect_info(&self) -> Self::ConnectInfo {
-        (Arc::clone(&self.connection), Arc::clone(&self.outputs))
-    }
-}
-
-impl Socket {
-    fn new(io: TcpStream, place: sockets::Socket) -> Self {
-        Self {
-            io,
-            place,
-            connection: Arc::new(Connection::default()),
-            outputs: Arc::default(),
-            deadline: Box::pin(tokio::time::sleep(Duration::ZERO)),
-            closing: CleanClose::default(),
-        }
-    }
-
-    /// Ends the answers whose clients took too long, and fails once the connection itself has.
-    fn poll_deadlines(&mut self, cx: &mut Context<'_>) -> Result<(), io::ErrorKind> {
-        if self.connection.requested() {
-            self.place.requested();
-        } else if self.place.poll_expired(cx).is_ready() {
-            tracing::debug!("no Flight request before the first-request deadline");
-            return Err(io::ErrorKind::TimedOut);
-        }
-        // Bound: each pass removes one of STREAMS expired answers or moves the timer forward.
-        loop {
-            let next = match self.outputs.next_deadline(cx.waker()) {
-                Deadline::Wait(None) => return Ok(()),
-                Deadline::Wait(Some(next)) => next,
-                Deadline::Expired(answer) => {
-                    drop(answer);
-                    continue;
-                }
-                Deadline::Closed => {
-                    tracing::debug!("the Flight client left output unread");
-                    return Err(io::ErrorKind::TimedOut);
-                }
-            };
-            // An earlier wake is harmless when the client has already taken that piece.
-            if self.deadline.deadline() <= next && self.deadline.as_mut().poll(cx).is_pending() {
-                return Ok(());
-            }
-            self.deadline.as_mut().reset(next);
-        }
-    }
-}
-
-impl AsyncRead for Socket {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.poll_deadlines(cx)?;
-        Pin::new(&mut self.io).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Socket {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_deadlines(cx)?;
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_deadlines(cx)?;
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_deadlines(cx)?;
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        this.closing.poll(&mut this.io, sockets::KEEPALIVE_TIMEOUT, cx)
+    let stack_bytes = pool.stack_bytes();
+    let admit = admitter(store, pool, reads, blocking);
+    let mut sockets = Vec::new();
+    let mut tasks = Vec::new();
+    for _ in 0..flight_slots.max(1) {
+        let (lane, node) = UnixStream::pair().expect("a socket pair for each loopback lane");
+        sockets.push(lane);
+        tasks.push(service::spawn_flight_lane(node, Arc::clone(&admit)));
     }
 }
 

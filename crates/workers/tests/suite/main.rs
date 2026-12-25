@@ -1,57 +1,40 @@
 //! Like the node, enter the zygote before starting any threads.
 
-#![cfg_attr(
-    target_os = "linux",
-    expect(
-        unsafe_code,
-        reason = "UNSAFE-2 entry 1: call libc::malloc, libc::free, prctl and pthread_atfork directly to test worker laws"
-    )
+#![expect(
+    unsafe_code,
+    reason = "UNSAFE-2 entry 1: call libc::malloc, libc::free and pthread_atfork directly to test worker laws"
 )]
 
-#[cfg(target_os = "linux")]
 use core::ffi::c_void;
-#[cfg(target_os = "linux")]
 use core::num::NonZero;
-#[cfg(target_os = "linux")]
 use core::ptr;
-#[cfg(target_os = "linux")]
 use std::io::{self, Read as _, Write as _};
-#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
-#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt as _;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
-use rustix::process::{self, Pid};
-#[cfg(target_os = "linux")]
+use rustix::process::{self, Pid, Resource, Rlimit};
 use shukuzo_allocator::Allocator;
-#[cfg(target_os = "linux")]
+use shukuzo_platform::testing;
 use shukuzo_workers::pool::{self, Call, Limits, Pool};
-#[cfg(target_os = "linux")]
 use shukuzo_workers::zygote;
-#[cfg(target_os = "linux")]
 use tokio::runtime::Builder;
-#[cfg(target_os = "linux")]
 use tokio::sync::oneshot::error::TryRecvError;
 
 #[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
 mod serve;
-#[cfg(target_os = "linux")]
 mod shared_page;
+mod workers;
 
-#[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 
+/// A file that stays open across exec, and must not reach a serving child or worker.
+const LEFT_OPEN: &str = "/etc/hosts";
+
 /// Pre-fork burst matching Flight's per-connection stream limit.
-#[cfg(target_os = "linux")]
 const BURST: usize = 64;
 
-#[cfg(target_os = "linux")]
 const BUDGET: Limits = Limits {
     query_memory: 1 << 30,
     query_bytes: 64 << 20,
@@ -62,28 +45,22 @@ const BUDGET: Limits = Limits {
 };
 
 /// Declaration key triggering a catalogue larger than `QUERY_BYTES` (`80 MiB`).
-#[cfg(target_os = "linux")]
 const LARGE_KEY: u8 = 9;
-#[cfg(target_os = "linux")]
 const LARGE_CATALOGUE: usize = 80 << 20;
 
 /// Declaration key whose workers abort before they take a call.
-#[cfg(target_os = "linux")]
 const ABORT_KEY: u8 = 8;
 
-#[cfg(target_os = "linux")]
 struct Declaration {
     key: u8,
     payload: Vec<u8>,
 }
 
-#[cfg(target_os = "linux")]
 struct CBuffer {
     ptr: *mut c_void,
     len: usize,
 }
 
-#[cfg(target_os = "linux")]
 impl CBuffer {
     fn allocate(len: usize) -> Option<Self> {
         // SAFETY: libc::malloc accepts any size and returns null on failure.
@@ -117,7 +94,6 @@ impl CBuffer {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for CBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -130,16 +106,14 @@ impl Drop for CBuffer {
 }
 
 /// Counts the fork on the declaration's socket, then aborts.
-#[cfg(target_os = "linux")]
 extern "C" fn abort_at_start() {
     io::stderr().write_all(b"f").unwrap();
     // SAFETY: abort takes nothing and ends only the calling worker.
     unsafe { libc::abort() }
 }
 
-#[cfg(target_os = "linux")]
 fn load(mut socket: UnixStream) -> io::Result<Declaration> {
-    linux::assert_zygote_dumpable();
+    assert!(!testing::is_hardened() && testing::is_idle_class());
     let mut key = [0];
     socket.read_exact(&mut key)?;
     let [key] = key;
@@ -152,7 +126,6 @@ fn load(mut socket: UnixStream) -> io::Result<Declaration> {
     Ok(Declaration { key, payload })
 }
 
-#[cfg(target_os = "linux")]
 fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<bool> {
     let mut command = [0];
     socket.read_exact(&mut command)?;
@@ -161,38 +134,41 @@ fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<b
         assert_eq!(declaration.payload.first().copied(), Some(LARGE_KEY));
         assert_eq!(declaration.payload.last().copied(), Some(LARGE_KEY));
     }
-    linux::inherited();
+    workers::inherited();
     socket.write_all(&[declaration.key])?;
     socket.write_all(&process::getpid().as_raw_pid().to_le_bytes())?;
     socket.write_all(&process::getppid().unwrap().as_raw_pid().to_le_bytes())?;
+    let image = u64::try_from(shukuzo_allocator::image_bytes()).unwrap();
+    socket.write_all(&image.to_le_bytes())?;
     socket.read_exact(&mut command)?;
     match command[0] {
-        b'g' => linux::grow(None),
-        b'm' => linux::grow(Some(socket)),
-        b'c' => linux::compete(socket, 0),
-        b'E' => linux::compete(socket, 8 << 20),
-        b'f' => linux::non_data_failure(socket),
-        b'u' => linux::map_unmap(socket),
-        b'F' => linux::map_fixed_settle(socket),
-        b'W' => linux::walk_128g(socket),
-        b'S' => linux::walk_small_6g(socket),
-        b'T' => linux::walk_exact_need(socket),
-        b'H' => linux::hold_pool(socket),
-        b'r' => linux::recurse(4096),
-        b's' => linux::segfault(),
+        b'g' => workers::grow(None),
+        b'm' => workers::grow(Some(socket)),
+        b'c' => workers::compete(socket, 0),
+        b'E' => workers::compete(socket, 8 << 20),
+        b'f' => workers::non_data_failure(socket),
+        b'u' => workers::map_unmap(socket),
+        b'F' => workers::map_fixed_settle(socket),
+        b'W' => workers::walk_128g(socket),
+        b'S' => workers::walk_small_6g(socket),
+        b'T' => workers::walk_exact_need(socket),
+        b'H' => workers::hold_pool(socket),
+        b'r' => workers::recurse(4096),
+        b'D' => workers::recurse(8192),
+        b's' => workers::segfault(),
         b'h' => loop {
             std::thread::park();
         },
         b'R' => {
-            linux::reuse_trivial(socket);
+            workers::reuse_trivial(socket);
             return Ok(true);
         }
         b'A' => {
-            linux::reuse_alloc_in_floor(socket);
+            workers::reuse_alloc_in_floor(socket);
             return Ok(true);
         }
         b'G' => {
-            linux::reuse_after_growth(socket);
+            workers::reuse_after_growth(socket);
             return Ok(true);
         }
         _ => {}
@@ -200,7 +176,6 @@ fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<b
     Ok(false)
 }
 
-#[cfg(target_os = "linux")]
 fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
     loop {
         if !serve_once(&declaration, socket)? {
@@ -213,15 +188,19 @@ fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn declaration(key: &u8) -> io::Result<UnixStream> {
     let (mut writer, reader) = UnixStream::pair()?;
     writer.write_all(&[*key])?;
     Ok(reader)
 }
 
-#[cfg(target_os = "linux")]
-async fn take(pool: &Pool<u8>, expected: u8) -> (Call, Pid, Pid) {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Zygote {
+    pid: Pid,
+    image: usize,
+}
+
+async fn take(pool: &Pool<u8>, expected: u8) -> (Call, Pid, Zygote) {
     let call = pool.acquire().await.unwrap();
     let request = Arc::clone(&call.request);
     let (worker, parent) = tokio::task::spawn_blocking(move || {
@@ -234,35 +213,35 @@ async fn take(pool: &Pool<u8>, expected: u8) -> (Call, Pid, Pid) {
         socket.read_exact(&mut worker).unwrap();
         let mut parent = [0; 4];
         socket.read_exact(&mut parent).unwrap();
-        (
-            Pid::from_raw(i32::from_le_bytes(worker)).unwrap(),
-            Pid::from_raw(i32::from_le_bytes(parent)).unwrap(),
-        )
+        let mut image = [0; 8];
+        socket.read_exact(&mut image).unwrap();
+        let zygote = Zygote {
+            pid: Pid::from_raw(i32::from_le_bytes(parent)).unwrap(),
+            image: usize::try_from(u64::from_le_bytes(image)).unwrap(),
+        };
+        (Pid::from_raw(i32::from_le_bytes(worker)).unwrap(), zygote)
     })
     .await
     .unwrap();
     (call, worker, parent)
 }
 
-#[cfg(target_os = "linux")]
 async fn finish(call: Call) {
     call.request.socket().write_all(b"x").unwrap();
     assert!(call.status.await.unwrap().status.success());
 }
 
 /// Takes every call the pool has bytes for while `held` ended calls keep their node-side share.
-#[cfg(target_os = "linux")]
-async fn saturate(pool: &Pool<u8>, parent: Pid, held: usize, saturated: &mut Vec<(Call, Pid)>) {
-    let image = linux::proc_soft_data_limit(parent);
-    let slot = image + BUDGET.query_bytes + BUDGET.stack_bytes + BUDGET.call_bytes;
-    let taken = pool::charge(image).unwrap() + held * pool::charge(BUDGET.call_bytes).unwrap();
+async fn saturate(pool: &Pool<u8>, parent: Zygote, held: usize, saturated: &mut Vec<(Call, Pid)>) {
+    let slot = parent.image + BUDGET.query_bytes + BUDGET.stack_bytes + BUDGET.call_bytes;
+    let taken =
+        pool::charge(parent.image).unwrap() + held * pool::charge(BUDGET.call_bytes).unwrap();
     for _ in saturated.len()..(BUDGET.query_memory - taken) / pool::charge(slot).unwrap() {
         let (call, worker, _) = take(pool, 2).await;
         saturated.push((call, worker));
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn calls(pool: Pool<u8>, mode: &str) {
     let (busy, _, first) = take(&pool, 1).await;
     if mode == "node" {
@@ -273,7 +252,7 @@ async fn calls(pool: Pool<u8>, mode: &str) {
         for call in &held {
             call.request.socket().write_all(b"h").unwrap();
         }
-        io::stdout().write_all(&first.as_raw_pid().to_le_bytes()).unwrap();
+        io::stdout().write_all(&first.pid.as_raw_pid().to_le_bytes()).unwrap();
         io::stdout().flush().unwrap();
         core::future::pending::<()>().await;
         return;
@@ -286,7 +265,7 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     let (next, next_pid, second) = take(&pool, 2).await;
     assert_ne!(first, second);
     finish(busy).await;
-    linux::wait_reaped(&[first]).await;
+    workers::wait_reaped(&[first.pid]).await;
     tokio::task::yield_now().await;
     // Saturate the 1 GiB pool so held Requests keep their call-cost share until dropped.
     let mut saturated = vec![(next, next_pid)];
@@ -303,7 +282,7 @@ async fn calls(pool: Pool<u8>, mode: &str) {
         held_requests.push((released.request, released.released));
         killed_pids.push(pid);
     }
-    linux::wait_reaped(&killed_pids).await;
+    workers::wait_reaped(&killed_pids).await;
     tokio::task::yield_now().await;
     saturate(&pool, second, held_requests.len(), &mut saturated).await;
     for (_, released) in &mut held_requests {
@@ -323,10 +302,9 @@ async fn calls(pool: Pool<u8>, mode: &str) {
     for (call, _) in saturated {
         finish(call).await;
     }
-    linux::exits(&pool, second).await;
+    workers::exits(&pool, second).await;
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) async fn run_supervisor<K>(
     supervisor: pool::Supervisor<K>,
     mut load: impl FnMut(&K) -> io::Result<UnixStream>,
@@ -338,7 +316,6 @@ pub(crate) async fn run_supervisor<K>(
     Ok(generations)
 }
 
-#[cfg(target_os = "linux")]
 fn check_minimum_budget() {
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     for (query_memory, expected) in
@@ -353,7 +330,6 @@ fn check_minimum_budget() {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn check_supervisor_stop_signal() {
     let (pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -380,7 +356,6 @@ fn check_supervisor_stop_signal() {
     });
 }
 
-#[cfg(target_os = "linux")]
 fn check_per_core_saturation() {
     let limits = Limits {
         query_memory: 4 << 30,
@@ -426,7 +401,6 @@ fn check_per_core_saturation() {
     });
 }
 
-#[cfg(target_os = "linux")]
 fn check_zygote_killed_on_startup_cancel() {
     let (_pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
     // The declaration never arrives, so the zygote cannot finish starting.
@@ -436,14 +410,13 @@ fn check_zygote_killed_on_startup_cancel() {
         let mut start = Box::pin(supervisor.start(|_| Ok(pending.take().unwrap())));
         let mut context = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(start.as_mut().poll(&mut context).is_pending());
-        let zygotes = linux::children(process::getpid());
+        let zygotes = testing::children(process::getpid());
         assert_ne!(zygotes, []);
         drop(start);
-        linux::wait_reaped(&zygotes).await;
+        workers::wait_reaped(&zygotes).await;
     });
 }
 
-#[cfg(target_os = "linux")]
 fn check_zygote_reload_failure_retries() {
     let (pool, supervisor) = pool::channel(&BUDGET, 1_u8).unwrap();
     let mut output = Vec::new();
@@ -482,7 +455,6 @@ fn check_zygote_reload_failure_retries() {
     );
 }
 
-#[cfg(target_os = "linux")]
 fn check_workers_dead_at_start() {
     let limits = Limits { pre_fork: 1, ..BUDGET };
     let (pool, supervisor) = pool::channel(&limits, ABORT_KEY).unwrap();
@@ -515,8 +487,8 @@ fn check_workers_dead_at_start() {
     assert_eq!(report.matches("query worker abnormal ending (signal: 6").count(), 1, "{report}");
 }
 
-#[cfg(target_os = "linux")]
 fn main() {
+    #[cfg(target_os = "linux")]
     #[expect(
         clippy::disallowed_methods,
         reason = "the test binary reads its inherited role before starting threads"
@@ -533,18 +505,24 @@ fn main() {
         zygote::run(load, serve).unwrap();
         return;
     }
-    // Jemalloc maps 2 MiB of index for every GiB of addresses it enters, so an image and its growth
-    // are only the same in every child when the children's layout is.
-    // SAFETY: personality takes no pointers and changes only this process and its children.
-    let persona = unsafe { libc::personality(libc::ADDR_NO_RANDOMIZE.try_into().unwrap()) };
-    assert_ne!(persona, -1);
-    process::set_child_subreaper(Some(Pid::INIT)).unwrap();
-    // A descriptor left open across exec must not reach a serving child or worker.
-    let inherited = std::fs::File::open("/proc/version").unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        // Jemalloc maps 2 MiB of index for every GiB of addresses it enters, so an image and its
+        // growth are only the same in every child when the children's layout is.
+        // SAFETY: personality takes no pointers and changes only this process and its children.
+        let persona = unsafe { libc::personality(libc::ADDR_NO_RANDOMIZE.try_into().unwrap()) };
+        assert_ne!(persona, -1);
+        process::set_child_subreaper(Some(Pid::INIT)).unwrap();
+    }
+    // Whether a process leaves a core file is the inherited limit's word until the process hardens.
+    let core = process::getrlimit(Resource::Core);
+    process::setrlimit(Resource::Core, Rlimit { current: core.maximum, ..core }).unwrap();
+    let inherited = std::fs::File::open(LEFT_OPEN).unwrap();
     rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty()).unwrap();
     let mode = std::env::args().nth(1).unwrap_or_default();
     if mode != "node" {
         shared_page::run();
+        #[cfg(target_os = "linux")]
         serve::run();
         check_minimum_budget();
         check_supervisor_stop_signal();
@@ -552,13 +530,15 @@ fn main() {
         check_per_core_saturation();
         check_zygote_reload_failure_retries();
         check_workers_dead_at_start();
-        linux::node_death();
-        linux::pre_fork_burst();
-        linux::check_clean_reuse();
-        linux::check_walk_128g();
-        linux::check_small_6g();
-        linux::check_ask_before_new();
-        linux::check_ask_after_refused();
+        workers::node_death();
+        workers::pre_fork_burst();
+        workers::check_clean_reuse();
+        workers::check_stack();
+        workers::check_beside_others_in_flight();
+        workers::check_walk_128g();
+        workers::check_small_6g();
+        workers::check_ask_before_new();
+        workers::check_ask_after_refused();
     }
     let (pool, supervisor) = pool::channel(&BUDGET, 1).unwrap();
     let mut output = Vec::new();
@@ -583,6 +563,3 @@ fn main() {
     );
     println!("{report}");
 }
-
-#[cfg(not(target_os = "linux"))]
-fn main() {}

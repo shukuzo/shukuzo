@@ -10,16 +10,16 @@ publish.workspace = true
 doctest = false
 bench = false
 
+[features]
+testing = []
+
 [dependencies]
-rustix = { workspace = true, features = ["fs", "net", "param", "std"] }
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "param", "process", "std", "thread"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 lock_api.workspace = true
-libc.workspace = true
-rustix = { workspace = true, features = ["process", "shm"] }
-
-[dev-dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["shm"] }
 
 [lints]
 workspace = true

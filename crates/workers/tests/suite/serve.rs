@@ -3,13 +3,16 @@ use core::hint;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
+use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, Barrier};
 
-use rustix::process::{self, Resource};
+use rustix::process;
 use shukuzo_allocator::Mapping;
+use shukuzo_platform::testing;
 use shukuzo_workers::pool::{Limits, ServingPool};
 use shukuzo_workers::serve::{self, Config, Generation, Inherited, Ready};
 use shukuzo_workers::shared_page::{
@@ -19,7 +22,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::Builder;
 use tokio::sync::watch;
 
-use crate::linux;
+use crate::workers;
 
 /// Number of concurrent threads hammered in the multi-threaded burst test.
 const BURST_THREADS: usize = 64;
@@ -34,23 +37,20 @@ const BURST_ROUNDS: usize = 4;
 const THREAD_STACK_BYTES: usize = 512 << 10;
 
 fn assert_serving_isolation() {
-    linux::assert_child_policy();
-    assert_eq!(linux::proc_sched_policy(), u32::try_from(libc::SCHED_OTHER).unwrap());
+    workers::assert_child_policy();
+    assert!(!testing::is_idle_class());
     let node = process::getpriority_process(process::getppid()).unwrap();
     assert_eq!(process::getpriority_process(None).unwrap(), (node + 10).min(19));
-    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
-        let entry = entry.unwrap();
-        let Ok(link) = std::fs::read_link(entry.path()) else { continue };
-        assert_ne!(
-            link,
-            std::path::Path::new("/proc/version"),
-            "leaked parent descriptor must not reach serving child"
-        );
+    let left_open = fs::metadata(crate::LEFT_OPEN).unwrap();
+    for entry in fs::read_dir("/dev/fd").unwrap() {
+        // The listing's own descriptor is closed by now.
+        let Ok(file) = fs::metadata(entry.unwrap().path()) else { continue };
+        assert_ne!((file.dev(), file.ino()), (left_open.dev(), left_open.ino()));
     }
 }
 
 fn run_burst_64_threads() {
-    let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let floor = shukuzo_allocator::limit_bytes();
     let reserve_before = shukuzo_allocator::reserve_bytes();
     let peak_data = AtomicUsize::new(0);
     let barrier = Barrier::new(BURST_THREADS);
@@ -62,9 +62,9 @@ fn run_burst_64_threads() {
             let spawn = |thread_idx: usize| {
                 let barrier = &barrier;
                 let peak_data = &peak_data;
-                std::thread::Builder::new()
-                    .stack_size(THREAD_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
+                std::thread::Builder::new().stack_size(THREAD_STACK_BYTES).spawn_scoped(
+                    scope,
+                    move || {
                         for round in 0..BURST_ROUNDS {
                             let _ = barrier.wait();
                             let mut buffer = vec![0_u8; PER_THREAD_BYTES];
@@ -77,13 +77,10 @@ fn run_burst_64_threads() {
                             let _ = barrier.wait();
                             if thread_idx == 0 {
                                 let data = shukuzo_allocator::data_bytes().unwrap();
-                                let soft = usize::try_from(
-                                    process::getrlimit(Resource::Data).current.unwrap(),
-                                )
-                                .unwrap();
+                                let soft = shukuzo_allocator::limit_bytes();
                                 assert!(
                                     data <= soft,
-                                    "data_bytes {data} exceeded soft RLIMIT_DATA {soft} during burst"
+                                    "data_bytes {data} exceeded soft limit {soft} during burst"
                                 );
                                 let _ = peak_data.fetch_max(data, Ordering::Relaxed);
                             }
@@ -106,7 +103,8 @@ fn run_burst_64_threads() {
                                 drop(second);
                             }
                         }
-                    })
+                    },
+                )
             };
             (0..BURST_THREADS).map(spawn).collect::<io::Result<Vec<_>>>()
         })
@@ -119,7 +117,7 @@ fn run_burst_64_threads() {
     });
 
     assert!(shukuzo_allocator::settle(), "post-burst settle must succeed");
-    linux::assert_settle_bounds(floor);
+    workers::assert_settle_bounds(floor);
     let reserve_after = shukuzo_allocator::reserve_bytes();
     assert!(
         reserve_after <= reserve_before.max(32 << 20),
@@ -137,7 +135,7 @@ fn run_burst_64_threads() {
 }
 
 fn run_spawn_blocking_burst(blocking: usize) {
-    let floor = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let floor = shukuzo_allocator::limit_bytes();
     let base_before = shukuzo_allocator::base_mapped_bytes().unwrap();
     let reserve_before = shukuzo_allocator::reserve_bytes();
     let workers: usize = 2;
@@ -171,7 +169,7 @@ fn run_spawn_blocking_burst(blocking: usize) {
         .expect("fixed thread-stack grant must succeed")
         .unwrap();
 
-    let during_soft = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let during_soft = shukuzo_allocator::limit_bytes();
     assert!(
         during_soft > floor,
         "fixed thread-stack grant ({grant} bytes) must trigger OP_UP above floor {floor} (soft={during_soft})"
@@ -196,7 +194,7 @@ fn run_spawn_blocking_burst(blocking: usize) {
     runtime.shutdown_background();
 
     let data = shukuzo_allocator::data_bytes().unwrap();
-    let soft = usize::try_from(process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let soft = shukuzo_allocator::limit_bytes();
     assert!(data <= soft, "data {data} exceeded soft limit {soft} during spawn_blocking burst");
     let reserve_after = shukuzo_allocator::reserve_bytes();
     let base_after = shukuzo_allocator::base_mapped_bytes().unwrap();
@@ -413,11 +411,11 @@ fn burst_64_threads_and_preempt_youngest_sql() {
             // Launch older SQL statement #1 and younger SQL statement #2, each holding 300 MiB.
             let (sql_old, _, _) = crate::take(&pool, 1).await;
             sql_old.request.socket().write_all(b"c").unwrap();
-            assert_eq!(linux::reply(&sql_old).await, Some(b'c'));
+            assert_eq!(workers::reply(&sql_old).await, Some(b'c'));
 
             let (sql_young, _, _) = crate::take(&pool, 1).await;
             sql_young.request.socket().write_all(b"c").unwrap();
-            assert_eq!(linux::reply(&sql_young).await, Some(b'c'));
+            assert_eq!(workers::reply(&sql_young).await, Some(b'c'));
 
             // Trigger 64-thread 320 MiB burst in S; pool lacks room, so S must preempt sql_young
             // with ResourceExhausted while sql_old survives and S completes cleanly.
@@ -737,7 +735,7 @@ fn surviving_older_sql_grow_held_during_preemption_then_granted() {
 
             let (sql_young, _, _) = crate::take(&pool, 1).await;
             sql_young.request.socket().write_all(b"c").unwrap();
-            assert_eq!(linux::reply(&sql_young).await, Some(b'c'));
+            assert_eq!(workers::reply(&sql_young).await, Some(b'c'));
 
             // First poll enters ServingWaiter (serving_waiters == 1) and queues preemption of
             // `sql_young` without releasing the waiter until `up` is awaited below.
@@ -783,7 +781,7 @@ fn surviving_older_sql_grow_held_during_preemption_then_granted() {
                 tokio::time::timeout(Duration::from_secs(15), old_ack).await.unwrap().unwrap();
             assert_eq!(ack, *b"1");
             sql_old.request.socket().write_all(b"x").unwrap();
-            let done_ack = tokio::time::timeout(Duration::from_secs(15), linux::reply(&sql_old))
+            let done_ack = tokio::time::timeout(Duration::from_secs(15), workers::reply(&sql_old))
                 .await
                 .unwrap();
             assert_eq!(done_ack, Some(b'2'));
@@ -976,7 +974,7 @@ fn preemption_forwards_to_retiring_zygote_when_current_is_idle() {
             let hold = serving_pool.reserve_initial().await.unwrap();
             let (old_call, _, old_parent) = crate::take(&pool, 1).await;
             old_call.request.socket().write_all(b"c").unwrap();
-            assert_eq!(linux::reply(&old_call).await, Some(b'c'));
+            assert_eq!(workers::reply(&old_call).await, Some(b'c'));
 
             // Advance finalized key so old_parent becomes retiring while the new zygote is idle.
             pool.finalized(2);

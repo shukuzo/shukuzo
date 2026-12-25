@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 
 [dev-dependencies]
 shukuzo-allocator = { workspace = true, features = ["testing"] }
+shukuzo-platform = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

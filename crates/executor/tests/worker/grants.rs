@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
-use rustix::process::Resource;
 use shukuzo_executor::{Executor, Worker};
+use shukuzo_platform::testing;
 use shukuzo_wasm_form::Directory;
 use shukuzo_workers::pool::{self, Limits, Pool, Request};
 use shukuzo_workers::zygote;
@@ -82,18 +82,19 @@ impl ReadRuntimeVersion for Sample {
 
 fn sample(mut socket: &UnixStream) -> io::Result<()> {
     let count = shukuzo_allocator::data_bytes().unwrap();
-    let soft =
-        usize::try_from(rustix::process::getrlimit(Resource::Data).current.unwrap()).unwrap();
+    let soft = shukuzo_allocator::limit_bytes();
     socket.write_all(&count.to_le_bytes())?;
     socket.write_all(&soft.to_le_bytes())?;
     socket.read_exact(&mut [0])
 }
 
 fn descriptors(forms: usize) {
-    let files = std::fs::read_dir("/proc/self/fd").unwrap();
-    // The directory itself, three standard streams, two sockets, statm and the mapped forms.
-    assert_eq!(files.count(), 7 + forms);
-    assert_eq!(std::fs::read_dir("/proc/self/task").unwrap().count(), 1);
+    let files = std::fs::read_dir("/dev/fd").unwrap();
+    // The directory itself, three standard streams, two sockets and the mapped forms. Linux reads
+    // its count from one more.
+    let others = if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { 6 } else { 7 };
+    assert_eq!(files.count(), others + forms);
+    assert_eq!(testing::threads(rustix::process::getpid()), 1);
 }
 
 fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
@@ -265,7 +266,9 @@ pub(crate) fn check_limits() {
     let (other, bytes) = prepare(WASM);
     assert!(bytes >= u64::try_from(INITIAL).unwrap());
     let path = std::fs::read_dir(cache.path()).unwrap().next().unwrap().unwrap().path();
-    check(&path, &head, &other, (INITIAL, 48 << 20), b"li");
+    // Linux counts a file that is mapped privately against the budget until it is read-only.
+    let refused: &[u8] = if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { b"i" } else { b"li" };
+    check(&path, &head, &other, (INITIAL, 48 << 20), refused);
     check(&path, &head, &other, (BUDGET, 48 << 20), b"sg");
     check(&path, &head, &small, (BUDGET, 24 << 20), b"k");
 }

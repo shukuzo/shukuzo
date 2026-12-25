@@ -6,7 +6,6 @@
 )]
 
 pub mod budget;
-#[cfg(target_os = "linux")]
 mod control;
 pub mod pool;
 pub mod serve;

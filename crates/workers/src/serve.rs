@@ -347,8 +347,8 @@ pub fn run<T, F: FnOnce(Inherited, Ready) -> T>(serve: F) -> io::Result<T> {
 
     // Clients wait for this process, so it yields to the node and still outweighs the SQL workers.
     PeerWeight::below_caller().take()?;
-    let _ = zygote::install_isolation(grants)?;
-    zygote::harden_child(header.parent)?;
+    zygote::install_isolation(grants)?;
+    shukuzo_platform::process::harden_child(header.parent)?;
     let form_receiver: FormReceiver = Arc::new(|_code_hash, file| {
         // SAFETY: `Ready` is only constructed inside `serve::run` for a serving child whose
         // boundary sockets connect exclusively to the trusted node process, and the node sends
@@ -711,14 +711,14 @@ async fn spawn_generation(
     grants_node.set_nonblocking(true)?;
     let grants = tokio::net::UnixStream::from_std(grants_node)?;
 
-    let mut child = pool::spawn_child(
+    let mut child = pool::child_command(
         pool.image(),
         pool.query_bytes(),
-        pool.stack_bytes(),
         pool.budget_bytes(),
         SOCKET,
         bootstrap_child,
-    )?;
+    )
+    .spawn()?;
     let Some(pid) = child.id() else {
         stop_child(&mut child).await;
         return Err(Error::from(ErrorKind::UnexpectedEof));

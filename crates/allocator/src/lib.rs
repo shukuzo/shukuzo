@@ -656,6 +656,27 @@ pub fn data_bytes() -> Option<usize> {
     ledger().count().ok()
 }
 
+/// The memory granted to this process, by the limit that the kernel holds.
+#[cfg(feature = "testing")]
+pub fn limit_bytes() -> usize {
+    let limit =
+        process::getrlimit(Resource::Data).current.expect("the allocator bounds this process");
+    usize::try_from(limit).expect("the limit fits memory") - ledger().apart
+}
+
+/// The memory this process had when it was frozen.
+#[cfg(feature = "testing")]
+pub fn image_bytes() -> usize {
+    ledger().frozen_image
+}
+
+/// Whether jemalloc asks the hooks for its `base` blocks too.
+#[cfg(feature = "testing")]
+pub fn hooks_base() -> bool {
+    // reason: written before the process has a second thread.
+    ARENA.load(Ordering::Relaxed) != 0
+}
+
 /// Puts `hooks` on the arena that every thread allocates from.
 ///
 /// On macOS jemalloc allocates a thread's own state from arena 0, and looks for that state again
