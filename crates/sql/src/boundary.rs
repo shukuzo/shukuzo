@@ -1123,8 +1123,7 @@ requests! {
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
     Writes key_write_ranges(entry: Entry, keys: Vec<Vec<u8>>, blocks: Blocks) -> BlockSet;
-    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32) -> (import::Page, Reads);
-    StoredRows stored_rows(entry: Entry, block: u32) -> Option<u64>;
+    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32, provenance: Provenance) -> (import::Page, Reads);
     LiveRows live_rows(entry: Entry, block: u32) -> (Option<u64>, Reads);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
@@ -1350,8 +1349,18 @@ impl Node {
     }
 
     fn key_write_ranges(&self, request: Writes, charge: &mut Charge) -> Answer<Writes> {
-        let Writes { entry, key, blocks } = request;
-        Ok(self.view().key_write_ranges(&self.head, &entry, &key, &blocks, charge)?)
+        let Writes { entry, keys, blocks } = request;
+        let view = self.view();
+        let mut written = BlockSet::default();
+        for key in keys {
+            // reason: the set holds what the keys' ranges have in common once.
+            let mut scratch = charge.split(0);
+            for range in view.key_write_ranges(&self.head, &entry, &key, &blocks, &mut scratch)? {
+                written.insert_range(range);
+            }
+        }
+        charge.grow(written.encoded_size())?;
+        Ok(written)
     }
 
     fn indexed_from(&self, request: Indexed, _charge: &Charge) -> Answer<Indexed> {

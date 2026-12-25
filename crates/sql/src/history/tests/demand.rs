@@ -210,6 +210,9 @@ async fn changes_count_genesis_lists_and_deletes_once() {
     }
 }
 
+/// Whether a filter keeps the pair of keys.
+type Keeps = fn(u16, u16) -> bool;
+
 /// The changes a filter on the keys of a map keeps are the only ones a scan reads.
 #[tokio::test]
 async fn changes_read_only_the_rows_under_the_keys_a_filter_names() {
@@ -241,7 +244,7 @@ async fn changes_read_only_the_rows_under_the_keys_a_filter_names() {
     let (_directory, store, headers, mut authority, _) =
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let filters: [(&str, fn(u16, u16) -> bool); 5] = [
+    let filters: [(&str, Keeps); 5] = [
         ("key_0 IN (19, 3, 7)", |first, _| matches!(first, 3 | 7 | 19)),
         ("key_0 = 3 AND key_1 IN (0, 2)", |first, second| first == 3 && second != 1),
         ("key_0 = 5 OR (key_0 = 6 AND key_1 = 1)", |first, second| {
@@ -271,7 +274,8 @@ async fn changes_read_only_the_rows_under_the_keys_a_filter_names() {
                     };
                     let columns = [0, 1, 2, 3].map(numbers);
                     rows.extend(
-                        (0..batch.num_rows()).map(|row| columns.each_ref().map(|c| c[row])),
+                        (0..batch.num_rows())
+                            .map(|row| columns.each_ref().map(|column| column[row])),
                     );
                 }
                 (rows, tests::metric(&plan, "rows_read").iter().sum::<usize>())
@@ -344,6 +348,34 @@ async fn a_top_list_keeps_its_rows_whatever_it_orders_by() {
         let rows = tests::rows(&mut session, &sql).await;
         let keys = rows.column_by_name("key_0").unwrap().as_primitive::<UInt32Type>();
         assert_eq!(keys.values(), &expected, "{sql}");
+    }
+}
+
+/// The store keeps which files hold the writes of a key: its changes read no others.
+#[tokio::test]
+async fn the_changes_of_whole_keys_read_only_the_files_that_hold_them() {
+    let (_directory, store) = numbered(161);
+    while tests::close(&store).is_some() {}
+    let session = tests::session(&store).await;
+    let read = async |filter: &str| {
+        let sql =
+            format!("SELECT block FROM changes.Measure.Writes WHERE block <= 159 AND {filter}");
+        let (plan, stream) = tests::executed(&session, &sql).await;
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let blocks = batches.iter().flat_map(|batch| batch.column(0).as_primitive::<UInt32Type>());
+        let payloads = ["payloads_read", "payloads_cached"]
+            .map(|name| tests::metric(&plan, name).into_iter().sum::<usize>());
+        (blocks.flatten().collect::<Vec<_>>(), payloads.into_iter().sum::<usize>())
+    };
+    let (blocks, whole) = read("key_0 % 40 = 3").await;
+    assert_eq!(blocks, [3, 43, 83, 123]);
+    assert!(whole >= 5, "{whole}");
+    for (filter, expected, files) in
+        [("key_0 = 83", &[83][..], 1), ("key_0 IN (123, 43, 500)", &[43, 123], 2)]
+    {
+        let (blocks, payloads) = read(filter).await;
+        assert_eq!(blocks, expected, "{filter}");
+        assert_eq!(payloads, files, "{filter}");
     }
 }
 

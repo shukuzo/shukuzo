@@ -488,13 +488,28 @@ pub(crate) fn rows(
                 if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
             let (captured, covered) =
                 Capture::entered(client, entry, remaining, direction, relation)?;
-            let blocks = remaining.take(usize::MAX, &covered, direction);
-            let targets = reading.scan.targets(entry, typed)?;
-            if targets.is_empty() || !has_writes(client, typed, &blocks.hull())? {
+            let mut blocks = remaining.take(usize::MAX, &covered, direction);
+            let mut targets = reading.scan.targets(entry, typed)?;
+            // reason: a list that fills a request is left to the filter that named it.
+            if targets.iter().map(|target| target.key.len()).sum::<usize>()
+                > boundary::MAX_REQUEST_BYTES / 2
+            {
+                let sought = typed.map(|typed| typed.prefix.as_slice()).unwrap_or_default();
+                targets = vec![Target { key: history::slot(entry, sought), exact: false }];
+            }
+            // reason: the store keeps which blocks may write a key, not those under a prefix.
+            if targets.iter().all(|target| target.exact) {
+                let keys = targets.iter().map(|target| target.key.clone()).collect();
+                let failed = |error: Failure| error.into_error().context("history");
+                let written =
+                    client.key_write_ranges(entry.clone(), keys, blocks.hull()).map_err(failed)?;
                 client
                     .require(captured.id, BTreeSet::from([entry.clone()]), blocks.hull())
-                    .map_err(|error| error.into_error().context("history"))?;
-                return Ok(None);
+                    .map_err(failed)?;
+                blocks = blocks.intersect(&written);
+                if blocks.is_empty() {
+                    return Ok(None);
+                }
             }
             let input = FileInput { index, view: &captured, kind, typed, targets };
             file_rows(input, blocks, reading).map(Some)
@@ -550,19 +565,6 @@ pub(crate) fn rows(
     }
 }
 
-fn has_writes(client: &Client, typed: Option<&Typed>, span: &RangeInclusive<u32>) -> Result<bool> {
-    let Some(typed) = typed else { return Ok(true) };
-    let history::Declared::Storage(declared) = &typed.declared else { return Ok(true) };
-    if typed.keys.len() < declared.hasher_count() {
-        return Ok(true);
-    }
-    let key = history::slot(&declared.entry, &typed.prefix);
-    let ranges = client
-        .key_write_ranges(declared.entry.clone(), key, span.clone())
-        .map_err(|error| error.into_error().context("history"))?;
-    Ok(!ranges.is_empty())
-}
-
 struct FileInput<'input> {
     index: usize,
     view: &'input Capture,
@@ -577,12 +579,7 @@ fn file_rows(input: FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Re
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
     let direction = scan.reverse;
-    let mut prefixes: Vec<_> = targets.into_iter().map(|target| target.key).collect();
-    // reason: a list that fills a request is left to the filter that named it.
-    if prefixes.iter().map(Vec::len).sum::<usize>() > boundary::MAX_REQUEST_BYTES / 2 {
-        let sought = typed.map(|typed| typed.prefix.as_slice()).unwrap_or_default();
-        prefixes = vec![history::slot(entry, sought)];
-    }
+    let prefixes: Vec<_> = targets.into_iter().map(|target| target.key).collect();
     let whole = prefixes.iter().any(|prefix| prefix == history::entry_prefix(entry));
     let prefixes = if whole { None } else { Some(prefixes) };
     let cursor = view.scan(kind.clone(), blocks, direction, prefixes, relation)?;
@@ -630,37 +627,39 @@ pub(crate) fn indexed_rows(
     })))
 }
 
-/// Streams stored writes and removals of `entry`'s own key across D1 sub-spans in `Forward` or
-/// `Reverse` order, counting bytes and distinct blocks once into `StatementControl`.
+/// Streams stored writes and removals of `entry`'s own key in `Forward` or `Reverse` order,
+/// counting bytes and distinct blocks once into `StatementControl`.
 pub(crate) struct KeyWrites {
-    captured: Capture,
     entry: Entry,
-    direction: Direction,
-    spans: Vec<RangeInclusive<u32>>,
+    /// None once every write is read.
     cursor: Option<Capture>,
     control: Option<Arc<StatementControl>>,
 }
 
-/// Opens a bounded D1 write stream for the key of `entry` across `blocks`.
+/// Opens the writes of the key of `entry` in the blocks of `blocks` that may hold one.
 pub(crate) fn key_writes(
-    captured: Capture,
+    captured: &Capture,
     entry: Entry,
     blocks: RangeInclusive<u32>,
     direction: Direction,
     control: Option<Arc<StatementControl>>,
 ) -> Result<KeyWrites> {
-    let mut spans = if blocks.is_empty() {
-        Vec::new()
+    let key = Vec::from(history::entry_prefix(&entry));
+    let written = if blocks.is_empty() {
+        BlockSet::default()
     } else {
         captured
             .client
-            .key_write_ranges(entry.clone(), Vec::from(history::entry_prefix(&entry)), blocks)
+            .key_write_ranges(entry.clone(), vec![key.clone()], blocks)
             .map_err(|error| error.into_error().context("events"))?
     };
-    if direction == Direction::Forward {
-        spans.reverse();
-    }
-    Ok(KeyWrites { captured, entry, direction, spans, cursor: None, control })
+    let cursor = if written.is_empty() {
+        None
+    } else {
+        let storage = Storage::Changes(entry.clone());
+        Some(captured.scan(storage, written, direction, Some(vec![key]), "events")?)
+    };
+    Ok(KeyWrites { entry, cursor, control })
 }
 
 /// One stored write of a key: its block and optional raw bytes (`None` for a deletion).
@@ -670,24 +669,11 @@ pub(crate) struct KeyWrite {
 }
 
 impl KeyWrites {
-    /// Returns the next bounded delivery of writes of this key, or `None` when every D1 sub-span
-    /// has ended.
+    /// Returns the next bounded delivery of writes of this key, or `None` once every one is read.
     pub(crate) fn next_batch(&mut self, bound: NonZeroUsize) -> Result<Option<Vec<KeyWrite>>> {
-        let key = self.entry.prefix();
-        // Bound: each pass takes a delivery or enters blocks until output or their end.
-        loop {
-            if self.cursor.is_none() {
-                let Some(span) = self.spans.pop() else { return Ok(None) };
-                let cursor = self.captured.scan(
-                    Storage::Changes(self.entry.clone()),
-                    BlockSet::from(span),
-                    self.direction,
-                    Some(vec![Vec::from(key)]),
-                    "events",
-                )?;
-                self.cursor = Some(cursor);
-            }
-            let Some(cursor) = self.cursor.as_mut() else { return Ok(None) };
+        let key = history::entry_prefix(&self.entry);
+        // Bound: each pass advances the open cursor until output or its end.
+        while let Some(cursor) = &self.cursor {
             let (rows, progress) = cursor
                 .client
                 .visit(cursor.id, history::row_limit(bound))
@@ -715,6 +701,7 @@ impl KeyWrites {
                 return Ok(Some(batch));
             }
         }
+        Ok(None)
     }
 }
 

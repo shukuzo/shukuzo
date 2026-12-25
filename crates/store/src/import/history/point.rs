@@ -2454,7 +2454,7 @@ pub(crate) fn key_write_ranges(
         push_snapshot(facts, entry, &clipped, first, &mut ranges)?;
     }
     if let Some(found) =
-        flat::<crate::state::flat::Found>(published, &EntryKey { entry, key }, admit)?
+        flat::<crate::state::flat::Kept>(published, &EntryKey { entry, key }, admit)?
     {
         let history = found.history();
         push_clipped(&mut ranges, history.block..=history.block, &clipped)?;

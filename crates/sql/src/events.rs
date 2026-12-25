@@ -1495,7 +1495,7 @@ impl EventsStream {
             }
         }
         let writes =
-            history::key_writes(captured, entry, written, direction, self.control.clone())?;
+            history::key_writes(&captured, entry, written, direction, self.control.clone())?;
         Ok(Some(ActiveRun {
             values,
             span,
