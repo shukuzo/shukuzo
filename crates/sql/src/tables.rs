@@ -1404,8 +1404,8 @@ fn plan_point_scan(
     // reason: a key the map cannot hold is refused before the statement runs.
     let _ = storage::lookup(statement, &own, &keys, storage::KeyScope::Exact)?;
     let writes = if filters.projected_time == TimeProjection::Included || filters.times.is_some() {
-        let clock = statement.client.open().clock.clone().map_err(error::remote("timestamp"))?;
-        let state_start = *clock.start() - 1;
+        let state_start =
+            statement.client.open().starting_state.clone().map_err(error::remote("timestamp"))?;
         let narrowed_blocks =
             relation::block_bounds(filters.filters, "block", state_start..=at, UpperBound::Clamp);
         let narrowed_blocks = select_blocks(statement, narrowed_blocks, filters.times)?;

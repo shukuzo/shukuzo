@@ -84,12 +84,13 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         let _ =
             state.insert([&prefix[..], &Encode::encode(&(key as u32))].concat(), packet.encode());
     }
-    // reason: history begins after the bootstrap block, so 99 bootstraps the state 100 keeps.
-    let headers = history::chain(
-        99,
-        sp_core::H256::zero(),
-        core::iter::repeat_n(LayoutV1::<BlakeTwo256>::trie_root(&state), 4),
-    );
+    // reason: history begins after the bootstrap block, so 99 bootstraps the state 100 keeps. It
+    // changed the runtime, so the code that executed it is not held.
+    let root = LayoutV1::<BlakeTwo256>::trie_root(&state);
+    let mut imported = history::header(99, sp_core::H256::zero(), root);
+    imported.digest.push(sp_runtime::DigestItem::RuntimeEnvironmentUpdated);
+    let later = history::chain(100, imported.hash(), [root; 3]);
+    let headers: Vec<_> = core::iter::once(imported).chain(later).collect();
     let forks: Vec<_> = headers
         .iter()
         .map(|header| spec::fork(header.number.into(), (header.hash(), header.number)))

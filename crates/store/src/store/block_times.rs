@@ -1,4 +1,5 @@
-//! The forward chain's slots. Only successors of the imported state have records.
+//! The forward chain's slots. Only successors of the imported state have records; the imported
+//! block's own slot is read from its header.
 //! The transaction recording the head also records the checksum through that head.
 
 use core::ops::RangeInclusive;
@@ -18,7 +19,7 @@ use sp_runtime::DigestItem;
 use crate::StoreError;
 use crate::code::declared::{self, Duration};
 use crate::finality::Finalized;
-use crate::store::{self, Db, ReadView};
+use crate::store::{self, Db, ReadView, blockchain};
 
 pub(crate) const FILE: &str = "block-times-1";
 pub(crate) const CRC: u8 = 16;
@@ -27,7 +28,7 @@ const WIDTH: u64 = 8;
 const BATCH: usize = 1024;
 const PAGE: usize = 65536;
 
-fn slot(header: &Header) -> Result<u64, StoreError> {
+fn slot(header: &Header) -> Option<[u8; BYTES]> {
     let found = header
         .digest
         .logs()
@@ -48,11 +49,26 @@ fn slot(header: &Header) -> Result<u64, StoreError> {
             | DigestItem::RuntimeEnvironmentUpdated => None,
         })
         .next();
-    found.map(u64::from).ok_or(StoreError::MissingSlot { block: header.number })
+    found.map(|slot| u64::from(slot).to_le_bytes())
 }
 
 fn first<R: ReadableTable<u8, u32>>(rows: &R) -> Result<u32, StoreError> {
     store::metadata(rows, store::HISTORY_HEAD)?.checked_add(1).ok_or(StoreError::InvalidRange)
+}
+
+/// The slot of the imported block `number`, unless no held state has the code that executed it:
+/// a block that changes the runtime was executed by its parent's.
+fn imported(view: &ReadView, number: u32) -> Result<Option<[u8; BYTES]>, StoreError> {
+    if number == 0 {
+        return Ok(None);
+    }
+    let header = blockchain::Read::owned(view.store())
+        .header_at(view.committed(), number)?
+        .ok_or(StoreError::MissingHeader { block: number })?;
+    if header.digest.logs().contains(&DigestItem::RuntimeEnvironmentUpdated) {
+        return Ok(None);
+    }
+    Ok(slot(&header))
 }
 
 pub(crate) struct Slots {
@@ -111,7 +127,7 @@ impl Slots {
         let mut crc = store::metadata(&rows, CRC)?;
         for block in blocks {
             let header = block.header();
-            let bytes = slot(header)?.to_le_bytes();
+            let bytes = slot(header).ok_or(StoreError::MissingSlot { block: header.number })?;
             let offset = u64::from(header.number - from) * WIDTH;
             self.file.write_all_at(&bytes, offset).map_err(StoreError::Write)?;
             writes.slot_bytes.inc_by(WIDTH);
@@ -151,6 +167,7 @@ impl Slots {
 #[derive(Debug)]
 pub struct Clock {
     file: Arc<File>,
+    imported: Option<[u8; BYTES]>,
     from: u32,
     head: u32,
     runs: Arc<[Run]>,
@@ -184,22 +201,25 @@ impl Clock {
         let current = view.committed();
         let store = view.store();
         let from = first(current.metadata()?)?;
+        let imported = imported(view, from - 1)?;
+        let first = from - u32::from(imported.is_some());
         let (head, _) = view.head().ok_or(StoreError::MissingHead)?;
         let mut runs = Vec::new();
-        if from <= head {
+        if first <= head {
             let selected = current.read.open_table(declared::DECLARATIONS)?;
             let table = current.read.open_table(crate::runtime::DURATIONS)?;
-            let mut low = from;
+            let mut low = first;
             let mut code = None;
-            let selections = declared::selections(&selected, 0..=crate::code::state(head))?;
+            let last = crate::code::state(head).max(from - 1);
+            let selections = declared::selections(&selected, 0..=last)?;
             for selection in selections {
                 let (state, held) = selection?;
                 if let Some(code) = code
-                    && low <= state
+                    && from <= state
                 {
                     runs.push(Run { blocks: low..=state, code });
                 }
-                low = from.max(state + 1);
+                low = if from <= state { state + 1 } else { first };
                 code = Some(match held.code() {
                     Some(hash) => {
                         let row = table
@@ -217,6 +237,7 @@ impl Clock {
         }
         Ok(Self {
             file: Arc::clone(&store.core.slots.file),
+            imported,
             from,
             head,
             runs: Arc::from(runs),
@@ -226,13 +247,14 @@ impl Clock {
 
     /// The blocks with a slot in this publication.
     pub fn blocks(&self) -> RangeInclusive<u32> {
-        self.from..=self.head
+        self.runs.first().map(|run| *run.blocks.start()).unwrap_or(self.from)..=self.head
     }
 
     /// A reader holds its own reservation and checks its lifetime between probes.
     pub fn reader(&self, charge: Charge) -> Self {
         Self {
             file: Arc::clone(&self.file),
+            imported: self.imported,
             from: self.from,
             head: self.head,
             runs: Arc::clone(&self.runs),
@@ -382,14 +404,22 @@ impl Clock {
         if !self.blocks().contains(&block) {
             return Err(self.missing(block));
         }
+        let bytes = match self.imported {
+            Some(slot) if block < self.from => {
+                let Some((first, rest)) = bytes.split_first_chunk_mut() else { return Ok(()) };
+                *first = slot;
+                rest
+            }
+            _ => bytes,
+        };
         self.file
-            .read_exact_at(bytes, u64::from(block - self.from) * WIDTH)
+            .read_exact_at(bytes, u64::from(block.saturating_sub(self.from)) * WIDTH)
             .map_err(StoreError::Read)
     }
 
     fn missing(&self, block: u32) -> StoreError {
         let first = self.runs.first().map(|run| *run.blocks.start() - 1).unwrap_or(self.head);
-        if block != 0 && block == first {
+        if block != 0 && block == first && block >= self.from - 1 {
             StoreError::MissingTimeCode { first: block, last: block }
         } else {
             StoreError::MissingHistory { block }
@@ -438,6 +468,7 @@ mod tests {
         file.write_all_at(&bytes, 0).unwrap();
         let clock = Clock {
             file: Arc::new(file),
+            imported: None,
             from: 1,
             head: 10,
             runs: Arc::from([Run {

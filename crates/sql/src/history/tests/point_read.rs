@@ -88,23 +88,20 @@ async fn changes_seek_orders_the_selected_key() {
 }
 
 #[tokio::test]
-async fn a_window_checks_the_write_range_before_looking_up_a_key() {
+async fn a_window_times_the_writes_of_the_imported_state() {
     let (_directory, store) = stored(2);
     let mut session = tests::session(&store).await;
-    for sql in [
-        "SELECT * FROM Measure.Map",
-        "SELECT * FROM Measure.Map WHERE key_0 = 0",
-        "SELECT timestamp FROM Measure.Map WHERE key_0 = 1 LIMIT 1",
-        "SELECT timestamp FROM Measure.Map WHERE key_0 = 2",
-        "SELECT timestamp FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = 1",
+    for (sql, times) in [
+        ("SELECT timestamp FROM Measure.Map ORDER BY key_0", &[4_092_000, 4_096_000][..]),
+        ("SELECT timestamp FROM Measure.Map WHERE key_0 = 0", &[4_092_000]),
+        ("SELECT timestamp FROM Measure.Map WHERE key_0 = 2", &[]),
+        ("SELECT timestamp FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = 1", &[4_095_000]),
     ] {
-        let error = session.prepare(sql, Vec::new()).await.err().unwrap();
-        let text = crate::error::wording(&error).to_string();
-        assert!(
-            text.contains("runtime from block 4093")
-                && text.contains("4092..=4092")
-                && text.contains("headers whose time it cannot state"),
-            "{sql}: {text}"
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(
+            rows.column(0).as_primitive::<arrow::datatypes::TimestampMillisecondType>().values(),
+            times,
+            "{sql}"
         );
     }
     let rows =

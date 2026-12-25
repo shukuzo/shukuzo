@@ -1162,8 +1162,8 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
     );
     assert_eq!(crate::store::tests::derived(&store)[prepared], Vec::<String>::new());
     let clock = store.read_view().clock().unwrap();
-    assert_eq!(clock.blocks(), 4092..=4095);
-    assert_eq!(clock.at(4092).unwrap(), 4_092_000);
+    assert_eq!(clock.blocks(), 4091..=4095);
+    assert_eq!(clock.at(4091).unwrap(), 4_091_000);
     let runtime = store.runtime(&code).unwrap();
     let _ = runtime.metadata().unwrap();
     let metadata_only = crate::store::tests::derived(&store);

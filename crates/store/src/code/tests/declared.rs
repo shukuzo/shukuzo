@@ -1,5 +1,6 @@
 //! The declaration history against the codes a store records.
 
+use core::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -567,7 +568,7 @@ fn forgetting(
 fn pruning_leaves_the_declarations_of_the_kept_codes() {
     let (narrow, wide) = (scale_info::meta_type::<u32>(), scale_info::meta_type::<u64>());
     let input = Input {
-        first: 0,
+        first: 1,
         codes: [
             runtime(1, "Old", &[("Changed", narrow), ("Kept", narrow), ("Removed", narrow)]),
             runtime(2, "Old", &[("Changed", wide), ("Kept", narrow)]),
@@ -581,6 +582,10 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
     let pruned = rows(&store);
     assert!(pruned.len() < recorded.len(), "{} of {} rows", pruned.len(), recorded.len());
     assert!(revision(&store) > admitted);
+    let clock = store.read_view().clock().unwrap();
+    assert_eq!(clock.blocks(), 64..=200);
+    assert_matches!(clock.at(63), Err(StoreError::MissingTimeCode { first: 63, last: 63 }));
+    assert_matches!(clock.at(62), Err(StoreError::MissingHistory { block: 62 }));
     let forgotten = BlakeTwo256::hash(&codes[0]).0;
     for (key, value) in &pruned {
         let names = if key.1.is_empty() && key.0 == 0 {
