@@ -9,6 +9,7 @@ use arrow::array::{
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema, UInt32Type, UInt64Type};
+use arrow::ipc::CompressionType;
 use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService as _;
@@ -267,8 +268,12 @@ async fn create_prepared_descriptor(
     )
 }
 
-fn parameter_messages(descriptor: &FlightDescriptor, column: ArrayRef) -> Vec<FlightData> {
-    let options = IpcWriteOptions::default();
+fn parameter_messages(
+    descriptor: &FlightDescriptor,
+    column: ArrayRef,
+    compression: Option<CompressionType>,
+) -> Vec<FlightData> {
+    let options = IpcWriteOptions::default().try_with_compression(compression).unwrap();
     let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
     let mut dictionaries = DictionaryTracker::new(false);
     let mut schema: FlightData = IpcDataGenerator::default()
@@ -660,7 +665,7 @@ async fn flight_forwards_parameter_bindings_to_the_worker() {
     let descriptor =
         create_prepared_descriptor(&mut client, &task, "SELECT $1 WHERE ($1 || '') IS NOT NULL")
             .await;
-    let messages = |column: ArrayRef| parameter_messages(&descriptor, column);
+    let messages = |column: ArrayRef| parameter_messages(&descriptor, column, None);
     let binary: ArrayRef = Arc::new(BinaryArray::from(vec![[7_u8; 64].as_slice()]));
     let struct_column: ArrayRef = Arc::new(StructArray::new(
         vec![Field::new("data", DataType::Binary, false)].into(),
@@ -713,45 +718,58 @@ async fn flight_forwards_parameter_bindings_to_the_worker() {
     let wide: ArrayRef = Arc::new(
         arrow::array::FixedSizeBinaryArray::try_from_iter([vec![0_u8; 12345]].into_iter()).unwrap(),
     );
-    let mut hostile = messages(wide);
-    let header = hostile[0].data_header.to_vec();
+    let mut negative = messages(wide);
+    let header = negative[0].data_header.to_vec();
     let width = 12345_i32.to_le_bytes();
     let at = header.windows(4).position(|bytes| bytes == width).unwrap();
     let mut patched = header.clone();
     patched[at..at + 4].copy_from_slice(&(-1_i32).to_le_bytes());
-    hostile[0].data_header = patched.into();
-    let mut bound = task
-        .wait(
-            "the hostile parameter handle is accepted undecoded",
-            client.inner_mut().do_put(futures::stream::iter(hostile)),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-    let reply = task
-        .wait("the hostile binding handle is returned", bound.message())
-        .await
-        .unwrap()
-        .unwrap();
-    let hostile_handle =
-        arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
+    negative[0].data_header = patched.into();
+    // A few kilobytes that unpack to more than the memory of every statement together.
+    let zeros: ArrayRef = Arc::new(BinaryArray::from(vec![vec![0_u8; 256 << 20].as_slice()]));
+    let fields =
+        (0..5).map(|name| Field::new(format!("{name}"), DataType::Binary, false)).collect();
+    let packed = parameter_messages(
+        &descriptor,
+        Arc::new(StructArray::new(fields, vec![zeros; 5], None)),
+        Some(CompressionType::ZSTD),
+    );
+    for (hostile, code, text) in [
+        (negative, Code::InvalidArgument, "nonnegative"),
+        (packed, Code::ResourceExhausted, "the statement holds "),
+    ] {
+        let mut bound = task
+            .wait(
+                "the hostile parameter handle is accepted undecoded",
+                client.inner_mut().do_put(futures::stream::iter(hostile)),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let reply = task
+            .wait("the hostile binding handle is returned", bound.message())
+            .await
+            .unwrap()
+            .unwrap();
+        let handle = arrow_flight::sql::DoPutPreparedStatementResult::decode(reply.app_metadata)
             .unwrap()
             .prepared_statement_handle
             .unwrap();
-    let hostile_descriptor = FlightDescriptor::new_cmd(
-        CommandPreparedStatementQuery { prepared_statement_handle: hostile_handle }
-            .as_any()
-            .encode_to_vec(),
-    );
-    let error = task
-        .wait(
-            "the worker refuses the hostile parameter width",
-            client.inner_mut().get_flight_info(hostile_descriptor),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::InvalidArgument, "{error}");
-    assert!(error.message().contains("nonnegative"), "{error}");
+        let descriptor = FlightDescriptor::new_cmd(
+            CommandPreparedStatementQuery { prepared_statement_handle: handle }
+                .as_any()
+                .encode_to_vec(),
+        );
+        let error = task
+            .wait(
+                "the worker refuses the hostile parameters",
+                client.inner_mut().get_flight_info(descriptor),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        assert!(error.message().contains(text), "{error}");
+    }
     let flat: Vec<ArrayRef> = vec![
         Arc::new(UInt64Array::from(vec![u64::MAX])),
         Arc::new(Int32Array::from(vec![-7])),
@@ -1049,8 +1067,9 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     assert!(status.message().contains("$1"));
     let descriptor =
         create_prepared_descriptor(&mut client, &task, "SELECT $1 WHERE $1 <> X'00'").await;
-    let messages =
-        |value: &[u8]| parameter_messages(&descriptor, Arc::new(BinaryArray::from(vec![value])));
+    let messages = |value: &[u8]| {
+        parameter_messages(&descriptor, Arc::new(BinaryArray::from(vec![value])), None)
+    };
     let mut bound = task
         .wait(
             "the previous parameters are uploaded",
