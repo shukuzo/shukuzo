@@ -3,13 +3,18 @@
 
 use std::sync::Arc;
 
+use shukuzo_core::memory::Charge;
+use shukuzo_core::merkle::Entry;
+
 use crate::StoreError;
 use crate::file::raw::{RowFacts, StorageRow};
 use crate::import::history::point::page::Filling;
 use crate::import::history::point::{
-    FlatPosition, Handed, Input, Lent, Source, flat_key, flat_value, grow,
+    EntryKey, FlatPosition, Handed, Input, Lent, Source, flat, flat_key, flat_value, grow,
 };
+use crate::state::flat::Kept;
 use crate::state::held::Branch;
+use crate::store::Committed;
 
 /// What a batch admits: what its sources hold through `reserve`, and what it holds itself ahead
 /// in doubling steps, so it calls the admission once per doubling, not per row, and admits at
@@ -155,6 +160,59 @@ impl Handout for Filling {
 
     fn last_key<'key>(&'key self, _: &'key Branch) -> Option<&'key [u8]> {
         self.page.after.as_deref()
+    }
+}
+
+/// How the writes after the flat state's block change the number of its live keys.
+pub(crate) struct Moved<'read> {
+    pub tables: &'read Committed,
+    pub entry: &'read Entry,
+    /// What a flat lookup admits.
+    pub admit: Charge,
+    pub live: i64,
+    pub last: Vec<u8>,
+    /// The bytes admitted for the last key.
+    pub capacity: usize,
+}
+
+impl Handout for Moved<'_> {
+    fn take<F: FnMut(usize) -> Result<(), StoreError>>(
+        &mut self,
+        input: &mut Input<'_>,
+        _: usize,
+        _: usize,
+        _: &mut Lent,
+        admission: &mut Admission<'_, F>,
+    ) -> Result<usize, StoreError> {
+        let (key, _) = input.head().expect("a merge source holds a row");
+        grow(&mut self.capacity, key.len(), admission.reserve)?;
+        self.last.clear();
+        self.last.extend_from_slice(key);
+        let present = match &mut input.source {
+            Source::Held(held) => {
+                let (_, place) = held.served().expect("a merge source holds a row");
+                let value = crate::generation::value(held.branch.changes(place), place.item());
+                let present = value.is_some();
+                held.release();
+                present
+            }
+            Source::Indexed(indexed) => {
+                let selected = indexed.head.take().expect("a merge source holds a row");
+                // reason: a deletion's native payload is its one tag byte.
+                selected.payload() != 1
+            }
+            Source::Flat(_) | Source::Keys(_) | Source::Fenced(_) => {
+                unreachable!("the writes after the flat state are held or indexed")
+            }
+        };
+        let point = EntryKey { entry: self.entry, key: &self.last };
+        let before = flat::<Kept>(self.tables, &point, &mut self.admit)?;
+        self.live += i64::from(present) - i64::from(matches!(before, Some(Kept::Head(_))));
+        Ok(0)
+    }
+
+    fn last_key<'key>(&'key self, _: &'key Branch) -> Option<&'key [u8]> {
+        Some(&self.last)
     }
 }
 

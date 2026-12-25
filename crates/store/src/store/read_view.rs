@@ -669,6 +669,34 @@ impl ReadView {
         )
     }
 
+    /// How many live rows `entry` held after the last block applied to the flat state; `None` for a
+    /// block before it, which no count is kept of.
+    pub fn stored_rows(&self, entry: &Entry, block: u32) -> Result<Option<u64>, StoreError> {
+        let facts = &self.published.published;
+        if !crate::state::kept::holding::flat_available(facts, block) {
+            return Ok(None);
+        }
+        store::counts::live(&facts.view, entry).map(Some)
+    }
+
+    /// How many live rows `entry` holds at `block`, and the reads counting them; `None` where
+    /// only reading the rows tells.
+    pub fn live_rows(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
+        block: u32,
+        admit: &mut Charge,
+    ) -> Result<(Option<u64>, Vec<import::cursor::FileReads>), StoreError> {
+        self.require_point(head, entry, block)?;
+        let Some(stored) = self.stored_rows(entry, block)? else { return Ok((None, Vec::new())) };
+        let (core, published) = (&self.store.core, &self.published);
+        let (moved, reads) =
+            import::history::point::moved_rows(core, published, entry, block, admit)?;
+        let count = stored.checked_add_signed(moved).ok_or(StoreError::RecordMismatch)?;
+        Ok((Some(count), reads))
+    }
+
     /// Caps finalized head queries on this view at `head`, matching an earlier statement head
     /// without pinning the earlier publication.
     pub const fn capped(mut self, head: &(u32, H256)) -> Self {

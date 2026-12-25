@@ -34,6 +34,8 @@ pub(crate) enum Source {
     Owned(Box<PointRows>),
     File(Box<FileRows>),
     Indexed(Box<IndexedRows>),
+    /// The rows of an entry the store keeps the count of.
+    Counted(usize),
 }
 
 /// The counters a scan reports: what its reads cost, and the stored rows they returned.
@@ -502,6 +504,22 @@ pub(crate) fn rows(
             if targets.is_empty() {
                 return Ok(None);
             }
+            let control = reading.context.session_config().get_extension::<StatementControl>();
+            if reading.scan.counts()
+                && let (Some(count), reads) = client
+                    .live_rows(entry.clone(), *block)
+                    .map_err(|error| error.into_error().context("storage"))?
+            {
+                let count = usize::try_from(count).expect("a count fits memory");
+                if let Some(control) = &control
+                    && count > 0
+                {
+                    control.record_blocks([*block]);
+                }
+                reading.counters.count(reads, control.as_deref())?;
+                reading.counters.rows.add(count);
+                return Ok(Some(Source::Counted(count)));
+            }
             let first_write = if reported && typed.is_some() {
                 Some(client.open().starting_state.clone().map_err(Failure::into_error)?)
             } else {
@@ -524,7 +542,7 @@ pub(crate) fn rows(
                 blocks: if reported { Some(blocks.clone()) } else { None },
                 first_write,
                 counters: reading.counters,
-                control: reading.context.session_config().get_extension::<StatementControl>(),
+                control,
             }))))
         }
     }

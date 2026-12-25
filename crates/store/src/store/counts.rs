@@ -3,9 +3,22 @@ use redb::{ReadableTable as _, Table, TableDefinition};
 use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
+use crate::store::view::View;
 
 pub(crate) const LIVE: TableDefinition<'_, &'static [u8], u64> =
     TableDefinition::new("live_counts");
+
+/// The live keys `entry` holds after the last block applied to `view`.
+pub(crate) fn live(view: &View, entry: &Entry) -> Result<u64, StoreError> {
+    let encoded = entry.encode();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`add` removes zero counts, so an entry without one holds no live key"
+    )]
+    let count =
+        view.read.open_table(LIVE)?.get(encoded.as_slice())?.map_or(0, |count| count.value());
+    Ok(count)
+}
 
 /// Adds `delta` to `entry`'s live count, removing a count that reaches zero.
 pub(crate) fn add(

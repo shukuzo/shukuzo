@@ -776,6 +776,21 @@ impl Scan {
         self.source.ordered().map(|_| self.source.blocks())
     }
 
+    /// Whether it hands on nothing but how many rows it reads.
+    fn counts(&self) -> bool {
+        self.source.schema.fields().is_empty() && self.predicate.is_none()
+    }
+
+    /// How many rows `entry` has at `block`, where its store keeps the count, and the reads.
+    fn live_rows(&self, entry: &Entry, block: u32) -> Result<(Option<usize>, native::Reads)> {
+        let (count, reads) = self
+            .source
+            .client
+            .live_rows(entry.clone(), block)
+            .map_err(|error| error.into_error().context("storage"))?;
+        Ok((count.map(|count| usize::try_from(count).expect("a count fits memory")), reads))
+    }
+
     /// The stored columns its schema, predicate and value literal read.
     fn columns(&self) -> shukuzo_store::import::Columns {
         let filter = self.predicate.as_ref().map(|predicate| &predicate.schema);
@@ -830,6 +845,29 @@ impl Scan {
         }
         predicate::describe(&mut detail, self.reverse, self.fetch, self.predicate.as_deref())?;
         Ok(Some(detail))
+    }
+
+    /// Whether it hands on nothing but how many rows it reads.
+    fn counts(&self) -> bool {
+        self.source.schema.fields().is_empty() && self.predicate.is_none()
+    }
+
+    /// The stored columns its schema, predicate and value literal read, and the write each row
+    /// counts as.
+    fn columns(
+        &self,
+        blocks: shukuzo_store::availability::Provenance,
+    ) -> shukuzo_store::import::Columns {
+        let filter = self.predicate.as_ref().map(|predicate| &predicate.schema);
+        let mut names = [Some(&self.source.schema), filter]
+            .into_iter()
+            .flatten()
+            .flat_map(|schema| schema.fields().iter().map(|field| field.name().as_str()));
+        shukuzo_store::import::Columns {
+            keys: names.clone().any(|name| name.starts_with("key_")),
+            blocks,
+            values: self.value_literal.is_some() || names.any(|name| name == "value"),
+        }
     }
 
     /// The reads of `entry` that the filters leave, as far as they are computed.
@@ -943,14 +981,24 @@ impl ExecutionPlan for Scan {
         _args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
         let mut statistics = Statistics::new_unknown(&self.schema());
-        if let [Input { typed, read: Read::Point { entry, block: _, blocks: _, provenance: _ } }] =
+        if let [Input { typed, read: Read::Point { entry, block, blocks: _, provenance: _ } }] =
             self.source.inputs.as_slice()
         {
             let targets = self.targets(entry, typed.as_deref())?;
-            // reason: a prefix bounds no rows, and a join keeps the order written when a side states
-            // none.
-            if targets.iter().all(|target| target.exact) {
-                statistics.num_rows = Precision::Inexact(targets.len());
+            // reason: a prefix bounds no rows and a filter keeps an unknown share of them, and a
+            // join keeps the order written when a side states none.
+            let rows = if targets.iter().all(|target| target.exact) {
+                Some(targets.len())
+            } else if self.predicate.is_none() && self.pruning.is_empty() {
+                let stored = self.source.client.stored_rows(entry.clone(), *block);
+                let stored = stored.map_err(|error| error.into_error().context("storage"))?;
+                stored.map(|rows| usize::try_from(rows).expect("a count fits memory"))
+            } else {
+                None
+            };
+            if let Some(rows) = rows {
+                let fetch = self.fetch.unwrap_or(usize::MAX);
+                statistics.num_rows = Precision::Inexact(rows.min(fetch));
             }
         } else {
             let whole = self.unfiltered_blocks();

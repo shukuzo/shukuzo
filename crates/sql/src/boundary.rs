@@ -1122,8 +1122,10 @@ requests! {
     Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
-    Writes key_write_ranges(entry: Entry, key: Vec<u8>, blocks: Blocks) -> Vec<Blocks>;
-    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32, provenance: Provenance) -> (import::Page, Reads);
+    Writes key_write_ranges(entry: Entry, keys: Vec<Vec<u8>>, blocks: Blocks) -> BlockSet;
+    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32) -> (import::Page, Reads);
+    StoredRows stored_rows(entry: Entry, block: u32) -> Option<u64>;
+    LiveRows live_rows(entry: Entry, block: u32) -> (Option<u64>, Reads);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
@@ -1611,6 +1613,16 @@ impl Node {
             provenance,
             charge,
         )?)
+    }
+
+    fn stored_rows(&self, request: StoredRows, _charge: &Charge) -> Answer<StoredRows> {
+        let StoredRows { entry, block } = request;
+        Ok(self.view().stored_rows(&entry, block)?)
+    }
+
+    fn live_rows(&self, request: LiveRows, charge: &mut Charge) -> Answer<LiveRows> {
+        let LiveRows { entry, block } = request;
+        Ok(self.view().live_rows(&self.head, &entry, block, charge)?)
     }
 
     fn history(&mut self, request: StartHistory, _charge: &Charge) -> Answer<StartHistory> {

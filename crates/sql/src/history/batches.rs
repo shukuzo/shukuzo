@@ -276,11 +276,12 @@ impl Projection {
                 continue;
             };
             let next = match &mut rows {
-                native::Source::File(rows)
-                    if rows.countable()
-                        && self.scan.source.schema.fields().is_empty()
-                        && self.scan.predicate.is_none() =>
-                {
+                native::Source::Counted(count) => {
+                    let fields = Arc::clone(&self.scan.source.schema);
+                    self.decoder = Some(decode::counted(*count, fields, bound));
+                    continue;
+                }
+                native::Source::File(rows) if rows.countable() && self.scan.counts() => {
                     rows.count_versions(bound)?.map(|count| {
                         decode::counted(count, Arc::clone(&self.scan.source.schema), bound)
                     })

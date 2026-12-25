@@ -163,3 +163,24 @@ async fn and_entry_at_read_as_a_closed_block() {
         "(input keys, query, head equals closed, output rows, [head, closed] [bytes, payloads, metadata, cached]): {observations:?}"
     );
 }
+
+/// The store keeps how many rows a map has now: a count reads none of them, and a join holds the
+/// smaller side in memory.
+#[tokio::test]
+async fn a_map_states_its_rows_without_reading_them() {
+    let (_directory, store) = stored(256);
+    let session = tests::session(&store).await;
+    let counted = tests::measured(&session, "SELECT count(*) FROM Ledger.Map").await;
+    assert_eq!(tests::metric(&counted, "rows_read"), [256]);
+    for reads in ["bytes_fetched", "payloads_read", "metadata_frames_read", "payloads_cached"] {
+        assert_eq!(tests::metric(&counted, reads).into_iter().sum::<usize>(), 0, "{reads}");
+    }
+    for sides in [
+        "Ledger.Map w JOIN (SELECT * FROM Ledger.Map WHERE key_0 IN (1, 2, 3)) f",
+        "(SELECT * FROM Ledger.Map WHERE key_0 IN (1, 2, 3)) f JOIN Ledger.Map w",
+    ] {
+        let sql = format!("SELECT count(*) FROM {sides} ON w.value = f.value");
+        let joined = tests::measured(&session, &sql).await;
+        assert_eq!(tests::metric(&joined, "rows_read"), [3, 256], "{sql}");
+    }
+}

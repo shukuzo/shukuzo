@@ -2131,7 +2131,8 @@ pub(crate) fn flat<T: crate::state::flat::Lookup>(
             crate::state::flat::find(view.head()?, view.values()?, view.graves()?, &key)
         }
         StorageEntry::Child(child) => {
-            let child = child_prefixed(child, admit)?;
+            let mut held = admit.split(0);
+            let child = child_prefixed(child, &mut held)?;
             crate::state::flat::find(
                 view.child_head()?,
                 view.child_values()?,
@@ -3361,6 +3362,54 @@ pub(crate) fn as_of_rows(
     admit.absorb(charge);
     admit.grow(reads.capacity() * READ_ROW_BYTES)?;
     Ok((page, reads))
+}
+
+/// How many more rows `entry` holds at `block` than in the flat state, from the writes after it,
+/// and the reads counting them.
+pub(crate) fn moved_rows(
+    core: &Core,
+    published: &Committed,
+    entry: &Entry,
+    block: u32,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(i64, Reads), StoreError> {
+    let prefixes = match entry {
+        Entry::Main(key) => [Vec::from(key.bytes())],
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => [Vec::new()],
+    };
+    let [prefix] = &prefixes;
+    let frame = Frame {
+        provenance: Provenance::Applied,
+        published,
+        branch: published.branch_at(block),
+        entry,
+        block,
+        prefixes: &prefixes,
+        from: Bound::Included(prefix),
+        to: Bound::Unbounded,
+        longest: prefix,
+        boundary: published.published.view.applied,
+        core,
+        continue_at: None,
+    };
+    let mut workspace = admit.split(0);
+    let reserve = &mut |bytes| workspace.grow(bytes).map_err(StoreError::from);
+    let (mut inputs, mut lent) = (Vec::new(), Lent::default());
+    open_held(&frame, &mut inputs, None, reserve)?;
+    open_indexed(&frame, &mut inputs, reserve)?;
+    for input in &mut inputs {
+        input.advance::<file::Row, _>(&frame, &mut lent, reserve)?;
+    }
+    let admit = admit.split(0);
+    let mut moved =
+        handout::Moved { tables: published, entry, admit, live: 0, last: Vec::new(), capacity: 0 };
+    let limit = Limit { rows: usize::MAX, bytes: usize::MAX };
+    let mut handed = 0;
+    let mut admission = handout::Admission::new(reserve, &mut handed);
+    drain::<file::Row, _, _>(&frame, &mut inputs, limit, &mut lent, &mut admission, &mut moved)?;
+    let mut reads = Reads::new();
+    measured(&mut inputs, &mut reads);
+    Ok((moved.live, reads))
 }
 
 #[cfg(test)]
@@ -4798,6 +4847,10 @@ pub(crate) mod tests {
                     (&main_entry, prefix.as_slice(), &main_keys, expected_main),
                     (&child_entry, [].as_slice(), &child_keys, expected_child),
                 ] {
+                    let (live, _) = view.live_rows(&head, entry, block, &mut admit).unwrap();
+                    let counted = u64::try_from(model.len()).unwrap();
+                    assert!(live.is_none_or(|live| live == counted), "{entry:?} at {block}");
+                    assert!(live.is_some() || block < head.header().number, "{entry:?} at head");
                     for provenance in [Provenance::Applied, Provenance::Reported] {
                         let expected_live: Vec<(Vec<u8>, Vec<u8>)> = model
                             .iter()
