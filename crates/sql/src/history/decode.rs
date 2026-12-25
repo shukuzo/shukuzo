@@ -10,7 +10,7 @@ use datafusion::common::{DataFusionError, Result};
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::walk::Stored;
-use shukuzo_core::decode::program::{Decoder, Program, bytes};
+use shukuzo_core::decode::program::{Program, bytes};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -546,14 +546,13 @@ impl DeclaredStorage {
         point_block: Option<u32>,
         client: &Client,
     ) -> Result<RecordBatch> {
-        let mut value = self.value.as_ref().map(|program| program.decoder(slice.len()));
-        let mut blocks = Vec::with_capacity(slice.len());
-        for row in slice {
-            Self::decode_row(row, &mut value, errors.as_deref_mut(), point_block)?;
-            blocks.push(row.block);
-        }
-        let decoded_value =
-            value.map(Decoder::finish).transpose().map_err(error::external("history"))?;
+        let decoded_value = match &self.value {
+            Some(program) => {
+                Some(Self::decode_values(program, slice, errors.as_deref_mut(), point_block)?)
+            }
+            None => None,
+        };
+        let blocks: Vec<_> = slice.iter().map(|row| row.block).collect();
         let keys = if self.key_mask.contains(&true) {
             let suffixes = slice.iter().map(|row| row.key.strip_prefix(prefix));
             let suffixes: Option<Vec<_>> = suffixes.collect();
@@ -572,27 +571,39 @@ impl DeclaredStorage {
         )?)
     }
 
-    fn decode_row<'input>(
-        row: &Version<'input>,
-        value: &mut Option<Decoder<'_, 'input>>,
-        errors: Option<&mut crate::errors::Errors>,
+    /// The values of `rows`, those of a run decoded together: a run holds a value in every row or
+    /// in none, and resolves its errors at one block.
+    fn decode_values(
+        program: &Program,
+        rows: &[Version<'_>],
+        mut errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
-    ) -> Result<()> {
-        let Some(mut decoder) = value.take() else { return Ok(()) };
-        let Some(StorageBytes { hashed: _, bytes }) = row.value else {
-            decoder.append_null();
-            *value = Some(decoder);
-            return Ok(());
-        };
-        let error_block = point_block.unwrap_or(row.block);
-        let resolver = errors.map(|errors| (error_block, errors.as_resolver()));
-        let (next, rest) =
-            decoder.append_with(bytes, resolver).map_err(error::external("history"))?;
-        if !rest.is_empty() {
-            return Err(error::external("history")(StoreError::UnexpectedBytes));
+    ) -> Result<ArrayRef> {
+        let mut decoder = program.decoder(rows.len());
+        let whole = point_block.is_some() || !program.uses_errors();
+        let runs = rows.chunk_by(|row, next| {
+            row.value.is_some() == next.value.is_some() && (whole || row.block == next.block)
+        });
+        let mut inputs = Vec::with_capacity(rows.len());
+        for run in runs {
+            inputs.clear();
+            inputs.extend(run.iter().filter_map(|row| row.value).map(|value| value.bytes));
+            let [first, ..] = run else { unreachable!("a run holds a row") };
+            if first.value.is_none() {
+                for _ in run {
+                    decoder.append_null();
+                }
+                continue;
+            }
+            let block = point_block.unwrap_or(first.block);
+            let resolver = errors.as_deref_mut().map(|errors| (block, errors.as_resolver()));
+            decoder =
+                decoder.extend_with(&mut inputs, resolver).map_err(error::external("history"))?;
+            if inputs.iter().any(|rest| !rest.is_empty()) {
+                return Err(error::external("history")(StoreError::UnexpectedBytes));
+            }
         }
-        *value = Some(next);
-        Ok(())
+        decoder.finish().map_err(error::external("history"))
     }
 
     fn decode_keys(
