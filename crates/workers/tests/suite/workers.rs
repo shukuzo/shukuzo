@@ -448,23 +448,31 @@ fn assert_single_threads(workers: &[Pid]) {
 }
 
 pub(crate) fn node_death() {
+    kill_node("node", |parent| {
+        let workers = testing::children(parent);
+        assert_ne!(workers.len(), 0);
+        assert!(workers.len() <= pool::PER_CORE);
+        assert_single_threads(&workers);
+        [&[parent][..], &workers].concat()
+    });
+}
+
+/// Starts this binary as a node, which reports one child. That one and all that `followers` finds
+/// from it must end with the node.
+pub(crate) fn kill_node<F: FnOnce(Pid) -> Vec<Pid>>(mode: &str, followers: F) {
     #[expect(
         clippy::disallowed_methods,
         reason = "the test launches itself to observe loss of the node"
     )]
     let binary = std::env::current_exe().unwrap();
-    let mut node = Command::new(binary).arg("node").stdout(Stdio::piped()).spawn().unwrap();
+    let mut node = Command::new(binary).arg(mode).stdout(Stdio::piped()).spawn().unwrap();
     let mut bytes = [0; 4];
     node.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
-    let parent = Pid::from_raw(i32::from_le_bytes(bytes)).unwrap();
-    let workers = testing::children(parent);
-    assert_ne!(workers.len(), 0);
-    assert!(workers.len() <= pool::PER_CORE);
-    assert_single_threads(&workers);
+    let followers = followers(Pid::from_raw(i32::from_le_bytes(bytes)).unwrap());
     node.kill().unwrap();
     assert_eq!(node.wait().unwrap().signal(), Some(libc::SIGKILL));
     let runtime = Builder::new_current_thread().enable_time().build().unwrap();
-    runtime.block_on(wait_orphans(&[&[parent][..], &workers].concat()));
+    runtime.block_on(wait_orphans(&followers));
 }
 
 /// Waits until the zygote has forked its full idle burst.

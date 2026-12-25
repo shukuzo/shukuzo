@@ -132,17 +132,13 @@ impl PeerWeight {
     /// The weight below the calling thread's.
     pub fn below_caller() -> Self {
         // reason: a thread can always read its own priority.
-        let caller = rustix::process::getpriority_process(None).expect("a thread has a priority");
+        let caller = shukuzo_platform::process::thread_nice().expect("a thread has a priority");
         Self(caller + PEER_STEPS)
     }
 
-    /// Lowers the calling thread, at most to the lowest priority. Elsewhere than on Linux, where a
-    /// node runs, a priority belongs to the whole process and stays.
+    /// Lowers the calling thread, at most to the lowest priority.
     pub fn take(self) -> io::Result<()> {
-        if cfg!(target_os = "linux") {
-            rustix::process::setpriority_process(None, self.0)?;
-        }
-        Ok(())
+        shukuzo_platform::process::renice_thread(self.0)
     }
 }
 
@@ -162,10 +158,9 @@ mod tests {
         assert_eq!(module.exports().count(), 0);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_thread_takes_the_weight_below_its_caller() {
-        let nice = || rustix::process::getpriority_process(None).unwrap();
+        let nice = || shukuzo_platform::process::thread_nice().unwrap();
         let caller = nice();
         let weight = crate::PeerWeight::below_caller();
         #[expect(
@@ -175,12 +170,12 @@ mod tests {
         std::thread::spawn(move || {
             for _ in 0..2 {
                 weight.take().unwrap();
-                assert_eq!(nice(), (caller + 10).min(19));
+                assert_eq!(nice(), (caller + 10).min(shukuzo_platform::process::MAX_NICE));
             }
             for _ in 0..4 {
                 crate::PeerWeight::below_caller().take().unwrap();
             }
-            assert_eq!(nice(), 19);
+            assert_eq!(nice(), shukuzo_platform::process::MAX_NICE);
         })
         .join()
         .unwrap();

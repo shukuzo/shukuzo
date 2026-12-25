@@ -583,7 +583,7 @@ impl PreparedServing {
             .lanes
             .control
             .get()
-            .checked_mul(shukuzo_workers::budget::THREAD_STACK_BYTES)
+            .checked_mul(shukuzo_workers::budget::THREAD_BYTES)
             .ok_or(ServingError::Allocation)?;
         let methods = leak_service_methods(core::mem::take(&mut config.service_methods));
         let endpoint = serving::Endpoint {
@@ -737,7 +737,7 @@ fn spawn_wakeup_guard(
     services: &serving::Services,
     on_fatal: shukuzo_node::boundary::OnFatal,
 ) -> Result<shukuzo_node::rpc::remote::client::WakeupThread, ServingError> {
-    let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_STACK_BYTES);
+    let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_BYTES);
     shukuzo_allocator::try_granted(&stack, || services.wakeup(on_fatal))
         .ok_or(ServingError::Allocation)?
         .map_err(ServingError::from)
@@ -816,7 +816,7 @@ fn serving_root_budget(limit: usize) -> Result<Arc<shukuzo_core::memory::Budget>
 #[cfg(target_os = "linux")]
 fn spawn_grant_thread(budget: &Arc<shukuzo_core::memory::Budget>) -> Result<(), ServingError> {
     let worker_budget = Arc::clone(budget);
-    let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_STACK_BYTES);
+    let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_BYTES);
     let _ = shukuzo_allocator::try_granted(&stack, || {
         #[expect(
             clippy::disallowed_methods,

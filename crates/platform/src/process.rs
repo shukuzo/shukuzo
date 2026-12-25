@@ -14,6 +14,9 @@ use rustix::process::{DumpableBehavior, Signal};
 #[cfg(target_os = "macos")]
 use rustix::process::{Resource, Rlimit};
 
+/// The nice value of a thread that yields to all others.
+pub const MAX_NICE: i32 = 19;
+
 /// The weakest nice value, one past what Linux takes.
 #[cfg(target_os = "macos")]
 pub(crate) const IDLE_NICE: i32 = 20;
@@ -87,6 +90,37 @@ extern "C" fn observe<B: Begin>(
 ) {
     if event == libc::PTHREAD_INTROSPECTION_THREAD_START {
         B::begin();
+    }
+}
+
+/// What a thread with a stack of `stack` bytes maps. macOS counts its guard pages, the stack for
+/// its signals and the allocator's state of it, about 244 KiB together.
+#[must_use]
+pub const fn thread_bytes(stack: usize) -> usize {
+    if cfg!(target_os = "macos") { stack + (256 << 10) } else { stack }
+}
+
+/// The nice value of the calling thread. On macOS that is its process's own, and what the thread is
+/// lowered by.
+pub fn thread_nice() -> io::Result<i32> {
+    cfg_select! {
+        target_os = "linux" => Ok(process::getpriority_process(None)?),
+        target_os = "macos" => {
+            let (_, thread) = schedule()?;
+            Ok(process::getpriority_process(None)? + DEFAULT_PRIORITY - thread.sched_priority)
+        }
+    }
+}
+
+/// Sets the nice value of the calling thread. The threads it starts later take it over on Linux,
+/// and have their process's own on macOS.
+pub fn renice_thread(nice: i32) -> io::Result<()> {
+    cfg_select! {
+        target_os = "linux" => Ok(process::setpriority_process(None, nice)?),
+        target_os = "macos" => {
+            let lowered = nice.min(MAX_NICE) - process::getpriority_process(None)?;
+            prioritize_thread(DEFAULT_PRIORITY - lowered.clamp(0, DEFAULT_PRIORITY))
+        }
     }
 }
 

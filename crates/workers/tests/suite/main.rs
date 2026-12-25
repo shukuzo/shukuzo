@@ -21,7 +21,6 @@ use shukuzo_workers::zygote;
 use tokio::runtime::Builder;
 use tokio::sync::oneshot::error::TryRecvError;
 
-#[cfg(target_os = "linux")]
 mod serve;
 mod shared_page;
 mod workers;
@@ -488,7 +487,6 @@ fn check_workers_dead_at_start() {
 }
 
 fn main() {
-    #[cfg(target_os = "linux")]
     #[expect(
         clippy::disallowed_methods,
         reason = "the test binary reads its inherited role before starting threads"
@@ -520,9 +518,12 @@ fn main() {
     let inherited = std::fs::File::open(LEFT_OPEN).unwrap();
     rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty()).unwrap();
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "serving-node" {
+        serve::node();
+        return;
+    }
     if mode != "node" {
         shared_page::run();
-        #[cfg(target_os = "linux")]
         serve::run();
         check_minimum_budget();
         check_supervisor_stop_signal();

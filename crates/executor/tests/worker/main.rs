@@ -55,10 +55,8 @@ impl Layer<Registry> for Events {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, Registry>) {
         let name = event.metadata().name();
         if matches!(name, "compile_worker_form" | "refuse_worker_form") {
-            if cfg!(target_os = "linux") {
-                assert!(!testing::is_idle_class());
-                assert_eq!(rustix::process::getpriority_process(None).unwrap(), 10);
-            }
+            assert!(!testing::is_idle_class());
+            assert_eq!(shukuzo_platform::process::thread_nice().unwrap(), 10);
             self.0.lock().push((std::thread::current().id(), name));
         }
     }

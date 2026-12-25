@@ -6,8 +6,6 @@ use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
-use rustix::process::{self, Resource};
-
 use crate::pool;
 
 /// Further runtimes an archive's calls can make the node keep beside the head's own.
@@ -22,6 +20,9 @@ pub const MOST_CONNECTIONS: u32 = 10_000;
 
 /// Stack of each thread in the serving process.
 pub const THREAD_STACK_BYTES: usize = 2 << 20;
+
+/// What each of these threads maps.
+pub const THREAD_BYTES: usize = shukuzo_platform::process::thread_bytes(THREAD_STACK_BYTES);
 
 /// Request memory only small requests may take, so slow readers of large answers cannot make a
 /// health check wait.
@@ -92,7 +93,7 @@ const CALL_MEMO_BYTES: usize = 2 << 30;
 /// The most memory kept store reads take from a large pool.
 const READ_CACHE_BYTES: usize = 512 << 20;
 
-/// Maximum bytes read from small procfs and cgroup control files.
+/// Maximum bytes read from small cgroup control files.
 const CONTROL_READ_BYTES: u64 = 16 << 10;
 
 /// Failure to plan the node's memory from host limits and the operator's options.
@@ -112,10 +113,8 @@ pub enum BudgetError {
         /// Connections asked for, or one where none was.
         connections: u32,
     },
-    /// Reading a procfs or cgroup control file failed.
+    /// Reading the machine's memory, its open-file limit or a cgroup control file failed.
     Io(io::Error),
-    /// `/proc/meminfo` was missing `MemTotal:` or contained an unparseable or overflowing value.
-    MemTotalInvalid,
     /// The plan needs more memory than there is, or gives serving less than it needs.
     MemoryExceeded(Box<MemoryPlan>),
 }
@@ -124,7 +123,6 @@ impl fmt::Display for BudgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(f),
-            Self::MemTotalInvalid => f.write_str("missing or invalid MemTotal in /proc/meminfo"),
             Self::CgroupLimitInvalid { path } => {
                 write!(f, "invalid cgroup memory limit in {}", path.display())
             }
@@ -148,8 +146,7 @@ impl core::error::Error for BudgetError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::MemTotalInvalid
-            | Self::CgroupLimitInvalid { path: _ }
+            Self::CgroupLimitInvalid { path: _ }
             | Self::DescriptorsExceeded { limit: _, reserved: _, connections: _ }
             | Self::MemoryExceeded(_) => None,
         }
@@ -167,7 +164,7 @@ impl From<io::Error> for BudgetError {
 pub enum Source {
     /// Explicitly supplied via `--query-memory`.
     Option,
-    /// Machine memory (`/proc/meminfo`).
+    /// Machine memory.
     Machine {
         /// Total machine memory in bytes.
         total: usize,
@@ -273,15 +270,11 @@ impl MemoryPlan {
     /// Plans the memory of this host or cgroup for `needs`.
     pub fn resolve(needs: &Needs) -> Result<Self, BudgetError> {
         let (available, source) = available_memory(
-            Path::new("/proc/meminfo"),
+            shukuzo_platform::limits::machine_bytes()?,
             Path::new("/proc/self/cgroup"),
             Path::new("/sys/fs/cgroup"),
         )?;
-        let descriptors = process::getrlimit(Resource::Nofile)
-            .maximum
-            .and_then(|limit| usize::try_from(limit).ok())
-            .unwrap_or(usize::MAX);
-        Self::of(needs, available, &source, descriptors)
+        Self::of(needs, available, &source, shukuzo_platform::limits::most_descriptors()?)
     }
 
     /// Kernel memory the connections can hold.
@@ -400,12 +393,12 @@ impl Serving {
         // auxiliary threads beside them wake remote calls and request memory grants asynchronously.
         let services = statements(cpus, query_memory) + METRICS_THREADS + 2;
         let stacks = query_memory.saturating_sub(total(&others)).min(query_memory / 4);
-        let most = NonZero::new((stacks / THREAD_STACK_BYTES).saturating_sub(services) / 4)
+        let most = NonZero::new((stacks / THREAD_BYTES).saturating_sub(services) / 4)
             .unwrap_or(NonZero::<usize>::MIN);
         let width = cpus.min(most);
         let threads = width.get() + 3 * width.get().max(2) + services;
         let [images, tables, free, heap, caches, requests] = others;
-        let threaded = Term { name: "thread stacks", bytes: threads * THREAD_STACK_BYTES };
+        let threaded = Term { name: "thread stacks", bytes: threads * THREAD_BYTES };
         let least = [images, tables, free, heap, threaded, caches, requests];
         // Statements keep half of a pool that holds more than the least.
         let spare = query_memory.saturating_sub(total(&least)) / 5 * 4;
@@ -423,7 +416,7 @@ impl Serving {
     /// Bytes reserved for all serving process thread stacks.
     #[must_use]
     pub const fn stack_bytes(&self) -> usize {
-        self.threads * THREAD_STACK_BYTES
+        self.threads * THREAD_BYTES
     }
 
     /// Bytes the process maps whatever it serves.
@@ -464,14 +457,6 @@ fn read_bounded(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     let _ = file.take(CONTROL_READ_BYTES).read_to_string(&mut text)?;
     Ok(text)
-}
-
-fn parse_meminfo(text: &str) -> Result<usize, BudgetError> {
-    let rest = text.lines().filter_map(|line| line.strip_prefix("MemTotal:")).next();
-    let token = rest.and_then(|value| value.split_ascii_whitespace().next());
-    let bytes =
-        token.and_then(|value| value.parse::<u64>().ok()).and_then(|kib| kib.checked_mul(1024));
-    bytes.and_then(|value| usize::try_from(value).ok()).ok_or(BudgetError::MemTotalInvalid)
 }
 
 fn parse_cgroup_v2_path(text: &str) -> Option<&str> {
@@ -536,11 +521,10 @@ fn apply_cgroup_limits(
 
 /// The least of machine memory and the cgroup limits.
 fn available_memory(
-    meminfo: &Path,
+    machine: usize,
     cgroup_file: &Path,
     cgroup_root: &Path,
 ) -> Result<(usize, Source), BudgetError> {
-    let machine = parse_meminfo(&read_bounded(meminfo)?)?;
     let mut best = machine;
     let mut source = Source::Machine { total: machine };
     apply_cgroup_limits(cgroup_file, cgroup_root, &mut best, &mut source)?;
@@ -557,45 +541,40 @@ mod tests {
     #[test]
     fn picks_smallest_of_machine_and_cgroup_v2_ancestors() {
         let dir = tempfile::tempdir().unwrap();
-        let meminfo = dir.path().join("meminfo");
         let cgroup_file = dir.path().join("cgroup");
         let root = dir.path().join("sys_cgroup");
         let parent = root.join("user.slice");
         let leaf = parent.join("shukuzo.service");
         fs::create_dir_all(&leaf).unwrap();
         fs::write(root.join("cgroup.controllers"), "cpu memory\n").unwrap();
-        // 32 GiB machine memory.
-        fs::write(&meminfo, "MemTotal:       33554432 kB\nMemFree:        1000 kB\n").unwrap();
         fs::write(&cgroup_file, "0::/user.slice/shukuzo.service\n").unwrap();
 
         // No cgroup limits -> machine memory.
-        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        let (limit, source) = budget::available_memory(32 << 30, &cgroup_file, &root).unwrap();
         assert_eq!(limit, 32 << 30);
         assert_eq!(source, Source::Machine { total: 32 << 30 });
 
         // Parent memory.max = 16 GiB, leaf memory.max = max -> picks parent 16 GiB.
         fs::write(parent.join("memory.max"), format!("{}\n", 16_u64 << 30)).unwrap();
         fs::write(leaf.join("memory.max"), "max\n").unwrap();
-        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        let (limit, source) = budget::available_memory(32 << 30, &cgroup_file, &root).unwrap();
         assert_eq!(limit, 16 << 30);
         assert_eq!(source, Source::Cgroup { file: "memory.max", limit: 16 << 30 });
 
         // Leaf memory.high = 10 GiB -> picks leaf memory.high.
         fs::write(leaf.join("memory.high"), format!("{}\n", 10_u64 << 30)).unwrap();
-        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        let (limit, source) = budget::available_memory(32 << 30, &cgroup_file, &root).unwrap();
         assert_eq!(limit, 10 << 30);
         assert_eq!(source, Source::Cgroup { file: "memory.high", limit: 10 << 30 });
 
         // Machine smaller than cgroup -> picks machine.
-        fs::write(&meminfo, "MemTotal:        8388608 kB\n").unwrap();
-        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        let (limit, source) = budget::available_memory(8 << 30, &cgroup_file, &root).unwrap();
         assert_eq!(limit, 8 << 30);
         assert_eq!(source, Source::Machine { total: 8 << 30 });
 
         // cgroup v1 line only -> ignores cgroup, uses machine.
         fs::write(&cgroup_file, "1:memory:/docker/abc\n").unwrap();
-        fs::write(&meminfo, "MemTotal:       33554432 kB\n").unwrap();
-        let (limit, source) = budget::available_memory(&meminfo, &cgroup_file, &root).unwrap();
+        let (limit, source) = budget::available_memory(32 << 30, &cgroup_file, &root).unwrap();
         assert_eq!(limit, 32 << 30);
         assert_eq!(source, Source::Machine { total: 32 << 30 });
     }
