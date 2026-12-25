@@ -1,9 +1,10 @@
 //! The filters of a scan's parents, which let the scan leave out what they reject.
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
+use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, Literal,
@@ -86,6 +87,29 @@ impl Pruning {
             filters.push(simplifier.simplify(computed.data)?);
         }
         Ok(filters)
+    }
+
+    /// The filters computed during execution that read `column` of `schema`, as they stand whenever
+    /// they are evaluated, over the columns they read; none when none reads it.
+    pub(crate) fn reading(
+        &self,
+        column: &str,
+        schema: &Schema,
+    ) -> Result<Option<(SchemaRef, Arc<dyn PhysicalExpr>)>> {
+        // reason: the scan evaluates them on rows that another filter may reject, so they must fail
+        // on none; a comparison of a column or a field never does.
+        let filters = self.0.iter().filter(|filter| {
+            filter.is::<DynamicFilterPhysicalExpr>()
+                && filter.children().into_iter().all(is_field)
+                && utils::collect_columns(filter).iter().any(|read| read.name() == column)
+        });
+        let Some(filter) = utils::conjunction_opt(filters.cloned()) else { return Ok(None) };
+        let mut columns: Vec<_> =
+            utils::collect_columns(&filter).iter().map(Column::index).collect();
+        columns.sort_unstable();
+        let fields = Arc::new(schema.project(&columns)?);
+        let filter = utils::reassign_expr_columns(filter, &fields)?;
+        Ok(Some((fields, filter)))
     }
 
     /// The blocks of `wanted` that the filters over `schema` admit, as far as they are computed.
@@ -275,6 +299,20 @@ fn listed(list: &InListExpr) -> Result<Option<BlockSet>> {
 
 fn literal(expr: &Arc<dyn PhysicalExpr>) -> Option<&ScalarValue> {
     expr.downcast_ref().map(Literal::value)
+}
+
+/// Whether `expr` is a column or a field of one.
+fn is_field(mut expr: &Arc<dyn PhysicalExpr>) -> bool {
+    // Bound: each pass unwraps one call.
+    while let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        let (true, Some(source)) =
+            (function.fun().inner().is::<GetFieldFunc>(), function.args().first())
+        else {
+            return false;
+        };
+        expr = source;
+    }
+    expr.is::<Column>()
 }
 
 /// Whether `expr` is the block column or a cast of it that keeps every number.

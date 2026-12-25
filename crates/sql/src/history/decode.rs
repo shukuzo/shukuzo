@@ -1,4 +1,5 @@
 use core::num::NonZeroUsize;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -7,6 +8,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datafusion::common::{DataFusionError, Result};
+use datafusion::physical_expr::PhysicalExpr;
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::walk::Stored;
@@ -22,9 +24,15 @@ use shukuzo_store::{StoreError, code, schema};
 
 use crate::boundary::Client;
 use crate::history::{Declared, Typed};
-use crate::{calls, error, table};
+use crate::{calls, error, predicate, table};
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
+
+/// A filter, and the columns it reads, decoded before the rest of a row.
+pub(crate) struct Condition {
+    expression: Arc<dyn PhysicalExpr>,
+    columns: DeclaredStorage,
+}
 
 /// What the decoders of one input's rows share.
 pub(crate) struct Decoding<'shape> {
@@ -45,7 +53,7 @@ pub(crate) enum Recipe {
         declaration: Arc<crate::storage::Declaration>,
         removed: bool,
         projection: DeclaredStorage,
-        condition: Option<Box<DeclaredStorage>>,
+        conditions: Vec<Condition>,
     },
     Body {
         blocks: core::ops::RangeInclusive<u32>,
@@ -57,7 +65,7 @@ impl Recipe {
     fn covers(&self, typed: &Typed, block: u32) -> bool {
         match (self, &typed.declared) {
             (
-                Self::Storage { blocks, declaration, removed, projection: _, condition: _ },
+                Self::Storage { blocks, declaration, removed, projection: _, conditions: _ },
                 Declared::Storage(source),
             ) => {
                 blocks.contains(&block)
@@ -73,7 +81,7 @@ impl Recipe {
                     declaration: _,
                     removed: _,
                     projection: _,
-                    condition: _,
+                    conditions: _,
                 },
                 Declared::Bodies { source: _, calls: _ },
             )
@@ -119,7 +127,8 @@ impl Recipe {
                     ss58: decoding.scan.source.ss58,
                     value_literal: decoding.scan.value_literal.as_deref(),
                 };
-                let condition = if let Some(predicate) = predicate {
+                let mut conditions = Vec::new();
+                if let Some(predicate) = predicate {
                     let filter = StorageOptions {
                         aligned: typed.aligned.as_deref(),
                         value_paths: predicate.paths.as_deref(),
@@ -127,14 +136,21 @@ impl Recipe {
                         ss58: decoding.scan.source.ss58,
                         value_literal: None,
                     };
-                    Some(Box::new(compile_storage(entry, outer, &predicate.schema, &filter)?))
-                } else {
-                    None
-                };
+                    conditions.push(Condition {
+                        expression: Arc::clone(&predicate.expression),
+                        columns: compile_storage(entry, outer, &predicate.schema, &filter)?,
+                    });
+                }
                 let target = &decoding.scan.source.schema;
+                if let Some((fields, expression)) =
+                    decoding.scan.pruning.reading("value", target)?
+                {
+                    let columns = compile_storage(entry, outer, &fields, &options)?;
+                    conditions.push(Condition { expression, columns });
+                }
                 let projection = compile_storage(entry, outer, target, &options)?;
                 let declaration = Arc::clone(storage);
-                Ok(Self::Storage { blocks, declaration, removed, projection, condition })
+                Ok(Self::Storage { blocks, declaration, removed, projection, conditions })
             }
             Declared::Bodies { source, calls } => {
                 let body = source.open(block)?;
@@ -472,15 +488,13 @@ impl DeclaredStorage {
         &self,
         rows: &[Version<'_>],
         entry: &Entry,
-        condition: Option<&Self>,
+        conditions: &[Condition],
         decoding: &mut Decoding<'_>,
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let prefix = crate::history::entry_prefix(entry);
-        let step = self
-            .limit
-            .min(decoding.batch_size.get())
-            .min(condition.map(|filter| filter.limit).unwrap_or(usize::MAX));
+        let limits = conditions.iter().map(|condition| condition.columns.limit);
+        let step = limits.fold(self.limit.min(decoding.batch_size.get()), usize::min);
         // The runtime's encoder is the only writer and gives one encoding per value of a type;
         // `value_equals` is built under the declared type the rows decode with, or absent.
         let matched: Vec<_>;
@@ -506,27 +520,21 @@ impl DeclaredStorage {
                 })
             });
             let slice = rows.get(at..end).expect("chunk bounds lie within storage versions");
-            let mut filtered;
-            let slice = if let Some(condition) = condition {
-                let predicate =
-                    decoding.scan.predicate.as_ref().expect("a condition has a predicate");
-                let batch = condition.decode_chunk(
-                    slice,
+            let mut kept = Cow::Borrowed(slice);
+            for Condition { expression, columns } in conditions {
+                let batch = columns.decode_chunk(
+                    &kept,
                     prefix,
                     decoding.errors.as_deref_mut(),
                     decoding.point_block,
                     client,
                 )?;
-                filtered = Vec::from(slice);
-                predicate.retain(&batch, &mut filtered)?;
-                filtered.as_slice()
-            } else {
-                slice
-            };
+                predicate::retain(expression, &batch, kept.to_mut())?;
+            }
             at = end;
-            if !slice.is_empty() {
+            if !kept.is_empty() {
                 let batch = self.decode_chunk(
-                    slice,
+                    &kept,
                     prefix,
                     decoding.errors.as_deref_mut(),
                     decoding.point_block,
@@ -796,7 +804,7 @@ impl DeclaredBodyProjection {
                     *remaining,
                 )?;
                 selected = Vec::from(slice);
-                predicate.retain(&batch, &mut selected)?;
+                predicate::retain(&predicate.expression, &batch, &mut selected)?;
                 selected.as_slice()
             } else {
                 slice
@@ -1041,17 +1049,22 @@ fn decode(
         let mut recipe = decoding.recipe(typed, first.block)?;
         let count = match recipe.as_ref() {
             Recipe::Body { blocks, projection: _ }
-            | Recipe::Storage { blocks, declaration: _, removed: _, projection: _, condition: _ } => {
-                rest.iter()
-                    .take_while(|row| blocks.contains(&decoding.point_block.unwrap_or(row.block)))
-                    .count()
-            }
+            | Recipe::Storage {
+                blocks,
+                declaration: _,
+                removed: _,
+                projection: _,
+                conditions: _,
+            } => rest
+                .iter()
+                .take_while(|row| blocks.contains(&decoding.point_block.unwrap_or(row.block)))
+                .count(),
         };
         let (group, after) =
             rest.split_at_checked(count).expect("the run lies within the versions");
         match recipe.as_mut() {
-            Recipe::Storage { blocks: _, declaration: _, removed: _, projection, condition } => {
-                projection.decode_versions(group, entry, condition.as_deref(), decoding, output)?
+            Recipe::Storage { blocks: _, declaration: _, removed: _, projection, conditions } => {
+                projection.decode_versions(group, entry, conditions, decoding, output)?
             }
             Recipe::Body { blocks: _, projection } => {
                 projection.decode_versions(group, decoding, &mut remaining, output)?
@@ -1145,7 +1158,7 @@ fn imported(
     let rows = if let Some(predicate) = predicate {
         let batch = raw_batch(rows, prefix, &predicate.schema, client)?;
         selected = Vec::from(rows);
-        predicate.retain(&batch, &mut selected)?;
+        predicate::retain(&predicate.expression, &batch, &mut selected)?;
         selected.as_slice()
     } else {
         rows

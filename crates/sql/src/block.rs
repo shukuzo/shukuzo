@@ -550,7 +550,7 @@ impl BlocksTable {
         let selected = if let Some(predicate) = condition {
             rows = blocks.numbers(self.direction()).collect();
             let batch = self.batch(blocks, columns, &predicate.schema, None, input)?;
-            predicate.retain(&batch, &mut rows)?;
+            predicate::retain(&predicate.expression, &batch, &mut rows)?;
             Some(rows.as_slice())
         } else {
             None

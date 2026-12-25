@@ -1638,7 +1638,7 @@ impl Decoding {
                 &candidates.rows,
                 &mut self.errors,
             )?;
-            predicate.retain(&batch, &mut candidates.rows)?;
+            predicate::retain(&predicate.expression, &batch, &mut candidates.rows)?;
             if candidates.rows.is_empty() {
                 return Ok(None);
             }

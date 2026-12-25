@@ -20,7 +20,7 @@ use shukuzo_store::import::Direction;
 
 use crate::boundary::Client;
 use crate::errors::{Errors, ResolutionPoint};
-use crate::predicate::Predicate;
+use crate::predicate::{self, Predicate};
 use crate::{error, storage};
 
 /// One run of an arm. Its indices can change at the next declaration of the same name.
@@ -679,7 +679,7 @@ impl Programs {
                 );
             }
             let batch = columns(predicate, projected)?;
-            predicate.retain(&batch, &mut positions)?;
+            predicate::retain(&predicate.expression, &batch, &mut positions)?;
             Either::Left(positions.into_iter())
         } else {
             Either::Right(matching)

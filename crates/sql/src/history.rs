@@ -960,7 +960,7 @@ impl ExecutionPlan for Scan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block" || (point && name.starts_with("key_")),
+            |name| name == "block" || (point && (name == "value" || name.starts_with("key_"))),
             |scan| &mut scan.pruning,
         ))
     }

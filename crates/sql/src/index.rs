@@ -20,7 +20,7 @@ use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::block::set::BlockSet;
 use crate::lookup::{self, Request};
-use crate::predicate::Predicate;
+use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::session::execution::reader::Reader;
@@ -96,7 +96,7 @@ impl Relation {
         let predicate = Predicate::compile(
             state,
             &self.schema,
-            filters.iter().filter(|filter| !crate::predicate::ranged(filter)),
+            filters.iter().filter(|filter| !predicate::ranged(filter)),
         )?;
         Ok(Self { schema, request: Arc::clone(&self.request), predicate })
     }
@@ -156,7 +156,7 @@ impl KeyBatches {
             }
             if let Some(predicate) = &self.predicate {
                 let batch = batch(cursor, &rows, &predicate.schema)?;
-                predicate.retain(&batch, &mut rows)?;
+                predicate::retain(&predicate.expression, &batch, &mut rows)?;
             }
             self.remaining -= rows.len();
             return batch(cursor, &rows, &self.schema).map(Some);

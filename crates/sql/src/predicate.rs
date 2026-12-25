@@ -58,13 +58,18 @@ impl Predicate {
             .create_physical_expr(written.clone(), &DFSchema::try_from(Arc::clone(&schema))?)?;
         Ok(Some(Arc::new(Self { schema, paths, expression, written })))
     }
+}
 
-    pub(crate) fn retain<T>(&self, batch: &RecordBatch, rows: &mut Vec<T>) -> Result<()> {
-        let mask = self.expression.evaluate(batch)?.into_array(batch.num_rows())?;
-        let mut keep = mask.as_boolean().iter();
-        rows.retain(|_| keep.next() == Some(Some(true)));
-        Ok(())
-    }
+/// Keeps the rows of `rows` whose columns, in `batch`, `filter` holds on.
+pub(crate) fn retain<T>(
+    filter: &Arc<dyn PhysicalExpr>,
+    batch: &RecordBatch,
+    rows: &mut Vec<T>,
+) -> Result<()> {
+    let mask = filter.evaluate(batch)?.into_array(batch.num_rows())?;
+    let mut keep = mask.as_boolean().iter();
+    rows.retain(|_| keep.next() == Some(Some(true)));
+    Ok(())
 }
 
 pub(crate) fn describe(
