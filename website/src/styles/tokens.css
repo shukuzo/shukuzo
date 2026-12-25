@@ -36,7 +36,7 @@
   --mono: 'Yuma Mono';
 
   /* The type scale: every size of text set in HTML is one of these. */
-  --size-hero: clamp(2.25rem, 4.6vw, 4rem);
+  --size-hero: clamp(min(10.2vw, 2.5rem), 4.6vw, 4rem);
   --size-heading: clamp(1.75rem, 2.6vw, 2.5rem);
   --size-subheading: 1.5rem;
   --size-lede: 1.125rem;
