@@ -797,6 +797,8 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
     }
     let Ok(mut stream) = tokio::net::UnixStream::from_std(socket) else { return };
     let mut reader = FlightReader::EMPTY;
+    // The last statement's socket, which the peer has received once it asks for the next.
+    let mut passed = None;
 
     // Bound: processes one FlightExec lease cycle per iteration until peer EOF or wire failure.
     loop {
@@ -812,6 +814,7 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
                 return;
             }
         };
+        drop(passed.take());
         let Request::FlightExec(op) = request else {
             let error =
                 WireError::InvalidRequest(String::from("Flight lane serves FlightExec only"));
@@ -823,7 +826,7 @@ async fn serve_flight_connection(socket: UnixStream, flight: Option<&FlightAdmit
             }
             continue;
         };
-        if run_flight_lease(&op, &mut reader, &mut stream, flight).await.is_err() {
+        if run_flight_lease(&op, &mut reader, &mut stream, flight, &mut passed).await.is_err() {
             return;
         }
     }
@@ -834,6 +837,7 @@ async fn run_flight_lease(
     reader: &mut FlightReader,
     stream: &mut tokio::net::UnixStream,
     flight: Option<&FlightAdmitter>,
+    passed: &mut Option<OwnedFd>,
 ) -> Result<(), FrameError> {
     let Some(admitter) = flight else {
         let error = WireError::EmptyPublication;
@@ -872,15 +876,14 @@ async fn run_flight_lease(
         }
         return Err(error);
     }
-    if let Err(error) = frame::send_descriptor_async(stream, admitted.worker.as_fd()).await {
-        drop(admitted.worker);
+    let worker = passed.insert(admitted.worker);
+    if let Err(error) = frame::send_descriptor_async(stream, worker.as_fd()).await {
         drop(cancel_tx);
         match admitted.ending.await {
             Ok(_) | Err(_) => {}
         }
         return Err(error);
     }
-    drop(admitted.worker);
 
     let mut ending_fut = admitted.ending;
     let outcome = tokio::select! {
@@ -1775,7 +1778,7 @@ mod tests {
     use core::time::Duration;
     use std::collections::HashMap;
     use std::io::{Read as _, Write as _};
-    use std::os::fd::OwnedFd;
+    use std::os::fd::{AsFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
@@ -1789,7 +1792,7 @@ mod tests {
     use sc_transaction_pool_api::TransactionPool as _;
     use shukuzo_core::block::Block;
     use shukuzo_core::memory::Budget;
-    use shukuzo_store::frame::ReadGate;
+    use shukuzo_store::frame::{self, ReadGate};
     use shukuzo_store::{Store, StoreError};
     use shukuzo_test_support::generated::development;
     use shukuzo_test_support::{history, runtime};
@@ -1807,7 +1810,7 @@ mod tests {
 
     use crate::boundary::server::{
         AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, ServiceMethods,
-        Services, append_block_change, build_service_methods, unsafe_ceiling,
+        Services, append_block_change, build_service_methods, spawn_flight_lane, unsafe_ceiling,
     };
     use crate::boundary::wire::{
         self, AuxGetRequest, BlockChangesCursor, BlockChangesRequest, BlockHashRequest,
@@ -2976,6 +2979,50 @@ mod tests {
         drop((services, pool, small_pool));
         small.shutdown().await;
         node.shutdown().await;
+    }
+
+    /// Darwin empties a socket in flight that no process holds whenever another such socket closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn statement_sockets_arrive_beside_others_in_flight() {
+        let admitter: FlightAdmitter = Arc::new(|_head, _cancel| {
+            Box::pin(async {
+                let (mut worker, statement) = UnixStream::pair().unwrap();
+                worker.write_all(b"rows").unwrap();
+                Ok(AdmittedFlight {
+                    head: (1, H256::zero()),
+                    worker: OwnedFd::from(statement),
+                    ending: Box::pin(async {
+                        Ok(FlightEnding { exit: FlightExit::Exited(0), refusal: None })
+                    }),
+                })
+            })
+        });
+        let (fast, _fast) = UnixStream::pair().unwrap();
+        let (control, _control) = UnixStream::pair().unwrap();
+        let (flight, lane) = UnixStream::pair().unwrap();
+        let lane = spawn_flight_lane(lane, admitter);
+        let pool =
+            BoundaryPool::try_new(vec![fast], vec![control], vec![flight], noop_fatal()).unwrap();
+        let client = BoundaryClient::new(Arc::new(pool));
+        let statements = tokio::task::spawn_blocking(move || {
+            for _ in 0..5_000 {
+                let request = FlightExecRequest { head: None };
+                let lease = client.open_flight(&request).unwrap().admitted().unwrap();
+                let mut rows = [0_u8; 4];
+                lease.worker().read_exact(&mut rows).unwrap();
+                assert_eq!(lease.finish().unwrap().exit, FlightExit::Exited(0));
+            }
+        });
+        while !statements.is_finished() {
+            let (sender, receiver) = UnixStream::pair().unwrap();
+            frame::Frames::new(Arc::new(sender), |socket| socket)
+                .send_descriptor(receiver.as_fd())
+                .unwrap();
+            drop(receiver);
+            tokio::task::yield_now().await;
+        }
+        statements.await.unwrap();
+        lane.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

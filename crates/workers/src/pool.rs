@@ -911,8 +911,17 @@ const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_
 
 enum Phase {
     Warm,
-    Serving { send: oneshot::Sender<Ending>, admitted: u64 },
-    Preempting { send: oneshot::Sender<Ending>, refusal: Refusal },
+    /// Darwin drops a socket whose last open descriptor closes before the peer has received it, so
+    /// `passed` keeps the worker's end of its calls until the worker answers.
+    Serving {
+        send: oneshot::Sender<Ending>,
+        admitted: u64,
+        passed: UnixStream,
+    },
+    Preempting {
+        send: oneshot::Sender<Ending>,
+        refusal: Refusal,
+    },
     Stopping,
 }
 
@@ -928,7 +937,8 @@ struct Ask {
 struct Worker {
     grants: net::UnixStream,
     request: Option<Arc<Request>>,
-    started: bool,
+    /// The worker's end of `grants`, kept until the zygote reports the fork.
+    passed: Option<UnixStream>,
     warm_hold: Reservation,
     permit: Arc<OwnedSemaphorePermit>,
     state: Phase,
@@ -941,7 +951,7 @@ struct Worker {
 
 impl Worker {
     const fn is_waiting(&self) -> bool {
-        self.started && self.is_warm()
+        self.passed.is_none() && self.is_warm()
     }
 
     const fn is_warm(&self) -> bool {
@@ -949,7 +959,7 @@ impl Worker {
     }
 
     const fn is_live(&self) -> bool {
-        matches!(self.state, Phase::Warm | Phase::Serving { send: _, admitted: _ })
+        matches!(self.state, Phase::Warm | Phase::Serving { send: _, admitted: _, passed: _ })
     }
 
     fn transition_to_stopping(&mut self) {
@@ -1069,7 +1079,9 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
 }
 
 fn poll_worker(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> Poll<Action> {
-    let Phase::Serving { send, admitted: _ } = &mut worker.state else { return Poll::Pending };
+    let Phase::Serving { send, admitted: _, passed: _ } = &mut worker.state else {
+        return Poll::Pending;
+    };
     if send.poll_closed(context).is_ready() {
         return Poll::Ready(Action::Kill(index));
     }
@@ -1402,7 +1414,7 @@ impl Parent {
         *entry = Some(Worker {
             grants: grants_node,
             request: None,
-            started: false,
+            passed: Some(worker_grants),
             warm_hold,
             permit: Arc::new(permit),
             state: Phase::Warm,
@@ -1432,7 +1444,6 @@ impl Parent {
         let sent = grants
             .async_io(Interest::WRITABLE, || control::send_fd(grants, 1, worker_calls.as_fd()))
             .await;
-        drop(worker_calls);
         if sent.is_err() {
             drop(guard);
             worker.transition_to_stopping();
@@ -1448,7 +1459,8 @@ impl Parent {
         });
         let (send, status) = oneshot::channel();
         worker.request = Some(Arc::clone(&request));
-        worker.state = Phase::Serving { send, admitted: self.memory.next_admission() };
+        worker.state =
+            Phase::Serving { send, admitted: self.memory.next_admission(), passed: worker_calls };
         let call = Call { request, status, released: released_rx };
         // reason: losing the caller drops its receiver and cancels the slot.
         caller.send(call).unwrap_or(());
@@ -1459,8 +1471,7 @@ impl Parent {
         let index = usize::try_from(slot).map_err(Error::other)?;
         let entry = self.workers.get_mut(index).ok_or(ErrorKind::InvalidData)?;
         let worker = entry.as_mut().ok_or(ErrorKind::InvalidData)?;
-        if !worker.started {
-            worker.started = true;
+        if worker.passed.take().is_some() {
             return Ok(None);
         }
         let status = ExitStatus::from_raw(self.pipe.read_i32_le().await?);
@@ -1468,7 +1479,7 @@ impl Parent {
         drop((exited.warm_hold, exited.permit));
         let Some(request) = exited.request else { return Ok(None) };
         let (send, ending) = match exited.state {
-            Phase::Serving { send, admitted: _ } => {
+            Phase::Serving { send, admitted: _, passed: _ } => {
                 if status.success() {
                     request.release_worker();
                 } else {
@@ -1513,7 +1524,7 @@ impl Parent {
         let mut youngest: Option<(usize, u64)> = None;
         for (index, entry) in self.workers.iter().enumerate() {
             let Some(worker) = entry.as_ref() else { continue };
-            if let Phase::Serving { send: _, admitted } = worker.state
+            if let Phase::Serving { send: _, admitted, passed: _ } = worker.state
                 && youngest.is_none_or(|(_, best)| admitted > best)
             {
                 youngest = Some((index, admitted));
@@ -1524,7 +1535,7 @@ impl Parent {
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
         let base = self.memory.stack + self.memory.call;
         let request = worker.request.as_ref().ok_or(ErrorKind::InvalidData)?;
-        let Phase::Serving { send, admitted: _ } =
+        let Phase::Serving { send, admitted: _, passed: _ } =
             core::mem::replace(&mut worker.state, Phase::Stopping)
         else {
             return Err(Error::from(ErrorKind::InvalidData));
@@ -1564,7 +1575,7 @@ impl Parent {
         }
         let mut running = u64::MAX;
         for worker in self.workers.iter().flatten() {
-            if let Phase::Serving { send: _, admitted } = worker.state
+            if let Phase::Serving { send: _, admitted, passed: _ } = worker.state
                 && worker.ask.is_none()
             {
                 // A refused statement ends, whenever it began.
@@ -1577,7 +1588,7 @@ impl Parent {
         let mut youngest = None;
         for (index, entry) in self.workers.iter().enumerate() {
             let Some(worker) = entry.as_ref() else { continue };
-            if let Phase::Serving { send: _, admitted } = worker.state
+            if let Phase::Serving { send: _, admitted, passed: _ } = worker.state
                 && worker.ask.is_some_and(|ask| ask.admitted < running)
             {
                 youngest = youngest.max(Some((admitted, index)));
@@ -1636,14 +1647,15 @@ impl Parent {
         // A kept worker's charge returns through `reclaim_warm` when another call needs it.
         if reuse == Reuse::Allowed
             && worker.refusal.is_none()
-            && let Phase::Serving { send: sender, admitted: _ } = &worker.state
+            && let Phase::Serving { send: sender, admitted: _, passed: _ } = &worker.state
             && !sender.is_closed()
         {
-            let Phase::Serving { send, admitted: _ } =
+            let Phase::Serving { send, admitted: _, passed } =
                 core::mem::replace(&mut worker.state, Phase::Warm)
             else {
                 return Err(Error::from(ErrorKind::InvalidData));
             };
+            drop(passed);
             let request = worker.request.take().ok_or(ErrorKind::InvalidData)?;
             request.release_worker();
             drop(request);
@@ -1705,6 +1717,7 @@ impl Parent {
             if let Some(active) = &worker.request {
                 drop(active.socket.shutdown(Shutdown::Write));
             }
+            worker.passed = None;
             // Only the grant socket stays open across calls until the orphan exits.
             match tokio::io::copy(&mut worker.grants, &mut tokio::io::sink()).await {
                 Ok(_) => {}

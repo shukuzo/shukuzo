@@ -416,6 +416,8 @@ fn open_shared_page(
 struct PendingReady {
     bootstrap: tokio::net::UnixStream,
     boundary: BoundaryEnds,
+    /// The child's ends, kept until it has received them.
+    passed: BootstrapBundle,
 }
 
 #[cfg(target_os = "linux")]
@@ -541,8 +543,8 @@ async fn handle_ready_event<F: FnMut(BoundaryEnds) -> io::Result<Fut>, Fut: Futu
             else {
                 return Ok(None);
             };
-            let PendingReady { bootstrap, boundary } = *pending;
-            drop(bootstrap);
+            let PendingReady { bootstrap, boundary, passed } = *pending;
+            drop((bootstrap, passed));
             let join = match attach(boundary) {
                 Ok(join) => join,
                 Err(error) => {
@@ -696,7 +698,7 @@ async fn send_bootstrap(
     bootstrap: &mut tokio::net::UnixStream,
     config: &Config,
     parent_pid: i32,
-    bundle: BootstrapBundle,
+    bundle: &BootstrapBundle,
 ) -> io::Result<()> {
     let mut flags: u32 = 0;
     if config.prometheus.is_some() {
@@ -718,11 +720,7 @@ async fn send_bootstrap(
     if !config.payload.is_empty() {
         bootstrap.write_all(&config.payload).await?;
     }
-    let rights = collect_rights(config, &bundle);
-    send_fds(bootstrap, &rights).await?;
-    drop(rights);
-    drop(bundle);
-    Ok(())
+    send_fds(bootstrap, &collect_rights(config, bundle)).await
 }
 
 #[cfg(target_os = "linux")]
@@ -763,7 +761,7 @@ async fn spawn_generation(
         control: control_child,
         flight_sockets: flight_child,
     };
-    if let Err(error) = send_bootstrap(&mut bootstrap, config, parent_pid, bundle).await {
+    if let Err(error) = send_bootstrap(&mut bootstrap, config, parent_pid, &bundle).await {
         // reason: terminate a child that failed before receiving bootstrap descriptors.
         drop(child.kill().await);
         let status = child.wait().await?;
@@ -772,6 +770,7 @@ async fn spawn_generation(
     let startup = Readiness::Waiting(Box::new(PendingReady {
         bootstrap,
         boundary: BoundaryEnds { fast: fast_node, control: control_node, flight: flight_node },
+        passed: bundle,
     }));
     Ok(Spawned { child, grants, startup, pid })
 }
@@ -990,6 +989,13 @@ mod tests {
                 fast: Vec::new(),
                 control: Vec::new(),
                 flight: Vec::new(),
+            },
+            passed: crate::serve::BootstrapBundle {
+                grants: std::os::unix::net::UnixStream::pair().unwrap().0,
+                shared_page: None,
+                fast: Vec::new(),
+                control: Vec::new(),
+                flight_sockets: Vec::new(),
             },
         }));
         assert!(matches!(
