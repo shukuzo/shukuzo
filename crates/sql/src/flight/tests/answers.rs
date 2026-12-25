@@ -253,7 +253,7 @@ async fn coerced_functions_emit_offsets_in_plans_flight_and_exports(store: &Arc<
         "ltrim(NULL)",
         "rtrim(NULL)",
         "initcap(NULL)",
-        r#""substr"(NULL, 1)"#,
+        "substr(NULL, 1)",
         "split_part(NULL, '.', 1)",
         "string_to_array(NULL, ',')",
     ] {
@@ -267,6 +267,11 @@ async fn coerced_functions_emit_offsets_in_plans_flight_and_exports(store: &Arc<
         }
     }
 
+    let sql = "SELECT substr('Balances', 2, 3), substring('Balances' FROM 4), position('l' IN 'Balances')";
+    let batch = check_function(&head, sql).await;
+    assert_eq!(batch.column(0).as_string::<i32>().value(0), "ala");
+    assert_eq!(batch.column(1).as_string::<i32>().value(0), "ances");
+    assert_eq!(batch.column(2).as_primitive::<Int32Type>().value(0), 3);
     let sql = "DESCRIBE SELECT left(pallet, block) FROM calls";
     let description = check_function(&head, sql).await;
     assert_eq!(description.column(1).as_string::<i32>().value(0), "Utf8");
