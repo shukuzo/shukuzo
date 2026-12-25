@@ -13,7 +13,7 @@ use shukuzo_core::decode::program::walk::Stored;
 use shukuzo_core::decode::program::{Program, bytes};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
