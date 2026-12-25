@@ -48,7 +48,6 @@ use crate::finality::{self, AuthoritySet, Finalized};
 #[cfg(any(test, feature = "testing"))]
 use crate::import::Changes;
 use crate::metrics::Metrics;
-use crate::nodes::SharedCache;
 use crate::pruning::{self, Pruning};
 use crate::state::BlockTrie;
 use crate::state::held::{Branch, HeldBlocks};
@@ -1258,9 +1257,9 @@ pub(crate) struct Core {
     pub publications: Arc<AtomicU64>,
     /// The counts of the store's writes, which `db`'s backend shares.
     pub writes: crate::metrics::Writes,
-    /// Leaf storage-value shards, by block hash, child trie and key; their guards never span I/O
-    /// or a callback.
-    pub values: crate::cache::Values,
+    /// Leaf shards of storage values, by block hash, child trie and key, and of rebuilt trie nodes;
+    /// their guards never span I/O or a callback.
+    pub values: Arc<crate::cache::Values>,
     /// The finalized block's merkle values a State last reconstructed, with the block and root
     /// they were checked against, so the next State of that block, such as each page of a
     /// paged read, takes them instead of rebuilding them. A leaf guard held only to compare and
@@ -1315,7 +1314,6 @@ pub(crate) struct Core {
 /// Core handles constructed together by [`Store::open_core`].
 struct CoreHandles {
     core: Arc<Core>,
-    nodes: Arc<SharedCache>,
     progress: Arc<progress::Progress>,
 }
 
@@ -1672,8 +1670,6 @@ pub struct Store {
     /// Each commit and the store's end. Its guard follows tree and takes no other.
     progress: Arc<progress::Progress>,
     chain: Arc<Chain>,
-    /// Leaf node-cache shards; their guards never span I/O or callbacks.
-    nodes: Arc<SharedCache>,
     /// Leaf runtime-cache maps, keyed by content. Their guards end before preparation or I/O.
     runtimes: Arc<crate::runtime::Cache>,
     /// Leaf. The authority set folded through the warp proofs the
@@ -2960,7 +2956,7 @@ pub struct Resources {
 /// The memory a store may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budgets {
-    /// Bytes shared by redb, decoded nodes and native files.
+    /// Bytes shared by redb, native files, values and rebuilt nodes.
     pub cache_bytes: u64,
 }
 
@@ -3173,7 +3169,7 @@ struct CoreParts {
     writes: crate::metrics::Writes,
     /// The pruning the open settled on.
     pruning: Pruning,
-    /// The cache budget shared by redb, nodes, files and values.
+    /// The cache budget shared by redb, native files, values and rebuilt nodes.
     cache: crate::cache::Shares,
 }
 
@@ -3743,7 +3739,6 @@ impl Store {
         BlockTrie::try_new(
             view,
             Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
             Arc::clone(&self.runtimes),
             self.reads(reads),
             charge,
@@ -3859,11 +3854,6 @@ impl Store {
     /// The blocks imported above the finalized head and the pins the SDK client counts.
     pub(crate) const fn tree(&self) -> &RwLock<Tree> {
         &self.tree
-    }
-
-    /// The node cache.
-    pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
-        &self.nodes
     }
 
     /// The lowest block a pin holds.
@@ -4167,8 +4157,8 @@ impl Store {
             .map(|metrics| crate::metrics::PhaseTimer::start(metrics.load.clone()));
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
-        let CoreHandles { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
-        let store = Self::assemble(core, nodes, progress, chain, histograms);
+        let CoreHandles { core, progress } = Self::open_core(&read, &chain, parts)?;
+        let store = Self::assemble(core, progress, chain, histograms);
         let published = store.catalogued(&read, files)?;
         descriptor_limit(store.core.shared.pins.lock().len())?;
         store.recover(published, read, dense)?;
@@ -4187,7 +4177,6 @@ impl Store {
     ) -> Result<CoreHandles, StoreError> {
         let CoreParts { hasher, directory, lock, db, state, writes, pruning, cache } = parts;
         let progress = progress::Progress::start();
-        let nodes = Arc::new(SharedCache::new(cache.nodes, hasher));
         let held = Arc::new(crate::state::NonCanonicalOverlay::default());
         let db = Arc::new(db);
         let state = Arc::new(state);
@@ -4221,7 +4210,7 @@ impl Store {
             state_writes: writes.database("state"),
             publications,
             writes,
-            values: crate::cache::Values::new(cache.values, hasher),
+            values: Arc::new(crate::cache::Values::new(cache.values, hasher)),
             reconstructed: Mutex::new(None),
             import_waits: crate::metrics::import_waits()?,
             files: RwLock::new(()),
@@ -4238,7 +4227,7 @@ impl Store {
             shared,
             closed: Closing::new(&progress),
         });
-        Ok(CoreHandles { core, nodes, progress })
+        Ok(CoreHandles { core, progress })
     }
 
     #[expect(
@@ -4247,7 +4236,6 @@ impl Store {
     )]
     fn assemble(
         core: Arc<Core>,
-        nodes: Arc<SharedCache>,
         progress: Arc<progress::Progress>,
         chain: Arc<Chain>,
         histograms: Option<Metrics>,
@@ -4269,7 +4257,6 @@ impl Store {
                 tree: RwLock::new(tree),
                 progress,
                 chain,
-                nodes,
                 runtimes,
                 warp: Mutex::new(None),
                 sets: arc_swap::ArcSwapOption::empty(),

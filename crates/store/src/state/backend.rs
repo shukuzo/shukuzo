@@ -284,7 +284,7 @@ impl FlatStorage {
             return result;
         }
         let child_key = child.map(ChildInfo::storage_key);
-        let values = &self.core().values;
+        let values = &self.cache;
         // reason: a client's state exists only where its publication keeps its block, and its
         // lease keeps every removal from passing that block; a cached answer is the block's
         // immutable value.
@@ -1805,10 +1805,8 @@ pub(crate) mod tests {
         let held = store.state().unwrap();
         let mut proofs = [store.state().unwrap(), store.state().unwrap()];
         for (capacity, state) in [0, 128 << 10].into_iter().zip(&mut proofs) {
-            state.trie.backend_storage_mut().cache = Arc::new(crate::nodes::SharedCache::new(
-                capacity,
-                crate::SeedableRandomState::fixed(),
-            ));
+            state.trie.backend_storage_mut().cache =
+                Arc::new(crate::cache::Values::new(capacity, crate::SeedableRandomState::fixed()));
         }
         let finalized =
             authority.advance(core::slice::from_ref(&headers[1]), None).unwrap().unwrap();
@@ -2140,12 +2138,12 @@ pub(crate) mod tests {
                 .unwrap();
         let parent = crate::state::tests::above(store.state().unwrap(), &[&second]).unwrap();
         let cache =
-            Arc::new(crate::nodes::SharedCache::new(capacity, crate::SeedableRandomState::fixed()));
+            Arc::new(crate::cache::Values::new(capacity, crate::SeedableRandomState::fixed()));
         let mut states = [closed, committed, parent];
         for (state, header) in states.iter_mut().zip(&headers) {
             state.trie.backend_storage_mut().cache = Arc::clone(&cache);
             assert_eq!(state.as_trie_backend().root(), &header.state_root);
-            crate::nodes::tests::clear(&state.flat().cache);
+            state.flat().cache.clear();
         }
         (directory, states.into_iter().zip(references).collect(), children)
     }
@@ -2421,10 +2419,10 @@ pub(crate) mod tests {
             })
             .expect("a hashed leaf below the entry's top");
         let expected = expected.as_ref().unwrap();
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         let rebuilt = state.flat().node(None, hash, &(bytes, *nibble)).unwrap().unwrap();
         assert_eq!(rebuilt, *expected);
-        let cached = state.flat().cache.get(hash);
+        let cached = state.flat().cache.node(hash);
         assert!(cached.is_some(), "rebuilt leaf {hash:?} was discarded");
         assert_eq!(BlakeTwo256::hash(&cached.unwrap()), *hash);
         let keys: Vec<_> = sdk
@@ -2465,9 +2463,9 @@ pub(crate) mod tests {
         let read = |key: &H256, _: Prefix<'_>, node: &Option<Vec<u8>>| {
             if key == hash {
                 assert_eq!(node.as_ref(), Some(&rebuilt));
-                assert_eq!(cache.get(hash).as_ref(), Some(&rebuilt));
-                crate::nodes::tests::clear(cache);
-                assert!(cache.get(hash).is_none());
+                assert_eq!(cache.node(hash).as_ref(), Some(&rebuilt));
+                cache.clear();
+                assert!(cache.node(hash).is_none());
                 evicted.store(true, core::sync::atomic::Ordering::Relaxed);
             }
         };
@@ -2475,7 +2473,7 @@ pub(crate) mod tests {
             TrieBackendBuilder::new(Requests { storage: state.flat(), read }, *sdk.root()).build();
         assert_eq!(sp_state_machine::prove_read_on_trie_backend(&proof, &keys).unwrap(), expected);
         assert!(evicted.load(core::sync::atomic::Ordering::Relaxed));
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         assert_eq!(prove(), expected);
     }
 
@@ -2490,7 +2488,7 @@ pub(crate) mod tests {
         let store = chain.open(directory.path(), None);
         let mut captured = store.state().unwrap();
         captured.trie.backend_storage_mut().cache =
-            Arc::new(crate::nodes::SharedCache::new(0, crate::SeedableRandomState::fixed()));
+            Arc::new(crate::cache::Values::new(0, crate::SeedableRandomState::fixed()));
         assert!(captured.flat().child_root(&child).unwrap().is_some());
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         sdk.insert(
@@ -2531,7 +2529,7 @@ pub(crate) mod tests {
         crate::store::tests::drain(&store);
         assert_eq!(store.core().published.load().published.drained(), header.number);
         assert!(store.state().unwrap().flat().child_root(&child).unwrap().is_none());
-        crate::nodes::tests::clear(store.nodes());
+        store.core().values.clear();
         let keys: Vec<_> = writes.into_iter().map(|(key, _)| key).collect();
         let actual: Vec<_> =
             keys.iter().map(|key| captured.as_trie_backend().child_storage(&child, key)).collect();
@@ -2571,16 +2569,14 @@ pub(crate) mod tests {
                 StateVersion::V1,
             );
             let mut held = store.state().unwrap();
-            let cache = Arc::new(crate::nodes::SharedCache::new(
-                capacity,
-                crate::SeedableRandomState::fixed(),
-            ));
+            let cache =
+                Arc::new(crate::cache::Values::new(capacity, crate::SeedableRandomState::fixed()));
             held.trie.backend_storage_mut().cache = Arc::clone(&cache);
             assert!(held.flat().unfinalized.is_none());
             let keys = vec![key(0), key(1), key(count / 2), key(count - 1), key(count)];
             let check = |state: &BlockTrie, sdk: &InMemoryBackend<BlakeTwo256>| {
-                crate::nodes::tests::clear(store.nodes());
-                crate::nodes::tests::clear(&cache);
+                store.core().values.clear();
+                cache.clear();
                 assert_eq!(state.as_trie_backend().root(), sdk.root());
                 assert_eq!(
                     sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
@@ -2709,7 +2705,7 @@ pub(crate) mod tests {
             (probes(&keys), probes(&children.into_iter().map(|(key, _)| key).collect()));
         for (header, sdk) in [(&chain.headers[0], &sdk), (&header, &next)] {
             let state = state_at(&store, header.hash());
-            crate::nodes::tests::clear(store.nodes());
+            store.core().values.clear();
             assert_eq!(state.as_trie_backend().root(), sdk.root());
             assert_eq!(
                 sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
@@ -2738,7 +2734,7 @@ pub(crate) mod tests {
         for capacity in [0, 1, 64 << 20] {
             let (_directory, states, _) = trie_states(capacity);
             for (index, (state, sdk)) in states.iter().enumerate() {
-                crate::nodes::tests::clear(&state.flat().cache);
+                state.flat().cache.clear();
                 let keys =
                     probes(&sdk.keys(IterArgs::default()).unwrap().map(Result::unwrap).collect());
                 let expected = sp_state_machine::prove_read_on_trie_backend(sdk, &keys).unwrap();
@@ -2752,7 +2748,7 @@ pub(crate) mod tests {
                 if capacity < 64 << 20 {
                     continue;
                 }
-                let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
+                let cached = state.flat().cache.nodes();
                 let requests = requested(sdk, &[]);
                 let values = sdk
                     .pairs(IterArgs::default())
@@ -2767,7 +2763,7 @@ pub(crate) mod tests {
                     }
                     // reason: a state's tries answer from memory, never from a rebuild.
                     assert!(
-                        cached.contains(&hash, hash_db::EMPTY_PREFIX)
+                        cached.contains_key(&hash)
                             || state.flat().head().is_some()
                                 && requests.keys().any(|(candidate, prefix, nibble)| {
                                     *candidate == hash
@@ -2850,7 +2846,7 @@ pub(crate) mod tests {
         .unwrap();
         let state = store.state().unwrap();
         let _ = state.flat().merkle().unwrap();
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         let executor = shukuzo_test_support::runtime::executor();
         let fetcher = WrappedRuntimeCode(code.as_slice().into());
         let runtime = RuntimeCode {
@@ -2881,17 +2877,17 @@ pub(crate) mod tests {
         assert_eq!(proved, expected);
         let returned = shukuzo_core::scale::decode_all::<Option<Vec<u8>>>(&proved.0).unwrap();
         assert_eq!(returned.as_deref(), Some(code.as_slice()));
-        let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
+        let cached = state.flat().cache.nodes();
         assert!(
-            !cached.contains(&BlakeTwo256::hash(&code), hash_db::EMPTY_PREFIX),
+            !cached.contains_key(&BlakeTwo256::hash(&code)),
             "execution proof must read :code directly instead of rebuilding and caching its value node"
         );
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         let node =
             state.flat().node(None, &BlakeTwo256::hash(&code), &(b":code", None)).unwrap().unwrap();
         assert_eq!(node, code);
-        let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
-        assert!(cached.keys().is_empty(), "{:?}", cached.keys());
+        let cached = state.flat().cache.nodes();
+        assert!(cached.is_empty(), "{:?}", cached.keys());
         let keys = [b":code".to_vec()];
         assert_eq!(
             sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
@@ -2950,7 +2946,7 @@ pub(crate) mod tests {
         let state =
             reopened.state_at(chain.headers[0].hash(), TrieCacheContext::Untrusted).unwrap();
         assert!(state.flat().head().is_none());
-        assert!(state.flat().cache.get(&main_root).is_none());
+        assert!(state.flat().cache.node(&main_root).is_none());
         for probe in probes(&keys.into_iter().collect()) {
             assert_eq!(
                 state.child_closest_merkle_value(&child, &probe).unwrap(),
@@ -2958,7 +2954,7 @@ pub(crate) mod tests {
                 "{probe:?}"
             );
         }
-        assert!(state.flat().cache.get(&main_root).is_none());
+        assert!(state.flat().cache.node(&main_root).is_none());
     }
 
     /// The panic payload of `call`, or its result.
@@ -3106,7 +3102,7 @@ pub(crate) mod tests {
             children.values.retain(|_, _| false).unwrap();
             children.graves.retain(|_, _| false).unwrap();
         });
-        crate::nodes::tests::clear(store.nodes());
+        store.core().values.clear();
         assert!(!rows.0.is_empty() && !rows.1.is_empty());
         rows
     }

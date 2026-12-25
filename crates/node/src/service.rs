@@ -236,7 +236,8 @@ impl SpawnEssentialNamed for Startup {
 /// (`node/src/command.rs:369`), an executor default of the one native pin.
 pub const HEAP_PAGES: u32 = 60_000;
 
-/// The store splits one 256 MiB budget among its page, trie node, native file and value caches.
+/// The store splits one 256 MiB budget among redb's pages, its native files and its values, which
+/// share theirs with rebuilt trie nodes.
 pub const CACHE_BYTES: u64 = 256 << 20;
 
 pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;

@@ -4037,7 +4037,7 @@ pub(crate) mod tests {
             .map(|(header, state)| (header, state))
             .chain(core::iter::once((&fork, &pinned)))
         {
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             let root = state
                 .flat()
                 .node(None, &header.state_root, &hash_db::EMPTY_PREFIX)
@@ -4048,7 +4048,7 @@ pub(crate) mod tests {
                 state.storage(&1_u32.to_be_bytes()).unwrap(),
                 Some(1_u32.to_le_bytes().repeat(16))
             );
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             let keys =
                 [0_u32.to_be_bytes().to_vec(), 1_u32.to_be_bytes().to_vec(), b"fork".to_vec()];
             let proof =
@@ -4075,7 +4075,7 @@ pub(crate) mod tests {
         assert_eq!(pinned.storage(b"fork").unwrap(), Some(vec![9; 40]));
         let displaced =
             Backend::state_at(&*store, fork.hash(), TrieCacheContext::Untrusted).unwrap();
-        crate::nodes::tests::clear(&store.nodes);
+        store.core.values.clear();
         let root =
             displaced.flat().node(None, &fork.state_root, &hash_db::EMPTY_PREFIX).unwrap().unwrap();
         assert_eq!(BlakeTwo256::hash(&root), fork.state_root);
@@ -4085,7 +4085,7 @@ pub(crate) mod tests {
         let store = chain.reopen(directory.path());
         let last = headers.last().unwrap();
         let state = Backend::state_at(&*store, last.hash(), TrieCacheContext::Untrusted).unwrap();
-        crate::nodes::tests::clear(&store.nodes);
+        store.core.values.clear();
         let root =
             state.flat().node(None, &last.state_root, &hash_db::EMPTY_PREFIX).unwrap().unwrap();
         assert_eq!(BlakeTwo256::hash(&root), last.state_root);
@@ -4234,7 +4234,7 @@ pub(crate) mod tests {
             store.commit_operation(operation).unwrap();
             let check = |store: &Store| {
                 let state = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-                crate::nodes::tests::clear(&store.nodes);
+                store.core.values.clear();
                 assert_eq!(
                     state.as_trie_backend().child_storage(&child, &[0x10]).unwrap(),
                     Some(vec![1; 40])
@@ -4259,7 +4259,7 @@ pub(crate) mod tests {
             drop(check(&store));
             crate::store::tests::drain(&store);
             drop(check(&store));
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             assert_eq!(
                 pinned.as_trie_backend().child_storage(&child, &[0x10]).unwrap(),
                 Some(vec![1; 40])

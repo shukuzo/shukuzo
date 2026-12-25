@@ -648,7 +648,7 @@ fn write_responses<'response, R: Iterator<Item = (Call, &'response [u8])>>(
     Ok(())
 }
 
-/// Keys are content hashes already, so the maps hash them deterministically, as the node cache does.
+/// Keys are content hashes already, so the maps hash them deterministically.
 type Map<K, V> = LruMap<K, V, ByLength, BuildHasherDefault<DefaultHasher>>;
 
 /// Runtime facts live as long as their readers or cached code.

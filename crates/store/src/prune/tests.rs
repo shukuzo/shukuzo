@@ -1471,7 +1471,6 @@ fn state(store: &Store, block: u32) -> Result<crate::BlockTrie, StoreError> {
             code: None,
         },
         Arc::clone(store.chain()),
-        Arc::clone(store.nodes()),
         Arc::clone(store.runtimes()),
         None,
         &mut shukuzo_core::memory::Charge::default(),

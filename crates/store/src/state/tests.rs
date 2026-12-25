@@ -77,10 +77,10 @@ impl BlockOverlay {
 }
 
 impl BlockTrie {
-    /// This state with a node cache that holds nothing, so every node read reaches the store.
+    /// This state with a cache that holds nothing, so every value and node read reaches the store.
     pub(crate) fn uncached(mut self) -> Self {
         self.trie.backend_storage_mut().cache =
-            Arc::new(SharedCache::new(0, crate::SeedableRandomState::fixed()));
+            Arc::new(Values::new(0, crate::SeedableRandomState::fixed()));
         self
     }
 }
@@ -551,17 +551,17 @@ fn cache_miss_rebuilds_path() {
             sc_client_api::backend::TrieCacheContext::Untrusted,
         )
         .unwrap();
-        crate::nodes::tests::clear(&state.flat().cache);
+        state.flat().cache.clear();
         let (bytes, nibble) = path.as_prefix();
         let prefix = [&entry[..], bytes].concat();
         assert_eq!(state.flat().node(None, &hash, &(&prefix, nibble)).unwrap(), Some(encoded));
-        let rebuilt = crate::nodes::tests::snapshot(store.nodes()).0.keys().len();
+        let rebuilt = store.core().values.nodes().len();
         // reason: a subtrie holds fewer than two nodes per row; the main trie adds a few.
         assert!(
             rebuilt <= 2 * 4096 / 16_usize.pow(depth as u32) + 16,
             "depth {depth} rebuilt {rebuilt} nodes"
         );
-        assert!(store.nodes().get(&hash).is_some());
+        assert!(store.core().values.node(&hash).is_some());
     }
 }
 
@@ -1191,7 +1191,7 @@ fn historical_node_refuses_odd_nibble_prefix_on_hashed_short_key() {
         sc_client_api::backend::TrieCacheContext::Untrusted,
     )
     .unwrap();
-    crate::nodes::tests::clear(&state.flat().cache);
+    state.flat().cache.clear();
     assert_eq!(state.flat().node(None, &value_hash, &(&key, None)).unwrap(), Some(value));
     assert_eq!(state.flat().node(None, &value_hash, &(&key, Some(0))).unwrap(), None);
 }

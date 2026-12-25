@@ -31,7 +31,7 @@ The endpoint serves Substrate's `substrate_*` metrics, such as peer counts, Toki
 | `shukuzo_open_files_limit` | gauge | The process's open-file limit |
 | `shukuzo_generations{status}` | gauge | In-memory generations by status: `active`, `frozen` or `borrowed` |
 | `shukuzo_publications` | gauge | Live store publications, each holding a database read transaction |
-| `shukuzo_cache_bytes{cache}` | gauge | Payload bytes each cache's eviction counts |
+| `shukuzo_cache_bytes{cache}` | gauge | Payload bytes each cache's eviction counts: `nodes` holds storage values and rebuilt trie nodes, `files` holds parts of history files |
 | `shukuzo_cache_entries{cache}` | gauge | Entries each runtime cache map holds |
 | `shukuzo_call_memo_bytes` | gauge | Bytes held by the JSON-RPC call memo |
 | `shukuzo_read_cache_bytes` | gauge | Bytes held by the serving process's cache of store reads |

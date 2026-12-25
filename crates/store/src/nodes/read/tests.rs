@@ -124,17 +124,16 @@ fn rebuilt_value_reaches_each_consumer() {
         BlakeTwo256::trie_root(vec![(b"k".to_vec(), value.clone())], sp_storage::StateVersion::V1);
     for cached in [false, true] {
         for requested in [false, true] {
-            let cache =
-                crate::nodes::SharedCache::new(1 << 20, crate::SeedableRandomState::fixed());
+            let cache = crate::cache::Values::new(1 << 20, crate::SeedableRandomState::fixed());
             let output = if requested { expected } else { sp_core::H256::zero() };
             let row = StoredRow { key: b"k".to_vec(), value: StorageBytes::hashed(value.clone()) };
             let ((actual, found), copies) = crate::tests::allocations_of(value.len(), || {
                 read::rebuild(&output, 0, iter::once(Ok(row)), cached.then_some(&cache)).unwrap()
             });
-            assert_eq!(copies, usize::from(cached && requested));
+            assert_eq!(copies, 0);
             assert_eq!(actual, root);
             assert_eq!(found.as_ref(), requested.then_some(&value));
-            assert_eq!(cache.get(&expected).as_ref(), cached.then_some(&value));
+            assert_eq!(cache.node(&expected).as_ref(), cached.then_some(&value));
         }
     }
 }

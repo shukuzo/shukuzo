@@ -23,10 +23,10 @@ use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use thread_local::ThreadLocal;
 use trie_db::DBValue;
 
+use crate::cache::Values;
 use crate::chain::Chain;
 use crate::changes::Changes;
 use crate::code::{self, Selection};
-use crate::nodes::SharedCache;
 use crate::state::diff::TransitionKeys;
 use crate::state::held::{Branch, HeldBlocks};
 use crate::store::{Core, Reconstructed};
@@ -293,7 +293,8 @@ pub struct FlatStorage {
     branch: Arc<Branch>,
     unfinalized: Option<Arc<LineageHead>>,
     chain: Arc<Chain>,
-    cache: Arc<SharedCache>,
+    /// The store's values and rebuilt nodes.
+    cache: Arc<Values>,
     runtimes: Arc<runtime::Cache>,
     reads: crate::metrics::ReadTiming,
     #[expect(
@@ -533,7 +534,6 @@ impl BlockTrie {
     pub(crate) fn try_new(
         captured: FinalizedView,
         chain: Arc<Chain>,
-        cache: Arc<SharedCache>,
         runtimes: Arc<runtime::Cache>,
         reads: Option<Histogram>,
         charge: &mut Charge,
@@ -584,7 +584,7 @@ impl BlockTrie {
             branch,
             unfinalized: None,
             chain,
-            cache,
+            cache: Arc::clone(&core.values),
             runtimes,
             reads: crate::metrics::ReadTiming::new(reads),
             cursor: ThreadLocal::new(),
@@ -820,12 +820,12 @@ impl crate::nodes::head::Source for ChargedSource<'_> {
     }
 }
 
-/// Captures one target upper-trie node while streaming folded nodes directly into `SharedCache`
+/// Captures one target upper-trie node while streaming folded nodes directly into the store's cache
 /// without materializing an unbounded intermediate `MemoryDB`.
 struct NodeCapture<'cache> {
     target: H256,
     found: Option<Vec<u8>>,
-    cache: Option<&'cache SharedCache>,
+    cache: &'cache Values,
 }
 
 impl hash_db::AsHashDB<BlakeTwo256, Vec<u8>> for NodeCapture<'_> {
@@ -854,11 +854,9 @@ impl hash_db::HashDB<BlakeTwo256, Vec<u8>> for NodeCapture<'_> {
     }
 
     fn emplace(&mut self, key: H256, _prefix: Prefix<'_>, value: Vec<u8>) {
+        self.cache.insert_node(&key, &value);
         if self.found.is_none() && key == self.target {
-            self.found = Some(value.clone());
-        }
-        if let Some(cache) = self.cache {
-            cache.insert(&key, value);
+            self.found = Some(value);
         }
     }
 
@@ -1174,12 +1172,14 @@ impl FlatStorage {
             }
             return Ok(node);
         }
-        let cached = match &mut charge {
-            Some(charge) => self.cache.read(hash, charge)?,
-            None => self.cache.get(hash),
-        };
-        if cached.is_some() {
-            return Ok(cached);
+        let cached = self.cache.with_node(hash, |node| {
+            if let Some(charge) = &mut charge {
+                charge.grow(node.len())?;
+            }
+            Ok(Vec::from(node))
+        });
+        if let Some(cached) = cached {
+            return cached.map(Some);
         }
         let mut workspace = charge.as_mut().map(|charge| charge.split(0));
         let mut pass = crate::import::Pass::default();
@@ -1309,11 +1309,7 @@ impl FlatStorage {
                     merkle.elements().len(),
                 )?)?;
             }
-            let mut capture = NodeCapture {
-                target: *hash,
-                found: None,
-                cache: if self.cache.enabled() { Some(&self.cache) } else { None },
-            };
+            let mut capture = NodeCapture { target: *hash, found: None, cache: &self.cache };
             let _ = crate::verify::fold(merkle, Some(&mut capture), &fold_charge)?;
             drop(fold_charge);
             if let Some(bytes) = capture.found {

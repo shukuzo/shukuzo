@@ -2021,7 +2021,6 @@ pub(crate) fn state(store: &Store) -> Result<BlockTrie, StoreError> {
             code: None,
         },
         Arc::clone(store.chain()),
-        Arc::clone(&store.nodes),
         Arc::clone(&store.runtimes),
         None,
         &mut shukuzo_core::memory::Charge::default(),
@@ -2266,7 +2265,7 @@ fn flat_state_serves_backend() {
         &crate::testing::RANDOMNESS,
     )
     .unwrap();
-    assert!(reopened.nodes.get(&header.state_root).is_none());
+    assert!(reopened.core.values.node(&header.state_root).is_none());
     assert_eq!(reopened.state().unwrap().merkle().unwrap().root(), header.state_root);
     let reopened_root = {
         let state = reopened.state().unwrap();
@@ -2979,7 +2978,7 @@ fn materialize_resolves_by_hash() {
         overlay(&store, merkle);
 
         for RawRow { key, value: StorageBytes { hashed: _, bytes: value } } in &rows {
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             let state = state(&store).unwrap();
             let nodes = Nodes(&state);
             assert_eq!(
@@ -2992,7 +2991,7 @@ fn materialize_resolves_by_hash() {
         }
         // reason: one root was pushed for each of the children above.
         for (child, child_root) in children.iter().zip(child_roots) {
-            crate::nodes::tests::clear(&store.nodes);
+            store.core.values.clear();
             let state = state(&store).unwrap();
             let nodes = Nodes(&state);
             assert_eq!(
@@ -3008,7 +3007,7 @@ fn materialize_resolves_by_hash() {
                 state.child_storage(child, &[2; 32]).unwrap()
             );
         }
-        crate::nodes::tests::clear(&store.nodes);
+        store.core.values.clear();
         let state = state(&store).unwrap();
         assert_eq!(
             state.flat().node(None, &root, &hash_db::EMPTY_PREFIX).unwrap(),
@@ -3189,7 +3188,6 @@ fn capture_state(store: &Store, root: H256) -> BlockTrie {
             code: None,
         },
         Arc::clone(&store.chain),
-        Arc::clone(&store.nodes),
         Arc::clone(&store.runtimes),
         None,
         &mut shukuzo_core::memory::Charge::default(),
@@ -3276,7 +3274,7 @@ fn storage_root_matches_delta_trie_root() {
                 vec![(Vec::from(b":code"), None), (vec![0x10; 16], None)],
             ];
             for delta in deltas {
-                crate::nodes::tests::clear(&store.nodes);
+                store.core.values.clear();
                 let state = capture_state(&store, root);
                 let mut independent = expected.clone();
                 let wanted = match version {
@@ -3382,7 +3380,7 @@ fn storage_root_matches_delta_trie_root() {
                 vec![(Vec::from(b"a"), Some(vec![12; 64]))],
                 vec![(Vec::from(b"a"), None), (Vec::from(b"b"), None)],
             ] {
-                crate::nodes::tests::clear(&store.nodes);
+                store.core.values.clear();
                 let state = capture_state(&store, root);
                 let mut independent = expected.clone();
                 let wanted = match version {

@@ -11,22 +11,19 @@ type Codec = NodeCodec<BlakeTwo256>;
 
 struct Read<'cache> {
     output: H256,
-    cache: Option<&'cache crate::nodes::SharedCache>,
+    cache: Option<&'cache crate::cache::Values>,
     depth: usize,
 }
 
 impl Read<'_> {
     /// Hashes `bytes` once, a node or value its parent refers to by that hash, and keeps it in
-    /// the requested node and in the shared cache, which takes the bytes.
+    /// the shared cache and, if it is the requested node, in `found`, which takes the bytes.
     fn keep(&self, bytes: Vec<u8>, found: &mut Option<Vec<u8>>) -> H256 {
         let hash = BlakeTwo256::hash(&bytes);
-        let requested = found.is_none() && hash == self.output;
         if let Some(cache) = self.cache {
-            if requested {
-                *found = Some(bytes.clone());
-            }
-            cache.insert(&hash, bytes);
-        } else if requested {
+            cache.insert_node(&hash, &bytes);
+        }
+        if found.is_none() && hash == self.output {
             *found = Some(bytes);
         }
         hash
@@ -41,7 +38,7 @@ impl Read<'_> {
         if self.depth > NibbleSlice::new(&key).len() {
             return Err(StoreError::from(shukuzo_core::merkle::MerkleError::DepthTooLarge));
         }
-        // Pass only the digest through the visitor so the cache can take the original value.
+        // Pass only the digest through the visitor so the requested node can take the original value.
         let tagged = if value.hashed {
             let hash = self.keep(value.bytes, found);
             stored::tag(&StorageBytes::hashed(hash.as_bytes()))
@@ -75,15 +72,15 @@ impl Read<'_> {
     }
 }
 
-/// Rebuilds the root, keeping the requested node and any enabled shared cache entries. Input
+/// Rebuilds the root, keeping the requested node and sharing every node through `cache`. Input
 /// rows are consumed as the SDK's visitor advances.
 pub(crate) fn rebuild<Rows: Iterator<Item = Result<StoredRow, StoreError>>>(
     output: &H256,
     depth: usize,
     rows: Rows,
-    cache: Option<&crate::nodes::SharedCache>,
+    cache: Option<&crate::cache::Values>,
 ) -> Result<(H256, Option<Vec<u8>>), StoreError> {
-    let read = Read { output: *output, cache: cache.filter(|shared| shared.enabled()), depth };
+    let read = Read { output: *output, cache, depth };
     let mut found_value = None;
     let mut found_node = None;
     let input = rows.map(|row| read.tagged(row, &mut found_value));

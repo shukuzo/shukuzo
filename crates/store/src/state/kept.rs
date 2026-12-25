@@ -2422,12 +2422,12 @@ pub(crate) mod tests {
         let block = &headers[1];
         let mut captured = state(&store, block.number);
         captured.trie.backend_storage_mut().cache =
-            Arc::new(crate::nodes::SharedCache::new(0, crate::SeedableRandomState::fixed()));
+            Arc::new(crate::cache::Values::new(0, crate::SeedableRandomState::fixed()));
         let expected = state(&store, block.number).closest_merkle_value(&key(1)).unwrap();
         assert!(expected.is_some());
         crate::store::tests::drain(&store);
         assert!(store.core().published.load().published.drained() > block.number);
-        crate::nodes::tests::clear(store.nodes());
+        store.core().values.clear();
         assert_eq!(captured.closest_merkle_value(&key(1)).unwrap(), expected);
     }
 
