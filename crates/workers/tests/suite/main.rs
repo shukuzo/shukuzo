@@ -4,7 +4,7 @@
     target_os = "linux",
     expect(
         unsafe_code,
-        reason = "UNSAFE-2 entry 1: call libc::malloc, libc::free and prctl directly to test worker laws"
+        reason = "UNSAFE-2 entry 1: call libc::malloc, libc::free, prctl and pthread_atfork directly to test worker laws"
     )
 )]
 
@@ -18,6 +18,8 @@ use core::ptr;
 use std::io::{self, Read as _, Write as _};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::ExitStatusExt as _;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
@@ -64,6 +66,10 @@ const BUDGET: Limits = Limits {
 const LARGE_KEY: u8 = 9;
 #[cfg(target_os = "linux")]
 const LARGE_CATALOGUE: usize = 80 << 20;
+
+/// Declaration key whose workers abort before they take a call.
+#[cfg(target_os = "linux")]
+const ABORT_KEY: u8 = 8;
 
 #[cfg(target_os = "linux")]
 struct Declaration {
@@ -123,12 +129,25 @@ impl Drop for CBuffer {
     }
 }
 
+/// Counts the fork on the declaration's socket, then aborts.
+#[cfg(target_os = "linux")]
+extern "C" fn abort_at_start() {
+    io::stderr().write_all(b"f").unwrap();
+    // SAFETY: abort takes nothing and ends only the calling worker.
+    unsafe { libc::abort() }
+}
+
 #[cfg(target_os = "linux")]
 fn load(mut socket: UnixStream) -> io::Result<Declaration> {
     linux::assert_zygote_dumpable();
     let mut key = [0];
     socket.read_exact(&mut key)?;
     let [key] = key;
+    if key == ABORT_KEY {
+        rustix::stdio::dup2_stderr(&socket)?;
+        // SAFETY: the handler lives as long as the process and runs only in its forks.
+        assert_eq!(unsafe { libc::pthread_atfork(None, None, Some(abort_at_start)) }, 0);
+    }
     let payload = if key == LARGE_KEY { vec![key; LARGE_CATALOGUE] } else { Vec::new() };
     Ok(Declaration { key, payload })
 }
@@ -464,6 +483,39 @@ fn check_zygote_reload_failure_retries() {
 }
 
 #[cfg(target_os = "linux")]
+fn check_workers_dead_at_start() {
+    let limits = Limits { pre_fork: 1, ..BUDGET };
+    let (pool, supervisor) = pool::channel(&limits, ABORT_KEY).unwrap();
+    let (mut forks, declared) = UnixStream::pair().unwrap();
+    forks.write_all(&[ABORT_KEY]).unwrap();
+    let mut declared = Some(declared);
+    let mut output = Vec::new();
+    let calls = 2;
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let test = async {
+            for _ in 0..calls {
+                let call = pool.acquire().await.unwrap();
+                assert_eq!(call.status.await.unwrap().status.signal(), Some(libc::SIGABRT));
+            }
+            // Room for forks that nothing asked for.
+            tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+            drop(pool);
+        };
+        let run = run_supervisor(supervisor, |_| Ok(declared.take().unwrap()), &mut output);
+        let both = async { tokio::join!(run, test) };
+        let (outcome, ()) = tokio::time::timeout(core::time::Duration::from_secs(15), both)
+            .await
+            .expect("a call must end with its dead worker");
+        let _ = outcome.unwrap();
+    });
+    let mut forked = Vec::new();
+    let _ = forks.read_to_end(&mut forked).unwrap();
+    assert!(forked.len() <= limits.pre_fork + calls, "{} forks", forked.len());
+    let report = String::from_utf8(output).unwrap();
+    assert_eq!(report.matches("query worker abnormal ending (signal: 6").count(), 1, "{report}");
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     #[expect(
         clippy::disallowed_methods,
@@ -499,6 +551,7 @@ fn main() {
         check_zygote_killed_on_startup_cancel();
         check_per_core_saturation();
         check_zygote_reload_failure_retries();
+        check_workers_dead_at_start();
         linux::node_death();
         linux::pre_fork_burst();
         linux::check_clean_reuse();

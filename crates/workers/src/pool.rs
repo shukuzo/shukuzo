@@ -988,6 +988,8 @@ struct Parent {
     warm_cost: usize,
     admit_cost: usize,
     warm_cap: usize,
+    /// False from the death of a worker without a call until one ends its call and stays.
+    forks_ahead: bool,
     zygote_hold: ZygoteReservation,
     memory: Arc<Memory>,
 }
@@ -1070,7 +1072,9 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
             return Poll::Ready(Action::Kill(index));
         };
         match worker.grants.try_read(rest) {
-            Ok(0) => {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            // Dying with a call unread resets the socket, and the exit report ends the call.
+            Ok(0) | Err(_) => {
                 worker.grants_open = false;
                 return Poll::Pending;
             }
@@ -1083,8 +1087,6 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
                     return Poll::Ready(Action::Settle { index, op, first, second });
                 }
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(_) => return Poll::Ready(Action::Kill(index)),
         }
     }
 }
@@ -1341,6 +1343,7 @@ impl Parent {
             warm_cost,
             admit_cost,
             warm_cap,
+            forks_ahead: true,
             zygote_hold,
             memory,
         })
@@ -1431,7 +1434,7 @@ impl Parent {
         index: usize,
         caller: oneshot::Sender<Call>,
         guard: Reservation,
-    ) -> io::Result<Option<oneshot::Sender<Call>>> {
+    ) -> io::Result<()> {
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
         let (node_calls, worker_calls) = shukuzo_platform::socket::pair()?;
@@ -1441,12 +1444,6 @@ impl Parent {
                 shukuzo_platform::socket::send(grants, &[1], &[worker_calls.as_fd()])
             })
             .await;
-        if sent.is_err() {
-            drop(guard);
-            worker.transition_to_stopping();
-            self.kill(index).await?;
-            return Ok(Some(caller));
-        }
         let (released_tx, released_rx) = oneshot::channel();
         let request = Arc::new(Request {
             socket: node_calls,
@@ -1461,7 +1458,11 @@ impl Parent {
         let call = Call { request, status, released: released_rx };
         // reason: losing the caller drops its receiver and cancels the slot.
         caller.send(call).unwrap_or(());
-        Ok(None)
+        // The exit report of a worker that could not take its call ends the call.
+        if sent.is_err() {
+            self.kill(index).await?;
+        }
+        Ok(())
     }
 
     async fn report(&mut self, slot: u32) -> io::Result<Option<ExitStatus>> {
@@ -1474,7 +1475,13 @@ impl Parent {
         let status = ExitStatus::from_raw(self.pipe.read_i32_le().await?);
         let exited = entry.take().ok_or(ErrorKind::InvalidData)?;
         drop((exited.warm_hold, exited.permit));
-        let Some(request) = exited.request else { return Ok(None) };
+        let Some(request) = exited.request else {
+            if matches!(exited.state, Phase::Warm) {
+                self.forks_ahead = false;
+                return Ok(Some(status));
+            }
+            return Ok(None);
+        };
         let (send, ending) = match exited.state {
             Phase::Serving { send, admitted: _, passed: _ } => {
                 if status.success() {
@@ -1639,6 +1646,7 @@ impl Parent {
     }
 
     async fn handle_idle(&mut self, index: usize, reuse: Reuse) -> io::Result<()> {
+        self.forks_ahead = true;
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
         // A kept worker's charge returns through `reclaim_warm` when another call needs it.
@@ -1926,7 +1934,7 @@ impl<K> Supervisor<K> {
         if self.pending.is_some() && warm == 0 {
             return self.memory.free() >= parent.warm_cost + parent.admit_cost;
         }
-        if live >= parent.warm_cap || parent.has_ask() {
+        if !parent.forks_ahead || live >= parent.warm_cap || parent.has_ask() {
             return false;
         }
         // A spare worker leaves a waiting call its bytes, or it would be stopped for them again.
@@ -1956,7 +1964,7 @@ impl<K> Supervisor<K> {
         match memory.try_reserve(parent.admit_cost) {
             Reserve::Taken(guard) => {
                 let caller = pending.take().ok_or(ErrorKind::InvalidData)?;
-                *pending = parent.admit(index, caller, guard).await?;
+                parent.admit(index, caller, guard).await?;
                 Ok(true)
             }
             Reserve::Refused(free) => {
