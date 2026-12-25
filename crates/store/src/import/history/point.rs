@@ -3373,10 +3373,7 @@ pub(crate) fn moved_rows(
     block: u32,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<(i64, Reads), StoreError> {
-    let prefixes = match entry {
-        Entry::Main(key) => [Vec::from(key.bytes())],
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => [Vec::new()],
-    };
+    let prefixes = [Vec::from(entry.prefix())];
     let [prefix] = &prefixes;
     let frame = Frame {
         provenance: Provenance::Applied,

@@ -35,12 +35,13 @@ pub(crate) fn targets(
     let Some(Typed {
         declared: Declared::Storage(declared),
         aligned: Some(aligned),
-        prefix: _,
-        keys: _,
+        prefix,
+        keys: sought,
         removed: _,
     }) = typed
     else {
-        return Ok(vec![Target { key: history::slot(entry, &[]), exact: false }]);
+        let prefix = typed.map(|typed| typed.prefix.as_slice()).unwrap_or(&[]);
+        return Ok(vec![Target { key: history::slot(entry, prefix), exact: false }]);
     };
     let fields = aligned.fields();
     let keys = pruning::folded(
@@ -65,9 +66,10 @@ pub(crate) fn targets(
     };
     let mut targets = Vec::with_capacity(keys.len());
     for parts in keys {
-        let mut leading = Vec::new();
+        let mut leading = prefix.clone();
         let mut exact = true;
-        for part in parts {
+        // reason: the prefix holds the parts that equalities fix.
+        for part in parts.into_iter().skip(sought.len()) {
             let Some(part) = part else {
                 exact = false;
                 break;

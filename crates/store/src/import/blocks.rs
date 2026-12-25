@@ -630,7 +630,7 @@ fn bodies_batch(
     let mut rows = file::raw::paged::rows::BlockRows::new(
         pin.opened(&region, opening, workspace)?,
         selected.clone(),
-        if single { Some(Vec::from(selected.start().to_be_bytes())) } else { None },
+        if single { Some(Arc::from([Vec::from(selected.start().to_be_bytes())])) } else { None },
         walk.direction,
     );
     let covered = extrinsics::read_batch(&mut rows, walk, budget, active, admit, output);

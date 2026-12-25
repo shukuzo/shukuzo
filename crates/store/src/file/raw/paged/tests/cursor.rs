@@ -39,7 +39,7 @@ fn block_ordered(
     BlockRows::new(
         crate::file::raw::paged::tests::open(file, descriptor),
         descriptor.domain.blocks(),
-        prefix.map(<[u8]>::to_vec),
+        prefix.map(|prefix| [prefix.to_vec()].into()),
         direction,
     )
 }
@@ -464,7 +464,7 @@ fn one_block_reads_decode_only_the_pages_holding_it() {
                 let mut rows = BlockRows::new(
                     crate::file::raw::paged::tests::open(&file, &descriptor),
                     block..=block,
-                    prefix,
+                    prefix.map(|prefix| [prefix].into()),
                     reverse,
                 );
                 assert_eq!(rows.block().unwrap(), Some(block));

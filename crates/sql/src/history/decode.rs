@@ -493,7 +493,7 @@ impl DeclaredStorage {
         decoding: &mut Decoding<'_>,
         output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let prefix = crate::history::entry_prefix(entry);
+        let prefix = entry.prefix();
         let limits = conditions.iter().map(|condition| condition.columns.limit);
         let step = limits.fold(self.limit.min(decoding.batch_size.get()), usize::min);
         // The runtime's encoder is the only writer and gives one encoding per value of a type;
@@ -1150,7 +1150,7 @@ fn imported(
             shukuzo_store::import::count(entry, rows, mode).map_err(error::external("history"))?;
         return push_counted(count, decoding, output);
     }
-    let prefix = crate::history::entry_prefix(entry);
+    let prefix = entry.prefix();
     if rows.iter().any(|row| !row.key.starts_with(prefix)) {
         return Err(error::external("history")(StoreError::UnexpectedKey));
     }

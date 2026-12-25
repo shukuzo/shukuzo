@@ -448,7 +448,7 @@ impl<'publication> Pin<'publication> {
         Ok(crate::file::raw::paged::rows::BlockRows::new(
             self.raw(budget)?,
             blocks,
-            prefix,
+            prefix.map(|prefix| Arc::from([prefix])),
             direction,
         ))
     }

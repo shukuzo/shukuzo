@@ -52,7 +52,7 @@ pub(crate) struct Scan {
     /// The blocks still to read; `position` is in the first range of them.
     blocks: BlockSet,
     direction: Direction,
-    prefix: Option<Vec<u8>>,
+    prefixes: Option<Arc<[Vec<u8>]>>,
     position: Option<import::cursor::Position>,
     request: usize,
     /// Holds the `request` bytes of this scan and those of its position.
@@ -65,18 +65,48 @@ impl Scan {
         storage: file::Storage,
         blocks: BlockSet,
         direction: Direction,
-        prefix: Option<Vec<u8>>,
+        prefixes: Option<Arc<[Vec<u8>]>>,
         retained: Charge,
     ) -> Self {
-        Self {
-            inputs,
-            storage,
-            blocks,
-            direction,
-            prefix,
-            position: None,
-            request: retained.bytes(),
-            retained,
+        let (file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = &storage;
+        let whole = prefixes.iter().any(|prefix| prefix == entry.prefix());
+        let prefixes = if whole { None } else { Some(Arc::from(prefixes)) };
+        Self { storage, blocks, direction, prefixes, wanted, position: None, retained }
+    }
+
+    /// Whether no block is left to read.
+    pub(crate) fn ended(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// What the blocks still to read ask the store for.
+    pub(crate) fn input(&self) -> Requested {
+        let (file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = &self.storage;
+        requested(entry, self.blocks.hull())
+    }
+
+    /// Reads one range after the other while the request has room for more rows.
+    pub(crate) fn visit(
+        &mut self,
+        history: &import::History,
+        budget: &Arc<Budget>,
+        limit: NonZeroU32,
+        charge: &mut Charge,
+    ) -> Result<Delivery, Failure> {
+        let mut delivery = Delivery::default();
+        // Bound: each pass but the last ends one of the finite ranges.
+        while self.room(&delivery, limit).is_some() {
+            let Some((range, mut cursor)) = self.open(history)? else { break };
+            self.read(&range, &mut cursor, limit, budget, charge, &mut delivery)?;
+            charge.extend(&mut delivery.reads, cursor.counters())?;
+            let next = cursor.into_position();
+            self.retained.resize(next.bytes())?;
+            if !next.is_done() {
+                self.position = Some(next);
+                break;
+            }
+            let _ = self.blocks.take(usize::MAX, &range, self.direction);
+            self.position = None;
         }
     }
 
@@ -88,8 +118,8 @@ impl Scan {
         let Some(range) = self.blocks.first_range(self.direction) else { return Ok(None) };
         let mut cursor = history.scan(&file::Kind::Storage(self.storage.clone()), range.clone())?;
         cursor.select_reverse(self.direction)?;
-        if let Some(prefix) = &self.prefix {
-            cursor.restrict_prefix(prefix.clone())?;
+        if let Some(prefixes) = &self.prefixes {
+            cursor.restrict_prefixes(Arc::clone(prefixes))?;
         }
         if let Some(position) = self.position.clone() {
             cursor.resume(position)?;

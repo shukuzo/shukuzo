@@ -213,16 +213,7 @@ impl Projection {
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the cursor indexes a source input")
         };
-        let entry = match &input.read {
-            Read::Range { kind: Storage::Changes(entry) | Storage::Snapshot(entry), blocks: _ } => {
-                entry
-            }
-            Read::Point { entry: _, block: _, blocks: _, provenance: _ }
-            | Read::Missing { blocks: _ }
-            | Read::Indexed { postings: _, blocks: _ } => {
-                unreachable!("file rows read files")
-            }
-        };
+        let entry = input.entry().expect("file rows read an entry");
         let limit = shukuzo_store::schema::batch_rows(&source.schema);
         let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
         rows.visit(step(input, scan, bound.min(limit)), |versions| {

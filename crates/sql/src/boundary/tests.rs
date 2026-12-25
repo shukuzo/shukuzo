@@ -262,7 +262,7 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
                 file::Storage::Changes(entry()),
                 BlockSet::from(blocks()),
                 Direction::Forward,
-                Some(wide_prefix.clone()),
+                Some(vec![wide_prefix.clone()]),
             )
             .unwrap();
         let _ = client.visit(scan, NonZeroU32::MIN).unwrap();
@@ -356,7 +356,7 @@ fn scans_exhaust_only_their_own_call() {
                 file::Storage::Changes(entry()),
                 BlockSet::from(blocks()),
                 Direction::Forward,
-                Some(vec![7; 1 << 16]),
+                Some(vec![vec![7; 1 << 16]]),
             )?;
             client.visit(scan, NonZeroU32::MIN).map(|_| ())
         })

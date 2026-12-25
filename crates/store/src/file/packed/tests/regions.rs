@@ -324,12 +324,13 @@ fn moved_packed_regions_preserve_encoded_content() {
                     wanted.sort_by(|left, right| {
                         left.block.cmp(&right.block).then_with(|| left.key().cmp(right.key()))
                     });
+                    let prefixes = prefix.map(|prefix| Arc::from([prefix]));
                     for direction in [Direction::Forward, Direction::Reverse] {
                         if direction == Direction::Reverse {
                             wanted.reverse();
                         }
                         let rows =
-                            BlockRows::new(open(), blocks.clone(), prefix.clone(), direction);
+                            BlockRows::new(open(), blocks.clone(), prefixes.clone(), direction);
                         assert_eq!(crate::tests::read_rows(rows).unwrap(), wanted);
                     }
                 }

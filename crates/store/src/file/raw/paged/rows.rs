@@ -8,6 +8,7 @@
 use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use core::{fmt, mem};
+use std::sync::Arc;
 
 use crate::file::raw::paged::{At, Decoding, Descriptor, Loaded, Pages, Version};
 use crate::file::raw::{self, Reads, Row, StorageRow, Workspace};
@@ -344,7 +345,8 @@ pub struct BlockRows<'file> {
     pages: Pages<'file>,
     decoding: Decoding,
     blocks: RangeInclusive<u32>,
-    prefix: Option<Vec<u8>>,
+    /// The key prefixes read, in key order and none under another; every key where absent.
+    prefixes: Option<Arc<[Vec<u8>]>>,
     reverse: bool,
     scanned: Option<(u32, Vec<u8>)>,
     chrono: BlockScan,
@@ -835,14 +837,14 @@ impl<'file> BlockRows<'file> {
     pub(crate) fn new(
         pages: Pages<'file>,
         blocks: RangeInclusive<u32>,
-        prefix: Option<Vec<u8>>,
+        prefixes: Option<Arc<[Vec<u8>]>>,
         direction: Direction,
     ) -> Self {
         Self {
             pages,
             decoding: Decoding::default(),
             blocks,
-            prefix,
+            prefixes,
             reverse: direction == Direction::Reverse,
             scanned: None,
             chrono: BlockScan::default(),
@@ -1096,20 +1098,21 @@ impl<'file> BlockRows<'file> {
     /// Reads once each page whose block span meets the pass's blocks before its cut, and keeps
     /// the rows of its runs that the pass has room for.
     fn walk(&mut self, pass: &mut Pass<'_>) -> Result<(), StoreError> {
-        let index = self.pages.index();
-        let mut page = match self.prefix.as_deref() {
-            _ if index.len() == 0 || pass.window.start > pass.window.end => None,
-            Some(prefix) if self.pages.past(&Bound::Included(prefix)) => None,
-            // A prefix before the first fence, the region's first key, starts at the first
-            // page.
-            Some(prefix) => Some(match index.seek(prefix) {
-                Some(page) => page,
-                None => index.first_fenced(),
-            }),
-            None => Some(index.first_fenced()),
-        };
-        // Bound: advance one fenced page until the prefix, pass or file ends.
-        'pages: while let Some(at) = page {
+        if self.pages.index().len() == 0 || pass.window.start > pass.window.end {
+            return Ok(());
+        }
+        let (prefixes, whole) = (self.prefixes.clone(), [Vec::new()]);
+        // reason: every key starts with the empty prefix.
+        let mut left = prefixes.as_deref().unwrap_or(&whole);
+        let mut page = Some(self.pages.index().first_fenced());
+        // Bound: advance one fenced page until the prefixes, pass or file ends.
+        while let Some(mut at) = page {
+            let Some(prefix) = left.first() else { break };
+            if self.pages.past(&Bound::Included(prefix)) {
+                break;
+            }
+            // reason: a prefix before the region's first key starts at the first page.
+            at = at.max(self.pages.index().seek(prefix).unwrap_or(at));
             if let Some(counted) = &pass.counted {
                 crate::import::require_active(counted.active)?;
             }
@@ -1128,14 +1131,17 @@ impl<'file> BlockRows<'file> {
             for run in 0..runs {
                 let loaded = self.pages.checked(|pages| pages.load(&mut self.decoding, at, run))?;
                 let Some(loaded) = loaded else { break };
-                match self.prefix.as_deref() {
-                    Some(prefix) if !loaded.key().starts_with(prefix) && loaded.key() > prefix => {
-                        break 'pages;
-                    }
-                    Some(prefix) if !loaded.key().starts_with(prefix) => continue,
-                    Some(_) | None => {}
+                let key = loaded.key();
+                // Bound: each pass drops one of the finite prefixes, which ends before `key`.
+                while let [ended, later @ ..] = left
+                    && key > ended.as_slice()
+                    && !key.starts_with(ended)
+                {
+                    left = later;
                 }
-                self.keep_run(pass, loaded)?;
+                if left.first().is_some_and(|sought| key.starts_with(sought)) {
+                    self.keep_run(pass, loaded)?;
+                }
             }
         }
         Ok(())

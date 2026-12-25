@@ -160,7 +160,7 @@ pub(crate) fn as_of_blocks<'reply, Blocks: Iterator<Item = u32>>(
     reply: &'reply mut Vec<u8>,
     control: Option<&StatementControl>,
 ) -> Result<Vec<Option<file::RowRef<'reply>>>> {
-    let key = bytes::Bytes::copy_from_slice(entry_prefix(entry));
+    let key = bytes::Bytes::copy_from_slice(entry.prefix());
     let pairs = blocks.map(|block| (Some(key.clone()), block)).collect();
     let (rows, reads) =
         client.borrow_pairs(entry, pairs, provenance, reply).map_err(error::remote("point"))?;
@@ -237,12 +237,12 @@ impl Capture {
         kind: file::Storage,
         blocks: BlockSet,
         direction: Direction,
-        prefix: Option<Vec<u8>>,
+        prefixes: Option<Vec<Vec<u8>>>,
         relation: &'static str,
     ) -> Result<Self> {
         let id = self
             .client
-            .scan(self.id, kind, blocks, direction, prefix)
+            .scan(self.id, kind, blocks, direction, prefixes)
             .map_err(|error| error.into_error().context(relation))?;
         Ok(Self { client: Arc::clone(&self.client), id })
     }
@@ -313,7 +313,7 @@ pub(crate) fn point(
 
 /// The key of `entry` that `suffix` completes.
 pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
-    [entry_prefix(entry), suffix].concat()
+    [entry.prefix(), suffix].concat()
 }
 
 /// What types the values of a point read.
@@ -328,14 +328,6 @@ fn point_typed(
         aligned,
         removed: None,
     })
-}
-
-/// The key prefix of `entry`'s items: a main entry's key, and none for the others.
-fn entry_prefix(entry: &Entry) -> &[u8] {
-    match entry {
-        Entry::Main(key) => key.bytes(),
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
-    }
 }
 
 /// Reads bodies directly or through the signer's postings where its index is declared.
@@ -826,12 +818,22 @@ impl Scan {
         detail.push_str(&blocks);
         if self.source.inputs.iter().any(Input::indexed) {
             detail.push_str(", index key given");
-        } else if let Read::Point { entry, block: _, blocks: _, provenance: _ } = &first.read {
-            let targets = self.targets(entry, first.typed.as_deref())?;
-            let exact = targets.iter().all(|target| target.exact);
+        } else if first.entry().is_some() {
+            let mut read = None;
+            // reason: a key may fit the declaration of a later input only.
+            for input in &self.source.inputs {
+                let Some(entry) = input.entry() else { continue };
+                let targets = self.targets(entry, input.typed.as_deref())?;
+                if !targets.is_empty() {
+                    read = Some((entry, targets));
+                    break;
+                }
+            }
+            let Some((entry, targets)) = read else { return Ok(None) };
+            // reason: the changes of a whole key are read as those under a prefix.
+            let exact = first.point_read().is_some() && targets.iter().all(|target| target.exact);
             match (targets.as_slice(), exact) {
-                ([], _) => return Ok(None),
-                ([target], _) if target.key.len() == entry_prefix(entry).len() => {}
+                ([target], _) if target.key.len() == entry.prefix().len() => {}
                 ([_], true) => detail.push_str(", key given"),
                 ([_], false) => detail.push_str(", key prefix given"),
                 (_, true) => write!(detail, ", {} keys given", targets.len())?,
@@ -840,8 +842,6 @@ impl Scan {
             if self.pruning.computed_keys(|name| name.starts_with("key_"))?.is_some() {
                 detail.push_str(", filter on keys computed during execution");
             }
-        } else if first.typed.as_ref().is_some_and(|typed| !typed.prefix.is_empty()) {
-            detail.push_str(", key prefix given");
         }
         predicate::describe(&mut detail, self.reverse, self.fetch, self.predicate.as_deref())?;
         Ok(Some(detail))
@@ -960,7 +960,7 @@ impl ExecutionPlan for Scan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block" || (point && (name == "value" || name.starts_with("key_"))),
+            |name| name == "block" || name.starts_with("key_") || (point && name == "value"),
             |scan| &mut scan.pruning,
         ))
     }
@@ -1125,6 +1125,18 @@ impl Input {
         };
         *blocks = blocks.within(part);
         if blocks.is_empty() { None } else { Some(input) }
+    }
+
+    /// The entry whose rows it reads itself.
+    const fn entry(&self) -> Option<&Entry> {
+        match &self.read {
+            Read::Point { entry, block: _, blocks: _, provenance: _ }
+            | Read::Range {
+                kind: file::Storage::Changes(entry) | file::Storage::Snapshot(entry),
+                blocks: _,
+            } => Some(entry),
+            Read::Missing { blocks: _ } | Read::Indexed { postings: _, blocks: _ } => None,
+        }
     }
 
     fn point_read(&self) -> Option<u32> {

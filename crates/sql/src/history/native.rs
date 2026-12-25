@@ -489,13 +489,15 @@ pub(crate) fn rows(
             let (captured, covered) =
                 Capture::entered(client, entry, remaining, direction, relation)?;
             let blocks = remaining.take(usize::MAX, &covered, direction);
-            if !has_writes(client, typed, &blocks.hull())? {
+            let targets = reading.scan.targets(entry, typed)?;
+            if targets.is_empty() || !has_writes(client, typed, &blocks.hull())? {
                 client
                     .require(captured.id, BTreeSet::from([entry.clone()]), blocks.hull())
                     .map_err(|error| error.into_error().context("history"))?;
                 return Ok(None);
             }
-            file_rows(&FileInput { index, view: &captured, kind, typed }, blocks, reading).map(Some)
+            let input = FileInput { index, view: &captured, kind, typed, targets };
+            file_rows(input, blocks, reading).map(Some)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
         Read::Point { entry, block, blocks, provenance } => {
@@ -566,18 +568,24 @@ struct FileInput<'input> {
     view: &'input Capture,
     kind: &'input Storage,
     typed: Option<&'input Typed>,
+    targets: Vec<Target>,
 }
 
-fn file_rows(file: &FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Result<Source> {
-    let FileInput { index, view, kind, typed } = *file;
+fn file_rows(input: FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Result<Source> {
+    let FileInput { index, view, kind, typed, targets } = input;
     let Reading { context, scan, counters, batch_size: _ } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
     let direction = scan.reverse;
-    let prefix = typed
-        .filter(|typed| !typed.prefix.is_empty())
-        .map(|typed| history::slot(entry, &typed.prefix));
-    let cursor = view.scan(kind.clone(), blocks, direction, prefix, relation)?;
+    let mut prefixes: Vec<_> = targets.into_iter().map(|target| target.key).collect();
+    // reason: a list that fills a request is left to the filter that named it.
+    if prefixes.iter().map(Vec::len).sum::<usize>() > boundary::MAX_REQUEST_BYTES / 2 {
+        let sought = typed.map(|typed| typed.prefix.as_slice()).unwrap_or_default();
+        prefixes = vec![history::slot(entry, sought)];
+    }
+    let whole = prefixes.iter().any(|prefix| prefix == history::entry_prefix(entry));
+    let prefixes = if whole { None } else { Some(prefixes) };
+    let cursor = view.scan(kind.clone(), blocks, direction, prefixes, relation)?;
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {
             matches!(typed.declared, history::Declared::Storage(_)) && typed.removed.is_none()
@@ -665,8 +673,8 @@ impl KeyWrites {
     /// Returns the next bounded delivery of writes of this key, or `None` when every D1 sub-span
     /// has ended.
     pub(crate) fn next_batch(&mut self, bound: NonZeroUsize) -> Result<Option<Vec<KeyWrite>>> {
-        let key = history::entry_prefix(&self.entry);
-        // Bound: each pass advances the open cursor or pops one finite D1 span until output or EOF.
+        let key = self.entry.prefix();
+        // Bound: each pass takes a delivery or enters blocks until output or their end.
         loop {
             if self.cursor.is_none() {
                 let Some(span) = self.spans.pop() else { return Ok(None) };
@@ -674,7 +682,7 @@ impl KeyWrites {
                     Storage::Changes(self.entry.clone()),
                     BlockSet::from(span),
                     self.direction,
-                    Some(Vec::from(key)),
+                    Some(vec![Vec::from(key)]),
                     "events",
                 )?;
                 self.cursor = Some(cursor);

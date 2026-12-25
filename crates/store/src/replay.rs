@@ -73,7 +73,7 @@ struct Region {
     rows: BlockRows<'static>,
 }
 
-const _: () = assert!(size_of::<Region>() == 720, "a region holds its block reader inline");
+const _: () = assert!(size_of::<Region>() == 712, "a region holds its block reader inline");
 
 impl Received {
     /// Opens `file` as `chain`'s Changes file over `range`. Its regions' readers together hold at

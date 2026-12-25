@@ -1129,7 +1129,7 @@ requests! {
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
-    StartScan scan(id: Handle, storage: file::Storage, blocks: BlockSet, direction: Direction, prefix: Option<Vec<u8>>) -> Handle;
+    StartScan scan(id: Handle, storage: file::Storage, blocks: BlockSet, direction: Direction, prefixes: Option<Vec<Vec<u8>>>) -> Handle;
     Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Vec<Version>, Progress);
     Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
     BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Vec<Vec<u8>>, (u64, u64, u64));
@@ -1664,16 +1664,21 @@ impl Node {
     }
 
     fn scan(&mut self, request: StartScan, _charge: &Charge) -> Answer<StartScan> {
-        let StartScan { id, storage, blocks, direction, prefix } = request;
+        let StartScan { id, storage, blocks, direction, prefixes } = request;
         let inputs = self.history_inputs(id)?;
         let mut owner = self.budget.charge(0)?;
         owner.grow(
             storage.encoded_size()
                 + blocks.encoded_size()
-                + prefix.encoded_size()
+                + prefixes
+                    .iter()
+                    .flatten()
+                    .map(|held| size_of_val(held) + held.len())
+                    .sum::<usize>()
                 + inputs.encoded_size(),
         )?;
-        let scan = Scan::new(inputs.clone(), storage, blocks, direction, prefix, owner);
+        let scan =
+            Scan::new(inputs.clone(), storage, blocks, direction, prefixes.map(Arc::from), owner);
         let history = self.view().history(&self.head, inputs, Some(&self.budget))?;
         drop(scan.open(&history)?);
         self.keep(scan, Capture::Scan)

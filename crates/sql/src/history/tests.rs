@@ -1789,8 +1789,12 @@ async fn typed_extremes_survive_native_sql() {
 
 /// The stored rows of `entry` at `block`: key, write block and value.
 fn state_rows(session: &Session, entry: &Entry, block: u32) -> Vec<(Vec<u8>, u32, Vec<u8>)> {
-    let prefixes = vec![Vec::from(history::entry_prefix(entry))];
-    let columns = shukuzo_store::import::Columns { keys: true, values: true };
+    let prefixes = vec![Vec::from(entry.prefix())];
+    let columns = shukuzo_store::import::Columns {
+        keys: true,
+        blocks: shukuzo_store::availability::Provenance::Reported,
+        values: true,
+    };
     let (page, _) = session
         .client()
         .as_of_rows(
