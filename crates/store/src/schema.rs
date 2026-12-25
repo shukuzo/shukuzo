@@ -134,7 +134,6 @@ fn width(data_type: &DataType, depth: Depth) -> usize {
     }
 }
 
-const BATCH_ROWS: usize = 1024;
 /// Rows scheduled by the fixed decoder and queued-output slots, including validity.
 ///
 /// Each wide enum row holds every variant's slots. Workspace and variable payloads remain
@@ -145,7 +144,7 @@ pub fn batch_rows(fields: &SchemaRef) -> usize {
         .iter()
         .fold(0_usize, |sum, field| sum.saturating_add(width(field.data_type(), decode::ARROW)));
     // reason: reserve decoder capacity and the bounded output within BATCH_BYTES.
-    (crate::import::BATCH_BYTES / 8 / width.max(1)).clamp(1, BATCH_ROWS)
+    (crate::import::BATCH_BYTES / 8 / width.max(1)).max(1)
 }
 
 /// The fields of a body file whose value column is `value`.
