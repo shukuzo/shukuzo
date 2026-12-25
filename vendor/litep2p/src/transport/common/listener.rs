@@ -31,7 +31,7 @@ use hickory_resolver::{
 };
 use multiaddr::{Multiaddr, Protocol};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 
 use std::{
@@ -53,6 +53,13 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Receive buffer bound requested on accepted P2P TCP sockets (256 KiB requested; doubled and
 /// clamped by Linux `net.core.rmem_max`, e.g. 425,984 B effective at default 212,992 B `rmem_max`).
 const ACCEPTED_RECV_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Probes that end a connection whose peer went away without closing it, which is how every
+/// connection looks to a machine that wakes from sleep.
+pub(crate) const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
+    .with_time(Duration::from_secs(30))
+    .with_interval(Duration::from_secs(10))
+    .with_retries(3);
 
 /// Address type.
 #[derive(Debug)]
@@ -466,6 +473,7 @@ fn configure_accepted_socket(stream: &TcpStream) -> io::Result<()> {
     let sock = socket2::SockRef::from(stream);
     sock.set_linger(Some(Duration::ZERO))?;
     sock.set_recv_buffer_size(ACCEPTED_RECV_BUFFER_BYTES)?;
+    sock.set_tcp_keepalive(&KEEPALIVE)?;
     Ok(())
 }
 
@@ -1092,6 +1100,8 @@ mod tests {
         let (stream, _) = accepted.unwrap().unwrap();
         let sock = socket2::SockRef::from(&stream);
         assert_eq!(sock.linger().unwrap(), Some(Duration::ZERO));
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.keepalive_time().unwrap(), Duration::from_secs(30));
         let rcvbuf = sock.recv_buffer_size().unwrap();
         assert!(
             (ACCEPTED_RECV_BUFFER_BYTES..=2 * ACCEPTED_RECV_BUFFER_BYTES).contains(&rcvbuf),

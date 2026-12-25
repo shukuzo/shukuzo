@@ -24,7 +24,9 @@ use crate::{
     config::Role,
     error::{AddressError, Error, NegotiationError},
     transport::{
-        common::listener::{DialAddresses, GetSocketAddr, SocketListener, WebSocketAddress},
+        common::listener::{
+            DialAddresses, GetSocketAddr, SocketListener, WebSocketAddress, KEEPALIVE,
+        },
         manager::TransportHandle,
         websocket::{
             config::Config,
@@ -245,6 +247,7 @@ impl WebSocketTransport {
         }
         socket.set_nonblocking(true)?;
         socket.set_nodelay(nodelay)?;
+        socket.set_tcp_keepalive(&KEEPALIVE)?;
 
         match dial_addresses.local_dial_address(&remote_address.ip()) {
             Ok(Some(dial_address)) => {

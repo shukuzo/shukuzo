@@ -25,7 +25,9 @@ use crate::{
     config::Role,
     error::{DialError, Error},
     transport::{
-        common::listener::{DialAddresses, GetSocketAddr, SocketListener, TcpAddress},
+        common::listener::{
+            DialAddresses, GetSocketAddr, SocketListener, TcpAddress, KEEPALIVE,
+        },
         manager::TransportHandle,
         tcp::{
             config::Config,
@@ -204,6 +206,7 @@ impl TcpTransport {
         }
         socket.set_nonblocking(true)?;
         socket.set_nodelay(nodelay)?;
+        socket.set_tcp_keepalive(&KEEPALIVE)?;
 
         match dial_addresses.local_dial_address(&remote_address.ip()) {
             Ok(Some(dial_address)) => {
