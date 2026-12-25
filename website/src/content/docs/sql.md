@@ -108,6 +108,8 @@ Arrow Flight SQL clients connect over plain gRPC:
 
 Parameters use `$1`, `$2`, … (`?` is refused, including in JDBC). Prepared statements are stateless, so clients must pass back the handle returned by `DoPut` (JDBC 17+, ADBC 12+, arrow-rs 52+). The `shukuzo-at` request header pins a finalized block by number or 0x-prefixed hash. `shukuzo.status` is in schema metadata and `shukuzo-cost` in gRPC trailers.
 
+The same port answers gRPC-Web (`application/grpc-web+proto`), so a browser can query it through an HTTP/2 proxy with TLS. The last message of an answer, marked `0x80`, carries the trailers. An answer that ends without it is incomplete. An error before the first message has its status in the response headers instead.
+
 To run a query in one round trip instead of `GetFlightInfo` followed by `DoGet`, send `CommandStatementQuery` (or `CommandPreparedStatementQuery`) packed in `google.protobuf.Any` directly as the `DoGet` ticket, with `shukuzo-at` in request metadata if needed:
 
 ```rust

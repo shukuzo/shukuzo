@@ -9,8 +9,9 @@ use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandGetTableTypes, CommandStatementQuery, ProstMessageExt as _};
-use arrow_flight::{FlightData, FlightDescriptor};
+use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use futures::TryStreamExt as _;
+use http_body_util::BodyExt as _;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
 use shukuzo_node::boundary::wire::{FlightExecRequest, WireError};
@@ -24,6 +25,7 @@ use shukuzo_workers::pool::{Limits, Supervisor, channel};
 use substrate_prometheus_endpoint::Registry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tonic::codegen::Service as _;
 
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
@@ -63,6 +65,7 @@ pub(crate) fn main() -> ExitCode {
         first_complete_message_keeps_a_stream_open().await;
         answered_streams_keep_the_connection_for_a_later_request().await;
         immediate_follow_up_after_end_or_cancel_sees_released_grant().await;
+        a_web_answer_carries_its_trailers_in_the_body().await;
     });
     println!("shukuzo-flight integration tests: ok");
     ExitCode::SUCCESS
@@ -145,8 +148,9 @@ async fn server_with_budget(
     shukuzo_workers::pool::Started,
 ) {
     let (pool, started, task, reads, blocking) = start_pool(&store, query_memory).await;
+    // One test holds five statements at once.
     let (server, loopback) =
-        shukuzo_flight::flight::loopback_server(store, pool.clone(), reads, blocking, 4, metrics);
+        shukuzo_flight::flight::loopback_server(store, pool.clone(), reads, blocking, 5, metrics);
     (server, task, loopback, pool, started)
 }
 
@@ -367,13 +371,14 @@ async fn unread_flight_output_releases_its_statement() {
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
         .unwrap()
         .initial_stream_window_size(WINDOW);
-    let channel = endpoint.connect().await.unwrap();
-    let mut client = FlightServiceClient::new(channel);
+    let mut channel = endpoint.connect().await.unwrap();
+    let mut client = FlightServiceClient::new(channel.clone());
     let rows = 6 * ROWS;
     let descriptor = series(rows);
     let info = client.get_flight_info(descriptor.clone()).await.unwrap().into_inner();
     let ticket = info.endpoint.first().unwrap().ticket.clone().unwrap();
     let stalled = client.do_get(ticket.clone()).await.unwrap().into_inner();
+    let stalled_web = web(&mut channel, &ticket).await;
     let reset = client.do_get(ticket.clone()).await.unwrap().into_inner();
     let schema = client.get_schema(descriptor).await.unwrap().into_inner();
     assert!(!schema.schema.is_empty());
@@ -386,7 +391,14 @@ async fn unread_flight_output_releases_its_statement() {
     )
     .await;
     assert_eq!(row_count(&received).await, rows);
-    assert_eq!(ended(), 4, "an unread DoGet still holds its statement");
+    // The reader can see its answer end before the server has dropped that answer.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while ended() < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an unread DoGet still holds its statement");
     let status = stalled.try_collect::<Vec<_>>().await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert_eq!(
@@ -396,8 +408,10 @@ async fn unread_flight_output_releases_its_statement() {
             sockets::KEEPALIVE_TIMEOUT.as_secs()
         )
     );
+    // Trailers would be one more message for a client that takes none.
+    let _reset = stalled_web.into_body().collect().await.unwrap_err();
     drop(reset);
-    drop(client);
+    drop((client, channel));
     // HTTP/2 still holds the piece the raw client has no window for; its connection frees it.
     ping(&mut unread).await;
     tokio::time::sleep_until(opened + sockets::KEEPALIVE).await;
@@ -672,4 +686,64 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     }
     drop((fast_s, ctrl_s, admit));
     let _ = supervisor_task.await;
+}
+
+/// Sends `ticket` as a gRPC-Web `DoGet`.
+async fn web(
+    channel: &mut tonic::transport::Channel,
+    ticket: &Ticket,
+) -> http::Response<tonic::body::Body> {
+    let mut message = vec![0];
+    message.extend_from_slice(&u32::try_from(ticket.encoded_len()).unwrap().to_be_bytes());
+    ticket.encode(&mut message).unwrap();
+    let request = http::Request::post("/arrow.flight.protocol.FlightService/DoGet")
+        .header("content-type", "application/grpc-web")
+        .body(tonic::body::Body::new(http_body_util::Full::from(message)))
+        .unwrap();
+    core::future::poll_fn(|cx| channel.poll_ready(cx)).await.unwrap();
+    let answer = channel.call(request).await.unwrap();
+    assert_eq!(answer.headers()["content-type"], "application/grpc-web+proto");
+    answer
+}
+
+/// The trailers in the last message of a gRPC-Web answer, which starts with a schema.
+async fn web_trailers(answer: http::Response<tonic::body::Body>) -> String {
+    let body = answer.into_body().collect().await.unwrap();
+    assert!(body.trailers().is_none());
+    let body = body.to_bytes();
+    let mut frames = Vec::new();
+    let mut rest = body.as_ref();
+    while let Some(([kind, length @ ..], next)) = rest.split_first_chunk::<5>() {
+        let length = usize::try_from(u32::from_be_bytes(*length)).unwrap();
+        let (frame, next) = next.split_at_checked(length).unwrap();
+        frames.push((*kind, frame));
+        rest = next;
+    }
+    assert_eq!(rest, b"");
+    let [(0, _schema), .., (0x80, trailers)] = frames[..] else {
+        panic!("no trailers after the schema: {frames:?}")
+    };
+    String::from_utf8(trailers.to_vec()).unwrap()
+}
+
+async fn a_web_answer_carries_its_trailers_in_the_body() {
+    let (_directory, store) = store();
+    let (server, supervisor, loopback) = server_over(store, None).await;
+    let (address, task) = start(server, sockets::FIRST_REQUEST).await;
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let mut channel = endpoint.connect().await.unwrap();
+    for (divisor, status, detail) in [
+        ("i", "grpc-status: 0\r\n", "shukuzo-cost: "),
+        ("i - 1", "grpc-status: 3\r\n", "grpc-message: "),
+    ] {
+        let sql = format!("SELECT 1 / ({divisor}) FROM generate_series(1, 2) AS series(i)");
+        let answer = web(&mut channel, &Ticket::new(sql_descriptor(&sql).cmd)).await;
+        let trailers = web_trailers(answer).await;
+        assert!(trailers.contains(status) && trailers.contains(detail), "{trailers}");
+    }
+    drop(channel);
+    task.abort();
+    let _ = task.await;
+    drop(loopback);
+    let _ = supervisor.await;
 }

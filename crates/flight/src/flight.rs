@@ -945,13 +945,14 @@ impl Outputs {
         self.lock().allocate_key()
     }
 
-    /// Parks `answer` while the client takes the piece it yielded, and returns the piece's key.
-    fn park(&self, key: u64, answer: Answer) -> u64 {
+    /// Parks what is left of an answer while the client takes the piece it yielded, and returns
+    /// the piece's key.
+    fn park(&self, key: u64, left: Option<Answer>) -> u64 {
         let (piece, wake) = {
             let mut pending_guard = self.lock();
             let now = Instant::now();
             let until = now + sockets::KEEPALIVE_TIMEOUT;
-            pending_guard.blocked.push_back(Blocked { key, until, answer });
+            pending_guard.blocked.extend(left.map(|answer| Blocked { key, until, answer }));
             let piece = pending_guard.allocate_key();
             let _ = pending_guard.pieces.insert(piece, now + PIECE_WAIT);
             (piece, pending_guard.idle.take())
@@ -998,18 +999,25 @@ struct Output {
     active: Option<Answer>,
     /// Pending async piece charge while the background grower preempts a query worker.
     charging: Option<BoxFuture<Memory, Status>>,
-    /// Set once trailers ended the answer early.
+    /// Set once the answer has yielded all it had, or a status that ended it early.
     done: bool,
+    /// Whether the trailers are the answer's last message.
+    web: bool,
     outputs: Arc<Outputs>,
     budget: Arc<Budget>,
 }
 
 impl Output {
     /// Ends an answer whose headers are already sent.
-    fn end(&mut self, status: &Status) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+    fn end(&mut self, status: Status) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         self.done = true;
         self.active = None;
         self.charging = None;
+        // reason: the trailers of a gRPC-Web answer are data, which the client may never take and
+        // which may fall inside a message, so an error resets the stream.
+        if self.web {
+            return Poll::Ready(Some(Err(status)));
+        }
         let mut trailers = http::HeaderMap::new();
         status.add_header(&mut trailers)?;
         Poll::Ready(Some(Ok(Frame::trailers(trailers))))
@@ -1044,6 +1052,18 @@ impl Drop for Output {
 }
 
 type FramePoll = Poll<Option<Result<Frame<Bytes>, Status>>>;
+
+const GRPC_WEB: &str = "application/grpc-web+proto";
+
+/// The message that carries the trailers of a gRPC-Web answer, which its first byte marks.
+fn web_trailers(trailers: &http::HeaderMap) -> Bytes {
+    let fields = trailers
+        .iter()
+        .flat_map(|(name, value)| [name.as_str().as_bytes(), b": ", value.as_bytes(), b"\r\n"]);
+    let fields = fields.collect::<Vec<_>>().concat();
+    let length = u32::try_from(fields.len()).expect("trailers fit a message");
+    Bytes::from([&[0x80][..], &length.to_be_bytes(), &fields].concat())
+}
 
 impl Input {
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Option<FramePoll> {
@@ -1117,7 +1137,7 @@ impl hyper::body::Body for Output {
             this.active = this.outputs.take(this.key);
         }
         let Some(answer) = &mut this.active else {
-            return this.end(&Status::deadline_exceeded(format!(
+            return this.end(Status::deadline_exceeded(format!(
                 "The client took no more than {WINDOW} bytes of this result in {} seconds, so the node ended it.",
                 sockets::KEEPALIVE_TIMEOUT.as_secs()
             )));
@@ -1128,6 +1148,10 @@ impl hyper::body::Body for Output {
             };
             match frame?.into_data() {
                 Ok(data) => answer.remaining = data,
+                Err(frame) if this.web => {
+                    let trailers = frame.into_trailers().expect("a frame holds data or trailers");
+                    answer.remaining = web_trailers(&trailers);
+                }
                 Err(frame) => return Poll::Ready(Some(Ok(frame))),
             }
         }
@@ -1135,14 +1159,16 @@ impl hyper::body::Body for Output {
         let ready = this.poll_piece_memory(bytes, cx);
         let memory = match core::task::ready!(ready) {
             Ok(memory) => memory,
-            Err(status) => return this.end(&status),
+            Err(status) => return this.end(status),
         };
         let active = this.active.as_mut().expect("the active answer remained installed");
         // Copy every yielded piece: tonic reuses a growing BytesMut across frames, so any uncopied
         // slice can pin the largest encoded batch in h2's send queue after the statement ends.
         let data = Vec::from(active.remaining.split_to(bytes).as_ref());
         let parked = this.active.take().expect("the active answer supplied the data");
-        let key = this.outputs.park(this.key, parked);
+        this.done = parked.remaining.is_empty() && parked.body.is_end_stream();
+        let left = if this.done { None } else { Some(parked) };
+        let key = this.outputs.park(this.key, left);
         let piece = Piece { data, key, outputs: Arc::clone(&this.outputs), memory };
         Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(piece)))))
     }
@@ -1276,6 +1302,9 @@ impl Service<http::Request<Body>> for Requests {
             .remove::<<Socket as Connected>::ConnectInfo>()
             .expect("the Flight socket attaches its connection");
         connection.request();
+        let web = req.headers().get(http::header::CONTENT_TYPE).is_some_and(|content| {
+            [GRPC_WEB.as_bytes(), b"application/grpc-web"].contains(&content.as_bytes())
+        });
         let budget = Arc::clone(&self.budget);
         let [received, reply] = [(); 2].map(|()| {
             Arc::new(Memory::try_new(&budget, 0).expect("a budget always holds no bytes"))
@@ -1292,18 +1321,20 @@ impl Service<http::Request<Body>> for Requests {
         });
         let response = self.answer(request);
         Box::pin(async move {
-            let response = response.await?;
-            let key = outputs.allocate_key();
-            Ok(response.map(|body| {
-                Body::new(Output {
-                    key,
-                    active: Some(Answer { body, remaining: Bytes::new(), memory }),
-                    charging: None,
-                    done: false,
-                    outputs,
-                    budget,
-                })
-            }))
+            let mut response = response.await?.map(|body| Output {
+                key: outputs.allocate_key(),
+                active: Some(Answer { body, remaining: Bytes::new(), memory }),
+                charging: None,
+                done: false,
+                web,
+                outputs,
+                budget,
+            });
+            if web {
+                let content = http::HeaderValue::from_static(GRPC_WEB);
+                let _ = response.headers_mut().insert(http::header::CONTENT_TYPE, content);
+            }
+            Ok(response.map(Body::new))
         })
     }
 }
@@ -1648,6 +1679,7 @@ mod tests {
             active: Some(answer(data)),
             charging: None,
             done: false,
+            web: false,
             outputs: Arc::clone(outputs),
             budget: Arc::clone(budget),
         }
@@ -1909,6 +1941,25 @@ mod tests {
         let oversized = call(vec![Bytes::from_static(&[0, 255, 255, 255, 255])]).await.unwrap();
         assert_eq!(oversized.headers()["grpc-status"], "11");
         assert_eq!(peak_guard.bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_web_call_holds_no_more_than_its_trailers() {
+        let budget = budget(1 << 24);
+        let (server, _fast, _control) = idle_server();
+        let mut service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let sql = "x".repeat(1 << 20);
+        let body = body(&[message(&sql_ticket(&sql))], None).await;
+        let mut request = request(body, "DoGet", &Arc::default());
+        let web = http::HeaderValue::from_static(crate::flight::GRPC_WEB);
+        let _ = request.headers_mut().insert(http::header::CONTENT_TYPE, web);
+        let mut answer = service.call(request).await.unwrap().into_body();
+        // HTTP/2 holds the frame, and with it the body, until the client grants a window.
+        let trailers = answer.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(trailers.starts_with(&[0x80]) && answer.is_end_stream());
+        assert_eq!(budget.limit() - budget.remaining(), trailers.len());
+        drop(trailers);
+        assert_eq!(budget.remaining(), budget.limit());
     }
 
     #[tokio::test]
