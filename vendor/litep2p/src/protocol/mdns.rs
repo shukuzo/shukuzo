@@ -135,7 +135,6 @@ impl Mdns {
         )?;
         socket.set_multicast_loop_v4(true)?;
         socket.set_multicast_ttl_v4(255)?;
-        socket.join_multicast_v4(&IPV4_MULTICAST_ADDRESS, &Ipv4Addr::UNSPECIFIED)?;
         socket.set_nonblocking(true)?;
 
         let mut query_interval = tokio::time::interval(config.query_interval);
@@ -172,6 +171,12 @@ impl Mdns {
     /// Send mDNS query on the network.
     async fn on_outbound_request(&mut self) -> crate::Result<()> {
         tracing::debug!(target: LOG_TARGET, "send outbound query");
+
+        // Joined here because a machine can start without a network or move to another one.
+        match self.socket.join_multicast_v4(IPV4_MULTICAST_ADDRESS, Ipv4Addr::UNSPECIFIED) {
+            Err(error) if error.kind() != std::io::ErrorKind::AddrInUse => return Err(error.into()),
+            _ => {}
+        }
 
         let mut packet = Packet::new_query(self.next_query_id());
 
