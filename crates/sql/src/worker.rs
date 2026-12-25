@@ -5,11 +5,14 @@ use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray, StringBuilder};
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, Int32Array, OffsetSizeTrait, RecordBatch, StringArray,
+    StringBuilder,
+};
 use arrow::compute::kernels::comparison;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::IpcWriteOptions;
-use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
+use arrow_flight::encode::{self, DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::metadata::{
     GetTablesBuilder, SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder,
@@ -145,10 +148,8 @@ fn warmup(state: &SessionState) -> Result<(), WorkerError> {
         let physical = state.create_physical_plan(&logical).await?;
         let stream = datafusion::physical_plan::execute_stream(physical, state.task_ctx())?;
         let schema = stream.schema();
-        let mut encoded = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .with_dictionary_handling(DictionaryHandling::Resend)
-            .build(stream.map_err(|error| FlightError::from(sql_error(&error))));
+        let mut encoded =
+            encoded(schema, stream.map_err(|error| FlightError::from(sql_error(&error))));
         // Bound: drains the finite single-row warmup stream.
         while let Some(item) = encoded.next().await {
             let _ = item.map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -303,6 +304,90 @@ fn send_flight_data(client: &Client, data: &FlightData) -> Result<(), Status> {
     client.send_flight_data(data).map_err(|error| sql_error(&error.into_error()))
 }
 
+/// The values that lists with these `offsets` name, out of those their batch shares.
+fn listed<Offset: OffsetSizeTrait>(offsets: &[Offset], values: &ArrayRef) -> ArrayRef {
+    let [start, end] = [offsets.first(), offsets.last()]
+        .map(|offset| offset.expect("lists have one offset more than rows").as_usize());
+    values.slice(start, end - start)
+}
+
+/// The bytes the rows of `batch`, a slice of one of `whole` rows, take in a message.
+#[expect(clippy::wildcard_enum_match_arm, reason = "this match names the nested Arrow layouts")]
+fn row_bytes(batch: &RecordBatch, whole: usize) -> Result<usize, FlightError> {
+    let mut bytes = 0;
+    let mut arrays = Vec::from(batch.columns());
+    // Bound: each pass measures one array of the finite nesting of the columns.
+    while let Some(array) = arrays.pop() {
+        let rows = array.len();
+        match array.data_type() {
+            DataType::List(_) => {
+                let list = array.as_list::<i32>();
+                bytes += rows * size_of::<i32>();
+                arrays.push(listed(list.offsets(), list.values()));
+            }
+            DataType::LargeList(_) => {
+                let list = array.as_list::<i64>();
+                bytes += rows * size_of::<i64>();
+                arrays.push(listed(list.offsets(), list.values()));
+            }
+            DataType::Map(_, _) => {
+                let map = array.as_map();
+                bytes += rows * size_of::<i32>();
+                arrays.extend([map.keys(), map.values()].map(|side| listed(map.offsets(), side)));
+            }
+            DataType::FixedSizeList(_, _) => {
+                arrays.push(Arc::clone(array.as_fixed_size_list().values()));
+            }
+            DataType::Struct(_) => arrays.extend_from_slice(array.as_struct().columns()),
+            // The dictionary itself is a message of its own.
+            DataType::Dictionary(_, _) => bytes += rows * size_of::<i64>(),
+            // Every message carries all the items, so a cut saves nothing of them.
+            DataType::ListView(_) | DataType::LargeListView(_) => bytes += rows * size_of::<u128>(),
+            // A slice reports the values of its whole batch.
+            DataType::RunEndEncoded(_, _) | DataType::Union(_, _) => {
+                let shared = array.to_data().get_slice_memory_size()?;
+                bytes += shared / whole * batch.num_rows();
+            }
+            _ => bytes += array.to_data().get_slice_memory_size()?,
+        }
+    }
+    Ok(bytes)
+}
+
+/// Halves `batch` until each part fits a message or is one row.
+fn parts(batch: RecordBatch) -> Result<Vec<RecordBatch>, FlightError> {
+    let whole = batch.num_rows();
+    let mut fitting = Vec::new();
+    let mut left = vec![batch];
+    // Bound: each pass keeps a part or cuts it into two of fewer rows.
+    while let Some(part) = left.pop() {
+        let rows = part.num_rows();
+        if rows > 1 && row_bytes(&part, whole)? > encode::GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES {
+            left.push(part.slice(rows / 2, rows - rows / 2));
+            left.push(part.slice(0, rows / 2));
+        } else {
+            fitting.push(part);
+        }
+    }
+    Ok(fitting)
+}
+
+/// Encodes `batches` in messages cut by the size of their rows. The encoder's own cut gives every
+/// message as many rows as the next, however large they are.
+fn encoded<Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static>(
+    schema: arrow::datatypes::SchemaRef,
+    batches: Batches,
+) -> FlightDataEncoder {
+    let cut = batches
+        .map(|batch| batch.and_then(parts))
+        .map_ok(|fitting| stream::iter(fitting.into_iter().map(Ok)));
+    FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .with_dictionary_handling(DictionaryHandling::Resend)
+        .with_max_flight_data_size(usize::MAX)
+        .build(cut.try_flatten())
+}
+
 fn send_batches<
     Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
 >(
@@ -311,10 +396,7 @@ fn send_batches<
     schema: arrow::datatypes::SchemaRef,
     batches: Batches,
 ) -> Result<(), Status> {
-    let mut encoded = FlightDataEncoderBuilder::new()
-        .with_schema(schema)
-        .with_dictionary_handling(DictionaryHandling::Resend)
-        .build(batches);
+    let mut encoded = encoded(schema, batches);
     // Bound: one IPC message per pass until the finite statement stream ends.
     while let Some(item) = rt.block_on(encoded.next()) {
         send_flight_data(client, &item.map_err(Status::from)?)?;

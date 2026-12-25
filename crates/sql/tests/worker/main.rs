@@ -802,6 +802,7 @@ async fn read_only_wording_and_decimal_division() {
         );
     }
     result_message_above_max_result_bytes_refused(&running).await;
+    large_rows_beside_small_ones_are_sent(&running).await;
     running.shutdown().await;
 }
 
@@ -858,6 +859,26 @@ async fn result_message_above_max_result_bytes_refused(running: &RunningServer) 
     let error = run_sql(&running.server, &sql).await.unwrap_err();
     assert_eq!(error.code(), Code::ResourceExhausted, "{error}");
     assert!(error.message().contains(&flight::MAX_RESULT_BYTES.to_string()), "{error}");
+}
+
+/// The large rows together pass the bytes of one message.
+async fn large_rows_beside_small_ones_are_sent(running: &RunningServer) {
+    let text = "repeat('a', CASE WHEN i <= 3 THEN 3000000 ELSE 1 END)";
+    for column in [
+        String::from(text),
+        format!("make_array(named_struct('a', {text}))"),
+        String::from("split_part(repeat('a', 5000), 'b', 1)"),
+        String::from("arrow_cast(make_array(repeat('a', 1000)), 'ListView(Utf8)')"),
+        String::from(
+            "arrow_cast(i::text || repeat('a', 1000), 'RunEndEncoded(non-null Int32, Utf8)')",
+        ),
+    ] {
+        let sql = format!("SELECT i, {column} AS value FROM generate_series(1, 4000) AS t(i)");
+        let (batches, _) = run_sql(&running.server, &sql).await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4000, "{column}");
+        // The small rows are not sent one at a time.
+        assert!(batches.len() < 20, "{column}: {} messages", batches.len());
+    }
 }
 
 async fn allocation_refusal_carries_four_exact_figures() {
