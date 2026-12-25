@@ -295,19 +295,18 @@ impl SocketListener {
                             .flat_map(|record| {
                                 record.addr.into_iter().filter_map(|iface_address| {
                                     match (iface_address, address.is_ipv4()) {
-                                        (Addr::V4(inner), true) => Some(SocketAddr::new(
-                                            IpAddr::V4(inner.ip),
-                                            local_address.port(),
-                                        )),
-                                        (Addr::V6(inner), false) => {
-                                            match inner.ip.segments().first() {
-                                                Some(0xfe80) => None,
-                                                _ => Some(SocketAddr::new(
-                                                    IpAddr::V6(inner.ip),
-                                                    local_address.port(),
-                                                )),
-                                            }
-                                        }
+                                        (Addr::V4(inner), true)
+                                            if !inner.ip.is_link_local() =>
+                                            Some(SocketAddr::new(
+                                                IpAddr::V4(inner.ip),
+                                                local_address.port(),
+                                            )),
+                                        (Addr::V6(inner), false)
+                                            if !inner.ip.is_unicast_link_local() =>
+                                            Some(SocketAddr::new(
+                                                IpAddr::V6(inner.ip),
+                                                local_address.port(),
+                                            )),
                                         _ => None,
                                     }
                                 })
