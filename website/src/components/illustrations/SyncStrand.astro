@@ -47,8 +47,7 @@ interface Config {
   name: 'wide' | 'mid' | 'narrow';
   W: number;
   H: number;
-  x0: number; // centre of slot 0
-  p: number; // one slot, in px
+  x0: number; // centre of slot 0, and of the last one from the right edge
   s: number; // block size
   range: number; // blocks per range behind the head
   near: number; // blocks before the head that turn solid with it
@@ -69,7 +68,6 @@ const configs: Config[] = [
     W: 1200,
     H: 460,
     x0: 60,
-    p: 35,
     s: 30,
     range: 8,
     near: 2,
@@ -88,7 +86,6 @@ const configs: Config[] = [
     W: 688,
     H: 484,
     x0: 42,
-    p: 32,
     s: 27,
     range: 4,
     near: 2,
@@ -107,7 +104,6 @@ const configs: Config[] = [
     W: 440,
     H: 420,
     x0: 26,
-    p: 24.25,
     s: 21,
     range: 3,
     near: 2,
@@ -126,7 +122,8 @@ const configs: Config[] = [
 function layout(c: Config) {
   const head0 = 3 * c.range + c.near; // where the head stands at the start
   const n = head0 + ARRIVALS.length + 1;
-  const x = (i: number) => num(c.x0 + i * c.p);
+  const p = (c.W - 2 * c.x0) / (n - 1);
+  const x = (i: number) => num(c.x0 + i * p);
   const slots = Array.from({ length: n }, (_, i) => i);
   // The slot the head leaves at arrival k fills in behind it.
   const arrival = (i: number) => (i >= head0 && i < n - 1 ? ARRIVALS[i - head0] : null);
@@ -156,7 +153,7 @@ function layout(c: Config) {
     return `M${num(a)} ${num(y - 5)}V${num(y)}H${num(b)}V${num(y - 5)}`;
   };
   const left = x(0) - c.s / 2;
-  return { head0, n, x, left, slots, arrival, topTurn, botTurn, botJoin, thread, bracket };
+  return { head0, n, p, x, left, slots, arrival, topTurn, botTurn, botJoin, thread, bracket };
 }
 
 const drawings = configs.map((c) => ({ c, l: layout(c) }));
@@ -173,7 +170,7 @@ const drawings = configs.map((c) => ({ c, l: layout(c) }));
       aria-label="The same chain synced two ways. Substrate executes one block after another from genesis while the head moves away. Shukuzo proves finality to the warp target and builds verified history forward using peer Changes files or execution before handing off at the head."
       data-scene
       data-loop={LOOP}
-      style={`--syncstrand-p:${c.p}px;font-size:${c.font}px`}
+      style={`--syncstrand-p:${num(l.p)}px;font-size:${c.font}px`}
     >
       {/* Top: Substrate. */}
       <text class="lab lab-strong" x={l.left} y={c.font * 2.4}>
@@ -218,7 +215,7 @@ const drawings = configs.map((c) => ({ c, l: layout(c) }));
           the head
         </text>
       </g>
-      <g class="syncstrand-ghost" style={`transform:translateX(${-ARRIVALS.length * c.p}px)`} aria-hidden="true">
+      <g class="syncstrand-ghost" style={`transform:translateX(${-ARRIVALS.length * l.p}px)`} aria-hidden="true">
         <Block x={l.x(l.n - 1)} y={c.topFoot} size={c.s} face="left" look="left" />
         <text class="lab" x={l.x(l.n - 1) + c.s / 2} y={c.topFoot + c.row} text-anchor="end">
           the head
@@ -238,7 +235,7 @@ const drawings = configs.map((c) => ({ c, l: layout(c) }));
       <text class="lab lab-strong" x={l.left} y={c.botFoot - c.lift - c.font * 3.9}>
         Shukuzo
       </text>
-      <Kura x={l.x(l.head0) + c.p * 0.6} y={c.botFoot - c.lift} size={c.house} />
+      <Kura x={l.x(l.head0) + l.p * 0.6} y={c.botFoot - c.lift} size={c.house} />
       {l.slots.slice(1).map((i) => (
         <path class:list={['line-soft', later(l.botJoin(i)) && 'syncstrand-appear syncstrand-end']} style={`--syncstrand-d:${l.botJoin(i)}ms`} d={l.thread(c.botFoot, i)} />
       ))}
@@ -280,7 +277,7 @@ const drawings = configs.map((c) => ({ c, l: layout(c) }));
           the head
         </text>
       </g>
-      <g class="syncstrand-ghost" style={`transform:translateX(${-ARRIVALS.length * c.p}px)`} aria-hidden="true">
+      <g class="syncstrand-ghost" style={`transform:translateX(${-ARRIVALS.length * l.p}px)`} aria-hidden="true">
         <Block x={l.x(l.n - 1)} y={c.botFoot} size={c.s} tone="solid" />
         <text class="lab" x={l.x(l.n - 1) + c.s / 2} y={c.botFoot + c.row} text-anchor="end">
           the head

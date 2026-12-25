@@ -64,8 +64,8 @@ const hit = 5; // netuid 5
 const newBar = 184;
 const rowY = (k: number) => table.y + table.head + k * table.row;
 const barX = table.x + table.split + 18;
-const doneBlock: Vec = [62, foot[1]];
-const readHome: Vec = [122, foot[1] - blockTop + 10];
+const doneBlock: Vec = [80, foot[1]];
+const readHome: Vec = [128, foot[1] - blockTop + 10];
 const readRow: Vec = [table.x - 16, rowY(hit) + table.row / 2];
 
 // ---- The timeline ---------------------------------------------------------
@@ -268,15 +268,20 @@ const hitBand = `M${table.x + 5} ${rowY(hit) + 5}h${table.w - 10}v${table.row - 
 // One above the other, the table's half sits up under the tree's foot, its
 // name over the table's right end in the room the tree leaves, so on a phone
 // both halves show on one screen: 600 × 960 is 560 px tall at a 350 px box.
+// The tree's foot and the table's middle both stand on the drawing's middle.
 const tallGap = 415;
+const tallTree = 300 - foot[0];
+const tallTable = 300 - table.x - table.w / 2;
 
 const layouts = [
-  { kind: 'wide', w: 1200, h: 560, right: 'translate(600 0)', name: { x: 40, y: headY, anchor: 'start' } },
+  { kind: 'wide', w: 1200, h: 560, left: undefined, treeX: 40, right: 'translate(600 0)', name: { x: 40, y: headY, anchor: 'start' } },
   {
     kind: 'tall',
     w: 600,
     h: 545 + tallGap,
-    right: `translate(0 ${tallGap})`,
+    left: `translate(${tallTree} 0)`,
+    treeX: table.x + tallTable - tallTree,
+    right: `translate(${tallTable} ${tallGap})`,
     name: { x: table.x + table.w, y: table.y - 12, anchor: 'end' },
   },
 ] as const;
@@ -298,8 +303,8 @@ const layouts = [
       >
         {v.kind === 'wide' && <path class="line-soft" d="M600 24V536" />}
 
-        <g class="treeortable-left">
-          <text class="lab lab-strong treeortable-head" x="40" y={headY}>
+        <g class="treeortable-left" transform={v.left}>
+          <text class="lab lab-strong treeortable-head" x={v.treeX} y={headY}>
             Substrate
           </text>
 
