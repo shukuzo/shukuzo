@@ -40,6 +40,20 @@ Serves SQL over kept relations, runtime API calls and view functions. `shukuzo q
 
 > **Warning** JSON-RPC, Flight SQL and Prometheus have no authentication or TLS. `--rpc-external` and `--prometheus-external` log `Warning Public listeners`. Expose them only behind an authenticating TLS reverse proxy.
 
+A [Caddy](https://caddyserver.com) site that serves JSON-RPC and Flight SQL on one domain, over TLS:
+
+```text
+node.example.org {
+	@flight header Content-Type application/grpc*
+	reverse_proxy @flight h2c://127.0.0.1:8815
+	reverse_proxy 127.0.0.1:9944 {
+		header_up Host {upstream_hostport}
+	}
+}
+```
+
+Start the node with `--rpc-methods safe`, because every request reaches it from localhost, and add authentication to the site unless anyone may use it. Clients then connect to `https://node.example.org`.
+
 ## When a port is in use
 
 All four ports are checked before the store opens. JSON-RPC (9944) and any specified port or address (including `--port` and `--listen-addr`) must bind or startup stops. If a default P2P (30333), Flight SQL (8815) or Prometheus (9615) address is busy, the node logs `Warning Service disabled` and skips that listener (without P2P it only dials out). See [Troubleshooting](/docs/troubleshooting#ports) and [On one host](/docs/from-node-subtensor#on-one-host).
