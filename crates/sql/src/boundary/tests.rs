@@ -300,6 +300,25 @@ fn point_batches_preserve_order_across_the_frame_limit() {
 }
 
 #[test]
+fn a_selection_is_asked_once_for_its_span() {
+    let (_directory, store) = populated();
+    let (socket, server) = socket_pair(store);
+    let requests = crate::probe::tests::Watch::requests(&socket);
+    let client = Client::connect(socket).unwrap().unwrap();
+    let before = requests.passes();
+    let selected = client.selection(FIRST).unwrap();
+    assert!(selected.0.contains(&LAST));
+    assert_eq!(client.selection(LAST).unwrap(), selected);
+    assert_eq!(requests.passes(), before + 1);
+    // A block above the head stays refused by the node.
+    let refused = client.selection(LAST + 1).unwrap_err();
+    assert_eq!(refused, client.selection(LAST + 1).unwrap_err());
+    assert_eq!(requests.passes(), before + 3);
+    drop(client);
+    server.join().unwrap().unwrap();
+}
+
+#[test]
 fn a_scan_takes_one_round_trip_per_batch() {
     let (_directory, store, _, _) = crate::history::tests::store(64, None);
     let (socket, server) = pair(store.read_view());

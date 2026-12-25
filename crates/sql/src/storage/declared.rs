@@ -360,6 +360,9 @@ pub(crate) fn load_outers(
     operation: &'static str,
 ) -> Result<(RangeInclusive<u32>, [Outer; 2])> {
     let needed = References::required(trees, definitions);
+    if !needed.calls && !needed.events {
+        return Ok((0..=u32::MAX, [None, None]));
+    }
     client.outers_at(state, needed).map_err(error::remote(operation))
 }
 

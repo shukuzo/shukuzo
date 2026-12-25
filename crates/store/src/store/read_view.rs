@@ -53,7 +53,6 @@ impl fmt::Debug for ReadView {
 
 impl ReadView {
     pub(crate) fn new(store: &Arc<Store>) -> Self {
-        let _files_guard = store.core.files.read();
         Self {
             store: Arc::clone(store),
             published: store.core.published.load_full(),

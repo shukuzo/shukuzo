@@ -366,6 +366,20 @@ fn open_state_client(client: &Client, request: StateOpen) -> Result<Opened, Fail
     open_state(&mut client.wire.lock(), request)
 }
 
+fn select_client(
+    client: &Client,
+    request: Selection,
+) -> Result<(Blocks, declared::Runtime), Failure> {
+    let mut selected = client.selected.lock();
+    match &*selected {
+        Some(answer) if answer.0.contains(&request.block) => Ok(answer.clone()),
+        Some(_) | None => {
+            let answer = call_client(client, Request::Selection(request))?;
+            Ok(selected.insert(answer).clone())
+        }
+    }
+}
+
 fn call_client<T: Decode>(client: &Client, request: Request) -> Result<T, Failure> {
     let mut wire = client.wire.lock();
     call_wire(&mut wire, &WorkerFrame::Request(request))
@@ -414,6 +428,8 @@ pub struct Client {
     format: Option<shukuzo_core::ss58::Format>,
     open: Open,
     wire: Mutex<Wire>,
+    /// The last answered selection, which holds for each block of its span.
+    selected: Mutex<Option<(Blocks, declared::Runtime)>>,
 }
 
 impl Client {
@@ -517,7 +533,12 @@ impl Client {
     }
 
     fn new(open: Open, wire: Wire) -> Self {
-        Self { format: crate::ss58::format(open.ss58_format), open, wire: Mutex::new(wire) }
+        Self {
+            format: crate::ss58::format(open.ss58_format),
+            open,
+            wire: Mutex::new(wire),
+            selected: Mutex::new(None),
+        }
     }
 }
 
@@ -1052,6 +1073,7 @@ macro_rules! requests {
         }
     };
     (@call StateOpen $client:ident, $args:ident) => { open_state_client($client, $args) };
+    (@call Selection $client:ident, $args:ident) => { select_client($client, $args) };
     (@call $other:ident $client:ident, $args:ident) => { call_client($client, Request::$other($args)) };
     (@reply StateOpen $frames:ident, $reply:ident) => { send_open_reply($frames, &$reply) };
     (@reply $other:ident $frames:ident, $reply:ident) => { send_reply($frames, &$reply) };

@@ -452,9 +452,6 @@ pub(crate) fn outers_at(
     needed: References,
     charge: &mut Charge,
 ) -> Result<(RangeInclusive<u32>, [Layout; 2]), StoreError> {
-    if !needed.calls && !needed.events {
-        return Ok((0..=u32::MAX, [None, None]));
-    }
     let table = read.open_table(code::declared::DECLARATIONS)?;
     let mut kept = charge.split(0);
     let (span, layouts) = load_outers_in(&table, state, u32::MAX, needed, &mut kept)?;
