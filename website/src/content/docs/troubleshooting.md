@@ -222,6 +222,16 @@ cannot synchronize PATH: …
 
 Free space and restart. The store opens at its last synced state.
 
+## Stopping by itself
+
+### A stop after 22 days
+
+```text
+panicked at 'attempt to add with overflow', vendor/litep2p/src/protocol/mdns.rs:167
+```
+
+Every 30 seconds a node looks for others on its local network and numbers each search. In versions up to 0.1.4, that number reaches its limit after 22 days without a restart, and the node exits. No data is affected. Start the node again and [upgrade](/docs/upgrading) to 0.1.5 or newer. Until then, `--no-mdns` turns this search off.
+
 ## Store integrity
 
 Stop the node and run `shukuzo check-store --base-path PATH` to check `store.redb` and `state.redb` ([Check a store](/docs/data#check-a-store)).
