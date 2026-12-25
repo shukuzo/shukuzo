@@ -616,7 +616,12 @@ impl Stream for Substream {
                                     cx,
                                     &mut read_buf
                                 )) {
-                                    Err(_error) => return Poll::Ready(None),
+                                    Err(error) =>
+                                        return Poll::Ready(match error.into() {
+                                            error @ SubstreamError::NegotiationError(_) =>
+                                                Some(Err(error)),
+                                            _ => None,
+                                        }),
                                     Ok(_) => {
                                         if read_buf.filled().is_empty() {
                                             return Poll::Ready(None);

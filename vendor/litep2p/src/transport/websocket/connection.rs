@@ -67,7 +67,7 @@ pub struct NegotiatedSubstream {
     protocol: ProtocolName,
 
     /// Yamux substream.
-    io: crate::yamux::Stream,
+    io: Negotiated<crate::yamux::Stream>,
 
     /// Permit.
     permit: Permit,
@@ -404,7 +404,7 @@ impl WebSocketConnection {
         );
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             direction: Direction::Inbound,
             substream_id,
             protocol,
@@ -419,7 +419,6 @@ impl WebSocketConnection {
         substream_id: SubstreamId,
         protocol: ProtocolName,
         fallback_names: Vec<ProtocolName>,
-        substream_open_timeout: Duration,
     ) -> Result<NegotiatedSubstream, SubstreamError> {
         tracing::debug!(target: LOG_TARGET, ?protocol, ?substream_id, "open substream");
 
@@ -442,21 +441,27 @@ impl WebSocketConnection {
             }
         };
 
+        // The first message follows the only name at once. The answer is read before the first
+        // message of the remote.
+        let version = match fallback_names.is_empty() {
+            true => Version::V1Lazy,
+            false => Version::V1,
+        };
         // TODO: https://github.com/paritytech/litep2p/issues/346 protocols don't change after
         // they've been initialized so this should be done only once
-        let protocols = std::iter::once(&*protocol)
+        let protocols: Vec<_> = std::iter::once(&*protocol)
             .chain(fallback_names.iter().map(|protocol| &**protocol))
             .collect();
 
-        let (io, protocol) =
-            Self::negotiate_protocol(stream, &Role::Dialer, protocols, substream_open_timeout)
-                .await?;
+        let (protocol, io) = dialer_select_proto(stream, protocols, version)
+            .await
+            .map_err(NegotiationError::MultistreamSelectError)?;
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             substream_id,
             direction: Direction::Outbound(substream_id),
-            protocol,
+            protocol: ProtocolName::from(protocol.to_string()),
             permit,
         })
     }
@@ -580,7 +585,6 @@ impl WebSocketConnection {
                                     substream_id,
                                     protocol.clone(),
                                     fallback_names,
-                                    substream_open_timeout
                                 ),
                             )
                             .await

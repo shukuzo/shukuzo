@@ -31,10 +31,11 @@ use crate::{
     substream::Substream,
     transport::{
         manager::{limits::ConnectionLimitsConfig, SupportedTransport, TransportManager},
+        tcp::config::Config as TcpConfig,
         KEEP_ALIVE_TIMEOUT,
     },
     types::{RequestId, SubstreamId},
-    BandwidthSink, Error, PeerId, ProtocolName,
+    BandwidthSink, Error, Litep2p, PeerId, ProtocolName,
 };
 
 use futures::StreamExt;
@@ -347,4 +348,55 @@ async fn requests_waiting_for_a_dial_all_fail() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn unknown_protocol_is_reported_as_unsupported() {
+    let node = |names: &[&'static str]| {
+        let mut config = crate::config::ConfigBuilder::new().with_tcp(TcpConfig {
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            ..Default::default()
+        });
+        let mut handles = Vec::new();
+        for name in names {
+            let (protocol, handle) =
+                ConfigBuilder::new(ProtocolName::from(*name)).with_max_size(1024).build();
+            config = config.with_request_response_protocol(protocol);
+            handles.push(handle);
+        }
+        (Litep2p::new(config.build()).unwrap(), handles)
+    };
+    let (mut server, mut server_handles) = node(&["/known/1"]);
+    let (mut client, mut client_handles) = node(&["/known/1", "/unknown/1"]);
+    let peer = *server.local_peer_id();
+    client.add_known_address(peer, server.listen_addresses().cloned());
+    tokio::spawn(async move { while server.next_event().await.is_some() {} });
+    tokio::spawn(async move { while client.next_event().await.is_some() {} });
+    tokio::spawn(async move {
+        while let Some(event) = server_handles[0].next().await {
+            if let RequestResponseEvent::RequestReceived {
+                request_id,
+                request,
+                ..
+            } = event
+            {
+                server_handles[0].send_response(request_id, request);
+            }
+        }
+    });
+
+    for handle in &mut client_handles {
+        handle.send_request(peer, vec![1, 3, 3, 7], DialOptions::Dial).await.unwrap();
+    }
+    assert!(matches!(
+        client_handles[0].next().await,
+        Some(RequestResponseEvent::ResponseReceived { response, .. }) if response == [1, 3, 3, 7]
+    ));
+    assert!(matches!(
+        client_handles[1].next().await,
+        Some(RequestResponseEvent::RequestFailed {
+            error: RequestResponseError::UnsupportedProtocol,
+            ..
+        })
+    ));
 }

@@ -307,7 +307,7 @@ where
                                         "Listener: sent confirmed protocol: {}",
                                         String::from_utf8_lossy(protocol.as_ref())
                                     );
-                                    let io = Negotiated::completed(io.into_inner());
+                                    let io = Negotiated::completed(io.into_inner()?);
                                     return Poll::Ready(Ok((protocol, io)));
                                 }
                                 None => *this.state = State::RecvMessage { io },

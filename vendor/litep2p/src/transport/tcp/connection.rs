@@ -74,7 +74,7 @@ pub struct NegotiatedSubstream {
     protocol: ProtocolName,
 
     /// Yamux substream.
-    io: crate::yamux::Stream,
+    io: Negotiated<crate::yamux::Stream>,
 
     /// Permit.
     permit: Permit,
@@ -262,7 +262,6 @@ impl TcpConnection {
         permit: Permit,
         protocol: ProtocolName,
         fallback_names: Vec<ProtocolName>,
-        open_timeout: Duration,
     ) -> Result<NegotiatedSubstream, SubstreamError> {
         tracing::debug!(target: LOG_TARGET, ?protocol, ?substream_id, "open substream");
 
@@ -285,20 +284,27 @@ impl TcpConnection {
             }
         };
 
+        // The first message follows the only name at once. The answer is read before the first
+        // message of the remote.
+        let version = match fallback_names.is_empty() {
+            true => Version::V1Lazy,
+            false => Version::V1,
+        };
         // TODO: https://github.com/paritytech/litep2p/issues/346 protocols don't change after
         // they've been initialized so this should be done only once
-        let protocols = std::iter::once(&*protocol)
+        let protocols: Vec<_> = std::iter::once(&*protocol)
             .chain(fallback_names.iter().map(|protocol| &**protocol))
             .collect();
 
-        let (io, protocol) =
-            Self::negotiate_protocol(stream, &Role::Dialer, protocols, open_timeout).await?;
+        let (protocol, io) = dialer_select_proto(stream, protocols, version)
+            .await
+            .map_err(NegotiationError::MultistreamSelectError)?;
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             substream_id,
             direction: Direction::Outbound(substream_id),
-            protocol,
+            protocol: ProtocolName::from(protocol.to_string()),
             permit,
         })
     }
@@ -364,7 +370,7 @@ impl TcpConnection {
         );
 
         Ok(NegotiatedSubstream {
-            io: io.inner(),
+            io,
             substream_id,
             direction: Direction::Inbound,
             protocol,
@@ -676,7 +682,6 @@ impl TcpConnection {
                             permit,
                             protocol.clone(),
                             fallback_names,
-                            open_timeout,
                         ),
                     )
                     .await
@@ -769,6 +774,49 @@ mod tests {
     use super::*;
     use tokio::{io::AsyncWriteExt, net::TcpListener};
     use tokio_util::compat::Compat;
+
+    #[tokio::test]
+    async fn first_message_follows_the_only_protocol_name() {
+        use crate::yamux::{Connection, Control, Mode};
+        use futures::{AsyncReadExt, AsyncWriteExt};
+
+        let (near, far) = tokio::io::duplex(1024);
+        let (control, mut near) = Control::new(Connection::new(
+            TokioAsyncReadCompatExt::compat(near),
+            Default::default(),
+            Mode::Client,
+        ));
+        let (_control, mut far) = Control::new(Connection::new(
+            TokioAsyncReadCompatExt::compat(far),
+            Default::default(),
+            Mode::Server,
+        ));
+        tokio::spawn(async move { while near.next().await.is_some() {} });
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut substream = tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpConnection::open_substream(
+                control,
+                SubstreamId::from(0usize),
+                Permit::new(tx),
+                ProtocolName::from("/request/1"),
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("no answer is needed")
+        .unwrap();
+        substream.io.write_all(b"request").await.unwrap();
+        substream.io.flush().await.unwrap();
+
+        let mut stream = far.next().await.unwrap().unwrap();
+        tokio::spawn(async move { while far.next().await.is_some() {} });
+        let expected = b"\x13/multistream/1.0.0\n\x0b/request/1\nrequest";
+        let mut received = vec![0u8; expected.len()];
+        stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+    }
 
     #[tokio::test]
     async fn multistream_select_not_supported_dialer() {

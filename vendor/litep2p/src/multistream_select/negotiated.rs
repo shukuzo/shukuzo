@@ -191,7 +191,7 @@ impl<TInner> Negotiated<TInner> {
                                 p
                             );
                             *this.state = State::Completed {
-                                io: io.into_inner(),
+                                io: io.into_inner()?,
                             };
                             return Poll::Ready(Ok(()));
                         }
@@ -238,7 +238,7 @@ enum State<R> {
     },
 
     /// Temporary state while moving the `io` resource from
-    /// `Expecting` to `Completed`.
+    /// `Expecting` to `Completed`, and the last state if the negotiation fails.
     Invalid,
 }
 
@@ -301,7 +301,7 @@ where
         match self.project().state.project() {
             StateProj::Completed { io } => io.poll_write(cx, buf),
             StateProj::Expecting { io, .. } => io.poll_write(cx, buf),
-            StateProj::Invalid => panic!("Negotiated: Invalid state"),
+            StateProj::Invalid => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
@@ -309,7 +309,7 @@ where
         match self.project().state.project() {
             StateProj::Completed { io } => io.poll_flush(cx),
             StateProj::Expecting { io, .. } => io.poll_flush(cx),
-            StateProj::Invalid => panic!("Negotiated: Invalid state"),
+            StateProj::Invalid => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
@@ -330,7 +330,7 @@ where
                 }
                 close_poll
             }
-            StateProj::Invalid => panic!("Negotiated: Invalid state"),
+            StateProj::Invalid => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
@@ -342,7 +342,7 @@ where
         match self.project().state.project() {
             StateProj::Completed { io } => io.poll_write_vectored(cx, bufs),
             StateProj::Expecting { io, .. } => io.poll_write_vectored(cx, bufs),
-            StateProj::Invalid => panic!("Negotiated: Invalid state"),
+            StateProj::Invalid => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 }
@@ -371,5 +371,31 @@ impl From<NegotiationError> for io::Error {
             return e.into();
         }
         io::Error::other(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::multistream_select::{dialer_select_proto, Version};
+    use futures::AsyncReadExt;
+    use std::io::{Cursor, ErrorKind};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    // The remote answers and closes the stream before the proposal is written.
+    #[tokio::test]
+    async fn answer_to_an_unsent_proposal_is_an_error() {
+        for (answer, error) in [
+            (
+                &b"\x13/multistream/1.0.0\n\x06/test\n!"[..],
+                ErrorKind::WriteZero,
+            ),
+            (&b"\x13/multistream/1.0.0\n\x03na\n"[..], ErrorKind::Other),
+        ] {
+            let mut closed = [];
+            let stream = tokio::io::join(answer, Cursor::new(&mut closed[..])).compat();
+            let (_, mut stream) =
+                dialer_select_proto(stream, ["/test"], Version::V1Lazy).await.unwrap();
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap_err().kind(), error);
+        }
     }
 }

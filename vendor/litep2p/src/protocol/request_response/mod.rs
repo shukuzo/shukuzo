@@ -21,8 +21,7 @@
 //! Request-response protocol implementation.
 
 use crate::{
-    error::{Error, NegotiationError, SubstreamError},
-    multistream_select::NegotiationError::Failed as MultistreamFailed,
+    error::{Error, SubstreamError},
     protocol::{
         request_response::handle::InnerRequestResponseEvent, Direction, TransportEvent,
         TransportService,
@@ -350,7 +349,7 @@ impl RequestResponseProtocol {
                     peer,
                     request_id,
                     fallback_protocol,
-                    Err(RequestResponseError::Rejected(error.into())),
+                    Err(error.into()),
                 ),
                 Ok(Ok(_)) => {
                     tokio::select! {
@@ -387,7 +386,7 @@ impl RequestResponseProtocol {
                                 (peer, request_id, fallback_protocol, Ok(response.freeze().into()))
                             },
                             Some(Err(error)) => {
-                                (peer, request_id, fallback_protocol, Err(RequestResponseError::Rejected(error.into())))
+                                (peer, request_id, fallback_protocol, Err(error.into()))
                             },
                             None => {
                                 tracing::debug!(
@@ -628,12 +627,7 @@ impl RequestResponseProtocol {
             .send(InnerRequestResponseEvent::RequestFailed {
                 peer,
                 request_id,
-                error: match error {
-                    SubstreamError::NegotiationError(NegotiationError::MultistreamSelectError(
-                        MultistreamFailed,
-                    )) => RequestResponseError::UnsupportedProtocol,
-                    _ => RequestResponseError::Rejected(error.into()),
-                },
+                error: error.into(),
             })
             .await
             .map_err(From::from)
