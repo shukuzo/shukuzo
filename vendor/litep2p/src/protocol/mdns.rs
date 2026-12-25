@@ -164,7 +164,7 @@ impl Mdns {
     /// Get next query ID.
     fn next_query_id(&mut self) -> u16 {
         let query_id = self.next_query_id;
-        self.next_query_id += 1;
+        self.next_query_id = query_id.wrapping_add(1);
 
         query_id
     }
@@ -341,6 +341,23 @@ mod tests {
     };
     use futures::StreamExt;
     use multiaddr::Protocol;
+
+    #[tokio::test]
+    async fn queries_continue_past_the_last_id() {
+        let (config, _events) = Config::new(Duration::from_secs(5));
+        let (_manager, handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::new(),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut mdns = Mdns::new(handle, config, Vec::new()).unwrap();
+        mdns.next_query_id = u16::MAX;
+
+        mdns.on_outbound_request().await.unwrap();
+        mdns.on_outbound_request().await.unwrap();
+    }
 
     #[tokio::test]
     async fn mdns_works() {
