@@ -1781,7 +1781,6 @@ type Signal = Arc<(Mutex<bool>, parking_lot::Condvar)>;
 struct Reads {
     backend: Arc<RemoteBackend>,
     calls: Arc<AtomicUsize>,
-    entered: Signal,
     release: Signal,
     ok_block: H256,
     err_block: H256,
@@ -1790,10 +1789,8 @@ struct Reads {
 
 fn reads() -> Reads {
     let calls = Arc::new(AtomicUsize::new(0));
-    let entered = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let release = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let seen = Arc::clone(&calls);
-    let entered_tx = Arc::clone(&entered);
     let release_rx = Arc::clone(&release);
 
     let ok_block = H256::repeat_byte(0x11);
@@ -1805,11 +1802,6 @@ fn reads() -> Reads {
             Request::StateGet(params) => {
                 let _ = seen.fetch_add(1, Ordering::SeqCst);
                 if params.block == ok_block {
-                    {
-                        let mut started = entered_tx.0.lock();
-                        *started = true;
-                        let _ = entered_tx.1.notify_all();
-                    }
                     let mut go = release_rx.0.lock();
                     // Bound: released by the test once all concurrent waiters are subscribed.
                     while !*go {
@@ -1829,42 +1821,12 @@ fn reads() -> Reads {
     let snap = Snapshot::initial(&[0xAA; 32], 0);
     let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap)));
 
-    Reads { backend, calls, entered, release, ok_block, err_block, panic_block }
+    Reads { backend, calls, release, ok_block, err_block, panic_block }
 }
 
 #[test]
-fn single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
-    let Reads { backend, calls, entered, release, ok_block, err_block, panic_block } = reads();
-    // 8 concurrent sync misses on ok_block coalesce into 1 IPC.
-    let barrier = Arc::new(std::sync::Barrier::new(8));
-    let mut handles = Vec::new();
-    for _ in 0..8_usize {
-        let backend = Arc::clone(&backend);
-        let gate = Arc::clone(&barrier);
-        handles.push(thread::spawn(move || {
-            let _ = gate.wait();
-            backend.storage_sync(&ok_block, None, b"k").unwrap().unwrap()
-        }));
-    }
-    {
-        let mut started = entered.0.lock();
-        // Bound: exits as soon as the single-flight leader invokes the transport.
-        while !*started {
-            entered.1.wait(&mut started);
-        }
-    }
-    let (_wait_tx, wait_rx) = std::sync::mpsc::channel::<()>();
-    let _ = wait_rx.recv_timeout(Duration::from_millis(20));
-    {
-        let mut go = release.0.lock();
-        *go = true;
-        let _ = release.1.notify_all();
-    }
-    for handle in handles {
-        assert_eq!(handle.join().unwrap().as_ref(), b"coalesced");
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
+fn single_flight_wakes_blocking_waiters_on_panic_and_error() {
+    let Reads { backend, err_block, panic_block, .. } = reads();
     // Concurrent misses on err_block propagate the error cleanly to every waiter.
     let err_barrier = Arc::new(std::sync::Barrier::new(4));
     let mut err_handles = Vec::new();
@@ -1902,40 +1864,25 @@ fn single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_single_flight_coalesces_misses_and_wakes_waiters_on_panic_and_error() {
-    let Reads { backend, calls, entered, release, ok_block, err_block, panic_block } = reads();
-    let mut tasks = Vec::new();
+    let Reads { backend, calls, release, ok_block, err_block, panic_block } = reads();
+    let mut readers = Vec::new();
     for _ in 0..8_usize {
-        let backend = Arc::clone(&backend);
-        tasks.push(tokio::spawn(async move {
-            backend
-                .storage_async(
-                    crate::rpc::tests::point_permits().await,
-                    &ok_block,
-                    None,
-                    b"k".to_vec(),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-        }));
+        let mut reader = Box::pin(backend.storage_async(
+            crate::rpc::tests::point_permits().await,
+            &ok_block,
+            None,
+            b"k".to_vec(),
+        ));
+        assert!(futures::poll!(&mut reader).is_pending());
+        readers.push(reader);
     }
-    tokio::task::spawn_blocking(move || {
-        let mut started = entered.0.lock();
-        // Bound: exits once the single-flight leader starts the transport call.
-        while !*started {
-            entered.1.wait(&mut started);
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
     {
         let mut go = release.0.lock();
         *go = true;
         let _ = release.1.notify_all();
     }
-    for task in tasks {
-        assert_eq!(task.await.unwrap().as_ref(), b"coalesced");
+    for reader in readers {
+        assert_eq!(reader.await.unwrap().unwrap().as_ref(), b"coalesced");
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 

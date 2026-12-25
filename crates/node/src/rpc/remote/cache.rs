@@ -712,6 +712,25 @@ mod tests {
         assert_eq!(flight.wait_async().await.unwrap(), Some(found));
     }
 
+    #[test]
+    fn one_fetch_serves_every_blocking_reader() {
+        let cache = ReadCache::new(&memory(), 4096, SeedableRandomState::fixed());
+        let hashes = &cache.pending.hashes;
+        let found = Some(H256::repeat_byte(1));
+        let Claim { flight, owner } = hashes.enter_flight(1, Reader::Blocking);
+        std::thread::scope(|scope| {
+            let readers = [(); 7].map(|()| {
+                scope.spawn(|| hashes.coalesce_sync(1, |_| panic!("duplicate fetch")).unwrap())
+            });
+            // Bound: every reader joins the flight, which the map, its owner and this test hold too.
+            while Arc::strong_count(&flight) < 7 + 3 {
+                std::thread::yield_now();
+            }
+            owner.unwrap().run(|_| Ok(found));
+            assert_eq!(readers.map(|reader| reader.join().unwrap()), [found; 7]);
+        });
+    }
+
     #[tokio::test]
     async fn cancelled_leader_keeps_admission_until_fetch_returns() {
         let cache = ReadCache::new(&memory(), 4096, SeedableRandomState::fixed());
