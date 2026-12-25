@@ -75,7 +75,7 @@ const LEAST_REQUEST_BYTES: usize = 65_454_080 + (112 << 20) + SMALL_RESERVE_BYTE
 const METRICS_THREADS: usize = 2;
 
 /// Descriptors the node holds for one statement, beside its lane.
-const STATEMENT_DESCRIPTORS: usize = 5;
+const STATEMENT_DESCRIPTORS: usize = 6;
 
 /// Listeners, event queues, logs and the grant socket.
 const PROCESS_DESCRIPTORS: usize = 1024;
@@ -685,8 +685,8 @@ mod tests {
     fn connections_fit_the_open_file_limit() {
         let host = &Source::Machine { total: 8 * GIB };
         let plan = |needs: &Needs, limit| MemoryPlan::of(needs, 8 * GIB, host, limit);
-        // 500 store files, 4 + 4 + 85 lanes, 5 * 85 statement descriptors, 1,024 for the process.
-        assert_eq!(plan(&needs(4), 4096).unwrap().connections, 4096 - 2042);
+        // 500 store files, 4 + 4 + 85 lanes, 6 * 85 statement descriptors, 1,024 for the process.
+        assert_eq!(plan(&needs(4), 4096).unwrap().connections, 4096 - 2127);
         let asked = Needs { connections: NonZero::new(5000), ..needs(4) };
         for (needs, limit) in [(asked, 4096), (needs(4), 1024)] {
             let refused = plan(&needs, limit).unwrap_err();
