@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::{fs, io};
 
 use parity_scale_codec::{Compact, Encode as _};
-use sc_network::{PeerId, ProtocolName};
+use sc_network::{IfDisconnected, PeerId, ProtocolName};
 use sc_network_common::sync::message::Direction;
 use shukuzo_core::block::Header;
 use shukuzo_store::{Materialized, Store};
@@ -138,12 +138,23 @@ fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing
     (store, committing)
 }
 
-/// No fetch yet of received files into `directory`, by a peer that has `providers` as boot
+/// No fetch yet of received files into `directory`, by a peer connected to `providers`, its boot
 /// nodes, and the peer.
 async fn receiver(directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
     let protocol = protocol();
     let config = crate::history::config(protocol.clone(), 1).0;
     let peer = shukuzo_test_support::network::polled_request_peer(&GENESIS, providers, config);
+    let ask = |provider| {
+        let payload = (0_u32, 0_u32).encode();
+        let connect = IfDisconnected::TryConnect;
+        peer.network().request(id(provider), protocol.clone(), payload, None, connect)
+    };
+    for provider in providers {
+        // reason: a request that meets its connection being made fails.
+        while ask(provider).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    }
     let files = Files::open(Arc::clone(peer.network()), &protocol, directory.to_owned());
     (files.await.unwrap(), peer)
 }
