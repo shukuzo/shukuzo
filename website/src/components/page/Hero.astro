@@ -90,6 +90,16 @@ const { headline, text, start, docs, ours, stats } = Astro.props;
     min-height: 2.75rem;
     padding-inline: 1.25em;
   }
+  /* The smallest phones: the two share one row, edge to edge. */
+  @media (max-width: 22.5rem) {
+    .buttons {
+      gap: 0.5rem;
+    }
+    .buttons .button {
+      flex: auto;
+      padding-inline: 0;
+    }
+  }
   .ours {
     margin-top: 1.125rem;
     color: var(--text-soft);
