@@ -21,23 +21,23 @@
 //! Shared socket listener between TCP and WebSocket.
 
 use crate::{
-    error::{AddressError, DnsError},
+    error::{AddressError, DialError, DnsError},
     PeerId,
 };
 
-use futures::Stream;
-use hickory_resolver::{
-    config::ResolverConfig, name_server::TokioConnectionProvider, TokioResolver,
-};
+use futures::{future::select_ok, Stream};
 use multiaddr::{Multiaddr, Protocol};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use socket2::{Domain, Socket, TcpKeepalive, Type};
-use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
+use tokio::{
+    net::{TcpListener as TokioTcpListener, TcpStream},
+    sync::oneshot,
+};
 
 use std::{
     future::Future,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -56,7 +56,7 @@ const ACCEPTED_RECV_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Probes that end a connection whose peer went away without closing it, which is how every
 /// connection looks to a machine that wakes from sleep.
-pub(crate) const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
+const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
     .with_time(Duration::from_secs(30))
     .with_interval(Duration::from_secs(10))
     .with_retries(3);
@@ -87,11 +87,10 @@ pub enum DnsType {
 }
 
 impl AddressType {
-    /// Resolve the address to a concrete IP.
-    pub async fn lookup_ip(self) -> Result<SocketAddr, DnsError> {
-        let (url, port, dns_type) = match self {
-            // We already have the IP address.
-            AddressType::Socket(address) => return Ok(address),
+    /// Resolve the address to every IP address it stands for.
+    async fn resolve(self) -> Result<Vec<SocketAddr>, DnsError> {
+        let (name, port, dns_type) = match self {
+            AddressType::Socket(address) => return Ok(vec![address]),
             AddressType::Dns {
                 address,
                 port,
@@ -99,40 +98,108 @@ impl AddressType {
             } => (address, port, dns_type),
         };
 
-        let resolver = TokioResolver::builder_with_config(
-            ResolverConfig::default(),
-            TokioConnectionProvider::default(),
-        )
-        .build();
-
-        let lookup = match resolver.lookup_ip(url.clone()).await {
-            Ok(lookup) => lookup,
+        let mut addresses = match lookup(name.clone(), port).await {
+            Ok(addresses) => addresses,
             Err(error) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?error,
-                    "failed to resolve DNS address `{}`",
-                    url
-                );
-
-                return Err(DnsError::ResolveError(url));
+                tracing::debug!(target: LOG_TARGET, ?error, "failed to resolve DNS address `{name}`");
+                return Err(DnsError::ResolveError(name));
             }
         };
-
-        let Some(ip) = lookup.iter().find(|ip| match dns_type {
+        addresses.retain(|address| match dns_type {
             DnsType::Dns => true,
-            DnsType::Dns4 => ip.is_ipv4(),
-            DnsType::Dns6 => ip.is_ipv6(),
-        }) else {
+            DnsType::Dns4 => address.is_ipv4(),
+            DnsType::Dns6 => address.is_ipv6(),
+        });
+        if addresses.is_empty() {
+            return Err(DnsError::IpVersionMismatch);
+        }
+
+        Ok(addresses)
+    }
+
+    /// Connect to every IP address of the address and keep the first connection.
+    pub async fn connect(
+        self,
+        dial_addresses: DialAddresses,
+        nodelay: bool,
+    ) -> Result<TcpStream, DialError> {
+        let connects: Vec<_> = self
+            .resolve()
+            .await?
+            .into_iter()
+            .map(|remote| Box::pin(connect(remote, &dial_addresses, nodelay)))
+            .collect();
+
+        Ok(select_ok(connects).await?.0)
+    }
+}
+
+/// Ask the system for the addresses of `name`, on a thread of its own: where no name server answers
+/// this takes half a minute, for which a runtime that shuts down would wait.
+async fn lookup(name: String, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let (answer, answered) = oneshot::channel();
+    std::thread::Builder::new().name("resolver".into()).spawn(move || {
+        let _ = answer.send((name, port).to_socket_addrs().map(Iterator::collect));
+    })?;
+
+    answered.await.map_err(io::Error::other)?
+}
+
+/// Connect to `remote_address`, from the listen port if that is possible.
+async fn connect(
+    remote_address: SocketAddr,
+    dial_addresses: &DialAddresses,
+    nodelay: bool,
+) -> io::Result<TcpStream> {
+    let socket = Socket::new(
+        Domain::for_address(remote_address),
+        Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    if remote_address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.set_nodelay(nodelay)?;
+    socket.set_tcp_keepalive(&KEEPALIVE)?;
+
+    match dial_addresses.local_dial_address(&remote_address.ip()) {
+        Ok(Some(dial_address)) => {
+            socket.set_reuse_address(true)?;
+            #[cfg(unix)]
+            socket.set_reuse_port(true)?;
+            socket.bind(&dial_address.into())?;
+        }
+        Ok(None) => {}
+        Err(()) => {
             tracing::debug!(
                 target: LOG_TARGET,
-                "Multiaddr DNS type does not match IP version `{}`",
-                url
+                ?remote_address,
+                "tcp listener not enabled for remote address, using ephemeral port",
             );
-            return Err(DnsError::IpVersionMismatch);
-        };
+        }
+    }
 
-        Ok(SocketAddr::new(ip, port))
+    match socket.connect(&remote_address.into()) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        // The last connection from the listen port to this address is not gone yet:
+        // `AddrNotAvailable` on Linux, `AddrInUse` on macOS.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AddrNotAvailable | io::ErrorKind::AddrInUse
+            ) && matches!(dial_addresses, DialAddresses::Reuse { .. }) =>
+            return Box::pin(connect(remote_address, &DialAddresses::NoReuse, nodelay)).await,
+        Err(error) => return Err(error),
+    }
+
+    let stream = TcpStream::from_std(socket.into())?;
+    stream.writable().await?;
+    match stream.take_error()? {
+        Some(error) => Err(error),
+        None => Ok(stream),
     }
 }
 
@@ -1002,6 +1069,41 @@ mod tests {
             tokio::join!(listener.next(), TcpStream::connect(format!("[::1]:{port}")));
 
         assert!(res1.unwrap().is_ok() && res2.is_ok());
+    }
+
+    #[tokio::test]
+    async fn silent_ip_address_of_a_name_delays_nothing() {
+        let (v4, v6) = (Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into());
+        for (silent, answering) in [(v4, v6), (v6, v4)] {
+            let bind = |ip: IpAddr, port, backlog| {
+                let address = SocketAddr::from((ip, port));
+                let socket = Socket::new(Domain::for_address(address), Type::STREAM, None).unwrap();
+                socket.bind(&address.into()).unwrap();
+                socket.listen(backlog).unwrap();
+                socket
+            };
+            let listener = bind(answering, 0, 128);
+            let port = listener.local_addr().unwrap().as_socket().unwrap().port();
+
+            // It stops to answer once its queue of connections is full.
+            let _silent = bind(silent, port, 1);
+            let mut queue = Vec::new();
+            while let Ok(stream) = tokio::time::timeout(
+                Duration::from_millis(200),
+                TcpStream::connect((silent, port)),
+            )
+            .await
+            {
+                queue.push(stream.unwrap());
+            }
+
+            let address = format!("/dns/localhost/tcp/{port}").parse().unwrap();
+            let (address, _) = TcpAddress::multiaddr_to_socket_address(&address).unwrap();
+            let connect = address.connect(DialAddresses::NoReuse, false);
+            let stream = tokio::time::timeout(Duration::from_millis(500), connect).await;
+            let stream = stream.expect("`localhost` stands for both addresses");
+            assert_eq!(stream.unwrap().peer_addr().unwrap().ip(), answering);
+        }
     }
 
     #[tokio::test]

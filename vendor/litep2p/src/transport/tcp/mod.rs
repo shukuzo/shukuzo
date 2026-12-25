@@ -25,9 +25,7 @@ use crate::{
     config::Role,
     error::{DialError, Error},
     transport::{
-        common::listener::{
-            DialAddresses, GetSocketAddr, SocketListener, TcpAddress, KEEPALIVE,
-        },
+        common::listener::{DialAddresses, GetSocketAddr, SocketListener, TcpAddress},
         manager::TransportHandle,
         tcp::{
             config::Config,
@@ -45,7 +43,6 @@ use futures::{
     TryFutureExt,
 };
 use multiaddr::Multiaddr;
-use socket2::{Domain, Socket, Type};
 use tokio::net::TcpStream;
 
 use std::{
@@ -181,102 +178,13 @@ impl TcpTransport {
     ) -> Result<(Multiaddr, TcpStream), DialError> {
         let (socket_address, _) = TcpAddress::multiaddr_to_socket_address(&address)?;
 
-        let remote_address =
-            match tokio::time::timeout(connection_open_timeout, socket_address.lookup_ip()).await {
-                Err(_) => {
-                    tracing::debug!(
-                        target: LOG_TARGET,
-                        ?address,
-                        ?connection_open_timeout,
-                        "failed to resolve address within timeout",
-                    );
-                    return Err(DialError::Timeout);
-                }
-                Ok(Err(error)) => return Err(error.into()),
-                Ok(Ok(address)) => address,
-            };
+        let connect = socket_address.connect(dial_addresses, nodelay);
+        let stream = tokio::time::timeout(connection_open_timeout, connect)
+            .await
+            .map_err(|_| DialError::Timeout)??;
+        tracing::debug!(target: LOG_TARGET, ?address, "connected");
 
-        let domain = match remote_address.is_ipv4() {
-            true => Domain::IPV4,
-            false => Domain::IPV6,
-        };
-        let socket = Socket::new(domain, Type::STREAM, Some(socket2::Protocol::TCP))?;
-        if remote_address.is_ipv6() {
-            socket.set_only_v6(true)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.set_nodelay(nodelay)?;
-        socket.set_tcp_keepalive(&KEEPALIVE)?;
-
-        match dial_addresses.local_dial_address(&remote_address.ip()) {
-            Ok(Some(dial_address)) => {
-                socket.set_reuse_address(true)?;
-                #[cfg(unix)]
-                socket.set_reuse_port(true)?;
-                socket.bind(&dial_address.into())?;
-            }
-            Ok(None) => {}
-            Err(()) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?remote_address,
-                    "tcp listener not enabled for remote address, using ephemeral port",
-                );
-            }
-        }
-
-        let future = async move {
-            match socket.connect(&remote_address.into()) {
-                Ok(()) => {}
-                Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                // The last connection from the listen port to this address is not gone yet:
-                // `AddrNotAvailable` on Linux, `AddrInUse` on macOS.
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
-                    ) && matches!(dial_addresses, DialAddresses::Reuse { .. }) =>
-                    return Box::pin(Self::dial_peer(
-                        address,
-                        DialAddresses::NoReuse,
-                        connection_open_timeout,
-                        nodelay,
-                    ))
-                    .await,
-                Err(err) => return Err(DialError::from(err)),
-            }
-
-            let stream = TcpStream::try_from(Into::<std::net::TcpStream>::into(socket))?;
-            stream.writable().await?;
-
-            if let Some(e) = stream.take_error()? {
-                return Err(DialError::from(e));
-            }
-
-            Ok((address, stream))
-        };
-
-        match tokio::time::timeout(connection_open_timeout, future).await {
-            Err(_) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?connection_open_timeout,
-                    "failed to connect within timeout",
-                );
-                Err(DialError::Timeout)
-            }
-            Ok(Err(error)) => Err(error),
-            Ok(Ok((address, stream))) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?address,
-                    "connected",
-                );
-
-                Ok((address, stream))
-            }
-        }
+        Ok((address, stream))
     }
 }
 

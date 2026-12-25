@@ -24,9 +24,7 @@ use crate::{
     config::Role,
     error::{AddressError, Error, NegotiationError},
     transport::{
-        common::listener::{
-            DialAddresses, GetSocketAddr, SocketListener, WebSocketAddress, KEEPALIVE,
-        },
+        common::listener::{DialAddresses, GetSocketAddr, SocketListener, WebSocketAddress},
         manager::TransportHandle,
         websocket::{
             config::Config,
@@ -45,7 +43,6 @@ use futures::{
     Stream, StreamExt, TryFutureExt,
 };
 use multiaddr::{Multiaddr, Protocol};
-use socket2::{Domain, Socket, Type};
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -230,84 +227,19 @@ impl WebSocketTransport {
         let (url, _) = Self::multiaddr_into_url(address.clone())?;
 
         let (socket_address, _) = WebSocketAddress::multiaddr_to_socket_address(&address)?;
-        let remote_address =
-            match tokio::time::timeout(connection_open_timeout, socket_address.lookup_ip()).await {
-                Err(_) => return Err(DialError::Timeout),
-                Ok(Err(error)) => return Err(error.into()),
-                Ok(Ok(address)) => address,
-            };
 
-        let domain = match remote_address.is_ipv4() {
-            true => Domain::IPV4,
-            false => Domain::IPV6,
-        };
-        let socket = Socket::new(domain, Type::STREAM, Some(socket2::Protocol::TCP))?;
-        if remote_address.is_ipv6() {
-            socket.set_only_v6(true)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.set_nodelay(nodelay)?;
-        socket.set_tcp_keepalive(&KEEPALIVE)?;
-
-        match dial_addresses.local_dial_address(&remote_address.ip()) {
-            Ok(Some(dial_address)) => {
-                socket.set_reuse_address(true)?;
-                #[cfg(unix)]
-                socket.set_reuse_port(true)?;
-                socket.bind(&dial_address.into())?;
-            }
-            Ok(None) => {}
-            Err(()) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    ?remote_address,
-                    "tcp listener not enabled for remote address, using ephemeral port",
-                );
-            }
-        }
-
-        let future = async move {
-            match socket.connect(&remote_address.into()) {
-                Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                // The last connection from the listen port to this address is not gone yet:
-                // `AddrNotAvailable` on Linux, `AddrInUse` on macOS.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse
-                    ) && matches!(dial_addresses, DialAddresses::Reuse { .. }) =>
-                    return Box::pin(Self::dial_peer(
-                        address,
-                        DialAddresses::NoReuse,
-                        connection_open_timeout,
-                        nodelay,
-                    ))
-                    .await,
-                Err(err) => return Err(DialError::from(err)),
-            }
-
-            let stream = TcpStream::try_from(Into::<std::net::TcpStream>::into(socket))?;
-            stream.writable().await?;
-            if let Some(e) = stream.take_error()? {
-                return Err(DialError::from(e));
-            }
-
-            Ok((
-                address,
-                tokio_tungstenite::client_async_tls(url, stream)
-                    .await
-                    .map_err(NegotiationError::WebSocket)?
-                    .0,
-            ))
+        let connect = async {
+            let stream = socket_address.connect(dial_addresses, nodelay).await?;
+            let (stream, _) = tokio_tungstenite::client_async_tls(url, stream)
+                .await
+                .map_err(NegotiationError::WebSocket)?;
+            Ok(stream)
         };
 
-        match tokio::time::timeout(connection_open_timeout, future).await {
-            Err(_) => Err(DialError::Timeout),
-            Ok(Err(error)) => Err(error),
-            Ok(Ok((address, stream))) => Ok((address, stream)),
-        }
+        tokio::time::timeout(connection_open_timeout, connect)
+            .await
+            .map_err(|_| DialError::Timeout)?
+            .map(|stream| (address, stream))
     }
 }
 
