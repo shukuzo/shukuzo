@@ -2,5 +2,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod memory;
 pub mod process;
 pub mod socket;

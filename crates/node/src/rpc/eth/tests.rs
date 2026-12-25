@@ -4,7 +4,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
 use futures::StreamExt as _;
 use jsonrpsee::RpcModule;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
@@ -399,7 +398,6 @@ async fn sha3_is_keccak_of_the_supplied_bytes() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
     let mut native = native();
@@ -467,14 +465,10 @@ async fn block_number_is_the_native_best_quantity() {
     let info = native.client.info();
     assert_eq!(info.best_number, 2);
     assert_eq!(info.finalized_number, 1);
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(result(&native.module, "eth_blockNumber", json!([])).await, "0x2");
-        assert_eq!(result(&native.module, "eth_blockNumber", json!({})).await, "0x2");
-    }
+    assert_eq!(result(&native.module, "eth_blockNumber", json!([])).await, "0x2");
+    assert_eq!(result(&native.module, "eth_blockNumber", json!({})).await, "0x2");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn peer_count_is_hexadecimal_native_sync_peers() {
     let native = native();
@@ -495,7 +489,6 @@ async fn peer_count_is_hexadecimal_native_sync_peers() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn listening_uses_the_networks_current_listening_addresses() {
     let node = native();

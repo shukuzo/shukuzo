@@ -11,7 +11,10 @@ doctest = false
 bench = false
 
 [dependencies]
-rustix = { workspace = true, features = ["net", "std"] }
+rustix = { workspace = true, features = ["fs", "net", "std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { workspace = true, features = ["process", "shm"] }
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["process"] }

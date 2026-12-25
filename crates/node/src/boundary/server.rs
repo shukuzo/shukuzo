@@ -1951,13 +1951,11 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     struct SharedPageProbe {
         writer: Arc<shukuzo_workers::shared_page::SharedPageWriter>,
         reader: Arc<shukuzo_workers::shared_page::SharedPageReader>,
     }
 
-    #[cfg(target_os = "linux")]
     impl SharedPageProbe {
         fn new(genesis: &[u8; 32], flags: u32) -> Self {
             let initial = shukuzo_workers::shared_page::Snapshot::initial(genesis, flags);
@@ -1966,35 +1964,6 @@ mod tests {
             );
             let reader = Arc::new(writer.reader().unwrap());
             Self { writer, reader }
-        }
-
-        fn writer(&self) -> Option<Arc<shukuzo_workers::shared_page::SharedPageWriter>> {
-            Some(Arc::clone(&self.writer))
-        }
-
-        fn snapshot(&self) -> shukuzo_workers::shared_page::Snapshot {
-            self.reader.snapshot()
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    struct SharedPageProbe {
-        reader: Arc<shukuzo_workers::shared_page::SharedPageReader>,
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    impl SharedPageProbe {
-        fn new(genesis: &[u8; 32], flags: u32) -> Self {
-            let initial = shukuzo_workers::shared_page::Snapshot::initial(genesis, flags);
-            Self {
-                reader: Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(
-                    &initial,
-                )),
-            }
-        }
-
-        fn writer(&self) -> Option<Arc<shukuzo_workers::shared_page::SharedPageWriter>> {
-            None
         }
 
         fn snapshot(&self) -> shukuzo_workers::shared_page::Snapshot {
@@ -2260,9 +2229,7 @@ mod tests {
         let store = node.store();
         let genesis = store.chain().genesis().hash();
         let shared_page = SharedPageProbe::new(&genesis.0, 0);
-        if let Some(writer) = shared_page.writer() {
-            pool.attach_shared_page(writer);
-        }
+        pool.attach_shared_page(Arc::clone(&shared_page.writer));
 
         // Import a child of `base` with main + child storage mutations and an aux record.
         let top_changes = vec![
@@ -2385,7 +2352,7 @@ mod tests {
                 is_new_best: true,
                 is_major_syncing: false,
             }),
-            shared_page.writer().as_deref(),
+            Some(&shared_page.writer),
             event_meta,
         );
         let final_seq = chain_events.append_and_publish_event(
@@ -2394,7 +2361,7 @@ mod tests {
                 number: 2,
                 stale_heads: vec![stale_fork],
             },
-            shared_page.writer().as_deref(),
+            Some(&shared_page.writer),
             event_meta,
         );
         assert_eq!(import_seq, 1);
@@ -2419,7 +2386,7 @@ mod tests {
         let (status_tx, status) = watch::channel(None);
         drop(status_tx);
         let (_consensus_tx, consensus) = watch::channel(Arc::new(ConsensusMode::Aura));
-        let forms = Arc::new(FormTracker::new(shared_page.writer()));
+        let forms = Arc::new(FormTracker::new(Some(Arc::clone(&shared_page.writer))));
         let methods = Arc::new(
             build_service_methods(ServiceMethods {
                 client: Arc::clone(&node.partial.parts.client),
@@ -3207,9 +3174,7 @@ mod tests {
             .unwrap();
         let worker_task = tokio::spawn(worker.run());
         let shared_page = SharedPageProbe::new(&base.0, 0);
-        if let Some(writer) = shared_page.writer() {
-            pool.attach_shared_page(writer);
-        }
+        pool.attach_shared_page(Arc::clone(&shared_page.writer));
 
         // Submit 32 watched transactions with increasing priority through an 8-slot pool:
         // the first 24 are evicted with terminal `Dropped`; only the top 8 stay pooled.
@@ -3283,9 +3248,7 @@ mod tests {
         assert_eq!(ready.entries.len(), 8);
         assert_eq!(ready.seq, 32);
         assert_eq!(ready.earliest_seq, 25);
-        if cfg!(target_os = "linux") {
-            assert_eq!(shared_page.snapshot().pool_seq, 32);
-        }
+        assert_eq!(shared_page.snapshot().pool_seq, 32);
 
         drop(pool);
         worker_task.await.unwrap().unwrap();
@@ -3299,7 +3262,7 @@ mod tests {
         let executor = store.chain().executor();
         let genesis = store.chain().genesis().hash();
         let probe = SharedPageProbe::new(&genesis.0, 0);
-        let forms = FormTracker::new(probe.writer());
+        let forms = FormTracker::new(Some(Arc::clone(&probe.writer)));
 
         let (entered_first_tx, entered_first_rx) = std::sync::mpsc::channel();
         let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
@@ -3359,7 +3322,6 @@ mod tests {
         }
         entered_last_rx.recv().unwrap();
 
-        #[cfg(target_os = "linux")]
         let seq_before_last = {
             let expected = u64::try_from(total - 1).unwrap();
             let seq = probe.snapshot().forms_seq;
@@ -3371,7 +3333,6 @@ mod tests {
         last_done_rx.recv().unwrap();
         assert!(pendings[total - 1].wait(None).is_err());
 
-        #[cfg(target_os = "linux")]
         assert!(
             probe.snapshot().forms_seq > seq_before_last,
             "66th pending form completion never advanced forms_seq past {seq_before_last}"

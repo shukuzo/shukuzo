@@ -234,7 +234,7 @@ impl RemotePool {
     }
 
     /// Awaits registration of a new transaction watcher so the wakeup task polls immediately
-    /// without waiting for a subsequent `eventfd` edge.
+    /// without waiting for a subsequent wakeup.
     pub async fn wait_for_watcher(&self) {
         self.watcher_notify.notified().await;
     }

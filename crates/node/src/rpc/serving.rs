@@ -86,7 +86,6 @@ impl Services {
         Ok(Self { client, pool, system })
     }
 
-    #[cfg(target_os = "linux")]
     pub fn wakeup(
         &self,
         on_fatal: crate::boundary::OnFatal,

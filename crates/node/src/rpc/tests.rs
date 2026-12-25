@@ -177,14 +177,10 @@ pub(crate) struct RemoteFixture {
     pub service_methods: Vec<&'static str>,
     pub boundary: BoundaryClient,
     pub local_pool: Arc<crate::service::TransactionPool>,
-    #[cfg(target_os = "linux")]
     pub store: Arc<shukuzo_store::Store>,
-    #[cfg(target_os = "linux")]
     pub chain_events: Arc<crate::boundary::server::ChainEventLog>,
     boundary_pool: Arc<crate::boundary::BoundaryPool>,
-    #[cfg(target_os = "linux")]
     shared_page: Arc<shukuzo_workers::shared_page::SharedPageWriter>,
-    #[cfg(target_os = "linux")]
     wakeup: Option<crate::rpc::remote::client::WakeupThread>,
     server: Option<crate::boundary::server::Server>,
     bg_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -317,27 +313,15 @@ impl RemoteFixture {
         initial.finalized_number = info.finalized_number;
         initial.number_leaves = u32::try_from(info.number_leaves).unwrap_or(u32::MAX);
 
-        #[cfg(target_os = "linux")]
-        let (shared_page, reader) = {
-            let writer = Arc::new(
-                shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap(),
-            );
-            local_pool.attach_shared_page(Arc::clone(&writer));
-            let reader = Arc::new(writer.reader().unwrap());
-            (writer, reader)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let reader =
-            Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(&initial));
+        let shared_page =
+            Arc::new(shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap());
+        local_pool.attach_shared_page(Arc::clone(&shared_page));
+        let reader = Arc::new(shared_page.reader().unwrap());
 
         let chain_events = Arc::new(crate::boundary::server::ChainEventLog::default());
-        #[cfg(target_os = "linux")]
         let forms =
             Arc::new(crate::boundary::server::FormTracker::new(Some(Arc::clone(&shared_page))));
-        #[cfg(not(target_os = "linux"))]
-        let forms = Arc::new(crate::boundary::server::FormTracker::new(None));
 
-        #[cfg(target_os = "linux")]
         let watched_consensus = consensus.clone();
         let methods = Arc::new(
             crate::boundary::server::build_service_methods(
@@ -413,66 +397,60 @@ impl RemoteFixture {
             shukuzo_store::SeedableRandomState::fixed(),
         )
         .unwrap();
-        #[cfg(target_os = "linux")]
         let wakeup = Some(remote.wakeup(on_fatal).unwrap());
         let crate::rpc::serving::Services { client, pool, system } = remote;
 
-        #[cfg(target_os = "linux")]
-        {
-            let observer_page = Arc::clone(&shared_page);
-            store.attach_state_observer(Arc::new(move |info, first_kept_state| {
-                observer_page.publish_store_state(&crate::service::store_state_update(
-                    info,
-                    first_kept_state,
-                ));
-            }));
-            let watched_store = Arc::clone(&store);
-            let watched_events = Arc::clone(&chain_events);
-            let watched_page = Arc::clone(&shared_page);
-            let mut last_best = info.best_hash;
-            bg_tasks.push(handle.spawn(async move {
-                while let Ok(committed) = watched_store.changed() {
-                    let info = watched_store.info();
-                    let event_update = shukuzo_workers::shared_page::ChainEventUpdate {
-                        seq: 0,
-                        is_babe: matches!(
-                            watched_consensus.borrow().as_ref(),
-                            crate::service::consensus::ConsensusMode::Babe(_)
-                        ),
-                    };
-                    if info.best_hash != last_best {
-                        last_best = info.best_hash;
-                        let parent = watched_store
-                            .blockchain()
-                            .header(info.best_hash)
-                            .ok()
-                            .flatten()
-                            .map(|header| header.parent_hash)
-                            .unwrap_or_default();
-                        let event = crate::boundary::wire::ChainEventKind::Imported(
-                            crate::boundary::wire::BlockImportRecord {
-                                hash: info.best_hash,
-                                parent,
-                                number: info.best_number,
-                                origin: crate::boundary::wire::WireBlockOrigin::Own,
-                                is_new_best: true,
-                                is_major_syncing: false,
-                            },
-                        );
-                        let _ = watched_events.append_and_publish_event(
-                            event,
-                            Some(watched_page.as_ref()),
-                            event_update,
-                        );
-                    } else {
-                        watched_events.publish_current_event(watched_page.as_ref(), event_update);
-                    }
-                    if committed.await.is_err() {
-                        break;
-                    }
+        let observer_page = Arc::clone(&shared_page);
+        store.attach_state_observer(Arc::new(move |info, first_kept_state| {
+            observer_page
+                .publish_store_state(&crate::service::store_state_update(info, first_kept_state));
+        }));
+        let watched_store = Arc::clone(&store);
+        let watched_events = Arc::clone(&chain_events);
+        let watched_page = Arc::clone(&shared_page);
+        let mut last_best = info.best_hash;
+        bg_tasks.push(handle.spawn(async move {
+            while let Ok(committed) = watched_store.changed() {
+                let info = watched_store.info();
+                let event_update = shukuzo_workers::shared_page::ChainEventUpdate {
+                    seq: 0,
+                    is_babe: matches!(
+                        watched_consensus.borrow().as_ref(),
+                        crate::service::consensus::ConsensusMode::Babe(_)
+                    ),
+                };
+                if info.best_hash != last_best {
+                    last_best = info.best_hash;
+                    let parent = watched_store
+                        .blockchain()
+                        .header(info.best_hash)
+                        .ok()
+                        .flatten()
+                        .map(|header| header.parent_hash)
+                        .unwrap_or_default();
+                    let event = crate::boundary::wire::ChainEventKind::Imported(
+                        crate::boundary::wire::BlockImportRecord {
+                            hash: info.best_hash,
+                            parent,
+                            number: info.best_number,
+                            origin: crate::boundary::wire::WireBlockOrigin::Own,
+                            is_new_best: true,
+                            is_major_syncing: false,
+                        },
+                    );
+                    let _ = watched_events.append_and_publish_event(
+                        event,
+                        Some(watched_page.as_ref()),
+                        event_update,
+                    );
+                } else {
+                    watched_events.publish_current_event(watched_page.as_ref(), event_update);
                 }
-            }));
-        }
+                if committed.await.is_err() {
+                    break;
+                }
+            }
+        }));
 
         Self {
             client,
@@ -481,14 +459,10 @@ impl RemoteFixture {
             service_methods,
             boundary,
             local_pool,
-            #[cfg(target_os = "linux")]
             store,
-            #[cfg(target_os = "linux")]
             chain_events,
             boundary_pool,
-            #[cfg(target_os = "linux")]
             shared_page,
-            #[cfg(target_os = "linux")]
             wakeup,
             server: Some(server),
             bg_tasks,
@@ -497,18 +471,13 @@ impl RemoteFixture {
     }
 
     pub(crate) fn sync_consensus(&self, is_babe: bool) {
-        #[cfg(target_os = "linux")]
-        {
-            let info = self.store.info();
-            self.shared_page.publish_store_state(&crate::service::store_state_update(
-                &info,
-                self.store.first_kept_state(),
-            ));
-            let update = shukuzo_workers::shared_page::ChainEventUpdate { seq: 0, is_babe };
-            self.chain_events.publish_current_event(self.shared_page.as_ref(), update);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = is_babe;
+        let info = self.store.info();
+        self.shared_page.publish_store_state(&crate::service::store_state_update(
+            &info,
+            self.store.first_kept_state(),
+        ));
+        let update = shukuzo_workers::shared_page::ChainEventUpdate { seq: 0, is_babe };
+        self.chain_events.publish_current_event(self.shared_page.as_ref(), update);
     }
 
     pub(crate) fn calls(&self, memo: Arc<crate::rpc::memo::Memo>) -> crate::rpc::RuntimeCalls {
@@ -529,14 +498,11 @@ impl RemoteFixture {
         is_listening: bool,
         connected_peers: u64,
     ) {
-        #[cfg(target_os = "linux")]
         self.shared_page.publish_sync(shukuzo_workers::shared_page::SyncUpdate {
             is_major_syncing,
             is_listening,
             connected_peers,
         });
-        #[cfg(not(target_os = "linux"))]
-        let _ = (is_major_syncing, is_listening, connected_peers);
     }
 }
 
@@ -545,7 +511,6 @@ impl Drop for RemoteFixture {
         for task in self.bg_tasks.drain(..) {
             task.abort();
         }
-        #[cfg(target_os = "linux")]
         drop(self.wakeup.take());
         self.boundary_pool.close_all();
         if let Some(server) = self.server.take() {
@@ -3164,7 +3129,6 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
             "missing Bittensor method `{subtensor_method}`"
         );
     }
-    #[cfg(target_os = "linux")]
     assert!(advertised.contains("babe_epochAuthorship"), "missing babe_epochAuthorship");
 
     // Verify N-side UnsafeGate::Deny is propagated as UnsafeRpcError across boundary-backed methods.

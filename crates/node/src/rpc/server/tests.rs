@@ -774,15 +774,8 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
             )
             .unwrap();
         let initial = shukuzo_workers::shared_page::Snapshot::initial(&[0; 32], 0);
-        #[cfg(target_os = "linux")]
-        let (_writer, shared_page) = {
-            let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap();
-            let reader = Arc::new(writer.reader().unwrap());
-            (writer, reader)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let shared_page =
-            Arc::new(shukuzo_workers::shared_page::SharedPageReader::from_snapshot(&initial));
+        let writer = shukuzo_workers::shared_page::SharedPageWriter::try_new(&initial).unwrap();
+        let shared_page = Arc::new(writer.reader().unwrap());
         crate::rpc::discovery(&mut module, core::iter::empty(), shared_page).unwrap();
         module
     };

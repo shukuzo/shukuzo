@@ -5,7 +5,6 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use ethereum::{BlockV3, ReceiptV4};
-#[cfg(target_os = "linux")]
 use futures::StreamExt as _;
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT, TransportSenderT};
@@ -24,11 +23,7 @@ use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::frame::FrameError;
 use shukuzo_test_support::{history, runtime};
-#[cfg(not(target_os = "linux"))]
-use shukuzo_workers::shared_page::SharedPageReader;
-use shukuzo_workers::shared_page::Snapshot;
-#[cfg(target_os = "linux")]
-use shukuzo_workers::shared_page::{SharedPageWriter, StoreStateUpdate};
+use shukuzo_workers::shared_page::{SharedPageWriter, Snapshot, StoreStateUpdate};
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus::BlockOrigin;
 use sp_runtime::Digest;
@@ -362,7 +357,6 @@ fn subscriptions_with(
     tasks
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_block() {
     let mut node = tests::native();
@@ -1069,7 +1063,6 @@ struct EthHarness {
     state: Arc<Mutex<MockEthChain>>,
     counters: Arc<EthCounters>,
     genesis: Header,
-    #[cfg(target_os = "linux")]
     writer: SharedPageWriter,
 }
 
@@ -1092,7 +1085,6 @@ impl EthHarness {
                 block_receipts.encode(),
             );
         }
-        #[cfg(target_os = "linux")]
         self.writer.publish_store_state(&StoreStateUpdate {
             best_hash: hash.0,
             best_number: header.number,
@@ -1133,15 +1125,8 @@ fn eth_harness() -> EthHarness {
         counters: Arc::clone(&counters),
     });
     let initial = Snapshot::initial(&genesis_hash.0, 0);
-    #[cfg(target_os = "linux")]
-    let (writer, reader) = {
-        let writer = SharedPageWriter::try_new(&initial).unwrap();
-        let reader = writer.reader().unwrap();
-        (writer, reader)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let reader = SharedPageReader::from_snapshot(&initial);
-    let reader = Arc::new(reader);
+    let writer = SharedPageWriter::try_new(&initial).unwrap();
+    let reader = Arc::new(writer.reader().unwrap());
     let boundary = BoundaryClient::new(transport);
     let backend = Arc::new(RemoteBackend::new(boundary.clone(), Arc::clone(&reader)));
     let executor = RemoteCallExecutor::try_new(
@@ -1173,17 +1158,7 @@ fn eth_harness() -> EthHarness {
     )
     .unwrap();
     let _ = rpc.extensions_mut().insert(ResponseLimit::new(10 << 20, 0));
-    EthHarness {
-        client,
-        system,
-        serving,
-        rpc,
-        state,
-        counters,
-        genesis,
-        #[cfg(target_os = "linux")]
-        writer,
-    }
+    EthHarness { client, system, serving, rpc, state, counters, genesis, writer }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

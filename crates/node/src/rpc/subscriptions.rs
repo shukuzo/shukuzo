@@ -698,11 +698,7 @@ mod tests {
     use shukuzo_core::block::{Block, Header};
     use shukuzo_store::frame::FrameError;
     use shukuzo_store::runtime::RecordedVersion;
-    #[cfg(not(target_os = "linux"))]
-    use shukuzo_workers::shared_page::SharedPageReader;
-    use shukuzo_workers::shared_page::Snapshot;
-    #[cfg(target_os = "linux")]
-    use shukuzo_workers::shared_page::{SharedPageWriter, StoreStateUpdate};
+    use shukuzo_workers::shared_page::{SharedPageWriter, Snapshot, StoreStateUpdate};
     use sp_consensus::BlockOrigin;
     use sp_core::H256;
     use sp_core::storage::{StorageChangeSet, StorageData};
@@ -827,7 +823,6 @@ mod tests {
         module: RpcModule<()>,
         state: Arc<Mutex<MockChain>>,
         counters: Arc<Counters>,
-        #[cfg(target_os = "linux")]
         writer: SharedPageWriter,
         genesis: Header,
     }
@@ -867,15 +862,8 @@ mod tests {
         let transport =
             Arc::new(MockTransport { state: Arc::clone(&state), counters: Arc::clone(&counters) });
         let initial_snap = Snapshot::initial(&genesis_hash.0, 0);
-        #[cfg(target_os = "linux")]
-        let (writer, reader) = {
-            let writer = SharedPageWriter::try_new(&initial_snap).unwrap();
-            let reader = writer.reader().unwrap();
-            (writer, reader)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let reader = SharedPageReader::from_snapshot(&initial_snap);
-        let reader = Arc::new(reader);
+        let writer = SharedPageWriter::try_new(&initial_snap).unwrap();
+        let reader = Arc::new(writer.reader().unwrap());
         let backend =
             Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
         let executor = RemoteCallExecutor::try_new(
@@ -887,15 +875,7 @@ mod tests {
         let mut rpc = module(Arc::clone(&client)).unwrap();
         let _ = rpc.extensions_mut().insert(deny_unsafe);
         let _ = rpc.extensions_mut().insert(ResponseLimit::new(15 << 20, 0));
-        Harness {
-            client,
-            module: rpc,
-            state,
-            counters,
-            #[cfg(target_os = "linux")]
-            writer,
-            genesis,
-        }
+        Harness { client, module: rpc, state, counters, writer, genesis }
     }
 
     impl Harness {
@@ -906,28 +886,25 @@ mod tests {
                     let _ = guard.headers.insert(header.hash(), header.clone());
                 }
             }
-            #[cfg(target_os = "linux")]
-            {
-                let snap = self.writer.reader().unwrap().snapshot();
-                let (best_hash, best_number) = best
-                    .map_or((snap.best_hash, snap.best_number), |header| {
-                        (header.hash().0, header.number)
-                    });
-                let (finalized_hash, finalized_number) = finalized
-                    .map_or((snap.finalized_hash, snap.finalized_number), |header| {
-                        (header.hash().0, header.number)
-                    });
-                self.writer.publish_store_state(&StoreStateUpdate {
-                    best_hash,
-                    best_number,
-                    finalized_hash,
-                    finalized_number,
-                    number_leaves: 1,
-                    block_gap: None,
-                    has_finalized_state: true,
-                    first_kept_state: Some(0),
+            let snap = self.writer.reader().unwrap().snapshot();
+            let (best_hash, best_number) = best
+                .map_or((snap.best_hash, snap.best_number), |header| {
+                    (header.hash().0, header.number)
                 });
-            }
+            let (finalized_hash, finalized_number) = finalized
+                .map_or((snap.finalized_hash, snap.finalized_number), |header| {
+                    (header.hash().0, header.number)
+                });
+            self.writer.publish_store_state(&StoreStateUpdate {
+                best_hash,
+                best_number,
+                finalized_hash,
+                finalized_number,
+                number_leaves: 1,
+                block_gap: None,
+                has_finalized_state: true,
+                first_kept_state: Some(0),
+            });
         }
 
         fn import_live(&self, header: Header, head_role: HeadRole) {
@@ -1288,29 +1265,21 @@ mod tests {
                 .is_none()
         );
 
-        #[cfg(target_os = "linux")]
-        {
-            test.client.close_chain_subscriptions();
-            assert!(
-                shukuzo_test_utils::wait::completed(
-                    "lagged subscription closes",
-                    fast.next::<Value>()
-                )
+        test.client.close_chain_subscriptions();
+        assert!(
+            shukuzo_test_utils::wait::completed("lagged subscription closes", fast.next::<Value>())
                 .await
                 .is_none()
-            );
-            let mut fresh = test
-                .module
-                .subscribe("chain_subscribeNewHeads", EmptyServerParams::new(), 4)
-                .await
-                .unwrap();
-            assert_eq!(
-                next_json("fresh head after lag", &mut fresh).await["number"],
-                format!("{total_blocks:#x}")
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        drop(fast);
+        );
+        let mut fresh = test
+            .module
+            .subscribe("chain_subscribeNewHeads", EmptyServerParams::new(), 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_json("fresh head after lag", &mut fresh).await["number"],
+            format!("{total_blocks:#x}")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1377,7 +1346,6 @@ mod tests {
         assert_eq!(test.counters.state_get.load(Ordering::Relaxed), 0);
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn monotonic_initial_snapshot_uses_last_delivered_wakeup_head() {
         let test = harness(DenyUnsafe::No);

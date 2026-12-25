@@ -15,11 +15,6 @@ use substrate_prometheus_endpoint::Registry;
 use crate::rpc::serving::{Endpoint, Services, Started};
 use crate::{cli, rpc, service};
 
-#[cfg(target_os = "linux")]
-type Wakeup = Option<rpc::remote::client::WakeupThread>;
-#[cfg(not(target_os = "linux"))]
-type Wakeup = Option<core::convert::Infallible>;
-
 fn lanes(count: usize) -> std::io::Result<(Vec<UnixStream>, Vec<UnixStream>)> {
     let mut nodes = Vec::with_capacity(count);
     let mut clients = Vec::with_capacity(count);
@@ -49,7 +44,7 @@ struct ServingRpcInner {
     remote_client: Arc<rpc::remote::client::RemoteClient>,
     runtime_slots: Arc<tokio::sync::Semaphore>,
     serving: Arc<tokio::sync::Semaphore>,
-    wakeup: Wakeup,
+    wakeup: Option<rpc::remote::client::WakeupThread>,
     boundary_pool: Arc<crate::boundary::BoundaryPool>,
     boundary_server: Option<service::BoundaryServer>,
 }
@@ -103,7 +98,7 @@ impl ServingRpc {
 struct Connected {
     services: Services,
     client_boundary: crate::boundary::BoundaryClient,
-    wakeup: Wakeup,
+    wakeup: rpc::remote::client::WakeupThread,
     boundary_pool: Arc<crate::boundary::BoundaryPool>,
     boundary_server: service::BoundaryServer,
 }
@@ -143,7 +138,7 @@ fn connect(
         config.read_cache_bytes(),
         rpc::serving::seed_hasher(config.hasher_seed),
     )?;
-    let wakeup = wakeup(&services, on_fatal)?;
+    let wakeup = services.wakeup(on_fatal)?;
     Ok(Connected { services, client_boundary, wakeup, boundary_pool, boundary_server })
 }
 
@@ -239,21 +234,11 @@ pub fn start(
         remote_client: services.client,
         runtime_slots,
         serving,
-        wakeup,
+        wakeup: Some(wakeup),
         boundary_pool,
         boundary_server: Some(boundary_server),
     };
     Ok((started, ServingRpc(Arc::new(inner))))
-}
-
-fn wakeup(services: &Services, on_fatal: crate::boundary::OnFatal) -> Result<Wakeup, BoxError> {
-    cfg_select! {
-        target_os = "linux" => Ok(Some(services.wakeup(on_fatal)?)),
-        _ => {
-            let _ = (services, on_fatal);
-            Ok(None)
-        }
-    }
 }
 
 async fn scrape(

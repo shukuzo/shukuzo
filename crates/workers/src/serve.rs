@@ -121,7 +121,7 @@ pub struct Inherited {
     pub control: Vec<UnixStream>,
     /// Serving-child ends of the Flight-lane boundary Unix sockets (empty when SQL is off).
     pub flight_sockets: Vec<UnixStream>,
-    /// Read-only shared page `memfd` and wakeup `eventfd` (`None` when omitted).
+    /// Read-only shared page and the wakeup pipe's reading end (`None` when omitted).
     pub shared_page: Option<(OwnedFd, OwnedFd)>,
     /// Opaque configuration payload passed by the node.
     pub payload: Vec<u8>,
@@ -379,7 +379,7 @@ fn socket_pairs(count: usize) -> io::Result<(Vec<UnixStream>, Vec<UnixStream>)> 
 fn open_shared_page(
     writer: Option<&Arc<SharedPageWriter>>,
 ) -> io::Result<Option<(OwnedFd, OwnedFd)>> {
-    writer.map(|page| page.open_readonly().map_err(Error::from)).transpose()
+    writer.map(|page| page.open_readonly()).transpose()
 }
 
 #[cfg(target_os = "linux")]

@@ -4,27 +4,22 @@
 //! dispatches changes in `chain_seq`, `pool_seq`, `ready_revision`, `forms_seq`, and `sync_seq`
 //! to local consumers.
 
-#[cfg(target_os = "linux")]
 use core::sync::atomic;
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::io::{self, Error, ErrorKind, PipeReader, PipeWriter, Read as _};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 
-#[cfg(target_os = "linux")]
-use rustix::event::{self, EventfdFlags};
-#[cfg(target_os = "linux")]
-use rustix::fs::{self, MemfdFlags, Mode, OFlags, SealFlags};
-use rustix::io::Errno;
-#[cfg(target_os = "linux")]
+use rustix::fs;
 use rustix::mm::{self, MapFlags, ProtFlags};
 
 /// Size of the shared status page in bytes.
 pub const PAGE_BYTES: usize = 4096;
 
-#[cfg(target_os = "linux")]
 const PAGE_BYTES_U64: u64 = 4096;
 
-#[cfg(target_os = "linux")]
 const PAGE_BYTES_I64: i64 = 4096;
+
+/// Most wakeups that one read takes off the pipe.
+const WAKEUPS: usize = 512;
 
 /// Length of a block hash in bytes.
 pub const HASH_BYTES: usize = 32;
@@ -193,7 +188,6 @@ impl Snapshot {
 }
 
 /// Number of 64-bit words in one [`Snapshot`].
-#[cfg(target_os = "linux")]
 const SNAPSHOT_WORDS: usize = size_of::<Snapshot>() / size_of::<u64>();
 
 const _: () = assert!(
@@ -211,7 +205,6 @@ const _: () = assert!(
 ///
 /// The seqlock word `seq` is odd while a single writer updates `words` and even when
 /// all payload words form a consistent [`Snapshot`].
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "seqlock fields live in a mapped cross-process shared page"
@@ -287,17 +280,13 @@ pub struct SyncUpdate {
     pub connected_peers: u64,
 }
 
-#[cfg(target_os = "linux")]
 const _: () = assert!(size_of::<RawPage>() <= PAGE_BYTES, "RawPage must fit inside one 4 KiB page");
-#[cfg(target_os = "linux")]
 const _: () = assert!(size_of::<RawPage>() == 256, "RawPage C layout must remain 256 bytes");
-#[cfg(target_os = "linux")]
 const _: () = assert!(
     align_of::<RawPage>() == align_of::<u64>(),
     "RawPage must have 8-byte alignment for atomic u64 words"
 );
 
-#[cfg(target_os = "linux")]
 impl RawPage {
     fn write(&self, seqlock: &mut u64, snapshot: &Snapshot) {
         let writing = seqlock.wrapping_add(1);
@@ -346,25 +335,21 @@ impl RawPage {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 #[derive(Debug)]
 struct PageMemory {
     pointer: *mut core::ffi::c_void,
 }
 
-// SAFETY: `PageMemory` owns a page-aligned `PAGE_BYTES` mapping from a sealed `memfd` whose
+// SAFETY: `PageMemory` owns a page-aligned `PAGE_BYTES` mapping whose
 // contents are accessed solely through atomic words in `RawPage`.
-#[cfg(target_os = "linux")]
 unsafe impl Send for PageMemory {}
 
 // SAFETY: shared references access `RawPage` only through atomic operations.
-#[cfg(target_os = "linux")]
 unsafe impl Sync for PageMemory {}
 
-#[cfg(target_os = "linux")]
 impl PageMemory {
-    fn map(fd: BorrowedFd<'_>, protection: ProtFlags) -> Result<Self, Errno> {
+    fn map(fd: BorrowedFd<'_>, protection: ProtFlags) -> io::Result<Self> {
         // SAFETY: the kernel chooses an unused page-aligned address for `PAGE_BYTES` backed by `fd`.
         let pointer = unsafe {
             mm::mmap(core::ptr::null_mut(), PAGE_BYTES, protection, MapFlags::SHARED, fd, 0)
@@ -374,12 +359,11 @@ impl PageMemory {
 
     fn page(&self) -> &RawPage {
         // SAFETY: `mmap` returns a page-aligned mapping of `PAGE_BYTES >= size_of::<RawPage>()`
-        // backed by zero-initialized `memfd` memory sealed against shrinking.
+        // backed by zero-initialized shared memory that nothing shrinks.
         unsafe { &*self.pointer.cast::<RawPage>() }
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for PageMemory {
     fn drop(&mut self) {
         // SAFETY: `self.pointer` was returned by `mmap` with length `PAGE_BYTES` and is unmapped once.
@@ -389,51 +373,42 @@ impl Drop for PageMemory {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Published {
     snapshot: Snapshot,
     seqlock: u64,
 }
 
-/// Node-side read-write publisher for the shared status page and wakeup `eventfd`.
-#[cfg(target_os = "linux")]
+/// Node-side read-write publisher for the shared status page and the wakeup pipe.
 #[derive(Debug)]
 pub struct SharedPageWriter {
-    memfd: OwnedFd,
+    page: OwnedFd,
     memory: PageMemory,
-    wakeup: OwnedFd,
+    wakeup: PipeWriter,
+    /// Lent to each serving process, which reads the end of the pipe once this process is gone.
+    woken: PipeReader,
     #[expect(clippy::disallowed_types, reason = "serializes concurrent node-side publishers")]
     state: std::sync::Mutex<Published>,
 }
 
-#[cfg(target_os = "linux")]
 impl SharedPageWriter {
-    /// Creates a sealed 4 KiB `memfd` and non-blocking `eventfd`, seeded with `initial`.
-    ///
-    /// Maps the node's read-write page first and then seals `FUTURE_WRITE` so no subsequent
-    /// descriptor reopen or mapping can obtain write access to the page.
-    pub fn try_new(initial: &Snapshot) -> Result<Self, Errno> {
-        let memfd = fs::memfd_create(
-            c"shukuzo-shared-page",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-        )?;
-        fs::ftruncate(&memfd, PAGE_BYTES_U64)?;
-        let memory = PageMemory::map(memfd.as_fd(), ProtFlags::READ | ProtFlags::WRITE)?;
-        fs::fcntl_add_seals(
-            &memfd,
-            SealFlags::SHRINK | SealFlags::GROW | SealFlags::FUTURE_WRITE | SealFlags::SEAL,
-        )?;
+    /// Creates the page, seeded with `initial`, and the wakeup pipe.
+    pub fn try_new(initial: &Snapshot) -> io::Result<Self> {
+        let (memory, page) = shukuzo_platform::memory::shared(PAGE_BYTES_U64, |writable| {
+            PageMemory::map(writable, ProtFlags::READ | ProtFlags::WRITE)
+        })?;
         let mut seqlock: u64 = 0;
         memory.page().write(&mut seqlock, initial);
-        let wakeup = event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+        let (woken, wakeup) = io::pipe()?;
+        rustix::io::ioctl_fionbio(&woken, true)?;
+        rustix::io::ioctl_fionbio(&wakeup, true)?;
         #[expect(clippy::disallowed_types, reason = "the mutex that the `state` field declares")]
         let state = std::sync::Mutex::new(Published { snapshot: *initial, seqlock });
-        Ok(Self { memfd, memory, wakeup, state })
+        Ok(Self { page, memory, wakeup, woken, state })
     }
 
     /// Synchronously publishes store heads, block gap, and the kept-state floor into the shared
-    /// page without altering `chain_seq`, signaling the wakeup `eventfd` only when a field changes.
+    /// page without altering `chain_seq`, waking the serving process only when a field changes.
     pub fn publish_store_state(&self, update: &StoreStateUpdate) {
         self.publish(|snapshot| {
             snapshot.best_hash = update.best_hash;
@@ -536,16 +511,13 @@ impl SharedPageWriter {
         });
     }
 
-    /// Reopens the `memfd` read-only and duplicates the wakeup `eventfd` for a serving process.
-    pub fn open_readonly(&self) -> Result<(OwnedFd, OwnedFd), Errno> {
-        let path = format!("/proc/self/fd/{}", self.memfd.as_raw_fd());
-        let page = fs::open(path.as_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
-        let wakeup = rustix::io::fcntl_dupfd_cloexec(&self.wakeup, 0)?;
-        Ok((page, wakeup))
+    /// The read-only page and the wakeup pipe's reading end, for a serving process.
+    pub fn open_readonly(&self) -> io::Result<(OwnedFd, OwnedFd)> {
+        Ok((self.page.try_clone()?, OwnedFd::from(self.woken.try_clone()?)))
     }
 
-    /// Creates a read-only reader mapped from this writer's `O_RDONLY` reopened `memfd`.
-    pub fn reader(&self) -> Result<SharedPageReader, Errno> {
+    /// Creates a read-only reader of this writer's page.
+    pub fn reader(&self) -> io::Result<SharedPageReader> {
         let (page, wakeup) = self.open_readonly()?;
         SharedPageReader::try_from_fds(page.as_fd(), wakeup)
     }
@@ -571,78 +543,27 @@ impl SharedPageWriter {
     }
 
     fn signal(&self) {
-        #[expect(
-            clippy::host_endian_bytes,
-            reason = "Linux eventfd writes a host-endian u64 counter"
-        )]
-        let tick = 1_u64.to_ne_bytes();
-        let result = rustix::io::retry_on_intr(|| rustix::io::write(&self.wakeup, &tick));
-        // reason: on a valid non-blocking eventfd the only failure is EAGAIN at counter saturation.
-        let _ = result.unwrap_or(0);
-    }
-}
-
-/// Node-side shared status page publisher (Linux-only; unconstructible on other platforms).
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug)]
-pub struct SharedPageWriter(core::convert::Infallible);
-
-#[cfg(not(target_os = "linux"))]
-impl SharedPageWriter {
-    /// Returns `ENOSYS` on non-Linux platforms where `memfd` and `eventfd` are unavailable.
-    pub const fn try_new(_initial: &Snapshot) -> Result<Self, Errno> {
-        Err(Errno::NOSYS)
-    }
-
-    /// Synchronously publishes store heads, block gap, and the kept-state floor.
-    pub const fn publish_store_state(&self, _update: &StoreStateUpdate) {
-        match self.0 {}
-    }
-
-    /// Publishes a chain event sequence and consensus metadata update.
-    pub const fn publish_chain_event(&self, _update: ChainEventUpdate) {
-        match self.0 {}
-    }
-
-    /// Records the latest pool sequence, ready revision, maintained block, and counts.
-    pub const fn publish_pool(&self, _update: &PoolUpdate) {
-        match self.0 {}
-    }
-
-    /// Bumps `forms_seq` after a compiled runtime form becomes ready.
-    pub const fn publish_form_ready(&self) {
-        match self.0 {}
-    }
-
-    /// Publishes major-sync, listener, and connected-peer status, bumping `sync_seq` on change.
-    pub const fn publish_sync(&self, _update: SyncUpdate) {
-        match self.0 {}
-    }
-
-    /// Creates a read-only reader mapped from this writer.
-    pub const fn reader(&self) -> Result<SharedPageReader, Errno> {
-        match self.0 {}
+        // reason: both ends live as long as `self`, so only a full pipe refuses, and it wakes the reader.
+        let _ = rustix::io::retry_on_intr(|| rustix::io::write(&self.wakeup, &[1])).unwrap_or(0);
     }
 }
 
 /// Serving-process read-only view of the shared status page and its wakeup descriptor.
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct SharedPageReader {
     memory: PageMemory,
-    wakeup: OwnedFd,
+    wakeup: PipeReader,
 }
 
-#[cfg(target_os = "linux")]
 impl SharedPageReader {
-    /// Maps a read-only shared page descriptor and attaches its non-blocking wakeup `eventfd`.
-    pub fn try_from_fds(page: BorrowedFd<'_>, wakeup: OwnedFd) -> Result<Self, Errno> {
+    /// Maps a read-only shared page descriptor and attaches its non-blocking wakeup pipe.
+    pub fn try_from_fds(page: BorrowedFd<'_>, wakeup: OwnedFd) -> io::Result<Self> {
         let stat = fs::fstat(page)?;
         if stat.st_size < PAGE_BYTES_I64 {
-            return Err(Errno::INVAL);
+            return Err(Error::from(ErrorKind::InvalidInput));
         }
         let memory = PageMemory::map(page, ProtFlags::READ)?;
-        Ok(Self { memory, wakeup })
+        Ok(Self { memory, wakeup: PipeReader::from(wakeup) })
     }
 
     /// Reads a consistent lock-free snapshot from the shared page.
@@ -650,48 +571,29 @@ impl SharedPageReader {
         self.memory.page().read()
     }
 
-    /// Borrows the non-blocking wakeup `eventfd` for readiness polling.
+    /// Borrows the non-blocking wakeup pipe for readiness polling.
     pub fn wakeup_fd(&self) -> BorrowedFd<'_> {
         self.wakeup.as_fd()
     }
 
-    /// Drains accumulated wakeup signals without blocking.
-    pub fn drain_wakeup(&self) -> Result<(), Errno> {
-        let mut raw = [0_u8; size_of::<u64>()];
-        match rustix::io::retry_on_intr(|| rustix::io::read(&self.wakeup, &mut raw)) {
-            Ok(_) | Err(Errno::AGAIN) => Ok(()),
-            Err(error) => Err(error),
+    /// Drains accumulated wakeups without blocking. Fails with `UnexpectedEof` once every process
+    /// that holds the writer is gone.
+    pub fn drain_wakeup(&self) -> io::Result<()> {
+        let mut bytes = [0; WAKEUPS];
+        // Bound: the pipe's capacity, which a serving process that did not run leaves full at most.
+        loop {
+            match (&self.wakeup).read(&mut bytes) {
+                Ok(0) => return Err(Error::from(ErrorKind::UnexpectedEof)),
+                Ok(count) if count < bytes.len() => return Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 }
 
-#[cfg(target_os = "linux")]
 const fn update_flags(flags: &mut u32, clear: u32, set: u32) {
     *flags = (*flags & !clear) | set;
-}
-
-/// Serving-process read-only view of the shared status page on non-Linux hosts.
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug)]
-pub struct SharedPageReader {
-    snapshot: Snapshot,
-}
-
-#[cfg(not(target_os = "linux"))]
-impl SharedPageReader {
-    /// Constructs an in-process static reader for tests on platforms without `memfd`.
-    pub const fn from_snapshot(snapshot: &Snapshot) -> Self {
-        Self { snapshot: *snapshot }
-    }
-
-    /// Reads the stored snapshot.
-    pub const fn snapshot(&self) -> Snapshot {
-        self.snapshot
-    }
-
-    /// Returns `ENOSYS` on platforms without `eventfd`.
-    pub const fn drain_wakeup(&self) -> Result<(), Errno> {
-        let _ = self.snapshot;
-        Err(Errno::NOSYS)
-    }
 }

@@ -465,9 +465,9 @@ fn open_shared_page(
         });
     };
     let reader = shukuzo_workers::shared_page::SharedPageReader::try_from_fds(page.as_fd(), wakeup)
-        .map_err(|errno| ServingError::SharedPage {
+        .map_err(|error| ServingError::SharedPage {
             detail: "failed to map shared status page",
-            errno: Some(errno.raw_os_error()),
+            errno: error.raw_os_error(),
         })?;
     Ok(Arc::new(reader))
 }

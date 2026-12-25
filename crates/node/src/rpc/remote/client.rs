@@ -6,9 +6,7 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
-#[cfg(target_os = "linux")]
-use sc_client_api::backend::FinalizeSummary;
-use sc_client_api::backend::{Backend as _, StorageProvider, TrieCacheContext};
+use sc_client_api::backend::{Backend as _, FinalizeSummary, StorageProvider, TrieCacheContext};
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_client_api::notifications::StorageNotifications;
 use sc_client_api::{
@@ -21,9 +19,7 @@ use serde_json::value::RawValue;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::frame::FrameError;
-use shukuzo_workers::shared_page::SharedPageReader;
-#[cfg(target_os = "linux")]
-use shukuzo_workers::shared_page::Snapshot;
+use shukuzo_workers::shared_page::{SharedPageReader, Snapshot};
 use sp_api::{
     ApiError, ApiRef, CallApiAt, CallApiAtParams, ConstructRuntimeApi, ProvideRuntimeApi,
 };
@@ -40,22 +36,16 @@ use sp_trie::{CompactProof, MerkleValue};
 use sp_version::RuntimeVersion;
 use tokio::sync::broadcast;
 
-use crate::boundary::BoundaryError;
-#[cfg(target_os = "linux")]
-use crate::boundary::OnFatal;
 use crate::boundary::wire::{
-    self, BlockChangesCursor, BlockChangesRequest, StateAvailability, StateHashRequest,
-};
-#[cfg(target_os = "linux")]
-use crate::boundary::wire::{
-    BlockImportRecord, ChainEventKind, ChainEventsRequest, HeaderRequest, WireBlockchainError,
+    self, BlockChangesCursor, BlockChangesRequest, BlockImportRecord, ChainEventKind,
+    ChainEventsRequest, HeaderRequest, StateAvailability, StateHashRequest, WireBlockchainError,
     WireError,
 };
+use crate::boundary::{BoundaryError, OnFatal};
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::cache::FlightError;
 use crate::rpc::remote::executor::RemoteCallExecutor;
-#[cfg(target_os = "linux")]
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::service::runtime_apis::RuntimeApi;
 
@@ -336,7 +326,6 @@ impl<T: Clone, C: Default> TrackedFeed<T, C> {
         broadcast_send(&self.tx, value);
     }
 
-    #[cfg(target_os = "linux")]
     fn clear_delivered(&mut self) {
         self.last_delivered = None;
     }
@@ -428,7 +417,6 @@ impl SharedFeeds {
         self.storage_filtered.last_delivered = Some(*hash);
     }
 
-    #[cfg(target_os = "linux")]
     fn has_any_subscribers(&self) -> bool {
         let has_head = self.best_heads.receiver_count() > 0
             || self.new_heads.has_subscribers()
@@ -439,7 +427,6 @@ impl SharedFeeds {
         has_head || has_state
     }
 
-    #[cfg(target_os = "linux")]
     fn clear_delivered(&mut self) {
         self.new_heads.clear_delivered();
         self.finalized_heads.clear_delivered();
@@ -514,7 +501,6 @@ fn assemble_storage_change_set(prefix: &str, pairs: &[&str]) -> Box<RawValue> {
     RawValue::from_string(json).expect("assembled storage change set is valid JSON")
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) struct ChainTracker {
     chain_seq: u64,
     pool_seq: u64,
@@ -527,7 +513,6 @@ pub(crate) struct ChainTracker {
     finalized_hash: H256,
 }
 
-#[cfg(target_os = "linux")]
 impl ChainTracker {
     pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
         Self {
@@ -552,34 +537,29 @@ impl ChainTracker {
     }
 }
 
-#[cfg(target_os = "linux")]
 enum ChainOutcome {
     Delivered,
     Lagged,
 }
 
-#[cfg(target_os = "linux")]
 enum RouteOutcome<T> {
     Found(T),
     Lagged,
 }
 
 /// Handle to the dedicated OS thread draining `SharedPageReader::wakeup_fd()` and `RemotePool::wait_for_watcher()`.
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 pub struct WakeupThread {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<std::thread::JoinHandle<Result<(), BoundaryError>>>,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WatcherPoll {
     OnChange,
     Force,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for WakeupThread {
     fn drop(&mut self) {
         self.shutdown = None;
@@ -589,7 +569,6 @@ impl Drop for WakeupThread {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl fmt::Debug for WakeupThread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WakeupThread").field("running", &self.handle.is_some()).finish()
@@ -808,7 +787,6 @@ impl RemoteClient {
     /// a newly upgraded form to compile. Any non-pruning dispatch error invokes `on_fatal` with
     /// the exact boundary error so the serving process exits cleanly for supervisor respawn
     /// instead of leaving form waiters parked indefinitely.
-    #[cfg(target_os = "linux")]
     pub fn spawn_wakeup_thread(
         self: &Arc<Self>,
         pool: Arc<RemotePool>,
@@ -888,7 +866,6 @@ impl RemoteClient {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn dispatch_snapshot(
         &self,
         tracker: &mut ChainTracker,
@@ -939,7 +916,6 @@ impl RemoteClient {
     }
 
     /// Closes and rotates all open chain subscription channels after a chain-event lag.
-    #[cfg(target_os = "linux")]
     pub(crate) fn close_chain_subscriptions(&self) {
         self.import_sinks.lock().clear();
         self.every_import_sinks.lock().clear();
@@ -1067,7 +1043,6 @@ impl RemoteClient {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn has_chain_subscribers(&self) -> bool {
         let has_legacy = !self.import_sinks.lock().is_empty()
             || !self.every_import_sinks.lock().is_empty()
@@ -1077,13 +1052,11 @@ impl RemoteClient {
             || self.has_legacy_storage_subscribers()
     }
 
-    #[cfg(target_os = "linux")]
     fn lag_chain_subscriptions(&self, tracker: &mut ChainTracker, seq: u64, snapshot: &Snapshot) {
         self.close_chain_subscriptions();
         tracker.advance_chain_to(seq, snapshot);
     }
 
-    #[cfg(target_os = "linux")]
     fn dispatch_chain_events(
         &self,
         tracker: &mut ChainTracker,
@@ -1130,7 +1103,6 @@ impl RemoteClient {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn deliver_imported_event(
         &self,
         tracker: &mut ChainTracker,
@@ -1168,7 +1140,6 @@ impl RemoteClient {
         Ok(ChainOutcome::Delivered)
     }
 
-    #[cfg(target_os = "linux")]
     fn compute_import_tree_route(
         &self,
         prev_best: &H256,
@@ -1186,7 +1157,6 @@ impl RemoteClient {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn deliver_finalized_event(
         &self,
         tracker: &mut ChainTracker,
@@ -1224,7 +1194,6 @@ impl RemoteClient {
         Ok(ChainOutcome::Delivered)
     }
 
-    #[cfg(target_os = "linux")]
     fn finalized_route(&self, prev_finalized: &H256, hash: &H256) -> RouteOutcome<Vec<H256>> {
         if *prev_finalized == H256::zero() || *prev_finalized == *hash {
             return RouteOutcome::Found(vec![*hash]);
@@ -1470,7 +1439,6 @@ fn encode_runtime_version(version: &RuntimeVersion) -> Arc<RawValue> {
     Arc::<RawValue>::from(raw)
 }
 
-#[cfg(target_os = "linux")]
 const fn is_block_gone(error: &BoundaryError) -> bool {
     matches!(
         error,
@@ -1483,7 +1451,6 @@ const fn is_block_gone(error: &BoundaryError) -> bool {
     )
 }
 
-#[cfg(target_os = "linux")]
 struct WakeupLoop {
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
@@ -1492,7 +1459,6 @@ struct WakeupLoop {
     tracker: ChainTracker,
 }
 
-#[cfg(target_os = "linux")]
 async fn run_wakeup_loop(
     mut wakeup: WakeupLoop,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
@@ -1510,7 +1476,6 @@ async fn run_wakeup_loop(
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn run_wakeup_inner(
     wakeup: &mut WakeupLoop,
     shutdown: &mut tokio::sync::oneshot::Receiver<()>,
@@ -1525,12 +1490,16 @@ async fn run_wakeup_inner(
     )
     .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
 
-    let mut drain_eventfd = true;
+    let mut drain_wakeup = true;
     let mut watchers = WatcherPoll::OnChange;
     // Bound: exits when shutdown is signaled or a boundary error terminates the loop.
     loop {
-        if drain_eventfd {
-            wakeup.client.shared_page.drain_wakeup().map_err(errno_to_boundary)?;
+        if drain_wakeup {
+            wakeup
+                .client
+                .shared_page
+                .drain_wakeup()
+                .map_err(|error| BoundaryError::Frame(FrameError::from_io(error)))?;
         }
         wakeup.client.dispatch_snapshot(
             &mut wakeup.tracker,
@@ -1545,20 +1514,15 @@ async fn run_wakeup_inner(
             ready = async_fd.readable() => {
                 let mut guard = ready.map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
                 guard.clear_ready();
-                drain_eventfd = true;
+                drain_wakeup = true;
                 watchers = WatcherPoll::OnChange;
             }
             () = wakeup.pool.wait_for_watcher() => {
-                drain_eventfd = false;
+                drain_wakeup = false;
                 watchers = WatcherPoll::Force;
             }
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn errno_to_boundary(errno: rustix::io::Errno) -> BoundaryError {
-    BoundaryError::Frame(FrameError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error())))
 }
 
 fn broadcast_notification<T: Clone>(sinks: &Mutex<Vec<TracingUnboundedSender<T>>>, event: &T) {

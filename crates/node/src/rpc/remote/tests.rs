@@ -2,7 +2,6 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -37,26 +36,19 @@ use sp_storage::{ChildInfo, StorageKey};
 use sp_trie::{KeySpacedDBMut, LayoutV1, PrefixedMemoryDB, TrieDBMutBuilder, TrieMut as _};
 
 use crate::boundary::wire::{
-    BlockChangesCursor, BlockChangesReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply,
-    PoolSubmitReply, PooledTransaction, ReadyPromotion, Request, StateAvailability, StateCodeReply,
-    StatePageReply, TxStatus, TxStatusOutcome, TxStatusRecord, WireError,
-};
-#[cfg(target_os = "linux")]
-use crate::boundary::wire::{
-    BlockImportRecord, ChainEventKind, ChainEventRecord, ChainEventsReply, WireBlockOrigin,
+    BlockChangesCursor, BlockChangesReply, BlockImportRecord, ChainEventKind, ChainEventRecord,
+    ChainEventsReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
+    PooledTransaction, ReadyPromotion, Request, StateAvailability, StateCodeReply, StatePageReply,
+    TxStatus, TxStatusOutcome, TxStatusRecord, WireBlockOrigin, WireError,
 };
 use crate::boundary::{
     BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
 };
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
-#[cfg(target_os = "linux")]
-use crate::rpc::remote::client::{ChainTracker, WatcherPoll};
-use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
+use crate::rpc::remote::client::{ChainTracker, HeadRole, ImportSync, RemoteClient, WatcherPoll};
 use crate::rpc::remote::executor::RemoteCallExecutor;
-#[cfg(target_os = "linux")]
-use crate::rpc::remote::services::RemoteSystem;
-use crate::rpc::remote::services::{self, RemotePool};
+use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
 use crate::rpc::{Changes, RpcError};
 
 struct FnTransport<F>(F);
@@ -114,15 +106,8 @@ where
 }
 
 pub(crate) fn make_reader(snapshot: &Snapshot) -> Arc<SharedPageReader> {
-    #[cfg(target_os = "linux")]
-    {
-        let writer = shared_page::SharedPageWriter::try_new(snapshot).unwrap();
-        Arc::new(writer.reader().unwrap())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Arc::new(SharedPageReader::from_snapshot(snapshot))
-    }
+    let writer = shared_page::SharedPageWriter::try_new(snapshot).unwrap();
+    Arc::new(writer.reader().unwrap())
 }
 
 #[test]
@@ -1184,7 +1169,6 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
     assert_eq!(peak_instances.load(Ordering::SeqCst), PARALLEL_CALLERS);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     let header_zero = build_header(H256::zero(), 0, H256::zero());
@@ -1412,9 +1396,8 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     assert!(runtime.block_on(lag_storage.next()).is_none());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
+fn remote_client_dedicated_wakeup_thread_handles_wakeups_watcher_and_fatal() {
     let cache_dir = shukuzo_test_utils::directory::scratch();
     let one = core::num::NonZeroU32::MIN;
     let compiler =
@@ -1535,7 +1518,7 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
     assert!(!*sync_watch.borrow_and_update());
 
     // Even when a single-worker Tokio runtime blocks synchronously in FormPending, the dedicated
-    // wakeup OS thread drains eventfd and calls notify_forms_ready without deadlocking.
+    // wakeup OS thread drains the pipe and calls notify_forms_ready without deadlocking.
     let client_for_call = Arc::clone(&client);
     let resolver = single_worker.spawn(async move {
         sc_client_api::ExecutorProvider::executor(&*client_for_call)
@@ -1556,7 +1539,7 @@ fn remote_client_dedicated_wakeup_thread_handles_eventfd_watcher_and_fatal() {
     writer.publish_form_ready();
     assert_eq!(single_worker.block_on(resolver).unwrap(), 2);
 
-    // Registering a watcher wakes the dedicated wakeup thread immediately without an eventfd pulse.
+    // Registering a watcher wakes the dedicated wakeup thread immediately without a published change.
     let extrinsic = OpaqueExtrinsic::from_bytes(&[1_u8, 2_u8, 3_u8].as_slice().encode()).unwrap();
     let mut status_stream = single_worker
         .block_on(pool.submit_and_watch(
@@ -1626,7 +1609,6 @@ fn remote_trie_cache_is_lazy_and_node_cache_is_bounded() {
     assert_eq!(calls.load(Ordering::SeqCst), 32);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn serving_read_cache_enforces_pruning_and_reorg_safety() {
     let genesis = H256::repeat_byte(0x01);
