@@ -48,10 +48,6 @@ const STREAMS: usize = 128;
 const WINDOW: usize = 256 << 10;
 // h2 0.4.20 codec/framed_read.rs:193 limits each decoded header list.
 const HEADER_LIST: usize = 8 << 10;
-/// Maximum lifetime of one Flight SQL HTTP/2 connection before graceful GOAWAY.
-const CONNECTION_AGE: Duration = Duration::from_secs(3600);
-/// Time the streams of an aged connection have to finish after its GOAWAY.
-const CONNECTION_GRACE: Duration = Duration::from_secs(10);
 /// Longest a yielded piece may wait for its client before the whole connection closes. HTTP/2
 /// holds the piece where only the end of the connection frees it, so the answer's own shorter
 /// deadline cannot.
@@ -754,9 +750,8 @@ struct Socket {
     place: sockets::Socket,
     connection: Arc<Connection>,
     outputs: Arc<Outputs>,
-    /// Never later than the next deadline of `outputs` or `ends`.
+    /// Never later than the next deadline of `outputs`.
     deadline: Pin<Box<Sleep>>,
-    ends: Instant,
     closing: CleanClose,
 }
 
@@ -766,8 +761,6 @@ struct Policy {
     first_request: Duration,
     sockets: Arc<Sockets>,
     budget: Arc<Budget>,
-    age: Duration,
-    grace: Duration,
 }
 
 #[derive(Clone)]
@@ -918,10 +911,10 @@ impl Pending {
 enum Deadline {
     /// The client took too long over this answer, which ends alone.
     Expired(Box<Blocked>),
-    /// The connection held a piece for too long, or outlived its age.
+    /// The connection held a piece for too long.
     Closed,
-    /// Nothing is due before this instant.
-    Wait(Instant),
+    /// Nothing is due before this instant, or before an answer is parked.
+    Wait(Option<Instant>),
 }
 
 #[derive(Default)]
@@ -963,26 +956,23 @@ impl Outputs {
         piece
     }
 
-    /// What the deadlines of a connection that closes at `ends` ask for now. `waker` learns of an
-    /// answer parked after the last one left.
-    fn next_deadline(&self, ends: Instant, waker: &Waker) -> Deadline {
+    /// What the deadlines of the connection ask for now. `waker` learns of an answer parked after
+    /// the last one left.
+    fn next_deadline(&self, waker: &Waker) -> Deadline {
         let mut pending_guard = self.lock();
         let now = Instant::now();
         if let Some(expired) = pending_guard.blocked.pop_front_if(|first| first.until <= now) {
             return Deadline::Expired(Box::new(expired));
         }
         let piece = pending_guard.pieces.first_key_value().map(|(_, until)| *until);
-        let closes = piece.into_iter().fold(ends, Instant::min);
-        if closes <= now {
+        if piece.is_some_and(|until| until <= now) {
             return Deadline::Closed;
         }
-        match pending_guard.blocked.front() {
-            Some(first) => Deadline::Wait(closes.min(first.until)),
-            None => {
-                pending_guard.idle = Some(waker.clone());
-                Deadline::Wait(closes)
-            }
+        let first = pending_guard.blocked.front().map(|first| first.until);
+        if first.is_none() {
+            pending_guard.idle = Some(waker.clone());
         }
+        Deadline::Wait(piece.into_iter().chain(first).min())
     }
 
     fn take(&self, key: u64) -> Option<Answer> {
@@ -1344,8 +1334,7 @@ async fn next_socket(
 ) -> Option<(Result<Socket, io::Error>, (stream::SelectAll<AcceptedStream>, Policy))> {
     let (mut listeners, policy) = state;
     let (io, place) = accept(&mut listeners, &policy.sockets).await?;
-    let ends = Instant::now() + policy.age + policy.grace;
-    Some((Ok(Socket::new(io, place, ends)), (listeners, policy)))
+    Some((Ok(Socket::new(io, place)), (listeners, policy)))
 }
 
 /// Serves Flight SQL on `listeners` with connections and memory of its own, as
@@ -1384,8 +1373,7 @@ pub async fn serve_shared(
     sockets: Arc<Sockets>,
     budget: Arc<Budget>,
 ) -> Result<(), tonic::transport::Error> {
-    let (age, grace) = (CONNECTION_AGE, CONNECTION_GRACE);
-    serve(listeners, server, Policy { first_request, sockets, budget, age, grace }).await
+    serve(listeners, server, Policy { first_request, sockets, budget }).await
 }
 
 async fn serve(
@@ -1397,13 +1385,11 @@ async fn serve(
     let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
     let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
     let headers = u32::try_from(HEADER_LIST).expect("the header list limit fits in u32");
-    // tonic never sends GOAWAY once it has a grace period, so the socket enforces the grace.
     let builder = tonic::transport::Server::builder()
         .max_concurrent_streams(streams)
         .initial_connection_window_size(window)
         .initial_stream_window_size(window)
-        .http2_max_header_list_size(headers)
-        .max_connection_age(policy.age);
+        .http2_max_header_list_size(headers);
     let incoming = stream::unfold((accepting(listeners), policy), next_socket);
     builder
         .http2_keepalive_interval(Some(sockets::KEEPALIVE))
@@ -1478,15 +1464,13 @@ impl Connected for Socket {
 }
 
 impl Socket {
-    /// Wraps an accepted connection that closes at `ends` at the latest.
-    fn new(io: TcpStream, place: sockets::Socket, ends: Instant) -> Self {
+    fn new(io: TcpStream, place: sockets::Socket) -> Self {
         Self {
             io,
             place,
             connection: Arc::new(Connection::default()),
             outputs: Arc::default(),
-            deadline: Box::pin(tokio::time::sleep_until(ends)),
-            ends,
+            deadline: Box::pin(tokio::time::sleep(Duration::ZERO)),
             closing: CleanClose::default(),
         }
     }
@@ -1501,16 +1485,15 @@ impl Socket {
         }
         // Bound: each pass removes one of STREAMS expired answers or moves the timer forward.
         loop {
-            let next = match self.outputs.next_deadline(self.ends, cx.waker()) {
-                Deadline::Wait(next) => next,
+            let next = match self.outputs.next_deadline(cx.waker()) {
+                Deadline::Wait(None) => return Ok(()),
+                Deadline::Wait(Some(next)) => next,
                 Deadline::Expired(answer) => {
                     drop(answer);
                     continue;
                 }
                 Deadline::Closed => {
-                    tracing::debug!(
-                        "the Flight client left output unread or outlived its connection"
-                    );
+                    tracing::debug!("the Flight client left output unread");
                     return Err(io::ErrorKind::TimedOut);
                 }
             };
@@ -1663,8 +1646,6 @@ mod tests {
             first_request: sockets::FIRST_REQUEST,
             sockets: Arc::new(Sockets::new(connections, sockets::FIRST_REQUEST)),
             budget: budget(bytes),
-            age: crate::flight::CONNECTION_AGE,
-            grace: crate::flight::CONNECTION_GRACE,
         }
     }
 
@@ -2289,9 +2270,7 @@ mod tests {
     }
 
     /// A served socket and its client, with the pool's only place taken.
-    async fn socket(
-        ends: Duration,
-    ) -> (crate::flight::Socket, tokio::net::TcpStream, Arc<Sockets>) {
+    async fn socket() -> (crate::flight::Socket, tokio::net::TcpStream, Arc<Sockets>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let places = Arc::new(Sockets::new(1, sockets::FIRST_REQUEST));
@@ -2301,12 +2280,12 @@ mod tests {
             crate::flight::accept(&mut listeners, &places)
         );
         let (io, place) = accepted.unwrap();
-        (crate::flight::Socket::new(io, place, Instant::now() + ends), client, places)
+        (crate::flight::Socket::new(io, place), client, places)
     }
 
     #[tokio::test]
-    async fn unread_output_and_age_end_the_connection() {
-        let (mut socket, _client, _places) = socket(Duration::from_secs(100)).await;
+    async fn unread_output_alone_ends_the_connection() {
+        let (mut socket, _client, _places) = socket().await;
         tokio::time::pause();
         let cx = &mut Context::from_waker(Waker::noop());
         let budget = budget(1 << 20);
@@ -2329,15 +2308,13 @@ mod tests {
         assert_eq!(socket.poll_deadlines(cx), Err(ErrorKind::TimedOut));
         drop(piece);
         assert_eq!(budget.remaining(), budget.limit());
+        tokio::time::advance(Duration::from_secs(1 << 20)).await;
         socket.poll_deadlines(cx).unwrap();
-
-        tokio::time::advance(Duration::from_secs(100)).await;
-        assert_eq!(socket.poll_deadlines(cx), Err(ErrorKind::TimedOut));
     }
 
     #[tokio::test]
     async fn an_answer_expiring_at_any_instant_ends_alone() {
-        let (mut socket, _client, _places) = socket(Duration::from_secs(100)).await;
+        let (mut socket, _client, _places) = socket().await;
         let cx = &mut Context::from_waker(Waker::noop());
         socket.connection.request();
         let budget = budget(1 << 20);
@@ -2358,7 +2335,7 @@ mod tests {
 
     #[tokio::test]
     async fn listeners_share_places_held_until_a_clean_close_ends() {
-        let (mut served, client, places) = socket(Duration::from_secs(100)).await;
+        let (mut served, client, places) = socket().await;
         assert_eq!(places.available(), 0);
         assert!(futures::poll!(Box::pin(served.shutdown())).is_pending());
         assert_eq!(places.available(), 0);
@@ -3016,122 +2993,6 @@ mod tests {
             b"\x01\x09localhost\x0f\x10\x10application/grpc\x00\x02te\x08trailers",
         );
         headers
-    }
-
-    #[tokio::test]
-    async fn connection_age_sends_goaway_and_drains_in_flight_stream() {
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
-        let flight_socket = flight_servers.into_iter().next().unwrap();
-        let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let node_thread = thread::spawn(move || {
-            let socket = Arc::new(flight_socket);
-            let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
-            let Some(wire::Request::FlightExec(_)) =
-                boundary::read_request(&socket, &mut Default::default()).unwrap()
-            else {
-                panic!("expected DoGet FlightExec");
-            };
-            let (worker_node, worker_serving) = UnixStream::pair().unwrap();
-            boundary::reply_flight_open(
-                &mut frames,
-                Ok((
-                    &FlightExecReply { head: (1, H256::repeat_byte(0x01)) },
-                    worker_serving.as_fd(),
-                )),
-            )
-            .unwrap();
-            let worker_node = Arc::new(worker_node);
-            assert!(matches!(read_task(&worker_node), Some(Task::Execute { query: _ })));
-            drop(worker_serving);
-            let mut worker_frames = Frames::new(Arc::clone(&worker_node), |sock| sock);
-            send_answer(
-                &mut worker_frames,
-                &AnswerFrame::FlightData(FlightFrame::from_flight_data(&FlightData {
-                    data_header: Bytes::from_static(b"hdr"),
-                    data_body: Bytes::from_static(b"body"),
-                    ..Default::default()
-                })),
-            );
-            let mut ack = [0_u8; 1];
-            (&*worker_node).read_exact(&mut ack).unwrap();
-            finish_rx.recv().unwrap();
-            send_answer(&mut worker_frames, &AnswerFrame::End(Terminal::Done));
-            drop(worker_frames);
-            drop(worker_node);
-            boundary::reply_flight_ending(
-                &mut frames,
-                &FlightEnding { exit: FlightExit::Exited(0), refusal: None },
-            )
-            .unwrap();
-        });
-
-        let server = remote_server(
-            boundary,
-            1,
-            flight::STACK_BYTES,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let serving = tokio::spawn(async move {
-            let policy = Policy { age: Duration::from_millis(300), ..policy(1, 1 << 20) };
-            crate::flight::serve(vec![listener], server, policy).await.unwrap();
-        });
-
-        let mut socket = open(address).await;
-        write_http2_frame(&mut socket, 1, 4, 1, &headers("DoGet")).await;
-        write_http2_frame(&mut socket, 0, 0x01, 1, &message(&sql_ticket("SELECT 1"))).await;
-
-        // Read until the first DATA frame arrives so the stream is actively in flight.
-        loop {
-            let (kind, flags, _) = read_http2_frame(&mut socket).await.unwrap();
-            if kind == 4 && flags & 1 == 0 {
-                write_http2_frame(&mut socket, 4, 1, 0, &[]).await;
-            }
-            if kind == 0 {
-                assert_eq!(flags & 1, 0, "DoGet ended before connection aged");
-                break;
-            }
-        }
-
-        // Wait for the aging connection to send a clean HTTP/2 GOAWAY frame.
-        let goaway = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let (kind, flags, bytes) = read_http2_frame(&mut socket).await.unwrap();
-                if kind == 4 && flags & 1 == 0 {
-                    write_http2_frame(&mut socket, 4, 1, 0, &[]).await;
-                } else if kind == 6 && flags & 1 == 0 {
-                    write_http2_frame(&mut socket, 6, 1, 0, &bytes).await;
-                } else if kind == 7 {
-                    return bytes;
-                }
-            }
-        })
-        .await
-        .expect("aging Flight connection must send GOAWAY");
-        assert_eq!(goaway.get(4..8).unwrap(), &[0; 4], "GOAWAY error code must be NO_ERROR");
-
-        // Release the in-flight DoGet and verify it still finishes cleanly after GOAWAY.
-        finish_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let (kind, flags, bytes) = read_http2_frame(&mut socket).await.unwrap();
-                if kind == 6 && flags & 1 == 0 {
-                    write_http2_frame(&mut socket, 6, 1, 0, &bytes).await;
-                }
-                if matches!(kind, 0 | 1) && flags & 1 != 0 {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("in-flight DoGet must drain cleanly after GOAWAY");
-
-        drop(socket);
-        serving.abort();
-        let _ = serving.await;
-        node_thread.join().unwrap();
     }
 
     struct TrackedBytes {
