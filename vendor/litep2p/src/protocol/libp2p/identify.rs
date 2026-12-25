@@ -26,7 +26,7 @@ use crate::{
     error::{Error, SubstreamError},
     protocol::{Direction, TransportEvent, TransportService},
     substream::Substream,
-    transport::Endpoint,
+    transport::{common::reach, Endpoint},
     types::{protocol::ProtocolName, SubstreamId},
     utils::futures_stream::FuturesStream,
     PeerId, DEFAULT_CHANNEL_SIZE,
@@ -250,6 +250,28 @@ impl Identify {
         self.peers.remove(&peer);
     }
 
+    /// The addresses at which `peer` may find the local node. A peer on the Internet is not told
+    /// the private ones the node listens on, which mean other hosts there.
+    fn own_addresses(&self, peer: &PeerId) -> HashSet<Multiaddr> {
+        let is_public = |address: &Multiaddr| reach::ip(address).is_some_and(reach::is_public);
+        let peer_is_public = match self.peers.get(peer) {
+            Some(Endpoint::Dialer { ip, .. }) => reach::is_public(*ip),
+            Some(Endpoint::Listener { address, .. }) => is_public(address),
+            None => false,
+        };
+
+        let mut addresses: HashSet<_> = self
+            .service
+            .listen_addresses()
+            .into_iter()
+            .filter(|address| !peer_is_public || is_public(address))
+            .map(|address| address.with(multiaddr::Protocol::P2p(self.local_peer_id.into())))
+            .collect();
+        addresses.extend(self.service.public_addresses().inner.borrow().iter().cloned());
+
+        addresses
+    }
+
     /// Inbound substream opened.
     fn on_inbound_substream(
         &mut self,
@@ -277,17 +299,11 @@ impl Identify {
             }
         };
 
-        let mut listen_addr: HashSet<_> =
-            self.service.listen_addresses().into_iter().map(|addr| addr.to_vec()).collect();
-        listen_addr.extend(
-            self.service.public_addresses().inner.borrow().iter().map(|addr| addr.to_vec()),
-        );
-
         let identify = identify_schema::Identify {
             protocol_version: Some(self.protocol_version.clone()),
             agent_version: Some(self.user_agent.clone()),
             public_key: Some(self.public.to_protobuf_encoding()),
-            listen_addrs: listen_addr.into_iter().collect(),
+            listen_addrs: self.own_addresses(&peer).iter().map(Multiaddr::to_vec).collect(),
             observed_addr,
             protocols: self.protocols.clone(),
         };
@@ -490,7 +506,17 @@ impl Identify {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::ConfigBuilder, transport::tcp::config::Config as TcpConfig, Litep2p};
+    use crate::{
+        config::ConfigBuilder,
+        crypto::ed25519::Keypair,
+        mock::substream::MockSubstream,
+        transport::{
+            manager::{limits::ConnectionLimitsConfig, TransportManager},
+            tcp::config::Config as TcpConfig,
+            KEEP_ALIVE_TIMEOUT,
+        },
+        BandwidthSink, ConnectionId, Litep2p,
+    };
     use multiaddr::{Multiaddr, Protocol};
 
     fn create_litep2p() -> (
@@ -557,17 +583,77 @@ mod tests {
         }
     }
 
+    fn make_identify(listeners: &[&str]) -> (Identify, TransportManager) {
+        let keypair = Keypair::generate();
+        let public = PublicKey::Ed25519(keypair.public());
+        let (mut manager, handle) = TransportManager::new(
+            keypair,
+            HashSet::new(),
+            BandwidthSink::new(),
+            8,
+            ConnectionLimitsConfig::default(),
+        );
+        for address in listeners {
+            manager.register_listen_address(address.parse().unwrap());
+        }
+        let (service, _tx) = TransportService::new(
+            public.to_peer_id(),
+            ProtocolName::from(PROTOCOL_NAME),
+            Vec::new(),
+            Default::default(),
+            handle,
+            KEEP_ALIVE_TIMEOUT,
+        );
+        let (mut config, _events) = Config::new("1.0.0".to_string(), None);
+        config.public = Some(public);
+
+        (Identify::new(service, config), manager)
+    }
+
+    #[tokio::test]
+    async fn private_addresses_are_told_to_private_peers() {
+        let (mut identify, _manager) = make_identify(&[
+            "/ip4/127.0.0.1/tcp/30333",
+            "/ip4/192.168.1.2/tcp/30333",
+            "/ip4/5.6.7.8/tcp/30333",
+        ]);
+        let own = |address: &str| {
+            let address: Multiaddr = address.parse().unwrap();
+            address.with(Protocol::P2p(identify.local_peer_id.into()))
+        };
+        let public = own("/ip4/5.6.7.8/tcp/30333");
+        let configured = own("/ip4/10.0.0.1/tcp/30333");
+        let private = [
+            own("/ip4/127.0.0.1/tcp/30333"),
+            own("/ip4/192.168.1.2/tcp/30333"),
+        ];
+        identify.service.public_addresses().add_address(configured.clone()).unwrap();
+
+        let connection_id = ConnectionId::from(1usize);
+        let named = |ip: [u8; 4]| Endpoint::Dialer {
+            address: "/dns/node/tcp/30333".parse().unwrap(),
+            ip: ip.into(),
+            connection_id,
+        };
+        let from = |remote: &str| Endpoint::listener(remote.parse().unwrap(), connection_id);
+
+        for (endpoint, told) in [
+            (named([1, 2, 3, 4]), &[][..]),
+            (named([172, 17, 0, 3]), &private),
+            (from("/ip4/1.2.3.4/tcp/30333"), &[]),
+            (from("/ip4/192.168.1.3/tcp/30333"), &private),
+        ] {
+            let peer = PeerId::random();
+            identify.peers.insert(peer, endpoint.clone());
+
+            let mut expected = HashSet::from([public.clone(), configured.clone()]);
+            expected.extend(told.iter().cloned());
+            assert_eq!(identify.own_addresses(&peer), expected, "{endpoint:?}");
+        }
+    }
+
     #[tokio::test]
     async fn observed_address_must_match_connection_and_listener_transport() {
-        use crate::{
-            crypto::ed25519::Keypair,
-            mock::substream::MockSubstream,
-            transport::{
-                manager::{limits::ConnectionLimitsConfig, TransportManager},
-                KEEP_ALIVE_TIMEOUT,
-            },
-            BandwidthSink, ConnectionId,
-        };
         use bytes::BytesMut;
         use std::task::Poll;
 
@@ -576,30 +662,7 @@ mod tests {
             endpoint_addr: &str,
             observed_addr: &str,
         ) -> Option<Multiaddr> {
-            let keypair = Keypair::generate();
-            let local_peer = PeerId::from_public_key(&PublicKey::Ed25519(keypair.public()));
-            let (mut manager, handle) = TransportManager::new(
-                keypair.clone(),
-                HashSet::new(),
-                BandwidthSink::new(),
-                8,
-                ConnectionLimitsConfig::default(),
-            );
-            for addr in listeners {
-                manager.register_listen_address(addr.parse().unwrap());
-            }
-            let (service, _tx) = TransportService::new(
-                local_peer,
-                ProtocolName::from(PROTOCOL_NAME),
-                Vec::new(),
-                Default::default(),
-                handle,
-                KEEP_ALIVE_TIMEOUT,
-            );
-            let (mut config, _events) = Config::new("1.0.0".to_string(), None);
-            config.public = Some(PublicKey::Ed25519(keypair.public()));
-            let mut identify = Identify::new(service, config);
-
+            let (mut identify, _manager) = make_identify(listeners);
             let peer = PeerId::random();
             identify.peers.insert(
                 peer,

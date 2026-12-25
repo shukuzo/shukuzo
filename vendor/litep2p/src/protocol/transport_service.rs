@@ -326,7 +326,7 @@ impl TransportService {
         self.transport_handle.public_addresses()
     }
 
-    /// Get the list of listen addresses of the node.
+    /// Get the list of listen addresses of the node, without its peer ID.
     pub fn listen_addresses(&self) -> HashSet<Multiaddr> {
         self.transport_handle.listen_addresses()
     }

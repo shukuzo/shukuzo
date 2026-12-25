@@ -117,7 +117,7 @@ impl TransportManagerHandle {
         self.public_addresses.clone()
     }
 
-    /// Get the list of listen addresses of the node.
+    /// Get the list of listen addresses of the node, without its peer ID.
     pub(crate) fn listen_addresses(&self) -> HashSet<Multiaddr> {
         self.listen_addresses.read().clone()
     }
@@ -165,7 +165,7 @@ impl TransportManagerHandle {
     }
 
     /// Check if the address is a local listen address and if so, discard it.
-    fn is_local_address(&self, address: &Multiaddr) -> bool {
+    pub(crate) fn is_local_address(&self, address: &Multiaddr) -> bool {
         let address: Multiaddr = address
             .iter()
             .take_while(|protocol| !std::matches!(protocol, Protocol::P2p(_)))

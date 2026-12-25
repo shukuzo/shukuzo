@@ -30,7 +30,7 @@ use crate::{
 use futures::Stream;
 use multiaddr::Multiaddr;
 
-use std::{fmt::Debug, time::Duration};
+use std::{fmt::Debug, net::IpAddr, time::Duration};
 
 pub(crate) mod common;
 pub mod tcp;
@@ -62,6 +62,9 @@ pub enum Endpoint {
         /// Address that was dialed.
         address: Multiaddr,
 
+        /// IP address of the remote, which `address` may only name.
+        ip: IpAddr,
+
         /// Connection ID.
         connection_id: ConnectionId,
     },
@@ -86,8 +89,10 @@ impl Endpoint {
     }
 
     /// Crate dialer.
+    #[cfg(test)]
     pub(crate) fn dialer(address: Multiaddr, connection_id: ConnectionId) -> Self {
         Endpoint::Dialer {
+            ip: common::reach::ip(&address).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
             address,
             connection_id,
         }

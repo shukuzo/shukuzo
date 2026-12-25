@@ -398,12 +398,7 @@ impl TransportManager {
     pub fn register_listen_address(&mut self, address: Multiaddr) {
         assert!(!address.iter().any(|protocol| std::matches!(protocol, Protocol::P2p(_))));
 
-        let mut listen_addresses = self.listen_addresses.write();
-
-        listen_addresses.insert(address.clone());
-        listen_addresses.insert(address.with(Protocol::P2p(
-            Multihash::from_bytes(&self.local_peer_id.to_bytes()).unwrap(),
-        )));
+        self.listen_addresses.write().insert(address);
     }
 
     /// Add one or more known addresses for `peer`, which are dialed wherever they lead.
@@ -527,7 +522,7 @@ impl TransportManager {
             .ok_or(Error::AddressError(AddressError::PeerIdMissing))?
             .with_source(AddressSource::Operator);
 
-        if self.listen_addresses.read().contains(address_record.as_ref()) {
+        if self.transport_manager_handle.is_local_address(address_record.address()) {
             return Err(Error::TriedToDialSelf);
         }
 

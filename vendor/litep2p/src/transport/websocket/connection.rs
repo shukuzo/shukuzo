@@ -44,7 +44,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use url::Url;
 
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
 mod schema {
     pub(super) mod noise {
@@ -305,6 +305,12 @@ impl WebSocketConnection {
             ?dialed_peer,
             "negotiate connection"
         );
+        let tcp = match stream.get_ref() {
+            MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+            MaybeTlsStream::Plain(tcp) => tcp,
+            _ => return Err(NegotiationError::IoError(ErrorKind::Unsupported)),
+        };
+        let ip = tcp.peer_addr()?.ip();
         let stream = match role {
             Role::Listener => BufferedStream::with_clean_close(stream, |io| match io {
                 MaybeTlsStream::Plain(tcp) => tcp_send_queue_unacked(tcp),
@@ -362,7 +368,11 @@ impl WebSocketConnection {
             control,
             connection,
             endpoint: match role {
-                Role::Dialer => Endpoint::dialer(address, connection_id),
+                Role::Dialer => Endpoint::Dialer {
+                    address,
+                    ip,
+                    connection_id,
+                },
                 Role::Listener => Endpoint::listener(address, connection_id),
             },
         })

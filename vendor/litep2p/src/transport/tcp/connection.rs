@@ -418,6 +418,7 @@ impl TcpConnection {
             "negotiate connection",
         );
 
+        let ip = stream.peer_addr()?.ip();
         let stream = TokioAsyncReadCompatExt::compat(stream).into_inner();
         let stream = CleanCloseTcp::new(
             TokioAsyncWriteCompatExt::compat_write(stream),
@@ -484,7 +485,11 @@ impl TcpConnection {
             },
         };
         let endpoint = match role {
-            Role::Dialer => Endpoint::dialer(address, connection_id),
+            Role::Dialer => Endpoint::Dialer {
+                address,
+                ip,
+                connection_id,
+            },
             Role::Listener => Endpoint::listener(address, connection_id),
         };
 

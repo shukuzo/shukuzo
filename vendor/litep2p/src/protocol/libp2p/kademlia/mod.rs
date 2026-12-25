@@ -1693,10 +1693,7 @@ mod tests {
         // Report successful connection with address b via dialer endpoint.
         let _ = kademlia.on_connection_established(
             peer,
-            Endpoint::Dialer {
-                address: address_b.clone(),
-                connection_id: ConnectionId::from(0),
-            },
+            Endpoint::dialer(address_b.clone(), ConnectionId::from(0)),
         );
 
         // Address B has a higher priority, as it was detected via the dialing mechanism of the
@@ -1714,10 +1711,7 @@ mod tests {
         // Report successful connection with a random address via listener endpoint.
         let _ = kademlia.on_connection_established(
             peer,
-            Endpoint::Listener {
-                address: address_c.clone(),
-                connection_id: ConnectionId::from(0),
-            },
+            Endpoint::listener(address_c.clone(), ConnectionId::from(0)),
         );
         // Address C was not added, as the peer has dialed us possibly on an ephemeral port.
         match kademlia.routing_table.entry(Key::from(peer)) {
