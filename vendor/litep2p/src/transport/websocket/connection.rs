@@ -228,7 +228,6 @@ impl WebSocketConnection {
         ws_address: Url,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         tracing::trace!(
@@ -248,7 +247,6 @@ impl WebSocketConnection {
             keypair,
             yamux_config,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
         )
         .await
@@ -262,7 +260,6 @@ impl WebSocketConnection {
         address: Multiaddr,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         let stream = MaybeTlsStream::Plain(stream);
@@ -278,7 +275,6 @@ impl WebSocketConnection {
             keypair,
             yamux_config,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
         )
         .await
@@ -294,7 +290,6 @@ impl WebSocketConnection {
         keypair: Keypair,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         tracing::trace!(
@@ -334,7 +329,6 @@ impl WebSocketConnection {
             &keypair,
             role,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
             noise::HandshakeTransport::WebSocket,
         )
@@ -707,7 +701,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -758,7 +751,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -823,7 +815,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -883,7 +874,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -942,7 +932,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -959,7 +948,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1031,7 +1019,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1095,7 +1082,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1151,7 +1137,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1175,7 +1160,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1220,7 +1204,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1263,7 +1246,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1321,7 +1303,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1338,7 +1319,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1381,7 +1361,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::WebSocket,
             )
@@ -1417,7 +1396,6 @@ mod tests {
             url,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
         )
         .await
@@ -1461,7 +1439,6 @@ mod tests {
                 url,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
             )
             .await
@@ -1480,7 +1457,6 @@ mod tests {
                 peer_multiaddr,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
             )
             .await

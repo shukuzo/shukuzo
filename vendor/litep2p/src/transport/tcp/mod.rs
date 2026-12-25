@@ -143,7 +143,6 @@ impl TcpTransport {
     ) {
         let yamux_config = self.config.yamux_config.clone();
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let connection_open_timeout = self.config.connection_open_timeout;
         let substream_open_timeout = self.config.substream_open_timeout;
         let keypair = self.context.keypair.clone();
@@ -163,7 +162,6 @@ impl TcpTransport {
                 address,
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 connection_open_timeout,
                 substream_open_timeout,
             )
@@ -240,7 +238,6 @@ impl Transport for TcpTransport {
         let (socket_address, peer) = TcpAddress::multiaddr_to_socket_address(&address)?;
         let yamux_config = self.config.yamux_config.clone();
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let connection_open_timeout = self.config.connection_open_timeout;
         let substream_open_timeout = self.config.substream_open_timeout;
         let dial_addresses = self.dial_addresses.clone();
@@ -267,7 +264,6 @@ impl Transport for TcpTransport {
                 peer,
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 connection_open_timeout,
                 substream_open_timeout,
             )
@@ -422,7 +418,6 @@ impl Transport for TcpTransport {
         let (socket_address, peer) = TcpAddress::multiaddr_to_socket_address(&address)?;
         let yamux_config = self.config.yamux_config.clone();
         let max_read_ahead_factor = self.config.noise_read_ahead_frame_count;
-        let max_write_buffer_size = self.config.noise_write_buffer_size;
         let connection_open_timeout = self.config.connection_open_timeout;
         let substream_open_timeout = self.config.substream_open_timeout;
         let keypair = self.context.keypair.clone();
@@ -447,7 +442,6 @@ impl Transport for TcpTransport {
                     socket_address,
                     yamux_config,
                     max_read_ahead_factor,
-                    max_write_buffer_size,
                     substream_open_timeout,
                 )
                 .await

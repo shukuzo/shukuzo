@@ -53,7 +53,7 @@ const NOISE_PARAMETERS: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 pub(crate) const STATIC_KEY_DOMAIN: &str = "noise-libp2p-static-key:";
 
 /// Maximum Noise message size.
-const MAX_NOISE_MSG_LEN: usize = 65536;
+const MAX_NOISE_MSG_LEN: usize = u16::MAX as usize;
 
 /// Space given to the encryption buffer to hold key material.
 const NOISE_EXTRA_ENCRYPT_SPACE: usize = 16;
@@ -63,9 +63,6 @@ const NOISE_EXTRA_ENCRYPT_SPACE: usize = 16;
 /// Specifies how many multiples of `MAX_NOISE_MESSAGE_LEN` are read from the socket
 /// using one call to `poll_read()`.
 pub(crate) const MAX_READ_AHEAD_FACTOR: usize = 5;
-
-/// Maximum write buffer size.
-pub(crate) const MAX_WRITE_BUFFER_SIZE: usize = 2;
 
 /// Max. length for Noise protocol message payloads.
 pub const MAX_FRAME_LEN: usize = MAX_NOISE_MSG_LEN - NOISE_EXTRA_ENCRYPT_SPACE;
@@ -325,25 +322,15 @@ enum ReadState {
     },
 }
 
-enum WriteState {
-    Ready {
-        offset: usize,
-        size: usize,
-        encrypted_size: usize,
-    },
-    WriteFrame {
-        offset: usize,
-        size: usize,
-        encrypted_size: usize,
-    },
-}
-
 pub struct NoiseSocket<S: AsyncRead + AsyncWrite + Unpin> {
     io: S,
     noise: NoiseContext,
     current_frame_size: Option<usize>,
-    write_state: WriteState,
-    encrypt_buffer: Vec<u8>,
+    /// Written data that is not in a frame yet, at most `MAX_FRAME_LEN` bytes.
+    unencrypted: Vec<u8>,
+    /// Frame being sent, and how much of it the socket took.
+    frame: Vec<u8>,
+    frame_sent: usize,
     offset: usize,
     nread: usize,
     read_state: ReadState,
@@ -359,7 +346,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSocket<S> {
         io: S,
         noise: NoiseContext,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         peer: PeerId,
         ty: HandshakeTransport,
     ) -> Self {
@@ -373,13 +359,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSocket<S> {
             nread: 0usize,
             offset: 0usize,
             current_frame_size: None,
-            write_state: WriteState::Ready {
-                offset: 0usize,
-                size: 0usize,
-                encrypted_size: 0usize,
-            },
-            encrypt_buffer: vec![0u8; max_write_buffer_size * (MAX_NOISE_MSG_LEN + 2)],
-            decrypt_buffer: Some(vec![0u8; MAX_FRAME_LEN]),
+            unencrypted: Vec::new(),
+            frame: Vec::new(),
+            frame_sent: 0usize,
+            decrypt_buffer: Some(Vec::new()),
             read_state: ReadState::ReadData {
                 max_read: max_read_ahead_factor * MAX_NOISE_MSG_LEN,
             },
@@ -405,6 +388,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSocket<S> {
         self.read_state = ReadState::ReadData {
             max_read: self.canonical_max_read,
         };
+    }
+
+    /// Send everything written so far.
+    fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            while self.frame_sent < self.frame.len() {
+                match futures::ready!(
+                    Pin::new(&mut self.io).poll_write(cx, &self.frame[self.frame_sent..])
+                )? {
+                    0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    nwritten => self.frame_sent += nwritten,
+                }
+            }
+
+            if self.unencrypted.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+
+            self.frame.resize(2 + self.unencrypted.len() + NOISE_EXTRA_ENCRYPT_SPACE, 0);
+            let size = self.noise.write_message(&self.unencrypted, &mut self.frame[2..]).map_err(
+                |error| {
+                    tracing::error!(
+                        target: LOG_TARGET,
+                        ?error,
+                        ty = ?self.ty,
+                        peer = ?self.peer,
+                        "failed to encrypt message"
+                    );
+                    io::Error::from(io::ErrorKind::InvalidData)
+                },
+            )?;
+            self.frame[..2].copy_from_slice(&(size as u16).to_be_bytes());
+            self.frame_sent = 0;
+            self.unencrypted.clear();
+        }
     }
 }
 
@@ -601,6 +619,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for NoiseSocket<S> {
                             false => {
                                 let mut buffer =
                                     this.decrypt_buffer.take().expect("buffer to exist");
+                                buffer.resize(frame_size, 0);
 
                                 match this.noise.read_message(
                                     &this.read_buffer[this.offset..this.offset + frame_size],
@@ -646,87 +665,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for NoiseSocket<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = Pin::into_inner(self);
-        let mut chunks = buf.chunks(MAX_FRAME_LEN).peekable();
 
-        loop {
-            match this.write_state {
-                WriteState::Ready {
-                    offset,
-                    size,
-                    encrypted_size,
-                } => {
-                    let Some(chunk) = chunks.next() else {
-                        break;
-                    };
-
-                    match this.noise.write_message(chunk, &mut this.encrypt_buffer[offset + 2..]) {
-                        Err(error) => {
-                            tracing::error!(
-                                target: LOG_TARGET,
-                                ?error,
-                                ty = ?this.ty,
-                                peer = ?this.peer,
-                                "failed to encrypt message"
-                            );
-
-                            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
-                        }
-                        Ok(nwritten) => {
-                            this.encrypt_buffer[offset] = (nwritten >> 8) as u8;
-                            this.encrypt_buffer[offset + 1] = (nwritten & 0xff) as u8;
-
-                            if let Some(next_chunk) = chunks.peek() {
-                                if next_chunk.len() + NOISE_EXTRA_ENCRYPT_SPACE + 2
-                                    <= this.encrypt_buffer[offset + nwritten + 2..].len()
-                                {
-                                    this.write_state = WriteState::Ready {
-                                        offset: offset + nwritten + 2,
-                                        size: size + chunk.len(),
-                                        encrypted_size: encrypted_size + nwritten + 2,
-                                    };
-                                    continue;
-                                }
-                            }
-
-                            this.write_state = WriteState::WriteFrame {
-                                offset: 0usize,
-                                size: size + chunk.len(),
-                                encrypted_size: encrypted_size + nwritten + 2,
-                            };
-                        }
-                    }
-                }
-                WriteState::WriteFrame {
-                    ref mut offset,
-                    size,
-                    encrypted_size,
-                } => loop {
-                    match futures::ready!(Pin::new(&mut this.io)
-                        .poll_write(cx, &this.encrypt_buffer[*offset..encrypted_size]))
-                    {
-                        Ok(nwritten) => {
-                            *offset += nwritten;
-
-                            if offset == &encrypted_size {
-                                this.write_state = WriteState::Ready {
-                                    offset: 0usize,
-                                    size: 0usize,
-                                    encrypted_size: 0usize,
-                                };
-                                return Poll::Ready(Ok(size));
-                            }
-                        }
-                        Err(error) => return Poll::Ready(Err(error)),
-                    }
-                },
-            }
+        if this.unencrypted.len() == MAX_FRAME_LEN {
+            futures::ready!(this.poll_send(cx))?;
         }
 
-        Poll::Ready(Ok(0))
+        let nwritten = buf.len().min(MAX_FRAME_LEN - this.unencrypted.len());
+        this.unencrypted.extend_from_slice(&buf[..nwritten]);
+        Poll::Ready(Ok(nwritten))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = Pin::into_inner(self);
+
+        futures::ready!(this.poll_send(cx))?;
+        Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -780,7 +733,6 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     keypair: &Keypair,
     role: Role,
     max_read_ahead_factor: usize,
-    max_write_buffer_size: usize,
     timeout: std::time::Duration,
     ty: HandshakeTransport,
 ) -> Result<(NoiseSocket<S>, PeerId), NegotiationError> {
@@ -833,14 +785,7 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         let peer = parse_and_verify_peer_id(payload, dh_remote_pubkey)?;
 
         Ok((
-            NoiseSocket::new(
-                io,
-                noise.into_transport()?,
-                max_read_ahead_factor,
-                max_write_buffer_size,
-                peer,
-                ty,
-            ),
+            NoiseSocket::new(io, noise.into_transport()?, max_read_ahead_factor, peer, ty),
             peer,
         ))
     };
@@ -892,7 +837,6 @@ mod tests {
                 &keypair1,
                 Role::Dialer,
                 MAX_READ_AHEAD_FACTOR,
-                MAX_WRITE_BUFFER_SIZE,
                 std::time::Duration::from_secs(10),
                 HandshakeTransport::Tcp,
             ),
@@ -901,7 +845,6 @@ mod tests {
                 &keypair2,
                 Role::Listener,
                 MAX_READ_AHEAD_FACTOR,
-                MAX_WRITE_BUFFER_SIZE,
                 std::time::Duration::from_secs(10),
                 HandshakeTransport::Tcp,
             )
@@ -914,9 +857,54 @@ mod tests {
         // verify the connection works by reading a string
         let mut buf = vec![0u8; 512];
         let sent = res1.0.write(b"hello, world").await.unwrap();
+        res1.0.flush().await.unwrap();
         res2.0.read_exact(&mut buf[..sent]).await.unwrap();
 
         assert_eq!(std::str::from_utf8(&buf[..sent]), Ok("hello, world"));
+    }
+
+    #[tokio::test]
+    async fn data_written_before_a_flush_shares_a_frame() {
+        let (near, far) = tokio::io::duplex(1024 * 1024);
+        let (near_keypair, far_keypair) = (Keypair::generate(), Keypair::generate());
+        let timeout = std::time::Duration::from_secs(10);
+        let (near, far) = tokio::join!(
+            handshake(
+                TokioAsyncReadCompatExt::compat(near),
+                &near_keypair,
+                Role::Dialer,
+                MAX_READ_AHEAD_FACTOR,
+                timeout,
+                HandshakeTransport::Tcp,
+            ),
+            handshake(
+                TokioAsyncReadCompatExt::compat(far),
+                &far_keypair,
+                Role::Listener,
+                MAX_READ_AHEAD_FACTOR,
+                timeout,
+                HandshakeTransport::Tcp,
+            )
+        );
+        let ((mut near, _), (mut far, _)) = (near.unwrap(), far.unwrap());
+
+        let sent: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        near.write_all(&sent[..12]).await.unwrap();
+        near.write_all(&sent[12..]).await.unwrap();
+        near.flush().await.unwrap();
+        let mut received = vec![0u8; sent.len()];
+        far.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, sent);
+
+        near.write_all(&sent[..12]).await.unwrap();
+        near.write_all(&sent[12..1000]).await.unwrap();
+        near.flush().await.unwrap();
+        let mut size = [0u8; 2];
+        far.io.read_exact(&mut size).await.unwrap();
+        assert_eq!(
+            u16::from_be_bytes(size) as usize,
+            1000 + NOISE_EXTRA_ENCRYPT_SPACE
+        );
     }
 
     #[test]

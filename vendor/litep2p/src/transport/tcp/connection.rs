@@ -219,7 +219,6 @@ impl TcpConnection {
         peer: Option<PeerId>,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         connection_open_timeout: Duration,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
@@ -240,7 +239,6 @@ impl TcpConnection {
                 address,
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 substream_open_timeout,
             )
             .await
@@ -317,7 +315,6 @@ impl TcpConnection {
         address: SocketAddr,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         connection_open_timeout: Duration,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
@@ -333,7 +330,6 @@ impl TcpConnection {
                 AddressType::Socket(address),
                 yamux_config,
                 max_read_ahead_factor,
-                max_write_buffer_size,
                 substream_open_timeout,
             )
             .await
@@ -415,7 +411,6 @@ impl TcpConnection {
         address: AddressType,
         yamux_config: crate::yamux::Config,
         max_read_ahead_factor: usize,
-        max_write_buffer_size: usize,
         substream_open_timeout: Duration,
     ) -> Result<NegotiatedConnection, NegotiationError> {
         tracing::trace!(
@@ -446,7 +441,6 @@ impl TcpConnection {
             &keypair,
             role,
             max_read_ahead_factor,
-            max_write_buffer_size,
             substream_open_timeout,
             noise::HandshakeTransport::Tcp,
         )
@@ -856,7 +850,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -898,7 +891,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -952,7 +944,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -996,7 +987,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1043,7 +1033,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1095,7 +1084,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1142,7 +1130,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1182,7 +1169,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1225,7 +1211,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1246,7 +1231,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1284,7 +1268,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1316,7 +1299,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1360,7 +1342,6 @@ mod tests {
                 &keypair,
                 Role::Dialer,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1378,7 +1359,6 @@ mod tests {
             dialer_address,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1414,7 +1394,6 @@ mod tests {
                 &keypair,
                 Role::Listener,
                 5,
-                2,
                 std::time::Duration::from_secs(10),
                 noise::HandshakeTransport::Tcp,
             )
@@ -1445,7 +1424,6 @@ mod tests {
             None,
             Default::default(),
             5,
-            2,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -1474,7 +1452,6 @@ mod tests {
                 None,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             ),
@@ -1485,7 +1462,6 @@ mod tests {
                 peer_addr,
                 Default::default(),
                 5,
-                2,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
             ),
