@@ -599,7 +599,7 @@ impl PreparedServing {
             config,
             id_provider: None,
         };
-        let prepared = shukuzo_allocator::try_granted(Mapping::Memory(rpc_stack_grant), || {
+        let prepared = shukuzo_allocator::try_granted(&Mapping::Memory(rpc_stack_grant), || {
             self.child.services.prepare(endpoint, |_| ())
         })
         .ok_or(ServingError::Allocation)?
@@ -738,7 +738,7 @@ fn spawn_wakeup_guard(
     on_fatal: shukuzo_node::boundary::OnFatal,
 ) -> Result<shukuzo_node::rpc::remote::client::WakeupThread, ServingError> {
     let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_STACK_BYTES);
-    shukuzo_allocator::try_granted(stack, || services.wakeup(on_fatal))
+    shukuzo_allocator::try_granted(&stack, || services.wakeup(on_fatal))
         .ok_or(ServingError::Allocation)?
         .map_err(ServingError::from)
 }
@@ -817,7 +817,7 @@ fn serving_root_budget(limit: usize) -> Result<Arc<shukuzo_core::memory::Budget>
 fn spawn_grant_thread(budget: &Arc<shukuzo_core::memory::Budget>) -> Result<(), ServingError> {
     let worker_budget = Arc::clone(budget);
     let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_STACK_BYTES);
-    let _ = shukuzo_allocator::try_granted(stack, || {
+    let _ = shukuzo_allocator::try_granted(&stack, || {
         #[expect(
             clippy::disallowed_methods,
             reason = "serving child stops the grant thread via Budget::stop_grower and exits without stalling respawn on an in-flight OP_UP"
@@ -936,7 +936,7 @@ fn prepare_granted_serving(
             .with_sockets(Arc::clone(&sockets)),
         )
     };
-    let runtime = shukuzo_allocator::try_granted(Mapping::Memory(serving.stack_bytes()), || {
+    let runtime = shukuzo_allocator::try_granted(&Mapping::Memory(serving.stack_bytes()), || {
         serving_runtime(&budget)
     })
     .ok_or(ServingError::Allocation)??;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use sc_executor::error::WasmError;
-use shukuzo_allocator::Mapping;
+use shukuzo_allocator::{Apart, Mapping};
 use shukuzo_wasm_form::FormFile;
 use shukuzo_wasm_memory::{Bound, Growing};
 use sp_core::traits::{Externalities, ReadRuntimeVersion, ReadRuntimeVersionExt};
@@ -16,7 +16,7 @@ use crate::{CallError, Failure, Guest, Linked, MissingImports, Worker, form};
 impl Linked {
     /// Returns whether this linked runtime exports `method` without instantiating it.
     pub fn exports(&self, method: &str) -> bool {
-        self.0.module().get_export(method).is_some()
+        self.instance.module().get_export(method).is_some()
     }
 }
 
@@ -91,13 +91,13 @@ impl Worker {
         input: &[u8],
     ) -> Result<Vec<u8>, CallError> {
         assert!(
-            Engine::same(self.linker.engine(), form.0.module().engine()),
+            Engine::same(self.linker.engine(), form.instance.module().engine()),
             "the worker calls its own linked form"
         );
         Engine::tls_eager_initialize();
         let result = sc_executor::with_externalities_safe(
             ext,
-            AssertUnwindSafe(|| crate::invoke(&form.0, (self.heap)(), method, input)),
+            AssertUnwindSafe(|| crate::invoke(&form.instance, (self.heap)(), method, input)),
         );
         let _ = shukuzo_allocator::settle();
         match result {
@@ -136,8 +136,9 @@ fn initialize(config: &mut wasmtime::Config) -> Result<Linker<Bound<Guest, Growi
 fn attach(linker: &Linker<Bound<Guest, Growing>>, file: FormFile) -> Result<Linked, WasmError> {
     let metadata = file.file().metadata().map_err(form::access)?;
     let bytes = usize::try_from(metadata.len()).map_err(form::access)?;
-    let Some(linked) =
-        shukuzo_allocator::try_granted(Mapping::File(bytes), || file.link(linker.engine()))
+    let apart = Apart::default();
+    let mapping = Mapping::File { bytes, apart: &apart };
+    let Some(linked) = shukuzo_allocator::try_granted(&mapping, || file.link(linker.engine()))
     else {
         return Err(WasmError::Other(format!(
             "cannot create module: {}",
@@ -146,7 +147,7 @@ fn attach(linker: &Linker<Bound<Guest, Growing>>, file: FormFile) -> Result<Link
     };
     let module = linked.map_err(|error| crate::format_module_error(&error))?;
     crate::instance_pre(linker, &module, MissingImports::Reject)
-        .map(Linked)
+        .map(|form| Linked { instance: form, apart })
         .map_err(crate::Refused::wasm)
 }
 

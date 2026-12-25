@@ -1,8 +1,8 @@
-//! The process's global allocator. On Linux it is jemalloc for every allocation in the process,
-//! as Polkadot's binary installs it: glibc's malloc keeps the memory a node frees in its arenas,
-//! so a node under sustained queries, or one that has closed a store, stays near its peak, where
-//! jemalloc returns freed pages to the system. A background thread purges freed pages even when
-//! their arenas go quiet, and disabling transparent huge pages keeps Linux from refilling them.
+//! The process's global allocator: jemalloc for every allocation in the process, C's included, as
+//! Polkadot's binary installs it. glibc's malloc keeps the memory a node frees in its arenas, so a
+//! node under sustained queries, or one that has closed a store, stays near its peak, where jemalloc
+//! returns freed pages to the system. On Linux a background thread purges freed pages even when
+//! their arenas go quiet, and disabling transparent huge pages keeps the kernel from refilling them.
 
 use shukuzo_allocator::Allocator;
 

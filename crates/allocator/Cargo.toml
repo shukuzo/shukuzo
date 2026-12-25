@@ -13,9 +13,10 @@ doctest = false
 [features]
 testing = []
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "param", "process", "std"] }
+rustix = { workspace = true, features = ["net", "param", "process", "std"] }
+shukuzo-platform.workspace = true
 tikv-jemalloc-sys.workspace = true
 tikv-jemallocator.workspace = true
 

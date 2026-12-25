@@ -311,12 +311,11 @@ pub(crate) fn enter_child(name: &core::ffi::CStr) -> io::Result<UnixStream> {
 pub(crate) fn install_isolation(grants: UnixStream) -> io::Result<usize> {
     let query = read_env_usize(QUERY)?;
     let stack = read_env_usize(STACK)?;
-    apply_rlimit(Resource::Data, query, read_env_usize(BUDGET)?)?;
     apply_rlimit(Resource::Stack, stack, stack)?;
     // `oom_score_adj` must be written before `NotDumpable` reassigns `/proc/self/*` to root.
     File::options().write(true).open("/proc/self/oom_score_adj")?.write_all(b"1000")?;
+    shukuzo_allocator::install(grants, query, read_env_usize(BUDGET)?)?;
     map_probe(query)?;
-    shukuzo_allocator::install(grants, query)?;
     Ok(stack)
 }
 

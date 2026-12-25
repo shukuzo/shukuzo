@@ -915,7 +915,7 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
     Ok((Pool { requests, key, memory }, supervisor))
 }
 
-const MALLOC_CONF: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
+const JEMALLOC: &str = "narenas:1,retain:false,background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,oversize_threshold:0";
 
 enum Phase {
     Warm,
@@ -1267,7 +1267,7 @@ pub(crate) fn spawn_child(
         .env(zygote::QUERY, format!("{query}"))
         .env(zygote::STACK, format!("{stack}"))
         .env(zygote::BUDGET, format!("{budget}"))
-        .env("MALLOC_CONF", MALLOC_CONF);
+        .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, JEMALLOC);
     command.env(role_env, "0").stdin(Stdio::from(OwnedFd::from(inherited))).spawn()
 }
 

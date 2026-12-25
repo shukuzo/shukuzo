@@ -9396,6 +9396,7 @@ version = "0.1.4"
 dependencies = [
  "libc",
  "rustix 1.1.6",
+ "shukuzo-platform",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
 ]
@@ -9476,6 +9477,7 @@ dependencies = [
  "schnellru",
  "serde_json",
  "shukuzo-allocator",
+ "shukuzo-platform",
  "shukuzo-test-utils",
  "shukuzo-wasm-form",
  "shukuzo-wasm-memory",
@@ -9733,6 +9735,8 @@ dependencies = [
 name = "shukuzo-platform"
 version = "0.1.4"
 dependencies = [
+ "libc",
+ "lock_api 0.4.14",
  "rustix 1.1.6",
 ]
 

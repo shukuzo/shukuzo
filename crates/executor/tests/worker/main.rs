@@ -180,7 +180,7 @@ fn main() {
     let output = shukuzo_test_utils::process::test_command_in("worker", &engine)
         .unwrap()
         // The global jemalloc default would start a background thread in the worker.
-        .env("MALLOC_CONF", "background_thread:false")
+        .env(shukuzo_platform::memory::JEMALLOC_OPTIONS, "background_thread:false")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

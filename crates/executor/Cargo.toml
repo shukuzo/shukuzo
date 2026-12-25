@@ -57,6 +57,7 @@ sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 zstd.workspace = true
 wat.workspace = true
+shukuzo-platform.workspace = true
 shukuzo-workers.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 

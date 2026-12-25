@@ -1,4 +1,4 @@
-//! The global allocator Shukuzo uses on each platform.
+//! The global allocator of every Shukuzo process, and the bound on what a query process maps.
 
 #![expect(
     unsafe_code,
@@ -6,42 +6,36 @@
 )]
 
 use core::alloc::{GlobalAlloc, Layout};
-#[cfg(target_os = "linux")]
 use core::ffi::{CStr, c_uint, c_void};
 use core::ptr;
-#[cfg(target_os = "linux")]
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
-#[cfg(not(target_os = "linux"))]
-use std::alloc::System;
-#[cfg(target_os = "linux")]
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::io::{self, Error};
-#[cfg(target_os = "linux")]
 use std::os::fd::{BorrowedFd, FromRawFd as _, IntoRawFd as _, OwnedFd};
-#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 
-#[cfg(target_os = "linux")]
-use rustix::fs::{self, Mode, OFlags};
-#[cfg(target_os = "linux")]
 use rustix::net::{self, RecvFlags, SendFlags};
-#[cfg(target_os = "linux")]
 use rustix::param;
-#[cfg(target_os = "linux")]
 use rustix::process::{self, Resource, Rlimit};
-#[cfg(target_os = "linux")]
+use shukuzo_platform::lock::{self, Guard, Lock};
+use shukuzo_platform::process::Begin;
 use tikv_jemalloc_sys::extent_hooks_t;
-
-#[cfg(target_os = "linux")]
 use tikv_jemallocator::Jemalloc;
 
 #[cfg(target_os = "linux")]
 #[unsafe(export_name = "malloc_conf")]
 static MALLOC_CONF: Option<&u8> = b"background_thread:true,thp:never\0".first();
 
-#[cfg(target_os = "linux")]
+// Nothing else refers to the object that makes jemalloc serve C's `malloc` too.
+#[cfg(target_os = "macos")]
+#[used]
+static ZONE: unsafe extern "C" fn() = {
+    unsafe extern "C" {
+        fn _rjem_je_zone_register();
+    }
+    _rjem_je_zone_register
+};
+
 const PLATFORM: Jemalloc = Jemalloc;
-#[cfg(not(target_os = "linux"))]
-const PLATFORM: System = System;
 
 /// Exit status reserved for a worker whose allocation failed.
 pub const EXIT_ALLOCATION: i32 = 75;
@@ -56,7 +50,6 @@ pub const HEAD_BYTES: usize = 32 << 20;
 pub const HEAD_DIVISOR: usize = 128;
 
 /// Reserve kept above `count + want` for jemalloc's next unhooked `base` block and alignment.
-#[cfg(target_os = "linux")]
 #[must_use]
 pub fn reserve_bytes() -> usize {
     // reason: synchronizes with the largest base block published under the grant mutex.
@@ -64,7 +57,7 @@ pub fn reserve_bytes() -> usize {
 }
 
 /// Upper bound on [`reserve_bytes`] after jemalloc maps `base_growth` additional `base` bytes.
-#[cfg(all(target_os = "linux", feature = "testing"))]
+#[cfg(feature = "testing")]
 #[must_use]
 pub const fn base_reserve_bound(before: usize, base_growth: usize) -> usize {
     if base_growth == 0 {
@@ -72,13 +65,6 @@ pub const fn base_reserve_bound(before: usize, base_growth: usize) -> usize {
     }
     let bound = next_base_reserve(base_growth.saturating_add(HUGEPAGE_BYTES));
     if bound > before { bound } else { before }
-}
-
-/// Reserve kept above `count + want` for unhooked allocator metadata.
-#[cfg(not(target_os = "linux"))]
-#[must_use]
-pub const fn reserve_bytes() -> usize {
-    0
 }
 
 /// Headroom kept above `count` for unhooked mappings, rounded up to [`GRANT_BYTES`].
@@ -133,30 +119,51 @@ fn limit(bytes: [u8; REPLY_BYTES]) -> usize {
     usize::try_from(u64::from_le_bytes(bytes)).unwrap_or(usize::MAX)
 }
 
-#[cfg(not(target_os = "linux"))]
-/// No writable data limit applies.
-pub const fn settle() -> bool {
-    true
-}
-
 /// What a mapping made outside the allocator takes.
 #[derive(Clone, Copy)]
-pub enum Mapping {
+pub enum Mapping<'thing> {
     /// Bytes of memory, which the pool grants.
     Memory(usize),
     /// Bytes of a file mapped privately and never written. The kernel counts them as data until
     /// they are read-only, but their pages stay the file's, so the pool grants nothing for them.
-    File(usize),
+    File { bytes: usize, apart: &'thing Apart },
+    /// Bytes of memory at the start of an address range, and the rest of the range, which no
+    /// access reaches yet.
+    Reserved { bytes: usize, rest: usize, apart: &'thing Apart },
 }
 
-#[cfg(not(target_os = "linux"))]
-/// Run a mapping attempt without a kernel data account.
-#[expect(clippy::unnecessary_wraps, reason = "only the Linux grant ledger can refuse an attempt")]
-pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
-    _mapping: Mapping,
-    attempt: F,
-) -> Option<Result<T, E>> {
-    Some(attempt())
+/// Address space of one mapped thing that the kernel counts and the pool grants nothing for.
+///
+/// It must outlive the thing: the kernel refuses a limit below its count.
+#[derive(Default)]
+#[clippy::has_significant_drop]
+pub struct Apart(
+    #[expect(clippy::disallowed_types, reason = "one number, updated under GRANT")] AtomicUsize,
+);
+
+impl Apart {
+    /// Counts `bytes` of it as memory from now on, inside the attempt that they were granted for.
+    pub fn commit(&self, bytes: usize) {
+        // reason: only the owner of the thing changes the number.
+        let held = self.0.load(Ordering::Relaxed);
+        let bytes = bytes.min(held);
+        if bytes == 0 {
+            return;
+        }
+        let mut lock = ledger();
+        // reason: only changes under the `GRANT` lock.
+        self.0.store(held - bytes, Ordering::Relaxed);
+        let rest = lock.apart - bytes;
+        if lock.leave_apart(rest).is_err() {
+            exit_grant();
+        }
+    }
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        self.commit(usize::MAX);
+    }
 }
 
 /// The most writable data jemalloc maps for `bytes` of live allocations: its size classes round
@@ -170,17 +177,12 @@ pub const fn mapped_bytes(bytes: usize) -> usize {
 #[cold]
 #[inline(never)]
 fn failed() -> *mut u8 {
-    cfg_select! {
-        target_os = "linux" => {
-            // reason: only allocation failure observes the socket outside settlement.
-            if GRANTS.load(Ordering::Acquire) >= 0_i32 {
-                // SAFETY: _exit takes any status and runs no cleanup that might allocate.
-                unsafe { libc::_exit(EXIT_ALLOCATION) }
-            }
-            ptr::null_mut()
-        }
-        _ => ptr::null_mut(),
+    // reason: only allocation failure observes the socket outside settlement.
+    if GRANTS.load(Ordering::Acquire) >= 0_i32 {
+        // SAFETY: _exit takes any status and runs no cleanup that might allocate.
+        unsafe { libc::_exit(EXIT_ALLOCATION) }
     }
+    ptr::null_mut()
 }
 
 /// The platform allocator for a Shukuzo process.
@@ -225,27 +227,15 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
-#[cfg(target_os = "linux")]
-/// The grant exchange, `statm` read, or kernel limit change failed.
+/// The grant exchange, the read of the count, or the change of the kernel limit failed.
 const EXIT_GRANT: i32 = 74;
 
-#[cfg(target_os = "linux")]
-/// Stack buffer size for one `pread` of `/proc/self/statm`.
-const STATM_BYTES: usize = 128;
-
-#[cfg(target_os = "linux")]
-/// Zero-based index of the `data` (`VmData + VmStk`) field in `/proc/self/statm`.
-const STATM_DATA_FIELD: usize = 5;
-
-#[cfg(target_os = "linux")]
 /// Jemalloc's `base` allocator maps blocks in 2 MiB huge-page multiples (`base.c:46-47`).
 const HUGEPAGE_BYTES: usize = 2 << 20;
 
-#[cfg(target_os = "linux")]
 /// Largest `b0` block jemalloc can already hold before [`install`] when `VmData` is below 12 MiB.
 const INITIAL_BASE_BLOCK: usize = 4 << 20;
 
-#[cfg(target_os = "linux")]
 /// Upper bound on jemalloc's next `b0` block plus its 2 MiB alignment over-map (`base.c:258-289`).
 const fn next_base_reserve(last_block: usize) -> usize {
     let quarter = last_block / 4;
@@ -257,33 +247,28 @@ const fn next_base_reserve(last_block: usize) -> usize {
     }
 }
 
-#[cfg(target_os = "linux")]
 const fn initial_base_block(data: usize) -> usize {
     if data < 12 << 20 { INITIAL_BASE_BLOCK } else { (data / 4).saturating_add(INITIAL_BASE_BLOCK) }
 }
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "standalone largest observed unhooked jemalloc base block, updated under GRANT"
 )]
 static BASE_BLOCK: AtomicUsize = AtomicUsize::new(INITIAL_BASE_BLOCK);
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "standalone writable data baseline at arm, updated under GRANT"
 )]
 static BASELINE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "standalone high-water writable data bytes updated under GRANT"
 )]
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_os = "linux")]
 fn record_peak(bytes: usize) {
     // reason: tracks high-water writable data bytes across allocations.
     let _ = PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
@@ -291,7 +276,6 @@ fn record_peak(bytes: usize) {
 
 /// Mapped writable data added above the worker's frozen image in bytes, or `None` outside a
 /// bounded worker.
-#[cfg(target_os = "linux")]
 #[must_use]
 pub fn peak_bytes() -> Option<usize> {
     let current = data_bytes()?;
@@ -301,94 +285,81 @@ pub fn peak_bytes() -> Option<usize> {
     Some(peak.saturating_sub(BASELINE_BYTES.load(Ordering::Relaxed)))
 }
 
-/// Mapped writable data high-water mark in bytes (`None` where query memory is unbounded).
-#[cfg(not(target_os = "linux"))]
-#[must_use]
-pub const fn peak_bytes() -> Option<usize> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "standalone /proc/self/statm descriptor published once at install or arm"
-)]
-static STATM: AtomicI32 = AtomicI32::new(-1);
-
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
     reason = "grant socket descriptor read lock-free on allocation failure, mutated under GRANT"
 )]
 static GRANTS: AtomicI32 = AtomicI32::new(-1);
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_types,
-    reason = "standalone pointer to jemalloc's default arena-0 extent hooks"
+    reason = "standalone pointer to jemalloc's default extent hooks"
 )]
 static DEFAULT_HOOKS: AtomicPtr<extent_hooks_t> = AtomicPtr::new(ptr::null_mut());
 
-#[cfg(target_os = "linux")]
+#[expect(clippy::disallowed_types, reason = "one number, written before other threads start")]
+static ARENA: AtomicU32 = AtomicU32::new(0);
+
+/// Has a thread allocate from the hooked arena.
+struct HookedArena;
+
+impl Begin for HookedArena {
+    fn begin() {
+        // reason: written before the process has a second thread.
+        let mut arena: c_uint = ARENA.load(Ordering::Relaxed);
+        let new = (&raw mut arena).cast::<c_void>();
+        if ctl(c"thread.arena", ptr::null_mut(), ptr::null_mut(), new, size_of::<c_uint>()) != 0_i32
+        {
+            exit_grant();
+        }
+    }
+}
+
 struct Ledger {
-    hard_bytes: u64,
+    hard_bytes: Option<u64>,
     floor_bytes: usize,
     frozen_image: usize,
     frozen_base_block: usize,
     tracked_bytes: usize,
     soft_bytes: usize,
     in_flight: usize,
-    /// Bytes of the [`Mapping::File`] attempts in flight, which the limit covers above `soft_bytes`.
-    file_bytes: usize,
+    /// What the kernel counts beside granted memory, which the limit covers above `soft_bytes`.
+    apart: usize,
     grew: bool,
     /// What the process maps beside its charged bytes, or zero until [`account`] states it.
     fixed_bytes: usize,
     charged_bytes: usize,
 }
 
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "one allocation-free lock for the ledger and grant socket"
-)]
-static GRANT: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
-    hard_bytes: 0,
+/// Serializes the ledger and what the kernel holds against it.
+static GRANT: Lock<Ledger> = Lock::new(Ledger {
+    hard_bytes: None,
     floor_bytes: 0,
     frozen_image: 0,
     frozen_base_block: INITIAL_BASE_BLOCK,
     tracked_bytes: 0,
     soft_bytes: 0,
     in_flight: 0,
-    file_bytes: 0,
+    apart: 0,
     grew: false,
     fixed_bytes: 0,
     charged_bytes: 0,
 });
 
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "serializes blocking grant-socket exchanges outside GRANT so covered charges and records never stall on OP_UP"
-)]
-static SOCKET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes blocking exchanges over the grant socket outside [`GRANT`], so covered charges and
+/// records never wait for the pool.
+static SOCKET: Lock<()> = Lock::new(());
 
-#[cfg(target_os = "linux")]
-fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
-    match GRANT.lock() {
-        Ok(guard) => guard,
-        Err(_) => exit_grant(),
-    }
+fn ledger() -> Guard<'static, Ledger> {
+    let Some(guard) = lock::take(&GRANT) else { exit_grant() };
+    guard
 }
 
-#[cfg(target_os = "linux")]
-fn socket_lock() -> std::sync::MutexGuard<'static, ()> {
-    match SOCKET.lock() {
-        Ok(guard) => guard,
-        Err(_) => exit_grant(),
-    }
+fn socket_lock() -> Guard<'static, ()> {
+    let Some(guard) = lock::take(&SOCKET) else { exit_grant() };
+    guard
 }
 
-#[cfg(target_os = "linux")]
 enum Plan {
     Inactive,
     Refused,
@@ -397,7 +368,6 @@ enum Plan {
     Down { fd: std::os::fd::RawFd, target: usize },
 }
 
-#[cfg(target_os = "linux")]
 impl Ledger {
     fn arm_floor(&mut self, current: usize) -> io::Result<()> {
         self.apply_limit(self.floor_bytes)?;
@@ -411,23 +381,19 @@ impl Ledger {
     }
 
     fn apply_limit(&mut self, soft: usize) -> io::Result<()> {
-        let limit = soft.saturating_add(self.file_bytes);
+        let limit = soft.saturating_add(self.apart);
         let current = Some(u64::try_from(limit).map_err(|_overflow| io::ErrorKind::InvalidInput)?);
-        let maximum = Some(self.hard_bytes);
+        let maximum = self.hard_bytes;
         process::setrlimit(Resource::Data, Rlimit { current, maximum })?;
         self.soft_bytes = soft;
         Ok(())
     }
 
-    fn open_statm(&mut self) -> io::Result<usize> {
-        let statm = fs::open(c"/proc/self/statm", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
-        // reason: publishes the opened statm descriptor before enabling multi-threaded grants.
-        STATM.store(statm.into_raw_fd(), Ordering::Release);
-        let Some(current) = data_bytes() else {
-            return Err(Error::from(io::ErrorKind::InvalidData));
-        };
-        self.tracked_bytes = current;
-        Ok(current)
+    /// The process's memory by the kernel's count.
+    fn count(&self) -> io::Result<usize> {
+        let counted =
+            shukuzo_platform::memory::counted_bytes().ok_or(io::ErrorKind::InvalidData)?;
+        Ok(counted.saturating_sub(self.apart))
     }
 
     fn plan<F: FnOnce(&Self, usize) -> usize>(&self, want: F) -> Plan {
@@ -436,8 +402,7 @@ impl Ledger {
         if grants_fd < 0_i32 {
             return Plan::Inactive;
         }
-        let Some(mapped) = data_bytes() else { exit_grant() };
-        let count = mapped.saturating_sub(self.file_bytes);
+        let Ok(count) = self.count() else { exit_grant() };
         record_peak(count);
         let want = want(self, count);
         let current = self.soft_bytes;
@@ -520,26 +485,24 @@ impl Ledger {
         self.tracked_bytes = base.saturating_add(added);
     }
 
-    fn resize_file(&mut self, file_bytes: usize) -> io::Result<()> {
-        let previous = core::mem::replace(&mut self.file_bytes, file_bytes);
+    fn leave_apart(&mut self, apart: usize) -> io::Result<()> {
+        let previous = core::mem::replace(&mut self.apart, apart);
         let applied = self.apply_limit(self.soft_bytes);
         if applied.is_err() {
-            self.file_bytes = previous;
+            self.apart = previous;
         }
         applied
     }
 }
 
-#[cfg(target_os = "linux")]
 enum Settlement {
-    Inactive(std::sync::MutexGuard<'static, Ledger>),
+    Inactive(Guard<'static, Ledger>),
     Refused,
-    Ready { lock: std::sync::MutexGuard<'static, Ledger>, count: usize },
+    Ready { lock: Guard<'static, Ledger>, count: usize },
 }
 
-#[cfg(target_os = "linux")]
 fn settle_with<F: Fn(&Ledger, usize) -> usize>(
-    socket: &mut Option<std::sync::MutexGuard<'static, ()>>,
+    socket: &mut Option<Guard<'static, ()>>,
     want: F,
     up_op: Option<u8>,
 ) -> Settlement {
@@ -595,15 +558,13 @@ fn settle_with<F: Fn(&Ledger, usize) -> usize>(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn settle_down_nonblocking() {
-    let Ok(guard) = SOCKET.try_lock() else { return };
+    let Some(guard) = lock::try_take(&SOCKET) else { return };
     let mut socket = Some(guard);
     drop(settle_with(&mut socket, |_, _| 0, None));
 }
 
-#[cfg(target_os = "linux")]
-fn reserve_with_socket(guard: std::sync::MutexGuard<'static, ()>, bytes: usize, up_op: u8) -> bool {
+fn reserve_with_socket(guard: Guard<'static, ()>, bytes: usize, up_op: u8) -> bool {
     if ledger().cover_charged(bytes) {
         return true;
     }
@@ -617,7 +578,6 @@ fn reserve_with_socket(guard: std::sync::MutexGuard<'static, ()>, bytes: usize, 
     }
 }
 
-#[cfg(target_os = "linux")]
 struct HooksTable(
     #[expect(
         clippy::disallowed_types,
@@ -626,15 +586,10 @@ struct HooksTable(
     core::cell::UnsafeCell<extent_hooks_t>,
 );
 
-#[cfg(target_os = "linux")]
 // SAFETY: initialized once before registration in a single-threaded zygote, then read-only.
 unsafe impl Sync for HooksTable {}
 
-#[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "initializes the single-threaded arena-0 extent hooks table"
-)]
+#[expect(clippy::disallowed_types, reason = "initializes the single-threaded extent hooks table")]
 static WRAPPED_HOOKS: HooksTable = HooksTable(core::cell::UnsafeCell::new(extent_hooks_t {
     alloc: None,
     dalloc: None,
@@ -647,7 +602,6 @@ static WRAPPED_HOOKS: HooksTable = HooksTable(core::cell::UnsafeCell::new(extent
     merge: None,
 }));
 
-#[cfg(target_os = "linux")]
 fn ctl(
     name: &CStr,
     old: *mut c_void,
@@ -659,7 +613,7 @@ fn ctl(
     unsafe { tikv_jemalloc_sys::mallctl(name.as_ptr(), old, old_len, new, new_len) }
 }
 
-#[cfg(all(target_os = "linux", feature = "testing"))]
+#[cfg(feature = "testing")]
 fn read_ctl_usize(name: &CStr) -> Option<usize> {
     let mut value: usize = 0;
     let mut size = size_of::<usize>();
@@ -667,7 +621,7 @@ fn read_ctl_usize(name: &CStr) -> Option<usize> {
     if status == 0_i32 { Some(value) } else { None }
 }
 
-#[cfg(all(target_os = "linux", feature = "testing"))]
+#[cfg(feature = "testing")]
 /// Mapped jemalloc `base` bytes across all arenas (`MALLCTL_ARENAS_ALL = 4096`).
 #[must_use]
 pub fn base_mapped_bytes() -> Option<usize> {
@@ -692,29 +646,42 @@ pub fn base_mapped_bytes() -> Option<usize> {
     mapped.checked_sub(extents)
 }
 
-#[cfg(target_os = "linux")]
-/// Read writable data and stack bytes from this process's statm descriptor.
+/// This process's memory by the kernel's count, or `None` where no grant bounds it.
 #[must_use]
 pub fn data_bytes() -> Option<usize> {
     // reason: synchronizes with the descriptor published at install or arm.
-    let raw = STATM.load(Ordering::Acquire);
-    if raw < 0_i32 {
+    if GRANTS.load(Ordering::Acquire) < 0_i32 {
         return None;
     }
-    // SAFETY: `STATM` stays open for the lifetime of the process until single-threaded `freeze`.
-    let fd = unsafe { BorrowedFd::borrow_raw(raw) };
-    let mut buffer = [0_u8; STATM_BYTES];
-    let read = rustix::io::retry_on_intr(|| rustix::io::pread(fd, &mut buffer, 0)).ok()?;
-    let slice = buffer.get(..read)?;
-    let text = core::str::from_utf8(slice).ok()?;
-    let pages: usize = text.split_ascii_whitespace().nth(STATM_DATA_FIELD)?.parse().ok()?;
-    pages.checked_mul(param::page_size())
+    ledger().count().ok()
 }
 
-#[cfg(target_os = "linux")]
-/// Wrap arena 0 before loading a declaration or spawning serving threads.
-pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
-    let hard = process::getrlimit(Resource::Data).maximum.ok_or(io::ErrorKind::InvalidInput)?;
+/// Puts `hooks` on the arena that every thread allocates from.
+///
+/// On macOS jemalloc allocates a thread's own state from arena 0, and looks for that state again
+/// before it calls a hook: a hooked arena 0 would allocate it without end. So the threads get an
+/// arena of their own there, which asks the hooks for its `base` blocks too.
+fn hook_extents(mut hooks: *mut extent_hooks_t) -> i32 {
+    let new = (&raw mut hooks).cast::<c_void>();
+    let new_len = size_of::<*mut extent_hooks_t>();
+    if !shukuzo_platform::process::begin_threads::<HookedArena>() {
+        return ctl(c"arena.0.extent_hooks", ptr::null_mut(), ptr::null_mut(), new, new_len);
+    }
+    let mut arena: c_uint = 0;
+    let mut len = size_of::<c_uint>();
+    let created =
+        ctl(c"arenas.create", (&raw mut arena).cast::<c_void>(), &raw mut len, new, new_len);
+    if created == 0_i32 {
+        // reason: written before the process has a second thread.
+        ARENA.store(arena, Ordering::Relaxed);
+        HookedArena::begin();
+    }
+    created
+}
+
+/// Wrap the threads' arena and bound the process to `floor` bytes, before loading a declaration or
+/// spawning serving threads. No grant raises the bound above `budget`.
+pub fn install(grants: UnixStream, floor: usize, budget: usize) -> io::Result<()> {
     let mut default: *mut extent_hooks_t = ptr::null_mut();
     let mut len = size_of::<*mut extent_hooks_t>();
     let status = ctl(
@@ -739,22 +706,20 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     let slot = WRAPPED_HOOKS.0.get();
     // SAFETY: single-threaded setup initializes WRAPPED_HOOKS before jemalloc reads it.
     unsafe { *slot = table };
-    let mut wrapped = slot;
-    let installed = ctl(
-        c"arena.0.extent_hooks",
-        ptr::null_mut(),
-        ptr::null_mut(),
-        (&raw mut wrapped).cast::<c_void>(),
-        size_of::<*mut extent_hooks_t>(),
-    );
+    let installed = hook_extents(slot);
     if installed != 0_i32 {
         return Err(Error::from_raw_os_error(installed));
     }
     let mut lock = ledger();
-    lock.hard_bytes = hard;
+    lock.apart = shukuzo_platform::memory::open_count()?;
+    // What stands apart comes and goes, so a hard limit would not bound the memory.
+    if !shukuzo_platform::memory::COUNTS_ADDRESS_SPACE {
+        lock.hard_bytes = Some(u64::try_from(budget).map_err(Error::other)?);
+    }
     lock.floor_bytes = floor;
-    lock.soft_bytes = floor;
-    let current = lock.open_statm()?;
+    lock.apply_limit(floor)?;
+    let current = lock.count()?;
+    lock.tracked_bytes = current;
     let initial_base = initial_base_block(current);
     lock.frozen_image = 0;
     lock.frozen_base_block = initial_base;
@@ -766,18 +731,22 @@ pub fn install(grants: UnixStream, floor: usize) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 /// Arm a newly admitted worker after fork.
 pub fn arm(grants: UnixStream) -> io::Result<()> {
     let mut lock = ledger();
-    let current = lock.open_statm()?;
+    let _ = shukuzo_platform::memory::open_count()?;
+    if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE {
+        // The child lacks some address space of its parent, so its own image states what is apart.
+        lock.apart = 0;
+        lock.apart = lock.count()?.saturating_sub(lock.frozen_image);
+    }
+    let current = lock.count()?;
     lock.arm_floor(current)?;
     // reason: publishes the socket after setting the floor and tracking state.
     GRANTS.store(grants.into_raw_fd(), Ordering::Release);
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 /// Borrows the armed worker's grant socket descriptor, or `None` outside an armed worker.
 #[must_use]
 pub fn grants_fd() -> Option<BorrowedFd<'static>> {
@@ -790,17 +759,16 @@ pub fn grants_fd() -> Option<BorrowedFd<'static>> {
     Some(unsafe { BorrowedFd::borrow_raw(raw) })
 }
 
-#[cfg(target_os = "linux")]
 fn flush_and_purge() -> i32 {
     let flush = ctl(c"thread.tcache.flush", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
     if flush != 0_i32 {
         return flush;
     }
-    ctl(c"arena.0.purge", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0)
+    // Arena 4096 stands for all of them.
+    ctl(c"arena.4096.purge", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0)
 }
 
-#[cfg(target_os = "linux")]
-/// Flushes thread cache and purges arena 0, lowering `RLIMIT_DATA` back to the frozen image
+/// Flushes thread cache and purges every arena, lowering `RLIMIT_DATA` back to the frozen image
 /// when writable data and base-block bounds match the frozen baseline.
 #[must_use]
 pub fn reset_to_frozen() -> bool {
@@ -820,7 +788,7 @@ pub fn reset_to_frozen() -> bool {
     if unready || expanded {
         return false;
     }
-    let Some(current) = data_bytes() else { return false };
+    let Ok(current) = lock.count() else { return false };
     let frozen = lock.frozen_image;
     if current > frozen {
         return false;
@@ -832,13 +800,13 @@ pub fn reset_to_frozen() -> bool {
     true
 }
 
-#[cfg(target_os = "linux")]
 /// Raises `RLIMIT_DATA` soft back to `floor_bytes` and resets `PEAK_BYTES` for the next call.
 pub fn rearm() -> io::Result<()> {
-    ledger().arm_floor(data_bytes().ok_or(io::ErrorKind::InvalidData)?)
+    let mut lock = ledger();
+    let current = lock.count()?;
+    lock.arm_floor(current)
 }
 
-#[cfg(target_os = "linux")]
 /// Flush the declaration's arena and measure its frozen image before fork.
 pub fn freeze() -> io::Result<usize> {
     let purge = flush_and_purge();
@@ -847,17 +815,14 @@ pub fn freeze() -> io::Result<usize> {
     }
     let _socket_guard = socket_lock();
     let mut lock = ledger();
-    let Some(image) = data_bytes() else {
-        return Err(Error::from(io::ErrorKind::InvalidData));
-    };
-    for descriptor in [&GRANTS, &STATM] {
-        // reason: stops using both descriptors before forking.
-        let fd = descriptor.swap(-1, Ordering::AcqRel);
-        if fd >= 0_i32 {
-            // SAFETY: install, arm, or open_statm transferred ownership of the descriptor to this process.
-            drop(unsafe { OwnedFd::from_raw_fd(fd) });
-        }
+    let image = lock.count()?;
+    // reason: stops using the socket before forking.
+    let grants = GRANTS.swap(-1, Ordering::AcqRel);
+    if grants >= 0_i32 {
+        // SAFETY: install or arm transferred ownership of the descriptor to this process.
+        drop(unsafe { OwnedFd::from_raw_fd(grants) });
     }
+    shukuzo_platform::memory::close_count();
     let Some(floor) = image.checked_add(lock.floor_bytes) else {
         return Err(Error::from(io::ErrorKind::InvalidInput));
     };
@@ -871,13 +836,11 @@ pub fn freeze() -> io::Result<usize> {
     Ok(image)
 }
 
-#[cfg(target_os = "linux")]
 fn exit_grant() -> ! {
     // SAFETY: _exit ends the process immediately without allocating.
     unsafe { libc::_exit(EXIT_GRANT) }
 }
 
-#[cfg(target_os = "linux")]
 /// Sends one complete grant request without allocating.
 pub fn send_message(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<()> {
     let mut message = [0; MESSAGE_BYTES];
@@ -904,7 +867,6 @@ pub fn send_message(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize)
     Some(())
 }
 
-#[cfg(target_os = "linux")]
 fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<usize> {
     send_message(socket, op, first, second)?;
     let mut reply = [0_u8; REPLY_BYTES];
@@ -923,21 +885,20 @@ fn exchange(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Opti
     usize::try_from(u64::from_le_bytes(reply)).ok()
 }
 
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 struct InFlight {
-    file: usize,
+    /// Bytes that stand apart no longer than the attempt.
+    apart: usize,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for InFlight {
     fn drop(&mut self) {
         {
             let mut lock = ledger();
             lock.in_flight -= 1;
-            if self.file != 0 {
-                let rest = lock.file_bytes - self.file;
-                if lock.resize_file(rest).is_err() {
+            if self.apart != 0 {
+                let rest = lock.apart - self.apart;
+                if lock.leave_apart(rest).is_err() {
                     exit_grant();
                 }
             }
@@ -946,18 +907,24 @@ impl Drop for InFlight {
     }
 }
 
-#[cfg(target_os = "linux")]
 /// Reserve `mapping` up front, returning `None` if refused, and hold the grant across `attempt`.
 ///
 /// Unhooked mappings created during `attempt` (such as fixed thread stacks) stay inside
 /// `tracked_bytes` instead of inflating `BASE_BLOCK` or failing with `EAGAIN`.
 pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
-    mapping: Mapping,
+    mapping: &Mapping<'_>,
     attempt: F,
 ) -> Option<Result<T, E>> {
-    let (bytes, file) = match mapping {
-        Mapping::Memory(bytes) => (bytes, 0),
-        Mapping::File(bytes) => (0, bytes),
+    let (bytes, apart, thing) = match *mapping {
+        Mapping::Memory(bytes) => (bytes, 0, None),
+        Mapping::File { bytes, apart } => {
+            (0, bytes.next_multiple_of(param::page_size()), Some(apart))
+        }
+        Mapping::Reserved { bytes, rest, apart } => (
+            bytes,
+            if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE { rest } else { 0 },
+            Some(apart),
+        ),
     };
     let _in_flight_guard = {
         let mut socket = None;
@@ -965,23 +932,29 @@ pub fn try_granted<T, E, F: FnOnce() -> Result<T, E>>(
             Settlement::Refused => return None,
             Settlement::Inactive(mut lock) => {
                 lock.in_flight += 1;
-                InFlight { file: 0 }
+                InFlight { apart: 0 }
             }
             Settlement::Ready { mut lock, count } => {
-                if file != 0 {
-                    let files = lock.file_bytes + file;
-                    lock.resize_file(files).ok()?;
+                if apart != 0 {
+                    let total = lock.apart + apart;
+                    lock.leave_apart(total).ok()?;
                 }
                 lock.update_tracked(count, bytes);
                 lock.in_flight += 1;
-                InFlight { file }
+                match thing {
+                    Some(thing) if shukuzo_platform::memory::COUNTS_ADDRESS_SPACE => {
+                        // reason: only changes under the `GRANT` lock.
+                        let _ = thing.0.fetch_add(apart, Ordering::Relaxed);
+                        InFlight { apart: 0 }
+                    }
+                    _ => InFlight { apart },
+                }
             }
         }
     };
     Some(attempt())
 }
 
-#[cfg(target_os = "linux")]
 fn observe_base_rise(count: usize, expected: usize) {
     let rise = count.saturating_sub(expected);
     if rise >= HUGEPAGE_BYTES {
@@ -990,21 +963,18 @@ fn observe_base_rise(count: usize, expected: usize) {
     }
 }
 
-#[cfg(target_os = "linux")]
 /// Reconcile the kernel data limit with current mappings and release unused headroom.
 pub fn settle() -> bool {
     let mut socket = None;
     !matches!(settle_with(&mut socket, |_, _| 0, Some(OP_UP)), Settlement::Refused)
 }
 
-#[cfg(target_os = "linux")]
 /// Starts accounting for charged bytes beside the `fixed` ones the process maps whatever it
 /// serves: its image, thread stacks and base heap.
 pub fn account(fixed: usize) {
     ledger().fixed_bytes = fixed;
 }
 
-#[cfg(target_os = "linux")]
 /// Grants the memory that `bytes` charged in total may map, before any of it is allocated.
 ///
 /// Returns `false` and changes nothing when the pool refuses. Bytes the grant already covers cost
@@ -1017,7 +987,6 @@ pub fn reserve(bytes: usize) -> bool {
     reserve_with_socket(socket_lock(), bytes, OP_UP)
 }
 
-#[cfg(target_os = "linux")]
 /// Like [`reserve`], taking already-granted headroom first and otherwise asking the pool for
 /// immediately free bytes via [`OP_TRY_UP`] without waiting on the pool or preempting SQL workers.
 #[must_use]
@@ -1025,11 +994,10 @@ pub fn reserve_free(bytes: usize) -> bool {
     if ledger().cover_charged(bytes) {
         return true;
     }
-    let Ok(socket) = SOCKET.try_lock() else { return false };
+    let Some(socket) = lock::try_take(&SOCKET) else { return false };
     reserve_with_socket(socket, bytes, OP_TRY_UP)
 }
 
-#[cfg(target_os = "linux")]
 /// Records the charged total after a release, or after an allocation that already grew, and
 /// returns grant headroom that no charge needs any more without blocking on an in-flight `OP_UP`.
 pub fn record(bytes: usize) {
@@ -1046,12 +1014,11 @@ pub fn record(bytes: usize) {
     }
 }
 
-#[cfg(target_os = "linux")]
-/// Arena-0 extent allocation hook settling and accounting every mapping it forwards.
+/// Extent allocation hook settling and accounting every mapping it forwards.
 ///
 /// # Safety
 ///
-/// Called only by jemalloc for arena 0 with valid non-null `zero` and `commit` pointers after
+/// Called only by jemalloc with valid non-null `zero` and `commit` pointers after
 /// [`install`] has published `DEFAULT_HOOKS`.
 unsafe extern "C" fn extent_alloc(
     _hooks: *mut extent_hooks_t,
@@ -1074,7 +1041,7 @@ unsafe extern "C" fn extent_alloc(
         Settlement::Inactive(lock) => (lock, None),
         Settlement::Ready { lock, count } => (lock, Some(count)),
     };
-    // SAFETY: forwards jemalloc's arena-0 extent allocation request to its default hook.
+    // SAFETY: forwards jemalloc's extent allocation request to its default hook.
     let mapped = unsafe { alloc_fn(default, new_addr, size, alignment, zero, commit, arena_ind) };
     let Some(count) = count else { return mapped };
     let added = if mapped.is_null() { 0 } else { size };
@@ -1089,12 +1056,11 @@ unsafe extern "C" fn extent_alloc(
     mapped
 }
 
-#[cfg(target_os = "linux")]
-/// Arena-0 extent deallocation hook settling after unmapping.
+/// Extent deallocation hook settling after unmapping.
 ///
 /// # Safety
 ///
-/// Called only by jemalloc for arena 0 with an extent previously returned by [`extent_alloc`]
+/// Called only by jemalloc with an extent previously returned by [`extent_alloc`]
 /// after [`install`] has published `DEFAULT_HOOKS`.
 unsafe extern "C" fn extent_dalloc(
     _hooks: *mut extent_hooks_t,
@@ -1109,7 +1075,7 @@ unsafe extern "C" fn extent_dalloc(
     let Some(dalloc_fn) = (unsafe { (*default).dalloc }) else { return true };
     let need_settle = {
         let mut lock = ledger();
-        // SAFETY: forwards jemalloc's arena-0 extent deallocation request to its default hook.
+        // SAFETY: forwards jemalloc's extent deallocation request to its default hook.
         let opted_out = unsafe { dalloc_fn(default, addr, size, committed, arena_ind) };
         if opted_out {
             return true;

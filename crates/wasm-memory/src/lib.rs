@@ -33,8 +33,9 @@
 )]
 
 use core::ptr::NonNull;
+use std::sync::Arc;
 
-use shukuzo_allocator::Mapping;
+use shukuzo_allocator::{Apart, Mapping};
 use wasmtime::{
     AsContextMut as _, Caller, Extern, ExternType, Func, Global, Instance, InstancePre, Memory,
     Store, StoreContextMut, TypedFunc, Val, WasmParams, WasmResults,
@@ -75,6 +76,8 @@ pub struct BoundStore<T: 'static, V: View> {
     store: Store<Bound<T, V>>,
     instance: Instance,
     memory: Memory,
+    #[expect(dead_code, reason = "it ends after the store has unmapped the memory")]
+    apart: V::Apart,
 }
 
 impl<T: 'static, V: View> BoundStore<T, V> {
@@ -86,6 +89,7 @@ impl<T: 'static, V: View> BoundStore<T, V> {
         view: V,
         data: T,
     ) -> Result<Self, InstantiateError> {
+        let apart = V::Apart::from(&view);
         let mut store = Store::new(pre.module().engine(), Bound { view, data });
         let instance = V::instantiate(pre, memory_export, &mut store)?;
         let Some(export) = instance.get_export(&mut store, memory_export) else {
@@ -95,7 +99,7 @@ impl<T: 'static, V: View> BoundStore<T, V> {
             return Err(InstantiateError::InvalidMemory);
         };
         V::bind(&mut store, &memory)?;
-        Ok(Self { store, instance, memory })
+        Ok(Self { store, instance, memory, apart })
     }
 
     /// Returns a shared reference to the store's caller state.
@@ -184,6 +188,9 @@ impl<'borrow, T: 'static, V: View> Access<'borrow, T, V> {
 
 /// The instance's linear memory policy.
 pub trait View: Sized + 'static {
+    /// Holds what the store maps beside the granted memory, and outlives the store.
+    type Apart: for<'view> From<&'view Self>;
+
     /// Configures `store` and instantiates `pre` under this view's memory grant policy.
     fn instantiate<T: 'static>(
         pre: &InstancePre<Bound<T, Self>>,
@@ -209,7 +216,13 @@ pub trait View: Sized + 'static {
     fn grow<T, F: FnOnce(&T) -> u64>(access: &mut Access<'_, T, Self>, end: F);
 }
 
+impl From<&FixedView> for () {
+    fn from(_: &FixedView) -> Self {}
+}
+
 impl View for FixedView {
+    type Apart = ();
+
     fn instantiate<T: 'static>(
         pre: &InstancePre<Bound<T, Self>>,
         _: &str,
@@ -277,6 +290,7 @@ pub struct Growing {
     memory: Option<Memory>,
     /// The bytes that the memory may take.
     heap_end: usize,
+    apart: Arc<Apart>,
     admit: Option<Box<dyn FnMut(usize) -> bool + Send>>,
 }
 
@@ -307,7 +321,15 @@ impl wasmtime::ResourceLimiter for Growing {
     }
 }
 
+impl From<&Growing> for Arc<Apart> {
+    fn from(view: &Growing) -> Self {
+        Self::clone(&view.apart)
+    }
+}
+
 impl View for Growing {
+    type Apart = Arc<Apart>;
+
     fn instantiate<T: 'static>(
         pre: &InstancePre<Bound<T, Self>>,
         memory_export: &str,
@@ -329,10 +351,20 @@ impl View for Growing {
             }
             _ => 0,
         };
+        let engine = store.engine();
+        let guards = 2 * engine.get_memory_guard_size();
+        let range = usize::try_from(engine.get_memory_reservation() + guards)
+            .expect("a reservation fits the address space");
         let view = &mut store.data_mut().view;
         let granted = if view.admits(initial) {
             view.heap_end = initial;
-            shukuzo_allocator::try_granted(Mapping::Memory(initial), || pre.instantiate(store))
+            let apart = Arc::clone(&view.apart);
+            let mapping = Mapping::Reserved {
+                bytes: initial,
+                rest: range.saturating_sub(initial),
+                apart: &apart,
+            };
+            shukuzo_allocator::try_granted(&mapping, || pre.instantiate(store))
         } else {
             None
         };
@@ -384,8 +416,10 @@ impl View for Growing {
             return;
         }
         view.heap_end = limit;
-        let grown = shukuzo_allocator::try_granted(Mapping::Memory(limit - current), || {
-            memory.grow(&mut access.0, pages - bytes / page)
+        let grown = shukuzo_allocator::try_granted(&Mapping::Memory(limit - current), || {
+            let grown = memory.grow(&mut access.0, pages - bytes / page)?;
+            access.0.data().view.apart.commit(limit - current);
+            Ok::<u64, wasmtime::Error>(grown)
         });
         if !matches!(grown, Some(Ok(_))) {
             // The allocator reports out of space from the unchanged slice.

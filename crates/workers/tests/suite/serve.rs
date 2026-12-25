@@ -58,7 +58,7 @@ fn run_burst_64_threads() {
     // Wave 1: synchronized 64-thread 320 MiB allocate / check / drop cycles.
     let stacks = Mapping::Memory(BURST_THREADS * THREAD_STACK_BYTES);
     std::thread::scope(|scope| {
-        let threads = shukuzo_allocator::try_granted(stacks, || {
+        let threads = shukuzo_allocator::try_granted(&stacks, || {
             let spawn = |thread_idx: usize| {
                 let barrier = &barrier;
                 let peak_data = &peak_data;
@@ -145,7 +145,7 @@ fn run_spawn_blocking_burst(blocking: usize) {
     let grant = (workers + blocking) * stack_bytes;
     let stacks = Mapping::Memory(grant);
     let runtime =
-        shukuzo_allocator::try_granted(stacks, || -> io::Result<tokio::runtime::Runtime> {
+        shukuzo_allocator::try_granted(&stacks, || -> io::Result<tokio::runtime::Runtime> {
             let runtime = Builder::new_multi_thread()
                 .worker_threads(workers)
                 .max_blocking_threads(blocking)

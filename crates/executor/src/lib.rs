@@ -121,7 +121,11 @@ pub struct Worker {
 }
 
 /// A runtime ready for calls in this worker.
-pub struct Linked(InstancePre<Bound<Guest, Growing>>);
+pub struct Linked {
+    instance: InstancePre<Bound<Guest, Growing>>,
+    #[expect(dead_code, reason = "the count of the form's file ends after the file's mapping")]
+    apart: shukuzo_allocator::Apart,
+}
 
 /// One shared completion per authenticated code, including a refusal.
 #[derive(Clone)]
