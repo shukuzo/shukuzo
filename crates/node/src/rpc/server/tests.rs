@@ -1142,17 +1142,17 @@ async fn blocking_permit_survives_http_disconnect() {
     drop(socket);
     assert_eq!(pool.available_permits(), 0);
     let host = address.to_string();
-    let mut waiting = Box::pin(http(
+    let accepted = http(
         address,
         http::Method::POST,
         "/",
         &host,
         Bytes::from_static(br#"{"jsonrpc":"2.0","id":2,"method":"fast"}"#),
-    ));
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    )
+    .await;
+    assert_eq!(serde_json::from_slice::<Value>(accepted.body()).unwrap()["result"], "ran");
     assert_eq!(pool.available_permits(), 0);
     release.send(()).unwrap();
-    let accepted = waiting.await;
     let finished = wait::completed(
         "the disconnected RPC call returns its permit",
         Arc::clone(&pool).acquire_owned(),
@@ -1160,7 +1160,6 @@ async fn blocking_permit_survives_http_disconnect() {
     .await
     .unwrap();
     drop(finished);
-    assert_eq!(serde_json::from_slice::<Value>(accepted.body()).unwrap()["result"], "ran");
     let stopped = server.handle().clone();
     drop(server);
     wait::completed("the RPC server stops", stopped.stopped()).await;
