@@ -142,7 +142,7 @@ impl TransportManagerHandle {
         match iter.next() {
             None => false,
             Some(Protocol::Tcp(_)) => match iter.next() {
-                Some(Protocol::P2p(_)) =>
+                None | Some(Protocol::P2p(_)) =>
                     self.supported_transport.contains(&SupportedTransport::Tcp),
                 #[cfg(feature = "websocket")]
                 Some(Protocol::Ws(_)) =>
@@ -425,6 +425,23 @@ mod tests {
                 ]
                 .into_iter()
             ) == 0usize
+        );
+    }
+
+    #[test]
+    fn address_without_peer_id_added() {
+        let (mut handle, _rx) = make_transport_manager_handle();
+        handle.supported_transport.insert(SupportedTransport::Tcp);
+        let peer = PeerId::random();
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/8888".parse().unwrap();
+
+        assert_eq!(
+            handle.add_known_address(&peer, std::iter::once(address.clone())),
+            1
+        );
+        assert_eq!(
+            handle.peers.read()[&peer].addresses.addresses(usize::MAX),
+            [address.with(Protocol::P2p(peer.into()))],
         );
     }
 
