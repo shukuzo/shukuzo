@@ -207,7 +207,7 @@ async fn a_thousand_partial_requests_per_transport_share_input_without_waiting()
         RpcModule::new(()),
         Vec::new(),
         Arc::new(Semaphore::new(2)),
-        sockets::FIRST_REQUEST,
+        shukuzo_test_utils::process::PROGRESS,
     )
     .unwrap();
     let address = server.listen_addrs()[0];
