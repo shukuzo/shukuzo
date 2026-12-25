@@ -210,6 +210,62 @@ async fn changes_count_genesis_lists_and_deletes_once() {
     }
 }
 
+/// A store of `blocks` blocks, each of which writes one key of a map, its own number.
+fn numbered(blocks: u32) -> (Scratch, Arc<Store>) {
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
+        ("Measure", 7),
+        "Measure",
+        "Writes",
+        StorageEntryType::Map {
+            hashers: vec![StorageHasher::Identity],
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<u32>(),
+        },
+    );
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Writes");
+    let now = frame_decode::storage::encode_storage_key_prefix("Timestamp", "Now");
+    let mut state = BTreeMap::from([(
+        Vec::from(sp_storage::well_known_keys::CODE),
+        shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+    )]);
+    let states: Vec<_> = (0..blocks)
+        .map(|block| {
+            let key = [prefix.as_slice(), &block.encode()].concat();
+            let _ = state.insert(key, (1000 - block).encode());
+            let _ = state.insert(Vec::from(now), (u64::from(block) * 1000).encode());
+            state.clone()
+        })
+        .collect();
+    let (directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    (directory, store)
+}
+
+/// A sort hands the scan its least kept value, which the scan applies before the other filters and
+/// before it reads the rest of a row.
+#[tokio::test]
+async fn a_top_list_keeps_its_rows_whatever_it_orders_by() {
+    let (_directory, store) = numbered(32);
+    // The genesis block has no time, so it is last. A subquery filters above the scan, which must
+    // not divide by the value it rejects.
+    for (order, expected) in [
+        ("ORDER BY value DESC", [0, 1]),
+        ("ORDER BY block", [0, 1]),
+        ("ORDER BY timestamp", [1, 2]),
+        ("WHERE value <> (SELECT 1000) ORDER BY value DESC", [1, 2]),
+        ("WHERE value <> (SELECT 995) ORDER BY 100 / (995 - value) DESC", [6, 7]),
+    ] {
+        let mut session = tests::session(&store).await;
+        let config = session.state().config().clone().with_batch_size(4);
+        *session.state_mut().config_mut() = config;
+        let sql = format!("SELECT * FROM Measure.Writes {order} LIMIT 2");
+        let rows = tests::rows(&mut session, &sql).await;
+        let keys = rows.column_by_name("key_0").unwrap().as_primitive::<UInt32Type>();
+        assert_eq!(keys.values(), &expected, "{sql}");
+    }
+}
+
 #[tokio::test]
 async fn unprojected_value_has_no_program() {
     let (_directory, store) = closed_history(&scale_info::meta_type::<u32>(), [vec![1]]);

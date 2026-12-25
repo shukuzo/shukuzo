@@ -352,7 +352,7 @@ impl PointRows {
                 continue;
             }
             if let Some(control) = &self.control {
-                match self.provenance {
+                match self.columns.blocks {
                     Provenance::Reported => control.record_blocks(page.blocks.iter().copied()),
                     Provenance::Applied => control.record_blocks([self.block]),
                 }

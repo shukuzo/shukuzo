@@ -34,6 +34,8 @@ pub(crate) struct Condition {
     columns: DeclaredStorage,
 }
 
+const _: () = assert!(size_of::<Condition>() <= 512, "a recipe holds at most two conditions");
+
 /// What the decoders of one input's rows share.
 pub(crate) struct Decoding<'shape> {
     pub scan: &'shape crate::history::Scan,
@@ -142,9 +144,8 @@ impl Recipe {
                     });
                 }
                 let target = &decoding.scan.source.schema;
-                if let Some((fields, expression)) =
-                    decoding.scan.pruning.reading("value", target)?
-                {
+                let filter = decoding.scan.pruning.reading("value", target)?;
+                if let Some((fields, expression)) = filter {
                     let columns = compile_storage(entry, outer, &fields, &options)?;
                     conditions.push(Condition { expression, columns });
                 }
