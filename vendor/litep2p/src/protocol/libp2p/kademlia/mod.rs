@@ -247,6 +247,7 @@ impl Kademlia {
                 for action in actions {
                     match self.service.open_substream(peer) {
                         Ok(substream_id) => {
+                            self.pending_substreams.insert(substream_id, peer);
                             context.add_pending_action(substream_id, action);
                         }
                         Err(error) => {
@@ -302,7 +303,8 @@ impl Kademlia {
         }
 
         if let Some(PeerContext { pending_actions }) = self.peers.remove(&peer) {
-            pending_actions.into_iter().for_each(|(_, action)| {
+            pending_actions.into_iter().for_each(|(substream_id, action)| {
+                self.pending_substreams.remove(&substream_id);
                 if let PeerAction::SendFindNode(query_id) = action {
                     self.engine.register_response_failure(query_id, peer);
                 }
@@ -1270,8 +1272,9 @@ mod tests {
     use crate::{
         codec::ProtocolCodec,
         crypto::ed25519::Keypair,
+        protocol::{connection::ConnectionHandle, InnerTransportEvent, ProtocolCommand},
         transport::{
-            manager::{limits::ConnectionLimitsConfig, TransportManager},
+            manager::{limits::ConnectionLimitsConfig, SupportedTransport, TransportManager},
             KEEP_ALIVE_TIMEOUT,
         },
         types::protocol::ProtocolName,
@@ -1286,19 +1289,20 @@ mod tests {
     struct Context {
         _cmd_tx: Sender<KademliaCommand>,
         event_rx: Receiver<KademliaEvent>,
+        service_tx: Sender<InnerTransportEvent>,
     }
 
     fn make_kademlia() -> (Kademlia, Context, TransportManager) {
         let (manager, handle) = TransportManager::new(
             Keypair::generate(),
-            HashSet::new(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
             BandwidthSink::new(),
             8usize,
             ConnectionLimitsConfig::default(),
         );
 
         let peer = PeerId::random();
-        let (transport_service, _tx) = TransportService::new(
+        let (transport_service, service_tx) = TransportService::new(
             peer,
             ProtocolName::from("/kad/1"),
             Vec::new(),
@@ -1327,9 +1331,69 @@ mod tests {
 
         (
             Kademlia::new(transport_service, config),
-            Context { _cmd_tx, event_rx },
+            Context {
+                _cmd_tx,
+                event_rx,
+                service_tx,
+            },
             manager,
         )
+    }
+
+    #[tokio::test]
+    async fn query_ends_when_a_dialed_peer_refuses_the_substream() {
+        let (mut kademlia, context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/127.0.0.1/tcp/30333").unwrap();
+        kademlia.service.add_known_address(&peer, std::iter::once(address.clone()));
+
+        let queries = HashSet::from([QueryId(0), QueryId(1)]);
+        let candidate = KademliaPeer::new(peer, vec![address], ConnectionType::NotConnected);
+        for query_id in &queries {
+            kademlia.engine.start_find_node(
+                *query_id,
+                PeerId::random(),
+                [candidate.clone()].into(),
+            );
+        }
+        while let Some(action) = kademlia.engine.next_action() {
+            kademlia.on_query_action(action).await.unwrap();
+        }
+        assert_eq!(kademlia.pending_dials[&peer].len(), 2);
+
+        let connection = ConnectionId::from(0usize);
+        let (command_tx, mut command_rx) = channel(2);
+        context
+            .service_tx
+            .send(InnerTransportEvent::ConnectionEstablished {
+                peer,
+                connection,
+                endpoint: Endpoint::dialer(Multiaddr::empty(), connection),
+                sender: ConnectionHandle::new(connection, command_tx),
+            })
+            .await
+            .unwrap();
+        let Some(TransportEvent::ConnectionEstablished { peer, endpoint }) =
+            kademlia.service.next().await
+        else {
+            panic!("the connection is reported");
+        };
+        kademlia.on_connection_established(peer, endpoint).unwrap();
+
+        let Ok(ProtocolCommand::OpenSubstream { substream_id, .. }) = command_rx.try_recv() else {
+            panic!("a substream is opened for the query");
+        };
+        kademlia
+            .on_substream_open_failure(substream_id, SubstreamError::ConnectionClosed)
+            .await;
+        let failed: HashSet<_> = std::iter::from_fn(|| kademlia.engine.next_action())
+            .map(|action| match action {
+                QueryAction::QueryFailed { query } => query,
+                action => panic!("unexpected action: {action:?}"),
+            })
+            .collect();
+        assert_eq!(failed, queries);
+        assert!(kademlia.pending_substreams.is_empty());
     }
 
     #[tokio::test]
