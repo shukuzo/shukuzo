@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::server::Methods;
+use rustix::net::sockopt;
 use sc_service::config::RpcBatchRequestConfig;
 use serde_json::{Value, json};
 use shukuzo_core::memory::Budget;
@@ -614,39 +615,35 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
 
 /// A loopback connection whose server send buffer and client receive buffer are set, which turns
 /// off the kernel's autotuning: macOS grows a buffer it sizes itself once the writer meets
-/// `WouldBlock`. Returns the client, the server's stream and peer, and the bytes both buffers hold.
+/// `WouldBlock`. Returns the client, the server's stream and peer, and the bytes both buffers hold
+/// once connected, when macOS has raised them to a few segments.
 pub(crate) async fn fixed_buffers() -> (TcpStream, TcpStream, SocketAddr, usize) {
     let listener = TcpSocket::new_v4().unwrap();
     listener.set_send_buffer_size(1024).unwrap();
-    let send = listener.send_buffer_size().unwrap() as usize;
     listener.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
     let listener = listener.listen(1).unwrap();
     let client = TcpSocket::new_v4().unwrap();
     client.set_recv_buffer_size(1024).unwrap();
-    let receive = client.recv_buffer_size().unwrap() as usize;
     let client = client.connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
+    let send = sockopt::socket_send_buffer_size(&stream).unwrap();
+    let receive = sockopt::socket_recv_buffer_size(&client).unwrap();
     (client, stream, peer, send + receive)
 }
 
 #[tokio::test(start_paused = true)]
 async fn stalled_http_output_releases_its_connection() {
-    let (client, stream, peer, _) = fixed_buffers().await;
+    let (client, stream, peer, held) = fixed_buffers().await;
     let (mut connection, owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     let shared = Arc::clone(&connection.shared);
     let open = Arc::clone(&owner.open);
     assert!(shared.sockets.admit().is_none());
     connection.socket.requested();
-    connection.stream.writable().await.unwrap();
-    let filler = vec![0; connection::WRITE_BYTES];
-    let full = loop {
-        if let Err(error) = connection.stream.try_write(&filler) {
-            break error;
-        }
-    };
-    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
-    connection.output.push(Chunk::Bytes(filler));
-    let written = tokio::time::timeout(sockets::KEEPALIVE_TIMEOUT * 2, connection.flushed())
+    connection.output.push(Chunk::Bytes(vec![0; 6 * held]));
+    // What the buffers take may go out at the slowest pace allowed.
+    let pace = u32::try_from(held / connection::MIN_DRAIN_BYTES_PER_SEC).unwrap();
+    let bound = sockets::KEEPALIVE_TIMEOUT * 2 + Duration::from_secs(1) * pace;
+    let written = tokio::time::timeout(bound, connection.flushed())
         .await
         .expect("a client withholding reads kept the HTTP flush alive");
     assert!(!written);
