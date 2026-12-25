@@ -277,6 +277,15 @@ fn restore(root: &Path, image: &Image) {
     }
 }
 
+/// A scratch directory holding `image`. No power loss reaches it, so its synchronizations are not
+/// issued: macOS empties the drive's cache for each.
+fn restored(image: &Image) -> (shukuzo_test_utils::directory::Scratch, Observing) {
+    let directory = shukuzo_test_utils::directory::scratch();
+    restore(directory.path(), image);
+    let unissued = crate::sync::testing::observe(directory.path(), Arc::new(|_, _, _| {}));
+    (directory, unissued)
+}
+
 /// Seeds of `store_images_survive_power_loss`, each a power loss in import and one in
 /// range publication.
 const SEEDS: u64 = 40;
@@ -358,9 +367,8 @@ fn a_main_named_before_a_stop_stays_named_through_later_opens() {
             disk.random = SplitMix64(seed);
             disk.image()
         };
-        let restored = shukuzo_test_utils::directory::scratch();
-        restore(restored.path(), &image);
-        let path = restored.path().join("store");
+        let (directory, _unissued) = restored(&image);
+        let path = directory.path().join("store");
         assert!(
             path.join("store.redb").exists(),
             "seed {seed}: {:?}",
@@ -856,8 +864,7 @@ const CREATION_SEEDS: u64 = 4;
 
 /// Opens one recorded creation image, preserving the creation recovery assertions.
 fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, calls: u64) -> bool {
-    let directory = shukuzo_test_utils::directory::scratch();
-    restore(directory.path(), image);
+    let (directory, _unissued) = restored(image);
     let path = directory.path().join("store");
     let complete = match Store::open_existing(
         &path,
@@ -913,8 +920,7 @@ fn recover_creation_twice(recovery: &Arc<Recovery>, image: &Image) {
                     disk.random = SplitMix64(seed);
                     disk.image()
                 };
-                let directory = shukuzo_test_utils::directory::scratch();
-                restore(directory.path(), &second);
+                let (directory, _unissued) = restored(&second);
                 let reopened = open(&recovery, &directory.path().join("store"));
                 assert!(
                     reopened.as_ref().is_ok_and(|store| store.head().is_none()),
