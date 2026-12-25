@@ -682,7 +682,7 @@ impl Sink<Bytes> for Substream {
         delegate_poll_ready!(&mut self.substream, cx);
 
         if self.pending_out_bytes >= BACKPRESSURE_BOUNDARY {
-            return poll_flush!(&mut self.substream, cx).map_err(From::from);
+            return Sink::poll_flush(self, cx);
         }
 
         Poll::Ready(Ok(()))
@@ -720,7 +720,9 @@ impl Sink<Bytes> for Substream {
 
                 self.pending_out_bytes += len.len() + item.len();
                 self.pending_out_frames.push_back(len.freeze());
-                self.pending_out_frames.push_back(item);
+                if !item.is_empty() {
+                    self.pending_out_frames.push_back(item);
+                }
             }
             ProtocolCodec::Unspecified => panic!("codec is unspecified"),
         }
@@ -745,10 +747,11 @@ impl Sink<Bytes> for Substream {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
                 Poll::Pending => {
                     self.pending_out_frame = Some(pending_frame);
-                    break;
+                    return Poll::Pending;
                 }
                 Poll::Ready(Ok(nwritten)) => {
                     pending_frame.advance(nwritten);
+                    self.pending_out_bytes -= nwritten;
 
                     if !pending_frame.is_empty() {
                         self.pending_out_frame = Some(pending_frame);
@@ -855,7 +858,80 @@ where
 mod tests {
     use super::*;
     use crate::{mock::substream::MockSubstream, PeerId};
-    use futures::{SinkExt, StreamExt};
+    use futures::{FutureExt, SinkExt, StreamExt};
+    use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+
+    /// A substream and the remote's end of it.
+    async fn substream(codec: ProtocolCodec) -> (Substream, crate::yamux::Stream) {
+        use crate::yamux::{Config, Connection, Control, Mode};
+
+        let (near, far) = tokio::io::duplex(1024);
+        let (mut control, mut near) = Control::new(Connection::new(
+            near.compat(),
+            Config::default(),
+            Mode::Client,
+        ));
+        let (far_control, mut far) = Control::new(Connection::new(
+            far.compat(),
+            Config::default(),
+            Mode::Server,
+        ));
+        let near_control = control.clone();
+        tokio::spawn(async move {
+            let _control = near_control;
+            while near.next().await.is_some() {}
+        });
+
+        let mut stream = control.open_stream().await.unwrap();
+        futures::AsyncWriteExt::write_all(&mut stream, b"!").await.unwrap();
+        let mut remote = far.next().await.unwrap().unwrap();
+        tokio::spawn(async move {
+            let _control = far_control;
+            while far.next().await.is_some() {}
+        });
+        futures::AsyncReadExt::read_exact(&mut remote, &mut [0u8; 1]).await.unwrap();
+
+        let substream = tcp::Substream::new(
+            crate::multistream_select::Negotiated::completed(stream).compat(),
+            crate::BandwidthSink::new(),
+            crate::protocol::Permit::new(tokio::sync::mpsc::channel(1).0),
+        );
+        (
+            Substream::new_tcp(
+                PeerId::random(),
+                SubstreamId::from(0usize),
+                substream,
+                codec,
+            ),
+            remote,
+        )
+    }
+
+    #[tokio::test]
+    async fn empty_message_is_its_length_alone() {
+        let (mut substream, _remote) = substream(ProtocolCodec::UnsignedVarint(None)).await;
+        substream.feed(Bytes::new()).await.unwrap();
+        assert_eq!(substream.pending_out_frames, [Bytes::from_static(&[0])]);
+    }
+
+    #[tokio::test]
+    async fn messages_wait_for_a_remote_that_does_not_read() {
+        let (mut substream, _remote) = substream(ProtocolCodec::UnsignedVarint(None)).await;
+        let message = Bytes::from(vec![0u8; BACKPRESSURE_BOUNDARY]);
+
+        let mut accepted = 0;
+        while tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            substream.feed(message.clone()),
+        )
+        .await
+        .is_ok()
+        {
+            accepted += message.len();
+            assert!(accepted <= 2 * crate::yamux::DEFAULT_CREDIT as usize);
+        }
+        assert!(SinkExt::flush(&mut substream).now_or_never().is_none());
+    }
 
     #[test]
     fn add_substream() {
