@@ -147,13 +147,19 @@ impl MemoryStore {
     ///
     /// Returns `true` if the provider was added, `false` otherwise.
     pub fn put_provider(&mut self, key: Key, provider: ContentProvider) -> bool {
+        let now = std::time::Instant::now();
+        self.provider_keys.retain(|_, providers| {
+            providers.retain(|p| !p.is_expired(now));
+            !providers.is_empty()
+        });
+
         // Make sure we have no more than `max_provider_addresses`.
         let provider_record = {
             let mut record = ProviderRecord {
                 key,
                 provider: provider.peer,
                 addresses: provider.addresses,
-                expires: std::time::Instant::now() + self.config.provider_ttl,
+                expires: now + self.config.provider_ttl,
             };
             record.addresses.truncate(self.config.max_provider_addresses);
             record
@@ -579,6 +585,30 @@ mod tests {
         // Provider expires after 2 seconds.
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(store.get_providers(&key), vec![]);
+    }
+
+    #[test]
+    fn expired_providers_leave_room() {
+        let key = Key::from(vec![1, 2, 3]);
+        let config = MemoryStoreConfig {
+            provider_ttl: Duration::ZERO,
+            max_provider_keys: 1,
+            max_providers_per_key: 1,
+            ..Default::default()
+        };
+        let mut store = MemoryStore::with_config(config);
+        let mut providers = (0..2)
+            .map(|_| ContentProvider {
+                peer: PeerId::random(),
+                addresses: vec![],
+            })
+            .collect::<Vec<_>>();
+        providers
+            .sort_by_key(|p| KademliaKey::from(p.peer).distance(&KademliaKey::new(key.clone())));
+
+        store.put_provider(key.clone(), providers[0].clone());
+        assert!(store.put_provider(key, providers[1].clone()));
+        assert!(store.put_provider(Key::from(vec![4, 5, 6]), providers[0].clone()));
     }
 
     #[tokio::test]
