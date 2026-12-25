@@ -549,6 +549,18 @@ pub(crate) fn node_death() {
     }
 }
 
+/// Waits until the zygote has forked its full idle burst.
+async fn idle_burst(parent: Pid) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Bound: enclosed in an outer timeout; loops until the zygote forks its idle burst.
+        while children(parent).len() < crate::BURST {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("zygote did not reach idle burst");
+}
+
 pub(crate) fn pre_fork_burst() {
     let limits = Limits { cpus: NonZero::new(3).unwrap(), ..crate::BUDGET };
     let (pool, supervisor) = pool::channel(&limits, 1_u8).unwrap();
@@ -557,15 +569,7 @@ pub(crate) fn pre_fork_burst() {
         let test = async {
             let (first, _, parent) = crate::take(&pool, 1).await;
             crate::finish(first).await;
-            // Wait until the zygote has forked its full idle burst.
-            tokio::time::timeout(Duration::from_secs(15), async {
-                // Bound: enclosed in an outer timeout; loops until the zygote forks its idle burst.
-                while children(parent).len() < crate::BURST {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("zygote did not reach idle burst");
+            idle_burst(parent).await;
             let idle = children(parent);
             assert_eq!(idle.len(), crate::BURST, "idle burst must stop at BURST={}", crate::BURST);
             let zygote_vm = proc_kib(Some(parent), "VmData:");
@@ -583,6 +587,13 @@ pub(crate) fn pre_fork_burst() {
                 );
             }
             check_descriptors_and_threads(&idle).await;
+            // A worker that dies idle ends the forks ahead until another one ends a call well.
+            let (next, busy, _) = crate::take(&pool, 1).await;
+            let dying = *idle.iter().find(|worker| **worker != busy).unwrap();
+            process::kill_process(dying, Signal::KILL).unwrap();
+            wait_reaped(&[dying]).await;
+            crate::finish(next).await;
+            idle_burst(parent).await;
             drop(pool);
         };
         let (outcome, ()) =

@@ -988,7 +988,7 @@ struct Parent {
     warm_cost: usize,
     admit_cost: usize,
     warm_cap: usize,
-    /// False from the death of a worker without a call until one ends its call and stays.
+    /// False from the death of a worker before its first call until one ends a call well.
     forks_ahead: bool,
     zygote_hold: ZygoteReservation,
     memory: Arc<Memory>,
@@ -1460,6 +1460,7 @@ impl Parent {
         caller.send(call).unwrap_or(());
         // The exit report of a worker that could not take its call ends the call.
         if sent.is_err() {
+            self.forks_ahead = false;
             self.kill(index).await?;
         }
         Ok(())
@@ -1485,6 +1486,7 @@ impl Parent {
         let (send, ending) = match exited.state {
             Phase::Serving { send, admitted: _, passed: _ } => {
                 if status.success() {
+                    self.forks_ahead = true;
                     request.release_worker();
                 } else {
                     request.release_all();
