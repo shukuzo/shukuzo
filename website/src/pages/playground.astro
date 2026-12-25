@@ -1,0 +1,58 @@
+---
+// The SQL playground, on one screen: what the node can read at the left; what
+// was picked, its statement and its rows at the right. A phone shows one of
+// the two. src/scripts/playground.ts runs it.
+import Base from '../layouts/Base.astro';
+import '../styles/playground.css';
+
+const account = '5DUVmdoXELPDF3aKQJ3i1dojMgMhjvF5Zxxs5grEMafE5XpU';
+const starters: [string, Record<string, string | string[]>][] = [
+  ['Latest transfers', { from: 'events.Balances.Transfer' }],
+  ['Largest transfers of the last day', { from: 'events.Balances.Transfer', order: '-value.amount' }],
+  ['An account’s balance', { from: 'System.Account', where: `key_0 = ${account}`, show: ['key_0', 'value.data.free', 'value.data.reserved'] }],
+  ['What an account signed', { from: 'calls', where: `address.Id = ${account}` }],
+  ['Subnets with the most TAO', { from: 'SubtensorModule.SubnetTAO', order: '-value' }],
+  ['How a subnet’s TAO changed', { from: 'changes.SubtensorModule.SubnetTAO', where: 'key_0 = 99' }],
+  ['A subnet’s neurons', { from: 'NeuronInfoRuntimeApi.get_neurons_lite', arg: '13' }],
+  ['A subnet’s settings', { from: 'SubnetInfoRuntimeApi.get_subnet_hyperparams_v2', arg: '13' }],
+];
+---
+
+<Base
+  title="SQL playground for Bittensor | Shukuzo"
+  description="Read Bittensor's balances, subnets, calls and events in your browser. Pick what to see and get the rows with the SQL that reads them."
+  start="/#start"
+  screen
+>
+  <div class="playground wrap">
+    <noscript><p>It needs JavaScript. <a href="/docs/public-node">Query the node</a> from a terminal or Python instead.</p></noscript>
+    <nav aria-label="What to read">
+      <h1>SQL playground</h1>
+      <input data-field type="search" placeholder="Search the chain" aria-label="Search the chain" autocomplete="off" spellcheck="false" />
+      <ul data-starters>
+        {starters.map(([label, state]) => <li><a href={`#${new URLSearchParams(Object.entries(state).flatMap(([key, values]) => [values].flat().map((value) => [key, value])))}`}>{label}</a></li>)}
+      </ul>
+      <div data-tree></div>
+    </nav>
+    <section aria-label="Result">
+      <div data-about></div>
+      <div data-controls></div>
+      <textarea data-code aria-label="SQL" spellcheck="false" autocapitalize="off" rows="4"></textarea>
+      <div class="buttons">
+        <button data-run class="button" type="button">Run</button>
+        <p data-status role="status"></p>
+        <p data-copies role="group" aria-label="Copy as">
+          Copy as
+          <button data-copy="sql" type="button">SQL</button>
+          <button data-copy="terminal" type="button">Terminal</button>
+          <button data-copy="python" type="button">Python</button>
+        </p>
+      </div>
+      <div data-rows></div>
+    </section>
+  </div>
+</Base>
+
+<script>
+  import '../scripts/playground.ts';
+</script>

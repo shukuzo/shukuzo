@@ -7,7 +7,7 @@ import Ascii from '../components/ascii/Ascii.astro';
 import { notkept } from '../ascii/notkept';
 ---
 
-<Base title="State already discarded | Shukuzo" description="This page is not kept." start="/#start" footer={false} indexed={false}>
+<Base title="State already discarded | Shukuzo" description="This page is not kept." start="/#start" screen indexed={false}>
   <section class="lost wrap">
     <div class="scene">
       {Object.entries(notkept).map(([name, master]) => <Ascii master={master} class={`chain chain-${name}`} />)}
@@ -39,23 +39,6 @@ import { notkept } from '../ascii/notkept';
   import '../scripts/ascii.ts';
 </script>
 
-<style is:global>
-  /* Exactly one screen: the masthead, whatever its height, and the page
-     under it, never scrolling. */
-  body:has(.lost) {
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-    height: 100svh;
-    overflow: hidden;
-  }
-  body:has(.lost) > main {
-    display: flex;
-    flex: 1 1 auto;
-    min-height: 0;
-  }
-</style>
-
 <style>
   /* The stretch of chain and the words under it, centred in the space under
      the masthead. */
@@ -66,6 +49,7 @@ import { notkept } from '../ascii/notkept';
     align-items: center;
     flex: 1 1 auto;
     min-height: 0;
+    overflow: hidden;
     gap: clamp(0.75rem, 5svh, 3.25rem);
     padding-block: clamp(0.75rem, 3svh, 2rem);
   }

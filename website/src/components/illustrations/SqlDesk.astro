@@ -203,6 +203,7 @@ const glance = Math.round(sitterUnit * 0.13 * 10) / 10;
               <pre class="sqldesk-code"><code>{lines(q.sql).map((line, n) => (
                 <span class="sqldesk-line" style={`--l: ${n}; --i: ${line.indent}`} set:html={line.html} />
               ))}</code></pre>
+              <a class="sqldesk-run" href={`/playground#${new URLSearchParams({ sql: q.sql })}`}>Run it in the playground</a>
             </div>
             <div class="sqldesk-result">
               <p class="sqldesk-label caps">Result</p>
@@ -483,6 +484,10 @@ const glance = Math.round(sitterUnit * 0.13 * 10) / 10;
   }
   .sqldesk-line :global(.sqldesk-unit) {
     white-space: nowrap;
+  }
+  .sqldesk-run {
+    display: inline-block;
+    margin-top: 0.75rem;
   }
   /* Phones set the SQL a little smaller, so its lines keep whole. */
   @container sqldesk (max-width: 26rem) {

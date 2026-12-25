@@ -5,8 +5,8 @@
 //   title: string                            the document title
 //   description: string                      the meta description
 //   bare?: boolean                           no masthead or footer (previews)
-//   footer?: boolean                         the footer (default true); a page
-//                                            of exactly one screen omits it
+//   screen?: boolean                         the page is one screen: it has no
+//                                            footer, and does not scroll
 //   start?: string                           where the masthead's "Start a
 //                                            node" leads (default '#start')
 //   docs?: boolean                           a documentation page: the
@@ -35,7 +35,7 @@ interface Props {
   title: string;
   description: string;
   bare?: boolean;
-  footer?: boolean;
+  screen?: boolean;
   start?: string;
   docs?: boolean;
   card?: string;
@@ -46,7 +46,7 @@ const {
   title,
   description,
   bare = false,
-  footer = true,
+  screen = false,
   start = '#start',
   docs = false,
   card = '/social.png',
@@ -112,7 +112,7 @@ if (signed && source.slice(4, -3).includes('--')) throw new Error('the page sour
     </script>
     <slot name="head" />
   </head>
-  <body>
+  <body class:list={{ screen }}>
     <svg class="defs" aria-hidden="true" focusable="false">
       <defs>
         {
@@ -141,7 +141,7 @@ if (signed && source.slice(4, -3).includes('--')) throw new Error('the page sour
         </main>
       )
     }
-    {!bare && footer && <Footer />}
+    {!bare && !screen && <Footer />}
     <script>
       import '../scripts/drawings.ts';
       import '../scripts/feel.ts';
@@ -150,6 +150,18 @@ if (signed && source.slice(4, -3).includes('--')) throw new Error('the page sour
 </html>
 
 <style is:global>
+  /* One screen: the masthead, whatever its height, and the page under it. */
+  .screen {
+    display: flex;
+    flex-direction: column;
+    height: 100svh;
+  }
+  .screen > main {
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
   .defs {
     position: absolute;
     width: 0;
