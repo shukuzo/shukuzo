@@ -638,7 +638,7 @@ impl ReadView {
     /// and stops at `max_bytes`. The prefixes are in order and none of them starts another.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the read accepts the head, entry, block, prefixes, resume key, columns, page bounds, provenance and memory charge"
+        reason = "the read accepts the head, entry, block, prefixes, resume key, columns, page bounds and memory charge"
     )]
     pub fn as_of_rows(
         &self,
@@ -650,7 +650,6 @@ impl ReadView {
         columns: import::Columns,
         max_rows: usize,
         max_bytes: usize,
-        provenance: availability::Provenance,
         admit: &mut Charge,
     ) -> Result<(import::Page, Vec<import::cursor::FileReads>), StoreError> {
         self.require_point(head, &entry, block)?;
@@ -664,7 +663,6 @@ impl ReadView {
             columns,
             max_rows,
             max_bytes,
-            provenance,
             admit,
         )
     }

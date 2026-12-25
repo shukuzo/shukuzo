@@ -376,7 +376,7 @@ async fn empty_history_preserves_status_inputs() {
         .unwrap();
     assert!(store.unclosed().unwrap().is_none());
     let (rows, progress) = scan.client.visit(scan.id, NonZeroU32::MIN).unwrap();
-    assert!(rows.is_empty() && !progress.continued);
+    assert!(rows.iter().next().is_none() && !progress.continued);
     let expected = serde_json::json!({
         "from_block": 4094,
         "to_block": 4096,

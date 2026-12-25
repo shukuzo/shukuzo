@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode};
 use parking_lot::Mutex;
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{self, Direction, Occurrence, Requested};
-use shukuzo_store::{ReadView, file};
+use shukuzo_store::import::{self, Direction, Occurrence, Requested, Strings};
+use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{
@@ -21,18 +21,46 @@ pub(crate) fn size(rows: NonZeroU32) -> NonZeroUsize {
     NonZeroUsize::try_from(rows).expect("all block counts fit usize")
 }
 
-/// A native key, block and optional (hashed, bytes) value. A deletion has no value.
-#[derive(Debug, Decode, Encode)]
-pub struct Version {
-    /// Storage key.
-    pub key: Vec<u8>,
-    /// Block of the write.
-    pub block: u32,
-    /// Whether the value is hashed, and its bytes.
-    pub value: Option<(bool, Vec<u8>)>,
+/// The writes of one delivery, in columns.
+#[derive(Debug, Default, Decode, Encode)]
+pub struct Versions {
+    keys: Strings,
+    blocks: Vec<u32>,
+    /// Whether each write's value is hashed; none for a deletion.
+    hashed: Vec<Option<bool>>,
+    /// The written values, empty for a deletion.
+    values: Strings,
 }
 
-const _: () = assert!(size_of::<Version>() <= 64, "one version fits a cache line");
+impl Versions {
+    /// The writes in the order they were read.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = file::Version<'_>> {
+        (0..self.len()).map(|index| self.get(index).expect("each column has every write"))
+    }
+
+    /// Adds `row` and returns the bytes of its key and value; `charge` holds what the columns
+    /// reserve.
+    fn push(&mut self, row: &file::Version<'_>, charge: &mut Charge) -> Result<usize, StoreError> {
+        let file::Version { key, block, value } = row;
+        let hashed = value.as_ref().map(|value| value.hashed);
+        let value = value.as_ref().map(|value| value.bytes).unwrap_or(&[]);
+        self.keys.push(key, charge)?;
+        charge.extend(&mut self.blocks, &[*block])?;
+        charge.extend(&mut self.hashed, &[hashed])?;
+        self.values.push(value, charge)?;
+        Ok(key.len() + value.len())
+    }
+
+    fn get(&self, index: usize) -> Option<file::Version<'_>> {
+        let (key, bytes) = (self.keys.get(index)?, self.values.get(index)?);
+        let value = self.hashed.get(index)?.map(|hashed| StorageBytes { hashed, bytes });
+        Some(file::Version { key, block: *self.blocks.get(index)?, value })
+    }
+
+    const fn len(&self) -> usize {
+        self.blocks.len()
+    }
+}
 
 /// The scan position after a delivery.
 #[derive(Debug, Decode, Encode)]
@@ -137,7 +165,7 @@ impl Scan {
     ) -> Answer<Visit> {
         let pass_charge = Mutex::new(budget.charge(0)?);
         let mut output_charge = budget.charge(0)?;
-        let mut versions = Vec::new();
+        let mut versions = Versions::default();
         let mut held: usize = 0;
         let mut read: u64 = 0;
         let mut continued = false;
@@ -150,13 +178,8 @@ impl Scan {
                 left.expect("the request has room"),
                 &mut |rows, count| {
                     read += u64::try_from(count).expect("row count fits u64");
-                    let most = rows.size_hint().1.expect("a visit's rows come from a slice");
-                    output_charge.reserve(&mut versions, most)?;
                     for row in rows {
-                        let row = row?;
-                        held += row.key.len()
-                            + row.value.as_ref().map(|value| value.bytes.len()).unwrap_or(0);
-                        versions.push(version(&row, &mut output_charge)?);
+                        held += versions.push(&row?, &mut output_charge)?;
                     }
                     Ok(())
                 },
@@ -243,22 +266,6 @@ impl Scan {
         }
         Ok(reads)
     }
-}
-
-fn version(row: &file::Version<'_>, charge: &mut Charge) -> Result<Version, MemoryError> {
-    let key = copied(row.key, charge)?;
-    let value = match &row.value {
-        Some(value) => Some((value.hashed, copied(value.bytes, charge)?)),
-        None => None,
-    };
-    Ok(Version { key, block: row.block, value })
-}
-
-fn copied(bytes: &[u8], charge: &mut Charge) -> Result<Vec<u8>, MemoryError> {
-    let mut copy = Vec::new();
-    charge.reserve(&mut copy, bytes.len())?;
-    copy.extend_from_slice(bytes);
-    Ok(copy)
 }
 
 struct PostingSeek {
@@ -389,7 +396,7 @@ impl Postings {
             // Bound: each pass adds a posting to the request or ends the range.
             while rows.len() < size(limit).get() {
                 let Some(posting) = cursor.posting(index, charge) else { return Ok(true) };
-                crate::table::push(&mut rows, posting?, charge)?;
+                charge.extend(&mut rows, &[posting?])?;
             }
             Ok(false)
         })?;
@@ -495,11 +502,7 @@ pub(crate) fn extrinsics(
         for (_, position) in group {
             let found = usize::try_from(*position).ok().and_then(|at| body.get(at));
             let encoded = found.map(Vec::as_slice).unwrap_or(&[]);
-            if encoded.len() > values.capacity() - values.len() {
-                let additional = encoded.len().max(values.capacity());
-                charge.reserve(&mut values, additional)?;
-            }
-            values.extend_from_slice(encoded);
+            charge.extend(&mut values, encoded)?;
             lengths.push(
                 found.map(|value| u32::try_from(value.len()).expect("an extrinsic fits a block")),
             );

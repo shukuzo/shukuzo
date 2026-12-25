@@ -47,7 +47,7 @@ pub use crate::block::set::BlockSet;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use scan::{Postings, Progress, Scan, Version};
+use scan::{Postings, Progress, Scan, Versions};
 
 /// One frame, including the length and continuation flags.
 pub const FRAME_BYTES: usize = frame::FRAME_BYTES;
@@ -1123,13 +1123,13 @@ requests! {
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
     Writes key_write_ranges(entry: Entry, keys: Vec<Vec<u8>>, blocks: Blocks) -> BlockSet;
-    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32, provenance: Provenance) -> (import::Page, Reads);
+    AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32) -> (import::Page, Reads);
     LiveRows live_rows(entry: Entry, block: u32) -> (Option<u64>, Reads);
     StartHistory history(inputs: Vec<Requested>) -> Handle;
     Kept kept(id: Handle, entry: Entry, blocks: Blocks) -> Vec<Blocks>;
     Require require(id: Handle, entries: BTreeSet<Entry>, blocks: Blocks) -> ();
     StartScan scan(id: Handle, storage: file::Storage, blocks: BlockSet, direction: Direction, prefixes: Option<Vec<Vec<u8>>>) -> Handle;
-    Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Vec<Version>, Progress);
+    Visit [Clone, Copy] visit(id: Handle, rows: NonZeroU32) -> (Versions, Progress);
     Count [Clone, Copy] count_storage(id: Handle, rows: NonZeroU32) -> (Option<u64>, Reads);
     BlockHeaders headers(id: Handle, ranges: Vec<Blocks>, direction: Direction) -> (Vec<Vec<u8>>, (u64, u64, u64));
     Extrinsics extrinsics(id: Handle, posted: Vec<(u32, u32)>) -> (Vec<Option<u32>>, Vec<u8>, u64);
@@ -1609,7 +1609,7 @@ impl Node {
     }
 
     fn as_of_rows(&self, request: AsOf, charge: &mut Charge) -> Answer<AsOf> {
-        let AsOf { entry, block, prefixes, after, columns, rows, provenance } = request;
+        let AsOf { entry, block, prefixes, after, columns, rows } = request;
         Ok(self.view().as_of_rows(
             &self.head,
             entry,
@@ -1619,7 +1619,6 @@ impl Node {
             columns,
             scan::size(rows).get(),
             crate::table::BATCH_BYTES,
-            provenance,
             charge,
         )?)
     }

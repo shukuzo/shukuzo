@@ -1789,7 +1789,7 @@ async fn typed_extremes_survive_native_sql() {
 
 /// The stored rows of `entry` at `block`: key, write block and value.
 fn state_rows(session: &Session, entry: &Entry, block: u32) -> Vec<(Vec<u8>, u32, Vec<u8>)> {
-    let prefixes = vec![Vec::from(entry.prefix())];
+    let prefixes = vec![Vec::from(history::entry_prefix(entry))];
     let columns = shukuzo_store::import::Columns {
         keys: true,
         blocks: shukuzo_store::availability::Provenance::Reported,
@@ -1797,19 +1797,13 @@ fn state_rows(session: &Session, entry: &Entry, block: u32) -> Vec<(Vec<u8>, u32
     };
     let (page, _) = session
         .client()
-        .as_of_rows(
-            entry.clone(),
-            block,
-            prefixes,
-            None,
-            columns,
-            core::num::NonZeroU32::MAX,
-            shukuzo_store::availability::Provenance::Reported,
-        )
+        .as_of_rows(entry.clone(), block, prefixes, None, columns, core::num::NonZeroU32::MAX)
         .unwrap();
     assert_eq!(page.after, None);
-    let rows = page.keys.iter().zip(page.blocks.iter().copied()).zip(page.values.iter());
-    rows.map(|((key, block), value)| (key.to_vec(), block, value.to_vec())).collect()
+    let row = |(row, block): (usize, &u32)| {
+        (page.keys.get(row).unwrap().to_vec(), *block, page.values.get(row).unwrap().to_vec())
+    };
+    page.blocks.iter().enumerate().map(row).collect()
 }
 
 async fn typed_point(

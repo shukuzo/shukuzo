@@ -542,6 +542,37 @@ impl<R: StorageRow> Rows<R> {
         Ok(Arc::clone(self.layers.0.at(self.block)?))
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    fn owned(&mut self, handed: Handed<R>) -> Result<R, StoreError> {
+        match handed {
+            Handed::Row(row) => Ok(row),
+            Handed::Flat { row, bytes: _ } => {
+                let block = match self.provenance {
+                    Provenance::Reported => flat_value(&row.row).history.block,
+                    Provenance::Applied => row.view.applied,
+                };
+                R::storage(row.key(), block, Some(row.value()?.get()), usize::MAX)
+            }
+            Handed::Held { place, bytes: _ } => {
+                let changes = self.layers.1.changes(place);
+                let value = crate::generation::value(changes, place.item());
+                R::storage(changes.storage_key(place.item()), place.number(), value, usize::MAX)
+            }
+            Handed::Walked { source, run } => {
+                let value = self.value(source, &run)?;
+                let (block, _) = run.chosen().expect("a handed run chose a version");
+                let value = value.as_ref().map(file::raw::paged::WalkedBytes::value);
+                let row = R::storage(run.key(), block, value, usize::MAX)?;
+                let merge = self.merge.as_ref().expect("the handed batch's merge");
+                let snapshot = matches!(
+                    merge.inputs.get(source).map(|input| &input.source),
+                    Some(Source::Keys(keys)) if keys.snapshot
+                );
+                Ok(if snapshot { row.seed() } else { row })
+            }
+        }
+    }
+
     /// Moves the cursor past the last key a batch returned and doubles the next batch's rows.
     fn resume_after(&mut self, next: Option<Vec<u8>>) {
         if let Some(key) = next {
@@ -602,11 +633,13 @@ impl<R: StorageRow> Rows<R> {
             &frame,
             &mut inputs,
             opened,
-            output,
             Limit { rows: self.rows, bytes: self.limit.bytes },
             &mut lent,
-            &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
-            &mut handed,
+            &mut handout::Admission::new(
+                &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
+                &mut handed,
+            ),
+            output,
         );
         if matches!(result, Ok(true)) {
             self.resume_after(output.last_key(&self.layers.1).map(Vec::from));
@@ -739,16 +772,15 @@ fn fill<'frame, R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreEr
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
     opened: Option<Opened<'frame>>,
-    output: &mut T,
     limit: Limit,
     lent: &mut Lent,
-    reserve: &mut F,
-    handed: &mut usize,
+    admission: &mut handout::Admission<'_, F>,
+    output: &mut T,
 ) -> Result<bool, StoreError> {
-    open_sources(frame, inputs, opened, lent, reserve)?;
+    open_sources(frame, inputs, opened, lent, admission.reserve())?;
     for input in inputs.iter_mut() {
         if input.head().is_none() && !input.ended {
-            input.advance::<R, _>(frame, lent, reserve)?;
+            input.advance::<R, _>(frame, lent, admission.reserve())?;
         }
     }
     if let Some(lower) = frame.continue_at
@@ -760,12 +792,11 @@ fn fill<'frame, R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreEr
     {
         return Ok(false);
     }
-    drain::<R, T, _>(frame, inputs, output, limit, lent, &mut *reserve, &mut *handed)?;
+    drain::<R, T, _>(frame, inputs, limit, lent, admission, output)?;
     let Some(last) = output.last_key(frame.branch) else { return Ok(false) };
     // reason: the cursor's bound replaces the last one; it is not the sources' carried
     // workspace, so a later batch does not count it again.
-    reserve(last.len())?;
-    *handed += last.len();
+    admission.admit(last.len())?;
     Ok(true)
 }
 
@@ -788,16 +819,13 @@ fn step<R: StorageRow, F: FnMut(usize) -> Result<(), StoreError>>(
 fn drain<R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreError>>(
     frame: &Frame<'_>,
     inputs: &mut [Input<'static>],
-    output: &mut T,
     bounds: Limit,
     lent: &mut Lent,
-    reserve: &mut F,
-    handed: &mut usize,
+    admission: &mut handout::Admission<'_, F>,
+    output: &mut T,
 ) -> Result<(), StoreError> {
     let Limit { rows, bytes: limit } = bounds;
-    reserve(inputs.len() * size_of::<usize>())?;
-    *handed += inputs.len() * size_of::<usize>();
-    let mut admission = handout::Admission::new(reserve, handed);
+    admission.admit(inputs.len() * size_of::<usize>())?;
     let (mut taken, mut bytes) = (0_usize, 0_usize);
     let mut heap = Heap::with_capacity(inputs.len())?;
     for (index, input) in inputs.iter().enumerate() {
@@ -812,7 +840,7 @@ fn drain<R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreError>>(
         // reason: a fenced source opens once its first key is the least head; its fence orders
         // it before every version of that key.
         if matches!(input.source, Source::Fenced(_)) {
-            step::<R, _>(frame, &mut heap, inputs, first, lent, admission.reserve)?;
+            step::<R, _>(frame, &mut heap, inputs, first, lent, admission.reserve())?;
             continue;
         }
         // reason: the heap holds exactly the sources that have a row.
@@ -822,7 +850,7 @@ fn drain<R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreError>>(
         }
         // reason: the output holds what the row's source walked, so it is admitted before that
         // source walks its next head beside it.
-        let added = output.take(input, first, length, lent, &mut admission)?;
+        let added = output.take(input, first, length, lent, admission)?;
         taken += 1;
         bytes = bytes.checked_add(added).ok_or(StoreError::SizeOverflow)?;
         let stop = taken >= rows || bytes >= limit;
@@ -831,7 +859,7 @@ fn drain<R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreError>>(
         if stop {
             heap.pop(inputs);
         } else {
-            step::<R, _>(frame, &mut heap, inputs, first, lent, admission.reserve)?;
+            step::<R, _>(frame, &mut heap, inputs, first, lent, admission.reserve())?;
         }
         // reason: the top orders the newest version of the least key first, so every other
         // source at this key holds an older version; a source whose next head is back on top
@@ -846,7 +874,7 @@ fn drain<R: StorageRow, T: Handout, F: FnMut(usize) -> Result<(), StoreError>>(
             if stop {
                 heap.pop(inputs);
             } else {
-                step::<R, _>(frame, &mut heap, inputs, older, lent, admission.reserve)?;
+                step::<R, _>(frame, &mut heap, inputs, older, lent, admission.reserve())?;
             }
         }
         if stop {
@@ -1700,17 +1728,18 @@ fn add<F: FnMut(usize) -> Result<(), StoreError>>(
 
 impl Rows<file::Row> {
     /// The next page of the live rows, holding `columns`, and the reads it made.
-    fn page(&mut self, columns: Columns) -> Batch<page::Filling> {
-        let charge = self.admit.split(0);
-        let empty = page::Filling { columns, page: Page::default(), charge };
-        let (mut filled, reads) = self.next_batch(None, empty)?;
+    fn page(&mut self, columns: Columns) -> Batch<Page> {
+        let (filled, reads) =
+            self.next_batch(None, page::Filling { columns, page: Page::default() })?;
+        let page::Filling { columns: _, mut page } = match filled {
+            Ok(filled) => filled,
+            Err(error) => return Some((Err(error), reads)),
+        };
         // reason: a batch ended by its limit does not tell whether it holds every row.
-        if let Ok(filled) = &mut filled
-            && self.merge.as_ref().is_none_or(|merge| merge.inputs.iter().all(|input| input.ended))
-        {
-            filled.page.after = None;
+        if self.merge.as_ref().is_none_or(|merge| merge.inputs.iter().all(|input| input.ended)) {
+            page.after = None;
         }
-        Some((filled, reads))
+        Some((Ok(page), reads))
     }
 }
 
@@ -1725,39 +1754,6 @@ impl<R: StorageRow> Iterator for Rows<R> {
             measured(&mut merge.inputs, &mut reads);
         }
         Some((rows, reads))
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl<R: StorageRow> Rows<R> {
-    fn owned(&mut self, handed: Handed<R>) -> Result<R, StoreError> {
-        match handed {
-            Handed::Row(row) => Ok(row),
-            Handed::Flat { row, bytes: _ } => {
-                let block = match self.provenance {
-                    Provenance::Reported => flat_value(&row.row).history.block,
-                    Provenance::Applied => row.view.applied,
-                };
-                R::storage(row.key(), block, Some(row.value()?.get()), usize::MAX)
-            }
-            Handed::Held { place, bytes: _ } => {
-                let changes = self.layers.1.changes(place);
-                let value = crate::generation::value(changes, place.item());
-                R::storage(changes.storage_key(place.item()), place.number(), value, usize::MAX)
-            }
-            Handed::Walked { source, run } => {
-                let value = self.value(source, &run)?;
-                let (block, _) = run.chosen().expect("a handed run chose a version");
-                let value = value.as_ref().map(file::raw::paged::WalkedBytes::value);
-                let row = R::storage(run.key(), block, value, usize::MAX)?;
-                let merge = self.merge.as_ref().expect("the handed batch's merge");
-                let snapshot = matches!(
-                    merge.inputs.get(source).map(|input| &input.source),
-                    Some(Source::Keys(keys)) if keys.snapshot
-                );
-                Ok(if snapshot { row.seed() } else { row })
-            }
-        }
     }
 }
 
@@ -3320,7 +3316,7 @@ pub(crate) fn one(
 /// history; `admit` keeps the charge of what it holds.
 #[expect(
     clippy::too_many_arguments,
-    reason = "constructor accepts the pinned publication, bounds, provenance and memory charge"
+    reason = "constructor accepts the pinned publication, bounds, columns and memory charge"
 )]
 pub(crate) fn as_of_rows(
     core: &Arc<Core>,
@@ -3332,7 +3328,6 @@ pub(crate) fn as_of_rows(
     columns: Columns,
     max_rows: usize,
     max_bytes: usize,
-    provenance: Provenance,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<(Page, Reads), StoreError> {
     if max_rows == 0 || max_bytes == 0 {
@@ -3351,6 +3346,7 @@ pub(crate) fn as_of_rows(
     let limit = Limit { rows: max_rows, bytes: max_bytes };
     let publication = Arc::new(crate::state::kept::Publication::new(core, published));
     let workspace = admit.split(0);
+    let provenance = columns.blocks;
     let request = Request { entry, block, prefixes, limit, provenance, admit: workspace };
     let mut rows = Rows::<file::Row>::new(request, hold, publication);
     if let Some(key) = after {
@@ -3404,7 +3400,6 @@ pub(crate) fn moved_rows(
     let mut handed = 0;
     let mut admission = handout::Admission::new(reserve, &mut handed);
     drain::<file::Row, _, _>(&frame, &mut inputs, limit, &mut lent, &mut admission, &mut moved)?;
-    let mut reads = Reads::new();
     measured(&mut inputs, &mut reads);
     Ok((moved.live, reads))
 }
@@ -4737,10 +4732,9 @@ pub(crate) mod tests {
                     block,
                     Arc::from(prefixes),
                     after,
-                    Columns { keys: true, values: true },
+                    Columns { keys: true, blocks: provenance, values: true },
                     2,
                     TEST_BATCH_BYTES,
-                    provenance,
                     &mut shukuzo_core::memory::Charge::default(),
                 )
                 .unwrap();
@@ -4923,10 +4917,10 @@ pub(crate) mod tests {
                             let pages =
                                 pages(&view, (&head, entry, block), prefixes, after, provenance);
                             let rows = pages.iter().flat_map(|page| {
-                                page.keys
-                                    .iter()
-                                    .map(Vec::from)
-                                    .zip(page.values.iter().map(Vec::from))
+                                (0..page.rows as usize).map(|row| {
+                                    let (key, value) = (page.keys.get(row), page.values.get(row));
+                                    (Vec::from(key.unwrap()), Vec::from(value.unwrap()))
+                                })
                             });
                             (rows.collect::<Vec<_>>(), pages)
                         };
@@ -5081,10 +5075,9 @@ pub(crate) mod tests {
                 tip,
                 Arc::from(prefixes),
                 None,
-                Columns { keys: true, values: true },
+                Columns { keys: true, blocks: Provenance::Applied, values: true },
                 2,
                 TEST_BATCH_BYTES,
-                Provenance::Applied,
                 &mut shukuzo_core::memory::Charge::default(),
             );
             assert!(matches!(rows, Err(StoreError::InvalidPrefix)));
@@ -5154,10 +5147,9 @@ pub(crate) mod tests {
                 block,
                 Arc::from([prefix.clone()]),
                 None,
-                Columns { keys: true, values: true },
+                Columns { keys: true, blocks: Provenance::Reported, values: true },
                 2,
                 bytes,
-                Provenance::Reported,
                 &mut charge,
             );
             assert_eq!(budget.limit() - budget.remaining(), charge.bytes());
@@ -5177,6 +5169,6 @@ pub(crate) mod tests {
 
         // A page's byte limit still lets one row through.
         let (first, _) = page(BEFORE_SECOND_BLOCK, 1, 1 << 20).unwrap();
-        assert_eq!((first.rows, first.after.as_deref()), (1, first.keys.iter().next()));
+        assert_eq!((first.rows, first.after.as_deref()), (1, first.keys.get(0)));
     }
 }

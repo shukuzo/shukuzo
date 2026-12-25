@@ -152,12 +152,12 @@ impl Delivery {
     /// is left. `read` is the rows the cursor's passes read for it.
     fn deliver<'row, T, Receive: FnMut(&[Version<'row>]) -> Result<Option<T>>>(
         &self,
-        rows: &'row [boundary::scan::Version],
+        rows: &'row boundary::scan::Versions,
         read: usize,
         last_block: &mut Option<u32>,
         receive: &mut Receive,
     ) -> Result<Option<T>> {
-        let versions = held(rows);
+        let versions: Vec<_> = rows.iter().collect();
         undeclared(&versions, self.removed.as_deref())?;
         self.counters.rows.add(if self.countable { read } else { versions.len() });
 
@@ -174,18 +174,6 @@ impl Delivery {
         }
         if versions.is_empty() { Ok(None) } else { receive(&versions) }
     }
-}
-
-fn held(rows: &[boundary::scan::Version]) -> Vec<Version<'_>> {
-    let mut versions = Vec::with_capacity(rows.len());
-    for row in rows {
-        let value = row
-            .value
-            .as_ref()
-            .map(|(hashed, value)| StorageBytes { hashed: *hashed, bytes: value.as_slice() });
-        versions.push(Version { key: &row.key, block: row.block, value });
-    }
-    versions
 }
 
 /// Refuses a value written under a prefix that `removed`, the name last declaring it, left only
@@ -316,7 +304,6 @@ pub(crate) struct PointRows {
     client: Arc<Client>,
     entry: Entry,
     block: u32,
-    provenance: Provenance,
     targets: Peekable<vec::IntoIter<Target>>,
     /// The whole keys or the prefixes being read, and the last key read under the prefixes.
     keys: Vec<Vec<u8>>,
@@ -335,6 +322,14 @@ impl PointRows {
         self.index
     }
 
+    /// Where the write blocks of the rows its scan keeps are recorded; none when it reads none.
+    pub(crate) fn writes(&self) -> Option<Arc<StatementControl>> {
+        match self.columns.blocks {
+            Provenance::Reported => self.control.clone(),
+            Provenance::Applied => None,
+        }
+    }
+
     /// Hands `receive` the next rows, a column the scan does not read left empty, until it answers
     /// or the input ends.
     pub(crate) fn visit<T, Receive: for<'row> FnMut(&[Version<'row>]) -> Result<Option<T>>>(
@@ -351,23 +346,20 @@ impl PointRows {
             if count == 0 {
                 continue;
             }
-            if let Some(control) = &self.control {
-                match self.columns.blocks {
-                    Provenance::Reported => control.record_blocks(page.blocks.iter().copied()),
-                    Provenance::Applied => control.record_blocks([self.block]),
-                }
+            if self.columns.blocks == Provenance::Applied
+                && let Some(control) = &self.control
+            {
+                control.record_blocks([self.block]);
             }
             if let Some(first) = self.first_write {
                 require_writes(&page, first)?;
             }
-            let (mut keys, mut values) = (page.keys.iter(), page.values.iter());
-            let mut blocks = page.blocks.iter();
             let mut versions = Vec::with_capacity(count);
-            for _ in 0..count {
-                let key = keys.next().unwrap_or_default();
-                let bytes = values.next().unwrap_or_default();
-                let block = blocks.next().copied().unwrap_or(self.block);
-                if self.blocks.as_ref().is_none_or(|blocks| blocks.contains(block)) {
+            for row in 0..count {
+                let key = page.keys.get(row).unwrap_or(&[]);
+                let bytes = page.values.get(row).unwrap_or(&[]);
+                let block = page.blocks.get(row).copied().unwrap_or(self.block);
+                if self.blocks.as_ref().is_none_or(|asked| asked.contains(block)) {
                     let value = Some(StorageBytes { hashed: false, bytes });
                     versions.push(Version { key, block, value });
                 }
@@ -407,7 +399,7 @@ impl PointRows {
             self.entry.clone(),
             keys.map(|key| (Some(Bytes::copy_from_slice(key)), self.block)).collect(),
             false,
-            self.provenance,
+            self.columns.blocks,
         )?;
         let mut page = Page::default();
         let mut charge = Charge::default();
@@ -432,7 +424,6 @@ impl PointRows {
             self.after.take(),
             self.columns,
             history::row_limit(self.batch_size),
-            self.provenance,
         )?;
         self.after = page.after.take();
         if self.after.is_none() {
@@ -488,31 +479,8 @@ pub(crate) fn rows(
                 if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
             let (captured, covered) =
                 Capture::entered(client, entry, remaining, direction, relation)?;
-            let mut blocks = remaining.take(usize::MAX, &covered, direction);
-            let mut targets = reading.scan.targets(entry, typed)?;
-            // reason: a list that fills a request is left to the filter that named it.
-            if targets.iter().map(|target| target.key.len()).sum::<usize>()
-                > boundary::MAX_REQUEST_BYTES / 2
-            {
-                let sought = typed.map(|typed| typed.prefix.as_slice()).unwrap_or_default();
-                targets = vec![Target { key: history::slot(entry, sought), exact: false }];
-            }
-            // reason: the store keeps which blocks may write a key, not those under a prefix.
-            if targets.iter().all(|target| target.exact) {
-                let keys = targets.iter().map(|target| target.key.clone()).collect();
-                let failed = |error: Failure| error.into_error().context("history");
-                let written =
-                    client.key_write_ranges(entry.clone(), keys, blocks.hull()).map_err(failed)?;
-                client
-                    .require(captured.id, BTreeSet::from([entry.clone()]), blocks.hull())
-                    .map_err(failed)?;
-                blocks = blocks.intersect(&written);
-                if blocks.is_empty() {
-                    return Ok(None);
-                }
-            }
-            let input = FileInput { index, view: &captured, kind, typed, targets };
-            file_rows(input, blocks, reading).map(Some)
+            let blocks = remaining.take(usize::MAX, &covered, direction);
+            file_rows(&FileInput { index, view: &captured, kind, typed }, blocks, reading)
         }
         Read::Indexed { postings: _, blocks: _ } => unreachable!("postings open with their run"),
         Read::Point { entry, block, blocks, provenance } => {
@@ -549,12 +517,11 @@ pub(crate) fn rows(
                 client: Arc::clone(client),
                 entry: entry.clone(),
                 block: *block,
-                provenance: *provenance,
                 targets: targets.into_iter().peekable(),
                 keys: Vec::new(),
                 exact: false,
                 after: None,
-                columns: reading.scan.columns(),
+                columns: reading.scan.columns(*provenance),
                 batch_size: reading.batch_size.min(decoded),
                 blocks: if reported { Some(blocks.clone()) } else { None },
                 first_write,
@@ -570,16 +537,40 @@ struct FileInput<'input> {
     view: &'input Capture,
     kind: &'input Storage,
     typed: Option<&'input Typed>,
-    targets: Vec<Target>,
 }
 
-fn file_rows(input: FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Result<Source> {
-    let FileInput { index, view, kind, typed, targets } = input;
+/// The writes of `input` in the blocks of `blocks`, or `None` where the store knows of none.
+fn file_rows(
+    input: &FileInput<'_>,
+    mut blocks: BlockSet,
+    reading: Reading<'_>,
+) -> Result<Option<Source>> {
+    let FileInput { index, view, kind, typed } = *input;
     let Reading { context, scan, counters, batch_size: _ } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     let relation = if matches!(entry, Entry::Extrinsics) { "extrinsics" } else { "history" };
     let direction = scan.reverse;
-    let prefixes: Vec<_> = targets.into_iter().map(|target| target.key).collect();
+    let targets = scan.targets(entry, typed)?;
+    let exact = targets.iter().all(|target| target.exact);
+    let mut prefixes: Vec<_> = targets.into_iter().map(|target| target.key).collect();
+    // reason: a list that fills a request is left to the filter that named it.
+    if prefixes.iter().map(Vec::len).sum::<usize>() > boundary::MAX_REQUEST_BYTES / 2 {
+        let sought = typed.map(|typed| typed.prefix.as_slice()).unwrap_or(&[]);
+        prefixes = vec![history::slot(entry, sought)];
+    } else if exact {
+        // reason: the store keeps which blocks may write a key, not those under a prefix.
+        let written = view
+            .client
+            .key_write_ranges(entry.clone(), prefixes.clone(), blocks.hull())
+            .map_err(|error| error.into_error().context("history"))?;
+        view.client
+            .require(view.id, BTreeSet::from([entry.clone()]), blocks.hull())
+            .map_err(|error| error.into_error().context("history"))?;
+        blocks = blocks.intersect(&written);
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+    }
     let whole = prefixes.iter().any(|prefix| prefix == history::entry_prefix(entry));
     let prefixes = if whole { None } else { Some(prefixes) };
     let cursor = view.scan(kind.clone(), blocks, direction, prefixes, relation)?;
@@ -600,7 +591,7 @@ fn file_rows(input: FileInput<'_>, blocks: BlockSet, reading: Reading<'_>) -> Re
         },
         last_block: None,
     });
-    Ok(Source::File(reader))
+    Ok(Some(Source::File(reader)))
 }
 
 /// The extrinsics `postings` name within `blocks`, read in the scan's order.
@@ -684,11 +675,11 @@ impl KeyWrites {
                 }
             }
             let mut batch = Vec::new();
-            for row in rows {
+            for row in rows.iter() {
                 if row.key != key {
                     continue;
                 }
-                let bytes = row.value.map(|(_, bytes)| bytes);
+                let bytes = row.value.map(|value| Vec::from(value.bytes));
                 batch.push(KeyWrite { block: row.block, bytes });
             }
             if let Some(control) = &self.control {

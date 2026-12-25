@@ -323,7 +323,7 @@ fn a_scan_takes_one_round_trip_per_batch() {
             break;
         }
         batches += 1;
-        rows += versions.len();
+        rows += versions.iter().count();
     }
     assert_eq!(rows, 128);
     assert!(batches > 1);
@@ -398,6 +398,57 @@ fn a_body_larger_than_a_frame_arrives_whole() {
 }
 
 #[test]
+fn rows_that_fill_a_batch_fit_the_call() {
+    let code = runtime::metadata_code(1, 1, runtime::empty_metadata());
+    let columns = import::Columns { keys: true, blocks: Provenance::Reported, values: true };
+    let limit = NonZeroU32::new(8192).unwrap();
+    for (count, bytes) in [(1_u32, 8 << 20), (4500, 1990)] {
+        for close in [false, true] {
+            let state = |block: u8| {
+                let rows = (0..count).map(|key| [prefix(), key.encode()].concat());
+                let mut state: BTreeMap<_, _> = rows.map(|key| (key, vec![block; bytes])).collect();
+                let _ = state.insert(sp_storage::well_known_keys::CODE.to_vec(), code.clone());
+                state
+            };
+            let states = vec![state(0), state(1), state(2)];
+            let (_directory, store, _, _) =
+                crate::history::tests::imported(states, Default::default(), None, &[], close);
+            let (socket, server) = pair(store.read_view());
+            let client = Client::connect(socket).unwrap().unwrap();
+            let (mut read, mut after) = (0, None);
+            loop {
+                let prefixes = vec![prefix()];
+                let (page, _) =
+                    client.as_of_rows(entry(), LAST, prefixes, after, columns, limit).unwrap();
+                read += page.rows;
+                after = page.after;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(read, count);
+
+            let id = client.history(history()).unwrap();
+            let changes = file::Storage::Changes(entry());
+            let scan = client
+                .scan(id, changes, BlockSet::from(blocks()), Direction::Forward, None)
+                .unwrap();
+            let mut writes = 0;
+            loop {
+                let (versions, progress) = client.visit(scan, limit).unwrap();
+                if !progress.continued {
+                    break;
+                }
+                writes += versions.iter().count();
+            }
+            assert_eq!(writes, 2 * usize::try_from(count).unwrap());
+            drop(client);
+            server.join().unwrap().unwrap();
+        }
+    }
+}
+
+#[test]
 fn stateless_scan_and_state_drop_views_between_requests() {
     let (_directory, store, _, _) = crate::history::tests::store(32, None);
     let view = store.read_view();
@@ -424,7 +475,7 @@ fn stateless_scan_and_state_drop_views_between_requests() {
             break;
         }
         pages += 1;
-        rows.extend(batch.into_iter().map(|version| (version.block, version.key)));
+        rows.extend(batch.iter().map(|version| (version.block, Vec::from(version.key))));
         let code = client
             .state_get(opened.handle, None, sp_storage::well_known_keys::CODE.to_vec())
             .unwrap();

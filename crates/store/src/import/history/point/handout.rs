@@ -9,9 +9,7 @@ use shukuzo_core::merkle::Entry;
 use crate::StoreError;
 use crate::file::raw::{RowFacts, StorageRow};
 use crate::import::history::point::page::Filling;
-use crate::import::history::point::{
-    EntryKey, FlatPosition, Handed, Input, Lent, Source, flat, flat_key, flat_value, grow,
-};
+use crate::import::history::point::{self, EntryKey, FlatPosition, Handed, Input, Lent, Source};
 use crate::state::flat::Kept;
 use crate::state::held::Branch;
 use crate::store::Committed;
@@ -20,9 +18,9 @@ use crate::store::Committed;
 /// in doubling steps, so it calls the admission once per doubling, not per row, and admits at
 /// most twice what it holds.
 pub(crate) struct Admission<'batch, F> {
-    pub reserve: &'batch mut F,
+    reserve: &'batch mut F,
     /// The bytes admitted for what the batch itself holds.
-    pub handed: &'batch mut usize,
+    handed: &'batch mut usize,
     held: usize,
     prepaid: usize,
 }
@@ -32,11 +30,23 @@ impl<'batch, F: FnMut(usize) -> Result<(), StoreError>> Admission<'batch, F> {
         Self { reserve, handed, held: 0, prepaid: 0 }
     }
 
+    /// What the batch's sources admit through.
+    pub(crate) const fn reserve(&mut self) -> &mut F {
+        self.reserve
+    }
+
+    /// Admits `bytes` the batch holds.
+    pub(crate) fn admit(&mut self, bytes: usize) -> Result<(), StoreError> {
+        (self.reserve)(bytes)?;
+        *self.handed += bytes;
+        Ok(())
+    }
+
+    /// Admits `bytes` the batch holds, ahead of those it will.
     pub(crate) fn hold(&mut self, bytes: usize) -> Result<(), StoreError> {
         if bytes > self.prepaid {
             let ahead = bytes.max(self.held);
-            (self.reserve)(ahead)?;
-            *self.handed += ahead;
+            self.admit(ahead)?;
             self.prepaid += ahead;
         }
         self.prepaid -= bytes;
@@ -72,19 +82,19 @@ impl<R: StorageRow> Handout for Vec<Handed<R>> {
     ) -> Result<usize, StoreError> {
         let row = match &mut input.source {
             Source::Flat(flat) => {
-                let (row, _, _) = flat.take_head(admission.reserve)?;
+                let (row, _, _) = flat.take_head(admission.reserve())?;
                 let row = FlatPosition { row, view: Arc::clone(&flat.view) };
                 Handed::Flat { row, bytes: length }
             }
             Source::Held(held) => {
-                Handed::Held { place: held.take_place(length, admission.reserve)?, bytes: length }
+                Handed::Held { place: held.take_place(length, admission.reserve())?, bytes: length }
             }
             Source::Keys(keys) => {
                 let (run, _, _) = keys.head.take().expect("a merge source holds a row");
                 Handed::Walked { source: index, run }
             }
             Source::Indexed(indexed) => {
-                Handed::Row(indexed.take(&mut lent.decoding, admission.reserve)?)
+                Handed::Row(indexed.take(&mut lent.decoding, admission.reserve())?)
             }
             // reason: the merge opens a fenced source before its first key can win.
             Source::Fenced(_) => unreachable!("a merge takes an opened source"),
@@ -111,13 +121,13 @@ impl Handout for Filling {
     ) -> Result<usize, StoreError> {
         match &mut input.source {
             Source::Flat(flat) => {
-                let (row, written, _) = flat.take_head(admission.reserve)?;
-                let (key, head) = (flat_key(&row), flat_value(&row));
+                let (row, written, _) = flat.take_head(admission.reserve())?;
+                let (key, head) = (point::flat_key(&row), point::flat_value(&row));
                 if !self.columns.values {
                     return self.push(key, written, Some(&[]));
                 }
                 let value = crate::state::flat::held(&head, || flat.out(key, admission.reserve()))?;
-                self.push(key, written, Some(value.get().bytes))
+                self.push(key, written, Some(value.get().bytes), admission)
             }
             Source::Held(held) => {
                 let (key, place) = held.served().expect("a merge source holds a row");
@@ -138,7 +148,7 @@ impl Handout for Filling {
                     let value = if present { Some([].as_slice()) } else { None };
                     return self.push(run.key(), block, value);
                 }
-                grow(&mut keys.capacity, payload, admission.reserve)?;
+                point::grow(&mut keys.capacity, payload, admission.reserve())?;
                 let value =
                     keys.pages.walked_position(&mut lent.decoding, &run, &mut lent.spare)?;
                 let bytes = value.as_ref().map(|value| value.value().bytes);
@@ -149,7 +159,8 @@ impl Handout for Filling {
                 Ok(bytes)
             }
             Source::Indexed(indexed) => {
-                let row: crate::file::Row = indexed.take(&mut lent.decoding, admission.reserve)?;
+                let row: crate::file::Row =
+                    indexed.take(&mut lent.decoding, admission.reserve())?;
                 let value = crate::file::storage(row.payload())?.map(|value| value.bytes);
                 self.push(row.key(), row.block, value)
             }
@@ -185,7 +196,7 @@ impl Handout for Moved<'_> {
         admission: &mut Admission<'_, F>,
     ) -> Result<usize, StoreError> {
         let (key, _) = input.head().expect("a merge source holds a row");
-        grow(&mut self.capacity, key.len(), admission.reserve)?;
+        point::grow(&mut self.capacity, key.len(), admission.reserve())?;
         self.last.clear();
         self.last.extend_from_slice(key);
         let present = match &mut input.source {
@@ -205,8 +216,8 @@ impl Handout for Moved<'_> {
                 unreachable!("the writes after the flat state are held or indexed")
             }
         };
-        let point = EntryKey { entry: self.entry, key: &self.last };
-        let before = flat::<Kept>(self.tables, &point, &mut self.admit)?;
+        let written = EntryKey { entry: self.entry, key: &self.last };
+        let before = point::flat::<Kept>(self.tables, &written, &mut self.admit)?;
         self.live += i64::from(present) - i64::from(matches!(before, Some(Kept::Head(_))));
         Ok(0)
     }

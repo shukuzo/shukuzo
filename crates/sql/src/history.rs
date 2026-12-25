@@ -768,34 +768,6 @@ impl Scan {
         self.source.ordered().map(|_| self.source.blocks())
     }
 
-    /// Whether it hands on nothing but how many rows it reads.
-    fn counts(&self) -> bool {
-        self.source.schema.fields().is_empty() && self.predicate.is_none()
-    }
-
-    /// How many rows `entry` has at `block`, where its store keeps the count, and the reads.
-    fn live_rows(&self, entry: &Entry, block: u32) -> Result<(Option<usize>, native::Reads)> {
-        let (count, reads) = self
-            .source
-            .client
-            .live_rows(entry.clone(), block)
-            .map_err(|error| error.into_error().context("storage"))?;
-        Ok((count.map(|count| usize::try_from(count).expect("a count fits memory")), reads))
-    }
-
-    /// The stored columns its schema, predicate and value literal read.
-    fn columns(&self) -> shukuzo_store::import::Columns {
-        let filter = self.predicate.as_ref().map(|predicate| &predicate.schema);
-        let mut names = [Some(&self.source.schema), filter]
-            .into_iter()
-            .flatten()
-            .flat_map(|schema| schema.fields().iter().map(|field| field.name().as_str()));
-        shukuzo_store::import::Columns {
-            keys: names.clone().any(|name| name.starts_with("key_")),
-            values: self.value_literal.is_some() || names.any(|name| name == "value"),
-        }
-    }
-
     pub(crate) fn describe(&self) -> Result<Option<String>> {
         let Some(first) = self.source.inputs.first() else { return Ok(None) };
         let storage = first.typed.as_ref().and_then(|typed| match &typed.declared {
@@ -850,6 +822,16 @@ impl Scan {
     /// Whether it hands on nothing but how many rows it reads.
     fn counts(&self) -> bool {
         self.source.schema.fields().is_empty() && self.predicate.is_none()
+    }
+
+    /// How many rows `entry` has at `block`, where its store keeps the count, and the reads.
+    fn live_rows(&self, entry: &Entry, block: u32) -> Result<(Option<usize>, native::Reads)> {
+        let (count, reads) = self
+            .source
+            .client
+            .live_rows(entry.clone(), block)
+            .map_err(|error| error.into_error().context("storage"))?;
+        Ok((count.map(|count| usize::try_from(count).expect("a count fits memory")), reads))
     }
 
     /// The stored columns its schema, predicate and value literal read, and the write each row
@@ -960,7 +942,11 @@ impl ExecutionPlan for Scan {
         Ok(Pruning::pushdown(
             self.clone(),
             &child_pushdown_result,
-            |name| name == "block" || name.starts_with("key_") || (point && name == "value"),
+            |name| match name {
+                "block" => true,
+                "value" => point,
+                _ => name.starts_with("key_"),
+            },
             |scan| &mut scan.pruning,
         ))
     }
