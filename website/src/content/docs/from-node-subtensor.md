@@ -10,7 +10,7 @@ Most `node-subtensor` flags, RPC methods and peer protocols carry over unchanged
 
 | Area | As on `node-subtensor` |
 |---|---|
-| Network flags | `--port`, `--listen-addr`, `--bootnodes`, `--reserved-nodes`, `--reserved-only`, `--public-addr`, `--node-key`, `--node-key-file`, `--allow-private-ip`, `--no-private-ip`, `--name`, `--discover-local`, `--no-mdns` |
+| Network flags | `--port`, `--listen-addr`, `--bootnodes`, `--reserved-nodes`, `--reserved-only`, `--public-addr`, `--node-key`, `--node-key-file`, `--name`, `--discover-local`, `--no-mdns` |
 | Block production | `--validator` with authority keys, development roles and `--sealing`. See [local chains](/docs/cli#run-a-local-chain) |
 | `--sync` values | `warp` and `full` |
 | Pruning flags | `--state-pruning` and `--blocks-pruning` and their aliases ([Pruning](/docs/keeping)) |

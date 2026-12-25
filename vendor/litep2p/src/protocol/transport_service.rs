@@ -22,7 +22,10 @@ use crate::{
     addresses::PublicAddresses,
     error::{Error, ImmediateDialError, SubstreamError},
     protocol::{connection::ConnectionHandle, InnerTransportEvent, TransportEvent},
-    transport::{manager::TransportManagerHandle, Endpoint},
+    transport::{
+        manager::{address::AddressSource, TransportManagerHandle},
+        Endpoint,
+    },
     types::{protocol::ProtocolName, ConnectionId, SubstreamId},
     PeerId, DEFAULT_CHANNEL_SIZE,
 };
@@ -463,9 +466,10 @@ impl TransportService {
         self.transport_handle.dial_address(address)
     }
 
-    /// Add one or more addresses for `peer`.
+    /// Add one or more addresses for `peer` that another node reported.
     ///
-    /// The list is filtered for duplicates and unsupported transports.
+    /// The list is filtered for duplicates and unsupported transports. A private address is dialed
+    /// only in a network this host is attached to.
     pub fn add_known_address(&mut self, peer: &PeerId, addresses: impl Iterator<Item = Multiaddr>) {
         let addresses: HashSet<Multiaddr> = addresses
             .filter_map(|address| {
@@ -477,7 +481,8 @@ impl TransportService {
             })
             .collect();
 
-        self.transport_handle.add_known_address(peer, addresses.into_iter());
+        self.transport_handle
+            .add_known_address(peer, addresses.into_iter(), AddressSource::Peer);
     }
 
     /// Open substream to `peer`.

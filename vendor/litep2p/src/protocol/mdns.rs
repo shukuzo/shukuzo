@@ -21,7 +21,10 @@
 
 //! [Multicast DNS](https://en.wikipedia.org/wiki/Multicast_DNS) implementation.
 
-use crate::{transport::manager::TransportManagerHandle, DEFAULT_CHANNEL_SIZE};
+use crate::{
+    transport::{common::reach, manager::TransportManagerHandle},
+    DEFAULT_CHANNEL_SIZE,
+};
 
 use futures::Stream;
 use multiaddr::Multiaddr;
@@ -299,10 +302,12 @@ impl Mdns {
                 },
 
                 result = self.socket.recv_from(&mut self.receive_buffer) => match result {
+                    // RFC 6762, section 11: an answer from another network is not of this link.
+                    Ok((_, address)) if !reach::is_attached(address.ip()) => {}
                     Ok((nread, address)) => match Packet::parse(&self.receive_buffer[..nread]) {
                         Ok(packet) => match packet.has_flags(PacketFlag::RESPONSE) {
                             true => {
-                                let to_forward = self.on_inbound_response(packet).into_iter().filter_map(|address| {
+                                let to_forward = self.on_inbound_response(packet).into_iter().filter(|address| reach::ip(address).is_some_and(reach::may_dial)).filter_map(|address| {
                                     self.discovered.insert(address.clone()).then_some(address)
                                 })
                                 .collect::<Vec<_>>();

@@ -25,7 +25,7 @@ use crate::{
     executor::Executor,
     protocol::ProtocolSet,
     transport::manager::{
-        address::AddressRecord,
+        address::{AddressRecord, AddressSource},
         peer_state::StateDialResult,
         types::{PeerContext, SupportedTransport},
         ProtocolContext, TransportManagerEvent, LOG_TARGET,
@@ -183,6 +183,7 @@ impl TransportManagerHandle {
         &mut self,
         peer: &PeerId,
         addresses: impl Iterator<Item = Multiaddr>,
+        source: AddressSource,
     ) -> usize {
         let mut peer_addresses = HashSet::new();
 
@@ -231,9 +232,12 @@ impl TransportManagerHandle {
 
         // All addresses should be valid at this point, since the peer ID was either added or
         // double checked.
-        entry
-            .addresses
-            .extend(peer_addresses.into_iter().filter_map(AddressRecord::from_multiaddr));
+        entry.addresses.extend(
+            peer_addresses
+                .into_iter()
+                .filter_map(AddressRecord::from_multiaddr)
+                .map(|record| record.with_source(source)),
+        );
 
         num_added
     }
@@ -423,7 +427,8 @@ mod tests {
                         .with(Protocol::Tcp(8888))
                         .with(Protocol::Wss(std::borrow::Cow::Owned("/".to_string()))),
                 ]
-                .into_iter()
+                .into_iter(),
+                AddressSource::Peer,
             ) == 0usize
         );
     }
@@ -436,7 +441,7 @@ mod tests {
         let address: Multiaddr = "/ip4/127.0.0.1/tcp/8888".parse().unwrap();
 
         assert_eq!(
-            handle.add_known_address(&peer, std::iter::once(address.clone())),
+            handle.add_known_address(&peer, std::iter::once(address.clone()), AddressSource::Peer),
             1
         );
         assert_eq!(

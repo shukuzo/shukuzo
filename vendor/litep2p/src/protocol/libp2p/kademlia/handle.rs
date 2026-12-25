@@ -217,8 +217,8 @@ pub enum KademliaEvent {
         /// Provided key.
         provided_key: RecordKey,
 
-        /// Found providers with cached addresses. Returned providers are sorted by distane to the
-        /// provided key.
+        /// Found providers, sorted by distance to the provided key. Their addresses are already
+        /// known to the transport manager and left out.
         providers: Vec<ContentProvider>,
     },
 

@@ -25,7 +25,10 @@ use crate::{
     error::{AddressError, Error, NegotiationError},
     transport::{
         common::listener::{DialAddresses, GetSocketAddr, SocketListener, WebSocketAddress},
-        manager::TransportHandle,
+        manager::{
+            address::{AddressRecord, AddressSource},
+            TransportHandle,
+        },
         websocket::{
             config::Config,
             connection::{NegotiatedConnection, WebSocketConnection},
@@ -220,6 +223,7 @@ impl WebSocketTransport {
     /// Dial remote peer over `address`.
     async fn dial_peer(
         address: Multiaddr,
+        source: AddressSource,
         dial_addresses: DialAddresses,
         connection_open_timeout: Duration,
         nodelay: bool,
@@ -229,7 +233,7 @@ impl WebSocketTransport {
         let (socket_address, _) = WebSocketAddress::multiaddr_to_socket_address(&address)?;
 
         let connect = async {
-            let stream = socket_address.connect(dial_addresses, nodelay).await?;
+            let stream = socket_address.connect(source, dial_addresses, nodelay).await?;
             let (stream, _) = tokio_tungstenite::client_async_tls(url, stream)
                 .await
                 .map_err(NegotiationError::WebSocket)?;
@@ -304,6 +308,7 @@ impl Transport for WebSocketTransport {
         let future = async move {
             let (_, stream) = WebSocketTransport::dial_peer(
                 address.clone(),
+                AddressSource::Operator,
                 dial_addresses,
                 connection_open_timeout,
                 nodelay,
@@ -415,12 +420,13 @@ impl Transport for WebSocketTransport {
     fn open(
         &mut self,
         connection_id: ConnectionId,
-        addresses: Vec<Multiaddr>,
+        addresses: Vec<AddressRecord>,
     ) -> crate::Result<()> {
         let num_addresses = addresses.len();
         let mut futures: FuturesUnordered<_> = addresses
             .into_iter()
-            .map(|address| {
+            .map(|record| {
+                let (address, source) = (record.address().clone(), record.source());
                 let connection_open_timeout = self.config.connection_open_timeout;
                 let dial_addresses = self.dial_addresses.clone();
                 let nodelay = self.config.nodelay;
@@ -428,6 +434,7 @@ impl Transport for WebSocketTransport {
                 async move {
                     WebSocketTransport::dial_peer(
                         address.clone(),
+                        source,
                         dial_addresses,
                         connection_open_timeout,
                         nodelay,

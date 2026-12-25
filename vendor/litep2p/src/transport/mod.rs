@@ -20,7 +20,12 @@
 
 //! Transport protocol implementations provided by [`Litep2p`](`crate::Litep2p`).
 
-use crate::{error::DialError, transport::manager::TransportHandle, types::ConnectionId, PeerId};
+use crate::{
+    error::DialError,
+    transport::manager::{address::AddressRecord, TransportHandle},
+    types::ConnectionId,
+    PeerId,
+};
 
 use futures::Stream;
 use multiaddr::Multiaddr;
@@ -201,8 +206,11 @@ pub(crate) trait Transport: Stream + Unpin + Send {
     fn reject(&mut self, connection_id: ConnectionId) -> crate::Result<()>;
 
     /// Attempt to open connection to remote peer over one or more addresses.
-    fn open(&mut self, connection_id: ConnectionId, addresses: Vec<Multiaddr>)
-        -> crate::Result<()>;
+    fn open(
+        &mut self,
+        connection_id: ConnectionId,
+        addresses: Vec<AddressRecord>,
+    ) -> crate::Result<()>;
 
     /// Negotiate opened connection.
     fn negotiate(&mut self, connection_id: ConnectionId) -> crate::Result<()>;

@@ -64,8 +64,6 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 | `--bootnodes` | `ADDR...` | spec's boot nodes | Peers to start from, beside the chain spec's |
 | `--reserved-nodes` | `ADDR...` | none | Peers to stay connected to |
 | `--reserved-only` | | off | Connect only to reserved peers |
-| `--allow-private-ip` | | chain default | Allow connections to private IP addresses (`--allow-private-ipv4` alias) |
-| `--no-private-ip` | | chain default | Forbid connections to private IP addresses (`--no-private-ipv4` alias) |
 | `--node-key-file` | `FILE` | `network/secret_ed25519` | The peer key file, created when absent |
 | `--node-key` | `KEY` | none | The peer key, 32 bytes of hex |
 | `--keystore-path` | `PATH` | `keystore` | The keystore directory under the chain's data directory |
@@ -76,6 +74,10 @@ See [Ports](/docs/ports#when-a-port-is-in-use) for busy listeners.
 
 Omitting pruning flags preserves an existing store's settings ([Pruning](/docs/keeping)).
 
+### Private addresses
+
+The node dials a private address when you name it (`--bootnodes`, `--reserved-nodes`), or when another node reports it and it lies in a network one of this host's interfaces is attached to. It never dials other private addresses, so a node on a rented server leaves the provider's network alone.
+
 ### Run a local chain
 
 Start a temporary chain with its Aura authority.
@@ -84,7 +86,7 @@ Start a temporary chain with its Aura authority.
 shukuzo --dev --one
 ```
 
-The dev authority is `//One` (local roster `//One` through `//Four`). Only roster keys can sign, so pass `--one` to override `--dev`'s Alice default. Run one process per authority with its own `--base-path`. `--dev` permits private IPs.
+The dev authority is `//One` (local roster `//One` through `//Four`). Only roster keys can sign, so pass `--one` to override `--dev`'s Alice default. Run one process per authority with its own `--base-path`.
 
 Set `SUBTENSOR_LOCALNET_RUNTIME_WASM` to a Wasm file to replace the embedded runtime for `dev` or `local`. Pass a clone spec by file.
 
@@ -98,6 +100,7 @@ Any other Substrate node option is either accepted with no effect, and named onc
 |---|---|---|
 | Storage and cache | `--database`, `--db`, `--db-cache`, `--trie-cache-size`, `--warm-up-trie-cache` | Keeps its own databases and fixed caches, 256 MiB for the store |
 | Runtime | `--execution`, `--execution-block-construction`, `--execution-import-block`, `--execution-offchain-worker`, `--execution-other`, `--execution-syncing`, `--wasm-execution`, `--wasmtime-instantiation-strategy`, `--max-runtime-instances`, `--runtime-cache-size` | Uses wasmtime with 8 node call slots, CPU-scaled serving call slots within `--query-memory`, and a 16-runtime cache |
+| Private addresses | `--allow-private-ip`, `--allow-private-ipv4`, `--no-private-ip`, `--no-private-ipv4` | Decides by the networks this host is attached to. See [private addresses](#private-addresses) |
 | Network and peers | `--network-backend`, `--in-peers`, `--in-peers-light`, `--out-peers`, `--max-parallel-downloads`, `--max-blocks-per-request`, `--kademlia-disjoint-query-paths`, `--kademlia-replication-factor`, `--ipfs-server`, `--node-key-type`, `--unsafe-force-node-key-generation` | Uses litep2p with 8 outgoing, 32 incoming full and 100 incoming light peers, 128 blocks per request and no IPFS |
 | RPC and pool | `--rpc-disable-batch-requests`, `--rpc_no_batch_requests`, `--rpc-max-batch-request-len`, `--rpc-message-buffer-capacity-per-connection`, `--rpc-max-request-size`, `--rpc-max-response-size`, `--pool-kbytes`, `--pool-limit`, `--pool-type`, `--tx-ban-seconds` | Serves batches of any length, a 64-message buffer per connection, 15 MiB requests and 56 MiB answers. The transaction pool keeps the SDK's default limits |
 | Telemetry and logs | `--no-telemetry`, `--telemetry-url`, `--tracing-receiver`, `--tracing-targets`, `--detailed-log-output`, `--enable-log-reloading`, `--enable-offchain-indexing` | No telemetry or offchain indexing. Logs use tracing |

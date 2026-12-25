@@ -22,6 +22,7 @@
 
 use crate::{
     error::{AddressError, DialError, DnsError},
+    transport::{common::reach::may_dial, manager::address::AddressSource},
     PeerId,
 };
 
@@ -117,9 +118,10 @@ impl AddressType {
         Ok(addresses)
     }
 
-    /// Connect to every IP address of the address and keep the first connection.
+    /// Connect to every IP address of the address that may be dialed and keep the first connection.
     pub async fn connect(
         self,
+        source: AddressSource,
         dial_addresses: DialAddresses,
         nodelay: bool,
     ) -> Result<TcpStream, DialError> {
@@ -127,8 +129,12 @@ impl AddressType {
             .resolve()
             .await?
             .into_iter()
+            .filter(|remote| source == AddressSource::Operator || may_dial(remote.ip()))
             .map(|remote| Box::pin(connect(remote, &dial_addresses, nodelay)))
             .collect();
+        if connects.is_empty() {
+            return Err(AddressError::AddressNotAvailable.into());
+        }
 
         Ok(select_ok(connects).await?.0)
     }
@@ -1099,11 +1105,20 @@ mod tests {
 
             let address = format!("/dns/localhost/tcp/{port}").parse().unwrap();
             let (address, _) = TcpAddress::multiaddr_to_socket_address(&address).unwrap();
-            let connect = address.connect(DialAddresses::NoReuse, false);
+            let connect = address.connect(AddressSource::Peer, DialAddresses::NoReuse, false);
             let stream = tokio::time::timeout(Duration::from_millis(500), connect).await;
             let stream = stream.expect("`localhost` stands for both addresses");
             assert_eq!(stream.unwrap().peer_addr().unwrap().ip(), answering);
         }
+    }
+
+    #[tokio::test]
+    async fn private_address_of_no_attached_network_is_not_dialed() {
+        let address = AddressType::Socket("192.0.2.1:30333".parse().unwrap());
+        assert!(matches!(
+            address.connect(AddressSource::Peer, DialAddresses::NoReuse, false).await,
+            Err(DialError::AddressError(AddressError::AddressNotAvailable)),
+        ));
     }
 
     #[tokio::test]

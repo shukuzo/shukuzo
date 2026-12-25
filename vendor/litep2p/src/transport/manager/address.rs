@@ -42,6 +42,16 @@ pub mod scores {
     pub const ADDRESS_FAILURE: i32 = i32::MIN;
 }
 
+/// Who told us an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AddressSource {
+    /// Another node.
+    Peer,
+
+    /// The operator or the user of the library.
+    Operator,
+}
+
 #[allow(clippy::derived_hash_with_manual_eq)]
 #[derive(Debug, Clone, Hash)]
 pub struct AddressRecord {
@@ -50,6 +60,9 @@ pub struct AddressRecord {
 
     /// Address.
     address: Multiaddr,
+
+    /// Who told us the address.
+    source: AddressSource,
 }
 
 impl AsRef<Multiaddr> for AddressRecord {
@@ -70,7 +83,11 @@ impl AddressRecord {
             address
         };
 
-        Self { address, score }
+        Self {
+            address,
+            score,
+            source: AddressSource::Peer,
+        }
     }
 
     /// Create `AddressRecord` from `Multiaddr`.
@@ -85,6 +102,7 @@ impl AddressRecord {
         Some(AddressRecord {
             address,
             score: 0i32,
+            source: AddressSource::Peer,
         })
     }
 
@@ -97,6 +115,7 @@ impl AddressRecord {
         AddressRecord {
             address,
             score: 0i32,
+            source: AddressSource::Peer,
         }
     }
 
@@ -106,7 +125,16 @@ impl AddressRecord {
     ///
     /// Please consider using [`Self::from_multiaddr`] from the transport manager code.
     pub fn from_raw_multiaddr_with_score(address: Multiaddr, score: i32) -> AddressRecord {
-        AddressRecord { address, score }
+        AddressRecord {
+            address,
+            score,
+            source: AddressSource::Peer,
+        }
+    }
+
+    /// Set who told us the address.
+    pub fn with_source(self, source: AddressSource) -> Self {
+        Self { source, ..self }
     }
 
     /// Get address score.
@@ -118,6 +146,11 @@ impl AddressRecord {
     /// Get address.
     pub fn address(&self) -> &Multiaddr {
         &self.address
+    }
+
+    /// Get who told us the address.
+    pub fn source(&self) -> AddressSource {
+        self.source
     }
 
     /// Replace the score with the outcome of the last attempt. Zero is no outcome.
@@ -225,7 +258,9 @@ impl AddressStore {
     /// Otherwise, the score and connection ID will be updated.
     pub fn insert(&mut self, record: AddressRecord) {
         if let Entry::Occupied(mut occupied) = self.addresses.entry(record.address.clone()) {
-            occupied.get_mut().update_score(record.score);
+            let known = occupied.get_mut();
+            known.update_score(record.score);
+            known.source = known.source.max(record.source);
             return;
         }
 
@@ -236,16 +271,17 @@ impl AddressStore {
         //  - if the store is at capacity, the worst address will be evicted.
         //  - an address that is not dialed yet (with score zero) will be preferred over an address
         //  that already failed (with negative score).
+        //  - an address of the operator is evicted last.
         if self.addresses.len() >= self.max_capacity {
             let min_record = self
                 .addresses
                 .values()
-                .min()
+                .min_by_key(|record| (record.source, record.score))
                 .cloned()
                 .expect("There is at least one element checked above; qed");
 
-            // The lowest score is better than the new record.
-            if record.score < min_record.score {
+            // The worst address is better than the new record.
+            if (record.source, record.score) < (min_record.source, min_record.score) {
                 return;
             }
             self.addresses.remove(min_record.address());
@@ -255,11 +291,16 @@ impl AddressStore {
         self.addresses.insert(record.address.clone(), record);
     }
 
+    /// Return the records of the best addresses sorted by score.
+    fn best(&self, limit: usize) -> impl Iterator<Item = &AddressRecord> {
+        let mut records = self.addresses.values().collect::<Vec<_>>();
+        records.sort_by(|lhs, rhs| rhs.cmp(lhs));
+        records.into_iter().take(limit)
+    }
+
     /// Return the available addresses sorted by score.
     pub fn addresses(&self, limit: usize) -> Vec<Multiaddr> {
-        let mut records = self.addresses.values().cloned().collect::<Vec<_>>();
-        records.sort_by(|lhs, rhs| rhs.score.cmp(&lhs.score));
-        records.into_iter().take(limit).map(|record| record.address).collect()
+        self.best(limit).map(|record| record.address.clone()).collect()
     }
 
     /// Whether an address did not fail its last attempt.
@@ -269,13 +310,11 @@ impl AddressStore {
 
     /// Return the addresses to dial, without failed ones. Once all have failed, all are untried
     /// again.
-    pub fn dial_addresses(&mut self, limit: usize) -> Vec<Multiaddr> {
+    pub fn dial_addresses(&mut self, limit: usize) -> Vec<AddressRecord> {
         if !self.has_usable() {
             self.addresses.values_mut().for_each(|record| record.score = 0);
         }
-        let mut addresses = self.addresses(limit);
-        addresses.retain(|address| self.addresses[address].score >= 0);
-        addresses
+        self.best(limit).filter(|record| record.score >= 0).cloned().collect()
     }
 }
 
@@ -405,7 +444,8 @@ mod tests {
         for _ in 0..2 {
             let mut dialed = std::collections::HashSet::new();
             while dialed.len() < 20 {
-                for address in store.dial_addresses(8) {
+                for record in store.dial_addresses(8) {
+                    let address = record.address().clone();
                     let failed = AddressRecord::from_raw_multiaddr_with_score(
                         address.clone(),
                         scores::CONNECTION_FAILURE,

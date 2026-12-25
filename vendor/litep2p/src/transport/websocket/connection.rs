@@ -638,7 +638,7 @@ impl WebSocketConnection {
 
 #[cfg(test)]
 mod tests {
-    use crate::transport::websocket::WebSocketTransport;
+    use crate::transport::{manager::address::AddressSource, websocket::WebSocketTransport};
 
     use super::*;
     use futures::AsyncWriteExt;
@@ -672,6 +672,7 @@ mod tests {
 
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -787,6 +788,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1058,6 +1060,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1225,6 +1228,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1378,6 +1382,7 @@ mod tests {
         let (url, peer) = WebSocketTransport::multiaddr_into_url(address.clone()).unwrap();
         let (_, stream) = WebSocketTransport::dial_peer(
             address.clone(),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1422,6 +1427,7 @@ mod tests {
         let dial_fut = async {
             let (_, dial_stream) = WebSocketTransport::dial_peer(
                 multiaddr.clone(),
+                AddressSource::Operator,
                 Default::default(),
                 Duration::from_secs(10),
                 false,

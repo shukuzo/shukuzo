@@ -27,7 +27,7 @@ use crate::{
     protocol::{InnerTransportEvent, TransportService},
     transport::{
         manager::{
-            address::AddressRecord,
+            address::{AddressRecord, AddressSource},
             handle::InnerTransportManagerCommand,
             peer_state::{ConnectionRecord, PeerState, StateDialResult},
             types::PeerContext,
@@ -406,35 +406,37 @@ impl TransportManager {
         )));
     }
 
-    /// Add one or more known addresses for `peer`.
+    /// Add one or more known addresses for `peer`, which are dialed wherever they lead.
     pub fn add_known_address(
         &mut self,
         peer: PeerId,
         address: impl Iterator<Item = Multiaddr>,
     ) -> usize {
-        self.transport_manager_handle.add_known_address(&peer, address)
+        self.transport_manager_handle
+            .add_known_address(&peer, address, AddressSource::Operator)
     }
 
     /// Return multiple addresses to dial on supported protocols.
     fn supported_transports_addresses(
-        addresses: &[Multiaddr],
-    ) -> HashMap<SupportedTransport, Vec<Multiaddr>> {
-        let mut transports = HashMap::<SupportedTransport, Vec<Multiaddr>>::new();
+        records: Vec<AddressRecord>,
+    ) -> HashMap<SupportedTransport, Vec<AddressRecord>> {
+        let mut transports = HashMap::<SupportedTransport, Vec<AddressRecord>>::new();
 
-        for address in addresses.iter().cloned() {
+        for record in records {
+            let address = record.address();
             #[cfg(feature = "quic")]
             if address.iter().any(|p| std::matches!(&p, Protocol::QuicV1)) {
-                transports.entry(SupportedTransport::Quic).or_default().push(address);
+                transports.entry(SupportedTransport::Quic).or_default().push(record);
                 continue;
             }
 
             #[cfg(feature = "websocket")]
             if address.iter().any(|p| std::matches!(&p, Protocol::Ws(_) | Protocol::Wss(_))) {
-                transports.entry(SupportedTransport::WebSocket).or_default().push(address);
+                transports.entry(SupportedTransport::WebSocket).or_default().push(record);
                 continue;
             }
 
-            transports.entry(SupportedTransport::Tcp).or_default().push(address);
+            transports.entry(SupportedTransport::Tcp).or_default().push(record);
         }
 
         transports
@@ -466,25 +468,26 @@ impl TransportManager {
 
         // The addresses are sorted by score and contain the remote peer ID.
         // We double checked above that the remote peer is not the local peer.
-        let dial_addresses = context.addresses.dial_addresses(limit);
-        if dial_addresses.is_empty() {
+        let records = context.addresses.dial_addresses(limit);
+        if records.is_empty() {
             return Err(Error::NoAddressAvailable(peer));
         }
         let connection_id = self.next_connection_id();
+        let addresses: HashSet<_> = records.iter().map(|record| record.address().clone()).collect();
 
         tracing::debug!(
             target: LOG_TARGET,
             ?connection_id,
-            addresses = ?dial_addresses,
+            ?addresses,
             "dial remote peer",
         );
 
-        let transports = Self::supported_transports_addresses(&dial_addresses);
+        let transports = Self::supported_transports_addresses(records);
 
         // Dialing addresses will succeed because the `context.state.can_dial()` returned `Ok`.
         let result = context.state.dial_addresses(
             connection_id,
-            dial_addresses.iter().cloned().collect(),
+            addresses,
             transports.keys().cloned().collect(),
         );
         if result != StateDialResult::Ok {
@@ -521,7 +524,8 @@ impl TransportManager {
         self.connection_limits.on_dial_address()?;
 
         let address_record = AddressRecord::from_multiaddr(address)
-            .ok_or(Error::AddressError(AddressError::PeerIdMissing))?;
+            .ok_or(Error::AddressError(AddressError::PeerIdMissing))?
+            .with_source(AddressSource::Operator);
 
         if self.listen_addresses.read().contains(address_record.as_ref()) {
             return Err(Error::TriedToDialSelf);
@@ -1366,7 +1370,7 @@ mod tests {
         fn open(
             &mut self,
             _connection_id: ConnectionId,
-            _addresses: Vec<Multiaddr>,
+            _addresses: Vec<AddressRecord>,
         ) -> crate::Result<()> {
             Ok(())
         }
@@ -3914,6 +3918,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn address_of_the_operator_stays_one_when_reported() {
+        let (mut manager, _handle) = TransportManager::new(
+            Keypair::generate(),
+            HashSet::from_iter([SupportedTransport::Tcp]),
+            BandwidthSink::new(),
+            8usize,
+            ConnectionLimitsConfig::default(),
+        );
+        let mut service = manager.register_protocol(
+            ProtocolName::from("/notif/1"),
+            Vec::new(),
+            ProtocolCodec::UnsignedVarint(None),
+            KEEP_ALIVE_TIMEOUT,
+        );
+        let peer = PeerId::random();
+        let (named, _) = setup_dial_addr(peer, 0);
+        let (reported, _) = setup_dial_addr(peer, 1);
+
+        manager.add_known_address(peer, std::iter::once(named.clone()));
+        service.add_known_address(&peer, [named.clone(), reported.clone()].into_iter());
+
+        let records = manager.peers.write().get_mut(&peer).unwrap().addresses.dial_addresses(8);
+        let sources: HashMap<_, _> =
+            records.iter().map(|record| (record.address(), record.source())).collect();
+        assert_eq!(sources[&named], AddressSource::Operator);
+        assert_eq!(sources[&reported], AddressSource::Peer);
+    }
+
+    #[tokio::test]
     async fn protocol_is_told_of_a_dial_that_cannot_start() {
         let (mut manager, mut handle) = TransportManager::new(
             Keypair::generate(),
@@ -3932,7 +3965,7 @@ mod tests {
 
         let peer = PeerId::random();
         let (address, _) = setup_dial_addr(peer, 0);
-        handle.add_known_address(&peer, std::iter::once(address.clone()));
+        handle.add_known_address(&peer, std::iter::once(address.clone()), AddressSource::Peer);
         tokio::spawn(async move { while manager.next().await.is_some() {} });
 
         service.dial(&peer).unwrap();
@@ -4014,7 +4047,7 @@ mod tests {
             fn reject(&mut self, id: ConnectionId) -> crate::Result<()> {
                 self.0.reject(id)
             }
-            fn open(&mut self, id: ConnectionId, addrs: Vec<Multiaddr>) -> crate::Result<()> {
+            fn open(&mut self, id: ConnectionId, addrs: Vec<AddressRecord>) -> crate::Result<()> {
                 self.0.open(id, addrs)
             }
             fn negotiate(&mut self, id: ConnectionId) -> crate::Result<()> {

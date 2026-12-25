@@ -961,7 +961,6 @@ fn six_websocket_nodes_accept_extra_keystore_keys_and_form_a_mesh() {
                 "--sync=full",
                 "--listen-addr=/ip4/127.0.0.1/tcp/0/ws",
                 "--discover-local",
-                "--allow-private-ipv4",
                 &key,
             ];
             args.extend(bootnodes.iter().map(String::as_str));

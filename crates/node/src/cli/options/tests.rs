@@ -60,7 +60,6 @@ fn a_bare_command_follows_finney_with_the_node_defaults() {
     assert!(run.keystore.path.is_none());
     assert!(matches!(run.keystore.password, Password::None));
     assert_eq!(run.sync, None);
-    assert_eq!(run.private_ip, None);
 }
 
 #[test]
@@ -106,7 +105,6 @@ fn every_fact_option_is_read_in_each_spelling() {
         "secret",
         "--sync",
         "WARP",
-        "--no-private-ipv4",
     ]);
     assert_eq!(run.chain, Chain::File("raw.json".into()));
     assert_eq!(run.base, Directory::Path("/data".into()));
@@ -146,7 +144,6 @@ fn every_fact_option_is_read_in_each_spelling() {
     );
     assert_eq!(format!("{:?}", run.keystore.password), "Password(<redacted>)");
     assert_eq!(run.sync, Some(SyncMode::Warp));
-    assert_eq!(run.private_ip, Some(false));
 
     let second = self::run(&[
         "--tmp",
@@ -164,7 +161,6 @@ fn every_fact_option_is_read_in_each_spelling() {
         "--rpc-rate-limit-whitelisted-ips=::1/128",
         "--password-filename=/data/pass",
         "--sync=Full",
-        "--allow-private-ipv4",
     ]);
     assert_eq!(second.base, Directory::Temporary);
     assert_eq!(second.metrics, Metrics::Off);
@@ -180,10 +176,7 @@ fn every_fact_option_is_read_in_each_spelling() {
         matches!(&second.keystore.password, Password::File(path) if path == std::path::Path::new("/data/pass"))
     );
     assert_eq!(second.sync, Some(SyncMode::Full));
-    assert_eq!(second.private_ip, Some(true));
     assert_eq!(self::run(&["--rpc-cors", "*"]).cors, Some(Cors::All));
-    assert_eq!(self::run(&["--allow-private-ip"]).private_ip, Some(true));
-    assert_eq!(self::run(&["--no-private-ip"]).private_ip, Some(false));
     assert_eq!(self::run(&["--node-key", "0x01"]).node_key, NodeKey::Secret(String::from("0x01")));
     assert_eq!(self::run(&["--chain", "finney"]).chain, Chain::Finney);
     assert!(
@@ -314,14 +307,6 @@ fn an_option_given_twice_is_refused_where_it_states_one_fact() {
     assert_eq!(
         misuse(&["--password", "a", "--password-filename", "f"]),
         Misuse::Conflict { first: "--password", second: "--password-filename" }
-    );
-    assert_eq!(
-        misuse(&["--allow-private-ip", "--no-private-ip"]),
-        Misuse::Conflict { first: "--allow-private-ip", second: "--no-private-ip" }
-    );
-    assert_eq!(
-        misuse(&["--allow-private-ipv4", "--no-private-ipv4"]),
-        Misuse::Conflict { first: "--allow-private-ip", second: "--no-private-ip" }
     );
 }
 

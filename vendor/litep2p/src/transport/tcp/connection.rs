@@ -759,7 +759,7 @@ impl TcpConnection {
 
 #[cfg(test)]
 mod tests {
-    use crate::transport::tcp::TcpTransport;
+    use crate::transport::{manager::address::AddressSource, tcp::TcpTransport};
 
     use super::*;
     use tokio::{io::AsyncWriteExt, net::TcpListener};
@@ -783,6 +783,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -878,6 +879,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1020,6 +1022,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1066,6 +1069,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1239,6 +1243,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,
@@ -1367,6 +1372,7 @@ mod tests {
             Multiaddr::empty()
                 .with(Protocol::from(address.ip()))
                 .with(Protocol::Tcp(address.port())),
+            AddressSource::Operator,
             Default::default(),
             Duration::from_secs(10),
             false,

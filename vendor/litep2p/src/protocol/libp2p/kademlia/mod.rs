@@ -938,8 +938,15 @@ impl Kademlia {
             QueryAction::GetProvidersQueryDone {
                 query_id,
                 provided_key,
-                providers,
+                mut providers,
             } => {
+                // The user can only add addresses as its own, so those of the providers are added
+                // here, where they count as reported by other nodes.
+                for provider in &mut providers {
+                    let addresses = std::mem::take(&mut provider.addresses);
+                    self.service.add_known_address(&provider.peer, addresses.into_iter());
+                }
+
                 let _ = self
                     .event_tx
                     .send(KademliaEvent::GetProvidersSuccess {
@@ -1350,6 +1357,32 @@ mod tests {
             },
             manager,
         )
+    }
+
+    #[tokio::test]
+    async fn addresses_of_providers_count_as_reported() {
+        let (mut kademlia, mut context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/10.0.0.1/tcp/30333").unwrap();
+        let provider = ContentProvider {
+            peer,
+            addresses: vec![address],
+        };
+
+        let action = QueryAction::GetProvidersQueryDone {
+            query_id: QueryId(0),
+            provided_key: RecordKey::from(vec![1]),
+            providers: vec![provider],
+        };
+        kademlia.on_query_action(action).await.unwrap();
+
+        let Some(KademliaEvent::GetProvidersSuccess { providers, .. }) =
+            context.event_rx.recv().await
+        else {
+            panic!("invalid event");
+        };
+        assert!(providers[0].addresses.is_empty());
+        assert!(kademlia.service.dial(&peer).is_ok());
     }
 
     #[tokio::test]

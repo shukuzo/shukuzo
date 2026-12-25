@@ -26,7 +26,10 @@ use crate::{
     error::{DialError, Error},
     transport::{
         common::listener::{DialAddresses, GetSocketAddr, SocketListener, TcpAddress},
-        manager::TransportHandle,
+        manager::{
+            address::{AddressRecord, AddressSource},
+            TransportHandle,
+        },
         tcp::{
             config::Config,
             connection::{NegotiatedConnection, TcpConnection},
@@ -172,13 +175,14 @@ impl TcpTransport {
     /// Dial remote peer
     async fn dial_peer(
         address: Multiaddr,
+        source: AddressSource,
         dial_addresses: DialAddresses,
         connection_open_timeout: Duration,
         nodelay: bool,
     ) -> Result<(Multiaddr, TcpStream), DialError> {
         let (socket_address, _) = TcpAddress::multiaddr_to_socket_address(&address)?;
 
-        let connect = socket_address.connect(dial_addresses, nodelay);
+        let connect = socket_address.connect(source, dial_addresses, nodelay);
         let stream = tokio::time::timeout(connection_open_timeout, connect)
             .await
             .map_err(|_| DialError::Timeout)??;
@@ -245,10 +249,15 @@ impl Transport for TcpTransport {
 
         self.pending_dials.insert(connection_id, address.clone());
         self.pending_connections.push(Box::pin(async move {
-            let (_, stream) =
-                TcpTransport::dial_peer(address, dial_addresses, connection_open_timeout, nodelay)
-                    .await
-                    .map_err(|error| (connection_id, error))?;
+            let (_, stream) = TcpTransport::dial_peer(
+                address,
+                AddressSource::Operator,
+                dial_addresses,
+                connection_open_timeout,
+                nodelay,
+            )
+            .await
+            .map_err(|error| (connection_id, error))?;
 
             TcpConnection::open_connection(
                 connection_id,
@@ -342,12 +351,13 @@ impl Transport for TcpTransport {
     fn open(
         &mut self,
         connection_id: ConnectionId,
-        addresses: Vec<Multiaddr>,
+        addresses: Vec<AddressRecord>,
     ) -> crate::Result<()> {
         let num_addresses = addresses.len();
         let mut futures: FuturesUnordered<_> = addresses
             .into_iter()
-            .map(|address| {
+            .map(|record| {
+                let (address, source) = (record.address().clone(), record.source());
                 let dial_addresses = self.dial_addresses.clone();
                 let connection_open_timeout = self.config.connection_open_timeout;
                 let nodelay = self.config.nodelay;
@@ -355,6 +365,7 @@ impl Transport for TcpTransport {
                 async move {
                     TcpTransport::dial_peer(
                         address.clone(),
+                        source,
                         dial_addresses,
                         connection_open_timeout,
                         nodelay,
@@ -938,8 +949,16 @@ mod tests {
         let address = TcpAddress::socket_address_to_multiaddr(&listener.local_addr().unwrap());
         let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let dial = || {
-            let reuse = DialAddresses::Reuse { listen_addresses: Arc::new(vec![local]) };
-            TcpTransport::dial_peer(address.clone(), reuse, Duration::from_secs(5), false)
+            let reuse = DialAddresses::Reuse {
+                listen_addresses: Arc::new(vec![local]),
+            };
+            TcpTransport::dial_peer(
+                address.clone(),
+                AddressSource::Operator,
+                reuse,
+                Duration::from_secs(5),
+                false,
+            )
         };
 
         let (_, first) = dial().await.unwrap();

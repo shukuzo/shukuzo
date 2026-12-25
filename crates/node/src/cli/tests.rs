@@ -396,7 +396,7 @@ async fn a_bare_command_line_configures_the_derived_values() {
     assert_eq!(config.network.max_blocks_per_request, cli::MAX_BLOCKS_PER_REQUEST);
     assert!(matches!(
         config.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: false }
+        sc_network::config::TransportConfig::Normal { enable_mdns: true, .. }
     ));
     assert!(!config.network.allow_non_globals_in_dht);
     assert_eq!(config.executor.max_runtime_instances, 8);
@@ -471,7 +471,6 @@ async fn listeners_follow_the_line() {
         "--rpc-rate-limit-trust-proxy-headers",
         "--sync",
         "full",
-        "--allow-private-ip",
     ]);
     let expected_cors =
         Some(vec![String::from("http://a.example"), String::from("http://b.example")]);
@@ -498,16 +497,11 @@ async fn listeners_follow_the_line() {
     assert_eq!(custom.network.sync_mode, SyncMode::Full);
     assert!(matches!(
         custom.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: true }
+        sc_network::config::TransportConfig::Normal { enable_mdns: true, .. }
     ));
     assert!(!custom.network.allow_non_globals_in_dht);
 
-    let local_all_cors = configured(&["--rpc-cors", "all", "--no-private-ip"]);
-    assert_eq!(local_all_cors.rpc.cors, None);
-    assert!(matches!(
-        local_all_cors.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: true, allow_private_ip: false }
-    ));
+    assert_eq!(configured(&["--rpc-cors", "all"]).rpc.cors, None);
 
     let keystore_dir = directory.path().join("custom-keys");
     let pass_file = directory.path().join("secret.txt");
@@ -677,10 +671,7 @@ async fn development_flags_select_keys_discovery_and_workers() {
         );
         assert!(matches!(
             config.network.transport,
-            sc_network::config::TransportConfig::Normal {
-                enable_mdns: false,
-                allow_private_ip: true
-            }
+            sc_network::config::TransportConfig::Normal { enable_mdns: false, .. }
         ));
     }
     let (_, config) = configure(&["--dev", "--name=Custom", "--offchain-worker=never"]);
@@ -705,7 +696,7 @@ async fn development_flags_select_keys_discovery_and_workers() {
     assert!(config.role.is_authority() && config.force_authoring && config.disable_grandpa);
     assert!(matches!(
         config.network.transport,
-        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: _ }
+        sc_network::config::TransportConfig::Normal { enable_mdns: false, .. }
     ));
     assert_eq!(
         configure(&["--sealing=manual"]).0.sealing,
