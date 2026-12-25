@@ -277,7 +277,7 @@ fn listed(list: &InListExpr) -> Result<Option<BlockSet>> {
     if member.is_none() && !is_block(list.expr()) {
         return Ok(None);
     }
-    let mut blocks = BlockSet::default();
+    let mut blocks = Vec::with_capacity(list.list().len());
     for item in list.list() {
         let value = match (literal(item), member) {
             (Some(ScalarValue::Struct(row)), Some(member)) => {
@@ -291,9 +291,10 @@ fn listed(list: &InListExpr) -> Result<Option<BlockSet>> {
         }
         let Some(number) = relation::integer(&value) else { return Ok(None) };
         if let Ok(block) = u32::try_from(number) {
-            blocks.insert_range(block..=block);
+            blocks.push(block..=block);
         }
     }
+    let blocks: BlockSet = blocks.into_iter().collect();
     Ok(Some(if list.negated() { blocks.complement() } else { blocks }))
 }
 

@@ -329,16 +329,16 @@ fn block_filter(filter: &Expr, name: &str) -> Option<(BlockSet, Exact)> {
         }
         Expr::InList(expr) => {
             let key = integer_column(&expr.expr, name)?;
-            let mut blocks = BlockSet::default();
+            let mut blocks = Vec::with_capacity(expr.list.len());
             let mut exact = Exact::Yes;
             for item in &expr.list {
                 let (value, item_exact) = integer_literal(item, &key)?;
                 exact = exact.max(item_exact);
                 if let Ok(block) = u32::try_from(value) {
-                    blocks.insert_range(block..=block);
+                    blocks.push(block..=block);
                 }
             }
-            (blocks, exact, expr.negated)
+            (blocks.into_iter().collect(), exact, expr.negated)
         }
         _ => return None,
     };

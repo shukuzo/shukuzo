@@ -137,7 +137,7 @@ impl TableProvider for Table {
         }
         let Self::Metadata { client: _, name } = self else {
             let scan = crate::runtime::Scan { client, blocks: blocks.hull(), first, last, schema };
-            return Ok(Arc::new(Reader::new(Source::Runtimes(scan), blocks, limit)));
+            return Ok(Arc::new(Reader::new(Source::Runtimes(Arc::new(scan)), blocks, limit)));
         };
         let mut kinds = Vec::from(KINDS);
         for filter in filters {

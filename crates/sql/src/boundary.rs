@@ -1355,9 +1355,8 @@ impl Node {
         for key in keys {
             // reason: the set holds what the keys' ranges have in common once.
             let mut scratch = charge.split(0);
-            for range in view.key_write_ranges(&self.head, &entry, &key, &blocks, &mut scratch)? {
-                written.insert_range(range);
-            }
+            let ranges = view.key_write_ranges(&self.head, &entry, &key, &blocks, &mut scratch)?;
+            written = written.union(&ranges.into_iter().collect());
         }
         charge.grow(written.encoded_size())?;
         Ok(written)
@@ -1507,11 +1506,17 @@ impl Node {
         Ok(id)
     }
 
-    fn keep<T>(&mut self, value: T, wrap: fn(Box<T>) -> Capture) -> Result<Handle, Failure> {
+    /// Keeps `value` with `held`, the charge of what it allocated.
+    fn keep<T>(
+        &mut self,
+        value: T,
+        mut held: Charge,
+        wrap: fn(Box<T>) -> Capture,
+    ) -> Result<Handle, Failure> {
         let id = self.handle()?;
         let entry = shukuzo_store::availability::tree_bytes::<(Handle, Capture, Charge)>(1)?;
-        let charge = self.budget.charge(size_of::<T>() + entry)?;
-        let _ = self.captures.insert(id, (wrap(Box::new(value)), charge));
+        held.grow(size_of::<T>() + entry)?;
+        let _ = self.captures.insert(id, (wrap(Box::new(value)), held));
         Ok(id)
     }
 
@@ -1534,6 +1539,7 @@ impl Node {
         let retained = self.budget.charge(0)?;
         self.keep(
             DefinitionsCursor { kind, through, after: None, done: false, retained },
+            self.budget.charge(0)?,
             Capture::Definitions,
         )
     }
@@ -1633,14 +1639,15 @@ impl Node {
         Ok(self.view().live_rows(&self.head, &entry, block, charge)?)
     }
 
-    fn history(&mut self, request: StartHistory, _charge: &Charge) -> Answer<StartHistory> {
+    fn history(&mut self, request: StartHistory, charge: &mut Charge) -> Answer<StartHistory> {
         let StartHistory { inputs } = request;
         let view = self.view();
         drop(view.history(&self.head, &inputs, Some(&self.budget))?);
         let id = self.handle()?;
         let entry = shukuzo_store::availability::tree_bytes::<(Handle, Capture, Charge)>(1)?;
-        let charge = self.budget.charge(inputs.encoded_size() + entry)?;
-        let _ = self.captures.insert(id, (Capture::History(inputs), charge));
+        let mut held = charge.split(charge.bytes());
+        held.grow(entry)?;
+        let _ = self.captures.insert(id, (Capture::History(inputs), held));
         Ok(id)
     }
 
@@ -1671,25 +1678,19 @@ impl Node {
         Ok(capture.require(&entries, blocks, None)?)
     }
 
-    fn scan(&mut self, request: StartScan, _charge: &Charge) -> Answer<StartScan> {
+    fn scan(&mut self, request: StartScan, charge: &mut Charge) -> Answer<StartScan> {
         let StartScan { id, storage, blocks, direction, prefixes } = request;
-        let inputs = self.history_inputs(id)?;
-        let mut owner = self.budget.charge(0)?;
-        owner.grow(
-            storage.encoded_size()
-                + blocks.encoded_size()
-                + prefixes
-                    .iter()
-                    .flatten()
-                    .map(|held| size_of_val(held) + held.len())
-                    .sum::<usize>()
-                + inputs.encoded_size(),
-        )?;
-        let scan =
-            Scan::new(inputs.clone(), storage, blocks, direction, prefixes.map(Arc::from), owner);
+        let Some((Capture::History(inputs), inputs_held)) = self.captures.get(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        let mut held = charge.split(charge.bytes());
+        held.grow(inputs_held.bytes())?;
+        let position = self.budget.charge(0)?;
+        let prefixes = prefixes.map(Arc::from);
+        let scan = Scan::new(inputs.clone(), storage, blocks, direction, prefixes, position);
         let history = self.view().history(&self.head, inputs, Some(&self.budget))?;
         drop(scan.open(&history)?);
-        self.keep(scan, Capture::Scan)
+        self.keep(scan, held, Capture::Scan)
     }
 
     fn visit(&mut self, request: Visit, charge: &mut Charge) -> Answer<Visit> {
@@ -1722,7 +1723,7 @@ impl Node {
     fn prepare_lookup(
         &mut self,
         request: PrepareLookup,
-        _charge: &Charge,
+        charge: &mut Charge,
     ) -> Answer<PrepareLookup> {
         let PrepareLookup { entry, occurrence, blocks, direction } = request;
         let view = self.view();
@@ -1738,8 +1739,8 @@ impl Node {
         let refusal = refusal.filter(|_| blocks.follows(&held, direction)).map(Failure::from);
         let blocks = blocks.within(&held);
         let span = blocks.hull();
-        let id =
-            self.keep(Postings::new(entry, occurrence, blocks, direction), Capture::Postings)?;
+        let postings = Postings::new(entry, occurrence, blocks, direction);
+        let id = self.keep(postings, charge.split(charge.bytes()), Capture::Postings)?;
         Ok(Lookup { id, blocks: span, refusal })
     }
 

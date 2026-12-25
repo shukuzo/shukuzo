@@ -32,7 +32,7 @@ use crate::{index, order, runtime};
 pub(crate) enum Source {
     Metadata(Arc<dyn PartitionStream>),
     Keys { input: index::Relation, direction: Direction },
-    Runtimes(runtime::Scan),
+    Runtimes(Arc<runtime::Scan>),
 }
 
 #[derive(Debug, Clone)]

@@ -82,8 +82,7 @@ pub(crate) struct Scan {
     direction: Direction,
     prefixes: Option<Arc<[Vec<u8>]>>,
     position: Option<import::cursor::Position>,
-    request: usize,
-    /// Holds the `request` bytes of this scan and those of its position.
+    /// Holds the bytes of the position.
     retained: Charge,
 }
 
@@ -96,46 +95,7 @@ impl Scan {
         prefixes: Option<Arc<[Vec<u8>]>>,
         retained: Charge,
     ) -> Self {
-        let (file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = &storage;
-        let whole = prefixes.iter().any(|prefix| prefix == entry.prefix());
-        let prefixes = if whole { None } else { Some(Arc::from(prefixes)) };
-        Self { storage, blocks, direction, prefixes, wanted, position: None, retained }
-    }
-
-    /// Whether no block is left to read.
-    pub(crate) fn ended(&self) -> bool {
-        self.blocks.is_empty()
-    }
-
-    /// What the blocks still to read ask the store for.
-    pub(crate) fn input(&self) -> Requested {
-        let (file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = &self.storage;
-        requested(entry, self.blocks.hull())
-    }
-
-    /// Reads one range after the other while the request has room for more rows.
-    pub(crate) fn visit(
-        &mut self,
-        history: &import::History,
-        budget: &Arc<Budget>,
-        limit: NonZeroU32,
-        charge: &mut Charge,
-    ) -> Result<Delivery, Failure> {
-        let mut delivery = Delivery::default();
-        // Bound: each pass but the last ends one of the finite ranges.
-        while self.room(&delivery, limit).is_some() {
-            let Some((range, mut cursor)) = self.open(history)? else { break };
-            self.read(&range, &mut cursor, limit, budget, charge, &mut delivery)?;
-            charge.extend(&mut delivery.reads, cursor.counters())?;
-            let next = cursor.into_position();
-            self.retained.resize(next.bytes())?;
-            if !next.is_done() {
-                self.position = Some(next);
-                break;
-            }
-            let _ = self.blocks.take(usize::MAX, &range, self.direction);
-            self.position = None;
-        }
+        Self { inputs, storage, blocks, direction, prefixes, position: None, retained }
     }
 
     /// The cursor over the next range, or `None` past the last one.
@@ -253,7 +213,7 @@ impl Scan {
             charge.reserve(&mut reads, cursor.counters().len())?;
             reads.extend_from_slice(cursor.counters());
             let next = cursor.into_position();
-            self.retained.resize(self.request + next.bytes())?;
+            self.retained.resize(next.bytes())?;
             if next.is_done() {
                 let _ = self.blocks.take(usize::MAX, &range, self.direction);
                 self.position = None;

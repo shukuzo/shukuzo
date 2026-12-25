@@ -1,6 +1,6 @@
 //! The blocks a statement wants or has read.
 use core::ops::RangeInclusive;
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 use either::Either;
 use parity_scale_codec::{Decode, Encode, Input};
@@ -8,7 +8,7 @@ use shukuzo_store::import::Direction;
 
 /// Block numbers as sorted ranges, the first of each to its last, that neither touch nor overlap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Encode)]
-pub struct BlockSet(BTreeMap<u32, u32>);
+pub struct BlockSet(VecDeque<(u32, u32)>);
 
 impl From<RangeInclusive<u32>> for BlockSet {
     fn from(range: RangeInclusive<u32>) -> Self {
@@ -18,24 +18,22 @@ impl From<RangeInclusive<u32>> for BlockSet {
 
 impl FromIterator<RangeInclusive<u32>> for BlockSet {
     fn from_iter<I: IntoIterator<Item = RangeInclusive<u32>>>(iter: I) -> Self {
-        let mut set = Self::default();
-        for range in iter {
-            set.insert_range(range);
-        }
-        set
+        let ranges = iter.into_iter().filter(|range| !range.is_empty());
+        Self::joined(ranges.map(RangeInclusive::into_inner).collect())
     }
 }
 
 impl Decode for BlockSet {
     fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
-        let ranges = Vec::<(u32, u32)>::decode(input)?;
-        Ok(ranges.into_iter().map(|(first, last)| first..=last).collect())
+        let mut ranges = Vec::<(u32, u32)>::decode(input)?;
+        ranges.retain(|(first, last)| first <= last);
+        Ok(Self::joined(ranges))
     }
 }
 
 impl BlockSet {
     pub(crate) fn ranges(&self) -> impl DoubleEndedIterator<Item = RangeInclusive<u32>> + Clone {
-        self.0.iter().map(|(&first, &last)| first..=last)
+        self.0.iter().map(|&(first, last)| first..=last)
     }
 
     /// The ranges in reading order.
@@ -65,8 +63,8 @@ impl BlockSet {
     /// The first block in reading order.
     pub(crate) fn first(&self, direction: Direction) -> Option<u32> {
         match direction {
-            Direction::Forward => self.0.first_key_value().map(|(&first, _)| first),
-            Direction::Reverse => self.0.last_key_value().map(|(_, &last)| last),
+            Direction::Forward => self.0.front().map(|&(first, _)| first),
+            Direction::Reverse => self.0.back().map(|&(_, last)| last),
         }
     }
 
@@ -102,23 +100,25 @@ impl BlockSet {
     }
 
     pub(crate) fn intersect(&self, other: &Self) -> Self {
-        other.0.iter().flat_map(|(&first, &last)| self.overlaps(first, last)).collect()
+        other.0.iter().flat_map(|&(first, last)| self.overlaps(first, last)).collect()
     }
 
     /// Every block number that is not in the set.
     pub(crate) fn complement(&self) -> Self {
-        let mut gaps = Self::default();
-        let mut from = Some(0);
-        for (&first, &last) in &self.0 {
-            if let (Some(from), Some(before)) = (from, first.checked_sub(1)) {
-                gaps.insert_range(from..=before);
+        let mut gaps = VecDeque::new();
+        let mut next = Some(0);
+        for &(first, last) in &self.0 {
+            if let Some(start) = next
+                && let Some(end) = first.checked_sub(1)
+            {
+                gaps.push_back((start, end));
             }
-            from = last.checked_add(1);
+            next = last.checked_add(1);
         }
-        if let Some(from) = from {
-            gaps.insert_range(from..=u32::MAX);
+        if let Some(start) = next {
+            gaps.push_back((start, u32::MAX));
         }
-        gaps
+        Self(gaps)
     }
 
     /// Whether the block that follows `span` in reading order is in the set.
@@ -130,26 +130,6 @@ impl BlockSet {
         next.is_some_and(|block| self.contains(block))
     }
 
-    pub(crate) fn insert_range(&mut self, range: RangeInclusive<u32>) {
-        if range.is_empty() {
-            return;
-        }
-        let (mut first, mut last) = range.into_inner();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an unbounded lower bound, so BTreeMap::range cannot panic"
-        )]
-        // Bound: each pass removes one range that touches the new one.
-        while let Some((&start, &end)) = self.0.range(..=last.saturating_add(1)).next_back()
-            && end.saturating_add(1) >= first
-        {
-            let _ = self.0.remove(&start);
-            first = first.min(start);
-            last = last.max(end);
-        }
-        let _ = self.0.insert(first, last);
-    }
-
     /// Takes out the first blocks in reading order, at most `count` and none past `span`.
     pub(crate) fn take(
         &mut self,
@@ -158,50 +138,55 @@ impl BlockSet {
         direction: Direction,
     ) -> Self {
         let (low, high) = (*span.start(), *span.end());
-        let mut taken = Self::default();
+        let mut taken = VecDeque::new();
         let mut left = count;
         // Bound: each pass takes out a range, and leaves part of it only in the last one.
         while left > 0
-            && let Some(at) = self.first(direction)
-            && match direction {
-                Direction::Forward => at <= high,
-                Direction::Reverse => at >= low,
-            }
             && let Some((start, end)) = match direction {
-                Direction::Forward => self.0.pop_first(),
-                Direction::Reverse => self.0.pop_last(),
+                Direction::Forward => self.0.pop_front_if(|(first, _)| *first <= high),
+                Direction::Reverse => self.0.pop_back_if(|(_, last)| *last >= low),
             }
         {
             let more = u32::try_from(left - 1).unwrap_or(u32::MAX);
-            let (first, last) = match direction {
-                Direction::Forward => (start, end.min(high).min(start.saturating_add(more))),
-                Direction::Reverse => (start.max(low).max(end.saturating_sub(more)), end),
-            };
-            if start < first {
-                let _ = self.0.insert(start, first - 1);
-            }
-            if last < end {
-                let _ = self.0.insert(last + 1, end);
-            }
-            left -= length(first, last);
-            let _ = taken.0.insert(first, last);
-            if (first, last) != (start, end) {
-                break;
+            match direction {
+                Direction::Forward => {
+                    let last = end.min(high).min(start.saturating_add(more));
+                    taken.push_back((start, last));
+                    left -= length(start, last);
+                    if last < end {
+                        self.0.push_front((last + 1, end));
+                        break;
+                    }
+                }
+                Direction::Reverse => {
+                    let first = start.max(low).max(end.saturating_sub(more));
+                    taken.push_front((first, end));
+                    left -= length(first, end);
+                    if start < first {
+                        self.0.push_back((start, first - 1));
+                        break;
+                    }
+                }
             }
         }
-        taken
+        Self(taken)
+    }
+
+    /// The blocks of `ranges`, none of them empty, in the memory that holds them.
+    fn joined(mut ranges: Vec<(u32, u32)>) -> Self {
+        ranges.sort_unstable();
+        ranges.dedup_by(join);
+        Self(VecDeque::from(ranges))
     }
 
     fn overlaps(&self, low: u32, high: u32) -> impl Iterator<Item = RangeInclusive<u32>> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an unbounded lower bound, so BTreeMap::range cannot panic"
-        )]
+        let from = self.0.partition_point(|(_, last)| *last < low);
+        let to = self.0.partition_point(|(first, _)| *first <= high);
         self.0
-            .range(..=high)
-            .rev()
-            .take_while(move |(_, last)| **last >= low)
-            .map(move |(&first, &last)| first.max(low)..=last.min(high))
+            .iter()
+            .skip(from)
+            .take(to.saturating_sub(from))
+            .map(move |&(first, last)| first.max(low)..=last.min(high))
     }
 }
 
@@ -214,6 +199,15 @@ pub(crate) fn numbers(
         Direction::Forward => Either::Left(range),
         Direction::Reverse => Either::Right(range.rev()),
     }
+}
+
+/// Takes the range `next` into `held`, which starts no later, unless a block lies between them.
+fn join(next: &mut (u32, u32), held: &mut (u32, u32)) -> bool {
+    let touches = next.0 <= held.1.saturating_add(1);
+    if touches {
+        held.1 = held.1.max(next.1);
+    }
+    touches
 }
 
 fn length(first: u32, last: u32) -> usize {
