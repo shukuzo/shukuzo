@@ -57,6 +57,9 @@ pub enum InnerTransportManagerCommand {
 
     /// Dial address.
     DialAddress {
+        /// Remote peer ID.
+        peer: PeerId,
+
         /// Remote address.
         address: Multiaddr,
     },
@@ -274,12 +277,12 @@ impl TransportManagerHandle {
     ///
     /// Returns an error if address it not valid.
     pub fn dial_address(&self, address: Multiaddr) -> Result<(), ImmediateDialError> {
-        if !address.iter().any(|protocol| std::matches!(protocol, Protocol::P2p(_))) {
+        let Some(peer) = PeerId::try_from_multiaddr(&address) else {
             return Err(ImmediateDialError::PeerIdMissing);
-        }
+        };
 
         self.cmd_tx
-            .try_send(InnerTransportManagerCommand::DialAddress { address })
+            .try_send(InnerTransportManagerCommand::DialAddress { peer, address })
             .map_err(|error| match error {
                 TrySendError::Full(_) => ImmediateDialError::ChannelClogged,
                 TrySendError::Closed(_) => ImmediateDialError::TaskClosed,
