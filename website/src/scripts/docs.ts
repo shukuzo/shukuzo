@@ -62,6 +62,18 @@ for (const button of doc.querySelectorAll<HTMLButtonElement>('.prose .code .copy
   });
 }
 
+// A block of one SQL statement runs in the playground.
+for (const code of doc.querySelectorAll('.prose .code[data-lang="sql"] code')) {
+  const sql = lines(code, false);
+  if (sql.includes(';')) continue;
+  const run = Object.assign(doc.createElement('a'), {
+    className: 'copy run',
+    href: `/playground#${new URLSearchParams({ sql })}`,
+    textContent: 'Run',
+  });
+  code.before(run);
+}
+
 // The page's own Markdown, fetched as the copy happens; the clipboard takes
 // the promise, so the copy keeps the click's permission while it waits.
 const copyPage = doc.querySelector<HTMLButtonElement>('.copy-page');

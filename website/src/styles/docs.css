@@ -765,6 +765,10 @@ html:not(.js) .page-tools button {
   -webkit-user-select: none;
   user-select: none;
 }
+.prose .run {
+  min-width: 0;
+  text-decoration: none;
+}
 .prose .copy:hover,
 .prose .copy[data-done] {
   color: var(--ink);
