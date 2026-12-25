@@ -90,9 +90,6 @@ enum QueryType {
         /// Provided key.
         provided_key: RecordKey,
 
-        /// Provider record that need to be stored.
-        provider: ContentProvider,
-
         /// Context for the `FIND_NODE` query.
         context: FindNodeContext<RecordKey>,
     },
@@ -145,11 +142,14 @@ pub enum QueryAction {
         /// Provided key.
         provided_key: RecordKey,
 
-        /// Provider record.
-        provider: ContentProvider,
-
         /// Peers for whom the `ADD_PROVIDER` must be sent to.
         peers: Vec<KademliaPeer>,
+    },
+
+    /// No node close to the provided key was found.
+    AddProviderFailed {
+        /// ID of the query that failed.
+        query: QueryId,
     },
 
     /// `GET_VALUE` query succeeded.
@@ -362,13 +362,12 @@ impl QueryEngine {
         &mut self,
         query_id: QueryId,
         provided_key: RecordKey,
-        provider: ContentProvider,
         candidates: VecDeque<KademliaPeer>,
     ) -> QueryId {
         tracing::debug!(
             target: LOG_TARGET,
             ?query_id,
-            ?provider,
+            ?provided_key,
             num_peers = ?candidates.len(),
             "start `ADD_PROVIDER` query",
         );
@@ -385,7 +384,6 @@ impl QueryEngine {
             query_id,
             QueryType::AddProvider {
                 provided_key,
-                provider,
                 context: FindNodeContext::new(config, candidates),
             },
         );
@@ -577,11 +575,9 @@ impl QueryEngine {
             },
             QueryType::AddProvider {
                 provided_key,
-                provider,
                 context,
             } => QueryAction::AddProviderToFoundNodes {
                 provided_key,
-                provider,
                 peers: context.responses.into_values().collect::<Vec<_>>(),
             },
             QueryType::GetProviders { context } => QueryAction::GetProvidersQueryDone {
@@ -595,9 +591,10 @@ impl QueryEngine {
     /// Handle query failure by removing the query from [`QueryEngine`] and
     /// returning the appropriate [`QueryAction`] to user.
     fn on_query_failed(&mut self, query: QueryId) -> QueryAction {
-        let _ = self.queries.remove(&query).expect("query to exist");
-
-        QueryAction::QueryFailed { query }
+        match self.queries.remove(&query).expect("query to exist") {
+            QueryType::AddProvider { .. } => QueryAction::AddProviderFailed { query },
+            _ => QueryAction::QueryFailed { query },
+        }
     }
 
     /// Get next action from the [`QueryEngine`].
@@ -688,10 +685,6 @@ mod tests {
     fn mismatched_responses_fail_the_peer() {
         let key = RecordKey::new(&vec![1, 2, 3, 4]);
         let record = Record::new(key.clone(), vec![5]);
-        let provider = ContentProvider {
-            peer: PeerId::random(),
-            addresses: vec![],
-        };
         let candidate =
             || KademliaPeer::new(PeerId::random(), vec![], ConnectionType::NotConnected);
         let find_node = || KademliaMessage::FindNode {
@@ -708,7 +701,7 @@ mod tests {
         let one = || vec![candidate()].into();
         engine.start_find_node(QueryId(0), PeerId::random(), one());
         engine.start_put_record(QueryId(1), record.clone(), one());
-        engine.start_add_provider(QueryId(2), key.clone(), provider, one());
+        engine.start_add_provider(QueryId(2), key.clone(), one());
         engine.start_get_record(QueryId(3), key.clone(), one(), Quorum::One, false);
         engine.start_get_providers(QueryId(4), key, one(), vec![]);
 
@@ -719,7 +712,8 @@ mod tests {
                     let wrong = if query.0 < 3 { get_providers() } else { find_node() };
                     engine.register_response(query, peer, wrong);
                 }
-                QueryAction::QueryFailed { query } => assert!(failed.insert(query.0)),
+                QueryAction::QueryFailed { query } | QueryAction::AddProviderFailed { query } =>
+                    assert!(failed.insert(query.0)),
                 action => panic!("unexpected action {action:?}"),
             }
         }

@@ -279,8 +279,9 @@ impl Identify {
 
         let mut listen_addr: HashSet<_> =
             self.service.listen_addresses().into_iter().map(|addr| addr.to_vec()).collect();
-        listen_addr
-            .extend(self.service.public_addresses().inner.read().iter().map(|addr| addr.to_vec()));
+        listen_addr.extend(
+            self.service.public_addresses().inner.borrow().iter().map(|addr| addr.to_vec()),
+        );
 
         let identify = identify_schema::Identify {
             protocol_version: Some(self.protocol_version.clone()),

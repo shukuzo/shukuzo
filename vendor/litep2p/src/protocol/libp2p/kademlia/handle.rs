@@ -149,9 +149,6 @@ pub enum KademliaCommand {
     StartProviding {
         /// Provided key.
         key: RecordKey,
-
-        /// Query ID for the query.
-        query_id: QueryId,
     },
 
     /// Stop providing the key locally and refreshing the provider.
@@ -358,13 +355,10 @@ impl KademliaHandle {
 
     /// Register as a content provider on the DHT.
     ///
-    /// Register the local peer ID & its `public_addresses` as a provider for a given `key`.
-    /// Returns [`Err`] only if `Kademlia` is terminating.
-    pub async fn start_providing(&mut self, key: RecordKey) -> QueryId {
-        let query_id = self.next_query_id();
-        let _ = self.cmd_tx.send(KademliaCommand::StartProviding { key, query_id }).await;
-
-        query_id
+    /// The local peer ID is announced as a provider for `key` while the node has
+    /// `public_addresses`, again whenever these change, and at every refresh interval.
+    pub async fn start_providing(&mut self, key: RecordKey) {
+        let _ = self.cmd_tx.send(KademliaCommand::StartProviding { key }).await;
     }
 
     /// Stop providing the key on the DHT.

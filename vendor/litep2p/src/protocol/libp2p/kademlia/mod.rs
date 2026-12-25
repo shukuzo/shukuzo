@@ -29,7 +29,7 @@ use crate::{
             message::KademliaMessage,
             query::{QueryAction, QueryEngine},
             routing_table::RoutingTable,
-            store::{MemoryStore, MemoryStoreAction, MemoryStoreConfig},
+            store::{MemoryStore, MemoryStoreConfig},
             types::{ConnectionType, KademliaPeer, Key},
         },
         Direction, TransportEvent, TransportService,
@@ -43,10 +43,13 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use multiaddr::Multiaddr;
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::{
+    mpsc::{Receiver, Sender},
+    watch,
+};
 
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -67,6 +70,9 @@ const LOG_TARGET: &str = "litep2p::ipfs::kademlia";
 
 /// Parallelism factor, `α`.
 const PARALLELISM_FACTOR: usize = 3;
+
+/// Time after which a provider is announced again when no peer answered.
+const ANNOUNCEMENT_RETRY: Duration = Duration::from_secs(60);
 
 mod bucket;
 mod config;
@@ -149,6 +155,18 @@ pub(crate) struct Kademlia {
     /// Record store.
     store: MemoryStore,
 
+    /// Keys the local node provides.
+    provided: HashSet<RecordKey>,
+
+    /// Addresses under which the local node provides them.
+    public_addresses: watch::Receiver<HashSet<Multiaddr>>,
+
+    /// When to announce the local node as their provider next.
+    next_announcement: tokio::time::Instant,
+
+    /// Time after which providers are announced again.
+    provider_refresh_interval: Duration,
+
     /// Pending outbound substreams.
     pending_substreams: HashMap<SubstreamId, PeerId>,
 
@@ -185,16 +203,16 @@ impl Kademlia {
             service.add_known_address(&peer, addresses.into_iter());
         }
 
-        let store = MemoryStore::with_config(
-            local_peer_id,
-            MemoryStoreConfig {
-                provider_refresh_interval: config.provider_refresh_interval,
-                provider_ttl: config.provider_ttl,
-                ..Default::default()
-            },
-        );
+        let store = MemoryStore::with_config(MemoryStoreConfig {
+            provider_ttl: config.provider_ttl,
+            ..Default::default()
+        });
 
         Self {
+            public_addresses: service.public_addresses().inner.subscribe(),
+            provided: HashSet::new(),
+            next_announcement: tokio::time::Instant::now(),
+            provider_refresh_interval: config.provider_refresh_interval,
             service,
             routing_table,
             peers: HashMap::new(),
@@ -212,13 +230,6 @@ impl Kademlia {
             replication_factor: config.replication_factor,
             engine: QueryEngine::new(local_peer_id, config.replication_factor, PARALLELISM_FACTOR),
         }
-    }
-
-    /// Allocate next query ID.
-    fn next_query_id(&mut self) -> QueryId {
-        let query_id = self.next_query_id.fetch_add(1, Ordering::Relaxed);
-
-        QueryId(query_id)
     }
 
     /// Connection established to remote peer.
@@ -639,16 +650,7 @@ impl Kademlia {
                             "handle `GET_PROVIDERS` request",
                         );
 
-                        let mut providers = self.store.get_providers(&key);
-
-                        // Make sure local provider addresses are up to date.
-                        let local_peer_id = self.local_key.clone().into_preimage();
-                        if let Some(p) =
-                            providers.iter_mut().find(|p| p.peer == local_peer_id).as_mut()
-                        {
-                            p.addresses = self.service.public_addresses().get_addresses();
-                        }
-
+                        let providers = self.providers(&key);
                         let closer_peers = self
                             .routing_table
                             .closest(&Key::new(key.as_ref()), self.replication_factor);
@@ -780,6 +782,46 @@ impl Kademlia {
         }
     }
 
+    /// The local node as provider of its keys.
+    fn local_provider(&self) -> ContentProvider {
+        ContentProvider {
+            peer: self.service.local_peer_id(),
+            addresses: self.service.public_addresses().get_addresses(),
+        }
+    }
+
+    /// Known providers of `key`. The local node is one without a public address too, because a peer
+    /// that asks it is connected to it.
+    fn providers(&mut self, key: &RecordKey) -> Vec<ContentProvider> {
+        let mut providers = self.store.get_providers(key);
+        if self.provided.contains(key) {
+            // Peers read only the first `replication_factor` providers.
+            providers.insert(0, self.local_provider());
+        }
+        providers
+    }
+
+    /// Announce the local node as provider of its keys to the peers closest to them. Without a
+    /// public address nobody could reach it, and the next one starts the announcement.
+    fn announce_providers(&mut self) {
+        self.next_announcement = tokio::time::Instant::now() + self.provider_refresh_interval;
+
+        if self.public_addresses.borrow_and_update().is_empty() {
+            return;
+        }
+
+        for key in &self.provided {
+            let query_id = QueryId(self.next_query_id.fetch_add(1, Ordering::Relaxed));
+            self.engine.start_add_provider(
+                query_id,
+                key.clone(),
+                self.routing_table
+                    .closest(&Key::new(key.clone()), self.replication_factor)
+                    .into(),
+            );
+        }
+    }
+
     /// Handle next query action.
     async fn on_query_action(&mut self, action: QueryAction) -> Result<(), (QueryId, PeerId)> {
         match action {
@@ -849,7 +891,6 @@ impl Kademlia {
             }
             QueryAction::AddProviderToFoundNodes {
                 provided_key,
-                provider,
                 peers,
             } => {
                 tracing::trace!(
@@ -859,6 +900,11 @@ impl Kademlia {
                     "add provider record to found peers",
                 );
 
+                // Either may have ended during the lookup.
+                let provider = self.local_provider();
+                if provider.addresses.is_empty() || !self.provided.contains(&provided_key) {
+                    return Ok(());
+                }
                 let message = KademliaMessage::add_provider(provided_key.clone(), provider);
 
                 for peer in peers {
@@ -877,6 +923,12 @@ impl Kademlia {
                     }
                 }
 
+                Ok(())
+            }
+            QueryAction::AddProviderFailed { query } => {
+                tracing::debug!(target: LOG_TARGET, ?query, "no peer to announce a provider to");
+
+                self.next_announcement = tokio::time::Instant::now() + ANNOUNCEMENT_RETRY;
                 Ok(())
             }
             QueryAction::GetRecordQueryDone { query_id } => {
@@ -1100,33 +1152,15 @@ impl Kademlia {
                                 peers,
                             );
                         }
-                        Some(KademliaCommand::StartProviding {
-                            key,
-                            query_id
-                        }) => {
+                        Some(KademliaCommand::StartProviding { key }) => {
                             tracing::debug!(
                                 target: LOG_TARGET,
-                                query = ?query_id,
                                 ?key,
                                 "register as a content provider",
                             );
 
-                            let addresses = self.service.public_addresses().get_addresses();
-                            let provider = ContentProvider {
-                                peer: self.service.local_peer_id(),
-                                addresses,
-                            };
-
-                            self.store.put_provider(key.clone(), provider.clone());
-
-                            self.engine.start_add_provider(
-                                query_id,
-                                key.clone(),
-                                provider,
-                                self.routing_table
-                                    .closest(&Key::new(key), self.replication_factor)
-                                    .into(),
-                            );
+                            self.provided.insert(key);
+                            self.next_announcement = tokio::time::Instant::now();
                         }
                         Some(KademliaCommand::StopProviding {
                             key,
@@ -1137,7 +1171,7 @@ impl Kademlia {
                                 "stop providing",
                             );
 
-                            self.store.remove_local_provider(key);
+                            self.provided.remove(&key);
                         }
                         Some(KademliaCommand::GetRecord { key, quorum, query_id }) => {
                             tracing::debug!(target: LOG_TARGET, ?key, "get record from DHT");
@@ -1187,7 +1221,7 @@ impl Kademlia {
                         Some(KademliaCommand::GetProviders { key, query_id }) => {
                             tracing::debug!(target: LOG_TARGET, ?key, "get providers from DHT");
 
-                            let known_providers = self.store.get_providers(&key);
+                            let known_providers = self.providers(&key);
 
                             self.engine.start_get_providers(
                                 query_id,
@@ -1235,30 +1269,10 @@ impl Kademlia {
                         None => return Err(Error::EssentialTaskClosed),
                     }
                 },
-                action = self.store.next_action() => match action {
-                    Some(MemoryStoreAction::RefreshProvider { provided_key, provider }) => {
-                        tracing::trace!(
-                            target: LOG_TARGET,
-                            ?provided_key,
-                            "republishing local provider",
-                        );
-
-                        self.store.put_provider(provided_key.clone(), provider.clone());
-                        // We never update local provider addresses in the store when refresh
-                        // it, as this is done anyway when replying to `GET_PROVIDERS` request.
-
-                        let query_id = self.next_query_id();
-                        self.engine.start_add_provider(
-                            query_id,
-                            provided_key.clone(),
-                            provider,
-                            self.routing_table
-                                .closest(&Key::new(provided_key), self.replication_factor)
-                                .into(),
-                        );
-                    }
-                    None => {}
-                }
+                _ = self.public_addresses.changed() =>
+                    self.next_announcement = tokio::time::Instant::now(),
+                _ = tokio::time::sleep_until(self.next_announcement),
+                    if !self.provided.is_empty() => self.announce_providers(),
             }
         }
     }
@@ -1266,8 +1280,6 @@ impl Kademlia {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
     use crate::{
         codec::ProtocolCodec,
@@ -1287,7 +1299,7 @@ mod tests {
 
     #[allow(unused)]
     struct Context {
-        _cmd_tx: Sender<KademliaCommand>,
+        cmd_tx: Sender<KademliaCommand>,
         event_rx: Receiver<KademliaEvent>,
         service_tx: Sender<InnerTransportEvent>,
     }
@@ -1311,7 +1323,7 @@ mod tests {
             KEEP_ALIVE_TIMEOUT,
         );
         let (event_tx, event_rx) = channel(64);
-        let (_cmd_tx, cmd_rx) = channel(64);
+        let (cmd_tx, cmd_rx) = channel(64);
         let next_query_id = Arc::new(AtomicUsize::new(0usize));
 
         let config = Config {
@@ -1323,7 +1335,7 @@ mod tests {
             validation_mode: IncomingRecordValidationMode::Automatic,
             record_ttl: Duration::from_secs(36 * 60 * 60),
             provider_ttl: Duration::from_secs(48 * 60 * 60),
-            provider_refresh_interval: Duration::from_secs(22 * 60 * 60),
+            provider_refresh_interval: Duration::from_secs(60 * 60),
             event_tx,
             cmd_rx,
             next_query_id,
@@ -1332,7 +1344,7 @@ mod tests {
         (
             Kademlia::new(transport_service, config),
             Context {
-                _cmd_tx,
+                cmd_tx,
                 event_rx,
                 service_tx,
             },
@@ -1394,6 +1406,136 @@ mod tests {
             .collect();
         assert_eq!(failed, queries);
         assert!(kademlia.pending_substreams.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_announced_under_its_current_addresses() {
+        let (kademlia, context, _manager) = make_kademlia();
+        let addresses = kademlia.service.public_addresses();
+        let peer = PeerId::random();
+        let connection = ConnectionId::from(0usize);
+        let (command_tx, mut command_rx) = channel(8);
+        context
+            .cmd_tx
+            .send(KademliaCommand::AddKnownPeer {
+                peer,
+                addresses: vec![Multiaddr::from_str("/ip4/127.0.0.1/tcp/30333").unwrap()],
+            })
+            .await
+            .unwrap();
+        context
+            .service_tx
+            .send(InnerTransportEvent::ConnectionEstablished {
+                peer,
+                connection,
+                endpoint: Endpoint::dialer(Multiaddr::empty(), connection),
+                sender: ConnectionHandle::new(connection, command_tx.clone()),
+            })
+            .await
+            .unwrap();
+        tokio::spawn(kademlia.run());
+
+        // The substreams on which the peer is asked for the nodes closest to the key.
+        let mut asked = async |wait: Duration| {
+            tokio::time::sleep(wait).await;
+            std::iter::from_fn(|| command_rx.try_recv().ok())
+                .map(|command| match command {
+                    ProtocolCommand::OpenSubstream { substream_id, .. } => substream_id,
+                    ProtocolCommand::ForceClose => panic!("the connection is kept"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let second = Duration::from_secs(1);
+        let hour = Duration::from_secs(60 * 60);
+        let key = RecordKey::from(vec![1, 2, 3]);
+
+        let provide = KademliaCommand::StartProviding { key: key.clone() };
+        context.cmd_tx.send(provide).await.unwrap();
+        assert!(asked(hour * 3 / 2).await.is_empty());
+
+        for port in [30333, 30334] {
+            addresses
+                .add_address(format!("/ip4/1.2.3.4/tcp/{port}").parse().unwrap())
+                .unwrap();
+            assert_eq!(asked(second).await.len(), 1);
+        }
+        assert!(asked(hour - second * 5).await.is_empty());
+        let refresh = asked(second * 5).await;
+        assert_eq!(refresh.len(), 1);
+
+        // The announcement nobody answers is made again.
+        context
+            .service_tx
+            .send(InnerTransportEvent::SubstreamOpenFailure {
+                substream: refresh[0],
+                error: SubstreamError::ConnectionClosed,
+            })
+            .await
+            .unwrap();
+        assert_eq!(asked(ANNOUNCEMENT_RETRY + second).await.len(), 1);
+
+        let stop = KademliaCommand::StopProviding { key: key.clone() };
+        context.cmd_tx.send(stop).await.unwrap();
+        assert!(asked(hour * 2).await.is_empty());
+
+        // A new address and a new key at once are one announcement.
+        addresses.add_address("/ip4/1.2.3.4/tcp/30335".parse().unwrap()).unwrap();
+        context.cmd_tx.send(KademliaCommand::StartProviding { key }).await.unwrap();
+        assert_eq!(asked(second).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lookup_that_outlives_the_provider_announces_nothing() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let peer = PeerId::random();
+        let address = Multiaddr::from_str("/ip4/127.0.0.1/tcp/30333").unwrap();
+        kademlia.service.add_known_address(&peer, std::iter::once(address.clone()));
+        let key = RecordKey::from(vec![1, 2, 3]);
+
+        for (provided, reachable) in [(true, false), (false, true), (true, true)] {
+            kademlia.provided.clear();
+            if provided {
+                kademlia.provided.insert(key.clone());
+            }
+            if reachable {
+                let _ = kademlia
+                    .service
+                    .public_addresses()
+                    .add_address("/ip4/1.2.3.4/tcp/30333".parse().unwrap());
+            }
+            let action = QueryAction::AddProviderToFoundNodes {
+                provided_key: key.clone(),
+                peers: vec![KademliaPeer::new(
+                    peer,
+                    vec![],
+                    ConnectionType::NotConnected,
+                )],
+            };
+            kademlia.on_query_action(action).await.unwrap();
+            assert_eq!(
+                kademlia.pending_dials.contains_key(&peer),
+                provided && reachable
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_provider_named_among_closer_ones() {
+        let (mut kademlia, _context, _manager) = make_kademlia();
+        let key = RecordKey::from(vec![1, 2, 3]);
+        for _ in 0..kademlia.replication_factor {
+            let provider = ContentProvider {
+                peer: PeerId::random(),
+                addresses: vec![],
+            };
+            kademlia.store.put_provider(key.clone(), provider);
+        }
+        kademlia.provided.insert(key.clone());
+
+        assert_eq!(
+            kademlia.providers(&key)[0].peer,
+            kademlia.service.local_peer_id()
+        );
     }
 
     #[tokio::test]

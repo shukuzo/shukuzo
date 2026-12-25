@@ -176,6 +176,10 @@ version = "0.13.1"
 [dev-dependencies.serde_json]
 version = "1.0.140"
 
+[dev-dependencies.tokio]
+version = "1.45.0"
+features = ["test-util"]
+
 [dev-dependencies.tracing-subscriber]
 version = "0.3.16"
 features = ["env-filter"]

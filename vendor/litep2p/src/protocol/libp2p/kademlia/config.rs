@@ -44,7 +44,7 @@ const DEFAULT_TTL: Duration = Duration::from_secs(36 * 60 * 60);
 pub(super) const DEFAULT_PROVIDER_TTL: Duration = Duration::from_secs(48 * 60 * 60);
 
 /// Default provider republish interval.
-pub(super) const DEFAULT_PROVIDER_REFRESH_INTERVAL: Duration = Duration::from_secs(22 * 60 * 60);
+pub(super) const DEFAULT_PROVIDER_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Protocol name.
 const PROTOCOL_NAME: &str = "/ipfs/kad/1.0.0";
@@ -255,7 +255,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set TTL for the provider records. Recommended value is 2 * (refresh interval) + 10%.
+    /// Set TTL for the provider records. It must outlast the refresh interval.
     ///
     /// If unspecified, the default TTL is 48 hours.
     pub fn with_provider_record_ttl(mut self, provider_record_ttl: Duration) -> Self {
@@ -265,7 +265,7 @@ impl ConfigBuilder {
 
     /// Set the refresh (republish) interval for provider records.
     ///
-    /// If unspecified, the default interval is 22 hours.
+    /// If unspecified, the default interval is 1 hour.
     pub fn with_provider_refresh_interval(mut self, provider_refresh_interval: Duration) -> Self {
         self.provider_refresh_interval = provider_refresh_interval;
         self

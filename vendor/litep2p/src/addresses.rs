@@ -21,7 +21,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use multiaddr::{Multiaddr, Protocol};
-use parking_lot::RwLock;
+use tokio::sync::watch;
 
 use crate::PeerId;
 
@@ -39,7 +39,7 @@ use crate::PeerId;
 /// - Users must ensure that the addresses are reachable from the network.
 #[derive(Debug, Clone)]
 pub struct PublicAddresses {
-    pub(crate) inner: Arc<RwLock<HashSet<Multiaddr>>>,
+    pub(crate) inner: Arc<watch::Sender<HashSet<Multiaddr>>>,
     local_peer_id: PeerId,
 }
 
@@ -47,7 +47,7 @@ impl PublicAddresses {
     /// Creates new [`PublicAddresses`] from the given peer ID.
     pub(crate) fn new(local_peer_id: PeerId) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashSet::new())),
+            inner: Arc::new(watch::Sender::new(HashSet::new())),
             local_peer_id,
         }
     }
@@ -60,19 +60,19 @@ impl PublicAddresses {
     /// Returns true if the address was added, false if it was already present.
     pub fn add_address(&self, address: Multiaddr) -> Result<bool, InsertionError> {
         let address = ensure_local_peer(address, self.local_peer_id)?;
-        Ok(self.inner.write().insert(address))
+        Ok(self.inner.send_if_modified(|addresses| addresses.insert(address)))
     }
 
     /// Remove the exact public address.
     ///
     /// The provided address must contain the local peer ID.
     pub fn remove_address(&self, address: &Multiaddr) -> bool {
-        self.inner.write().remove(address)
+        self.inner.send_if_modified(|addresses| addresses.remove(address))
     }
 
     /// Returns a vector of the available listen addresses.
     pub fn get_addresses(&self) -> Vec<Multiaddr> {
-        self.inner.read().iter().cloned().collect()
+        self.inner.borrow().iter().cloned().collect()
     }
 }
 
