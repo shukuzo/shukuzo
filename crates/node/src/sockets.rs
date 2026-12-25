@@ -178,7 +178,7 @@ impl Socket {
     }
 
     /// Ready once the current input deadline passes; pending outside input waits.
-    pub fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
+    pub(crate) fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
         match &mut self.deadline {
             Some(deadline) => deadline.as_mut().poll(context),
             None => Poll::Pending,
@@ -186,7 +186,7 @@ impl Socket {
     }
 
     /// `poll_expired` as a future.
-    pub(crate) async fn expired(&mut self) {
+    pub async fn expired(&mut self) {
         core::future::poll_fn(|context| self.poll_expired(context)).await;
     }
 }

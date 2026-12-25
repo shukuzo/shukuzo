@@ -273,7 +273,8 @@ impl CleanClose {
         let deadline = match self.deadline.as_mut() {
             Some(deadline) => deadline,
             None => {
-                std::task::ready!(Pin::new(&mut *stream).poll_shutdown(context))?;
+                // reason: macOS refuses to shut down a socket again that HTTP/2 has shut down.
+                std::task::ready!(Pin::new(&mut *stream).poll_shutdown(context)).unwrap_or(());
                 self.deadline.insert(Box::pin(tokio::time::sleep(timeout)))
             }
         };

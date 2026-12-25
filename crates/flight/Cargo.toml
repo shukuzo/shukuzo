@@ -12,29 +12,31 @@ bench = false
 
 [dependencies]
 arrow-flight.workspace = true
+bytes.workspace = true
 futures = { workspace = true, features = ["std"] }
+h2.workspace = true
 http.workspace = true
-hyper.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
 prost.workspace = true
 shukuzo-node.workspace = true
 shukuzo-platform.workspace = true
 shukuzo-sql.workspace = true
 shukuzo-store.workspace = true
 shukuzo-workers.workspace = true
-tokio = { workspace = true, features = ["net", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tonic.workspace = true
 tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
 
 [dev-dependencies]
-bytes.workspace = true
-http-body-util.workspace = true
+rustix = { workspace = true, features = ["event"] }
 shukuzo-allocator.workspace = true
 shukuzo-store = { workspace = true, features = ["testing"] }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 sp-storage.workspace = true
 substrate-prometheus-endpoint.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
 
 [[test]]
 name = "flight"

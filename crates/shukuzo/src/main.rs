@@ -626,18 +626,15 @@ impl PreparedServing {
                         flight_metrics,
                         tokio::runtime::Handle::current(),
                     );
-                    match shukuzo_flight::flight::serve_shared(
+                    shukuzo_flight::flight::serve_shared(
                         flight_listeners,
                         server,
                         shukuzo_node::sockets::FIRST_REQUEST,
                         sockets,
                         budget,
                     )
-                    .await
-                    {
-                        Ok(()) => ServingError::ServerEnded("Flight SQL"),
-                        Err(error) => ServingError::Server(Box::new(error)),
-                    }
+                    .await;
+                    ServingError::ServerEnded("Flight SQL")
                 },
                 self.runtime.handle(),
             );

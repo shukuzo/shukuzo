@@ -1,25 +1,26 @@
 //! Flight SQL connections, request deadlines, HTTP/2 streams, and serving-child boundary transport.
 
+use core::future;
 use core::marker::PhantomData;
-use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::pin::{Pin, pin};
 use core::time::Duration;
-use std::collections::{BTreeMap, VecDeque};
-use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{self, Arc};
 
 use arrow_flight::flight_service_server::{FlightService as _, FlightServiceServer};
 use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, Ticket};
+use bytes::Bytes;
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
-use hyper::body::{Bytes, Frame};
+use h2::server::SendResponse;
+use h2::{Ping, PingPong, Reason, SendStream};
+use http_body::{Body as _, Frame};
+use http_body_util::{BodyExt as _, StreamBody};
 use shukuzo_node::boundary::wire::{
     FlightEnding, FlightExecRequest, FlightExit, WireBlockchainError, WireError, WireRefusal,
 };
 use shukuzo_node::boundary::{BoundaryClient, BoundaryError, FlightCancel, FlightLease};
-use shukuzo_node::listener::{self, CleanClose, SendCap};
+use shukuzo_node::listener::{self, SendCap};
 use shukuzo_node::service::{self, AdmittedFlight, FlightAdmitter};
 use shukuzo_node::sockets::{self, Sockets};
 use shukuzo_sql::boundary::{
@@ -31,27 +32,23 @@ use shukuzo_sql::flight::{
 };
 use shukuzo_store::Store;
 use shukuzo_workers::pool::{self, Pool};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 use tonic::body::Body;
 use tonic::codec::{self, BufferSettings, Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::codegen::{BoxFuture, Service};
-use tonic::server::{Grpc, NamedService, ServerStreamingService, UnaryService};
-use tonic::transport::server::Connected;
+use tonic::codegen::{BoxFuture, Service as _};
+use tonic::server::{Grpc, ServerStreamingService, UnaryService};
 use tonic::{Code, Status};
 
 /// Concurrent HTTP/2 streams per Flight connection.
 const STREAMS: usize = 128;
-// Hyper body/incoming.rs:242 returns connection and stream credit as DATA is polled.
+/// Bytes a request may send ahead of the reader, and bytes of an answer HTTP/2 may hold.
 const WINDOW: usize = 256 << 10;
+/// Bytes of an answer's piece. The next one is copied while HTTP/2 writes the last.
+const PIECE: usize = WINDOW / 2;
 // h2 0.4.20 codec/framed_read.rs:193 limits each decoded header list.
 const HEADER_LIST: usize = 8 << 10;
-/// Longest a yielded piece may wait for its client before the whole connection closes. HTTP/2
-/// holds the piece where only the end of the connection frees it, so the answer's own shorter
-/// deadline cannot.
-const PIECE_WAIT: Duration = sockets::KEEPALIVE;
 /// What one open call holds beside its messages: its stream, its task and its futures.
 const CALL_BYTES: usize = 16 << 10;
 /// What a call counts as holding when it asks for its request's memory. Many may wait for a slot,
@@ -684,29 +681,6 @@ pub fn remote_server(
     )
 }
 
-#[derive(Default)]
-struct Connection {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the connection's tasks set the flag while the timer reads it"
-    )]
-    requested: AtomicBool,
-    /// [`Call::turn`] of the connection's calls.
-    turn: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl Connection {
-    fn request(&self) {
-        // reason: the flag publishes only itself; the reader acts on the flag alone.
-        self.requested.store(true, Ordering::Release);
-    }
-
-    fn requested(&self) -> bool {
-        // reason: pairs with the store in `request`; no other memory depends on the flag.
-        self.requested.load(Ordering::Acquire)
-    }
-}
-
 type AcceptedStream = Pin<Box<dyn Stream<Item = (TcpStream, core::net::SocketAddr)> + Send>>;
 
 /// Keeps one persistent `accept_with` stream per listener so EMFILE retry delays and episode state
@@ -739,25 +713,6 @@ async fn accept(
         tracing::debug!(limit = places.limit(), "connection limit reached, connection dropped");
     }
     None
-}
-
-struct Socket {
-    io: TcpStream,
-    /// Declared after `io`: the place is free only once the descriptor is closed.
-    place: sockets::Socket,
-    connection: Arc<Connection>,
-    outputs: Arc<Outputs>,
-    /// Never later than the next deadline of `outputs`.
-    deadline: Pin<Box<Sleep>>,
-    closing: CleanClose,
-}
-
-/// What a Flight server allows its connections.
-#[derive(Clone)]
-struct Policy {
-    first_request: Duration,
-    sockets: Arc<Sockets>,
-    budget: Arc<Budget>,
 }
 
 #[derive(Clone)]
@@ -833,36 +788,41 @@ impl Messages {
     }
 }
 
-struct PendingInput {
-    frame: Frame<Bytes>,
-    next: Messages,
-    wait: BoxFuture<flight::Charge, Status>,
-}
-
+/// Reads one request, whose messages are charged before tonic sees them.
 struct Input {
-    body: Body,
+    body: h2::RecvStream,
     messages: Messages,
     call: Arc<Call>,
-    pending: Option<PendingInput>,
-    deadline: Pin<Box<Sleep>>,
     first_request: Duration,
+    deadline: Instant,
 }
 
 struct Answer {
     body: Body,
+    /// What is left of the body's last data.
     remaining: Bytes,
+    /// Whether the trailers are the answer's last message.
+    web: bool,
+    budget: Arc<Budget>,
     #[expect(dead_code, reason = "the call's memory is released when the answer ends")]
     call: Arc<Call>,
 }
 
-/// One copied piece of an answer, charged and timed until HTTP/2 has written or dropped it.
+enum Part {
+    /// Data copied out of the answer, and what it is charged.
+    Data { data: Vec<u8>, memory: Memory },
+    /// The end of the answer, without trailers if they were its last message.
+    Trailers(http::HeaderMap),
+}
+
+/// One copied piece of an answer, held until HTTP/2 has written or dropped it.
 #[clippy::has_significant_drop]
 struct Piece {
     data: Vec<u8>,
-    key: u64,
-    outputs: Arc<Outputs>,
     #[expect(dead_code, reason = "the piece's bytes are released when it drops")]
     memory: Memory,
+    #[expect(dead_code, reason = "the piece's room is released when it drops")]
+    room: OwnedSemaphorePermit,
 }
 
 // plainstyle-allow(banned-trait-impl): `Bytes::from_owner` takes the piece as its owner and requires `AsRef<[u8]>`.
@@ -871,173 +831,6 @@ impl AsRef<[u8]> for Piece {
         &self.data
     }
 }
-
-impl Drop for Piece {
-    fn drop(&mut self) {
-        let _ = self.outputs.lock().pieces.remove(&self.key);
-    }
-}
-
-struct Blocked {
-    key: u64,
-    until: Instant,
-    answer: Answer,
-}
-
-const _: () =
-    assert!(size_of::<Blocked>() <= 128, "Blocked stream entries stay compact in Pending");
-
-#[derive(Default)]
-struct Pending {
-    next_key: u64,
-    blocked: VecDeque<Blocked>,
-    /// The pieces HTTP/2 holds, oldest first, each with the instant its client is too late.
-    pieces: BTreeMap<u64, Instant>,
-    idle: Option<Waker>,
-}
-
-impl Pending {
-    const fn allocate_key(&mut self) -> u64 {
-        let key = self.next_key;
-        self.next_key = self.next_key.wrapping_add(1);
-        key
-    }
-}
-
-enum Deadline {
-    /// The client took too long over this answer, which ends alone.
-    Expired(Box<Blocked>),
-    /// The connection held a piece for too long.
-    Closed,
-    /// Nothing is due before this instant, or before an answer is parked.
-    Wait(Option<Instant>),
-}
-
-#[derive(Default)]
-struct Outputs {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the socket can take an answer while hyper waits for stream credit"
-    )]
-    pending: sync::Mutex<Pending>,
-}
-
-impl Outputs {
-    fn lock(&self) -> sync::MutexGuard<'_, Pending> {
-        match self.pending.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    fn allocate_key(&self) -> u64 {
-        self.lock().allocate_key()
-    }
-
-    /// Parks what is left of an answer while the client takes the piece it yielded, and returns
-    /// the piece's key.
-    fn park(&self, key: u64, left: Option<Answer>) -> u64 {
-        let (piece, wake) = {
-            let mut pending_guard = self.lock();
-            let now = Instant::now();
-            let until = now + sockets::KEEPALIVE_TIMEOUT;
-            pending_guard.blocked.extend(left.map(|answer| Blocked { key, until, answer }));
-            let piece = pending_guard.allocate_key();
-            let _ = pending_guard.pieces.insert(piece, now + PIECE_WAIT);
-            (piece, pending_guard.idle.take())
-        };
-        if let Some(waker) = wake {
-            waker.wake();
-        }
-        piece
-    }
-
-    /// What the deadlines of the connection ask for now. `waker` learns of an answer parked after
-    /// the last one left.
-    fn next_deadline(&self, waker: &Waker) -> Deadline {
-        let mut pending_guard = self.lock();
-        let now = Instant::now();
-        if let Some(expired) = pending_guard.blocked.pop_front_if(|first| first.until <= now) {
-            return Deadline::Expired(Box::new(expired));
-        }
-        let piece = pending_guard.pieces.first_key_value().map(|(_, until)| *until);
-        if piece.is_some_and(|until| until <= now) {
-            return Deadline::Closed;
-        }
-        let first = pending_guard.blocked.front().map(|first| first.until);
-        if first.is_none() {
-            pending_guard.idle = Some(waker.clone());
-        }
-        Deadline::Wait(piece.into_iter().chain(first).min())
-    }
-
-    fn take(&self, key: u64) -> Option<Answer> {
-        let mut pending_guard = self.lock();
-        let blocked = &mut pending_guard.blocked;
-        let index = blocked.iter().rposition(|entry| entry.key == key)?;
-        Some(blocked.remove(index)?.answer)
-    }
-}
-
-#[clippy::has_significant_drop]
-struct Output {
-    key: u64,
-    active: Option<Answer>,
-    /// Pending async piece charge while the background grower preempts a query worker.
-    charging: Option<BoxFuture<Memory, Status>>,
-    /// Set once the answer has yielded all it had, or a status that ended it early.
-    done: bool,
-    /// Whether the trailers are the answer's last message.
-    web: bool,
-    outputs: Arc<Outputs>,
-    budget: Arc<Budget>,
-}
-
-impl Output {
-    /// Ends an answer whose headers are already sent.
-    fn end(&mut self, status: Status) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        self.done = true;
-        self.active = None;
-        self.charging = None;
-        // reason: the trailers of a gRPC-Web answer are data, which the client may never take and
-        // which may fall inside a message, so an error resets the stream.
-        if self.web {
-            return Poll::Ready(Some(Err(status)));
-        }
-        let mut trailers = http::HeaderMap::new();
-        status.add_header(&mut trailers)?;
-        Poll::Ready(Some(Ok(Frame::trailers(trailers))))
-    }
-
-    fn charge_piece(&self, bytes: usize) -> BoxFuture<Memory, Status> {
-        let budget = Arc::clone(&self.budget);
-        Box::pin(async move { Memory::new_async(&budget, bytes).await })
-    }
-
-    fn poll_piece_memory(
-        &mut self,
-        bytes: usize,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Memory, Status>> {
-        if self.charging.is_none() {
-            self.charging = Some(self.charge_piece(bytes));
-        }
-        let wait = self.charging.as_mut().expect("piece charge future was just installed");
-        let ready = core::task::ready!(wait.as_mut().poll(cx));
-        self.charging = None;
-        Poll::Ready(ready)
-    }
-}
-
-impl Drop for Output {
-    fn drop(&mut self) {
-        if self.active.is_none() {
-            let _ = self.outputs.take(self.key);
-        }
-    }
-}
-
-type FramePoll = Poll<Option<Result<Frame<Bytes>, Status>>>;
 
 const GRPC_WEB: &str = "application/grpc-web+proto";
 
@@ -1052,119 +845,164 @@ fn web_trailers(trailers: &http::HeaderMap) -> Bytes {
 }
 
 impl Input {
-    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Option<FramePoll> {
-        let pending = self.pending.as_mut()?;
-        match pending.wait.as_mut().poll(cx) {
-            Poll::Pending => Some(Poll::Pending),
-            Poll::Ready(result) => {
-                let PendingInput { frame, next, wait: _ } =
-                    self.pending.take().expect("pending input was just polled");
-                match result {
-                    Ok(charge) => {
-                        self.call.request.absorb(charge);
-                        self.messages = next;
-                        Some(Poll::Ready(Some(Ok(frame))))
-                    }
-                    Err(status) => Some(Poll::Ready(Some(Err(status)))),
-                }
-            }
+    async fn receive(&mut self) -> Result<Option<Bytes>, Status> {
+        let Some(data) = self.body.data().await else { return Ok(None) };
+        let data = data.map_err(|error| Status::from_error(Box::new(error)))?;
+        let (next, needed) = self.messages.measure(&data)?;
+        if let Some(budget) = self.call.request.budget().filter(|_| needed > 0) {
+            self.call.request.absorb(Memory::charge_async(&budget, WAITING, needed).await?);
         }
+        self.messages = next;
+        // reason: the credit is refused only once the connection has ended.
+        self.body.flow_control().release_capacity(data.len()).unwrap_or(());
+        Ok(Some(data))
     }
-}
 
-impl hyper::body::Body for Input {
-    type Data = Bytes;
-    type Error = Status;
-
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> FramePoll {
-        if self.deadline.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(Status::deadline_exceeded(format!(
+    async fn next(&mut self) -> Result<Option<Bytes>, Status> {
+        match tokio::time::timeout_at(self.deadline, self.receive()).await {
+            Ok(received) => received,
+            Err(_) => Err(Status::deadline_exceeded(format!(
                 "Flight request was not complete after {} seconds.",
                 self.first_request.as_secs_f64()
-            )))));
+            ))),
         }
-        let this = &mut *self;
-        if let Some(ready) = this.poll_pending(cx) {
-            return ready;
-        }
-        let Some(frame) = core::task::ready!(Pin::new(&mut this.body).poll_frame(cx)) else {
-            return Poll::Ready(None);
-        };
-        let frame = frame?;
-        let Some(data) = frame.data_ref() else { return Poll::Ready(Some(Ok(frame))) };
-        let (next, needed) = this.messages.measure(data)?;
-        if needed == 0 {
-            this.messages = next;
-            return Poll::Ready(Some(Ok(frame)));
-        }
-        let Some(budget) = this.call.request.budget() else {
-            this.messages = next;
-            return Poll::Ready(Some(Ok(frame)));
-        };
-        let wait = Box::pin(async move { Memory::charge_async(&budget, WAITING, needed).await });
-        this.pending = Some(PendingInput { frame, next, wait });
-        this.poll_pending(cx).expect("pending input was just installed")
+    }
+
+    fn into_body(self) -> Body {
+        Body::new(StreamBody::new(stream::try_unfold(self, async |mut input| {
+            Ok::<_, Status>(input.next().await?.map(|data| (Frame::data(data), input)))
+        })))
     }
 }
 
-impl hyper::body::Body for Output {
-    type Data = Bytes;
-    type Error = Status;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        let this = &mut *self;
-        if this.done {
-            return Poll::Ready(None);
-        }
-        if this.active.is_none() {
-            this.active = this.outputs.take(this.key);
-        }
-        let Some(answer) = &mut this.active else {
-            return this.end(Status::deadline_exceeded(format!(
-                "The client took no more than {WINDOW} bytes of this result in {} seconds, so the node ended it.",
-                sockets::KEEPALIVE_TIMEOUT.as_secs()
-            )));
-        };
-        if answer.remaining.is_empty() {
-            let Some(frame) = core::task::ready!(Pin::new(&mut answer.body).poll_frame(cx)) else {
-                return Poll::Ready(None);
+impl Answer {
+    async fn next(&mut self) -> Result<Part, Status> {
+        // Bound: each pass takes one frame of the body, which ends.
+        while self.remaining.is_empty() {
+            let Some(frame) = self.body.frame().await.transpose()? else {
+                return Ok(Part::Trailers(http::HeaderMap::new()));
             };
-            match frame?.into_data() {
-                Ok(data) => answer.remaining = data,
-                Err(frame) if this.web => {
+            match frame.into_data() {
+                Ok(data) => self.remaining = data,
+                Err(frame) => {
                     let trailers = frame.into_trailers().expect("a frame holds data or trailers");
-                    answer.remaining = web_trailers(&trailers);
+                    if !self.web {
+                        return Ok(Part::Trailers(trailers));
+                    }
+                    self.remaining = web_trailers(&trailers);
+                    // tonic's body gives out the bytes of a message it refused after its trailers.
+                    self.body = Body::empty();
                 }
-                Err(frame) => return Poll::Ready(Some(Ok(frame))),
             }
         }
-        let bytes = answer.remaining.len().min(WINDOW);
-        let ready = this.poll_piece_memory(bytes, cx);
-        let memory = match core::task::ready!(ready) {
-            Ok(memory) => memory,
-            Err(status) => return this.end(status),
-        };
-        let active = this.active.as_mut().expect("the active answer remained installed");
-        // Copy every yielded piece: tonic reuses a growing BytesMut across frames, so any uncopied
-        // slice can pin the largest encoded batch in h2's send queue after the statement ends.
-        let data = Vec::from(active.remaining.split_to(bytes).as_ref());
-        let parked = this.active.take().expect("the active answer supplied the data");
-        this.done = parked.remaining.is_empty() && parked.body.is_end_stream();
-        let left = if this.done { None } else { Some(parked) };
-        let key = this.outputs.park(this.key, left);
-        let piece = Piece { data, key, outputs: Arc::clone(&this.outputs), memory };
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(piece)))))
+        let bytes = self.remaining.len().min(PIECE);
+        let memory = Memory::new_async(&self.budget, bytes).await?;
+        // Copy every piece: tonic reuses a growing BytesMut across frames, so any uncopied slice
+        // can pin the largest encoded batch in h2's send queue after the statement ends.
+        let data = Vec::from(self.remaining.split_to(bytes).as_ref());
+        Ok(Part::Data { data, memory })
     }
 
-    fn is_end_stream(&self) -> bool {
-        self.done
-            || self
-                .active
-                .as_ref()
-                .is_some_and(|answer| answer.remaining.is_empty() && answer.body.is_end_stream())
+    /// Sends the answer, and ends once HTTP/2 has let go of its pieces.
+    async fn reply(self, head: http::Response<()>, mut respond: SendResponse<Bytes>) {
+        let ended = self.body.is_end_stream();
+        let Ok(mut stream) = respond.send_response(head, ended) else { return };
+        if ended {
+            return;
+        }
+        let room = Arc::new(Semaphore::new(WINDOW));
+        if self.send(&mut stream, &room).await.is_none() {
+            return;
+        }
+        // A client can take back credit that the last pieces already have, and they would wait
+        // with its connection.
+        let all = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
+        if tokio::time::timeout(sockets::KEEPALIVE, room.acquire_many(all)).await.is_err() {
+            stream.send_reset(Reason::CANCEL);
+        }
+    }
+
+    /// Sends the whole body, or as much as its client takes in time and then why it ended.
+    /// `None` once the stream is reset.
+    async fn send(mut self, stream: &mut SendStream<Bytes>, room: &Arc<Semaphore>) -> Option<()> {
+        // Bound: each pass sends one piece of the answer, which ends.
+        let ended = loop {
+            let next = tokio::select! {
+                next = self.next() => next,
+                _ = future::poll_fn(|cx| stream.poll_reset(cx)) => return None,
+            };
+            match next {
+                Ok(Part::Data { data, memory }) => {
+                    let sent = send_piece(stream, data, memory, Arc::clone(room));
+                    match tokio::time::timeout(sockets::KEEPALIVE_TIMEOUT, sent).await {
+                        Ok(sent) => sent?,
+                        Err(_) => {
+                            break Err(Status::deadline_exceeded(format!(
+                                "The client took no more than {WINDOW} bytes of this result in {} seconds, so the node ended it.",
+                                sockets::KEEPALIVE_TIMEOUT.as_secs()
+                            )));
+                        }
+                    }
+                }
+                Ok(Part::Trailers(trailers)) => break Ok(trailers),
+                Err(status) => break Err(status),
+            }
+        };
+        let trailers = match ended {
+            Ok(trailers) => trailers,
+            // reason: the trailers of a gRPC-Web answer are data, which the client may never take
+            // and which may fall inside a message, so an error resets the stream.
+            Err(_) if self.web => {
+                stream.send_reset(Reason::INTERNAL_ERROR);
+                return None;
+            }
+            Err(status) => {
+                let mut trailers = http::HeaderMap::new();
+                status.add_header(&mut trailers).ok()?;
+                trailers
+            }
+        };
+        if trailers.is_empty() {
+            stream.send_data(Bytes::new(), true).ok()
+        } else {
+            stream.send_trailers(trailers).ok()
+        }
+    }
+}
+
+/// Hands one piece to HTTP/2 as the client gives credit for it. `None` once the stream is reset.
+async fn send_piece(
+    stream: &mut SendStream<Bytes>,
+    data: Vec<u8>,
+    memory: Memory,
+    room: Arc<Semaphore>,
+) -> Option<()> {
+    let bytes = u32::try_from(data.len()).expect("a piece fits in u32");
+    let room = room.acquire_many_owned(bytes).await.expect("the room is never closed");
+    let mut rest = Bytes::from_owner(Piece { data, memory, room });
+    // Bound: each pass sends a part of the piece or waits for credit.
+    while !rest.is_empty() {
+        stream.reserve_capacity(rest.len());
+        // `poll_capacity` does not report what is left of credit it has reported before.
+        let credit = stream.capacity().min(rest.len());
+        if credit == 0 {
+            let _ = future::poll_fn(|cx| stream.poll_capacity(cx)).await?.ok()?;
+        } else {
+            stream.send_data(rest.split_to(credit), false).ok()?;
+        }
+    }
+    Some(())
+}
+
+/// Ends once the client leaves a ping unanswered.
+async fn silent(mut pings: PingPong) {
+    // Bound: ends with the connection, whose pings fail.
+    loop {
+        tokio::time::sleep(sockets::KEEPALIVE).await;
+        let pong = tokio::time::timeout(sockets::KEEPALIVE_TIMEOUT, pings.ping(Ping::opaque()));
+        if !matches!(pong.await, Ok(Ok(_))) {
+            return;
+        }
     }
 }
 
@@ -1262,7 +1100,7 @@ impl Requests {
 
     fn answer(
         &mut self,
-        request: http::Request<Input>,
+        request: http::Request<Body>,
     ) -> BoxFuture<http::Response<Body>, core::convert::Infallible> {
         let large = Large(self.server.clone());
         match request.uri().path() {
@@ -1271,138 +1109,126 @@ impl Requests {
             _ => self.service.call(request),
         }
     }
-}
 
-impl NamedService for Requests {
-    const NAME: &'static str = <FlightServiceServer<Server> as NamedService>::NAME;
-}
-
-impl Service<http::Request<Body>> for Requests {
-    type Response = http::Response<Body>;
-    type Error = core::convert::Infallible;
-    type Future = BoxFuture<Self::Response, Self::Error>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Service::<http::Request<Body>>::poll_ready(&mut self.service, cx)
-    }
-
-    fn call(&mut self, mut req: http::Request<Body>) -> Self::Future {
-        let (connection, outputs) = req
-            .extensions_mut()
-            .remove::<<Socket as Connected>::ConnectInfo>()
-            .expect("the Flight socket attaches its connection");
-        connection.request();
-        let web = req.headers().get(http::header::CONTENT_TYPE).is_some_and(|content| {
+    /// Answers one request. The end of the connection resets the stream, which ends the call.
+    async fn call(
+        mut self,
+        request: http::Request<h2::RecvStream>,
+        mut respond: SendResponse<Bytes>,
+        turn: Arc<tokio::sync::Mutex<()>>,
+    ) {
+        let web = request.headers().get(http::header::CONTENT_TYPE).is_some_and(|content| {
             [GRPC_WEB.as_bytes(), b"application/grpc-web"].contains(&content.as_bytes())
         });
         let budget = Arc::clone(&self.budget);
         let [received, reply] =
             [(); 2].map(|()| Memory::try_new(&budget, 0).expect("a budget always holds no bytes"));
-        let call = Arc::new(Call { request: received, reply, turn: Arc::clone(&connection.turn) });
-        let _ = req.extensions_mut().insert(Arc::clone(&call));
-        let request = req.map(|body| Input {
-            body,
-            messages: Messages::default(),
-            call: Arc::clone(&call),
-            pending: None,
-            deadline: Box::pin(tokio::time::sleep(self.first_request)),
-            first_request: self.first_request,
+        let call = Arc::new(Call { request: received, reply, turn });
+        let mut request = request.map(|body| {
+            Input {
+                body,
+                messages: Messages::default(),
+                call: Arc::clone(&call),
+                first_request: self.first_request,
+                deadline: Instant::now() + self.first_request,
+            }
+            .into_body()
         });
-        let response = self.answer(request);
-        Box::pin(async move {
-            let response = match Memory::charge_async(&budget, WAITING, CALL_BYTES).await {
+        let _ = request.extensions_mut().insert(Arc::clone(&call));
+        let answer = self.answer(request);
+        let admitted = async {
+            match Memory::charge_async(&budget, WAITING, CALL_BYTES).await {
                 Ok(charge) => {
                     call.request.absorb(charge);
-                    response.await?
+                    let Ok(response) = answer.await;
+                    response
                 }
                 Err(status) => status.into_http(),
-            };
-            let mut response = response.map(|body| Output {
-                key: outputs.allocate_key(),
-                active: Some(Answer { body, remaining: Bytes::new(), call }),
-                charging: None,
-                done: false,
-                web,
-                outputs,
-                budget,
-            });
-            if web {
-                let content = http::HeaderValue::from_static(GRPC_WEB);
-                let _ = response.headers_mut().insert(http::header::CONTENT_TYPE, content);
             }
-            Ok(response.map(Body::new))
-        })
+        };
+        let mut response = tokio::select! {
+            response = admitted => response,
+            _ = future::poll_fn(|cx| respond.poll_reset(cx)) => return,
+        };
+        if web {
+            let content = http::HeaderValue::from_static(GRPC_WEB);
+            let _ = response.headers_mut().insert(http::header::CONTENT_TYPE, content);
+        }
+        let (head, body) = response.into_parts();
+        Answer { body, remaining: Bytes::new(), web, budget, call }
+            .reply(http::Response::from_parts(head, ()), respond)
+            .await;
     }
-}
 
-async fn next_socket(
-    state: (stream::SelectAll<AcceptedStream>, Policy),
-) -> Option<(Result<Socket, io::Error>, (stream::SelectAll<AcceptedStream>, Policy))> {
-    let (mut listeners, policy) = state;
-    let (io, place) = accept(&mut listeners, &policy.sockets).await?;
-    Some((Ok(Socket::new(io, place)), (listeners, policy)))
+    /// Serves one connection. `io` closes before `place` is free.
+    async fn connection(self, mut place: sockets::Socket, mut io: TcpStream) {
+        let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
+        let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
+        let headers = u32::try_from(HEADER_LIST).expect("the header list limit fits in u32");
+        let mut builder = h2::server::Builder::new();
+        let handshake = builder
+            .max_concurrent_streams(streams)
+            .initial_connection_window_size(window)
+            .initial_window_size(window)
+            .max_header_list_size(headers)
+            .handshake(&mut io);
+        let mut connection = tokio::select! {
+            opened = handshake => match opened {
+                Ok(connection) => connection,
+                Err(_) => return,
+            },
+            () = place.expired() => return,
+        };
+        let turn = Arc::default();
+        let pings = connection.ping_pong().expect("the pings are taken once");
+        let mut silent = pin!(silent(pings));
+        // Bound: each pass starts one call of the connection.
+        loop {
+            tokio::select! {
+                accepted = connection.accept() => {
+                    let Some(Ok((request, respond))) = accepted else { break };
+                    place.requested();
+                    drop(tokio::spawn(self.clone().call(request, respond, Arc::clone(&turn))));
+                }
+                () = place.expired() => return,
+                () = &mut silent => return,
+            }
+        }
+        drop(connection);
+        listener::clean_close(&mut io, sockets::KEEPALIVE_TIMEOUT).await;
+    }
 }
 
 /// Serves Flight SQL on `listeners` with connections and memory of its own, as
 /// [`serve_shared`] does with the process's.
-///
-/// # Errors
-///
-/// Returns the transport error if the server fails.
-pub async fn serve_serving(
-    listeners: Vec<TcpListener>,
-    server: Server,
-    first_request: Duration,
-) -> Result<(), tonic::transport::Error> {
+pub async fn serve_serving(listeners: Vec<TcpListener>, server: Server, first_request: Duration) {
     let connections = usize::try_from(shukuzo_workers::budget::MOST_CONNECTIONS)
         .expect("the connection limit fits usize");
     let sockets = Arc::new(Sockets::new(connections, first_request));
     let budget = Arc::new(Budget::try_new(MEMORY).expect("the default memory is positive"));
-    serve_shared(listeners, server, first_request, sockets, budget).await
+    serve_shared(listeners, server, first_request, sockets, budget).await;
 }
 
-/// Serves Flight SQL on `listeners` inside the serving process until the transport fails.
+/// Serves Flight SQL on `listeners` inside the serving process.
 ///
 /// Each connection takes a place in `sockets` until it is closed, and starts a request within that
 /// pool's timeout. Each stream has `first_request` to finish sending its request body. Request and
 /// reply bytes are charged to `budget`, and a call it refuses ends with `RESOURCE_EXHAUSTED`.
 /// Dropping `DoGet` drops its query, as does waiting for stream credit for
 /// [`sockets::KEEPALIVE_TIMEOUT`].
-///
-/// # Errors
-///
-/// Returns the transport error if the server fails.
 pub async fn serve_shared(
     listeners: Vec<TcpListener>,
     server: Server,
     first_request: Duration,
     sockets: Arc<Sockets>,
     budget: Arc<Budget>,
-) -> Result<(), tonic::transport::Error> {
-    serve(listeners, server, Policy { first_request, sockets, budget }).await
-}
-
-async fn serve(
-    listeners: Vec<TcpListener>,
-    server: Server,
-    policy: Policy,
-) -> Result<(), tonic::transport::Error> {
-    let requests = Requests::new(server, policy.first_request, Arc::clone(&policy.budget));
-    let streams = u32::try_from(STREAMS).expect("the HTTP/2 stream limit fits in u32");
-    let window = u32::try_from(WINDOW).expect("the HTTP/2 window fits in u32");
-    let headers = u32::try_from(HEADER_LIST).expect("the header list limit fits in u32");
-    let builder = tonic::transport::Server::builder()
-        .max_concurrent_streams(streams)
-        .initial_connection_window_size(window)
-        .initial_stream_window_size(window)
-        .http2_max_header_list_size(headers);
-    let incoming = stream::unfold((accepting(listeners), policy), next_socket);
-    builder
-        .http2_keepalive_interval(Some(sockets::KEEPALIVE))
-        .http2_keepalive_timeout(Some(sockets::KEEPALIVE_TIMEOUT))
-        .add_service(requests)
-        .serve_with_incoming(incoming.boxed())
-        .await
+) {
+    let requests = Requests::new(server, first_request, budget);
+    let mut listeners = accepting(listeners);
+    // Bound: each pass serves one accepted connection.
+    while let Some((io, place)) = accept(&mut listeners, &sockets).await {
+        drop(tokio::spawn(requests.clone().connection(place, io)));
+    }
 }
 
 /// Holds the in-process loopback boundary sockets and async Flight-lane tasks returned by
@@ -1436,24 +1262,36 @@ pub fn loopback_server(
     flight_slots: usize,
     metrics: Option<Metrics>,
 ) -> (Server, LocalFlight) {
-    let stack_bytes = pool.stack_bytes();
-    let admit = admitter(store, pool, reads, blocking);
-    let mut sockets = Vec::new();
-    let mut tasks = Vec::new();
-    for _ in 0..flight_slots.max(1) {
-        let (lane, node) = UnixStream::pair().expect("a socket pair for each loopback lane");
-        sockets.push(lane);
-        tasks.push(service::spawn_flight_lane(node, Arc::clone(&admit)));
+    let slots = flight_slots.max(1);
+    let stack_bytes = pool.serving().stack_bytes();
+    let admit = admitter(store, pool, reads, blocking.clone());
+    let (fast_c, fast_s) = UnixStream::pair().expect("create loopback fast socketpair");
+    let (ctrl_c, ctrl_s) = UnixStream::pair().expect("create loopback control socketpair");
+    let mut flight_clients = Vec::with_capacity(slots);
+    let mut tasks = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        let (client, server) = UnixStream::pair().expect("create loopback flight socketpair");
+        flight_clients.push(client);
+        let _guard = blocking.enter();
+        tasks.push(service::spawn_flight_lane(server, Arc::clone(&admit)));
     }
+    let boundary_pool = shukuzo_node::boundary::BoundaryPool::try_new(
+        vec![fast_c],
+        vec![ctrl_c],
+        flight_clients,
+        Arc::new(|_| {}),
+    )
+    .expect("construct loopback BoundaryPool with valid sockets");
+    let boundary = BoundaryClient::new(Arc::new(boundary_pool));
+    let server = remote_server(boundary, slots, stack_bytes, metrics, blocking);
+    (server, LocalFlight { tasks, other_lanes: vec![fast_s, ctrl_s] })
 }
 
 #[cfg(test)]
 mod tests {
     use core::cell::Cell;
     use core::marker::PhantomData;
-    use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-    use core::task::{Context, Poll, Waker};
     use core::time::Duration;
     use std::alloc::System;
     use std::io::{ErrorKind, Read as _};
@@ -1467,10 +1305,14 @@ mod tests {
     use arrow_flight::{Empty, FlightData, FlightDescriptor, FlightInfo, Ticket};
     use bytes::Bytes;
     use futures::StreamExt as _;
+    use h2::Reason;
+    use h2::client::{ResponseFuture, SendRequest};
+    use h2::server::SendResponse;
     use http::HeaderMap;
+    use http_body::Frame;
     use http_body_util::{BodyExt as _, Full, StreamBody};
-    use hyper::body::{Body as _, Frame};
     use prost::Message as _;
+    use rustix::event::{PollFd, PollFlags};
     use shukuzo_node::boundary::wire::{
         self, FlightEnding, FlightExecReply, FlightExit, WireError, WireRefusal,
     };
@@ -1486,15 +1328,12 @@ mod tests {
     use shukuzo_store::frame::{self, Frames};
     use shukuzo_test_utils::allocations::{self, Counting, Hooked, Hooks};
     use substrate_prometheus_endpoint::Registry;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::time::Instant;
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
     use tonic::body::Body;
     use tonic::codegen::Service as _;
     use tonic::{Code, Request};
 
-    use crate::flight::{
-        Answer, Blocked, Connection, Exact, Output, Outputs, Policy, Requests, remote_server,
-    };
+    use crate::flight::{Answer, Exact, Part, Requests, remote_server};
 
     #[global_allocator]
     static ALLOCATOR: Hooked<System, Serving> = Hooked(Counting(System), Serving);
@@ -1537,29 +1376,18 @@ mod tests {
         Arc::new(Budget::try_new(bytes).unwrap())
     }
 
-    fn policy(connections: usize, bytes: usize) -> Policy {
-        Policy {
-            first_request: sockets::FIRST_REQUEST,
-            sockets: Arc::new(Sockets::new(connections, sockets::FIRST_REQUEST)),
-            budget: budget(bytes),
-        }
-    }
-
-    fn answer(data: Bytes) -> Answer {
+    fn answer(data: Bytes, web: bool, budget: &Arc<Budget>) -> Answer {
         let body = Body::new(Full::new(data).map_err(|never| match never {}));
-        Answer { body, remaining: Bytes::new(), call: Arc::default() }
+        let (remaining, call) = (Bytes::new(), Arc::default());
+        Answer { body, remaining, web, budget: Arc::clone(budget), call }
     }
 
-    fn output(data: Bytes, outputs: &Arc<Outputs>, budget: &Arc<Budget>) -> Output {
-        Output {
-            key: outputs.allocate_key(),
-            active: Some(answer(data)),
-            charging: None,
-            done: false,
-            web: false,
-            outputs: Arc::clone(outputs),
-            budget: Arc::clone(budget),
-        }
+    /// The next piece of `answer`, and its charge.
+    async fn piece(answer: &mut Answer) -> (Vec<u8>, Memory) {
+        let Ok(Part::Data { data, memory }) = answer.next().await else {
+            panic!("the answer ended before its data");
+        };
+        (data, memory)
     }
 
     /// The prefix of a message that, with its prefix, is `bytes` long.
@@ -1575,12 +1403,98 @@ mod tests {
         Bytes::from(message)
     }
 
-    /// A request body that sends `chunks` and then stalls.
-    fn stalled<Chunks: IntoIterator<Item = Bytes, IntoIter: Send + 'static>>(
-        chunks: Chunks,
-    ) -> Body {
-        let frames = chunks.into_iter().map(|bytes| Ok::<_, tonic::Status>(Frame::data(bytes)));
-        Body::new(StreamBody::new(futures::stream::iter(frames).chain(futures::stream::pending())))
+    /// Answers each call of one HTTP/2 connection with `reply`.
+    fn answering<
+        Reply: Future<Output = ()> + Send + 'static,
+        Replying: Fn(http::Request<h2::RecvStream>, SendResponse<Bytes>) -> Reply + Send + 'static,
+    >(
+        io: tokio::io::DuplexStream,
+        reply: Replying,
+    ) {
+        drop(tokio::spawn(async move {
+            let mut connection = h2::server::handshake(io).await.unwrap();
+            while let Some(Ok((request, respond))) = connection.accept().await {
+                drop(tokio::spawn(reply(request, respond)));
+            }
+        }));
+    }
+
+    /// A client whose calls `service` answers.
+    async fn client(service: &Requests) -> SendRequest<Bytes> {
+        let (near, far) = tokio::io::duplex(64 << 10);
+        let (service, turn) = (service.clone(), Arc::default());
+        answering(far, move |request, respond| {
+            service.clone().call(request, respond, Arc::clone(&turn))
+        });
+        connect(near).await
+    }
+
+    async fn connect<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        io: Io,
+    ) -> SendRequest<Bytes> {
+        let (client, connection) = h2::client::handshake(io).await.unwrap();
+        drop(tokio::spawn(connection));
+        client
+    }
+
+    fn request(method: &str) -> http::Request<()> {
+        http::Request::builder()
+            .method("POST")
+            .uri(format!("http://localhost/arrow.flight.protocol.FlightService/{method}"))
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap()
+    }
+
+    /// Sends a call with `data`, which ends its request if `whole`. Dropping the stream resets a
+    /// request that has not ended.
+    async fn send(
+        client: &SendRequest<Bytes>,
+        method: &str,
+        data: Bytes,
+        whole: bool,
+    ) -> (ResponseFuture, h2::SendStream<Bytes>) {
+        let mut ready = client.clone().ready().await.unwrap();
+        let (answer, mut stream) = ready.send_request(request(method), false).unwrap();
+        stream.send_data(data, whole).unwrap();
+        (answer, stream)
+    }
+
+    /// The data and the trailers of an answer.
+    async fn read(mut body: h2::RecvStream) -> (Vec<u8>, Option<HeaderMap>) {
+        let mut received = Vec::new();
+        while let Some(data) = body.data().await {
+            let data = data.unwrap();
+            body.flow_control().release_capacity(data.len()).unwrap();
+            received.extend_from_slice(&data);
+        }
+        (received, body.trailers().await.unwrap())
+    }
+
+    fn listening(
+        listeners: Vec<tokio::net::TcpListener>,
+        server: Server,
+        connections: usize,
+        budget: &Arc<Budget>,
+    ) -> (Arc<Sockets>, tokio::task::JoinHandle<()>) {
+        let places = Arc::new(Sockets::new(connections, sockets::FIRST_REQUEST));
+        let serving = crate::flight::serve_shared(
+            listeners,
+            server,
+            sockets::FIRST_REQUEST,
+            Arc::clone(&places),
+            Arc::clone(budget),
+        );
+        (places, tokio::spawn(serving))
+    }
+
+    async fn until<Reached: Fn() -> bool>(what: &str, reached: Reached) {
+        let waited = tokio::time::timeout(Duration::from_secs(8), async {
+            while !reached() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        waited.await.expect(what);
     }
 
     /// Once this returns, the serving side holds its descriptor. macOS breaks a socket whose last
@@ -1621,33 +1535,6 @@ mod tests {
         (server, fast, control)
     }
 
-    async fn body(chunks: &[Bytes], trailers: Option<HeaderMap>) -> Body {
-        let mut frames = Vec::new();
-        for chunk in chunks {
-            frames.push(Full::new(chunk.clone()).frame().await.unwrap().unwrap());
-        }
-        let data =
-            StreamBody::new(futures::stream::iter(frames.into_iter().map(Ok::<_, tonic::Status>)));
-        match trailers {
-            Some(trailers) => {
-                Body::new(data.with_trailers(core::future::ready(Some(Ok(trailers)))))
-            }
-            None => Body::new(data),
-        }
-    }
-
-    fn request(body: Body, method: &str, connection: &Arc<Connection>) -> http::Request<Body> {
-        let mut request = http::Request::builder()
-            .method("POST")
-            .uri(format!("/arrow.flight.protocol.FlightService/{method}"))
-            .header("content-type", "application/grpc")
-            .body(body)
-            .unwrap();
-        let _ =
-            request.extensions_mut().insert((Arc::clone(connection), Arc::<Outputs>::default()));
-        request
-    }
-
     fn boundary_with_flight_slots(
         slots: usize,
     ) -> (BoundaryClient, Vec<UnixStream>, Vec<UnixStream>, Vec<UnixStream>) {
@@ -1686,95 +1573,63 @@ mod tests {
     #[tokio::test]
     async fn empty_bodies_and_trailers_keep_the_flight_answers() {
         let (plain_server, _fa, _ca) = idle_server();
-        let (obs_server, _fb, _cb) = idle_server();
+        let (served, _fb, _cb) = idle_server();
         let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(plain_server);
-        let mut observed = Requests::new(obs_server, sockets::FIRST_REQUEST, budget(1 << 20));
+        let service = Requests::new(served, sockets::FIRST_REQUEST, budget(1 << 20));
+        let client = client(&service).await;
         let methods =
             &["GetFlightInfo", "DoGet", "GetSchema", "DoPut", "Handshake", "DoExchange"][..];
-        let message = [Bytes::from_static(&[0, 0, 0, 0, 0])];
-        for (methods, chunks, trailers) in [
-            (methods, &[][..], false),
-            (methods, &[][..], true),
-            (&["Handshake", "DoExchange", "Unknown"][..], &message[..], false),
+        for (methods, data, trailers) in [
+            (methods, Bytes::new(), false),
+            (methods, Bytes::new(), true),
+            (&["Handshake", "DoExchange", "Unknown"][..], Bytes::from_static(&[0; 5]), false),
         ] {
             for &method in methods {
-                let connection = Arc::new(Connection::default());
-                let input = async || {
-                    if chunks.is_empty() && !trailers {
-                        Body::empty()
-                    } else {
-                        body(chunks, trailers.then(HeaderMap::new)).await
-                    }
-                };
-                let before = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    plain.call(request(input().await, method, &connection)),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                let after = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    observed.call(request(input().await, method, &connection)),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                if !chunks.is_empty() {
-                    assert!(connection.requested());
+                let last = trailers.then(|| Frame::trailers(HeaderMap::new()));
+                let frames: Vec<_> = [Frame::data(data.clone())].into_iter().chain(last).collect();
+                let frames = frames.into_iter().map(Ok::<_, tonic::Status>);
+                let input = Body::new(StreamBody::new(futures::stream::iter(frames)));
+                let expected = plain.call(request(method).map(|()| input)).await.unwrap();
+                let (answer, mut stream) = send(&client, method, data.clone(), !trailers).await;
+                if trailers {
+                    stream.send_trailers(HeaderMap::new()).unwrap();
                 }
-                assert_eq!(before.status(), after.status());
-                assert_eq!(before.headers(), after.headers());
-                let before =
-                    tokio::time::timeout(Duration::from_secs(3), before.into_body().collect())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                let after =
-                    tokio::time::timeout(Duration::from_secs(3), after.into_body().collect())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                assert_eq!(before.trailers(), after.trailers());
-                assert_eq!(before.to_bytes(), after.to_bytes());
-                assert!(connection.requested());
+                let answer = answer.await.unwrap();
+                assert_eq!(answer.status(), expected.status());
+                assert_eq!(answer.headers(), expected.headers());
+                let expected = expected.into_body().collect().await.unwrap();
+                let (received, trailers) = read(answer.into_body()).await;
+                assert_eq!(trailers.as_ref(), expected.trailers());
+                assert_eq!(received, expected.to_bytes());
             }
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn partial_bodies_time_out_without_refusing_other_clients() {
         let (server, _fast, _control) = idle_server();
         let budget = budget(9 << 20);
-        let mut service = Requests::new(server, Duration::from_millis(300), Arc::clone(&budget));
-        let stalled_connection = Arc::new(Connection::default());
-        let mut partial = |method| {
-            let chunks = [Bytes::copy_from_slice(&prefix(4 << 20)), Bytes::from(vec![0; 8192])];
-            service.call(request(stalled(chunks), method, &stalled_connection))
+        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let stalled = client(&service).await;
+        let partial = async |method| {
+            let data = [&prefix(4 << 20)[..], &[0; 8192]].concat();
+            send(&stalled, method, data.into(), false).await
         };
-        let mut schema = partial("GetSchema");
-        let mut upload = partial("DoPut");
-        assert!(futures::poll!(&mut schema).is_pending());
-        assert!(futures::poll!(&mut upload).is_pending());
-        let free = budget.remaining();
-        assert_eq!(free, (1 << 20) - 2 * crate::flight::CALL_BYTES);
-        let refused = partial("GetSchema").await.unwrap();
-        assert_eq!(refused.headers()["grpc-status"], "8");
+        let parked = [partial("GetSchema").await, partial("DoPut").await];
+        let free = (1 << 20) - 2 * crate::flight::CALL_BYTES;
+        until("both bodies are charged", || budget.remaining() == free).await;
+        let (refused, _stream) = partial("GetSchema").await;
+        assert_eq!(refused.await.unwrap().headers()["grpc-status"], "8");
         assert_eq!(budget.remaining(), free);
 
         // Another client's small request still fits beside the parked bodies.
-        let input = body(&[message(&Empty {})], None).await;
-        let answer = service
-            .call(request(input, "ListActions", &Arc::new(Connection::default())))
-            .await
-            .unwrap();
-        let result = answer.into_body().collect().await.unwrap();
-        assert_eq!(result.trailers().unwrap()["grpc-status"], "0");
-        drop(result);
+        let other = client(&service).await;
+        let (answer, _stream) = send(&other, "ListActions", message(&Empty {}), true).await;
+        let (_, trailers) = read(answer.await.unwrap().into_body()).await;
+        assert_eq!(trailers.unwrap()["grpc-status"], "0");
 
-        for parked in [schema, upload] {
-            let response = parked.await.unwrap();
-            assert_eq!(response.headers()["grpc-status"], "4");
+        for (answer, _stream) in parked {
+            assert_eq!(answer.await.unwrap().headers()["grpc-status"], "4");
         }
         assert_eq!(budget.remaining(), budget.limit());
     }
@@ -1783,10 +1638,8 @@ mod tests {
     async fn prefixes_cut_anywhere_are_charged_before_tonic_reads_them() {
         let (server, _fast, _control) = idle_server();
         let budget = budget(16 << 20);
-        let mut service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
-        let connection = Arc::new(Connection::default());
-        let mut call =
-            |chunks: Vec<Bytes>| service.call(request(stalled(chunks), "DoPut", &connection));
+        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let client = client(&service).await;
         let first =
             message(&FlightData { app_metadata: vec![7; 100].into(), ..Default::default() });
         let text = first.len() - 5;
@@ -1816,27 +1669,54 @@ mod tests {
             assert_eq!(status.unwrap_err().code(), Code::ResourceExhausted);
         }
         let peak_guard = allocations::peak(1 << 20);
-        let oversized = call(vec![Bytes::from_static(&[0, 255, 255, 255, 255])]).await.unwrap();
-        assert_eq!(oversized.headers()["grpc-status"], "11");
+        let sent = Bytes::from_static(&[0, 255, 255, 255, 255]);
+        let (oversized, _stream) = send(&client, "DoPut", sent, false).await;
+        assert_eq!(oversized.await.unwrap().headers()["grpc-status"], "11");
         assert_eq!(peak_guard.bytes(), 0);
     }
 
-    #[tokio::test]
-    async fn a_refused_web_call_holds_no_more_than_its_trailers() {
-        let budget = budget(1 << 24);
-        let (server, _fast, _control) = idle_server();
-        let mut service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
-        let sql = "x".repeat(1 << 20);
-        let body = body(&[message(&sql_ticket(&sql))], None).await;
-        let mut request = request(body, "DoGet", &Arc::default());
-        let web = http::HeaderValue::from_static(crate::flight::GRPC_WEB);
-        let _ = request.headers_mut().insert(http::header::CONTENT_TYPE, web);
-        let mut answer = service.call(request).await.unwrap().into_body();
-        // HTTP/2 holds the frame, and with it the body, until the client grants a window.
-        let trailers = answer.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert!(trailers.starts_with(&[0x80]) && answer.is_end_stream());
-        assert_eq!(budget.limit() - budget.remaining(), trailers.len());
-        drop(trailers);
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_nobody_takes_ends_alone() {
+        // Within the credit a client gives at first.
+        let bytes = 60 << 10;
+        let budget = budget(1 << 20);
+        let shared = Arc::clone(&budget);
+        let (near, far) = tokio::io::duplex(1 << 10);
+        answering(far, move |request, respond| {
+            let web = request.uri().path().ends_with("Web");
+            answer(vec![1; bytes].into(), web, &shared).reply(http::Response::new(()), respond)
+        });
+        let (mut client, mut connection) = h2::client::handshake(near).await.unwrap();
+
+        // The client takes back the credit of a piece that HTTP/2 already holds.
+        let (held, _) = client.send_request(request("DoGet"), true).unwrap();
+        let held = tokio::select! {
+            answer = held => answer.unwrap(),
+            ended = &mut connection => panic!("the connection ended: {ended:?}"),
+        };
+        connection.set_initial_window_size(0).unwrap();
+        drop(tokio::spawn(connection));
+        tokio::time::sleep(sockets::KEEPALIVE_TIMEOUT).await;
+        assert_eq!(budget.limit() - budget.remaining(), bytes);
+        tokio::time::sleep(sockets::KEEPALIVE).await;
+        assert_eq!(budget.remaining(), budget.limit());
+        let mut body = held.into_body();
+        let reset = loop {
+            if let Err(error) = body.data().await.expect("the answer is reset") {
+                break error;
+            }
+        };
+        assert_eq!(reset.reason(), Some(Reason::CANCEL));
+
+        // Its connection still answers, though it gives the next calls no credit at all.
+        let (answer, _) = client.send_request(request("DoGet"), true).unwrap();
+        let (received, trailers) = read(answer.await.unwrap().into_body()).await;
+        assert_eq!(received, [0_u8; 0]);
+        assert_eq!(trailers.unwrap()["grpc-status"], "4");
+        assert_eq!(budget.remaining(), budget.limit());
+        let (answer, _) = client.send_request(request("Web"), true).unwrap();
+        let reset = answer.await.unwrap().into_body().data().await.unwrap().unwrap_err();
+        assert_eq!(reset.reason(), Some(Reason::INTERNAL_ERROR));
         assert_eq!(budget.remaining(), budget.limit());
     }
 
@@ -1848,11 +1728,10 @@ mod tests {
             let (server, _fast, _control) = idle_server();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let policy = policy(connections, limit);
-            let budget = Arc::clone(&policy.budget);
+            let budget = budget(limit);
             // The server runs on this test's thread, whose large allocations are tonic's messages.
             let peak_guard = allocations::peak(1 << 20);
-            let serving = tokio::spawn(crate::flight::serve(vec![listener], server, policy));
+            let (_places, serving) = listening(vec![listener], server, connections, &budget);
             let mut clients = Vec::new();
             for _ in 0..connections {
                 let mut socket = open(address).await;
@@ -1892,13 +1771,8 @@ mod tests {
             assert!(peak_guard.bytes() > limit / 2);
             assert!(peak_guard.bytes() <= limit, "{} bytes were live", peak_guard.bytes());
             drop(clients);
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while budget.remaining() < budget.limit() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("closed connections release their requests");
+            let whole = || budget.remaining() == budget.limit();
+            until("closed connections release their requests", whole).await;
             serving.abort();
             let _ = serving.await;
         }
@@ -1910,29 +1784,21 @@ mod tests {
         let blocking = tokio::runtime::Handle::current();
         let server = remote_server(boundary, 1, flight::STACK_BYTES, None, blocking);
         let budget = budget(1 << 20);
-        let mut service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
-        let connection = Arc::new(Connection::default());
+        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let client = client(&service).await;
         let message = message(sql_descriptor("SELECT 1").get_ref());
+        let call = crate::flight::CALL_BYTES + 2 * message.len() - 5;
+        let held = |calls| budget.limit() - budget.remaining() == calls * call;
         let mut calls = Vec::new();
         for method in ["GetFlightInfo", "GetSchema"] {
-            let input = body(core::slice::from_ref(&message), None).await;
-            let mut call = service.call(request(input, method, &connection));
-            assert!(futures::poll!(&mut call).is_pending());
-            calls.push(call);
+            calls.push(send(&client, method, message.clone(), true).await);
+            until("a waiting statement is charged", || held(calls.len())).await;
         }
-        let call = crate::flight::CALL_BYTES + 2 * message.len() - 5;
-        assert_eq!(budget.limit() - budget.remaining(), 2 * call);
         // The node never answers the statement that has the slot, whose thread keeps its text.
         drop(calls);
-        assert_eq!(budget.limit() - budget.remaining(), call);
+        until("a cancelled call releases its request", || held(1)).await;
         drop(flight_servers);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while budget.remaining() < budget.limit() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the end of its thread releases the statement");
+        until("the end of its thread releases the statement", || held(0)).await;
     }
 
     /// A worker that outlives a refused mapping words it itself, and only the pool knows why.
@@ -2030,14 +1896,12 @@ mod tests {
         let limit = connections / 2 * crate::flight::STREAMS * calls.iter().sum::<usize>();
         let reserve = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
         let budget = shukuzo_node::rpc::server::root_budget(limit + reserve).unwrap();
-        let policy = Policy { budget: Arc::clone(&budget), ..policy(connections, limit) };
-        let mut service =
-            Requests::new(server.clone(), sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let service = Requests::new(server.clone(), sockets::FIRST_REQUEST, Arc::clone(&budget));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         // The server runs on this test's thread.
         let held = allocations::peak(1);
-        let serving = tokio::spawn(crate::flight::serve(vec![listener], server, policy));
+        let (_places, serving) = listening(vec![listener], server, connections, &budget);
         let mut clients = Vec::new();
         for (method, message) in methods.iter().cycle().take(connections) {
             let mut socket = open(address).await;
@@ -2048,17 +1912,12 @@ mod tests {
             }
             clients.push(socket);
         }
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while budget.remaining() > reserve {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("every statement within the memory waits");
+        let full = || budget.remaining() <= reserve;
+        until("every statement within the memory waits", full).await;
         assert!(held.live() <= isize::try_from(limit).unwrap(), "{} bytes are live", held.live());
 
-        let input = body(&[], None).await;
-        let refused = service.call(request(input, "DoGet", &Arc::default())).await.unwrap();
+        let (refused, _stream) = send(&client(&service).await, "DoGet", Bytes::new(), true).await;
+        let refused = refused.await.unwrap();
         assert_eq!(refused.headers()["grpc-status"], "8");
         assert!(refused.headers()["grpc-message"].to_str().unwrap().contains("in%20use"));
         drop(clients);
@@ -2077,7 +1936,7 @@ mod tests {
         let peak_guard = allocations::peak(1 << 20);
         let mut encoded = core::pin::pin!(tonic::codec::EncodeBody::new_server(
             Exact::<FlightInfo, FlightDescriptor>(PhantomData),
-            futures::stream::iter([Ok(info)]),
+            futures::stream::iter([Ok(info.clone())]),
             None,
             Default::default(),
             Some(flight::MAX_RESULT_BYTES),
@@ -2085,6 +1944,19 @@ mod tests {
         let data = encoded.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(peak_guard.bytes(), expected.len());
         assert!(data == expected);
+
+        // A gRPC-Web answer past the limit is its trailers and nothing more.
+        let body = Body::new(tonic::codec::EncodeBody::new_server(
+            Exact::<FlightInfo, FlightDescriptor>(PhantomData),
+            futures::stream::iter([Ok(info)]),
+            None,
+            Default::default(),
+            Some(expected.len() - 6),
+        ));
+        let mut refused = Answer { body, ..answer(Bytes::new(), true, &budget(1 << 20)) };
+        assert!(piece(&mut refused).await.0.starts_with(&[0x80]));
+        let end = refused.next().await;
+        assert!(matches!(end, Ok(Part::Trailers(trailers)) if trailers.is_empty()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2120,6 +1992,11 @@ mod tests {
                             Ok((&head, worker_serving.as_fd())),
                         )
                         .unwrap();
+                        // The call sends its task or its cancel, and macOS empties a passed socket
+                        // that nobody holds before it is received.
+                        let ends = [&worker_node, &*socket];
+                        let mut ends = ends.map(|end| PollFd::new(end, PollFlags::IN));
+                        let _ = rustix::event::poll(&mut ends, None).unwrap();
                         // A call refused before its task is seen only once this copy is closed.
                         drop(worker_serving);
                         let worker = Arc::new(worker_node);
@@ -2158,7 +2035,14 @@ mod tests {
         let server =
             remote_server(boundary, calls, flight::STACK_BYTES, None, serving.handle().clone());
         let budget = budget(limit);
-        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepting = {
+            let _guard = serving.enter();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            listening(vec![listener], server, calls, &budget).1
+        };
         let sql = "a".repeat(2 << 20);
         let info = message(sql_descriptor(&sql).get_ref());
         let fetch = message(&sql_ticket("SELECT 1"));
@@ -2174,24 +2058,21 @@ mod tests {
                 0 => ("GetFlightInfo", info.clone(), 4 << 20),
                 _ => ("DoGet", fetch.clone(), 10 << 20),
             };
-            let (mut service, mut held) = (service.clone(), held.clone());
-            let ended = ended_tx.clone();
-            drop(serving.spawn(async move {
-                let input = Body::new(Full::new(message).map_err(|never| match never {}));
-                let connection = Arc::new(Connection::default());
-                let response = service.call(request(input, method, &connection)).await.unwrap();
-                let mut status = response.headers().get("grpc-status").cloned();
-                let mut body = response.into_body();
+            let (ended, mut held) = (ended_tx.clone(), held.clone());
+            drop(tokio::spawn(async move {
+                let client = connect(tokio::net::TcpStream::connect(address).await.unwrap()).await;
+                let (answer, _stream) = send(&client, method, message, true).await;
+                let answer = answer.await.unwrap();
+                let mut status = answer.headers().get("grpc-status").cloned();
+                let mut body = answer.into_body();
                 let mut bytes = 0;
-                while bytes < least
-                    && status.is_none()
-                    && let Some(frame) = body.frame().await
-                {
-                    match frame.unwrap().into_data() {
-                        Ok(data) => bytes += data.len(),
-                        Err(frame) => {
-                            status = frame.into_trailers().unwrap().get("grpc-status").cloned();
-                        }
+                while bytes < least && status.is_none() {
+                    if let Some(data) = body.data().await {
+                        let data = data.unwrap();
+                        body.flow_control().release_capacity(data.len()).unwrap();
+                        bytes += data.len();
+                    } else {
+                        status = body.trailers().await.unwrap().unwrap().remove("grpc-status");
                     }
                 }
                 ended.send(status).await.unwrap();
@@ -2213,95 +2094,16 @@ mod tests {
         let most = usize::try_from(MOST.load(Ordering::SeqCst)).unwrap();
         assert!((limit / 4..=limit).contains(&most), "{most} bytes were live");
         done.send(true).unwrap();
-        drop(service);
+        accepting.abort();
         for node in nodes {
             node.join().unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while budget.remaining() < limit {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("ended calls release their memory");
+        until("ended calls release their memory", || budget.remaining() == limit).await;
         serving.shutdown_background();
-    }
-
-    /// A served socket and its client, with the pool's only place taken.
-    async fn socket() -> (crate::flight::Socket, tokio::net::TcpStream, Arc<Sockets>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let places = Arc::new(Sockets::new(1, sockets::FIRST_REQUEST));
-        let mut listeners = crate::flight::accepting(vec![listener]);
-        let (client, accepted) = tokio::join!(
-            async { tokio::net::TcpStream::connect(address).await.unwrap() },
-            crate::flight::accept(&mut listeners, &places)
-        );
-        let (io, place) = accepted.unwrap();
-        (crate::flight::Socket::new(io, place), client, places)
-    }
-
-    #[tokio::test]
-    async fn unread_output_alone_ends_the_connection() {
-        let (mut socket, _client, _places) = socket().await;
-        tokio::time::pause();
-        let cx = &mut Context::from_waker(Waker::noop());
-        let budget = budget(1 << 20);
-        let data = Bytes::from(vec![1; crate::flight::WINDOW + 1]);
-        let mut read = output(data.clone(), &socket.outputs, &budget);
-        let mut unread = output(data, &socket.outputs, &budget);
-        socket.connection.request();
-
-        drop(read.frame().await.unwrap().unwrap());
-        let piece = unread.frame().await.unwrap().unwrap();
-        tokio::time::advance(sockets::KEEPALIVE_TIMEOUT).await;
-        socket.poll_deadlines(cx).unwrap();
-        // Both answers have ended, and the unread piece alone is still charged.
-        assert_eq!(budget.limit() - budget.remaining(), crate::flight::WINDOW);
-        for output in [&mut read, &mut unread] {
-            let trailers = output.frame().await.unwrap().unwrap().into_trailers().unwrap();
-            assert_eq!(trailers["grpc-status"], "4");
-        }
-        tokio::time::advance(crate::flight::PIECE_WAIT - sockets::KEEPALIVE_TIMEOUT).await;
-        assert_eq!(socket.poll_deadlines(cx), Err(ErrorKind::TimedOut));
-        drop(piece);
-        assert_eq!(budget.remaining(), budget.limit());
-        tokio::time::advance(Duration::from_secs(1 << 20)).await;
-        socket.poll_deadlines(cx).unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_answer_expiring_at_any_instant_ends_alone() {
-        let (mut socket, _client, _places) = socket().await;
-        let cx = &mut Context::from_waker(Waker::noop());
-        socket.connection.request();
-        let budget = budget(1 << 20);
-        let data = Bytes::from(vec![1; 2 * crate::flight::WINDOW]);
-        let mut sibling = output(data, &socket.outputs, &budget);
-        assert!(sibling.frame().await.unwrap().unwrap().is_data());
-        for wait in 0..5_000 {
-            let until = Instant::now() + Duration::from_nanos(wait);
-            let expiring = Blocked { key: u64::MAX, until, answer: answer(Bytes::new()) };
-            socket.outputs.lock().blocked.push_front(expiring);
-            // The clock passes `until` before, between or within these calls.
-            while socket.outputs.lock().blocked.len() > 1 {
-                socket.poll_deadlines(cx).unwrap();
-            }
-        }
-        assert!(sibling.frame().await.unwrap().unwrap().is_data());
     }
 
     #[tokio::test]
     async fn listeners_share_places_held_until_a_clean_close_ends() {
-        let (mut served, client, places) = socket().await;
-        assert_eq!(places.available(), 0);
-        assert!(futures::poll!(Box::pin(served.shutdown())).is_pending());
-        assert_eq!(places.available(), 0);
-        drop(client);
-        served.shutdown().await.unwrap();
-        drop(served);
-        assert_eq!(places.available(), 1);
-
         let (server, _fast, _control) = idle_server();
         let mut listeners = Vec::new();
         let mut addresses = Vec::new();
@@ -2310,22 +2112,33 @@ mod tests {
             addresses.push(listener.local_addr().unwrap());
             listeners.push(listener);
         }
-        let policy = policy(1, 1 << 20);
-        let places = Arc::clone(&policy.sockets);
-        let serving = tokio::spawn(crate::flight::serve(listeners, server, policy));
+        let (places, serving) = listening(listeners, server, 1, &budget(1 << 20));
+        let free = || places.available() == 1;
         let mut first = open(addresses[0]).await;
         let _ = read_http2_frame(&mut first).await.unwrap();
         let mut second = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
         assert!(!matches!(second.read(&mut [0]).await, Ok(1..)));
-        let _ = read_http2_frame(&mut first).await.unwrap();
-        drop(first);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while places.available() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // A client reads why its connection ended, and gives the place back by closing its side.
+        write_http2_frame(&mut first, 0, 0, 0, &[]).await;
+        let mut last = 0;
+        let end = loop {
+            match read_http2_frame(&mut first).await {
+                Ok((kind, ..)) => last = kind,
+                Err(error) => break error.kind(),
             }
-        })
-        .await
-        .expect("a closed connection frees its place");
+        };
+        assert_eq!((last, end), (7, ErrorKind::UnexpectedEof));
+        assert!(!free());
+        drop(first);
+        until("a closed connection frees its place", free).await;
+
+        let mut old = tokio::net::TcpStream::connect(addresses[1]).await.unwrap();
+        old.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        // reason: the refusal may reset the connection.
+        let refused = async { drop(old.read_to_end(&mut Vec::new()).await) };
+        tokio::time::timeout(sockets::FIRST_REQUEST / 2, refused).await.expect("HTTP/1.1 waits");
+        until("a refused connection frees its place", free).await;
         let _ = read_http2_frame(&mut open(addresses[1]).await).await.unwrap();
         serving.abort();
         let _ = serving.await;
@@ -2971,83 +2784,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn output_copies_chunks_without_pinning_backing_buffer() {
-        let small_dropped = Arc::new(AtomicBool::new(false));
-        let small = Bytes::from_owner(TrackedBytes {
-            data: vec![0x5A_u8; 4096],
-            dropped: Arc::clone(&small_dropped),
-        });
-        let small_start = small.as_ptr().addr();
-        let small_end = small_start + 4096;
-        let outputs = Arc::new(Outputs::default());
+    async fn pieces_are_copied_without_pinning_the_backing_buffer() {
+        let total = crate::flight::PIECE + 64;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let backing = TrackedBytes { data: vec![0xA5; total], dropped: Arc::clone(&dropped) };
         let budget = budget(1 << 20);
-        let mut small_output = output(small, &outputs, &budget);
-        let chunk = small_output.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(chunk.len(), 4096);
-        assert!(
-            !(small_start..small_end).contains(&chunk.as_ptr().addr()),
-            "single-window chunk must copy so shared encoder buffers are never pinned"
-        );
-        assert!(
-            small_dropped.load(Ordering::Acquire),
-            "backing single-window buffer must drop immediately after chunk is polled"
-        );
-        assert_eq!(chunk[0], 0x5A);
-        assert!(small_output.frame().await.is_none());
-
-        let total = crate::flight::WINDOW + 64;
-        let large_dropped = Arc::new(AtomicBool::new(false));
-        let large = Bytes::from_owner(TrackedBytes {
-            data: vec![0xA5_u8; total],
-            dropped: Arc::clone(&large_dropped),
-        });
-        let large_start = large.as_ptr().addr();
-        let large_end = large_start + total;
-        let mut large_output = output(large, &outputs, &budget);
-        let first = large_output.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(first.len(), crate::flight::WINDOW);
-        let first_addr = first.as_ptr().addr();
-        assert!(
-            !(large_start..large_end).contains(&first_addr),
-            "first chunk of multi-window frame must copy to avoid pinning"
-        );
-        assert!(!large_dropped.load(Ordering::Acquire));
-
-        let second = large_output.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(second.len(), 64);
-        let second_addr = second.as_ptr().addr();
-        assert!(
-            !(large_start..large_end).contains(&second_addr),
-            "final chunk of multi-window frame must copy to avoid pinning"
-        );
-        assert!(
-            large_dropped.load(Ordering::Acquire),
-            "backing multi-window buffer must drop immediately after final chunk is polled"
-        );
-        assert_eq!(first[0], 0xA5);
-        assert_eq!(second[0], 0xA5);
-        assert!(large_output.frame().await.is_none());
+        let mut copied = answer(Bytes::from_owner(backing), false, &budget);
+        let first = piece(&mut copied).await;
+        assert!(!dropped.load(Ordering::Acquire));
+        let second = piece(&mut copied).await;
+        assert!(dropped.load(Ordering::Acquire));
+        assert_eq!((first.0.len(), second.0.len()), (crate::flight::PIECE, 64));
+        assert!(first.0.iter().chain(&second.0).all(|byte| *byte == 0xA5));
+        assert!(matches!(copied.next().await, Ok(Part::Trailers(_))));
 
         // Each piece is charged until it drops, however its answer fares.
-        drop((small_output, large_output));
-        assert_eq!(budget.limit() - budget.remaining(), 4096 + total);
-        drop((chunk, first, second));
+        drop(copied);
+        assert_eq!(budget.limit() - budget.remaining(), total);
+        drop((first, second));
         assert_eq!(budget.remaining(), budget.limit());
 
-        // A refused answer ends in its trailers, with the rest of its bytes unsent.
-        let mut refused = output(Bytes::from(vec![0; total]), &outputs, &budget);
-        assert!(refused.frame().await.unwrap().unwrap().is_data());
-        assert!(!refused.is_end_stream());
-        let held = Memory::try_new(&budget, budget.remaining()).unwrap();
-        let trailers = refused.frame().await.unwrap().unwrap().into_trailers().unwrap();
-        assert_eq!(trailers["grpc-status"], "8");
-        drop(held);
-        assert!(refused.is_end_stream());
-        assert!(refused.frame().await.is_none());
+        let mut refused = answer(vec![0; total].into(), false, &budget);
+        let _first = piece(&mut refused).await;
+        let _held = Memory::try_new(&budget, budget.remaining()).unwrap();
+        let Err(status) = refused.next().await else { panic!("the budget has no room") };
+        assert_eq!(status.code(), Code::ResourceExhausted);
     }
 
     #[tokio::test]
-    async fn input_and_output_await_background_grower_before_yielding() {
+    async fn answers_and_requests_await_the_background_grower() {
         let budget = Arc::new(
             Budget::with_account(
                 1 << 20,
@@ -3057,41 +2822,20 @@ mod tests {
             .unwrap()
             .with_grower(),
         );
-        let mut cx = Context::from_waker(Waker::noop());
+        let grown = || budget.step_grower(|_target| true).is_some();
 
-        // Input yields Pending while the grower runs, then delivers the frame once granted.
-        let payload = message(&sql_ticket("SELECT 1"));
-        let request = Memory::try_new(&budget, 0).unwrap();
-        let mut input = crate::flight::Input {
-            body: Body::new(Full::new(payload.clone()).map_err(|never| match never {})),
-            messages: crate::flight::Messages::default(),
-            call: Arc::new(Call { request, ..Default::default() }),
-            pending: None,
-            deadline: Box::pin(tokio::time::sleep(sockets::FIRST_REQUEST)),
-            first_request: sockets::FIRST_REQUEST,
-        };
-        assert!(Pin::new(&mut input).poll_frame(&mut cx).is_pending());
-        assert!(
-            budget.step_grower(|_target| true).is_some(),
-            "input must trigger background grower"
-        );
-        let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut input).poll_frame(&mut cx) else {
-            panic!("granted grower must release pending input frame");
-        };
-        assert_eq!(frame.into_data().unwrap(), payload);
-        drop(input);
+        let mut waiting = answer(vec![0x7E; 4096].into(), false, &budget);
+        let mut next = Box::pin(piece(&mut waiting));
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(grown(), "a piece must trigger the background grower");
+        assert_eq!(next.await.0.len(), 4096);
 
-        // Output piece charging yields Pending while the grower runs, then delivers the piece.
-        let outputs = Arc::new(Outputs::default());
-        let mut answer_output = output(Bytes::from(vec![0x7E_u8; 4096]), &outputs, &budget);
-        assert!(Pin::new(&mut answer_output).poll_frame(&mut cx).is_pending());
-        assert!(
-            budget.step_grower(|_target| true).is_some(),
-            "output must trigger background grower"
-        );
-        let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut answer_output).poll_frame(&mut cx) else {
-            panic!("granted grower must release pending output piece");
-        };
-        assert_eq!(frame.into_data().unwrap().len(), 4096);
+        let (server, _fast, _control) = idle_server();
+        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let client = client(&service).await;
+        let (answer, _stream) = send(&client, "ListActions", message(&Empty {}), true).await;
+        until("the call triggers the background grower", grown).await;
+        until("its message triggers the background grower", grown).await;
+        assert!(!answer.await.unwrap().headers().contains_key("grpc-status"));
     }
 }

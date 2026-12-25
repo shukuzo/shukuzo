@@ -61,7 +61,7 @@ fn main() -> ExitCode {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     runtime.block_on(async {
         serve_boundary_streams_real_worker_over_boundary_lease().await;
-        unread_flight_output_releases_its_statement().await;
+        a_paused_reader_ends_alone().await;
         first_complete_message_keeps_a_stream_open().await;
         answered_streams_keep_the_connection_for_a_later_request().await;
         immediate_follow_up_after_end_or_cancel_sees_released_grant().await;
@@ -162,7 +162,7 @@ async fn start(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        shukuzo_flight::flight::serve_serving(vec![listener], server, first_request).await.unwrap();
+        shukuzo_flight::flight::serve_serving(vec![listener], server, first_request).await;
     });
     (address, task)
 }
@@ -350,25 +350,32 @@ async fn serve_boundary_streams_real_worker_over_boundary_lease() {
     let _ = supervisor_task.await;
 }
 
-async fn unread_flight_output_releases_its_statement() {
+async fn a_paused_reader_ends_alone() {
     let (_directory, store) = store();
     let registry = Registry::default();
     let metrics = Metrics::register(&registry).unwrap();
-    let ended = || {
-        registry
-            .gather()
-            .iter()
-            .find(|family| family.get_name() == "shukuzo_sql_statement_seconds")
-            .unwrap()
-            .get_metric()[0]
-            .get_histogram()
-            .get_sample_count()
+    let ended = async |statements| {
+        let count = || {
+            registry
+                .gather()
+                .iter()
+                .find(|family| family.get_name() == "shukuzo_sql_statement_seconds")
+                .unwrap()
+                .get_metric()[0]
+                .get_histogram()
+                .get_sample_count()
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while count() != statements {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a DoGet still holds its statement, or ended before it was read");
     };
     let (server, supervisor, loopback) = server_over(store, Some(metrics)).await;
     let (address, task) = start(server, sockets::FIRST_REQUEST).await;
     let mut socket = open(address).await;
-    let mut unread = open(address).await;
-    let opened = tokio::time::Instant::now();
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
         .unwrap()
         .initial_stream_window_size(WINDOW);
@@ -378,13 +385,31 @@ async fn unread_flight_output_releases_its_statement() {
     let descriptor = series(rows);
     let info = client.get_flight_info(descriptor.clone()).await.unwrap().into_inner();
     let ticket = info.endpoint.first().unwrap().ticket.clone().unwrap();
-    let stalled = client.do_get(ticket.clone()).await.unwrap().into_inner();
-    let stalled_web = web(&mut channel, &ticket).await;
+    let paused = client.do_get(ticket.clone()).await.unwrap().into_inner();
+    let paused_web = web(&mut channel, &ticket).await;
     let reset = client.do_get(ticket.clone()).await.unwrap().into_inner();
-    let schema = client.get_schema(descriptor).await.unwrap().into_inner();
+    let opened = tokio::time::Instant::now();
+    let schema = client.get_schema(descriptor.clone()).await.unwrap().into_inner();
     assert!(!schema.schema.is_empty());
-    assert_eq!(ended(), 0);
-    call(&mut unread, "DoGet", 1, &ticket).await;
+    ended(0).await;
+    drop(reset);
+    ended(1).await;
+
+    // The other calls of its connection, many short ones and a long one.
+    let others = async || {
+        let short = (0..32).map(async |_| {
+            let answer = client.clone().get_schema(descriptor.clone()).await;
+            assert_eq!(answer.unwrap().into_inner(), schema);
+        });
+        let long = async {
+            let answer = client.clone().do_get(ticket.clone()).await.unwrap().into_inner();
+            let batches = FlightRecordBatchStream::new_from_flight_data(answer.map_err(Into::into));
+            let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), rows);
+        };
+        let _: (Vec<()>, ()) = tokio::join!(futures::future::join_all(short), long);
+    };
+    others().await;
     call(&mut socket, "DoGet", 1, &ticket).await;
     let received = shukuzo_test_utils::wait::completed(
         "DoGet finishes as the reader grants a window at a time",
@@ -392,15 +417,10 @@ async fn unread_flight_output_releases_its_statement() {
     )
     .await;
     assert_eq!(row_count(&received).await, rows);
-    // The reader can see its answer end before the server has dropped that answer.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while ended() < 5 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("an unread DoGet still holds its statement");
-    let status = stalled.try_collect::<Vec<_>>().await.unwrap_err();
+    tokio::time::sleep_until(opened + sockets::KEEPALIVE + Duration::from_secs(1)).await;
+    ended(5).await;
+    others().await;
+    let status = paused.try_collect::<Vec<_>>().await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert_eq!(
         status.message(),
@@ -410,13 +430,9 @@ async fn unread_flight_output_releases_its_statement() {
         )
     );
     // Trailers would be one more message for a client that takes none.
-    let _reset = stalled_web.into_body().collect().await.unwrap_err();
-    drop(reset);
+    let _reset = paused_web.into_body().collect().await.unwrap_err();
+    others().await;
     drop((client, channel));
-    // HTTP/2 still holds the piece the raw client has no window for; its connection frees it.
-    ping(&mut unread).await;
-    tokio::time::sleep_until(opened + sockets::KEEPALIVE).await;
-    closed(&mut unread).await;
     task.abort();
     let _ = task.await;
     drop(loopback);

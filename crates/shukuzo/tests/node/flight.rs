@@ -225,7 +225,7 @@ async fn start(store: Arc<Store>) -> (String, Serving) {
     let task = Serving::new(async move {
         let server = sql.server();
         let _keep = sql;
-        flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await.unwrap();
+        flight::serve_serving(vec![listener], server, Duration::from_secs(10)).await;
     });
     (uri, task)
 }
