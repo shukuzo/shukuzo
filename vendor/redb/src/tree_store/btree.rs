@@ -201,7 +201,9 @@ impl UntypedBtreeMut {
 
     fn finalize_dirty_checksums_helper(&mut self, page_number: PageNumber) -> Result<Checksum> {
         assert!(self.page_allocator.uncommitted(page_number));
-        let mut page = self.page_allocator.get_page_mut(page_number)?;
+        // A leaf is only read here, so one that the write buffer already wrote out is not written
+        // again.
+        let page = self.page_allocator.get_page(page_number, PageHint::None)?;
 
         match page.memory()[0] {
             LEAF => leaf_checksum(&page, self.key_width, self.value_width),
@@ -218,7 +220,9 @@ impl UntypedBtreeMut {
                         new_children.push(None);
                     }
                 }
+                drop(page);
 
+                let mut page = self.page_allocator.get_page_mut(page_number)?;
                 let mut mutator = BranchMutator::new(page.memory_mut());
                 for (child_index, child_page, child_checksum) in new_children.into_iter().flatten()
                 {

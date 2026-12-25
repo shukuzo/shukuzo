@@ -1,4 +1,4 @@
-//! Regression test for a crash during a transaction that grows the database file.
+//! Tests of what a crash during a commit leaves behind, on a backend that keeps only what was synced.
 //!
 //! `grow()` extends the file with `set_len` and a subsequent commit writes a header that names
 //! pages in the grown part. If a crash persisted that header but not the file extension, recovery
@@ -6,11 +6,15 @@
 //! fall back to the previous commit, and every later open failed -- permanent data loss -- even
 //! though the previous durable state was intact. The fix makes the file extension durable before
 //! a header that carries it is written.
+//!
+//! A transaction larger than the write buffer writes pages out before its commit. Such a leaf is
+//! final, so the commit reads it for its checksum and does not write it again.
 
 #[cfg(feature = "experimental-api-5")]
 use redb::ReadableTable;
 use redb::backends::InMemoryBackend;
 use redb::{Database, ReadableDatabase, StorageBackend, TableDefinition};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +32,16 @@ struct CrashState {
     syncs: u64,
     // Once `syncs` reaches this value, syncs stop advancing `durable` (the simulated crash point).
     freeze_from: Option<u64>,
+    // `live` as the sync at the crash point found it.
+    unsynced: Vec<u8>,
+    // The offset of every write.
+    writes: Vec<u64>,
+}
+
+impl CrashState {
+    fn frozen(&self) -> bool {
+        self.freeze_from.is_some_and(|f| self.syncs >= f)
+    }
 }
 
 // A backend that can reconstruct the file image left by a crash in which the header write reached
@@ -55,6 +69,18 @@ impl CrashBackend {
             image[..state.last_header.len()].copy_from_slice(&state.last_header);
         }
         image
+    }
+
+    // The opposite crash: every write before it reached the disk except the header's.
+    fn crash_image_without_header(&self) -> Vec<u8> {
+        let state = self.state.lock().unwrap();
+        let mut image = state.unsynced.clone();
+        image[..state.last_header.len()].copy_from_slice(&state.durable[..state.last_header.len()]);
+        image
+    }
+
+    fn take_writes(&self) -> Vec<u64> {
+        std::mem::take(&mut self.state.lock().unwrap().writes)
     }
 }
 
@@ -85,8 +111,10 @@ impl StorageBackend for CrashBackend {
     fn sync_data(&self) -> Result<(), std::io::Error> {
         let mut state = self.state.lock().unwrap();
         state.syncs += 1;
-        if state.freeze_from.is_none_or(|f| state.syncs < f) {
+        if !state.frozen() {
             state.durable = state.live.clone();
+        } else if state.freeze_from == Some(state.syncs) {
+            state.unsynced = state.live.clone();
         }
         Ok(())
     }
@@ -98,7 +126,8 @@ impl StorageBackend for CrashBackend {
             state.live.resize(offset + data.len(), 0);
         }
         state.live[offset..offset + data.len()].copy_from_slice(data);
-        if offset == 0 {
+        state.writes.push(offset as u64);
+        if offset == 0 && !state.frozen() {
             state.last_header = data.to_vec();
         }
         Ok(())
@@ -124,6 +153,93 @@ fn workload(db: &Database) {
         }
     }
     txn.commit().unwrap();
+}
+
+fn recover(image: &[u8]) -> Database {
+    let recovered = InMemoryBackend::new();
+    recovered.set_len(image.len() as u64).unwrap();
+    recovered.write(0, image).unwrap();
+    Database::builder()
+        .create_with_backend(recovered)
+        .expect("database must be recoverable after a crash during a commit")
+}
+
+const EVICTING_KEYS: u64 = 4000;
+
+// Rewrites every row in one transaction, larger than the write buffer of `evicting_database`.
+fn rewrite(db: &Database, fill: u8, quick_repair: bool) {
+    let mut txn = db.begin_write().unwrap();
+    txn.set_quick_repair(quick_repair);
+    {
+        let mut table = txn.open_table(TABLE).unwrap();
+        for k in 0..EVICTING_KEYS {
+            table.insert(&k, [fill; 1000].as_slice()).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+}
+
+fn evicting_database(backend: &CrashBackend) -> Database {
+    Database::builder()
+        .set_cache_size(1024 * 1024)
+        .create_with_backend(backend.clone())
+        .unwrap()
+}
+
+#[test]
+fn crash_during_evicting_commit_is_recoverable() {
+    for quick_repair in [false, true] {
+        let probe = CrashBackend::default();
+        let (before, after) = {
+            let db = evicting_database(&probe);
+            rewrite(&db, 1, quick_repair);
+            let before = probe.syncs();
+            rewrite(&db, 2, quick_repair);
+            (before, probe.syncs())
+        };
+        assert!(after > before);
+
+        for sync in before + 1..=after {
+            let backend = CrashBackend::default();
+            backend.freeze_at(sync);
+            {
+                let db = evicting_database(&backend);
+                rewrite(&db, 1, quick_repair);
+                rewrite(&db, 2, quick_repair);
+            }
+            for image in [backend.crash_image(), backend.crash_image_without_header()] {
+                let mut db = recover(&image);
+                {
+                    let txn = db.begin_read().unwrap();
+                    let table = txn.open_table(TABLE).unwrap();
+                    let fill = table.get(&0).unwrap().unwrap().value()[0];
+                    assert!(fill == 1 || fill == 2);
+                    for k in 0..EVICTING_KEYS {
+                        assert_eq!(table.get(&k).unwrap().unwrap().value(), [fill; 1000]);
+                    }
+                }
+                assert!(db.check_integrity().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn evicted_leaves_are_written_once() {
+    let backend = CrashBackend::default();
+    let db = evicting_database(&backend);
+    rewrite(&db, 1, true);
+    backend.take_writes();
+    rewrite(&db, 2, true);
+    let writes = backend.take_writes();
+    let pages = writes.iter().collect::<HashSet<_>>().len();
+    // Branches and the header are written again; there is one branch for many leaves.
+    assert!(pages > 1000);
+    assert!(
+        writes.len() < pages + pages / 10,
+        "{} writes of {pages} pages",
+        writes.len()
+    );
 }
 
 #[test]
@@ -153,12 +269,7 @@ fn crash_during_growing_commit_is_recoverable() {
 
     // The recovered database must open and expose a valid committed state. The baseline commit was
     // durable before the file grew, so its data must survive.
-    let recovered = InMemoryBackend::new();
-    recovered.set_len(image.len() as u64).unwrap();
-    recovered.write(0, &image).unwrap();
-    let mut db = Database::builder()
-        .create_with_backend(recovered)
-        .expect("database must be recoverable after a crash during a file-growing commit");
+    let mut db = recover(&image);
     {
         let txn = db.begin_read().unwrap();
         let table = txn.open_table(TABLE).unwrap();

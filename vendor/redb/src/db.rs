@@ -1691,7 +1691,7 @@ mod test {
         let tmpfile = crate::create_tempfile();
         let (file, path) = tmpfile.into_parts();
 
-        let backend = FailingBackend::new(FileBackend::new(file).unwrap(), 20);
+        let backend = FailingBackend::new(FileBackend::new(file).unwrap(), 18);
         let db = Database::builder()
             .set_cache_size(12686)
             .set_page_size(8 * 1024)
