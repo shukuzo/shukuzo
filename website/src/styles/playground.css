@@ -1,0 +1,306 @@
+/* The SQL playground. Its rows and controls are drawn by script, so its
+   styles are plain and stand under .playground. */
+
+/* The list and the rows take the height that is left, and scroll in it. */
+.playground {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  gap: 3rem;
+  padding-block: 1rem;
+}
+.playground section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.playground section > * {
+  flex: none;
+}
+html:not(.js) .playground :is(nav, section) {
+  display: none;
+}
+.playground :is(h1, h2) {
+  overflow-wrap: break-word;
+  font-size: var(--size-subheading);
+}
+.playground :is(input, select, textarea) {
+  width: 100%;
+  margin: 0;
+  padding: 0.4375rem 0.75rem;
+  border: 0;
+  border-radius: 0;
+  background: var(--tint);
+  clip-path: var(--cut);
+  color: var(--text-ink);
+  font: inherit;
+  font-size: var(--size-body);
+  appearance: none;
+}
+/* The arrow of a list, in three rows of pixels. */
+.playground select {
+  --row: linear-gradient(var(--ink), var(--ink)) no-repeat;
+  background:
+    var(--row) right 0.75rem top calc(50% - 2px) / 10px 2px,
+    var(--row) right calc(0.75rem + 2px) top 50% / 6px 2px,
+    var(--row) right calc(0.75rem + 4px) top calc(50% + 2px) / 2px 2px,
+    var(--tint);
+}
+/* The cut would clip an outline, so a field's focus is a line inside. */
+.playground :is(input, select, textarea):focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 var(--line) var(--ink);
+}
+.playground ::placeholder {
+  color: var(--text-soft);
+  opacity: 1;
+}
+
+/* ---- The list ---- */
+
+.playground nav {
+  overflow-y: auto;
+}
+.playground nav input {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  margin-top: 0.75rem;
+}
+.playground ul {
+  margin: 0.75rem 0;
+  padding: 0;
+  list-style: none;
+}
+.playground nav :is(a, summary, h3, p) {
+  padding: 0.375rem 0.75rem;
+}
+.playground nav a {
+  display: block;
+  overflow-wrap: break-word;
+  color: var(--ink);
+  text-decoration: none;
+}
+.playground nav a:hover {
+  background: var(--tint);
+}
+.playground nav a[aria-current] {
+  --select-ground: var(--field);
+  --select-ink: var(--ink);
+  background: var(--ink);
+  color: var(--field);
+}
+/* What the chain says of it, in two lines at most. */
+.playground nav a span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-soft);
+  font-size: var(--size-small);
+  line-height: 1.4;
+}
+.playground summary {
+  color: var(--ink);
+  font-weight: 600;
+  cursor: pointer;
+}
+.playground h3 {
+  color: var(--text-soft);
+  font-family: var(--text);
+  font-size: var(--size-small);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.playground details ul {
+  margin: 0 0 0.5rem;
+}
+
+/* ---- What was picked, and its controls ---- */
+
+/* Of a long description two lines and a half show, so that it scrolls is seen. */
+.playground [data-about] p {
+  max-width: 44rem;
+  max-height: 4em;
+  overflow-y: auto;
+  color: var(--text-soft);
+}
+.playground [data-controls] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem 1rem;
+}
+.playground label {
+  flex: 1 1 8rem;
+  max-width: 16rem;
+  color: var(--text-soft);
+  font-size: var(--size-small);
+}
+.playground [data-controls] p {
+  display: flex;
+  gap: 1rem;
+  padding-block: 0.4375rem;
+}
+.playground [data-controls] a[aria-current] {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* ---- The statement ---- */
+
+/* On a low screen it gives its height to the rows, and scrolls. */
+.playground textarea {
+  --step: var(--step-panel);
+  flex: 0 1 auto;
+  min-height: 3.25rem;
+  padding: 0.9375rem 1.25rem;
+  field-sizing: content;
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  letter-spacing: 0.02em;
+  line-height: 1.7;
+  resize: none;
+}
+.playground .buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1.25rem;
+  color: var(--text-soft);
+}
+.playground [data-status] {
+  flex: 1 1 10rem;
+  max-height: 6rem;
+  overflow-y: auto;
+}
+.playground [data-copies] {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.playground [data-copy] {
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ---- The rows ---- */
+
+.playground [data-rows] {
+  flex: 1 1 0;
+  min-height: 11rem;
+  overflow: auto;
+}
+.playground [data-waiting] {
+  opacity: 0.4;
+}
+.playground table {
+  border-spacing: 0;
+  font-family: var(--mono);
+  font-size: var(--size-small);
+  line-height: 1.4;
+}
+.playground :is(th, td) {
+  padding: 0.5rem 1.5rem 0.5rem 0;
+  border-bottom: 1px solid var(--rule-faint);
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+/* A long value shows its start; a click opens it. */
+.playground td:not(.number) {
+  max-width: 30ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.playground td.open:not(.number) {
+  max-width: none;
+}
+.playground .number {
+  text-align: right;
+}
+/* One value stands beside its name, and wraps. */
+.playground .single :is(th, td) {
+  max-width: none;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
+  cursor: auto;
+}
+.playground th {
+  color: var(--ink);
+  font-weight: 600;
+}
+.playground th span {
+  color: var(--text-soft);
+  font-weight: 400;
+}
+.playground thead th {
+  position: sticky;
+  top: 0;
+  border-color: var(--rule);
+  background: var(--field);
+}
+.playground th div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.playground th a {
+  text-decoration: none;
+}
+.playground th[aria-sort] a:first-child::after {
+  content: ' ↑';
+}
+.playground th[aria-sort='descending'] a:first-child::after {
+  content: ' ↓';
+}
+.playground th input {
+  min-width: 7rem;
+  margin-top: 0.375rem;
+  padding: 0.25rem 0.5rem;
+  font-family: var(--text);
+  font-weight: 400;
+}
+
+@media (min-width: 64rem) {
+  .playground {
+    grid-template-columns: 18rem minmax(0, 1fr);
+  }
+  .playground h2 a {
+    display: none;
+  }
+}
+/* A narrow screen shows the list until something is picked; the arrow before
+   its name leads back. */
+@media (width < 64rem) {
+  .playground {
+    padding-block: 0.75rem;
+  }
+  .playground section {
+    gap: 0.5rem;
+  }
+  .playground:not(.picked) section,
+  .playground.picked nav {
+    display: none;
+  }
+  .playground h2 {
+    font-size: var(--size-lede);
+  }
+  .playground h2 a {
+    padding-block: 0.75rem;
+    text-decoration: none;
+  }
+  .playground [data-controls] p {
+    flex-basis: 100%;
+    padding-block: 0;
+  }
+}
