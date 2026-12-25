@@ -66,6 +66,7 @@ pub(crate) fn main() -> ExitCode {
         answered_streams_keep_the_connection_for_a_later_request().await;
         immediate_follow_up_after_end_or_cancel_sees_released_grant().await;
         a_web_answer_carries_its_trailers_in_the_body().await;
+        every_client_of_many_is_answered().await;
     });
     println!("shukuzo-flight integration tests: ok");
     ExitCode::SUCCESS
@@ -742,6 +743,26 @@ async fn a_web_answer_carries_its_trailers_in_the_body() {
         assert!(trailers.contains(status) && trailers.contains(detail), "{trailers}");
     }
     drop(channel);
+    task.abort();
+    let _ = task.await;
+    drop(loopback);
+    let _ = supervisor.await;
+}
+
+async fn every_client_of_many_is_answered() {
+    let (_directory, store) = store();
+    let (server, supervisor, loopback) = server_over(store, None).await;
+    let (address, task) = start(server, sockets::FIRST_REQUEST).await;
+    let clients = (0..200).map(async |_| {
+        let endpoint =
+            tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+        let mut client = FlightServiceClient::new(endpoint.connect().await.unwrap());
+        let ticket = Ticket::new(sql_descriptor("SELECT 1").cmd);
+        let answer = client.do_get(ticket).await.unwrap().into_inner();
+        let batches = FlightRecordBatchStream::new_from_flight_data(answer.map_err(Into::into));
+        assert_eq!(batches.try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    });
+    let _: Vec<()> = futures::future::join_all(clients).await;
     task.abort();
     let _ = task.await;
     drop(loopback);

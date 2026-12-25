@@ -236,7 +236,7 @@ impl flight::StatementBackend for WorkerBackend {
         &self,
         at: Option<&flight::BlockTarget>,
         task: shukuzo_sql::boundary::Task,
-        _reply: Arc<flight::Memory>,
+        _call: Arc<flight::Call>,
         metrics: Option<Arc<Metrics>>,
     ) -> flight::SingleFuture {
         let backend = self.clone();
@@ -303,7 +303,7 @@ impl flight::StatementBackend for WorkerBackend {
         &self,
         at: Option<&flight::BlockTarget>,
         query: shukuzo_sql::boundary::QueryPayload,
-        _reply: Arc<flight::Memory>,
+        _call: Arc<flight::Call>,
         metrics: Option<Arc<Metrics>>,
         timers: (Option<flight::HistogramTimer>, Option<flight::HistogramTimer>),
     ) -> flight::DataStream {
