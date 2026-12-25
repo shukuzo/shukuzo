@@ -250,35 +250,18 @@ const home = Astro.url.pathname === '/';
       display: list-item;
     }
   }
-  /* A documentation page under 600px starts a node from its menu, where
-     Quick start comes first; the bar keeps the name and the theme. */
+  /* Under 600px the bar leaves out "Start a node". */
   @media (max-width: 37.5rem) {
-    .docs .actions .button {
+    .actions .button {
       display: none;
     }
   }
-  /* Phones keep the name, Docs, the button and the switch on one row: the
-     button's sides narrow first, then the gaps and the switch's margin. */
   @media (max-width: 24rem) {
     .bar {
       column-gap: 0.75rem;
     }
-    .actions .button {
-      padding-inline: 0.625em;
-    }
-  }
-  /* The narrowest phones set Docs and the button a size smaller. */
-  @media (max-width: 21rem) {
-    .bar {
-      column-gap: 0.5rem;
-    }
-    .brand {
-      gap: 0.5rem;
-    }
-    /* The hero's own "Read the docs" button sits just below, so the
-       smallest phones drop the bar's link and keep the row uncrowded. */
-    nav {
-      display: none;
+    ul {
+      gap: 1rem;
     }
   }
 </style>

@@ -22,10 +22,11 @@ import { ports } from '../site';
     text="A Subtensor node with 10× less disk, less memory, 12× the JSON-RPC throughput and SQL built in."
     start={{ href: '#start', label: 'Start a node' }}
     docs={{ href: '/docs', label: 'Read the docs' }}
+    ours={{ text: 'Or query ours at', href: '/docs/public-node', label: 'finney.shukuzo.org' }}
     stats={[
       { value: String(archive.oursGb), unit: 'GB', label: 'the whole chain on disk', note: 'about 4.3 TB on node-subtensor' },
       { value: '12×', label: 'JSON-RPC throughput', note: '34,088 vs 2,781 req/s on 4 cores' },
-      { value: '1,926', label: 'SQL tables, ready to query', note: 'none on node-subtensor' },
+      { value: '2,000+', label: 'SQL tables, ready to query', note: 'none on node-subtensor' },
     ]}
   />
 
@@ -82,7 +83,7 @@ import { ports } from '../site';
     id="query"
     name="Queryable"
     title="SQL instead of an indexer"
-    line="Chain data sits under hashed keys and events are gone a block later, so teams build indexers to read them. Shukuzo decodes storage, calls and events into 1,926 SQL tables and 1,139 routines with no schema to write."
+    line="Chain data sits under hashed keys and events are gone a block later, so teams build indexers to read them. Shukuzo decodes storage, calls and events into SQL tables with no schema to write."
   >
     <div class="piece">
       <Drawing name="SqlDesk" width={1200} height={600} />
@@ -125,7 +126,7 @@ import { ports } from '../site';
     <Points
       items={[
         { title: 'Every state root checked', text: 'Every kept block is checked against its header before the store commits it.' },
-        { title: '196 runtime versions', text: 'From Finney genesis through spec 508, with Aura, BABE and post-quantum consensus.' },
+        { title: 'Every runtime version', text: 'From Finney genesis to today, with Aura, BABE and post-quantum consensus.' },
         { title: 'Proofs anyone can check', text: '`shukuzo verify` checks a proof, finality included, against the chain spec alone.' },
         { title: 'Run a local chain', text: 'Test your app with Aura or seal blocks on demand.' },
       ]}

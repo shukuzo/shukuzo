@@ -44,7 +44,7 @@ Shukuzo builds on one pinned revision of Subtensor's Polkadot SDK and keeps no f
 
 Finney uses Aura for blocks and GRANDPA for finality. Shukuzo checks Aura and BABE headers and supports legacy and post-quantum Aura and GRANDPA keys. A block it [authors](/docs/cli#run-a-local-chain) executes once and enters the same checked store as a peer block. The node saves its GRANDPA votes before sending them.
 
-Runtime code runs on Shukuzo's executor, built on Substrate's Wasmtime configuration, allocator and host functions, and gives the same state roots as Substrate's executor across all 196 Finney runtimes.
+Runtime code runs on Shukuzo's executor, built on Substrate's Wasmtime configuration, allocator and host functions, and gives the same state roots as Substrate's executor in every Finney runtime.
 
 ## What the node serves
 

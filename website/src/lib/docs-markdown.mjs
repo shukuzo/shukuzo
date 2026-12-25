@@ -81,8 +81,6 @@ function sqlLine(line) {
   return span('line', children);
 }
 
-const copied = new Set(['sh', 'sql', 'ini', 'json']);
-
 // A line of code as words that wrap whole. A line breaks at its spaces. A run
 // of non-space characters the browser might also break inside, after a hyphen,
 // a slash or an ellipsis, or one long enough to need breaking, is one `w` that
@@ -164,7 +162,7 @@ function codeBlock(node, ctx) {
   const marked = lang === 'sh' ? shellLines(lines) : lang === 'sql' ? lines.map(sqlLine) : lines.map((line) => span('line', [text(line)]));
   // Each line is a block of its own, so a long one wraps under itself.
   const body = marked.map((line) => hung(line, lang));
-  const copy = copied.has(lang) ? [el('button', { type: 'button', className: ['copy'] }, [text('Copy')])] : [];
+  const copy = lang === 'text' ? [] : [el('button', { type: 'button', className: ['copy'] }, [text('Copy')])];
   return el('div', { className: ['code'], dataLang: lang }, [el('pre', {}, [...copy, el('code', {}, body)])]);
 }
 

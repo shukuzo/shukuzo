@@ -37,6 +37,7 @@ export const groups: NavGroup[] = [
   {
     name: 'Query',
     pages: [
+      { slug: 'public-node', title: 'Public node' },
       { slug: 'sql', title: 'SQL' },
       { slug: 'relations', title: 'Relations' },
       { slug: 'storage-entries', title: 'Storage entries' },

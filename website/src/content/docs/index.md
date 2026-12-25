@@ -40,6 +40,7 @@ Your own node answers JSON-RPC locally with no default rate limit and keeps as m
 
 ## Query
 
+- [Public node](/docs/public-node): query ours, with nothing to install
 - [SQL](/docs/sql): connect, run statements, export results
 - [Relations](/docs/relations): every table and its columns
 - [Storage entries](/docs/storage-entries): every entry as a table, and Bittensor's reads

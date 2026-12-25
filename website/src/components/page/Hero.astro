@@ -9,6 +9,7 @@
 //   text: string        one paragraph under the headline; *starred* words
 //                       are stressed, backticked spans are code
 //   start, docs: { href: string; label: string }   the two buttons
+//   ours: { text, href, label: string }            the line under them
 //   stats: Stats items
 import Drawing from './Drawing.astro';
 import Stats from '../Stats.astro';
@@ -19,9 +20,10 @@ interface Props {
   text: string;
   start: { href: string; label: string };
   docs: { href: string; label: string };
+  ours: { text: string; href: string; label: string };
   stats: { value: string; unit?: string; label: string; note?: string }[];
 }
-const { headline, text, start, docs, stats } = Astro.props;
+const { headline, text, start, docs, ours, stats } = Astro.props;
 ---
 
 <section class="hero-section wrap" aria-labelledby="headline">
@@ -35,6 +37,7 @@ const { headline, text, start, docs, stats } = Astro.props;
         <a class="button" href={start.href}>{start.label}</a>
         <a class="button quiet" href={docs.href}>{docs.label}</a>
       </div>
+      <p class="ours">{ours.text} <a href={ours.href}>{ours.label}</a></p>
     </div>
     <div class="art">
       <Drawing name="HeroKura" width={760} height={520} />
@@ -86,6 +89,20 @@ const { headline, text, start, docs, stats } = Astro.props;
   .buttons .button {
     min-height: 2.75rem;
     padding-inline: 1.25em;
+  }
+  .ours {
+    margin-top: 1.125rem;
+    color: var(--text-soft);
+  }
+  /* The touch target is taller than the line it stands in. */
+  .ours a {
+    position: relative;
+    font-weight: 600;
+  }
+  .ours a::after {
+    content: '';
+    position: absolute;
+    inset: -0.625rem 0;
   }
 
   /* Wide screens: the words in half the width, so each headline phrase

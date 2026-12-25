@@ -51,7 +51,7 @@ End each SQL statement with `;`. Prompt commands take one line:
 | `\help` | Print prompt commands |
 | `\quit` | Exit (or Ctrl-D) |
 
-Four catalogs group relations at the selected block: `chain` (default, fixed tables and current storage), `changes`, `events` and `calls`, holding 1,926 tables and 1,139 routines on Finney at spec 508 ([Relations](/docs/relations)).
+Four catalogs group relations at the selected block: `chain` (default, fixed tables and current storage), `changes`, `events` and `calls` ([Relations](/docs/relations)).
 
 Names keep their case without quotes: `SubtensorModule.TotalHotkeyAlpha`, `changes.SubtensorModule.SubnetTAO`, `events.System.ExtrinsicFailed`. `DESCRIBE` and `information_schema.{tables,columns,routines,parameters}` show schemas without a scan:
 

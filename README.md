@@ -37,6 +37,8 @@ Connect `btcli` or the Bittensor SDK to `ws://127.0.0.1:9944`, ADBC and `pyarrow
 shukuzo query "SELECT block, timestamp, encode(hash, 'hex') AS hash FROM blocks ORDER BY block DESC LIMIT 5"
 ```
 
+To try it without a node of your own, point the same tools at our [public node](https://shukuzo.org/docs/public-node), `finney.shukuzo.org`.
+
 ## Benchmarks
 
 Measured on Finney against `node-subtensor` on the same hardware ([methodology](https://shukuzo.org/docs/numbers)).
@@ -49,7 +51,7 @@ Measured on Finney against `node-subtensor` on the same hardware ([methodology](
 | RPC p99 latency (64 clients) | **10.5 ms** | 156 ms |
 | Peak RAM under RPC load | **562 MB** | 2.90 GB |
 | 10,000 WebSocket subscriptions | **802 MB** | 3.81 GB |
-| Built-in SQL tables | **1,926** | None |
+| Built-in SQL tables | **2,000+** | None |
 
 ## Build
 
