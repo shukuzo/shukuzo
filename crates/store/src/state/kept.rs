@@ -977,10 +977,7 @@ fn flat_value<T, F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, Stor
 ) -> Result<T, StoreError> {
     let Target { child, key } = *target;
     let row = match child {
-        None => {
-            let view = &published.published.view;
-            crate::state::flat::live(view.head()?, view.values()?, &key)?
-        }
+        None => published.published.view.head()?.get(key)?.map(crate::state::flat::Kept::Head),
         Some(_) => {
             let mut selections = publication.selections.lock();
             let (selected, selection) = Selections::of(
@@ -993,10 +990,19 @@ fn flat_value<T, F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, Stor
             selection.flat(published, selected, key, admit)?
         }
     };
-    let found = row.as_ref().and_then(crate::state::flat::Found::value);
-    receive(
-        found.map(|value| StorageBytes { hashed: value.hashed, bytes: Cow::Borrowed(value.bytes) }),
-    )
+    let value = match &row {
+        Some(row) => crate::import::history::point::flat_payload(
+            published,
+            child.map(ChildInfo::storage_key),
+            key,
+            row,
+            admit,
+        )?,
+        None => None,
+    };
+    let Some(value) = &value else { return receive(None) };
+    let StorageBytes { hashed, bytes } = value.get();
+    receive(Some(StorageBytes { hashed, bytes: Cow::Borrowed(bytes) }))
 }
 
 /// Whether the published indexes hold `target`'s entry at `block`.
@@ -1092,11 +1098,10 @@ impl Selections {
 /// A child trie table read by encoded key.
 type ChildTable<V> = redb::ReadOnlyTable<Stored<(&'static [u8], &'static [u8])>, V>;
 
-/// A child entry's flat tables, `values` and `graves` opened by the first read that needs them,
-/// and the encoded key of its last read: its prefixed child storage key and the key.
+/// A child entry's flat rows, `graves` opened by the first read that needs it, and the encoded key
+/// of its last read: its prefixed child storage key and the key.
 struct ChildFlat {
     head: ChildTable<crate::state::flat::Row<'static>>,
-    values: Option<ChildTable<&'static [u8]>>,
     graves: Option<ChildTable<crate::state::flat::History<'static>>>,
     encoded: Vec<u8>,
     /// The length of the encoded prefixed child storage key.
@@ -1174,13 +1179,9 @@ impl Selection {
                 let stem = encoded.len();
                 charge.reserve(&mut encoded, key_bytes)?;
                 let tables = crate::state::flat::CHILDREN;
-                charge.grow(
-                    tables.head.name().len()
-                        + tables.values.name().len()
-                        + tables.graves.name().len(),
-                )?;
+                charge.grow(tables.head.name().len() + tables.graves.name().len())?;
                 let head = child_table(published, tables.head)?;
-                Some(ChildFlat { head, values: None, graves: None, encoded, prefix: stem })
+                Some(ChildFlat { head, graves: None, encoded, prefix: stem })
             }
             Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
         };
@@ -1199,28 +1200,23 @@ impl Selection {
         entry: &Entry,
         key: &[u8],
         admit: &mut Charge,
-    ) -> Result<Option<crate::state::flat::Found>, StoreError> {
+    ) -> Result<Option<crate::state::flat::Kept>, StoreError> {
         match &mut self.child {
             Some(child) => {
                 child.encoded.truncate(child.prefix);
                 self.charge.reserve(&mut child.encoded, key.len())?;
                 child.encoded.extend_from_slice(key);
                 let tables = crate::state::flat::CHILDREN;
-                let values = match child.values.take() {
-                    Some(values) => values,
-                    None => child_table(published, tables.values)?,
-                };
-                let values = child.values.insert(values);
                 let encoded = child.encoded.as_slice();
-                if let Some(found) = crate::state::flat::live(&child.head, values, &encoded)? {
-                    return Ok(Some(found));
+                if let Some(row) = child.head.get(encoded)? {
+                    return Ok(Some(crate::state::flat::Kept::Head(row)));
                 }
                 let graves = match child.graves.take() {
                     Some(graves) => graves,
                     None => child_table(published, tables.graves)?,
                 };
                 let graves = child.graves.insert(graves);
-                Ok(graves.get(encoded)?.map(crate::state::flat::Found::dead))
+                Ok(graves.get(encoded)?.map(crate::state::flat::Kept::Grave))
             }
             None => {
                 let point = crate::import::history::point::EntryKey { entry, key };
@@ -3340,14 +3336,15 @@ pub(crate) mod tests {
                     prefixed.as_slice(),
                     key.as_slice(),
                 ));
-                let actual = selection
-                    .flat(&published, &entry, &key, &mut Charge::default())
-                    .unwrap()
-                    .unwrap();
+                let actual =
+                    selection.flat(&published, &entry, &key, &mut Charge::default()).unwrap();
+                let Some(crate::state::flat::Kept::Head(row)) = actual else {
+                    panic!("the key has a head row");
+                };
                 let encoded = &selection.child.as_ref().unwrap().encoded;
                 assert_eq!(*encoded, expected, "child={child_length} key={key_length}");
-                assert_eq!(actual.value(), Some(StorageBytes::inline(b"value".as_slice())));
-                assert_eq!(actual.history().block, 1);
+                assert_eq!(row.value().held, crate::state::flat::Held::Inline(b"value"));
+                assert_eq!(row.value().history.block, 1);
             }
         }
     }
@@ -3400,12 +3397,12 @@ pub(crate) mod tests {
         let keys: Vec<_> = (0..16_u8).map(|key| [[0x5E; 32].as_slice(), &[key]].concat()).collect();
         let mut history = crate::store::drain::tests::History::new(segment, Vec::new());
         for number in segment..2 * segment {
-            let writes = if number == segment + 1 {
-                keys.iter().map(|key| (key.clone(), Some(vec![key[32]; 8]))).collect()
-            } else {
-                Vec::new()
-            };
-            let _ = history.commit(writes, Vec::new());
+            let length = [(segment + 1, 8), (2 * segment - 1, 9)];
+            let length = length.iter().find(|(written, _)| *written == number);
+            let writes = length.into_iter().flat_map(|(_, length)| {
+                keys.iter().map(|key| (key.clone(), Some(vec![key[32]; *length])))
+            });
+            let _ = history.commit(writes.collect(), Vec::new());
             crate::store::drain::tests::drain_frozen(&history.store);
         }
         history.store.close_all().unwrap();

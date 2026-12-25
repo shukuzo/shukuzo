@@ -786,9 +786,8 @@ fn pruning_forgets_ranges_before_unlinking() {
             .collect();
         let children = [b"first".as_slice(), b"second", b"third"].map(|name| {
             let child = [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, name].concat();
-            let found = crate::state::flat::find::<crate::state::flat::Found, _>(
+            let found = crate::state::flat::find(
                 view.child_head().unwrap(),
-                view.child_values().unwrap(),
                 view.child_graves().unwrap(),
                 &(child.as_slice(), b"a".as_slice()),
             )

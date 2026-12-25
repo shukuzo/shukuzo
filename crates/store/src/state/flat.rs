@@ -208,14 +208,6 @@ impl<'bytes> Row<'bytes> {
         }
     }
 
-    /// The value where the row holds it.
-    pub(crate) fn inline(&self) -> Option<StorageBytes<&'bytes [u8]>> {
-        match self.held {
-            Held::Inline(bytes) => Some(StorageBytes { hashed: self.hashed, bytes }),
-            Held::Out(_) => None,
-        }
-    }
-
     fn decode<const CHECK: bool>(data: &'bytes [u8]) -> Result<Self, parity_scale_codec::Error> {
         let (&flags, rest) = data.split_first().ok_or("a flat row's flags")?;
         if !CHECK && flags & OUT != 0 {
@@ -357,13 +349,6 @@ fn check_graves_in<K: redb::Key + 'static>(
     Ok(())
 }
 
-/// A key's flat state a read got: its head row, with the `values` row of a long value, or its
-/// grave.
-pub(crate) struct Found {
-    row: Kept,
-    external: Option<redb::AccessGuard<'static, &'static [u8]>>,
-}
-
 /// The row a key's flat state is kept in.
 pub(crate) enum Kept {
     Head(redb::AccessGuard<'static, Row<'static>>),
@@ -379,85 +364,16 @@ impl Kept {
     }
 }
 
-/// What a lookup of a key's flat state reads from its row: the row, or with [`Found`] also a live
-/// key's long value.
-pub(crate) trait Lookup: Sized {
-    fn read<K: redb::Key + 'static>(
-        row: Kept,
-        values: &redb::ReadOnlyTable<K, &'static [u8]>,
-        key: &K::SelfType<'_>,
-    ) -> Result<Self, StoreError>;
-}
-
-impl Lookup for Kept {
-    fn read<K: redb::Key + 'static>(
-        row: Kept,
-        _: &redb::ReadOnlyTable<K, &'static [u8]>,
-        _: &K::SelfType<'_>,
-    ) -> Result<Self, StoreError> {
-        Ok(row)
-    }
-}
-
-impl Lookup for Found {
-    /// `row`, with the `values` row of a long value.
-    fn read<K: redb::Key + 'static>(
-        row: Kept,
-        values: &redb::ReadOnlyTable<K, &'static [u8]>,
-        key: &K::SelfType<'_>,
-    ) -> Result<Self, StoreError> {
-        let external = match &row {
-            Kept::Head(head) if matches!(head.value().held, Held::Out(_)) => {
-                Some(values.get(key)?.ok_or(StoreError::MissingRecord)?)
-            }
-            Kept::Head(_) | Kept::Grave(_) => None,
-        };
-        Ok(Self { row, external })
-    }
-}
-
-impl Found {
-    /// A dead key's state, its grave.
-    pub(crate) const fn dead(grave: redb::AccessGuard<'static, History<'static>>) -> Self {
-        Self { row: Kept::Grave(grave), external: None }
-    }
-
-    pub(crate) fn history(&self) -> History<'_> {
-        self.row.history()
-    }
-
-    /// The value, `None` for a dead key.
-    pub(crate) fn value(&self) -> Option<StorageBytes<&[u8]>> {
-        let Kept::Head(head) = &self.row else { return None };
-        let row = head.value();
-        Some(match &self.external {
-            Some(external) => StorageBytes { hashed: row.hashed, bytes: external.value() },
-            // reason: `read` reads the `values` row of every row that does not hold its value.
-            None => row.inline().expect("a head row without a read long value holds its value"),
-        })
-    }
-}
-
-/// `key`'s head row in `head`, with its long value from `values`, where the key is live.
-pub(crate) fn live<K: redb::Key + 'static>(
+/// `key`'s head row in `head`, or else its grave in `graves`.
+pub(crate) fn find<K: redb::Key + 'static>(
     head: &redb::ReadOnlyTable<K, Row<'static>>,
-    values: &redb::ReadOnlyTable<K, &'static [u8]>,
-    key: &K::SelfType<'_>,
-) -> Result<Option<Found>, StoreError> {
-    head.get(key)?.map(|row| Found::read(Kept::Head(row), values, key)).transpose()
-}
-
-/// `key`'s head row in `head`, or else its grave in `graves`, read as `T`.
-pub(crate) fn find<T: Lookup, K: redb::Key + 'static>(
-    head: &redb::ReadOnlyTable<K, Row<'static>>,
-    values: &redb::ReadOnlyTable<K, &'static [u8]>,
     graves: &redb::ReadOnlyTable<K, History<'static>>,
     key: &K::SelfType<'_>,
-) -> Result<Option<T>, StoreError> {
+) -> Result<Option<Kept>, StoreError> {
     if let Some(row) = head.get(key)? {
-        return T::read(Kept::Head(row), values, key).map(Some);
+        return Ok(Some(Kept::Head(row)));
     }
-    graves.get(key)?.map(|grave| T::read(Kept::Grave(grave), values, key)).transpose()
+    Ok(graves.get(key)?.map(Kept::Grave))
 }
 
 /// A live key's value: in its head row, or in `values`.
@@ -812,14 +728,18 @@ pub(crate) mod tests {
         tables: crate::state::flat::Definitions<K>,
         key: K::SelfType<'_>,
     ) -> Option<Fact> {
-        let found = crate::state::flat::find::<crate::state::flat::Found, _>(
-            &read.open_table(tables.head).unwrap(),
-            &read.open_table(tables.values).unwrap(),
-            &read.open_table(tables.graves).unwrap(),
-            &key,
-        )
-        .unwrap()?;
-        Some(fact_of(found.value(), &found.history()))
+        let head = read.open_table(tables.head).unwrap();
+        let graves = read.open_table(tables.graves).unwrap();
+        let found = crate::state::flat::find(&head, &graves, &key).unwrap()?;
+        let values = read.open_table(tables.values).unwrap();
+        let value = match &found {
+            crate::state::flat::Kept::Head(row) => {
+                Some(crate::state::flat::value(&values, key, &row.value()).unwrap())
+            }
+            crate::state::flat::Kept::Grave(_) => None,
+        };
+        let value = value.as_ref().map(crate::state::flat::Payload::get);
+        Some(fact_of(value, &found.history()))
     }
 
     /// Every key's flat state in `tables` of `read`, by encoded key, with the `values` rows no

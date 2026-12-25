@@ -226,10 +226,11 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
                     }
                     let expected = match (index, block) {
                         (_, 3) => vec![at_snapshot],
-                        (4, _) => Vec::new(),
                         (1, 2) => vec![changed, first_snapshot],
-                        (0 | 1 | 3, 4) | (0 | 1, 5) => vec![changed, at_snapshot],
-                        _ => vec![changed],
+                        (3, 4) => vec![changed, at_snapshot],
+                        (2 | 3, 2) | (2, 4) => vec![changed],
+                        // The flat row holds the key's last write, or there is none.
+                        _ => Vec::new(),
                     };
                     assert_eq!(
                         reads.iter().map(|read| read.file).collect::<Vec<_>>(),

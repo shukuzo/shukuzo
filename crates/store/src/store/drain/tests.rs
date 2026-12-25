@@ -929,7 +929,7 @@ fn selected(store: &crate::Store, key: &[u8], block: u32) -> Option<(Option<u32>
     .unwrap()
     .map(|selected| match selected {
         Selected::Held { opened, written, chosen: _ } => (Some(opened.row().0.1), written),
-        Selected::Flat { row: _, written, snapshot: _ } => (None, written),
+        Selected::Flat(row) => (None, row.history().block),
     })
 }
 

@@ -166,16 +166,19 @@ fn lowered_first(metadata: &mut redb::Table<'_, u8, u32>, start: u32) -> Result<
     Ok(())
 }
 
-/// The new view after seeding a fixture above the history head.
+/// The new view after applying a fixture's rows, or after a snapshot at or below the history head,
+/// whose rows are the state's.
 fn apply_fixture(
     store: &Store,
     pin: &crate::pin::Pin<'_>,
     metadata: &redb::Table<'_, u8, u32>,
 ) -> Result<Option<Arc<crate::store::view::View>>, StoreError> {
     let range = pin.declared_range();
-    let head = metadata.get(crate::store::HISTORY_HEAD)?.map(|head| head.value());
-    if head.is_some_and(|head| *range.blocks().end() <= head) {
-        return Ok(None);
+    if matches!(range, file::Range::Snapshot(_)) {
+        let head = metadata.get(crate::store::HISTORY_HEAD)?.map(|head| head.value());
+        if head.is_some_and(|head| *range.blocks().end() <= head) {
+            return Ok(None);
+        }
     }
     let newest = newest_of(pin)?;
     let state = store.core().state.begin_write()?;

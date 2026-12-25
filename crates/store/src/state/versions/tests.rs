@@ -284,13 +284,13 @@ fn late_versions_take_only_their_span() {
     );
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let point = crate::import::history::point::EntryKey { entry: &entry, key: &key };
-    let found = crate::import::history::point::flat::<crate::state::flat::Found>(
+    let found = crate::import::history::point::flat(
         &published,
         &point,
         &mut shukuzo_core::memory::Charge::default(),
     )
     .unwrap();
-    assert!(found.unwrap().value().is_some());
+    assert!(matches!(found, Some(crate::state::flat::Kept::Head(_))));
     let genesis = store.chain().genesis_hash();
     let mut cursor = crate::state::versions::VersionCursor::try_new(
         &published, &genesis, first, &entry, &key, late,

@@ -1771,8 +1771,8 @@ const READ_ROW_BYTES: usize = size_of::<FileReads>();
 
 /// The file or flat row [`select`] chooses for one key at a block under a held selection.
 pub(crate) enum Selected<'selection> {
-    /// A physical flat write and the snapshot it supplies, if unchanged since that snapshot.
-    Flat { row: crate::state::flat::Found, written: u32, snapshot: Option<u32> },
+    /// The key's flat row, whose write is not after the block.
+    Flat(crate::state::flat::Kept),
     /// A file a reader's selection holds, the block of the version it serves and, for a changes
     /// file, the version its open reader chose.
     Held {
@@ -1826,11 +1826,7 @@ pub(crate) fn select<'selection>(
         ControlFlow::Break(chosen) => return Ok(reading.materialize(selection, chosen)),
         ControlFlow::Continue(below) => below,
     };
-    let (last, before) = match reading.by_closed_range(selection, &mut stats, below)? {
-        ControlFlow::Break(chosen) => return Ok(reading.materialize(selection, chosen)),
-        ControlFlow::Continue(walked) => walked,
-    };
-    reading.by_flat(selection, &mut stats, last, before)
+    reading.by_flat(selection, &mut stats, below)
 }
 
 /// A key of an entry, which a point read reads.
@@ -1869,10 +1865,6 @@ struct HeldFile {
     index: usize,
     chosen: file::raw::paged::Selected,
 }
-
-/// How a step of the walk below the block ends: the hit that answers (`None` means the snapshot),
-/// or the last range left and the block below it, where the walk goes on.
-type Continued = ControlFlow<Option<HeldFile>, (Option<u32>, u32)>;
 
 /// The snapshot, which serves the point where no recorded version after it does.
 fn selected_snapshot(reader: &mut crate::state::kept::Selection) -> Option<Selected<'_>> {
@@ -1967,72 +1959,34 @@ impl Reading<'_> {
         Ok(ControlFlow::Break(Some(HeldFile { at, index, chosen })))
     }
 
-    /// A closed range's Keys hold its versions, so the block's range is read before the row when
-    /// no index holds it: a version there at or before the block answers, and a miss leaves the
-    /// earlier ranges. A range before it is applied, so its row answers first.
-    fn by_closed_range(
-        &self,
-        selection: &mut crate::state::kept::Selection,
-        stats: &mut Option<&mut Reads>,
-        below: u32,
-    ) -> Result<Continued, StoreError> {
-        let range = below / self.blocks_per_file;
-        if below != self.block {
-            return Ok(ControlFlow::Continue((Some(range), below)));
-        }
-        if let Some((at, index, chosen)) = self.open_version(selection, range, below, stats)? {
-            return Ok(ControlFlow::Break(Some(HeldFile { at, index, chosen })));
-        }
-        let before = (range * self.blocks_per_file).saturating_sub(1);
-        Ok(ControlFlow::Continue((range.checked_sub(1), before)))
-    }
-
-    /// The version the flat row names: its own where it is not after the block, else the
-    /// greatest range at or before `last` that the key was written in, unless that range holds
-    /// only later ones, when the range before it does.
+    /// The version the flat row names: its own where it is not after the block, else the one in
+    /// the greatest range the key was written in that holds a version at or before `below`.
     fn by_flat<'selection>(
         &mut self,
         selection: &'selection mut crate::state::kept::Selection,
         stats: &mut Option<&mut Reads>,
-        last: Option<u32>,
         below: u32,
     ) -> Result<Option<Selected<'selection>>, StoreError> {
         let EntryKey { entry, key } = self.point;
-        let (block, boundary, blocks_per_file) = (self.block, self.boundary, self.blocks_per_file);
         let Some(row) = selection.flat(self.published, entry, key, self.admit)? else {
             return Ok(None);
         };
-        let held = row.history();
-        if held.block <= block {
+        let history = row.history();
+        if history.block <= self.block {
             // A snapshot at or after a deletion holds the key's absence.
-            let written = held.block;
-            if row.value().is_none() && boundary.is_some_and(|at| at >= written) {
-                return Ok(None);
-            }
-            return Ok(Some(Selected::Flat { row, written, snapshot: None }));
+            let absent = matches!(row, crate::state::flat::Kept::Grave(_))
+                && self.boundary.is_some_and(|at| at >= history.block);
+            return Ok(if absent { None } else { Some(Selected::Flat(row)) });
         }
-        let mut range = last.and_then(|last| held.latest(last));
+        let walk = Walk { blocks_per_file: self.blocks_per_file, boundary: self.boundary, below };
+        let mut range = walk.first(&history);
         // Bound: visit strictly earlier written ranges until a version, the snapshot boundary,
         // exhaustion or an error.
         while let Some(at) = range {
-            if boundary.is_some_and(|bound| bound / blocks_per_file > at) {
-                return Ok(selected_snapshot(selection));
+            if let Some((at, index, chosen)) = self.open_version(selection, at, below, stats)? {
+                return Ok(self.materialize(selection, Some(HeldFile { at, index, chosen })));
             }
-            if let Some((opened, index, chosen)) = self.open_version(selection, at, below, stats)? {
-                return Ok(
-                    self.materialize(selection, Some(HeldFile { at: opened, index, chosen }))
-                );
-            }
-            if u64::from(at + 1) * u64::from(blocks_per_file) <= u64::from(below) + 1 {
-                // reason: a range whose every block is at or before `below` holds the version the
-                // row names it for; pruning drops a range's files below its snapshot, which the
-                // boundary names.
-                if boundary.is_some_and(|bound| bound >= at * blocks_per_file) {
-                    return Ok(selected_snapshot(selection));
-                }
-                return Err(StoreError::MissingVersion { block: at });
-            }
-            range = at.checked_sub(1).and_then(|before| held.latest(before));
+            range = walk.before(&history, at)?;
         }
         Ok(selected_snapshot(selection))
     }
@@ -2061,6 +2015,46 @@ impl Reading<'_> {
         let chosen = chosen?;
         recorded?;
         Ok((range, file, chosen))
+    }
+}
+
+/// The walk down the file ranges a flat row names, for the latest version at or before `below`,
+/// where the row's own write is later. It ends at the snapshot, whose block is `boundary`.
+#[derive(Clone, Copy)]
+struct Walk {
+    blocks_per_file: u32,
+    boundary: Option<u32>,
+    below: u32,
+}
+
+impl Walk {
+    /// The range to read first; the snapshot answers where there is none.
+    fn first(self, history: &crate::state::flat::History<'_>) -> Option<u32> {
+        self.latest(history, self.below / self.blocks_per_file)
+    }
+
+    /// The range to read after `range`, whose files hold no version at or before `below`; the
+    /// snapshot answers where there is none.
+    fn before(
+        self,
+        history: &crate::state::flat::History<'_>,
+        range: u32,
+    ) -> Result<Option<u32>, StoreError> {
+        // reason: a range whose every block is at or before `below` holds the version the row
+        // names it for; pruning drops a range's files below its snapshot, which the boundary
+        // names.
+        if u64::from(range + 1) * u64::from(self.blocks_per_file) <= u64::from(self.below) + 1 {
+            if self.boundary.is_some_and(|bound| bound >= range * self.blocks_per_file) {
+                return Ok(None);
+            }
+            return Err(StoreError::MissingVersion { block: range });
+        }
+        Ok(range.checked_sub(1).and_then(|last| self.latest(history, last)))
+    }
+
+    fn latest(self, history: &crate::state::flat::History<'_>, last: u32) -> Option<u32> {
+        let earliest = self.boundary.map(|bound| bound / self.blocks_per_file);
+        history.latest(last).filter(|range| earliest.is_none_or(|earliest| earliest <= *range))
     }
 }
 
@@ -2114,29 +2108,45 @@ fn child_prefixed(
     Ok([prefix, child].concat())
 }
 
-/// The flat state of `key` in `entry`, admitting a child entry's prefixed storage key first.
-pub(crate) fn flat<T: crate::state::flat::Lookup>(
+/// The flat row of `key` in `entry`, admitting a child entry's prefixed storage key first.
+pub(crate) fn flat(
     tables: &Committed,
     point: &EntryKey<'_>,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<T>, StoreError> {
+) -> Result<Option<crate::state::flat::Kept>, StoreError> {
     let EntryKey { entry, key } = *point;
     let view = &tables.published.view;
     match StorageEntry::try_from_entry(entry)? {
-        StorageEntry::Main => {
-            crate::state::flat::find(view.head()?, view.values()?, view.graves()?, &key)
-        }
+        StorageEntry::Main => crate::state::flat::find(view.head()?, view.graves()?, &key),
         StorageEntry::Child(child) => {
             let mut held = admit.split(0);
             let child = child_prefixed(child, &mut held)?;
-            crate::state::flat::find(
-                view.child_head()?,
-                view.child_values()?,
-                view.child_graves()?,
-                &(child.as_slice(), key),
-            )
+            let key = (child.as_slice(), key);
+            crate::state::flat::find(view.child_head()?, view.child_graves()?, &key)
         }
     }
+}
+
+/// The value of `row`, the flat row of `key` in the main trie or in `child`, `None` for a dead
+/// key. A long value is read here, a child's prefixed storage key admitted first.
+pub(crate) fn flat_payload<'row>(
+    tables: &Committed,
+    child: Option<&[u8]>,
+    key: &[u8],
+    row: &'row crate::state::flat::Kept,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<Option<crate::state::flat::Payload<'row>>, StoreError> {
+    let crate::state::flat::Kept::Head(head) = row else { return Ok(None) };
+    let view = &tables.published.view;
+    crate::state::flat::held(&head.value(), || match child {
+        None => Ok(view.values()?.get(key)?),
+        Some(child) => {
+            let mut held = admit.split(0);
+            let child = child_prefixed(child, &mut held)?;
+            Ok(view.child_values()?.get((child.as_slice(), key))?)
+        }
+    })
+    .map(Some)
 }
 
 /// The changes files of `entry` starting in file range `range`, oldest first.
@@ -2251,24 +2261,6 @@ fn branch_row(
     flat_row(key, place.number(), value.as_ref(), admit).map(BranchAnswer::Hit)
 }
 
-/// Formats a live flat row at `applied` or its write block depending on `provenance`.
-fn live_flat_row(
-    found: &crate::state::flat::Found,
-    key: &[u8],
-    applied: u32,
-    provenance: Provenance,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<file::Row>, StoreError> {
-    let Some(value) = found.value() else { return Ok(None) };
-    // reason: a value-only read never reads `block`, left at the flat state's applied block; a
-    // statement selecting `block` reads the row's write.
-    let written = match provenance {
-        Provenance::Reported => found.history().block,
-        Provenance::Applied => applied,
-    };
-    flat_row(key, written, Some(&value), admit).map(Some)
-}
-
 /// The version of `key` at or before `block` that a reader's held `selection` serves from
 /// `published`, read from its file or flat tables.
 pub(crate) fn select_files(
@@ -2292,10 +2284,11 @@ pub(crate) fn select_files(
         return Err(StoreError::MissingHistory { block });
     }
     match selected {
-        Some(Selected::Flat { row, written, snapshot }) => {
-            let value = row.value();
-            let answer = flat_row(key, snapshot.unwrap_or(written), value.as_ref(), admit)?;
-            Ok(Some(if snapshot.is_some() { answer.seed() } else { answer }))
+        Some(Selected::Flat(row)) => {
+            let child = StorageEntry::try_from_entry(point.entry)?.child();
+            let value = flat_payload(published, child, key, &row, admit)?;
+            let value = value.as_ref().map(crate::state::flat::Payload::get);
+            flat_row(key, row.history().block, value.as_ref(), admit).map(Some)
         }
         Some(Selected::Held { opened, written, chosen }) => {
             read_held(core, opened, written, chosen, &KeyAt { key, block }, admit, &mut stats)
@@ -2449,9 +2442,7 @@ pub(crate) fn key_write_ranges(
     if let Some(first) = facts.complete {
         push_snapshot(facts, entry, &clipped, first, &mut ranges)?;
     }
-    if let Some(found) =
-        flat::<crate::state::flat::Kept>(published, &EntryKey { entry, key }, admit)?
-    {
+    if let Some(found) = flat(published, &EntryKey { entry, key }, admit)? {
         let history = found.history();
         push_clipped(&mut ranges, history.block..=history.block, &clipped)?;
         for run in history.runs() {
@@ -2558,10 +2549,14 @@ struct OrderedPair<'key> {
     seed: Seed,
 }
 
+/// A key's flat row, once one of its pairs needed it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one slot serves a key's pairs; boxing adds an allocation per key"
+)]
 enum FlatCache {
-    Unloaded,
-    Absent,
-    Found(Box<crate::state::flat::Found>),
+    Unread,
+    Read(Option<crate::state::flat::Kept>),
 }
 
 /// A pair whose batch ended before it was read.
@@ -2606,13 +2601,6 @@ struct PairBatch<'batch> {
     snapshots: BTreeMap<u32, Vec<SnapshotWork<'batch>>>,
 }
 
-struct RangeTarget {
-    last: Option<u32>,
-    below: u32,
-    boundary: Option<u32>,
-    snapshot: Option<u32>,
-}
-
 struct SegmentWork<'key> {
     slot: usize,
     key: &'key [u8],
@@ -2626,44 +2614,19 @@ struct RangeWork<'key> {
     slot: usize,
     key: &'key [u8],
     block: u32,
-    below: u32,
-    boundary: Option<u32>,
+    walk: Walk,
     snapshot: Option<u32>,
-    after_flat: bool,
-    history_ranges: Vec<u8>,
+    /// The flat row's ranges.
+    ranges: Vec<u8>,
     best: Option<(u32, file::Row, shukuzo_core::memory::Charge)>,
     unread: bool,
 }
 
-impl<'key> RangeWork<'key> {
-    fn from_pair(
-        pair: &OrderedPair<'key>,
-        below: u32,
-        boundary: Option<u32>,
-        snapshot: Option<u32>,
-        history_ranges: Option<&[u8]>,
-    ) -> Self {
-        Self {
-            slot: pair.slot,
-            key: pair.key,
-            block: pair.block,
-            below,
-            boundary,
-            snapshot,
-            after_flat: history_ranges.is_some(),
-            history_ranges: match history_ranges {
-                Some(ranges) => Vec::from(ranges),
-                None => Vec::new(),
-            },
-            best: None,
-            unread: false,
-        }
-    }
-
+impl RangeWork<'_> {
     /// Whether a file of `blocks` may hold a later version than the one found.
     fn wants(&self, blocks: &RangeInclusive<u32>) -> bool {
         !self.unread
-            && *blocks.start() <= self.below
+            && *blocks.start() <= self.walk.below
             && self.best.as_ref().is_none_or(|(best, _, _)| blocks.end() > best)
     }
 }
@@ -2697,12 +2660,12 @@ fn scan_range_items(
         if !item.wants(blocks) || region.excludes(item.key) {
             continue;
         }
-        let Some(chosen) = reader.select(decoding, item.key, item.below)? else { continue };
+        let Some(chosen) = reader.select(decoding, item.key, item.walk.below)? else { continue };
         let written = chosen.block();
         if item.best.as_ref().is_some_and(|(best, _, _)| written <= *best) {
             continue;
         }
-        let point = KeyAt { key: item.key, block: item.below };
+        let point = KeyAt { key: item.key, block: item.walk.below };
         if let Some(row) = read_version(
             reader,
             decoding,
@@ -2750,12 +2713,11 @@ impl<'batch> PairBatch<'batch> {
 
     fn resolve(
         &mut self,
-        published: &Committed,
         admit: &mut shukuzo_core::memory::Charge,
         scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         self.resolve_segments(admit)?;
-        self.resolve_ranges(published, admit, scratch)?;
+        self.resolve_ranges(admit, scratch)?;
         self.resolve_snapshots(admit)
     }
 
@@ -2765,17 +2727,14 @@ impl<'batch> PairBatch<'batch> {
         key: &[u8],
         cache: &'loaded mut FlatCache,
         scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Option<&'loaded crate::state::flat::Found>, StoreError> {
-        if matches!(cache, FlatCache::Unloaded) {
+    ) -> Result<Option<&'loaded crate::state::flat::Kept>, StoreError> {
+        if matches!(cache, FlatCache::Unread) {
             let point = EntryKey { entry: self.entry, key };
-            *cache = match flat::<crate::state::flat::Found>(published, &point, scratch)? {
-                Some(found) => FlatCache::Found(Box::new(found)),
-                None => FlatCache::Absent,
-            };
+            *cache = FlatCache::Read(flat(published, &point, scratch)?);
         }
         Ok(match &*cache {
-            FlatCache::Found(found) => Some(found.as_ref()),
-            FlatCache::Unloaded | FlatCache::Absent => None,
+            FlatCache::Read(row) => row.as_ref(),
+            FlatCache::Unread => None,
         })
     }
 
@@ -2803,11 +2762,16 @@ impl<'batch> PairBatch<'batch> {
         if crate::state::kept::holding::flat_available(facts, block)
             && !crate::state::index::holds(&facts.indexes, self.entry, key, block)
         {
-            if let Some(found) = self.load_flat(published, key, flat_cache, scratch)?
-                && let Some(row) =
-                    live_flat_row(found, key, facts.view.applied, self.provenance, admit)?
-            {
-                self.store(slot, row);
+            let row = self.load_flat(published, key, flat_cache, scratch)?;
+            let Some(row) = row else { return Ok(()) };
+            // reason: a value-only read never reads `block`, left at the flat state's applied
+            // block; a statement selecting `block` reads the row's write.
+            let written = match self.provenance {
+                Provenance::Reported => row.history().block,
+                Provenance::Applied => facts.view.applied,
+            };
+            if let Some(value) = flat_payload(published, self.child, key, row, admit)? {
+                self.store(slot, flat_row(key, written, Some(&value.get()), admit)?);
             }
             return Ok(());
         }
@@ -2821,11 +2785,8 @@ impl<'batch> PairBatch<'batch> {
         let below =
             match find_index_place(&facts.indexes, &point, block, boundary, self.blocks_per_file) {
                 ControlFlow::Break(Some((_, place))) => {
-                    push_bucket(
-                        &mut self.segments,
-                        place.segment,
-                        SegmentWork { slot, key, block, boundary, snapshot, place },
-                    );
+                    let work = SegmentWork { slot, key, block, boundary, snapshot, place };
+                    push_bucket(&mut self.segments, work.place.segment, work);
                     return Ok(());
                 }
                 ControlFlow::Break(None) => {
@@ -2834,54 +2795,28 @@ impl<'batch> PairBatch<'batch> {
                 }
                 ControlFlow::Continue(below) => below,
             };
-        let range = below / self.blocks_per_file;
-        if below == block && sources(self.catalogue, self.entry, range).next().is_some() {
-            let work = RangeWork::from_pair(pair, below, boundary, snapshot, None);
-            push_bucket(&mut self.ranges, range, work);
-            return Ok(());
-        }
-        let (last, before) = if below == block {
-            (range.checked_sub(1), (range * self.blocks_per_file).saturating_sub(1))
-        } else {
-            (Some(range), below)
-        };
-        let found = self.load_flat(published, key, flat_cache, scratch)?;
-        let Some(found) = found else { return Ok(()) };
-        let target = RangeTarget { last, below: before, boundary, snapshot };
-        self.queue_from_flat(found, pair, &target, admit, scratch)
-    }
-
-    fn queue_from_flat(
-        &mut self,
-        found: &crate::state::flat::Found,
-        pair: &OrderedPair<'batch>,
-        target: &RangeTarget,
-        admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
-        let OrderedPair { key, block, slot, seed: _ } = *pair;
-        let RangeTarget { last, below, boundary, snapshot } = *target;
-        let history = found.history();
-        let value = found.value();
+        let row = self.load_flat(published, key, flat_cache, scratch)?;
+        let Some(row) = row else { return Ok(()) };
+        let history = row.history();
         if history.block <= block {
-            if value.is_none() {
-                return Ok(());
+            if let Some(value) = flat_payload(published, self.child, key, row, admit)? {
+                let seeded = snapshot.filter(|at| *at >= history.block);
+                let written = seeded.unwrap_or(history.block);
+                let answer = flat_row(key, written, Some(&value.get()), admit)?;
+                self.store(slot, if seeded.is_some() { answer.seed() } else { answer });
             }
-            let seeded = snapshot.filter(|at| *at >= history.block);
-            let row = flat_row(key, seeded.unwrap_or(history.block), value.as_ref(), admit)?;
-            self.store(slot, if seeded.is_some() { row.seed() } else { row });
             return Ok(());
         }
-        let range = last.and_then(|last| history.latest(last));
-        if let Some(range) = range
-            && boundary.is_none_or(|bound| bound / self.blocks_per_file <= range)
-        {
-            scratch.grow(history.ranges.len())?;
-            let work = RangeWork::from_pair(pair, below, boundary, snapshot, Some(history.ranges));
-            push_bucket(&mut self.ranges, range, work);
-        } else {
+        let walk = Walk { blocks_per_file: self.blocks_per_file, boundary, below };
+        let Some(range) = walk.first(&history) else {
             self.queue_snapshot(snapshot, slot, key, block);
-        }
+            return Ok(());
+        };
+        scratch.grow(history.ranges.len())?;
+        let ranges = Vec::from(history.ranges);
+        let work =
+            RangeWork { slot, key, block, walk, snapshot, ranges, best: None, unread: false };
+        push_bucket(&mut self.ranges, range, work);
         Ok(())
     }
 
@@ -2956,12 +2891,9 @@ impl<'batch> PairBatch<'batch> {
 
     fn resolve_ranges(
         &mut self,
-        published: &Committed,
         admit: &mut shukuzo_core::memory::Charge,
         scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
-        let mut fallback_flat: BTreeMap<&'batch [u8], Option<crate::state::flat::Found>> =
-            BTreeMap::new();
         // Bound: each pass pops the highest pending file range and only requeues strictly lower ranges.
         while let Some((range, mut items)) = self.ranges.pop_last() {
             crate::import::check(admit)?;
@@ -2970,7 +2902,7 @@ impl<'batch> PairBatch<'batch> {
             }
             self.scan_range(range, &mut items, admit, scratch)?;
             for item in items {
-                self.settle_range(published, &mut fallback_flat, item, range, admit, scratch)?;
+                self.settle_range(item, range, admit)?;
             }
         }
         Ok(())
@@ -3030,16 +2962,13 @@ impl<'batch> PairBatch<'batch> {
 
     fn settle_range(
         &mut self,
-        published: &Committed,
-        fallback_flat: &mut BTreeMap<&'batch [u8], Option<crate::state::flat::Found>>,
         mut item: RangeWork<'batch>,
         range: u32,
         admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         if let Some((written, row, held)) = item.best.take() {
             self.filled.remove(&row);
-            if item.boundary.is_some_and(|bound| written <= bound) {
+            if item.walk.boundary.is_some_and(|bound| written <= bound) {
                 self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
             } else if file::storage(row.payload())?.is_some() {
                 admit.absorb(held);
@@ -3054,50 +2983,10 @@ impl<'batch> PairBatch<'batch> {
         if self.leaves([item.slot]) {
             return Ok(());
         }
-        if !item.after_flat {
-            if !fallback_flat.contains_key(item.key) {
-                let point = EntryKey { entry: self.entry, key: item.key };
-                let loaded = flat::<crate::state::flat::Found>(published, &point, scratch)?;
-                let _ = fallback_flat.insert(item.key, loaded);
-            }
-            let Some(found) = fallback_flat
-                .get(item.key)
-                .expect("the fallback flat entry was just loaded")
-                .as_ref()
-            else {
-                return Ok(());
-            };
-            let pair = OrderedPair {
-                key: item.key,
-                block: item.block,
-                slot: item.slot,
-                seed: Seed::Unbounded,
-            };
-            let before = (range * self.blocks_per_file).saturating_sub(1);
-            let target = RangeTarget {
-                last: range.checked_sub(1),
-                below: before,
-                boundary: item.boundary,
-                snapshot: item.snapshot,
-            };
-            return self.queue_from_flat(found, &pair, &target, admit, scratch);
-        }
-        if u64::from(range + 1) * u64::from(self.blocks_per_file) <= u64::from(item.below) + 1 {
-            if item.boundary.is_some_and(|bound| bound >= range * self.blocks_per_file) {
-                self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
-                return Ok(());
-            }
-            return Err(StoreError::MissingVersion { block: range });
-        }
-        let history =
-            crate::state::flat::History { block: 0, ranges: item.history_ranges.as_slice() };
-        let previous = range.checked_sub(1).and_then(|before| history.latest(before));
-        if let Some(earlier) = previous
-            && item.boundary.is_none_or(|bound| bound / self.blocks_per_file <= earlier)
-        {
-            push_bucket(&mut self.ranges, earlier, item);
-        } else {
-            self.queue_snapshot(item.snapshot, item.slot, item.key, item.block);
+        let history = crate::state::flat::History { block: 0, ranges: item.ranges.as_slice() };
+        match item.walk.before(&history, range)? {
+            Some(earlier) => push_bucket(&mut self.ranges, earlier, item),
+            None => self.queue_snapshot(item.snapshot, item.slot, item.key, item.block),
         }
         Ok(())
     }
@@ -3280,14 +3169,14 @@ pub(crate) fn pairs(
     });
     let mut position = 0;
     for group in ordered.chunk_by(|left, right| left.key == right.key) {
-        let mut flat_cache = FlatCache::Unloaded;
+        let mut flat_cache = FlatCache::Unread;
         for pair in group {
             crate::import::check_batch(admit, position)?;
             position += 1;
             batch.classify(published, pair, &mut flat_cache, admit, &mut scratch)?;
         }
     }
-    batch.resolve(published, admit, &mut scratch)?;
+    batch.resolve(admit, &mut scratch)?;
     Ok((batch.resolved, batch.stats))
 }
 
@@ -4037,16 +3926,15 @@ pub(crate) mod tests {
                         assert!(sources.is_subset(&BTreeSet::from(
                             [snapshot, changed].map(|file| (file.hash(), file.bytes()))
                         )));
-                        // The snapshot at its own block reads its page; a later block reads the
-                        // changes file's page holding the key, which holds the version or, missing
-                        // it, leaves the row, and a row written after the block leaves the
-                        // snapshot's page. The absent key follows both files' last keys and has
-                        // no row, so it reads none.
+                        // The snapshot at its own block reads its page. After it, the row of a
+                        // key last written at or before the block answers without a page. A row
+                        // written later leaves the changes file's page and, where that has no
+                        // version yet, the snapshot's. The absent key has no row.
                         let pages = match (key, block - base) {
                             (4, _) => 0,
-                            (_, 1) => 1,
+                            (_, 1) | (2, 3) => 1,
                             (2 | 3, 2) => 2,
-                            (1, _) | (2 | 3, 3..) => 1,
+                            (1, _) | (2, 4) | (3, 3..) => 0,
                             _ => unreachable!("keys 1 to 4 at blocks 1 to 4 after the base"),
                         };
                         assert_eq!(
@@ -4711,6 +4599,31 @@ pub(crate) mod tests {
         (history, entry, keys, head)
     }
 
+    /// A key last written at or before the block is answered by its row, and any other by the
+    /// files its row names, from the block's own down, then the snapshot.
+    #[test]
+    fn a_point_read_opens_no_file_but_those_the_row_names() {
+        let (history, entry, keys, head) = history_fixture();
+        let view = history.store.read_view();
+        for (key, block, value, opened) in [
+            (0, SECOND_WRITE_BLOCK + 5, Some(b"v0-135".as_slice()), 0),
+            (1, SECOND_WRITE_BLOCK + 5, None, 0),
+            (0, FIRST_WRITE_BLOCK + 5, Some(b"v0-70".as_slice()), 1),
+            (0, SECOND_WRITE_BLOCK - 5, Some(b"v0-70".as_slice()), 2),
+            (2, SECOND_WRITE_BLOCK - 5, None, 2),
+        ] {
+            let pairs = [(Some(keys[key].as_slice()), block)];
+            let mut admit = shukuzo_core::memory::Charge::default();
+            let provenance = Provenance::Reported;
+            let (rows, reads) = view
+                .point_pairs(&head, &entry, &pairs, provenance, usize::MAX, &mut admit)
+                .unwrap();
+            let row = rows[0].as_ref().unwrap().as_ref();
+            let read = row.map(|row| file::storage(row.payload()).unwrap().unwrap().bytes);
+            assert_eq!((read, reads.len()), (value, opened), "key {key} at {block}");
+        }
+    }
+
     type Model = BTreeMap<Vec<u8>, (u32, Vec<u8>)>;
     type Snapshots = BTreeMap<u32, (Model, Model)>;
 
@@ -4747,7 +4660,7 @@ pub(crate) mod tests {
     }
 
     /// Exact point reads, cursors, point_pairs and as_of_rows agree with a ground-truth model map
-    /// across open, indexed, closed and reopened states for both main and child entries.
+    /// across open, indexed, closed, reopened and pruned states for both main and child entries.
     #[test]
     fn point_reads_cursor_pairs_and_as_of_agree_with_model_across_close_and_reopen() {
         let prefix = [0x42_u8; 32];
@@ -4758,7 +4671,8 @@ pub(crate) mod tests {
         let main_entry = Entry::Main(Entry::of(&prefix).into_owned());
         let child_entry = Entry::Child(child.storage_key().to_vec().into());
 
-        let mut history = crate::store::drain::tests::History::new(
+        let long_seed = Vec::from([b's'; 40]);
+        let mut history = crate::store::drain::tests::History::kept(
             HISTORY_BLOCKS_PER_FILE,
             vec![
                 (
@@ -4766,7 +4680,7 @@ pub(crate) mod tests {
                     vec![
                         (main_keys[0].clone(), Some(Vec::from(b"seed-0"))),
                         (main_keys[1].clone(), Some(Vec::from(b"seed-1"))),
-                        (main_keys[2].clone(), Some(Vec::from(b"seed-2"))),
+                        (main_keys[2].clone(), Some(long_seed.clone())),
                     ],
                 ),
                 (
@@ -4777,12 +4691,13 @@ pub(crate) mod tests {
                     ],
                 ),
             ],
+            Some(HISTORY_BLOCKS_PER_FILE + limits::SEGMENT_BLOCKS),
         );
 
         let mut main_model: Model = BTreeMap::from([
             (main_keys[0].clone(), (63, b"seed-0".to_vec())),
             (main_keys[1].clone(), (63, b"seed-1".to_vec())),
-            (main_keys[2].clone(), (63, b"seed-2".to_vec())),
+            (main_keys[2].clone(), (63, long_seed)),
         ]);
         let mut child_model: Model = BTreeMap::from([
             (child_keys[0].clone(), (63, b"c-seed-0".to_vec())),
@@ -5005,17 +4920,21 @@ pub(crate) mod tests {
             u32::try_from(seed >> 32).unwrap()
         };
 
+        // The values written in even blocks are too long for a flat row to hold.
+        let written = |name: &str, number: u32, index: usize| {
+            format!("{name}-{number}-{index}").repeat(if number.is_multiple_of(2) { 8 } else { 1 })
+        };
         for number in
-            HISTORY_BLOCKS_PER_FILE..2 * HISTORY_BLOCKS_PER_FILE + limits::SEGMENT_BLOCKS + 6
+            HISTORY_BLOCKS_PER_FILE..3 * HISTORY_BLOCKS_PER_FILE + limits::SEGMENT_BLOCKS + 6
         {
             let mut m_writes = Vec::new();
             let mut c_writes = Vec::new();
-            if number.is_multiple_of(5) || number == 65 || number == 127 {
+            if !number.is_multiple_of(5) {
                 let index = usize::try_from(next_u32() % 6).unwrap();
                 let value = if next_u32().is_multiple_of(3) {
                     None
                 } else {
-                    Some(format!("m-{number}-{index}").into_bytes())
+                    Some(written("m", number, index).into_bytes())
                 };
                 m_writes.push((main_keys[index].clone(), value));
             }
@@ -5024,7 +4943,7 @@ pub(crate) mod tests {
                 let value = if next_u32().is_multiple_of(3) {
                     None
                 } else {
-                    Some(format!("c-{number}-{index}").into_bytes())
+                    Some(written("c", number, index).into_bytes())
                 };
                 c_writes.push((child_keys[index].clone(), value));
             }
@@ -5050,6 +4969,29 @@ pub(crate) mod tests {
         check(&history.store, &[63, 70, 127, tip], &snapshots);
         let reopened = history.reopened();
         check(&reopened.store, &[63, 70, 127, tip], &snapshots);
+
+        // A value older than its entry's snapshot below the oldest kept block reads as written
+        // there.
+        let floor = reopened.store.prune().unwrap().unwrap();
+        let facts = reopened.store.core().facts();
+        let snapshot = |entry| {
+            crate::state::kept::holding::latest(&facts.catalogue, entry, floor).unwrap().key.1
+        };
+        let (main_seed, child_seed) = (snapshot(&main_entry), snapshot(&child_entry));
+        assert!(main_seed > HISTORY_BLOCKS_PER_FILE);
+        let kept: Snapshots = snapshots
+            .into_iter()
+            .filter(|(block, _)| *block >= floor)
+            .map(|(block, (mut main, mut child))| {
+                for (model, seed) in [(&mut main, main_seed), (&mut child, child_seed)] {
+                    for (written, _) in model.values_mut() {
+                        *written = seed.max(*written);
+                    }
+                }
+                (block, (main, child))
+            })
+            .collect();
+        check(&reopened.store, &[floor, floor + 1, 191, tip], &kept);
 
         // Refused admission fails cleanly on exact and cursor reads.
         let mut refuse = crate::tests::observed_charge(|_| false);

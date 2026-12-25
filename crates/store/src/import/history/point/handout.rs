@@ -217,7 +217,7 @@ impl Handout for Moved<'_> {
             }
         };
         let written = EntryKey { entry: self.entry, key: &self.last };
-        let before = point::flat::<Kept>(self.tables, &written, &mut self.admit)?;
+        let before = point::flat(self.tables, &written, &mut self.admit)?;
         self.live += i64::from(present) - i64::from(matches!(before, Some(Kept::Head(_))));
         Ok(0)
     }
