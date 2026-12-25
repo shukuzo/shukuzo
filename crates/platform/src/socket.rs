@@ -1,7 +1,9 @@
-//! Sockets that carry descriptors.
+//! Sockets that carry descriptors, and what TCP keeps of a connection.
 
+#[cfg(target_os = "macos")]
+use core::ops::RangeInclusive;
 use std::io::{self, Error, ErrorKind, IoSlice, IoSliceMut};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use rustix::io::{Errno, FdFlags};
@@ -18,6 +20,19 @@ pub const RIGHTS: usize = 8;
 /// What Linux buffers by default. Rows cost 3.6 times the CPU with the 8,192 bytes of macOS.
 #[cfg(target_os = "macos")]
 const BUFFER_BYTES: usize = 212_992;
+
+/// The option that [`limit_unsent`] sets.
+#[cfg(target_os = "linux")]
+pub(crate) const TCP_NOTSENT_LOWAT: i32 = libc::TCP_NOTSENT_LOWAT;
+
+/// The option that [`limit_unsent`] sets, from `netinet/tcp.h`.
+#[cfg(target_os = "macos")]
+pub(crate) const TCP_NOTSENT_LOWAT: i32 = 0x201;
+
+/// The states of `netinet/tcp_fsm.h` in which a socket that sent its end waits for the peer's word
+/// that it came: `FIN_WAIT_1`, `CLOSING` and `LAST_ACK`.
+#[cfg(target_os = "macos")]
+const UNACKNOWLEDGED: RangeInclusive<u8> = 6..=8;
 
 /// A pair of connected sockets that hold a few frames each way.
 pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
@@ -105,6 +120,46 @@ fn receive_message(
                 let _ = rustix::io::retry_on_intr(|| rustix::io::readv(socket, bytes))?;
             }
             received
+        }
+    }
+}
+
+/// Lets a TCP socket take no more once about `bytes` wait in it to be sent. What is under way to
+/// the peer does not count.
+pub fn limit_unsent<S: AsFd>(socket: S, bytes: u32) -> io::Result<()> {
+    let size = libc::socklen_t::try_from(size_of::<u32>()).map_err(Error::other)?;
+    // SAFETY: the option is a number of `size` bytes, which `bytes` holds.
+    let status = unsafe {
+        libc::setsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            (&raw const bytes).cast(),
+            size,
+        )
+    };
+    if status == 0_i32 { Ok(()) } else { Err(Error::last_os_error()) }
+}
+
+/// Whether the peer of a TCP socket that both sides closed for writing still has to acknowledge
+/// the last of it. On Linux only then does the socket still have a peer.
+pub fn unacknowledged<S: AsFd>(socket: S) -> bool {
+    cfg_select! {
+        target_os = "linux" => net::getpeername(socket).is_ok(),
+        target_os = "macos" => {
+            let mut info = libc::tcp_connection_info::default();
+            let Ok(mut size) = libc::socklen_t::try_from(size_of_val(&info)) else { return false };
+            // SAFETY: the kernel writes at most `size` bytes, the size of `info`.
+            let status = unsafe {
+                libc::getsockopt(
+                    socket.as_fd().as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_CONNECTION_INFO,
+                    (&raw mut info).cast(),
+                    &raw mut size,
+                )
+            };
+            status == 0_i32 && UNACKNOWLEDGED.contains(&info.tcpi_state)
         }
     }
 }

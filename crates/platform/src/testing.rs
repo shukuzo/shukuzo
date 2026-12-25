@@ -1,12 +1,13 @@
-//! What tests read of processes.
+//! What tests read of processes and sockets.
+
+use std::io::{self, Error};
+use std::os::fd::{AsFd, AsRawFd as _};
 
 #[cfg(target_os = "macos")]
 use rustix::process::Resource;
 use rustix::process::{self, Pid};
 #[cfg(target_os = "linux")]
 use rustix::process::{DumpableBehavior, Signal};
-#[cfg(target_os = "macos")]
-use std::io::Error;
 
 /// The children of a process, none when it is gone.
 pub fn children(parent: Pid) -> Vec<Pid> {
@@ -99,6 +100,23 @@ pub fn is_idle_class() -> bool {
                 && matches!(class, libc::qos_class_t::QOS_CLASS_UNSPECIFIED)
         }
     }
+}
+
+/// What [`crate::socket::limit_unsent`] set for a socket.
+pub fn unsent_limit<S: AsFd>(socket: S) -> io::Result<u32> {
+    let mut bytes: u32 = 0;
+    let mut size = libc::socklen_t::try_from(size_of::<u32>()).expect("four bytes are few");
+    // SAFETY: the option is a number of `size` bytes, which `bytes` holds.
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::IPPROTO_TCP,
+            crate::socket::TCP_NOTSENT_LOWAT,
+            (&raw mut bytes).cast(),
+            &raw mut size,
+        )
+    };
+    if status == 0_i32 { Ok(bytes) } else { Err(Error::last_os_error()) }
 }
 
 #[cfg(target_os = "linux")]

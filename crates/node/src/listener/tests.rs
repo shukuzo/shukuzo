@@ -140,16 +140,13 @@ async fn accept_with_applies_linger_recv_and_send_caps() {
         "repinned SO_RCVBUF={repinned} outside expected bounded range"
     );
 
-    // SendCap::Lowat sets TCP_NOTSENT_LOWAT on Linux without pinning SO_SNDBUF.
+    // SendCap::Lowat sets TCP_NOTSENT_LOWAT without pinning SO_SNDBUF.
     let (_client_lowat, server_lowat) =
         connect_pair(address, &listener, SendCap::Lowat(listener::SOCKET_BUFFER_BYTES)).await;
     assert!(server_lowat.nodelay().unwrap());
     assert_eq!(rustix::net::sockopt::socket_linger(&server_lowat).unwrap(), Some(Duration::ZERO));
-    #[cfg(target_os = "linux")]
-    {
-        let lowat = socket2::SockRef::from(&server_lowat).tcp_notsent_lowat().unwrap();
-        assert_eq!(lowat, u32::try_from(listener::SOCKET_BUFFER_BYTES).unwrap());
-    }
+    let lowat = shukuzo_platform::testing::unsent_limit(&server_lowat).unwrap();
+    assert_eq!(lowat, u32::try_from(listener::SOCKET_BUFFER_BYTES).unwrap());
 }
 
 #[tokio::test]
@@ -187,24 +184,15 @@ async fn clean_close_holds_permit_until_eof_and_drop_resets_immediately() {
     let mut scratch = [0_u8; 16];
     let result =
         tokio::time::timeout(Duration::from_secs(2), client2.read(&mut scratch)).await.unwrap();
-    #[cfg(target_os = "linux")]
     assert!(
         matches!(result, Err(ref error) if error.kind() == io::ErrorKind::ConnectionReset),
-        "expected ConnectionReset after SO_LINGER{{1,0}} drop on Linux, got {result:?}"
-    );
-    #[cfg(not(target_os = "linux"))]
-    assert!(
-        matches!(result, Err(ref error) if error.kind() == io::ErrorKind::ConnectionReset)
-            || matches!(result, Ok(0)),
-        "expected RST or immediate EOF after SO_LINGER{{1,0}} drop, got {result:?}"
+        "expected ConnectionReset after SO_LINGER{{1,0}} drop, got {result:?}"
     );
 }
 
 /// Reply size exceeding `SO_SNDBUF` to exercise clean-close draining after early peer half-close.
-#[cfg(target_os = "linux")]
 const HALF_CLOSE_REPLY_BYTES: usize = 256 << 10;
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn clean_close_delivers_reply_when_peer_half_closed_early() {
     let (address, listener) = bind_test_listener();

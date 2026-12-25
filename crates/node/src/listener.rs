@@ -36,7 +36,7 @@ const CLEAN_CLOSE_DRAIN_CAP: usize = SOCKET_BUFFER_BYTES;
 /// Stack scratch buffer size used while draining peer bytes during a clean close.
 const CLEAN_CLOSE_SCRATCH_BYTES: usize = 256;
 
-/// Poll interval while waiting for a half-closed Linux peer to ACK our queued reply and `FIN`.
+/// Poll interval while waiting for a half-closed peer to ACK our queued reply and `FIN`.
 const CLEAN_CLOSE_DRAIN_POLL: Duration = Duration::from_millis(5);
 
 /// Send-side kernel memory policy applied to an accepted client TCP socket.
@@ -236,33 +236,13 @@ pub fn unlock_recv_buffer(stream: &TcpStream) -> io::Result<()> {
 }
 
 fn apply_send_cap(stream: &TcpStream, send: SendCap) -> io::Result<()> {
-    cfg_select! {
-        target_os = "linux" => match send {
-            SendCap::Lowat(bytes) => {
-                let lowat = u32::try_from(bytes).unwrap_or(u32::MAX);
-                socket2::SockRef::from(stream).set_tcp_notsent_lowat(lowat)
-            }
-            SendCap::Buffer(bytes) => {
-                sockopt::set_socket_send_buffer_size(stream, bytes).map_err(io::Error::from)
-            }
-        },
-        _ => match send {
-            SendCap::Lowat(_) => Ok(()),
-            SendCap::Buffer(bytes) => {
-                sockopt::set_socket_send_buffer_size(stream, bytes).map_err(io::Error::from)
-            }
-        },
-    }
-}
-
-fn send_queue_unacked(stream: &TcpStream) -> bool {
-    cfg_select! {
-        // On Linux, `getpeername` stays `Ok` through `LAST_ACK`/`CLOSING` until the peer ACKs our
-        // queued reply bytes and `FIN`, transitioning the socket to `TCP_CLOSE` (`ENOTCONN`).
-        target_os = "linux" => stream.peer_addr().is_ok(),
-        _ => {
-            let _ = stream;
-            false
+    match send {
+        SendCap::Lowat(bytes) => {
+            shukuzo_platform::socket::limit_unsent(stream, u32::try_from(bytes).unwrap_or(u32::MAX))
+        }
+        SendCap::Buffer(bytes) => {
+            sockopt::set_socket_send_buffer_size(stream, bytes)?;
+            Ok(())
         }
     }
 }
@@ -318,8 +298,8 @@ impl CleanClose {
                 return Poll::Ready(Ok(()));
             }
         }
-        // Bound: polls `send_queue_unacked` until peer ACKs our reply+FIN or `deadline` expires.
-        while send_queue_unacked(stream) {
+        // Bound: polls until the peer ACKs our reply+FIN or `deadline` expires.
+        while shukuzo_platform::socket::unacknowledged(&*stream) {
             let wait = self
                 .drain_wait
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep(CLEAN_CLOSE_DRAIN_POLL)));
