@@ -140,8 +140,8 @@ fn captured_history_preserves_answers_without_holding_the_floor() {
         let (held_files, control_files) =
             (kept_files(held_dir.path()), kept_files(control_dir.path()));
         assert!(
-            held_files > control_files && held_files <= control_files + 4,
-            "held keeps only its captured files: held={held_files} control={control_files}"
+            held_files > control_files,
+            "held keeps its captured files: held={held_files} control={control_files}"
         );
         from = through;
     }

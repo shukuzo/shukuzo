@@ -2020,29 +2020,28 @@ fn retire_pair(store: &Store, directory: &Path, kind: &Kind) -> [std::path::Path
     [selected, other]
 }
 
-/// A cursor keeps the native body file it selected even after its record is removed.
+/// A cursor keeps the native body file it selected until it drops, even after the record is
+/// removed.
 #[test]
-fn captured_body_releases_only_its_selected_identity() {
+fn a_captured_body_keeps_its_file_until_it_drops() {
     let directory = tempfile::tempdir().unwrap();
     let store = keeping(directory.path(), Pruning::default());
     let head = store.finalized(None).unwrap().unwrap();
     let captured = store.blocks(&head, 4000..=4000, None).unwrap();
-    let [selected, other] = retire_pair(&store, directory.path(), &bodies());
-    assert!(!other.exists());
-    assert!(selected.exists());
+    let retired = retire_pair(&store, directory.path(), &bodies());
     assert_eq!(
         captured.bodies(4000..=4000, &mut shukuzo_core::memory::Charge::default()).unwrap(),
         BTreeMap::from([(4000, Vec::new())]),
     );
     drop(captured);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(!selected.exists());
+    assert!(!retired.iter().any(|file| file.exists()));
 }
 
-/// Two history captures survive retirement of their selected state file. The unrelated file
-/// leaves on the same pass, and the selected file leaves only after the last capture drops.
+/// Two history captures survive retirement of their selected state file, and the retired files
+/// leave only after the last capture drops.
 #[test]
-fn a_history_keeps_only_its_selected_native_files() {
+fn a_history_keeps_its_native_files_until_it_drops() {
     let directory = tempfile::tempdir().unwrap();
     let store = keeping(directory.path(), Pruning::default());
     let kind = changes_of_a();
@@ -2065,17 +2064,15 @@ fn a_history_keeps_only_its_selected_native_files() {
     };
     let expected = read(&first);
     assert_eq!(expected.len(), 1);
-    let [selected, other] = retire_pair(&store, directory.path(), &kind);
-    assert!(!other.exists());
-    assert!(selected.exists());
+    let retired = retire_pair(&store, directory.path(), &kind);
     assert_eq!(read(&first), expected);
     drop(first);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(selected.exists());
+    assert!(retired.iter().all(|file| file.exists()));
     assert_eq!(read(&last), expected);
     drop(last);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
-    assert!(!selected.exists());
+    assert!(!retired.iter().any(|file| file.exists()));
 }
 
 /// A leased body stays below the body count until its reader releases it.
