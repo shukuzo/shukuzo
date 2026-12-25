@@ -37,7 +37,7 @@ const room = (rows: Row[]) =>
     ...rows.flatMap((row) =>
       [row.ours[0], row.theirs[0]].map((figure) => {
         const [lead, word = ''] = parts(figure);
-        return 0.52 * (lead.length + 0.65 * (word.length + 1));
+        return 0.52 * (lead.length + 0.8 * (word.length + 1));
       }),
     ),
   ).toFixed(2);

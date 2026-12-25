@@ -7,21 +7,19 @@
 //     without one belongs to the step before it. The panel sets a soft "$ "
 //     before each command, which is not copied. Each step has a Copy control
 //     that copies its commands as written, including line continuations.
-//   printed?: string[]  a ten-character label and two spaces, or a plain line
+//   printed?: string[]
 //   copy?: boolean      the Copy controls; default true. A panel that shows
 //                       what happened, not what to run, sets it false.
-//   class?: string
 // The panel is flat: a cream ground with the field's colour as its ink.
 // Long lines wrap: a command between its arguments (a flag kept with its
 // value, a closing backslash with the word before it) and under its first
-// character; a printed line between words.
+// character; a printed line between words, set in by two.
 interface Props {
   commands?: { name?: string; lines: string[] }[];
   printed?: string[];
   copy?: boolean;
-  class?: string;
 }
-const { commands = [], printed = [], copy = true, class: className } = Astro.props;
+const { commands = [], printed = [], copy = true } = Astro.props;
 
 // [leading spaces, run, gap, run, …]: the runs at the odd places.
 const args = (line: string) => {
@@ -43,7 +41,7 @@ for (const { name, lines } of commands) {
 }
 ---
 
-<div class:list={['terminal', className]}>
+<div class="terminal">
   <div class="lines">
     {
       steps.map(({ name, commands }) => (
@@ -66,7 +64,7 @@ for (const { name, lines } of commands) {
     }
     {
       printed.map((line) => (
-        <p class:list={['printed', { labelled: line.startsWith('  ', 10) }]}>
+        <p class="printed">
           {line.split(/(\S+)/).map((run, j) => (j % 2 ? <span class="word">{run}</span> : run))}
         </p>
       ))
@@ -126,9 +124,12 @@ for (const { name, lines } of commands) {
   }
 
   /* A command wraps under its first character, past the "$ ". */
-  .typed {
+  .typed,
+  .printed {
     padding-left: calc(2 * var(--cell));
     text-indent: calc(-2 * var(--cell));
+  }
+  .typed {
     font-weight: 600;
   }
   .typed::before {
@@ -139,11 +140,6 @@ for (const { name, lines } of commands) {
   }
   .typed.more::before {
     content: none;
-  }
-  .labelled {
-    padding-left: calc(10 * var(--cell));
-    text-indent: calc(-10 * var(--cell));
-    text-wrap: wrap;
   }
   .word {
     display: inline-block;

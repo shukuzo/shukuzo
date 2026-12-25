@@ -16,21 +16,24 @@ export const start = [
 
 // Selected startup lines without timestamps.
 export const running = [
-  `   Starting Shukuzo ${version} on Bittensor as a full node`,
-  '    Syncing in warp mode',
-  `    Running JSON-RPC server: addr=127.0.0.1:${ports.rpc},[::1]:${ports.rpc}`,
-  `    Running Flight SQL server: addr=127.0.0.1:${ports.flight},[::1]:${ports.flight}`,
-  `    Running Prometheus server: addr=127.0.0.1:${ports.prometheus}`,
-  '    Waiting for 3 peers to warp, 0 connected',
+  `Starting Shukuzo ${version} on Bittensor as a full node`,
+  'Syncing in warp mode',
+  `Running JSON-RPC server: addr=127.0.0.1:${ports.rpc},[::1]:${ports.rpc}`,
+  `Running Flight SQL server: addr=127.0.0.1:${ports.flight},[::1]:${ports.flight}`,
+  `Running Prometheus server: addr=127.0.0.1:${ports.prometheus}`,
+  'Waiting for 3 peers to warp, 0 connected',
 ];
 
 export const docker = [
   {
     name: 'Start',
     lines: [
-      'docker run -d --name shukuzo --restart unless-stopped \\',
-      '  --stop-timeout 300 --network host \\',
-      '  -v shukuzo:/data ghcr.io/shukuzo/shukuzo',
+      'docker run -d --name shukuzo \\',
+      '  --restart unless-stopped \\',
+      '  --stop-timeout 300 \\',
+      '  --network host \\',
+      '  -v shukuzo:/data \\',
+      '  ghcr.io/shukuzo/shukuzo',
     ],
   },
   { name: 'Follow logs', lines: ['docker logs -f shukuzo'] },

@@ -109,7 +109,6 @@ import { ports } from '../site';
       <Drawing name="FullNode" width={1200} height={480} />
       {/* The coldkey on a line of its own, so no word of the command breaks. */}
       <Terminal
-        class="btcli"
         copy={false}
         commands={[
           {
@@ -191,18 +190,6 @@ import { ports } from '../site';
       align-self: start;
     }
   }
-  /* A word never breaks: the address, wider than a phone's panel, scrolls
-     inside it. */
-  :global(.terminal.btcli .lines) {
-    overflow-x: auto;
-  }
-  :global(.terminal.btcli .typed) {
-    overflow-wrap: normal;
-  }
-  :global(.terminal.btcli .word) {
-    max-width: none;
-  }
-
   /* The heading on one line, so the columns fit a laptop screen under it;
      the key sits at the right of the heading's line. */
   :global(#numbers-title) {
