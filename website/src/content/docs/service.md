@@ -9,10 +9,10 @@ lede: Run a node under systemd, read its logs in the journal and stop it without
 ```sh
 sudo useradd --system --user-group --no-create-home \
   --shell /usr/sbin/nologin shukuzo
-sudo install -m 755 target/release/shukuzo /usr/local/bin/shukuzo
+sudo install -m 755 shukuzo /usr/local/bin/shukuzo
 ```
 
-Build the binary first ([Build](/docs/build)). `StateDirectory=shukuzo` creates `/var/lib/shukuzo` owned by `shukuzo`.
+Get the binary first ([Quick start](/docs/quick-start#1-get-the-binary)). `StateDirectory=shukuzo` creates `/var/lib/shukuzo` owned by `shukuzo`.
 
 ## The unit
 

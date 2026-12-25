@@ -9,7 +9,7 @@ A Subtensor runtime upgrade needs no Shukuzo upgrade unless the new runtime adds
 ## Upgrade a node
 
 1. Stop the node and wait for its `Stopped` line. Under systemd, run `sudo systemctl stop shukuzo`.
-2. Replace the binary (`/usr/local/bin/shukuzo` under [Service](/docs/service)) with a new `target/release/shukuzo` from [Build](/docs/build).
+2. Replace the binary (`/usr/local/bin/shukuzo` under [Service](/docs/service)) with the one of a new [release](https://github.com/shukuzo/shukuzo/releases/latest) or a new [build](/docs/build).
 3. Start the node with the same `--base-path` (and `--chain` if not Finney).
 
 In Docker, pull the new image and run the same command ([Docker](/docs/docker#upgrade)).

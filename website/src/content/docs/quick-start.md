@@ -1,12 +1,14 @@
 ---
 title: Quick start
 documentTitle: Run a Bittensor node | Shukuzo
-lede: Build Shukuzo, start a node on Finney and run a first query.
+lede: Get Shukuzo, start a node on Finney and run a first query.
 ---
 
-[Docker](/docs/docker) runs a node with one command. Building from source requires rustup, `protoc`, a C compiler and git ([Build](/docs/build)).
+[Docker](/docs/docker) runs a node with one command.
 
-## 1. Build the binary
+## 1. Get the binary
+
+Each [release](https://github.com/shukuzo/shukuzo/releases/latest) has a binary for Linux on x86-64 and ARM and for macOS on Apple silicon. To build it from source instead, install the [prerequisites](/docs/build#prerequisites) and run:
 
 ```sh
 git clone https://github.com/shukuzo/shukuzo
@@ -14,7 +16,7 @@ cd shukuzo
 cargo build --locked --release -p shukuzo
 ```
 
-Put `target/release/shukuzo` on your `PATH`.
+Put `shukuzo` on your `PATH`.
 
 ## 2. Start a node
 
