@@ -2,7 +2,7 @@ use wasm_encoder::{
     CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection,
     MemoryType, TypeSection, ValType,
 };
-use wasmtime::{Config, Engine, Instance, Module, OptLevel, Store, Trap, WasmBacktrace};
+use wasmtime::{Engine, Instance, Module, Store, Trap, WasmBacktrace};
 
 const MEMORY_LEN: usize = 65_536;
 const RANDOM_PAIRS: usize = 250_000;
@@ -40,12 +40,6 @@ fn module(body: &[u8]) -> Vec<u8> {
     wasm.finish()
 }
 
-fn config() -> Config {
-    let mut config = Config::new();
-    let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize).wasm_wide_arithmetic(true);
-    config
-}
-
 fn store(
     engine: &Engine,
     binary: &[u8],
@@ -78,7 +72,7 @@ fn repeatable_word(seed: &mut u64) -> u128 {
 
 #[test]
 fn rewritten_products_equal_native_products() {
-    let engine = Engine::new(&config()).expect("engine");
+    let engine = Engine::new(&crate::compiler()).expect("engine");
     let mut edges = vec![0, 1, 2, u128::MAX, u128::MAX - 1, 0xAAAA_AAAA_AAAA_AAAA];
     for bit in [31, 32, 33, 63, 64, 65, 95, 96, 97, 127] {
         let power = 1_u128 << bit;
@@ -117,7 +111,7 @@ fn rewritten_products_equal_native_products() {
 
 #[test]
 fn rewritten_stores_keep_trap_frames_and_partial_writes() {
-    let engine = Engine::new(&config()).expect("engine");
+    let engine = Engine::new(&crate::compiler()).expect("engine");
     let left = u128::MAX;
     let right = 0x1000_0000_FFFF_FFFF_8888_8888_1234_5678;
     let low = left.wrapping_mul(right).to_le_bytes();

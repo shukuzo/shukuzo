@@ -61,7 +61,7 @@ fn code<'a>(fetcher: &'a WrappedRuntimeCode<'a>) -> RuntimeCode<'a> {
 
 #[test]
 fn host_bounds_errors_allocate_only_their_message() {
-    let engine = wasmtime::Engine::default();
+    let engine = wasmtime::Engine::new(&crate::config()).unwrap();
     let module = wasmtime::Module::new(&engine, crate::PROBE).unwrap();
     let pre = crate::linker::<crate::FixedView>(&engine).unwrap().instantiate_pre(&module).unwrap();
     let mut store = crate::BoundStore::instantiate(

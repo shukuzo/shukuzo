@@ -503,6 +503,8 @@ fn config() -> wasmtime::Config {
     // RuntimeBlob admits chain input before the executor lowers known integer products.
     let _ = config.wasm_wide_arithmetic(true);
     let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
+    // Mach ports need a thread, which a forked worker does not have.
+    let _ = config.macos_use_mach_ports(false);
 
     config
 }

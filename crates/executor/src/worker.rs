@@ -24,7 +24,7 @@ impl Worker {
     /// Initializes the zygote's only thread before any worker forks.
     pub fn try_new() -> Result<Self, WasmError> {
         initialize_thread()?;
-        let linker = initialize(crate::config().macos_use_mach_ports(false))?;
+        let linker = initialize(&mut crate::config())?;
         Ok(Self { linker, head: None, heap: Box::new(Growing::default) })
     }
 
@@ -199,8 +199,7 @@ mod tests {
     fn the_worker_engine_has_no_compiler() {
         shukuzo_test_utils::process::alone(|| {
             crate::worker::initialize_thread().unwrap();
-            let linker =
-                crate::worker::initialize(crate::config().macos_use_mach_ports(false)).unwrap();
+            let linker = crate::worker::initialize(&mut crate::config()).unwrap();
             let error = wasmtime::Module::new(linker.engine(), crate::PROBE).unwrap_err();
             assert!(format!("{error}").contains("compiler"), "{error:#}");
             assert_eq!(rayon::current_num_threads(), 1);
