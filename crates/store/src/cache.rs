@@ -378,7 +378,7 @@ impl<T> ShardBytes<T> {
     }
 
     fn reconcile(&mut self, memory_usage: usize, actual_payload: u64, actual_leased: u64) {
-        let actual_table = 3 * cast::widen_usize_to_u64(memory_usage);
+        let actual_table = cast::widen_usize_to_u64(memory_usage);
         let old_total = self.payload - self.leased + self.table + self.reserved;
         let new_total = actual_payload - actual_leased + actual_table;
         self.budget.adjust_fixed(self.table + actual_leased, actual_table + self.leased);
@@ -455,21 +455,18 @@ impl<K: PoolKey, V: Resident> schnellru::Limiter<K, V> for ShardBytes<K::State> 
 
     fn on_grow(&mut self, new_memory_usage: usize) -> bool {
         // schnellru grows with old and new tables plus one u32 remapping slot per old bucket.
-        // Three new allocations bound that peak, including table allocation after eviction.
-        let Some(new_table) = cast::widen_usize_to_u64(new_memory_usage).checked_mul(3) else {
-            return false;
-        };
-        if self.table != 0 && self.budget.table_cap.is_some_and(|cap| new_table > cap) {
+        // Three new allocations bound that peak, and the insertion returns all but the new table.
+        let new_table = cast::widen_usize_to_u64(new_memory_usage);
+        let Some(peak) = new_table.checked_mul(3) else { return false };
+        if self.table != 0 && self.budget.table_cap.is_some_and(|cap| peak > cap) {
             return false;
         }
-        if new_table > self.table {
-            let delta = new_table - self.table;
-            if !self.take_budget(delta) {
-                return false;
-            }
-            self.budget.adjust_fixed(self.table, new_table);
-            self.table = new_table;
+        if !self.take_budget(peak - self.table) {
+            return false;
         }
+        self.budget.adjust_fixed(self.table, new_table);
+        self.reserved += peak - new_table;
+        self.table = new_table;
         true
     }
 }
@@ -1589,6 +1586,7 @@ pub(crate) mod tests {
                 limiter.payload,
                 shard.iter().map(|(_, entry)| entry.len() as u64).sum::<u64>()
             );
+            assert_eq!(limiter.table, shard.memory_usage() as u64);
             total_used += limiter.payload + limiter.table;
         }
         assert_eq!(
