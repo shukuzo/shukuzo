@@ -1684,6 +1684,12 @@ pub struct Store {
     sets: arc_swap::ArcSwapOption<gap::Sets>,
     /// Leaf: synchronous head and state-floor observer attached by the node service.
     on_state: RwLock<Option<StateObserver>>,
+    /// Whether the node casts GRANDPA votes, whose voter state is flushed before a vote is sent.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the node service clears the flag once, and the voter's own task reads it"
+    )]
+    votes: AtomicBool,
     /// The store's hold on import.
     holding: Holding,
     #[expect(
@@ -3688,6 +3694,13 @@ impl Store {
         self.notify_current_state(None);
     }
 
+    /// Declares that this node casts no GRANDPA vote, so the voter state it follows rounds with
+    /// guards none and shares the next flush.
+    pub fn follow_finality(&self) {
+        // reason: the voter is spawned after this store, which orders it before the voter's writes.
+        self.votes.store(false, Ordering::Relaxed);
+    }
+
     /// Notifies any attached observer of a raised state floor strictly before pruning installs it.
     pub(crate) fn notify_state_floor(&self, first_kept: u32) {
         self.notify_current_state(Some(first_kept));
@@ -4261,6 +4274,7 @@ impl Store {
                 warp: Mutex::new(None),
                 sets: arc_swap::ArcSwapOption::empty(),
                 on_state: RwLock::new(None),
+                votes: AtomicBool::new(true),
                 holding: Holding::default(),
                 lowest_pin,
                 metrics: histograms,

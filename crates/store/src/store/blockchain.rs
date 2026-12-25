@@ -721,7 +721,7 @@ impl sp_blockchain::Backend<Block> for Store {
     }
 }
 
-/// Auxiliary writes share the next flush with the blocks they describe. A GRANDPA
+/// Auxiliary writes share the next flush with the blocks they describe. A voting node's GRANDPA
 /// voter state write flushes its batch before the voter can send the signed vote.
 impl AuxStore for Store {
     fn insert_aux<

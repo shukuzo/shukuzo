@@ -1284,6 +1284,20 @@ fn concluded_grandpa_rounds_are_not_kept() {
     assert!(kept + (16 << 20_u32) <= held, "{kept} of {held} bytes");
 }
 
+/// Only a voter's round state must reach the disk before its write returns.
+#[test]
+fn voter_state_is_flushed_only_where_the_node_votes() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &[spec::small_genesis()]);
+    let rounds = [(finality::record::GRANDPA_VOTER_ROUNDS, b"round".as_slice())];
+    let unflushed = || store.core.unflushed.load(Ordering::SeqCst);
+    store.insert_aux(&rounds, &[]).unwrap();
+    assert!(!unflushed());
+    store.follow_finality();
+    store.insert_aux(&rounds, &[]).unwrap();
+    assert!(unflushed());
+}
+
 /// A commit whose publication cannot be read does not happen: the store and its database stay at
 /// the last publication, so the store never goes on behind its disk.
 #[test]

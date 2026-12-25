@@ -1382,6 +1382,9 @@ fn new_full(
         shared_page,
     };
     let voter_keys = voter_keystore(&config, &keystore);
+    if voter_keys.is_none() {
+        store.follow_finality();
+    }
     spawn.spawn(
         "on-transaction-imported",
         Some("transaction-pool"),

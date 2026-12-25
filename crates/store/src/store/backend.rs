@@ -822,12 +822,15 @@ impl Store {
             &mut write.open_table(crate::block::BODIES)?,
             &mut write.open_table(crate::changes::CHANGES)?,
         )?;
+        // reason: the flag is cleared before the voter is spawned, whose task makes its writes.
+        let votes = self.votes.load(core::sync::atomic::Ordering::Relaxed);
         let (mut next, mut durability) = match next {
             Some(next) => (next, crate::store::Durability::Flushed),
             // GRANDPA can broadcast a vote as soon as its voter state write returns.
-            None if aux
-                .iter()
-                .any(|(key, _)| key == crate::finality::record::GRANDPA_VOTER_ROUNDS) =>
+            None if votes
+                && aux
+                    .iter()
+                    .any(|(key, _)| key == crate::finality::record::GRANDPA_VOTER_ROUNDS) =>
             {
                 (self.core.facts(), crate::store::Durability::Flushed)
             }
