@@ -221,6 +221,8 @@ jobs:
             --workspace-remap . \
             --list-type binaries-only \
             --message-format json > binaries.json
+          # A test's own sync would otherwise wait seconds for the archive's writes.
+          sync
 
       - name: Run custom harness tests
         if: matrix.shard == 1
