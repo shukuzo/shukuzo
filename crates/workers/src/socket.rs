@@ -3,9 +3,9 @@
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io::{self, IoSlice};
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 
-use rustix::io::Errno;
 use rustix::net::{self, RecvFlags, SendAncillaryBuffer, SendFlags};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
@@ -30,29 +30,14 @@ impl DontWaitSocket {
         self.0.get_ref()
     }
 
-    /// Waits until the worker closes its end.
-    pub async fn closed(&self) {
-        // Bound: waits until the worker closes its end of the Unix socket.
-        loop {
-            let Ok(mut guard) = self.0.readable().await else { return };
-            if guard.ready().is_read_closed() {
-                return;
-            }
-            let mut probe = [0_u8; 1];
-            match net::recv(self.blocking(), &mut probe, RecvFlags::PEEK | RecvFlags::DONTWAIT) {
-                Ok((0, _)) => return,
-                Ok(_) => {
-                    // Unread worker bytes can only appear if the worker violated the send/ack
-                    // protocol; parking avoids a busy-spin, and preemption still releases the full
-                    // slot immediately in `Parent::report` via `release_all`.
-                    core::future::pending::<()>().await;
-                }
-                Err(Errno::AGAIN | Errno::INTR) => {
-                    guard.clear_ready();
-                }
-                Err(_) => return,
-            }
-        }
+    /// Sends `descriptor` with one byte.
+    pub async fn send_descriptor(&self, descriptor: BorrowedFd<'_>) -> io::Result<()> {
+        let rights = [descriptor];
+        self.0
+            .async_io(Interest::WRITABLE, |socket| {
+                shukuzo_platform::socket::try_send(socket, &[0], &rights)
+            })
+            .await
     }
 }
 

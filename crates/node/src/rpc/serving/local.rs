@@ -118,7 +118,6 @@ fn connect(
     let boundary_pool = Arc::new(crate::boundary::BoundaryPool::try_new(
         fast_clients,
         control_clients,
-        Vec::new(),
         Arc::clone(&on_fatal),
     )?);
     let client_boundary = crate::boundary::BoundaryClient::new(

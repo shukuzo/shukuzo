@@ -34,7 +34,7 @@ use prost::Message as _;
 use shukuzo_executor::Worker;
 use tonic::{Code, Status};
 
-use crate::boundary::{Client, DeclarationInit, Failure, QueryPayload, Task, Terminal};
+use crate::boundary::{Client, DeclarationInit, Failure, QueryPayload, Results, Task, Terminal};
 use crate::error::Refusal;
 use crate::session::control::{Cost, StatementControl};
 use crate::session::planner::{ParameterFields, VersionPlanner};
@@ -180,7 +180,7 @@ pub fn serve(loaded: &Loaded, mut socket: UnixStream) -> Result<(), WorkerError>
 
 /// Serves the statement that `socket` brings, and gives `socket` back if it left nothing behind.
 fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<Option<UnixStream>, WorkerError> {
-    let (client, task) = match Client::connect_work(socket) {
+    let (client, task, mut results) = match Client::connect_work(socket) {
         Ok(work) => work,
         Err(Failure::Closed) => return Ok(None),
         Err(error) => return Err(WorkerError::from(error)),
@@ -190,7 +190,7 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<Option<UnixStream>, 
         .declared
         .as_ref()
         .is_some_and(|declared| declared.key == client.open().declaration_key);
-    let outcome = session::control::contained(|| run_task(loaded, &client, task));
+    let outcome = session::control::contained(|| run_task(loaded, &client, &mut results, task));
     loaded.versions.clear();
     loaded.control.reset();
     let wasm_attempted = loaded
@@ -209,7 +209,7 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<Option<UnixStream>, 
             message: format!("query worker panicked: {}", crate::error::wording(&error)),
         },
     };
-    let sent_ok = match client.send_terminal(terminal) {
+    let sent_ok = match results.send_terminal(terminal) {
         Ok(()) => true,
         Err(Failure::Closed) => false,
         Err(error) => return Err(WorkerError::from(error)),
@@ -294,14 +294,14 @@ fn run_describe(
     Ok(Terminal::Schema(schema))
 }
 
-fn send_flight_data(client: &Client, data: &FlightData) -> Result<(), Status> {
+fn send_flight_data(results: &mut Results, data: &FlightData) -> Result<(), Status> {
     if data.encoded_len() > flight::MAX_RESULT_BYTES {
         return Err(Status::resource_exhausted(format!(
             "Flight result message exceeds {} bytes.",
             flight::MAX_RESULT_BYTES
         )));
     }
-    client.send_flight_data(data).map_err(|error| sql_error(&error.into_error()))
+    results.send_flight_data(data).map_err(|error| sql_error(&error.into_error()))
 }
 
 /// The values that lists with these `offsets` name, out of those their batch shares.
@@ -391,7 +391,7 @@ fn encoded<Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + S
 fn send_batches<
     Batches: futures::Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
 >(
-    client: &Client,
+    results: &mut Results,
     rt: &tokio::runtime::Runtime,
     schema: arrow::datatypes::SchemaRef,
     batches: Batches,
@@ -399,7 +399,7 @@ fn send_batches<
     let mut encoded = encoded(schema, batches);
     // Bound: one IPC message per pass until the finite statement stream ends.
     while let Some(item) = rt.block_on(encoded.next()) {
-        send_flight_data(client, &item.map_err(Status::from)?)?;
+        send_flight_data(results, &item.map_err(Status::from)?)?;
     }
     Ok(())
 }
@@ -408,6 +408,7 @@ fn run_execute(
     loaded: &Loaded,
     declared: Arc<Declared>,
     client: &Arc<Client>,
+    results: &mut Results,
     rt: &tokio::runtime::Runtime,
     query: QueryPayload,
 ) -> Result<Terminal, Status> {
@@ -420,7 +421,7 @@ fn run_execute(
                 rt.block_on(session.stream(&sql, bound)).map_err(|error| sql_error(&error))?;
             let schema = batches.schema();
             send_batches(
-                client,
+                results,
                 rt,
                 schema,
                 batches.map_err(|error| FlightError::from(sql_error(&error))),
@@ -435,19 +436,24 @@ fn run_execute(
             let batch = batch
                 .with_schema(Arc::clone(&schema))
                 .map_err(|error| Status::internal(format!("{error}")))?;
-            send_batches(client, rt, schema, stream::iter([Ok(batch)]))?;
+            send_batches(results, rt, schema, stream::iter([Ok(batch)]))?;
             Ok(Terminal::Done)
         }
     }
 }
 
-fn run_task(loaded: &Loaded, client: &Arc<Client>, task: Task) -> Result<Terminal, Status> {
+fn run_task(
+    loaded: &Loaded,
+    client: &Arc<Client>,
+    results: &mut Results,
+    task: Task,
+) -> Result<Terminal, Status> {
     let declared = select_declared(loaded, client)?;
     let rt = runtime().map_err(|error| Status::internal(format!("{error}")))?;
     match task {
         Task::Prepare { sql } => run_prepare(loaded, declared, client, &rt, &sql),
         Task::Describe { query } => run_describe(loaded, declared, client, &rt, query),
-        Task::Execute { query } => run_execute(loaded, declared, client, &rt, query),
+        Task::Execute { query } => run_execute(loaded, declared, client, results, &rt, query),
     }
 }
 

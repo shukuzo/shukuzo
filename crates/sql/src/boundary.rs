@@ -58,12 +58,13 @@ const TRANSPORT_BYTES: usize = (2 << 20) + FRAME_BYTES;
 /// Store reader cursors, open state, and bounded requests within one call (at least the prior
 /// ~29.9 MiB per-call reader share).
 const READER_BYTES: usize = 30 << 20;
-/// One call's node and kernel allowance: transport + one charged result message + store readers.
+/// One call's node and kernel allowance: transport, store readers and the size of the largest result
+/// message. Clients read it in refusals.
 pub const CALL_BYTES: usize = TRANSPORT_BYTES + crate::flight::MAX_RESULT_BYTES + READER_BYTES;
-/// Maximum SCALE-encoded task frame sent from the serving child to the node.
+/// Maximum SCALE-encoded task frame sent from the serving child to the worker.
 pub(crate) const MAX_TASK_FRAME_BYTES: usize = crate::flight::MAX_MESSAGE_BYTES + (1 << 10);
-/// Maximum SCALE-encoded worker-to-node call frame carrying up to one `MAX_RESULT_BYTES` batch.
-const MAX_CALL_FRAME_BYTES: usize = crate::flight::MAX_RESULT_BYTES + (1 << 10);
+/// Largest answer that the serving process takes from a worker, including its length.
+pub(crate) const MAX_ANSWER_FRAME_BYTES: usize = crate::flight::MAX_RESULT_BYTES + (1 << 10);
 
 type Blocks = RangeInclusive<u32>;
 type Reads = Vec<import::cursor::FileReads>;
@@ -267,40 +268,6 @@ impl FlightFrame {
     }
 }
 
-/// Framed statement socket over `shukuzo_store::frame::Wire` for sending a [`Task`] and reading
-/// [`AnswerFrame`] replies.
-#[derive(Debug)]
-pub struct FlightWire(Wire);
-
-impl FlightWire {
-    /// Wraps one connected Flight worker socket.
-    pub const fn new(socket: UnixStream) -> Self {
-        Self(Wire::new(socket))
-    }
-
-    /// Acknowledges consumption of one `AnswerFrame::FlightData` frame so the node releases
-    /// worker backpressure for the next batch.
-    pub fn ack_frame(&self) -> Result<(), Failure> {
-        io::Write::write_all(&mut self.0.socket(), &[1_u8]).map_err(Failure::from)
-    }
-
-    /// Sends one SCALE-encoded [`Task`] through `Wire::send_raw`.
-    pub fn send_task(&mut self, task: &Task) -> Result<(), Failure> {
-        send_sized(&mut self.0, &task.encode(), MAX_TASK_FRAME_BYTES)
-    }
-
-    /// Reads the next SCALE-encoded [`AnswerFrame`] through `Wire::read_raw`, returning `None` on
-    /// clean peer EOF.
-    pub fn next_answer(&mut self) -> Result<Option<AnswerFrame>, Failure> {
-        match self.0.read_raw() {
-            Ok(Ok(bytes)) => Ok(Some(frame::decode_reply(&bytes)?)),
-            Ok(Err(error_bytes)) => Err(frame::decode_error::<Failure>(&error_bytes)?),
-            Err(FrameError::Closed) => Ok(None),
-            Err(error) => Err(Failure::from(error)),
-        }
-    }
-}
-
 fn read_answer<T: Decode>(wire: &mut Wire) -> Result<T, Failure> {
     let mut reply = Vec::new();
     read_payload(wire, &mut reply)?;
@@ -308,7 +275,7 @@ fn read_answer<T: Decode>(wire: &mut Wire) -> Result<T, Failure> {
 }
 
 fn read_payload(wire: &mut Wire, reply: &mut Vec<u8>) -> Result<(), Failure> {
-    match wire.read_into(reply, &mut |_| Ok::<_, FrameError>(()))? {
+    match wire.read_into(reply)? {
         ReplyKind::Reply => Ok(()),
         ReplyKind::Error => Err(frame::decode_error::<Failure>(reply)?),
     }
@@ -331,7 +298,11 @@ fn call_wire<T: Decode, R: Encode>(wire: &mut Wire, request: &R) -> Result<T, Fa
 }
 
 fn exchange(wire: &mut Wire, request: &[u8], reply: &mut Vec<u8>) -> Result<(), Failure> {
-    send_sized(wire, request, MAX_REQUEST_BYTES)?;
+    match send_sized(wire, request, MAX_REQUEST_BYTES) {
+        // The node says why it stopped reading.
+        Ok(()) | Err(Failure::Closed) => {}
+        Err(error) => return Err(error),
+    }
     crate::probe::count(crate::probe::Site::Request { socket: wire.socket() }, 1);
     read_payload(wire, reply)
 }
@@ -351,7 +322,7 @@ fn borrowed_rows(mut reply: &[u8]) -> Result<(Vec<Option<RowRef<'_>>>, Reads), S
 
 fn open_state(wire: &mut Wire, request: StateOpen) -> Result<Opened, Failure> {
     let have = request.have;
-    let mut opened: Opened = call_wire(wire, &WorkerFrame::Request(Request::StateOpen(request)))?;
+    let mut opened: Opened = call_wire(wire, &Request::StateOpen(request))?;
     if have == Some(opened.hash) {
         return Ok(opened);
     }
@@ -371,15 +342,15 @@ fn select_client(
     match &*selected {
         Some(answer) if answer.0.contains(&request.block) => Ok(answer.clone()),
         Some(_) | None => {
-            let answer = call_client(client, Request::Selection(request))?;
+            let answer = call_client(client, &Request::Selection(request))?;
             Ok(selected.insert(answer).clone())
         }
     }
 }
 
-fn call_client<T: Decode>(client: &Client, request: Request) -> Result<T, Failure> {
+fn call_client<T: Decode>(client: &Client, request: &Request) -> Result<T, Failure> {
     let mut wire = client.wire.lock();
-    call_wire(&mut wire, &WorkerFrame::Request(request))
+    call_wire(&mut wire, request)
 }
 
 fn send_reply<S, T: Encode>(
@@ -419,6 +390,26 @@ fn send_open_reply<S>(
     }
 }
 
+/// Where a worker writes the results of one statement. The serving process reads them.
+#[derive(Debug)]
+pub(crate) struct Results(Wire);
+
+impl Results {
+    /// Sends one message of rows, once the reader has room for it.
+    pub(crate) fn send_flight_data(&mut self, data: &FlightData) -> Result<(), Failure> {
+        self.send(&AnswerFrame::FlightData(FlightFrame::from_flight_data(data)))
+    }
+
+    /// Sends how the statement ended.
+    pub(crate) fn send_terminal(&mut self, terminal: Terminal) -> Result<(), Failure> {
+        self.send(&AnswerFrame::End(terminal))
+    }
+
+    fn send(&mut self, answer: &AnswerFrame) -> Result<(), Failure> {
+        send_sized(&mut self.0, &answer.encode(), MAX_ANSWER_FRAME_BYTES)
+    }
+}
+
 /// The worker's end of one statement.
 #[derive(Debug)]
 pub struct Client {
@@ -438,11 +429,15 @@ impl Client {
         Ok(DeclarationInit { ss58_format: init.ss58_format, client })
     }
 
-    /// Reads the statement assignment for one forked worker call.
-    pub(crate) fn connect_work(socket: UnixStream) -> Result<(Self, Task), Failure> {
+    /// Reads the statement assignment for one forked worker call: its facts from the node, and its
+    /// task from the serving process, which reads the results.
+    pub(crate) fn connect_work(socket: UnixStream) -> Result<(Self, Task, Results), Failure> {
         let mut wire = Wire::new(socket);
-        let (open, task) = read_answer(&mut wire)?;
-        Ok((Self::new(open, wire), task))
+        let open = read_answer(&mut wire)?;
+        let answers = UnixStream::from(wire.receive_descriptor()?);
+        let task = frame::read_request(&answers, MAX_TASK_FRAME_BYTES, &mut Charge::default())?
+            .ok_or(Failure::Closed)?;
+        Ok((Self::new(open, wire), task, Results(Wire::new(answers))))
     }
 
     /// The immutable facts received at the start of the call.
@@ -452,22 +447,6 @@ impl Client {
 
     pub(crate) const fn format(&self) -> Option<shukuzo_core::ss58::Format> {
         self.format
-    }
-
-    /// Sends one encoded `FlightData` message to the node and awaits backpressure credit.
-    pub(crate) fn send_flight_data(&self, data: &FlightData) -> Result<(), Failure> {
-        let mut wire = self.wire.lock();
-        let frame =
-            WorkerFrame::Answer(AnswerFrame::FlightData(FlightFrame::from_flight_data(data)));
-        send_sized(&mut wire, &frame.encode(), MAX_CALL_FRAME_BYTES)?;
-        read_answer(&mut wire)
-    }
-
-    /// Sends the final answer frame of a statement call to the node.
-    pub(crate) fn send_terminal(&self, terminal: Terminal) -> Result<(), Failure> {
-        let mut wire = self.wire.lock();
-        let frame = WorkerFrame::Answer(AnswerFrame::End(terminal));
-        send_sized(&mut wire, &frame.encode(), MAX_CALL_FRAME_BYTES)
     }
 
     /// The block of each of `instants`, over as many requests as they take.
@@ -524,7 +503,7 @@ impl Client {
         reply: &'reply mut Vec<u8>,
     ) -> Result<(Vec<Option<RowRef<'reply>>>, Reads), Failure> {
         let request = Pairs { entry: entry.clone(), pairs, whole: true, provenance };
-        let request = WorkerFrame::Request(Request::Pairs(request)).encode();
+        let request = Request::Pairs(request).encode();
         exchange(&mut self.wire.lock(), &request, reply)?;
         borrowed_rows(reply).map_err(|_error| Failure::Malformed)
     }
@@ -747,11 +726,6 @@ async fn write_reply_async<W: AsyncWrite + Unpin, T: Encode>(
     }
 }
 
-async fn send_answer_failure_async(stream: &mut tokio::net::UnixStream, error: &Failure) {
-    // reason: best-effort failure frame; the serving child may have already disconnected.
-    write_reply_async::<_, &AnswerFrame>(stream, &Err(error.clone())).await.unwrap_or(());
-}
-
 fn prepare_declaration(
     socket: Arc<DontWaitSocket>,
     store: &Arc<Store>,
@@ -803,158 +777,83 @@ pub async fn serve_declaration(
     else {
         return Ok(());
     };
-    match serve_loop(node, frames, &worker, None, &blocking).await {
+    match serve_loop(node, frames, &worker, &blocking).await {
         Err(Failure::Closed) => Ok(()),
         outcome => outcome,
     }
 }
 
-/// Serves one leased Flight worker call asynchronously between the serving child's `client`
-/// socket and the SQL worker's socket.
+/// Hands `answers` to `worker` for the task and the results of one statement, and answers its store
+/// requests from `publication`.
 ///
-/// Reads one [`Task`] from `client`, sends `Work` to `worker`, answers every worker store request
-/// from `publication` inside `CALL_BYTES` on `blocking`, and forwards every [`AnswerFrame`]
-/// straight to `client` before acknowledging each `FlightData` frame to the worker so backpressure
-/// flows end to end without pinning a blocking thread while idle.
-///
-/// Succeeds once the worker's last word on the call is read, and nothing of the call is left on
+/// The reads are charged to `CALL_BYTES` and run on `blocking`, of which an idle statement pins no
+/// thread. Succeeds once the worker's last word on the call is read, and nothing of the call is left on
 /// its socket.
 pub async fn serve_flight_call<S: CallSocket>(
     worker: Arc<S>,
-    client: UnixStream,
+    answers: UnixStream,
     publication: Publication,
     blocking: tokio::runtime::Handle,
 ) -> Result<(), Failure> {
-    client.set_nonblocking(true)?;
-    let mut client = tokio::net::UnixStream::from_std(client)?;
-    let outcome = serve_call(&worker, &mut client, publication, &blocking).await;
-    if let Err(error) = &outcome
-        && !matches!(error, Failure::Closed)
-    {
-        tokio::select! {
-            biased;
-            () = worker.calls().closed() => {}
-            () = send_answer_failure_async(&mut client, error) => {}
-        }
-    }
-    outcome
-}
-
-async fn serve_call<S: CallSocket>(
-    worker: &Arc<S>,
-    client: &mut tokio::net::UnixStream,
-    publication: Publication,
-    blocking: &tokio::runtime::Handle,
-) -> Result<(), Failure> {
-    let socket = worker.calls();
-    let forms = forms_for(&publication.store, worker);
-    let frames = Frames::new(Arc::clone(worker), |worker| worker.calls().blocking());
-    let reader = Arc::clone(worker);
+    let mut socket = worker.calls();
+    let forms = forms_for(&publication.store, &worker);
+    let frames = Frames::new(Arc::clone(&worker), |worker| worker.calls().blocking());
+    let reader = Arc::clone(&worker);
     let budget = frames
         .budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(reader.calls().blocking()));
     let open = Arc::clone(&publication.open);
     let pass = frames.pass();
     let node = Node::try_new(publication, forms, budget, pass)?;
-    let mut task_charge = node.budget.charge(0)?;
-    let task = tokio::select! {
-        biased;
-        () = socket.closed() => return Err(Failure::Closed),
-        task = frame::read_request_async::<_, Task>(client, MAX_TASK_FRAME_BYTES, &mut task_charge)
-            => task?.ok_or(Failure::Closed)?,
-    };
-    write_reply_async(&mut &*socket, &Ok((open.as_ref(), &task))).await?;
-    drop(task);
-    drop(task_charge);
-    serve_loop(node, frames, socket, Some(client), blocking).await
+    write_reply_async(&mut socket, &Ok(open.as_ref())).await?;
+    socket.send_descriptor(answers.as_fd()).await?;
+    let outcome = serve_loop(node, frames, socket, &blocking).await;
+    // macOS empties a socket in flight that no process holds.
+    drop(answers);
+    outcome
 }
 
-/// SCALE variant discriminants for raw zero-copy forwarding of `WorkerFrame::Answer`.
-const WORKER_FRAME_ANSWER: u8 = 1;
-const ANSWER_FRAME_FLIGHT_DATA: u8 = 0;
-const ANSWER_FRAME_END: u8 = 1;
-
-async fn forward_answer(
-    bytes: Vec<u8>,
-    frame_charge: Charge,
-    charge: Charge,
-    mut worker: &DontWaitSocket,
-    client: &mut tokio::net::UnixStream,
-) -> Result<(), Failure> {
-    let answer = bytes.get(1..).ok_or(Failure::Malformed)?;
-    let is_end = match answer.first() {
-        Some(&ANSWER_FRAME_FLIGHT_DATA) => false,
-        Some(&ANSWER_FRAME_END) => true,
-        _ => return Err(Failure::Malformed),
-    };
-    tokio::select! {
-        biased;
-        () = worker.closed(), if !is_end => return Err(Failure::Closed),
-        sent = frame::write_framed_async(client, answer, ReplyKind::Reply) => sent?,
-    }
-    drop((bytes, frame_charge, charge));
-    if is_end {
-        return Ok(());
-    }
-    tokio::select! {
-        biased;
-        () = worker.closed() => return Err(Failure::Closed),
-        acked = frame::read_ack_async(client) => acked?,
-    }
-    write_reply_async(&mut worker, &Ok(())).await
-}
-
+/// Answers the requests of `worker` until its last word. It hears why the node stops before that.
 async fn serve_loop<S: Send + Sync + 'static>(
-    mut node: Node,
-    mut worker_frames: Frames<S>,
+    node: Node,
+    frames: Frames<S>,
     mut worker: &DontWaitSocket,
-    mut client_async: Option<&mut tokio::net::UnixStream>,
     blocking: &tokio::runtime::Handle,
 ) -> Result<(), Failure> {
-    let (limit, task_name) = if client_async.is_some() {
-        (MAX_CALL_FRAME_BYTES, "flight read")
-    } else {
-        (MAX_REQUEST_BYTES, "declaration read")
-    };
+    let outcome = serve_requests(node, frames, worker, blocking).await;
+    if let Err(error) = &outcome {
+        drop(write_reply_async::<_, ()>(&mut worker, &Err(error.clone())).await);
+    }
+    outcome
+}
+
+async fn serve_requests<S: Send + Sync + 'static>(
+    mut node: Node,
+    mut frames: Frames<S>,
+    mut worker: &DontWaitSocket,
+    blocking: &tokio::runtime::Handle,
+) -> Result<(), Failure> {
     // Bound: each pass reads one worker frame until EOF, cancellation, error, or its last word.
     loop {
         let mut charge = node.budget.charge(0)?;
         let (bytes, frame_charge) =
-            match frame::read_raw_request_async(&mut worker, limit, &mut charge).await {
-                Ok(Some((bytes, _))) if bytes.is_empty() => return Ok(()),
-                Ok(Some(frame)) => frame,
-                Ok(None) => return Err(Failure::Closed),
-                Err(FrameError::Limit) => {
-                    // The client still needs the refusal if the worker has already closed.
-                    drop(write_reply_async::<_, ()>(&mut worker, &Err(Failure::Limit)).await);
-                    return Err(Failure::Limit);
-                }
-                Err(error) => return Err(Failure::from(error)),
-            };
-        if bytes.first() == Some(&WORKER_FRAME_ANSWER) {
-            let Some(client) = client_async.as_deref_mut() else { return Err(Failure::Malformed) };
-            forward_answer(bytes, frame_charge, charge, worker, client).await?;
-            continue;
+            frame::read_raw_request_async(&mut worker, MAX_REQUEST_BYTES, &mut charge)
+                .await?
+                .ok_or(Failure::Closed)?;
+        if bytes.is_empty() {
+            return Ok(());
         }
-        let decoded = match frame::decode_charged_request::<WorkerFrame>(&bytes, &mut charge) {
-            Ok(frame) => frame,
-            Err(FrameError::Limit) => {
-                drop(write_reply_async::<_, ()>(&mut worker, &Err(Failure::Limit)).await);
-                return Err(Failure::Limit);
-            }
-            Err(error) => return Err(Failure::from(error)),
-        };
-        let WorkerFrame::Request(request) = decoded else { return Err(Failure::Malformed) };
+        let request = frame::decode_charged_request::<Request>(&bytes, &mut charge)?;
         drop(bytes);
         drop(frame_charge);
         let (next_node, next_frames, outcome) = blocking
             .spawn_blocking(move || {
-                let outcome = request.dispatch(&mut node, &mut worker_frames, &mut charge);
-                (node, worker_frames, outcome)
+                let outcome = request.dispatch(&mut node, &mut frames, &mut charge);
+                (node, frames, outcome)
             })
             .await
-            .map_err(|error| Failure::from(crate::error::external(task_name)(error)))?;
+            .map_err(|error| Failure::from(crate::error::external("statement read")(error)))?;
         node = next_node;
-        worker_frames = next_frames;
+        frames = next_frames;
         outcome?;
     }
 }
@@ -1010,7 +909,7 @@ macro_rules! requests {
     };
     (@call StateOpen $client:ident, $args:ident) => { open_state_client($client, $args) };
     (@call Selection $client:ident, $args:ident) => { select_client($client, $args) };
-    (@call $other:ident $client:ident, $args:ident) => { call_client($client, Request::$other($args)) };
+    (@call $other:ident $client:ident, $args:ident) => { call_client($client, &Request::$other($args)) };
     (@reply StateOpen $frames:ident, $reply:ident) => { send_open_reply($frames, &$reply) };
     (@reply $other:ident $frames:ident, $reply:ident) => { send_reply($frames, &$reply) };
     ($($variant:ident $([$($derive:ident),*])? $name:ident ($($arg:ident: $ty:ty),*) -> $reply:ty;)*) => {
@@ -1029,13 +928,8 @@ macro_rules! requests {
             #[derive(Decode, Encode)]
             pub(crate) enum Request { $($variant(crate::boundary::$variant)),* }
 
-            #[derive(Decode, Encode)]
-            pub(crate) enum WorkerFrame {
-                Request(Request),
-                Answer(crate::boundary::AnswerFrame),
-            }
         }
-        use requests::{Request, WorkerFrame};
+        use requests::Request;
         impl Client {
             $(requests!(@method $variant $name ($($arg: $ty),*) -> $reply);)*
         }

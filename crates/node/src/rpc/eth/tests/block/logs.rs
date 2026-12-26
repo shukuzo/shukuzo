@@ -32,9 +32,7 @@ use sp_storage::StateVersion;
 use tokio::sync::Semaphore;
 
 use crate::boundary::wire::{Request, ServiceCallReply};
-use crate::boundary::{
-    BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
-};
+use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::concurrency::Connection;
 use crate::rpc::eth::tests::block::receipts::receipts;
@@ -1042,13 +1040,6 @@ impl BoundaryTransport for CountingEthTransport {
         _encoded_request: &[u8],
         _lane: CallLane,
     ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
-        Err(BoundaryError::Unsupported)
-    }
-
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
         Err(BoundaryError::Unsupported)
     }
 

@@ -2,7 +2,6 @@
 
 use core::pin::Pin;
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use arrow_flight::error::FlightError;
@@ -24,13 +23,15 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use shukuzo_core::block::Block;
 pub use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_store::frame::{self, Wire};
+use shukuzo_store::frame::{self, FrameError};
 use shukuzo_store::{Store, StoreError};
 pub use shukuzo_workers::pool::Refusal;
 pub use sp_core::H256;
 use sp_runtime::generic::BlockId;
 pub use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Counter, Histogram, Opts, PrometheusError, Registry, U64};
+use tokio::io::{AsyncReadExt as _, BufReader};
+use tokio::net::UnixStream;
 use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -49,6 +50,8 @@ pub const STACK_BYTES: usize = 32 << 20;
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 /// Largest single Flight result message forwarded from a worker.
 pub const MAX_RESULT_BYTES: usize = 8 << 20;
+/// The read buffer of a statement's worker, in which its small frames arrive together.
+const ANSWER_BYTES: usize = 4 << 10;
 
 /// Key identifying the store's latest finalized declaration set for zygote reuse.
 pub type DeclarationKey = Option<(u64, [Option<u32>; 2])>;
@@ -75,8 +78,8 @@ impl DeclarationLoader {
     }
 
     /// Opens a fresh declaration socket pair for a zygote and serves the node end.
-    pub fn load(&self, _key: &DeclarationKey) -> io::Result<UnixStream> {
-        let (node, zygote) = UnixStream::pair()?;
+    pub fn load(&self, _key: &DeclarationKey) -> io::Result<std::os::unix::net::UnixStream> {
+        let (node, zygote) = std::os::unix::net::UnixStream::pair()?;
         let store = Arc::clone(&self.store);
         let reads = self.reads.clone();
         let blocking = self.blocking.clone();
@@ -183,11 +186,6 @@ impl Memory {
         self.0.lock().absorb(charge);
     }
 
-    /// Changes what is charged to `bytes` (blocking external grant allowed).
-    pub fn resize(&self, bytes: usize) -> Result<(), Status> {
-        self.0.lock().resize(bytes).map_err(|error| used(&error))
-    }
-
     /// Changes what is charged to `bytes`, awaiting the background grower if installed instead of
     /// blocking the current thread on an external preempting grant.
     pub async fn resize_async(&self, bytes: usize) -> Result<(), Status> {
@@ -238,83 +236,58 @@ fn call(extensions: &tonic::Extensions) -> Arc<Call> {
     }
 }
 
-/// The answers of one statement's worker, each charged to the call's reply as frames arrive.
+/// The answers of one statement's worker, each charged to the call's reply before it is read.
 #[derive(Debug)]
-pub struct Answers<'call> {
-    wire: Wire,
-    reply: &'call Memory,
+pub struct Answers {
+    worker: BufReader<UnixStream>,
+    call: Arc<Call>,
     /// The largest encoded message. The encoder keeps a buffer of up to twice its size.
     largest: usize,
 }
 
-impl<'call> Answers<'call> {
-    /// Sends `task` to the worker on `socket`.
-    pub fn send(
-        socket: &'call UnixStream,
-        task: &Task,
-        reply: &'call Memory,
-    ) -> Result<Self, Failure> {
-        let wire = Wire::new(socket.try_clone()?);
-        let mut answers = Self { wire, reply, largest: 0 };
+impl Answers {
+    /// Reads what `worker` answers into the reply of `call`.
+    pub fn new(worker: UnixStream, call: Arc<Call>) -> Self {
+        Self { worker: BufReader::with_capacity(ANSWER_BYTES, worker), call, largest: 0 }
+    }
+
+    /// Sends the worker its task.
+    pub async fn send(&mut self, task: &Task) -> Result<(), Failure> {
         let encoded = task.encode();
-        answers.charge(encoded.len())?;
-        if frame::check_request_len(encoded.len(), boundary::MAX_TASK_FRAME_BYTES).is_err() {
-            // reason: the peer socket may already be closed; returning Oversized ends the call.
-            answers.wire.socket().shutdown(std::net::Shutdown::Both).unwrap_or(());
-            return Err(Failure::Oversized);
-        }
-        answers.wire.send_raw(&encoded, boundary::MAX_TASK_FRAME_BYTES)?;
-        Ok(answers)
+        self.charge(encoded.len()).await?;
+        let worker = self.worker.get_mut();
+        Ok(frame::write_request_async(worker, &encoded, boundary::MAX_TASK_FRAME_BYTES).await?)
     }
 
-    /// Lets the worker send its next message.
-    pub fn acknowledge(&self) -> Result<(), Failure> {
-        io::Write::write_all(&mut self.wire.socket(), &[1_u8]).map_err(Failure::from)
-    }
-
-    /// Reads the next answer, or `None` once the worker has closed. The last message must have
-    /// been encoded and its bytes taken.
-    pub fn read(&mut self) -> Result<Option<AnswerFrame>, Failure> {
+    /// Reads the next answer, `Failure::Closed` once the worker has closed. The last message must
+    /// have been encoded and its bytes taken.
+    pub async fn read(&mut self) -> Result<AnswerFrame, Failure> {
         let kept = 2 * self.largest;
         // The wait for a worker holds no more than the encoder does.
-        self.charge(kept)?;
-        let reply = self.reply;
-        let raw = match self
-            .wire
-            .read_raw_with(|buffer| charge_reply(reply, kept.saturating_add(buffer)))
-        {
-            Ok(raw) => raw,
-            Err(Failure::Closed) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        match raw {
-            Ok(bytes) => {
-                self.charge(kept.saturating_add(bytes.capacity()).saturating_add(bytes.len()))?;
-                let answer = frame::decode_reply(&bytes)?;
-                drop(bytes);
-                Ok(Some(answer))
-            }
-            Err(error_bytes) => Err(frame::decode_error::<Failure>(&error_bytes)?),
-        }
+        self.charge(kept).await?;
+        let len = frame::read_request_len_async(&mut self.worker, boundary::MAX_ANSWER_FRAME_BYTES)
+            .await?
+            .ok_or(Failure::Closed)?;
+        // The bytes, and what is decoded from them.
+        self.charge(kept + 2 * len).await?;
+        let mut bytes = vec![0; len];
+        let _ = self.worker.read_exact(&mut bytes).await.map_err(FrameError::from_io)?;
+        Ok(frame::decode_reply(&bytes)?)
     }
 
     /// Charges what encoding `data` takes beside it.
-    pub fn encoding(&mut self, data: &FlightData) -> Result<(), Failure> {
+    pub async fn encoding(&mut self, data: &FlightData) -> Result<(), Failure> {
         let bytes = tonic::codec::HEADER_SIZE + data.encoded_len();
         self.largest = self.largest.max(bytes);
-        self.charge(2 * (self.largest + bytes))
+        self.charge(2 * (self.largest + bytes)).await
     }
 
-    fn charge(&self, bytes: usize) -> Result<(), Failure> {
-        charge_reply(self.reply, bytes)
+    async fn charge(&self, bytes: usize) -> Result<(), Failure> {
+        self.call.reply.resize_async(bytes).await.map_err(|status| Failure::Status {
+            code: i32::from(status.code()),
+            message: String::from(status.message()),
+        })
     }
-}
-
-fn charge_reply(reply: &Memory, bytes: usize) -> Result<(), Failure> {
-    reply.resize(bytes).map_err(|status| Failure::Status {
-        code: i32::from(status.code()),
-        message: String::from(status.message()),
-    })
 }
 
 /// Executes Flight SQL statements either against a local worker pool or across the serving boundary.

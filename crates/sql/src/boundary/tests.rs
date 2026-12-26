@@ -52,7 +52,7 @@ fn serve(
     let budget =
         frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(reader.blocking()));
     let node = Node::try_new(publication, forms, budget, frames.pass())?;
-    match rt.block_on(serve_loop(node, frames, &socket, None, rt.handle())) {
+    match rt.block_on(serve_loop(node, frames, &socket, rt.handle())) {
         Err(Failure::Closed) => Ok(()),
         outcome => outcome,
     }
@@ -258,9 +258,14 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
         let worker = Arc::new(DontWaitSocket::try_new(worker).unwrap());
         rt.block_on(serve_flight_call(worker, answer, captured, rt.handle().clone()))
     });
-    let mut flight = FlightWire::new(peer);
-    flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
-    let (client, _) = Client::connect_work(socket).unwrap();
+    let mut flight = Wire::new(peer);
+    send_sized(
+        &mut flight,
+        &Task::Prepare { sql: String::from("SELECT 1") }.encode(),
+        MAX_TASK_FRAME_BYTES,
+    )
+    .unwrap();
+    let (client, ..) = Client::connect_work(socket).unwrap();
     let mut wide_prefix = prefix();
     wide_prefix.resize(1 << 20, 0xFF);
     for _ in 0..16 {
@@ -268,18 +273,16 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
             scan(&client, vec![key(), wide_prefix.clone()], NonZeroU32::MIN).unwrap();
         assert!(rest.is_some());
     }
-    let request = WorkerFrame::Request(Request::Pairs(Pairs {
+    let request = Request::Pairs(Pairs {
         entry: entry(),
         pairs: vec![(None, FIRST); 800_000],
         whole: false,
         provenance: Provenance::Applied,
-    }));
+    });
     // The trailing byte would be malformed if the decoder ever reached it.
     let request = (request, 0_u8);
     assert!(request.encoded_size() < MAX_REQUEST_BYTES);
     assert_eq!(call_wire::<(), _>(&mut client.wire.lock(), &request), Err(Failure::Limit));
-    let status = crate::flight::failure_status(flight.next_answer().unwrap_err());
-    assert_eq!(status.code(), Code::ResourceExhausted);
     assert_eq!(server.join().unwrap(), Err(Failure::Limit));
     assert_eq!(Arc::strong_count(&store), baseline);
 }
@@ -545,7 +548,7 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
             captured,
             handle,
         )));
-        pairs.push((FlightWire::new(flight_client), worker_client));
+        pairs.push((Wire::new(flight_client), worker_client));
     }
     let barrier = Arc::new(std::sync::Barrier::new(4));
     let drivers: Vec<_> = pairs
@@ -553,18 +556,26 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
         .map(|(mut flight, socket)| {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
-                flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
-                let (client, _) = Client::connect_work(socket).unwrap();
+                send_sized(
+                    &mut flight,
+                    &Task::Prepare { sql: String::from("SELECT 1") }.encode(),
+                    MAX_TASK_FRAME_BYTES,
+                )
+                .unwrap();
+                let (client, _, mut results) = Client::connect_work(socket).unwrap();
                 // Hold all four leases open together, then dispatch store reads simultaneously
                 // against the single-thread blocking pool.
                 let _ = barrier.wait();
                 assert!(client.selection(FIRST).unwrap().0.contains(&FIRST));
                 let _ = barrier.wait();
-                client.send_terminal(Terminal::Done).unwrap();
-                assert!(matches!(
-                    flight.next_answer().unwrap(),
-                    Some(AnswerFrame::End(Terminal::Done))
-                ));
+                results.send_terminal(Terminal::Done).unwrap();
+                let answer: Option<AnswerFrame> = frame::read_request(
+                    flight.socket(),
+                    MAX_ANSWER_FRAME_BYTES,
+                    &mut Charge::default(),
+                )
+                .unwrap();
+                assert!(matches!(answer, Some(AnswerFrame::End(Terminal::Done))));
             })
         })
         .collect();
@@ -584,17 +595,6 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
 }
 
 #[test]
-fn answer_frame_tags_match_scale_discriminants() {
-    let data = WorkerFrame::Answer(AnswerFrame::FlightData(FlightFrame::from_flight_data(
-        &FlightData::default(),
-    )))
-    .encode();
-    assert_eq!(data.get(..2), Some([WORKER_FRAME_ANSWER, ANSWER_FRAME_FLIGHT_DATA].as_slice()));
-    let end = WorkerFrame::Answer(AnswerFrame::End(Terminal::Done)).encode();
-    assert_eq!(end.get(..2), Some([WORKER_FRAME_ANSWER, ANSWER_FRAME_END].as_slice()));
-}
-
-#[test]
 fn raw_frame_charge_stays_counted_until_buffer_drops() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
     rt.block_on(async {
@@ -608,7 +608,7 @@ fn raw_frame_charge_stays_counted_until_buffer_drops() {
         let budget = Arc::new(Budget::try_new(payload.len() + 256).unwrap());
         let mut charge = budget.charge(0).unwrap();
         let (bytes, frame_charge) =
-            frame::read_raw_request_async(&mut reader, MAX_CALL_FRAME_BYTES, &mut charge)
+            frame::read_raw_request_async(&mut reader, MAX_REQUEST_BYTES, &mut charge)
                 .await
                 .unwrap()
                 .unwrap();

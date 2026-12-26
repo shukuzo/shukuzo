@@ -372,13 +372,7 @@ impl RemoteFixture {
 
         let on_fatal: crate::boundary::OnFatal = Arc::new(|_| {});
         let boundary_pool = Arc::new(
-            crate::boundary::BoundaryPool::try_new(
-                fast_c,
-                ctrl_c,
-                Vec::new(),
-                Arc::clone(&on_fatal),
-            )
-            .unwrap(),
+            crate::boundary::BoundaryPool::try_new(fast_c, ctrl_c, Arc::clone(&on_fatal)).unwrap(),
         );
         let transport: Arc<dyn crate::boundary::BoundaryTransport> =
             Arc::<crate::boundary::BoundaryPool>::clone(&boundary_pool);

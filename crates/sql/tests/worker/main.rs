@@ -38,7 +38,6 @@ use shukuzo_workers::socket::DontWaitSocket;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::{Code, Request, Status};
@@ -98,7 +97,6 @@ fn main() -> ExitCode {
     runtime.block_on(async {
         flight_service_end_to_end().await;
         flight_bridge_aborts_on_worker_exit_while_client_stalls().await;
-        flight_bridge_aborts_on_worker_exit_during_ack_wait().await;
         read_only_wording_and_decimal_division().await;
         stack_positive_controls().await;
         allocation_refusal_carries_four_exact_figures().await;
@@ -222,7 +220,7 @@ async fn finish_call(
 }
 
 struct Execution {
-    rx: tokio::sync::mpsc::Receiver<Result<AnswerFrame, Failure>>,
+    answers: flight::Answers,
     call: pool::Call,
     handle: tokio::task::JoinHandle<Result<(), Failure>>,
     stack_bytes: usize,
@@ -248,35 +246,36 @@ impl flight::StatementBackend for WorkerBackend {
             let (_, head) = publication.head();
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
+            client_end
+                .set_nonblocking(true)
+                .map_err(|error| Status::internal(format!("{error}")))?;
+            let client_end = tokio::net::UnixStream::from_std(client_end)
+                .map_err(|error| Status::internal(format!("{error}")))?;
             let serve_handle = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
                 Arc::clone(&call.request),
                 server_end,
                 publication,
                 backend.blocking.clone(),
             ));
-            let answer = backend
-                .blocking
-                .spawn_blocking(move || {
-                    let mut wire = shukuzo_sql::boundary::FlightWire::new(client_end);
-                    wire.send_task(&task)?;
-                    wire.next_answer()
-                })
-                .await
-                .map_err(|error| Status::internal(format!("{error}")))?;
+            let mut answers = flight::Answers::new(client_end, Arc::default());
+            let answer = match answers.send(&task).await {
+                Ok(()) => answers.read().await,
+                Err(error) => Err(error),
+            };
             match answer {
-                Ok(Some(AnswerFrame::End(Terminal::Refusal { code, message }))) => {
+                Ok(AnswerFrame::End(Terminal::Refusal { code, message })) => {
                     let _ = finish_call(call, serve_handle).await;
                     Err(Status::new(Code::from_i32(code), message))
                 }
-                Ok(Some(AnswerFrame::End(terminal))) => {
+                Ok(AnswerFrame::End(terminal)) => {
                     let _ = finish_call(call, serve_handle).await;
                     Ok((terminal, head))
                 }
-                Ok(Some(AnswerFrame::FlightData(_))) => {
+                Ok(AnswerFrame::FlightData(_)) => {
                     serve_handle.abort();
                     Err(Status::internal("unexpected FlightData frame on metadata call"))
                 }
-                Ok(None) | Err(Failure::Closed) => {
+                Err(Failure::Closed) => {
                     let ending = finish_call(call, serve_handle).await;
                     Err(worker_ending_status(
                         ending.as_ref(),
@@ -309,53 +308,46 @@ impl flight::StatementBackend for WorkerBackend {
             let publication = backend.capture(at.as_ref()).await?;
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
+            client_end
+                .set_nonblocking(true)
+                .map_err(|error| Status::internal(format!("{error}")))?;
+            let client_end = tokio::net::UnixStream::from_std(client_end)
+                .map_err(|error| Status::internal(format!("{error}")))?;
             let serve_handle = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
                 Arc::clone(&call.request),
                 server_end,
                 publication,
                 backend.blocking.clone(),
             ));
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let mut answers = flight::Answers::new(client_end, Arc::default());
             let task = shukuzo_sql::boundary::Task::Execute { query };
-            drop(backend.blocking.spawn_blocking(move || {
-                let mut wire = shukuzo_sql::boundary::FlightWire::new(client_end);
-                if let Err(error) = wire.send_task(&task) {
-                    let _ = tx.blocking_send(Err(error));
-                    return;
-                }
-                loop {
-                    match wire.next_answer() {
-                        Ok(Some(frame)) => {
-                            let is_data = matches!(frame, AnswerFrame::FlightData(_));
-                            let end = matches!(frame, AnswerFrame::End(_));
-                            if tx.blocking_send(Ok(frame)).is_err()
-                                || (is_data && wire.ack_frame().is_err())
-                                || end
-                            {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            let _ = tx.blocking_send(Err(error));
-                            break;
-                        }
-                    }
-                }
-            }));
+            if let Err(error) = answers.send(&task).await {
+                return Err(if error == Failure::Closed {
+                    let ending = finish_call(call, serve_handle).await;
+                    worker_ending_status(
+                        ending.as_ref(),
+                        backend.pool.stack_bytes(),
+                        metrics.as_deref(),
+                    )
+                } else {
+                    serve_handle.abort();
+                    flight::failure_status(error)
+                });
+            }
             let stack_bytes = backend.pool.stack_bytes();
-            let state = Execution { rx, call, handle: serve_handle, stack_bytes, metrics, timers };
+            let state =
+                Execution { answers, call, handle: serve_handle, stack_bytes, metrics, timers };
             Ok::<_, Status>(futures::stream::unfold(Some(state), async |state| {
                 let mut state = state?;
-                let status = match state.rx.recv().await {
-                    Some(Ok(AnswerFrame::FlightData(frame))) => match frame.into_flight_data() {
+                let status = match state.answers.read().await {
+                    Ok(AnswerFrame::FlightData(frame)) => match frame.into_flight_data() {
                         Ok(data) => return Some((Ok(*data), Some(state))),
                         Err(error) => {
                             state.handle.abort();
                             flight::failure_status(error)
                         }
                     },
-                    Some(Ok(AnswerFrame::End(terminal))) => {
+                    Ok(AnswerFrame::End(terminal)) => {
                         let _ = finish_call(state.call, state.handle).await;
                         match terminal {
                             Terminal::Cost { blocks, bytes, peak } => {
@@ -368,7 +360,7 @@ impl flight::StatementBackend for WorkerBackend {
                             _ => Status::internal("unexpected terminal frame on DoGet"),
                         }
                     }
-                    Some(Err(Failure::Closed)) | None => {
+                    Err(Failure::Closed) => {
                         let ending = finish_call(state.call, state.handle).await;
                         worker_ending_status(
                             ending.as_ref(),
@@ -376,7 +368,7 @@ impl flight::StatementBackend for WorkerBackend {
                             state.metrics.as_deref(),
                         )
                     }
-                    Some(Err(error)) => {
+                    Err(error) => {
                         state.handle.abort();
                         flight::failure_status(error)
                     }
@@ -1147,7 +1139,7 @@ async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
     let (worker_node, worker_peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (client_node, _client_stalled) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (client_node, mut stalled) = std::os::unix::net::UnixStream::pair().unwrap();
     let worker = Arc::new(DontWaitSocket::try_new(worker_node).unwrap());
     let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
     let publication = shukuzo_sql::boundary::Publication::capture(store.read_view(), None, reads)
@@ -1168,69 +1160,5 @@ async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
         .expect("bridge must abort promptly on worker exit without waiting on stalled client")
         .unwrap();
     assert_eq!(outcome, Err(Failure::Closed), "worker exit must abort the bridge cleanly");
-}
-
-async fn flight_bridge_aborts_on_worker_exit_during_ack_wait() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, [first, _]) = make_store(directory.path());
-    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
-    bootstrap(&store, &head);
-    let (worker_node, worker_peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (client_node, client_peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    worker_peer.set_nonblocking(true).unwrap();
-    client_peer.set_nonblocking(true).unwrap();
-    let mut worker_peer = tokio::net::UnixStream::from_std(worker_peer).unwrap();
-    let mut client_peer = tokio::net::UnixStream::from_std(client_peer).unwrap();
-
-    let worker = Arc::new(DontWaitSocket::try_new(worker_node).unwrap());
-    let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
-    let publication = shukuzo_sql::boundary::Publication::capture(store.read_view(), None, reads)
-        .unwrap()
-        .unwrap();
-    let bridge = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
-        worker,
-        client_node,
-        publication,
-        tokio::runtime::Handle::current(),
-    ));
-
-    // Send a Task from client so the bridge forwards Open+Task to the worker and enters serve_loop.
-    let task_bytes =
-        Encode::encode(&shukuzo_sql::boundary::Task::Prepare { sql: String::from("SELECT 1") });
-    let task_len = u32::try_from(task_bytes.len()).unwrap();
-    client_peer.write_all(&task_len.to_le_bytes()).await.unwrap();
-    client_peer.write_all(&task_bytes).await.unwrap();
-
-    // Drain the forwarded Open+Task frame on the worker socket.
-    let mut worker_hdr = [0_u8; 4];
-    let _ = worker_peer.read_exact(&mut worker_hdr).await.unwrap();
-    let open_len = usize::try_from(u32::from_le_bytes(worker_hdr) & 0x3FFF_FFFF).unwrap();
-    let mut open_body = vec![0_u8; open_len];
-    let _ = worker_peer.read_exact(&mut open_body).await.unwrap();
-
-    // Send a non-terminal WorkerFrame::Answer(AnswerFrame::FlightData) from the worker.
-    let answer_frame = [1_u8, 0_u8, 0xAA_u8];
-    let answer_len = u32::try_from(answer_frame.len()).unwrap();
-    worker_peer.write_all(&answer_len.to_le_bytes()).await.unwrap();
-    worker_peer.write_all(&answer_frame).await.unwrap();
-
-    // Client reads the forwarded AnswerFrame::FlightData so forward_answer advances to read_ack_async,
-    // then intentionally stalls without sending the ack byte.
-    let mut client_hdr = [0_u8; 4];
-    let _ = client_peer.read_exact(&mut client_hdr).await.unwrap();
-    let reply_len = usize::try_from(u32::from_le_bytes(client_hdr) & 0x3FFF_FFFF).unwrap();
-    let mut reply_body = vec![0_u8; reply_len];
-    let _ = client_peer.read_exact(&mut reply_body).await.unwrap();
-    assert_eq!(reply_body, [0_u8, 0xAA_u8]);
-
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(!bridge.is_finished(), "bridge must wait for client ack while worker is alive");
-
-    // Preempt/kill the worker while the bridge is parked in read_ack_async.
-    drop(worker_peer);
-    let outcome = tokio::time::timeout(Duration::from_secs(2), bridge)
-        .await
-        .expect("bridge must abort promptly on worker exit during ack wait")
-        .unwrap();
-    assert_eq!(outcome, Err(Failure::Closed), "worker exit during the ack wait must abort cleanly");
+    assert_eq!(io::Read::read(&mut stalled, &mut [0]).unwrap(), 0, "the client must see the end");
 }

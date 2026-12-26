@@ -707,9 +707,7 @@ mod tests {
 
     use super::*;
     use crate::boundary::wire::{self, BlockChangesReply, Request, StateCodeReply, WireError};
-    use crate::boundary::{
-        BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
-    };
+    use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
     use crate::rpc::remote::backend::RemoteBackend;
     use crate::rpc::remote::client::{HeadRole, ImportSync};
     use crate::rpc::remote::executor::RemoteCallExecutor;
@@ -805,13 +803,6 @@ mod tests {
             _encoded_request: &[u8],
             _lane: CallLane,
         ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
-            Err(BoundaryError::Unsupported)
-        }
-
-        fn open_flight(
-            &self,
-            _encoded_request: &[u8],
-        ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
             Err(BoundaryError::Unsupported)
         }
 

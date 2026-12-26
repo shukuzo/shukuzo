@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
@@ -21,9 +22,9 @@ use substrate_prometheus_endpoint::Registry;
 use tonic::{Code, Request, Status};
 
 use crate::boundary::{
-    self, AnswerFrame, FlightWire, Publication, QueryPayload, ReadGate, Task, Terminal,
+    self, AnswerFrame, Failure, Publication, QueryPayload, ReadGate, Task, Terminal,
 };
-use crate::flight::{self, Metrics};
+use crate::flight::{self, Answers, Metrics};
 use crate::worker::{self, Loaded};
 
 mod answers;
@@ -82,21 +83,22 @@ pub(crate) async fn run_task(
             rt.handle().clone(),
         ));
     });
-    let mut wire = FlightWire::new(client_end);
-    wire.send_task(&task).unwrap();
+    client_end.set_nonblocking(true).unwrap();
+    let mut answers =
+        Answers::new(tokio::net::UnixStream::from_std(client_end).unwrap(), Arc::default());
+    answers.send(&task).await.unwrap();
     let mut frames = Vec::new();
     let mut terminal = None;
     loop {
-        match wire.next_answer() {
-            Ok(Some(AnswerFrame::FlightData(frame))) => {
+        match answers.read().await {
+            Ok(AnswerFrame::FlightData(frame)) => {
                 frames.push(*frame.into_flight_data().unwrap());
-                wire.ack_frame().unwrap();
             }
-            Ok(Some(AnswerFrame::End(end))) => {
+            Ok(AnswerFrame::End(end)) => {
                 terminal = Some(end);
                 break;
             }
-            Ok(None) => break,
+            Err(Failure::Closed) => break,
             Err(error) => {
                 let status = flight::failure_status(error);
                 terminal = Some(Terminal::Refusal {
@@ -107,7 +109,7 @@ pub(crate) async fn run_task(
             }
         }
     }
-    drop(wire);
+    drop(answers);
     node_handle.join().unwrap();
     worker_handle.join().unwrap();
     (frames, terminal)
@@ -497,4 +499,16 @@ fn flight_parameters_preserve_flat_and_nested_values() {
         .map(|column| datafusion::common::ScalarValue::try_from_array(column, 0).unwrap())
         .collect();
     assert_eq!(decoded, expected);
+}
+
+/// The serving process holds nothing of an answer that is too long.
+#[tokio::test]
+async fn a_worker_answer_is_refused_by_its_length() {
+    let (client, mut worker) = UnixStream::pair().unwrap();
+    client.set_nonblocking(true).unwrap();
+    let client = tokio::net::UnixStream::from_std(client).unwrap();
+    let length = u32::try_from(boundary::MAX_ANSWER_FRAME_BYTES).unwrap();
+    worker.write_all(&length.to_le_bytes()).unwrap();
+    let answer = Answers::new(client, Arc::default()).read().await;
+    assert!(matches!(answer, Err(Failure::Oversized)), "{answer:?}");
 }

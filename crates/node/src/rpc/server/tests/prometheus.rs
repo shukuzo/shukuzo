@@ -511,13 +511,6 @@ impl crate::boundary::BoundaryTransport for Metrics {
         Err(crate::boundary::BoundaryError::Unsupported)
     }
 
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn crate::boundary::PendingFlightHandle>, crate::boundary::BoundaryError> {
-        Err(crate::boundary::BoundaryError::Unsupported)
-    }
-
     fn notify_fatal(&self, _error: &crate::boundary::BoundaryError) {}
 }
 

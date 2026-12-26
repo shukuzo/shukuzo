@@ -1247,8 +1247,10 @@ async fn calls_do_not_pin_their_block() {
     let server = crate::setup::SqlServer::start(Arc::clone(&store), None).await;
     let retained = query(&server, &call(1)).await.unwrap();
     assert_eq!(text(&retained, 0), "447");
+    // The rows before the call are more than the sockets take ahead of the reader.
     let pinned_sql = format!(
-        "SELECT ({}) AS ver FROM generate_series(1, 50000)",
+        "SELECT repeat('x', 1024) AS filler, CASE WHEN value > 40000 THEN ({}) END AS ver \
+         FROM generate_series(1, 50000)",
         call(2).trim_start_matches("SELECT ")
     );
     let mut reader = server.open_stream(None, &pinned_sql).await.unwrap();
@@ -1273,22 +1275,14 @@ async fn calls_do_not_pin_their_block() {
         futures::StreamExt::chain(futures::stream::once(async move { Ok(first_frame) }), reader),
         |status| arrow_flight::error::FlightError::Tonic(Box::new(status)),
     ));
-    let mut refused = None;
-    while let Some(item) = futures::TryStreamExt::try_next(&mut decoder)
-        .await
-        .map_err(|error| {
-            refused = Some(tonic::Status::from(error));
-        })
-        .ok()
-        .flatten()
-    {
-        assert!(
-            matches!(item.payload, arrow_flight::decode::DecodedPayload::Schema(_)),
-            "expected only the schema frame before hitting pruned block 2"
-        );
-    }
+    // Bound: the stream has the rows of one statement.
+    let status = loop {
+        match futures::TryStreamExt::try_next(&mut decoder).await {
+            Ok(rows) => assert!(rows.is_some(), "reading past the pruning window must fail loudly"),
+            Err(error) => break tonic::Status::from(error),
+        }
+    };
     drop(decoder);
-    let status = refused.expect("reading past the pruning window must fail loudly");
     assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
     assert!(status.message().contains("block 2"), "{status}");
     let discarded = query(&server, &call(2)).await.unwrap_err();

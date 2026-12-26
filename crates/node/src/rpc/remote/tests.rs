@@ -41,9 +41,7 @@ use crate::boundary::wire::{
     PooledTransaction, ReadyPromotion, Request, StateAvailability, StateCodeReply, StatePageReply,
     TxStatus, TxStatusOutcome, TxStatusRecord, WireBlockOrigin, WireError,
 };
-use crate::boundary::{
-    BoundaryClient, BoundaryError, BoundaryTransport, CallLane, PendingFlightHandle,
-};
+use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
 use crate::rpc::remote::client::{ChainTracker, HeadRole, ImportSync, RemoteClient, WatcherPoll};
@@ -73,13 +71,6 @@ impl<F: Fn(Request, CallLane) -> Result<(Vec<u8>, Option<OwnedFd>), BoundaryErro
         let (bytes, fd) = (self.0)(request, lane)?;
         let passed = fd.ok_or(BoundaryError::Frame(FrameError::Malformed))?;
         Ok((bytes, passed))
-    }
-
-    fn open_flight(
-        &self,
-        _encoded_request: &[u8],
-    ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
-        Err(BoundaryError::Unsupported)
     }
 
     fn notify_fatal(&self, _error: &BoundaryError) {}

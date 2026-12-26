@@ -1665,8 +1665,8 @@ impl Parent {
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
         let refusal = worker.refusal.take();
-        let asking = worker.ask.take().is_some();
-        let kept = reuse == Reuse::Allowed && refusal.is_none() && !asking && worker.grants_open;
+        let settled = worker.ask.take().is_none() && refusal.is_none();
+        let kept = reuse == Reuse::Allowed && settled && worker.grants_open;
         let next = if kept { Phase::Warm } else { Phase::Stopping };
         let Phase::Serving { send, admitted: _, returned: _ } =
             core::mem::replace(&mut worker.state, next)

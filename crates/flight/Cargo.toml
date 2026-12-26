@@ -29,6 +29,7 @@ tonic.workspace = true
 tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
 
 [dev-dependencies]
+parity-scale-codec.workspace = true
 rustix = { workspace = true, features = ["event"] }
 shukuzo-allocator.workspace = true
 shukuzo-store = { workspace = true, features = ["testing"] }

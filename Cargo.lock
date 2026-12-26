@@ -9548,6 +9548,7 @@ dependencies = [
  "http 1.3.1",
  "http-body 1.0.1",
  "http-body-util",
+ "parity-scale-codec",
  "prost 0.14.4",
  "rustix 1.1.6",
  "shukuzo-allocator",

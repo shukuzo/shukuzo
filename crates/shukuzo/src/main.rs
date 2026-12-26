@@ -535,8 +535,7 @@ fn serving_runtime(budget: &ServingRuntimeBudget) -> Result<tokio::runtime::Runt
 #[clippy::has_significant_drop]
 struct ServingChild {
     rpc_prepared: Option<serving::Prepared<()>>,
-    flight_listeners: Vec<TcpListener>,
-    flight_metrics: Option<flight::Metrics>,
+    flight: Option<(Vec<TcpListener>, flight::Server)>,
     prometheus: Option<std::net::TcpListener>,
     task_manager: sc_service::TaskManager,
     wakeup: Option<shukuzo_node::rpc::remote::client::WakeupThread>,
@@ -610,24 +609,13 @@ impl PreparedServing {
 
     fn spawn_servers(&mut self) -> tokio::task::JoinSet<ServingError> {
         let mut servers = tokio::task::JoinSet::new();
-        let flight_listeners = core::mem::take(&mut self.child.flight_listeners);
-        if !flight_listeners.is_empty() {
-            let boundary = self.child.boundary.clone();
-            let flight_slots = self.budget.lanes.flight;
-            let flight_metrics = self.child.flight_metrics.take();
+        if let Some((listeners, server)) = self.child.flight.take() {
             let sockets = Arc::clone(&self.child.sockets);
             let budget = Arc::clone(&self.child.memory);
             let _ = servers.spawn_on(
                 async move {
-                    let server = shukuzo_flight::flight::remote_server(
-                        boundary,
-                        flight_slots,
-                        flight::STACK_BYTES,
-                        flight_metrics,
-                        tokio::runtime::Handle::current(),
-                    );
                     shukuzo_flight::flight::serve_shared(
-                        flight_listeners,
+                        listeners,
                         server,
                         shukuzo_node::sockets::FIRST_REQUEST,
                         sockets,
@@ -750,7 +738,7 @@ fn serving_runtime_budget(
     let serving = shukuzo_workers::budget::Serving::of(cpus, config.query_memory);
     let worker_threads = serving.width;
     let lanes = shukuzo_node::boundary::LaneCounts::from_cpus(worker_threads, flight_slots);
-    let blocking_threads = 2 * lanes.control.get() + flight_slots + prometheus_listeners;
+    let blocking_threads = 2 * lanes.control.get() + prometheus_listeners;
     let instances = core::num::NonZero::<usize>::try_from(config.offchain_runtime_slots)
         .expect("runtime slots fit in usize");
     (
@@ -828,13 +816,41 @@ fn spawn_grant_thread(budget: &Arc<shukuzo_core::memory::Budget>) -> Result<(), 
     Ok(())
 }
 
+/// The endpoints of the SQL server and the sockets over which the node lends it workers.
+#[cfg(target_os = "linux")]
+struct LentFlight {
+    listeners: Vec<TcpListener>,
+    lanes: shukuzo_node::boundary::flight::FlightLanes,
+}
+
+#[cfg(target_os = "linux")]
+impl LentFlight {
+    /// Registers what the node passed with `runtime`. A node without SQL passes no listener.
+    fn try_new(
+        runtime: &tokio::runtime::Runtime,
+        listeners: Vec<std::net::TcpListener>,
+        sockets: Vec<std::os::unix::net::UnixStream>,
+        on_fatal: &shukuzo_node::boundary::OnFatal,
+    ) -> Result<Option<Self>, ServingError> {
+        if listeners.is_empty() {
+            return Ok(None);
+        }
+        let _runtime_guard = runtime.enter();
+        let registered: io::Result<Vec<_>> =
+            listeners.into_iter().map(TcpListener::from_std).collect();
+        let lanes =
+            shukuzo_node::boundary::flight::FlightLanes::try_new(sockets, Arc::clone(on_fatal))?;
+        Ok(Some(Self { listeners: registered?, lanes }))
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn build_serving_child(
     runtime: &tokio::runtime::Runtime,
     budget: &ServingRuntimeBudget,
     memory: Arc<shukuzo_core::memory::Budget>,
     sockets: Arc<shukuzo_node::sockets::Sockets>,
-    inherited: (Vec<std::net::TcpListener>, Option<std::net::TcpListener>),
+    inherited: (Option<LentFlight>, Option<std::net::TcpListener>),
     remote: (
         shukuzo_node::boundary::BoundaryClient,
         &Arc<shukuzo_workers::shared_page::SharedPageReader>,
@@ -842,7 +858,7 @@ fn build_serving_child(
     ),
     config: &shukuzo_node::rpc::server::ServingConfiguration,
 ) -> Result<ServingChild, ServingError> {
-    let (flight, prometheus) = inherited;
+    let (lent, prometheus) = inherited;
     let (boundary, shared_page, receive_form) = remote;
     let labels =
         std::collections::HashMap::from([(String::from("chain"), config.chain_id.clone())]);
@@ -861,22 +877,19 @@ fn build_serving_child(
         serving::seed_hasher(config.hasher_seed),
     )
     .map_err(ServingError::Server)?;
-    let flight_listeners = {
-        let _runtime_guard = runtime.enter();
-        flight.into_iter().map(TcpListener::from_std).collect::<io::Result<Vec<_>>>()?
-    };
-    let flight_metrics = if flight_listeners.is_empty() {
-        None
-    } else {
-        Some(
-            flight::Metrics::register(&registry)
-                .map_err(|error| ServingError::Server(Box::new(error)))?,
-        )
+    let flight = match lent {
+        None => None,
+        Some(LentFlight { listeners, lanes }) => {
+            let metrics = flight::Metrics::register(&registry)
+                .map_err(|error| ServingError::Server(Box::new(error)))?;
+            let stack_bytes = flight::STACK_BYTES;
+            let server = shukuzo_flight::flight::remote_server(lanes, stack_bytes, Some(metrics));
+            Some((listeners, server))
+        }
     };
     Ok(ServingChild {
         rpc_prepared: None,
-        flight_listeners,
-        flight_metrics,
+        flight,
         prometheus,
         task_manager,
         wakeup: None,
@@ -915,7 +928,6 @@ fn prepare_granted_serving(
     let pool = shukuzo_node::boundary::BoundaryPool::try_new(
         inherited.fast,
         inherited.control,
-        inherited.flight_sockets,
         Arc::clone(on_fatal),
     )?;
     let boundary = shukuzo_node::boundary::BoundaryClient::new(Arc::new(pool));
@@ -937,12 +949,13 @@ fn prepare_granted_serving(
         serving_runtime(&budget)
     })
     .ok_or(ServingError::Allocation)??;
+    let lent = LentFlight::try_new(&runtime, inherited.flight, inherited.flight_sockets, on_fatal)?;
     let built = build_serving_child(
         &runtime,
         &budget,
         memory,
         sockets,
-        (inherited.flight, inherited.prometheus),
+        (lent, inherited.prometheus),
         (boundary, shared_page, receive_form),
         &serving_config,
     );
@@ -3159,7 +3172,6 @@ mod tests {
         let pool = shukuzo_node::boundary::BoundaryPool::try_new(
             vec![fast_child],
             vec![control_child],
-            Vec::new(),
             on_fatal,
         )
         .unwrap();

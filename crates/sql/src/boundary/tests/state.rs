@@ -273,14 +273,14 @@ fn malformed_state_bodies_end_the_connection() {
             prefix: tests::root(),
         }),
     ] {
-        let bytes = boundary::WorkerFrame::Request(request).encode();
+        let bytes = request.encode();
         let truncated = [1, bytes.len() / 2, bytes.len() - 1, bytes.len() + 1].map(|length| {
             let mut body = bytes.clone();
             body.resize(length, 255);
             body
         });
         let mut option = bytes;
-        option[6] = 2; // reason: every state request starts with a u32 and an option.
+        option[5] = 2; // reason: every state request starts with a u32 and an option.
         for body in truncated.into_iter().chain([option]) {
             let (mut socket, server) = tests::socket_pair(tests::publication(store.read_view()));
             let _client = Client::connect(socket.try_clone().unwrap()).unwrap().unwrap();

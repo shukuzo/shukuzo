@@ -1777,7 +1777,7 @@ mod tests {
     use core::num::NonZeroUsize;
     use core::time::Duration;
     use std::collections::HashMap;
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::os::fd::{AsFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
@@ -1806,8 +1806,10 @@ mod tests {
     use sp_state_machine::Backend as _;
     use sp_storage::{ChildInfo, StateVersion};
     use substrate_prometheus_endpoint::{Counter, Registry, U64};
+    use tokio::io::AsyncReadExt as _;
     use tokio::sync::watch;
 
+    use crate::boundary::flight::{FlightLanes, FlightLease};
     use crate::boundary::server::{
         AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, ServiceMethods,
         Services, append_block_change, build_service_methods, spawn_flight_lane, unsafe_ceiling,
@@ -2007,24 +2009,14 @@ mod tests {
             control_clients.push(client);
             control_servers.push(server);
         }
-        let mut flight_clients = Vec::with_capacity(counts.flight);
-        let mut flight_servers = Vec::with_capacity(counts.flight);
-        for _ in 0..counts.flight {
-            let (client, server) = UnixStream::pair().unwrap();
-            flight_clients.push(client);
-            flight_servers.push(server);
-        }
-        let pool =
-            BoundaryPool::try_new(fast_clients, control_clients, flight_clients, noop_fatal())
-                .unwrap();
+        let pool = BoundaryPool::try_new(fast_clients, control_clients, noop_fatal()).unwrap();
         let server =
-            Server::try_spawn_lanes(fast_servers, control_servers, flight_servers, services)
-                .unwrap();
+            Server::try_spawn_lanes(fast_servers, control_servers, Vec::new(), services).unwrap();
         (BoundaryClient::new(Arc::new(pool)), server)
     }
 
-    fn test_counts(flight: usize) -> LaneCounts {
-        LaneCounts::from_cpus(NonZeroUsize::new(2).unwrap(), flight)
+    fn test_counts() -> LaneCounts {
+        LaneCounts::from_cpus(NonZeroUsize::new(2).unwrap(), 0)
     }
 
     #[clippy::has_significant_drop]
@@ -2136,7 +2128,7 @@ mod tests {
         services.methods = methods;
         let services = Arc::new(services);
         let genesis = services.store.chain().genesis().hash();
-        let (client, server) = connect(&services, test_counts(0));
+        let (client, server) = connect(&services, test_counts());
         drop(services);
 
         let unsafe_err = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError);
@@ -2408,7 +2400,7 @@ mod tests {
         services.methods = methods;
         services.registry = Some(registry);
         let services = Arc::new(services);
-        let (client, server) = connect(&services, test_counts(0));
+        let (client, server) = connect(&services, test_counts());
         drop(services);
 
         let pool_for_broadcast = Arc::clone(&pool);
@@ -2653,7 +2645,7 @@ mod tests {
         // 1. Server generation 1 registers a watch, generation 2 starts BEFORE generation 1
         // finishes unwinding, AND a late submit arrives on generation 1's still-open socket:
         // generation 1's disconnect must clear both gen-1 watches without wiping gen-2's live watch.
-        let (client1, server1) = connect(&services, test_counts(0));
+        let (client1, server1) = connect(&services, test_counts());
         let xt1 = development::extrinsic(7).encode();
         let (tx1_hash, client1) = tokio::task::spawn_blocking(move || {
             let reply = client1
@@ -2676,7 +2668,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (client2, server2) = connect(&services, test_counts(0));
+        let (client2, server2) = connect(&services, test_counts());
         let xt_late = development::extrinsic(9).encode();
         let (late_hash, late_start, client1) = tokio::task::spawn_blocking(move || {
             let _ = client1
@@ -2948,6 +2940,14 @@ mod tests {
         node.shutdown().await;
     }
 
+    async fn open(
+        lanes: &Arc<FlightLanes>,
+        block: Option<u32>,
+    ) -> Result<FlightLease, BoundaryError> {
+        let place = lanes.place().await?;
+        lanes.open(place, &FlightExecRequest { head: block.map(BlockId::Number) }).await
+    }
+
     /// Darwin empties a socket in flight that no process holds whenever another such socket closes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn statement_sockets_arrive_beside_others_in_flight() {
@@ -2964,20 +2964,15 @@ mod tests {
                 })
             })
         });
-        let (fast, _fast) = UnixStream::pair().unwrap();
-        let (control, _control) = UnixStream::pair().unwrap();
         let (flight, lane) = UnixStream::pair().unwrap();
         let lane = spawn_flight_lane(lane, admitter);
-        let pool =
-            BoundaryPool::try_new(vec![fast], vec![control], vec![flight], noop_fatal()).unwrap();
-        let client = BoundaryClient::new(Arc::new(pool));
-        let statements = tokio::task::spawn_blocking(move || {
+        let lanes = Arc::new(FlightLanes::try_new(vec![flight], noop_fatal()).unwrap());
+        let statements = tokio::spawn(async move {
             for _ in 0..5_000 {
-                let request = FlightExecRequest { head: None };
-                let lease = client.open_flight(&request).unwrap().admitted().unwrap();
+                let FlightLease { mut worker, ending, .. } = open(&lanes, None).await.unwrap();
                 let mut rows = [0_u8; 4];
-                lease.worker().read_exact(&mut rows).unwrap();
-                assert_eq!(lease.finish().unwrap().exit, FlightExit::Exited(0));
+                let _ = worker.read_exact(&mut rows).await.unwrap();
+                assert_eq!(ending.wait().await.unwrap().exit, FlightExit::Exited(0));
             }
         });
         while !statements.is_finished() {
@@ -3001,7 +2996,7 @@ mod tests {
         let active_cancelled = Arc::new(parking_lot::Mutex::new(false));
         let active_cancelled_flag = Arc::clone(&active_cancelled);
 
-        let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (queued_tx, mut queued_rx) = tokio::sync::mpsc::unbounded_channel();
         let admitter: FlightAdmitter = Arc::new(move |head, cancel_rx| {
             let withdrawn_flag = Arc::clone(&withdrawn_flag);
             let active_cancelled_flag = Arc::clone(&active_cancelled_flag);
@@ -3075,82 +3070,46 @@ mod tests {
             })
         });
 
-        let mut services = base_services(&node, UnsafeGate::Allow);
-        services.flight = Some(admitter);
-        let services = Arc::new(services);
-        let (client, server) = connect(&services, test_counts(1));
-        drop(services);
+        let (flight, lane) = UnixStream::pair().unwrap();
+        let lane = spawn_flight_lane(lane, admitter);
+        let lanes = Arc::new(FlightLanes::try_new(vec![flight], noop_fatal()).unwrap());
 
-        tokio::task::spawn_blocking(move || {
-            // 1. EmptyPublication with no FD.
-            let empty = client
-                .open_flight(&FlightExecRequest { head: None })
-                .unwrap()
-                .admitted()
-                .unwrap_err();
-            assert!(matches!(empty, BoundaryError::Remote(WireError::EmptyPublication)));
+        let empty = open(&lanes, None).await.unwrap_err();
+        assert!(matches!(empty, BoundaryError::Remote(WireError::EmptyPublication)));
 
-            // 2. Cancel queued admission BEFORE Reply 1 -> withdraws pending admission + FlightCancelled.
-            let queued =
-                client.open_flight(&FlightExecRequest { head: Some(BlockId::Number(9)) }).unwrap();
-            let cancel_queued = queued.cancel_handle();
-            let canceller = std::thread::spawn(move || {
-                queued_rx.recv().expect("wait for admission future to start");
-                cancel_queued.cancel();
-            });
-            let cancelled = queued.admitted().unwrap_err();
-            canceller.join().unwrap();
-            assert!(matches!(cancelled, BoundaryError::Remote(WireError::FlightCancelled)));
-            assert!(*withdrawn.lock(), "pending Flight admission future must be dropped on cancel");
+        // A client that leaves withdraws its waiting admission before the lane serves again.
+        let queued = tokio::spawn({
+            let lanes = Arc::clone(&lanes);
+            async move { drop(open(&lanes, Some(9)).await) }
+        });
+        queued_rx.recv().await.unwrap();
+        queued.abort();
+        drop(lanes.place().await.unwrap());
+        assert!(*withdrawn.lock(), "pending Flight admission future must be dropped on cancel");
 
-            // 3. Cancel active lease AFTER Reply 1 -> drops ending future (killing worker) + FlightCancelled.
-            let lease = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(10)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            assert_eq!(lease.head(), (10, base));
-            let mut bytes = [0_u8; 4];
-            let mut worker = lease.worker();
-            worker.read_exact(&mut bytes).unwrap();
-            assert_eq!(&bytes, b"rows");
-            let active_err = lease.cancel().unwrap_err();
-            assert!(matches!(active_err, BoundaryError::Remote(WireError::FlightCancelled)));
-            assert!(*active_cancelled.lock(), "active Flight ending future must drop on cancel");
+        // One that leaves with its worker ends it.
+        let FlightLease { head, mut worker, ending } = open(&lanes, Some(10)).await.unwrap();
+        assert_eq!(head, (10, base));
+        let mut rows = [0_u8; 4];
+        let _ = worker.read_exact(&mut rows).await.unwrap();
+        assert_eq!(&rows, b"rows");
+        drop(ending);
+        drop(lanes.place().await.unwrap());
+        assert!(*active_cancelled.lock(), "active Flight ending future must drop on cancel");
 
-            // 4. Supervisor preemption delivers FlightExit::Preempted + four-figure WireRefusal.
-            let preempted_lease = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(11)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            let preempted = preempted_lease.finish().unwrap();
-            assert_eq!(preempted.exit, FlightExit::Preempted);
-            assert_eq!(preempted.refusal.unwrap().needed, 16 << 20);
-
-            // 5. Closed zygote status channel reports FlightExit::Stopped with no refusal.
-            let stopped_lease = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(12)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            let stopped = stopped_lease.finish().unwrap();
-            assert_eq!(stopped, FlightEnding { exit: FlightExit::Stopped, refusal: None });
-
-            // 6. Subsequent statement reuses the exact same Flight socket cleanly.
-            let lease2 = client
-                .open_flight(&FlightExecRequest { head: Some(BlockId::Number(13)) })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            assert_eq!(lease2.head(), (13, base));
-            let ending2 = lease2.finish().unwrap();
-            assert_eq!(ending2.exit, FlightExit::Exited(0));
-        })
-        .await
-        .unwrap();
-
-        server.join().await;
+        for (block, exit, needed) in [
+            (11, FlightExit::Preempted, Some(16 << 20)),
+            (12, FlightExit::Stopped, None),
+            (13, FlightExit::Exited(0), None),
+        ] {
+            let lease = open(&lanes, Some(block)).await.unwrap();
+            assert_eq!(lease.head, (block, base));
+            let ending = lease.ending.wait().await.unwrap();
+            assert_eq!(ending.exit, exit);
+            assert_eq!(ending.refusal.map(|refusal| refusal.needed), needed);
+        }
+        drop(lanes);
+        lane.await.unwrap();
         node.shutdown().await;
     }
 
@@ -3367,7 +3326,7 @@ mod tests {
         let (block_hash, _) = node.import_block(genesis, top, children, false);
 
         let services = Arc::new(base_services(&node, UnsafeGate::Deny));
-        let (client, server) = connect(&services, test_counts(0));
+        let (client, server) = connect(&services, test_counts());
         let got_top = client
             .call(StateGetBatchRequest {
                 block: block_hash,
@@ -3468,7 +3427,6 @@ mod tests {
                 BoundaryPool::try_new(
                     fast,
                     ctrl,
-                    Vec::new(),
                     Arc::new(move |_error| {
                         let _ = seen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
                     }),

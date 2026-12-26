@@ -54,13 +54,27 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
 /// The sender keeps its own copy of a socket until the peer's next word: macOS empties a socket in
 /// flight that no process holds.
 pub fn send<S: AsFd>(socket: S, bytes: &[u8], rights: &[BorrowedFd<'_>]) -> io::Result<()> {
+    send_with(socket.as_fd(), bytes, rights, SendFlags::empty())
+}
+
+/// Sends as [`send`] does, but fails with `WouldBlock` where that waits.
+pub fn try_send<S: AsFd>(socket: S, bytes: &[u8], rights: &[BorrowedFd<'_>]) -> io::Result<()> {
+    send_with(socket.as_fd(), bytes, rights, SendFlags::DONTWAIT)
+}
+
+fn send_with(
+    socket: BorrowedFd<'_>,
+    bytes: &[u8],
+    rights: &[BorrowedFd<'_>],
+    flags: SendFlags,
+) -> io::Result<()> {
     let rights = SendAncillaryMessage::ScmRights(rights);
     #[expect(clippy::disallowed_types, reason = "rustix takes uninitialized ancillary storage")]
     let mut space = vec![core::mem::MaybeUninit::uninit(); rights.size()];
     let mut control = SendAncillaryBuffer::new(&mut space);
     assert!(control.push(rights), "space for the rights");
     let sent = rustix::io::retry_on_intr(|| {
-        net::sendmsg(&socket, &[IoSlice::new(bytes)], &mut control, SendFlags::empty())
+        net::sendmsg(socket, &[IoSlice::new(bytes)], &mut control, flags)
     })?;
     if sent != bytes.len() {
         return Err(Error::from(ErrorKind::WriteZero));

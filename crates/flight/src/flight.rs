@@ -2,24 +2,26 @@
 
 use core::future;
 use core::marker::PhantomData;
+use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
 use core::time::Duration;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::sync::{self, Arc};
+use std::sync::Arc;
 
 use arrow_flight::flight_service_server::{FlightService as _, FlightServiceServer};
 use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, Ticket};
 use bytes::Bytes;
-use futures::{Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _, stream};
+use futures::{Stream, StreamExt as _, TryFutureExt as _, stream};
 use h2::server::SendResponse;
 use h2::{Ping, PingPong, Reason, SendStream};
 use http_body::{Body as _, Frame};
 use http_body_util::{BodyExt as _, StreamBody};
+use shukuzo_node::boundary::BoundaryError;
+use shukuzo_node::boundary::flight::{FlightLanes, FlightLease, FlightOutcome};
 use shukuzo_node::boundary::wire::{
     FlightEnding, FlightExecRequest, FlightExit, WireBlockchainError, WireError, WireRefusal,
 };
-use shukuzo_node::boundary::{BoundaryClient, BoundaryError, FlightCancel, FlightLease};
 use shukuzo_node::listener::{self, SendCap};
 use shukuzo_node::service::{self, AdmittedFlight, FlightAdmitter};
 use shukuzo_node::sockets::{self, Sockets};
@@ -33,7 +35,7 @@ use shukuzo_sql::flight::{
 use shukuzo_store::Store;
 use shukuzo_workers::pool::{self, Pool};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 use tonic::body::Body;
 use tonic::codec::{self, BufferSettings, Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
@@ -112,7 +114,7 @@ async fn finish_flight_call(
         _ = cancel_rx => {
             drop(status);
             abort_guard.0.abort();
-            // reason: wait for the cancelled bridge task to drop its request clone.
+            // reason: wait for the cancelled call to drop its request clone.
             drop(serve_done.await);
             drop(request);
             // reason: `released` closes when the last `Request` drops after reap.
@@ -124,8 +126,7 @@ async fn finish_flight_call(
                 Ok(ending) => Ok(service::map_worker_ending(&ending)),
                 Err(_) => Ok(FlightEnding { exit: FlightExit::Stopped, refusal: None }),
             };
-            // reason: wait for any final `AnswerFrame` to flush before closing the
-            // bridge socket and sending Reply 2.
+            // reason: the call's last read ends before Reply 2.
             drop(serve_done.await);
             drop(request);
             // reason: `released` closes when the last `Request` drops after reap.
@@ -224,98 +225,6 @@ pub fn admitter(
     })
 }
 
-/// RAII guard that signals non-blocking Flight cancellation on drop unless disarmed.
-///
-/// Owns the oneshot receiver before `open_flight` delivers its `FlightCancel`, closing the
-/// receiver on drop and cancelling any handle already buffered inside it so no disconnect window
-/// exists between `cancel_tx.send` and arming.
-#[clippy::has_significant_drop]
-struct CancelOnDrop {
-    slot: CancelSlot,
-}
-
-enum CancelSlot {
-    Pending(oneshot::Receiver<FlightCancel>),
-    Armed(FlightCancel),
-    Done,
-}
-
-impl CancelOnDrop {
-    const fn new(rx: oneshot::Receiver<FlightCancel>) -> Self {
-        Self { slot: CancelSlot::Pending(rx) }
-    }
-
-    async fn wait_armed(&mut self) {
-        if let CancelSlot::Pending(rx) = &mut self.slot {
-            self.slot = match rx.await {
-                Ok(cancel) => CancelSlot::Armed(cancel),
-                Err(_) => CancelSlot::Done,
-            };
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.slot = CancelSlot::Done;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        match core::mem::replace(&mut self.slot, CancelSlot::Done) {
-            CancelSlot::Pending(mut rx) => {
-                rx.close();
-                if let Ok(cancel) = rx.try_recv() {
-                    cancel.cancel();
-                }
-            }
-            CancelSlot::Armed(cancel) => cancel.cancel(),
-            CancelSlot::Done => {}
-        }
-    }
-}
-
-/// Serving-child statement backend executing Flight SQL over [`BoundaryClient::open_flight`].
-#[derive(Clone)]
-struct BoundaryBackend {
-    boundary: BoundaryClient,
-    permits: Option<Arc<Semaphore>>,
-    stack_bytes: usize,
-    blocking: tokio::runtime::Handle,
-}
-
-impl BoundaryBackend {
-    fn new(
-        boundary: BoundaryClient,
-        flight_slots: usize,
-        stack_bytes: usize,
-        blocking: tokio::runtime::Handle,
-    ) -> Self {
-        Self {
-            boundary,
-            permits: if flight_slots > 0 {
-                Some(Arc::new(Semaphore::new(flight_slots)))
-            } else {
-                None
-            },
-            stack_bytes,
-            blocking,
-        }
-    }
-
-    /// Waits for a slot. The statements of one connection come one at a time, so that a connection
-    /// with many of them holds no other back.
-    async fn acquire_slot(&self, call: &Call) -> Result<OwnedSemaphorePermit, Status> {
-        let Some(permits) = &self.permits else {
-            return Err(Status::unavailable("Flight SQL is disabled"));
-        };
-        let _turn_guard = call.turn.lock().await;
-        Arc::clone(permits)
-            .acquire_owned()
-            .await
-            .map_err(|_closed| Status::unavailable("Flight SQL server is closed"))
-    }
-}
-
 fn boundary_error_status(error: BoundaryError) -> Status {
     match error {
         BoundaryError::Remote(WireError::EmptyPublication) => {
@@ -371,230 +280,120 @@ fn ending_status(ending: &FlightEnding, stack_bytes: usize, metrics: Option<&Met
     }
 }
 
-fn cancel_lease(lease: FlightLease) {
-    match lease.cancel() {
-        Ok(_) | Err(BoundaryError::Remote(WireError::FlightCancelled)) => {}
-        Err(error) => {
-            let cause: &dyn core::error::Error = &error;
-            tracing::debug!(error = cause, "Flight lease cancel Reply 2 failed");
-        }
-    }
-}
-
-fn open_statement_worker(
-    boundary: &BoundaryClient,
-    at: Option<&BlockTarget>,
-    cancel_tx: oneshot::Sender<FlightCancel>,
-) -> Result<Option<FlightLease>, Status> {
-    let pending = boundary
-        .open_flight(&FlightExecRequest { head: at.copied() })
-        .map_err(boundary_error_status)?;
-    if cancel_tx.send(pending.cancel_handle()).is_err() {
-        drop(pending);
-        return Ok(None);
-    }
-    pending.admitted().map(Some).map_err(boundary_error_status)
-}
-
-fn run_single_blocking(
-    boundary: &BoundaryClient,
-    at: Option<&BlockTarget>,
-    task: &Task,
-    reply: &Memory,
+/// Serving-child statement backend whose workers the node lends over [`FlightLanes`].
+#[derive(Clone)]
+struct BoundaryBackend {
+    lanes: Arc<FlightLanes>,
     stack_bytes: usize,
-    metrics: Option<&Metrics>,
-    cancel_tx: oneshot::Sender<FlightCancel>,
-) -> Result<(Terminal, H256), Status> {
-    let Some(lease) = open_statement_worker(boundary, at, cancel_tx)? else {
-        return Err(boundary_error_status(BoundaryError::Remote(WireError::FlightCancelled)));
-    };
-    let head = lease.head().1;
-    let answer = Answers::send(lease.worker(), task, reply).and_then(|mut answers| answers.read());
-    match answer {
-        Ok(Some(AnswerFrame::End(terminal))) => {
-            finish_answered(lease, terminal).map(|answered| (answered, head))
-        }
-        Ok(Some(AnswerFrame::FlightData(_))) => {
-            cancel_lease(lease);
-            Err(Status::internal("unexpected FlightData frame on metadata call"))
-        }
-        Ok(None) => Err(finish_after_eof_status(lease, stack_bytes, metrics)),
-        Err(error) => Err(finish_or_cancel_status(lease, error, stack_bytes, metrics)),
-    }
 }
 
-/// Ends the lease of a worker that answered `terminal`. When the pool refused it memory, that is
-/// why the statement failed, whatever the worker made of the failed mapping.
-fn finish_answered(lease: FlightLease, terminal: Terminal) -> Result<Terminal, Status> {
-    let ending = lease.finish().map_err(boundary_error_status)?;
-    let Terminal::Refusal { code, message } = terminal else { return Ok(terminal) };
-    Err(match ending.refusal.as_ref().map(wire_refusal) {
-        Some(refusal) => flight::exhausted_status(Some(&refusal)),
-        None => Status::new(Code::from_i32(code), message),
-    })
-}
-
-fn finish_after_eof_status(
-    lease: FlightLease,
+/// A statement whose worker has its task. Dropping it cancels the statement.
+struct Statement {
+    head: H256,
+    answers: Answers,
+    ending: FlightOutcome,
     stack_bytes: usize,
-    metrics: Option<&Metrics>,
-) -> Status {
-    match lease.finish() {
-        Ok(ending) => ending_status(&ending, stack_bytes, metrics),
-        Err(error) => boundary_error_status(error),
+    metrics: Option<Arc<Metrics>>,
+}
+
+impl BoundaryBackend {
+    /// Waits for a lane. The statements of one connection come one at a time, so that a connection
+    /// with many of them holds no other back.
+    async fn place(&self, call: &Call) -> Result<OwnedSemaphorePermit, Status> {
+        let _turn_guard = call.turn.lock().await;
+        self.lanes.place().await.map_err(boundary_error_status)
     }
-}
 
-fn finish_or_cancel_status(
-    lease: FlightLease,
-    error: Failure,
-    stack_bytes: usize,
-    metrics: Option<&Metrics>,
-) -> Status {
-    if matches!(error, Failure::Closed) {
-        return finish_after_eof_status(lease, stack_bytes, metrics);
-    }
-    cancel_lease(lease);
-    flight::failure_status(error)
-}
-
-enum StreamEvent {
-    FlightData(Box<FlightData>),
-    End(Terminal),
-    Failed(Status),
-}
-
-enum StreamOutcome {
-    Done(Terminal),
-    Cancelled,
-    Eof,
-    Failed(Failure),
-}
-
-fn stream_worker_frames(
-    worker: &UnixStream,
-    task: &Task,
-    reply: &Memory,
-    tx: &mpsc::Sender<StreamEvent>,
-    ready: &sync::mpsc::Receiver<()>,
-) -> StreamOutcome {
-    let mut answers = match Answers::send(worker, task, reply) {
-        Ok(answers) => answers,
-        Err(error) => return StreamOutcome::Failed(error),
-    };
-    // Bound: reads one framed FlightData or Terminal message per iteration until Terminal, EOF, or cancel.
-    loop {
-        match answers.read() {
-            Ok(Some(AnswerFrame::FlightData(frame))) => match frame.into_flight_data() {
-                Ok(data) => {
-                    if let Err(error) = answers.encoding(&data) {
-                        return StreamOutcome::Failed(error);
-                    }
-                    if tx.blocking_send(StreamEvent::FlightData(data)).is_err()
-                        || ready.recv().is_err()
-                    {
-                        return StreamOutcome::Cancelled;
-                    }
-                    if let Err(error) = answers.acknowledge() {
-                        return StreamOutcome::Failed(error);
-                    }
-                }
-                Err(error) => return StreamOutcome::Failed(error),
-            },
-            Ok(Some(AnswerFrame::End(terminal))) => return StreamOutcome::Done(terminal),
-            Ok(None) => return StreamOutcome::Eof,
-            Err(error) => return StreamOutcome::Failed(error),
+    /// Waits for a worker and gives it `task`.
+    fn start(
+        &self,
+        at: Option<&BlockTarget>,
+        task: Task,
+        call: Arc<Call>,
+        metrics: Option<Arc<Metrics>>,
+    ) -> impl Future<Output = Result<Statement, Status>> + Send + use<> {
+        let backend = self.clone();
+        let request = FlightExecRequest { head: at.copied() };
+        async move {
+            let place = backend.place(&call).await?;
+            let lease = backend.lanes.open(place, &request).await;
+            let FlightLease { head, worker, ending } = lease.map_err(boundary_error_status)?;
+            let answers = Answers::new(worker, call);
+            let stack_bytes = backend.stack_bytes;
+            let mut statement = Statement { head: head.1, answers, ending, stack_bytes, metrics };
+            match statement.answers.send(&task).await {
+                Ok(()) => Ok(statement),
+                Err(error) => Err(statement.failed(error).await),
+            }
         }
     }
 }
 
-fn send_stream_failure(tx: &mpsc::Sender<StreamEvent>, status: Status) {
-    // reason: the receiver dropped when the Flight client disconnected.
-    tx.blocking_send(StreamEvent::Failed(status)).unwrap_or(());
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "runs the blocking Flight stream loop with its cancel, event, and ack channels"
-)]
-fn run_stream_blocking(
-    boundary: &BoundaryClient,
-    at: Option<&BlockTarget>,
-    task: &Task,
-    reply: &Memory,
-    stack_bytes: usize,
-    metrics: Option<&Metrics>,
-    cancel_tx: oneshot::Sender<FlightCancel>,
-    tx: &mpsc::Sender<StreamEvent>,
-    ready: &sync::mpsc::Receiver<()>,
-) {
-    let lease = match open_statement_worker(boundary, at, cancel_tx) {
-        Ok(Some(opened)) => opened,
-        Ok(None) => return,
-        Err(status) => {
-            send_stream_failure(tx, status);
-            return;
-        }
-    };
-    match stream_worker_frames(lease.worker(), task, reply, tx, ready) {
-        StreamOutcome::Done(terminal) => match finish_answered(lease, terminal) {
-            Ok(answered) => {
-                // reason: the receiver may have dropped right as the final frame arrived.
-                tx.blocking_send(StreamEvent::End(answered)).unwrap_or(());
+impl Statement {
+    /// The next message, or how the statement ended.
+    async fn read(&mut self) -> Result<ControlFlow<Terminal, Box<FlightData>>, Failure> {
+        match self.answers.read().await? {
+            AnswerFrame::FlightData(frame) => {
+                let data = frame.into_flight_data()?;
+                self.answers.encoding(&data).await?;
+                Ok(ControlFlow::Continue(data))
             }
-            Err(status) => send_stream_failure(tx, status),
-        },
-        StreamOutcome::Cancelled => cancel_lease(lease),
-        StreamOutcome::Eof => {
-            send_stream_failure(tx, finish_after_eof_status(lease, stack_bytes, metrics));
-        }
-        StreamOutcome::Failed(error) => {
-            send_stream_failure(tx, finish_or_cancel_status(lease, error, stack_bytes, metrics));
+            AnswerFrame::End(terminal) => Ok(ControlFlow::Break(terminal)),
         }
     }
-}
 
-struct RemoteStream {
-    rx: mpsc::Receiver<StreamEvent>,
-    ready: sync::mpsc::SyncSender<()>,
-    ack_pending: bool,
-    cancel_guard: CancelOnDrop,
-    #[expect(dead_code, reason = "timers record duration when the active stream drops")]
-    timers: (Option<HistogramTimer>, Option<HistogramTimer>),
-    done: bool,
-}
+    /// Ends the lease of a worker that answered `terminal`. When the pool refused it memory, that
+    /// is why the statement failed, whatever the worker made of the failed mapping.
+    async fn answered(self, terminal: Terminal) -> Result<Terminal, Status> {
+        drop(self.answers);
+        let ended = self.ending.wait().await.map_err(boundary_error_status)?;
+        let Terminal::Refusal { code, message } = terminal else { return Ok(terminal) };
+        Err(match ended.refusal.as_ref().map(wire_refusal) {
+            Some(refusal) => flight::exhausted_status(Some(&refusal)),
+            None => Status::new(Code::from_i32(code), message),
+        })
+    }
 
-impl RemoteStream {
-    async fn next_item(mut self) -> Option<(Result<FlightData, Status>, Self)> {
-        if self.ack_pending {
-            self.ack_pending = false;
-            // reason: a closed receiver means the blocking reader already stopped.
-            self.ready.try_send(()).unwrap_or(());
+    /// Why a statement failed. The node knows how a worker ended that closed without a word.
+    async fn failed(self, error: Failure) -> Status {
+        if !matches!(error, Failure::Closed) {
+            return flight::failure_status(error);
         }
-        if self.done {
-            return None;
+        drop(self.answers);
+        match self.ending.wait().await {
+            Ok(ending) => ending_status(&ending, self.stack_bytes, self.metrics.as_deref()),
+            Err(unknown) => boundary_error_status(unknown),
         }
-        self.cancel_guard.wait_armed().await;
-        let status = match self.rx.recv().await {
-            Some(StreamEvent::FlightData(data)) => {
-                self.ack_pending = true;
-                return Some((Ok(*data), self));
+    }
+
+    async fn single(mut self) -> Result<(Terminal, H256), Status> {
+        let head = self.head;
+        match self.read().await {
+            Ok(ControlFlow::Break(terminal)) => Ok((self.answered(terminal).await?, head)),
+            Ok(ControlFlow::Continue(_)) => {
+                Err(Status::internal("unexpected FlightData frame on metadata call"))
             }
-            Some(StreamEvent::End(Terminal::Done)) => {
-                self.cancel_guard.disarm();
-                self.done = true;
-                return None;
-            }
-            Some(StreamEvent::End(Terminal::Cost { blocks, bytes, peak })) => {
-                flight::trailers_status(blocks, bytes, peak)
-            }
-            Some(StreamEvent::End(_)) => Status::internal("unexpected terminal frame on DoGet"),
-            Some(StreamEvent::Failed(status)) => status,
-            None => Status::internal("query worker terminated without exit status"),
+            Err(error) => Err(self.failed(error).await),
+        }
+    }
+
+    async fn next(mut self) -> Result<Option<(FlightData, Self)>, Status> {
+        let terminal = match self.read().await {
+            Ok(ControlFlow::Continue(data)) => return Ok(Some((*data, self))),
+            Ok(ControlFlow::Break(terminal)) => self.answered(terminal).await?,
+            Err(error) => return Err(self.failed(error).await),
         };
-        self.cancel_guard.disarm();
-        self.done = true;
-        Some((Err(status), self))
+        match terminal {
+            Terminal::Done => Ok(None),
+            Terminal::Cost { blocks, bytes, peak } => {
+                Err(flight::trailers_status(blocks, bytes, peak))
+            }
+            Terminal::Refusal { code: _, message: _ }
+            | Terminal::Schema(_)
+            | Terminal::Prepared { dataset: _, parameters: _ } => {
+                Err(Status::internal("unexpected terminal frame on DoGet"))
+            }
+        }
     }
 }
 
@@ -606,31 +405,7 @@ impl StatementBackend for BoundaryBackend {
         call: Arc<Call>,
         metrics: Option<Arc<Metrics>>,
     ) -> SingleFuture {
-        let backend = self.clone();
-        let at = at.copied();
-        Box::pin(async move {
-            let permit = backend.acquire_slot(&call).await?;
-            let (cancel_tx, cancel_rx) = oneshot::channel();
-            let mut cancel_guard = CancelOnDrop::new(cancel_rx);
-            let client = backend.boundary.clone();
-            let stack_bytes = backend.stack_bytes;
-            let handle = backend.blocking.spawn_blocking(move || {
-                let _permit_guard = permit;
-                run_single_blocking(
-                    &client,
-                    at.as_ref(),
-                    &task,
-                    &call.reply,
-                    stack_bytes,
-                    metrics.as_deref(),
-                    cancel_tx,
-                )
-            });
-            cancel_guard.wait_armed().await;
-            let result = handle.await.map_err(|error| Status::internal(format!("{error}")))?;
-            cancel_guard.disarm();
-            result
-        })
+        Box::pin(self.start(at, task, call, metrics).and_then(Statement::single))
     }
 
     fn execute(
@@ -641,59 +416,24 @@ impl StatementBackend for BoundaryBackend {
         metrics: Option<Arc<Metrics>>,
         timers: (Option<HistogramTimer>, Option<HistogramTimer>),
     ) -> DataStream {
-        let backend = self.clone();
-        let at = at.copied();
-        let stream = stream::once(async move {
-            let permit = backend.acquire_slot(&call).await?;
-            let (cancel_tx, cancel_rx) = oneshot::channel();
-            let (tx, rx) = mpsc::channel(1);
-            let (ready_tx, ready_rx) = sync::mpsc::sync_channel(1);
-            let client = backend.boundary.clone();
-            let stack_bytes = backend.stack_bytes;
-            let task = Task::Execute { query };
-            drop(backend.blocking.spawn_blocking(move || {
-                let _permit_guard = permit;
-                run_stream_blocking(
-                    &client,
-                    at.as_ref(),
-                    &task,
-                    &call.reply,
-                    stack_bytes,
-                    metrics.as_deref(),
-                    cancel_tx,
-                    &tx,
-                    &ready_rx,
-                );
-            }));
-            let active = RemoteStream {
-                rx,
-                ready: ready_tx,
-                ack_pending: false,
-                cancel_guard: CancelOnDrop::new(cancel_rx),
-                timers,
-                done: false,
-            };
-            Ok::<_, Status>(stream::unfold(active, RemoteStream::next_item))
-        })
-        .try_flatten();
-        Box::pin(stream)
+        let started = self.start(at, Task::Execute { query }, call, metrics);
+        Box::pin(
+            started
+                .map_ok(|statement| {
+                    // The timers record their time when the statement ends.
+                    stream::try_unfold((statement, timers), async |(running, timed)| {
+                        let next = running.next().await?;
+                        Ok(next.map(|(data, rest)| (data, (rest, timed))))
+                    })
+                })
+                .try_flatten_stream(),
+        )
     }
 }
 
-/// Builds a Flight SQL [`Server`] for the serving child over [`BoundaryClient::open_flight`].
-///
-/// `flight_slots` matches `LaneCounts.flight` (0 disables SQL serving).
-pub fn remote_server(
-    boundary: BoundaryClient,
-    flight_slots: usize,
-    stack_bytes: usize,
-    metrics: Option<Metrics>,
-    blocking: tokio::runtime::Handle,
-) -> Server {
-    Server::from_backend(
-        Arc::new(BoundaryBackend::new(boundary, flight_slots, stack_bytes, blocking)),
-        metrics,
-    )
+/// Builds the serving child's Flight SQL [`Server`] over the workers lent on `lanes`.
+pub fn remote_server(lanes: FlightLanes, stack_bytes: usize, metrics: Option<Metrics>) -> Server {
+    Server::from_backend(Arc::new(BoundaryBackend { lanes: Arc::new(lanes), stack_bytes }), metrics)
 }
 
 type AcceptedStream = Pin<Box<dyn Stream<Item = (TcpStream, core::net::SocketAddr)> + Send>>;
@@ -1246,25 +986,20 @@ pub async fn serve_shared(
     }
 }
 
-/// Holds the in-process loopback boundary sockets and async Flight-lane tasks returned by
-/// [`loopback_server`].
+/// The in-process Flight-lane tasks of [`loopback_server`], which end with it.
 #[clippy::has_significant_drop]
-pub struct LocalFlight {
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-    #[expect(dead_code, reason = "keeps dummy non-Flight boundary sockets open while serving")]
-    other_lanes: Vec<UnixStream>,
-}
+pub struct LocalFlight(Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for LocalFlight {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for task in &self.0 {
             task.abort();
         }
     }
 }
 
-/// Wires the production [`admitter`], async Flight boundary lanes, [`shukuzo_node::boundary::BoundaryPool`],
-/// and [`remote_server`] over in-process Unix socketpairs for integration tests and benchmarks.
+/// Wires the production [`admitter`], the lanes of both sides and [`remote_server`] over
+/// in-process Unix socketpairs in the current runtime, for integration tests and benchmarks.
 ///
 /// # Panics
 ///
@@ -1277,29 +1012,18 @@ pub fn loopback_server(
     flight_slots: usize,
     metrics: Option<Metrics>,
 ) -> (Server, LocalFlight) {
-    let slots = flight_slots.max(1);
     let stack_bytes = pool.serving().stack_bytes();
-    let admit = admitter(store, pool, reads, blocking.clone());
-    let (fast_c, fast_s) = UnixStream::pair().expect("create loopback fast socketpair");
-    let (ctrl_c, ctrl_s) = UnixStream::pair().expect("create loopback control socketpair");
-    let mut flight_clients = Vec::with_capacity(slots);
-    let mut tasks = Vec::with_capacity(slots);
-    for _ in 0..slots {
-        let (client, server) = UnixStream::pair().expect("create loopback flight socketpair");
-        flight_clients.push(client);
-        let _guard = blocking.enter();
-        tasks.push(service::spawn_flight_lane(server, Arc::clone(&admit)));
+    let admit = admitter(store, pool, reads, blocking);
+    let mut sockets = Vec::new();
+    let mut tasks = Vec::new();
+    for _ in 0..flight_slots.max(1) {
+        let (lane, node) = UnixStream::pair().expect("a socket pair for each loopback lane");
+        sockets.push(lane);
+        tasks.push(service::spawn_flight_lane(node, Arc::clone(&admit)));
     }
-    let boundary_pool = shukuzo_node::boundary::BoundaryPool::try_new(
-        vec![fast_c],
-        vec![ctrl_c],
-        flight_clients,
-        Arc::new(|_| {}),
-    )
-    .expect("construct loopback BoundaryPool with valid sockets");
-    let boundary = BoundaryClient::new(Arc::new(boundary_pool));
-    let server = remote_server(boundary, slots, stack_bytes, metrics, blocking);
-    (server, LocalFlight { tasks, other_lanes: vec![fast_s, ctrl_s] })
+    let lanes =
+        FlightLanes::try_new(sockets, Arc::new(|_| {})).expect("the loopback has one lane or more");
+    (remote_server(lanes, stack_bytes, metrics), LocalFlight(tasks))
 }
 
 #[cfg(test)]
@@ -1310,7 +1034,7 @@ mod tests {
     use core::time::Duration;
     use std::alloc::System;
     use std::io::{ErrorKind, Read as _};
-    use std::os::fd::{AsFd as _, OwnedFd};
+    use std::os::fd::AsFd as _;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::thread;
@@ -1326,21 +1050,20 @@ mod tests {
     use http::HeaderMap;
     use http_body::Frame;
     use http_body_util::{BodyExt as _, Full, StreamBody};
+    use parity_scale_codec::Encode as _;
     use prost::Message as _;
     use rustix::event::{PollFd, PollFlags};
+    use shukuzo_node::boundary::flight::FlightLanes;
     use shukuzo_node::boundary::wire::{
         self, FlightEnding, FlightExecReply, FlightExit, WireError, WireRefusal,
     };
-    use shukuzo_node::boundary::{
-        self, BoundaryClient, BoundaryError, BoundaryPool, BoundaryTransport, CallLane,
-        PendingFlightHandle,
-    };
+    use shukuzo_node::boundary::{self, BoundaryError};
     use shukuzo_node::sockets::{self, Sockets};
-    use shukuzo_sql::boundary::{AnswerFrame, Failure, FlightFrame, QueryPayload, Task, Terminal};
+    use shukuzo_sql::boundary::{AnswerFrame, FlightFrame, QueryPayload, Task, Terminal};
     use shukuzo_sql::flight::{
         self, BlockTarget, Budget, Call, H256, Memory, Metrics, Server, StatementBackend as _,
     };
-    use shukuzo_store::frame::{self, Frames};
+    use shukuzo_store::frame::{self, FrameError, Frames, Wire};
     use shukuzo_test_utils::allocations::{self, Counting, Hooked, Hooks};
     use substrate_prometheus_endpoint::Registry;
     use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -1523,8 +1246,8 @@ mod tests {
         .unwrap()
     }
 
-    fn send_answer(frames: &mut Frames<UnixStream>, answer: &AnswerFrame) {
-        frames.reply::<AnswerFrame, Failure>(Ok(answer)).unwrap();
+    fn send_answer(worker: &mut Wire, answer: &AnswerFrame) -> Result<(), FrameError> {
+        worker.send_raw(&answer.encode(), flight::MAX_RESULT_BYTES)
     }
 
     fn sql_ticket(sql: &str) -> Ticket {
@@ -1538,43 +1261,14 @@ mod tests {
         Ticket::new(query.as_any().encode_to_vec())
     }
 
-    fn idle_server() -> (Server, Vec<UnixStream>, Vec<UnixStream>) {
-        let (boundary, fast, control, _flight) = boundary_with_flight_slots(0);
-        let server = remote_server(
-            boundary,
-            0,
-            flight::STACK_BYTES,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        (server, fast, control)
+    fn idle_server() -> (Server, Vec<UnixStream>) {
+        let (lanes, nodes) = flight_lanes(1);
+        (remote_server(lanes, flight::STACK_BYTES, None), nodes)
     }
 
-    fn boundary_with_flight_slots(
-        slots: usize,
-    ) -> (BoundaryClient, Vec<UnixStream>, Vec<UnixStream>, Vec<UnixStream>) {
-        let (fast_client, fast_server) = UnixStream::pair().unwrap();
-        let (control_client, control_server) = UnixStream::pair().unwrap();
-        let mut flight_clients = Vec::with_capacity(slots);
-        let mut flight_servers = Vec::with_capacity(slots);
-        for _ in 0..slots {
-            let (client, server) = UnixStream::pair().unwrap();
-            flight_clients.push(client);
-            flight_servers.push(server);
-        }
-        let pool = BoundaryPool::try_new(
-            vec![fast_client],
-            vec![control_client],
-            flight_clients,
-            Arc::new(|_| {}),
-        )
-        .unwrap();
-        (
-            BoundaryClient::new(Arc::new(pool)),
-            vec![fast_server],
-            vec![control_server],
-            flight_servers,
-        )
+    fn flight_lanes(slots: usize) -> (FlightLanes, Vec<UnixStream>) {
+        let (lanes, nodes) = (0..slots).map(|_| UnixStream::pair().unwrap()).unzip();
+        (FlightLanes::try_new(lanes, Arc::new(|_| {})).unwrap(), nodes)
     }
 
     fn sql_descriptor(sql: &str) -> Request<FlightDescriptor> {
@@ -1587,8 +1281,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_bodies_and_trailers_keep_the_flight_answers() {
-        let (plain_server, _fa, _ca) = idle_server();
-        let (served, _fb, _cb) = idle_server();
+        let (plain_server, _plain_server_nodes) = idle_server();
+        let (served, _served_nodes) = idle_server();
         let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(plain_server);
         let service = Requests::new(served, sockets::FIRST_REQUEST, budget(1 << 20));
         let client = client(&service).await;
@@ -1622,7 +1316,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn partial_bodies_time_out_without_refusing_other_clients() {
-        let (server, _fast, _control) = idle_server();
+        let (server, _nodes) = idle_server();
         let budget = budget(9 << 20);
         let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
         let stalled = client(&service).await;
@@ -1651,7 +1345,7 @@ mod tests {
 
     #[tokio::test]
     async fn prefixes_cut_anywhere_are_charged_before_tonic_reads_them() {
-        let (server, _fast, _control) = idle_server();
+        let (server, _nodes) = idle_server();
         let budget = budget(16 << 20);
         let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
         let client = client(&service).await;
@@ -1740,7 +1434,7 @@ mod tests {
         let limit = 42 << 20;
         let call = crate::flight::CALL_BYTES + flight::MAX_MESSAGE_BYTES;
         for (connections, streams) in [(16, 64), (2, 128)] {
-            let (server, _fast, _control) = idle_server();
+            let (server, _nodes) = idle_server();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let budget = budget(limit);
@@ -1795,9 +1489,8 @@ mod tests {
 
     #[tokio::test]
     async fn queued_statements_keep_their_request_charged() {
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
-        let blocking = tokio::runtime::Handle::current();
-        let server = remote_server(boundary, 1, flight::STACK_BYTES, None, blocking);
+        let (lanes, flight_servers) = flight_lanes(1);
+        let server = remote_server(lanes, flight::STACK_BYTES, None);
         let budget = budget(1 << 20);
         let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
         let client = client(&service).await;
@@ -1809,17 +1502,16 @@ mod tests {
             calls.push(send(&client, method, message.clone(), true).await);
             until("a waiting statement is charged", || held(calls.len())).await;
         }
-        // The node never answers the statement that has the slot, whose thread keeps its text.
+        // The node never answers the statement that has the lane.
         drop(calls);
-        until("a cancelled call releases its request", || held(1)).await;
+        until("a cancelled call releases its request", || held(0)).await;
         drop(flight_servers);
-        until("the end of its thread releases the statement", || held(0)).await;
     }
 
     /// A worker that outlives a refused mapping words it itself, and only the pool knows why.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_mapping_reaches_the_client_with_the_figures_of_the_pool() {
-        let (boundary, _fast, _control, mut flight_servers) = boundary_with_flight_slots(1);
+        let (lanes, mut flight_servers) = flight_lanes(1);
         let node = Arc::new(flight_servers.remove(0));
         let serving = thread::spawn(move || {
             let mut frames = Frames::new(Arc::clone(&node), |sock| sock);
@@ -1830,27 +1522,22 @@ mod tests {
                 let head = FlightExecReply { head: (1, H256::repeat_byte(1)) };
                 boundary::reply_flight_open(&mut frames, Ok((&head, worker_serving.as_fd())))
                     .unwrap();
-                let worker = Arc::new(worker_node);
-                let _ = frame::read_request::<Task>(
-                    &worker,
-                    shukuzo_sql::boundary::MAX_REQUEST_BYTES,
-                    &mut Default::default(),
-                )
-                .unwrap();
+                let mut worker = Wire::new(worker_node);
+                let _ = read_task(worker.socket());
                 let answer = AnswerFrame::End(Terminal::Refusal {
                     code: Code::Internal.into(),
                     message: String::from("cannot create module"),
                 });
-                Frames::new(worker, |sock| sock)
-                    .reply::<AnswerFrame, Failure>(Ok(&answer))
-                    .unwrap();
+                send_answer(&mut worker, &answer).unwrap();
+                drop(worker);
                 let ending = FlightEnding { exit: FlightExit::Exited(0), refusal };
                 boundary::reply_flight_ending(&mut frames, &ending).unwrap();
             }
         });
-        let blocking = tokio::runtime::Handle::current();
-        let backend =
-            crate::flight::BoundaryBackend::new(boundary, 1, flight::STACK_BYTES, blocking);
+        let backend = crate::flight::BoundaryBackend {
+            lanes: Arc::new(lanes),
+            stack_bytes: flight::STACK_BYTES,
+        };
         let query = || QueryPayload::Sql { sql: String::from("SELECT 1"), parameters: Vec::new() };
         for (code, message) in [
             (Code::Internal, "cannot create module"),
@@ -1873,15 +1560,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_with_many_statements_holds_no_other_back() {
-        let (boundary, _fast, _control, _flight) = boundary_with_flight_slots(1);
-        let blocking = tokio::runtime::Handle::current();
-        let backend =
-            crate::flight::BoundaryBackend::new(boundary, 1, flight::STACK_BYTES, blocking);
+        let (lanes, _flight) = flight_lanes(1);
+        let backend = crate::flight::BoundaryBackend {
+            lanes: Arc::new(lanes),
+            stack_bytes: flight::STACK_BYTES,
+        };
         let [busy, other] = [(); 2].map(|()| Call::default());
-        let running = backend.acquire_slot(&busy).await.unwrap();
+        let running = backend.place(&busy).await.unwrap();
         let mut many: Vec<_> =
-            (0..crate::flight::STREAMS).map(|_| Box::pin(backend.acquire_slot(&busy))).collect();
-        let mut one = Box::pin(backend.acquire_slot(&other));
+            (0..crate::flight::STREAMS).map(|_| Box::pin(backend.place(&busy))).collect();
+        let mut one = Box::pin(backend.place(&other));
         for wait in many.iter_mut().chain([&mut one]) {
             assert!(futures::poll!(wait).is_pending());
         }
@@ -1898,9 +1586,8 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_statements_are_bounded_by_the_memory_they_hold() {
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
-        let blocking = tokio::runtime::Handle::current();
-        let server = remote_server(boundary, 1, flight::STACK_BYTES, None, blocking);
+        let (lanes, flight_servers) = flight_lanes(1);
+        let server = remote_server(lanes, flight::STACK_BYTES, None);
         let connections = 8;
         let methods = [
             ("DoGet", message(&sql_ticket("SELECT 1"))),
@@ -1978,7 +1665,17 @@ mod tests {
     async fn replies_past_the_budget_are_refused_before_they_take_memory() {
         let limit = 72 << 20;
         let calls = 8;
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(calls);
+        let serving = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .on_thread_start(|| SERVING.set(true))
+            .enable_all()
+            .build()
+            .unwrap();
+        let (server, flight_servers) = {
+            let _guard = serving.enter();
+            let (lanes, nodes) = flight_lanes(calls);
+            (remote_server(lanes, flight::STACK_BYTES, None), nodes)
+        };
         let rows = |bytes| {
             let data = FlightData { data_body: vec![1; bytes].into(), ..Default::default() };
             AnswerFrame::FlightData(FlightFrame::from_flight_data(&data))
@@ -2014,10 +1711,9 @@ mod tests {
                         let _ = rustix::event::poll(&mut ends, None).unwrap();
                         // A call refused before its task is seen only once this copy is closed.
                         drop(worker_serving);
-                        let worker = Arc::new(worker_node);
-                        let mut replies = Frames::new(Arc::clone(&worker), |sock| sock);
+                        let mut worker = Wire::new(worker_node);
                         let task = frame::read_request::<Task>(
-                            &worker,
+                            worker.socket(),
                             shukuzo_sql::boundary::MAX_REQUEST_BYTES,
                             &mut Default::default(),
                         );
@@ -2028,9 +1724,7 @@ mod tests {
                         };
                         for answer in sent {
                             // The call has ended when the worker's socket is closed.
-                            if replies.reply::<AnswerFrame, Failure>(Ok(answer)).is_err()
-                                || !matches!((&*worker).read(&mut [0]), Ok(1))
-                            {
+                            if send_answer(&mut worker, answer).is_err() {
                                 break;
                             }
                         }
@@ -2041,14 +1735,6 @@ mod tests {
             })
             .collect();
 
-        let serving = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .on_thread_start(|| SERVING.set(true))
-            .enable_all()
-            .build()
-            .unwrap();
-        let server =
-            remote_server(boundary, calls, flight::STACK_BYTES, None, serving.handle().clone());
         let budget = budget(limit);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -2119,7 +1805,7 @@ mod tests {
 
     #[tokio::test]
     async fn listeners_share_places_held_until_a_clean_close_ends() {
-        let (server, _fast, _control) = idle_server();
+        let (server, _nodes) = idle_server();
         let mut listeners = Vec::new();
         let mut addresses = Vec::new();
         for _ in 0..2 {
@@ -2161,7 +1847,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_server_maps_empty_cancel_preempted_stack_and_streaming() {
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
+        let (lanes, flight_servers) = flight_lanes(1);
         let flight_socket = flight_servers.into_iter().next().unwrap();
         let cancelled_before_reply_one = Arc::new(AtomicUsize::new(0));
         let cancelled_flag = Arc::clone(&cancelled_before_reply_one);
@@ -2193,37 +1879,43 @@ mod tests {
             let _ = cancelled_flag.fetch_add(1, Ordering::SeqCst);
             boundary::reply_flight_open(&mut frames, Err(&WireError::FlightCancelled)).unwrap();
 
-            // 3. Preempted + 4-figure WireRefusal -> ResourceExhausted.
-            let Some(wire::Request::FlightExec(_)) =
-                boundary::read_request(&socket, &mut Default::default()).unwrap()
-            else {
-                panic!("expected Preempted FlightExec");
-            };
-            let (worker_node, worker_serving) = UnixStream::pair().unwrap();
-            boundary::reply_flight_open(
-                &mut frames,
-                Ok((
-                    &FlightExecReply { head: (10, H256::repeat_byte(0x10)) },
-                    worker_serving.as_fd(),
-                )),
-            )
-            .unwrap();
-            assert!(matches!(read_task(&worker_node), Some(Task::Describe { query: _ })));
-            drop(worker_serving);
-            drop(worker_node);
-            boundary::reply_flight_ending(
-                &mut frames,
-                &FlightEnding {
-                    exit: FlightExit::Preempted,
-                    refusal: Some(WireRefusal {
-                        held: 256 << 20,
-                        needed: 128 << 20,
-                        free: 32 << 20,
-                        budget: 1 << 30,
-                    }),
-                },
-            )
-            .unwrap();
+            // 3. Preempted + 4-figure WireRefusal -> ResourceExhausted, also when the worker ended
+            // before its task came.
+            for alive in [true, false] {
+                let Some(wire::Request::FlightExec(_)) =
+                    boundary::read_request(&socket, &mut Default::default()).unwrap()
+                else {
+                    panic!("expected Preempted FlightExec");
+                };
+                let (worker_node, worker_serving) = UnixStream::pair().unwrap();
+                if !alive {
+                    worker_node.shutdown(std::net::Shutdown::Both).unwrap();
+                }
+                boundary::reply_flight_open(
+                    &mut frames,
+                    Ok((
+                        &FlightExecReply { head: (10, H256::repeat_byte(0x10)) },
+                        worker_serving.as_fd(),
+                    )),
+                )
+                .unwrap();
+                assert_eq!(read_task(&worker_node).is_some(), alive);
+                drop(worker_serving);
+                drop(worker_node);
+                boundary::reply_flight_ending(
+                    &mut frames,
+                    &FlightEnding {
+                        exit: FlightExit::Preempted,
+                        refusal: Some(WireRefusal {
+                            held: 256 << 20,
+                            needed: 128 << 20,
+                            free: 32 << 20,
+                            budget: 1 << 30,
+                        }),
+                    },
+                )
+                .unwrap();
+            }
 
             // 4. Stack limit exit -> InvalidArgument + stack_refusals counter.
             let Some(wire::Request::FlightExec(_)) =
@@ -2267,13 +1959,11 @@ mod tests {
                 )),
             )
             .unwrap();
-            let worker_node = Arc::new(worker_node);
-            assert!(matches!(read_task(&worker_node), Some(Task::Describe { query: _ })));
+            let mut worker = Wire::new(worker_node);
+            assert!(matches!(read_task(worker.socket()), Some(Task::Describe { query: _ })));
             drop(worker_serving);
-            let mut worker_frames = Frames::new(Arc::clone(&worker_node), |sock| sock);
-            send_answer(&mut worker_frames, &AnswerFrame::End(Terminal::Schema(vec![1, 2, 3])));
-            drop(worker_frames);
-            drop(worker_node);
+            send_answer(&mut worker, &AnswerFrame::End(Terminal::Schema(vec![1, 2, 3]))).unwrap();
+            drop(worker);
             boundary::reply_flight_ending(
                 &mut frames,
                 &FlightEnding { exit: FlightExit::Exited(0), refusal: None },
@@ -2296,27 +1986,24 @@ mod tests {
                 )),
             )
             .unwrap();
-            let worker_node = Arc::new(worker_node);
-            assert!(matches!(read_task(&worker_node), Some(Task::Execute { query: _ })));
+            let mut worker = Wire::new(worker_node);
+            assert!(matches!(read_task(worker.socket()), Some(Task::Execute { query: _ })));
             drop(worker_serving);
-            let mut worker_frames = Frames::new(Arc::clone(&worker_node), |sock| sock);
             send_answer(
-                &mut worker_frames,
+                &mut worker,
                 &AnswerFrame::FlightData(FlightFrame::from_flight_data(&FlightData {
                     data_header: Bytes::from_static(b"hdr"),
                     data_body: Bytes::from_static(b"body"),
                     ..Default::default()
                 })),
-            );
-            let mut ack = [0_u8; 1];
-            (&*worker_node).read_exact(&mut ack).unwrap();
-            assert_eq!(ack, [1_u8]);
+            )
+            .unwrap();
             send_answer(
-                &mut worker_frames,
+                &mut worker,
                 &AnswerFrame::End(Terminal::Cost { blocks: 3, bytes: 4096, peak: Some(8192) }),
-            );
-            drop(worker_frames);
-            drop(worker_node);
+            )
+            .unwrap();
+            drop(worker);
             boundary::reply_flight_ending(
                 &mut frames,
                 &FlightEnding { exit: FlightExit::Exited(0), refusal: None },
@@ -2326,13 +2013,7 @@ mod tests {
 
         let registry = Registry::new();
         let metrics = Metrics::register(&registry).unwrap();
-        let server = remote_server(
-            boundary,
-            1,
-            flight::STACK_BYTES,
-            Some(metrics),
-            tokio::runtime::Handle::current(),
-        );
+        let server = remote_server(lanes, flight::STACK_BYTES, Some(metrics));
 
         // 1. EmptyPublication.
         let empty = server.get_schema(sql_descriptor("SELECT 1")).await.unwrap_err();
@@ -2349,24 +2030,24 @@ mod tests {
                 () = &mut entered => {}
             }
         }
-        shukuzo_test_utils::wait::until(
-            "cancel prefix reaches node before Reply 1",
-            Duration::from_secs(3),
-            || String::from("FLIGHT_CANCEL_PREFIX not received"),
-            || cancelled_before_reply_one.load(Ordering::SeqCst) == 1,
-        );
+        until("cancel prefix reaches node before Reply 1", || {
+            cancelled_before_reply_one.load(Ordering::SeqCst) == 1
+        })
+        .await;
 
         // 3. Preempted + 4-figure WireRefusal -> ResourceExhausted with preemption wording.
-        let preempted = server.get_schema(sql_descriptor("SELECT 3")).await.unwrap_err();
-        assert_eq!(preempted.code(), Code::ResourceExhausted);
-        assert!(preempted.message().contains("preempted"), "{preempted}");
-        for figure in [
-            (128_u64 << 20).to_string(),
-            (256_u64 << 20).to_string(),
-            (32_u64 << 20).to_string(),
-            (1_u64 << 30).to_string(),
-        ] {
-            assert!(preempted.message().contains(&figure), "{preempted}");
+        for _ in [true, false] {
+            let preempted = server.get_schema(sql_descriptor("SELECT 3")).await.unwrap_err();
+            assert_eq!(preempted.code(), Code::ResourceExhausted);
+            assert!(preempted.message().contains("preempted"), "{preempted}");
+            for figure in [
+                (128_u64 << 20).to_string(),
+                (256_u64 << 20).to_string(),
+                (32_u64 << 20).to_string(),
+                (1_u64 << 30).to_string(),
+            ] {
+                assert!(preempted.message().contains(&figure), "{preempted}");
+            }
         }
 
         // 4. Stack exit -> InvalidArgument + stack_refusals counter incremented.
@@ -2401,22 +2082,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_flight_slots_refuse_without_blocking() {
-        let (boundary, _fast, _control, _flight) = boundary_with_flight_slots(0);
-        let server = remote_server(
-            boundary,
-            0,
-            flight::STACK_BYTES,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let error = server.get_schema(sql_descriptor("SELECT 1")).await.unwrap_err();
-        assert_eq!(error.code(), Code::Unavailable);
-    }
-
-    #[tokio::test]
     async fn waiting_clients_release_semaphore_on_disconnect_without_opening_flight() {
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
+        let (lanes, flight_servers) = flight_lanes(1);
         let flight_socket = flight_servers.into_iter().next().unwrap();
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -2444,13 +2111,7 @@ mod tests {
             }
         });
 
-        let server = remote_server(
-            boundary,
-            1,
-            flight::STACK_BYTES,
-            None,
-            tokio::runtime::Handle::current(),
-        );
+        let server = remote_server(lanes, flight::STACK_BYTES, None);
 
         let first = tokio::spawn({
             let server = server.clone();
@@ -2478,7 +2139,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_do_get_after_reply_one_cancels_and_reuses_slot() {
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
+        let (lanes, flight_servers) = flight_lanes(1);
         let flight_socket = flight_servers.into_iter().next().unwrap();
         let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
         let cancelled = Arc::new(AtomicUsize::new(0));
@@ -2526,13 +2187,7 @@ mod tests {
             boundary::reply_flight_open(&mut frames, Err(&WireError::EmptyPublication)).unwrap();
         });
 
-        let server = remote_server(
-            boundary,
-            1,
-            flight::STACK_BYTES,
-            None,
-            tokio::runtime::Handle::current(),
-        );
+        let server = remote_server(lanes, flight::STACK_BYTES, None);
         {
             let mut stream =
                 server.do_get(Request::new(sql_ticket("SELECT 1"))).await.unwrap().into_inner();
@@ -2543,12 +2198,8 @@ mod tests {
                 res = admitted_rx => res.unwrap(),
             }
         }
-        shukuzo_test_utils::wait::until(
-            "drop after Reply 1 sends cancel prefix",
-            Duration::from_secs(3),
-            || String::from("FLIGHT_CANCEL_PREFIX not received"),
-            || cancelled.load(Ordering::SeqCst) == 1,
-        );
+        until("drop after Reply 1 sends cancel prefix", || cancelled.load(Ordering::SeqCst) == 1)
+            .await;
         let follow_up = server.get_schema(sql_descriptor("SELECT 2")).await.unwrap_err();
         assert_eq!(follow_up.code(), Code::FailedPrecondition);
         node_thread.join().unwrap();
@@ -2556,7 +2207,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_do_get_mid_stream_sends_cancel_and_reuses_slot() {
-        let (boundary, _fast, _control, flight_servers) = boundary_with_flight_slots(1);
+        let (lanes, flight_servers) = flight_lanes(1);
         let flight_socket = flight_servers.into_iter().next().unwrap();
         let cancelled = Arc::new(AtomicUsize::new(0));
         let cancelled_flag = Arc::clone(&cancelled);
@@ -2579,25 +2230,24 @@ mod tests {
                 )),
             )
             .unwrap();
-            let worker_node = Arc::new(worker_node);
-            assert!(matches!(read_task(&worker_node), Some(Task::Execute { query: _ })));
+            let mut worker = Wire::new(worker_node);
+            assert!(matches!(read_task(worker.socket()), Some(Task::Execute { query: _ })));
             drop(worker_serving);
-            let mut worker_frames = Frames::new(Arc::clone(&worker_node), |sock| sock);
             send_answer(
-                &mut worker_frames,
+                &mut worker,
                 &AnswerFrame::FlightData(FlightFrame::from_flight_data(&FlightData {
                     data_header: Bytes::from_static(b"part1"),
                     data_body: Bytes::from_static(b"rows"),
                     ..Default::default()
                 })),
-            );
+            )
+            .unwrap();
 
             let mut cancel = [0_u8; 4];
             (&*socket).read_exact(&mut cancel).unwrap();
             assert_eq!(cancel, boundary::FLIGHT_CANCEL_PREFIX);
             let _ = cancelled_flag.fetch_add(1, Ordering::SeqCst);
-            drop(worker_frames);
-            drop(worker_node);
+            drop(worker);
             boundary::reply_flight_ending(
                 &mut frames,
                 &FlightEnding { exit: FlightExit::Stopped, refusal: None },
@@ -2612,84 +2262,18 @@ mod tests {
             boundary::reply_flight_open(&mut frames, Err(&WireError::EmptyPublication)).unwrap();
         });
 
-        let server = remote_server(
-            boundary,
-            1,
-            flight::STACK_BYTES,
-            None,
-            tokio::runtime::Handle::current(),
-        );
+        let server = remote_server(lanes, flight::STACK_BYTES, None);
         {
             let mut stream =
                 server.do_get(Request::new(sql_ticket("SELECT 1"))).await.unwrap().into_inner();
             let first = stream.next().await.unwrap().unwrap();
             assert_eq!(first.data_header.as_ref(), b"part1");
         }
-        shukuzo_test_utils::wait::until(
-            "mid-stream drop sends cancel prefix",
-            Duration::from_secs(3),
-            || String::from("FLIGHT_CANCEL_PREFIX not received"),
-            || cancelled.load(Ordering::SeqCst) == 1,
-        );
+        until("mid-stream drop sends cancel prefix", || cancelled.load(Ordering::SeqCst) == 1)
+            .await;
         let follow_up = server.get_schema(sql_descriptor("SELECT 2")).await.unwrap_err();
         assert_eq!(follow_up.code(), Code::FailedPrecondition);
         node_thread.join().unwrap();
-    }
-
-    struct PanickingOnceTransport {
-        panicked: AtomicBool,
-    }
-
-    impl BoundaryTransport for PanickingOnceTransport {
-        fn exchange(
-            &self,
-            _encoded_request: &[u8],
-            _lane: CallLane,
-        ) -> Result<Vec<u8>, BoundaryError> {
-            Err(BoundaryError::Unsupported)
-        }
-
-        fn exchange_with_fd(
-            &self,
-            _encoded_request: &[u8],
-            _lane: CallLane,
-        ) -> Result<(Vec<u8>, OwnedFd), BoundaryError> {
-            Err(BoundaryError::Unsupported)
-        }
-
-        fn open_flight(
-            &self,
-            _encoded_request: &[u8],
-        ) -> Result<Box<dyn PendingFlightHandle>, BoundaryError> {
-            if self.panicked.swap(true, Ordering::SeqCst) {
-                return Err(BoundaryError::Remote(WireError::EmptyPublication));
-            }
-            panic!("injected stream blocking panic");
-        }
-
-        fn notify_fatal(&self, _error: &BoundaryError) {}
-    }
-
-    #[tokio::test]
-    async fn panic_in_run_stream_blocking_closes_stream_and_releases_slot() {
-        let boundary = BoundaryClient::new(Arc::new(PanickingOnceTransport {
-            panicked: AtomicBool::new(false),
-        }));
-        let server = remote_server(
-            boundary,
-            1,
-            flight::STACK_BYTES,
-            None,
-            tokio::runtime::Handle::current(),
-        );
-        let mut stream =
-            server.do_get(Request::new(sql_ticket("SELECT 1"))).await.unwrap().into_inner();
-        let error = stream.next().await.unwrap().unwrap_err();
-        assert_eq!(error.code(), Code::Internal);
-        assert!(stream.next().await.is_none());
-
-        let follow_up = server.get_schema(sql_descriptor("SELECT 2")).await.unwrap_err();
-        assert_eq!(follow_up.code(), Code::FailedPrecondition);
     }
 
     #[tokio::test]
@@ -2845,7 +2429,7 @@ mod tests {
         assert!(grown(), "a piece must trigger the background grower");
         assert_eq!(next.await.0.len(), 4096);
 
-        let (server, _fast, _control) = idle_server();
+        let (server, _nodes) = idle_server();
         let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
         let client = client(&service).await;
         let (answer, _stream) = send(&client, "ListActions", message(&Empty {}), true).await;

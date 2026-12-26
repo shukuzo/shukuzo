@@ -14,11 +14,11 @@ use futures::TryStreamExt as _;
 use http_body_util::BodyExt as _;
 use prost::Message as _;
 use shukuzo_allocator::Allocator;
-use shukuzo_node::boundary::wire::{FlightExecRequest, WireError};
-use shukuzo_node::boundary::{BoundaryClient, BoundaryError, BoundaryPool};
+use shukuzo_node::boundary::flight::{FlightLanes, FlightLease};
+use shukuzo_node::boundary::wire::FlightExecRequest;
 use shukuzo_node::{service, sockets};
-use shukuzo_sql::boundary::{AnswerFrame, FlightWire, QueryPayload, ReadGate, Task, Terminal};
-use shukuzo_sql::flight::{self, DeclarationKey, Metrics, Server};
+use shukuzo_sql::boundary::{AnswerFrame, QueryPayload, ReadGate, Task, Terminal};
+use shukuzo_sql::flight::{self, Answers, DeclarationKey, Metrics, Server};
 use shukuzo_store::Store;
 use shukuzo_test_support::{runtime, spec};
 use shukuzo_workers::pool::{Limits, Supervisor, channel};
@@ -627,8 +627,6 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
     let cancel_idle_free = started.pool - 2 * shukuzo_workers::pool::charge(started.image).unwrap();
     let pool_check = pool.clone();
     let admit = shukuzo_flight::flight::admitter(Arc::clone(&store), pool, reads, blocking);
-    let (fast_c, fast_s) = UnixStream::pair().unwrap();
-    let (ctrl_c, ctrl_s) = UnixStream::pair().unwrap();
     let mut flight_clients = Vec::with_capacity(2);
     let mut lane_tasks = Vec::with_capacity(2);
     for _ in 0..2 {
@@ -636,72 +634,47 @@ async fn immediate_follow_up_after_end_or_cancel_sees_released_grant() {
         flight_clients.push(client);
         lane_tasks.push(service::spawn_flight_lane(server, Arc::clone(&admit)));
     }
-    let boundary_pool =
-        BoundaryPool::try_new(vec![fast_c], vec![ctrl_c], flight_clients, Arc::new(|_| {}))
-            .unwrap();
-    let boundary = BoundaryClient::new(Arc::new(boundary_pool));
-    tokio::task::spawn_blocking(move || {
-        let cancel_task = Task::Execute {
-            query: QueryPayload::Sql {
-                sql: String::from(
-                    "SELECT i, repeat('a', 1024) AS pad FROM generate_series(1, 200000) AS t(i)",
-                ),
-                parameters: Vec::new(),
-            },
-        };
-        let follow_up_task = Task::Describe {
-            query: QueryPayload::Sql {
-                sql: String::from(follow_up_sql),
-                parameters: Vec::new(),
-            },
-        };
-        for round in 0..12 {
-            let lease = boundary
-                .open_flight(&FlightExecRequest { head: None })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            let mut wire = FlightWire::new(lease.worker().try_clone().unwrap());
-            wire.send_task(&cancel_task).unwrap();
-            assert!(
-                matches!(wire.next_answer().unwrap(), Some(AnswerFrame::FlightData(_))),
-                "round {round}: cancelled statement did not produce a first frame"
-            );
-            drop(wire);
-            let cancelled = lease.cancel().unwrap_err();
-            assert!(
-                matches!(cancelled, BoundaryError::Remote(WireError::FlightCancelled)),
-                "round {round}: expected FlightCancelled, got {cancelled:?}"
-            );
+    let lanes = Arc::new(FlightLanes::try_new(flight_clients, Arc::new(|_| {})).unwrap());
+    let start = async |task: &Task| {
+        let place = lanes.place().await.unwrap();
+        let request = FlightExecRequest { head: None };
+        let FlightLease { worker, ending, .. } = lanes.open(place, &request).await.unwrap();
+        let mut answers = Answers::new(worker, Arc::default());
+        answers.send(task).await.unwrap();
+        (answers.read().await.unwrap(), answers, ending)
+    };
+    let sql = |text| QueryPayload::Sql { sql: String::from(text), parameters: Vec::new() };
+    let cancel_task = Task::Execute {
+        query: sql("SELECT i, repeat('a', 1024) AS pad FROM generate_series(1, 200000) AS t(i)"),
+    };
+    let follow_up_task = Task::Describe { query: sql(follow_up_sql) };
+    for round in 0..12 {
+        let cancelled = start(&cancel_task).await;
+        assert!(
+            matches!(cancelled.0, AnswerFrame::FlightData(_)),
+            "round {round}: cancelled statement did not produce a first frame"
+        );
+        drop(cancelled);
+        // The node has ended the statement once every lane is idle.
+        drop([lanes.place().await.unwrap(), lanes.place().await.unwrap()]);
+        let free = pool_check.free_bytes();
+        assert!(
+            free >= cancel_idle_free,
+            "round {round}: grant still held after cancel ({free} < {cancel_idle_free})"
+        );
 
-            let free = pool_check.free_bytes();
-            assert!(
-                free >= cancel_idle_free,
-                "round {round}: grant still held after cancel ({free} < {cancel_idle_free})"
-            );
-
-            let next = boundary
-                .open_flight(&FlightExecRequest { head: None })
-                .unwrap()
-                .admitted()
-                .unwrap();
-            let mut next_wire = FlightWire::new(next.worker().try_clone().unwrap());
-            next_wire.send_task(&follow_up_task).unwrap();
-            let answer = next_wire.next_answer().unwrap();
-            drop(next_wire);
-            let ending = next.finish().unwrap();
-            assert!(
-                matches!(answer, Some(AnswerFrame::End(Terminal::Schema(_)))),
-                "round {round}: follow-up after cancel refused (ending={ending:?}, answer={answer:?})"
-            );
-        }
-    })
-    .await
-    .unwrap();
+        let (answer, answers, ending) = start(&follow_up_task).await;
+        drop(answers);
+        let ending = ending.wait().await.unwrap();
+        assert!(
+            matches!(answer, AnswerFrame::End(Terminal::Schema(_))),
+            "round {round}: follow-up after cancel refused (ending={ending:?}, answer={answer:?})"
+        );
+    }
     for task in lane_tasks {
         task.abort();
     }
-    drop((fast_s, ctrl_s, admit));
+    drop((admit, pool_check));
     let _ = supervisor_task.await;
 }
 
@@ -769,7 +742,7 @@ async fn every_client_of_many_is_answered() {
     let (_directory, store) = store();
     let (server, supervisor, loopback) = server_over(store, None).await;
     let (address, task) = start(server, sockets::FIRST_REQUEST).await;
-    let clients = (0..200).map(async |_| {
+    let clients = (0..256).map(async |_| {
         let endpoint =
             tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
         let mut client = FlightServiceClient::new(endpoint.connect().await.unwrap());

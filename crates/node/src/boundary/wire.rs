@@ -1169,7 +1169,7 @@ impl Operation for MetricsGatherRequest {
     const REQUEST: fn(Self) -> Request = Request::MetricsGather;
 }
 
-/// Request for `FlightExec`, opened exclusively via `BoundaryClient::open_flight`.
+/// Request for `FlightExec`, sent by [`crate::boundary::flight::FlightLanes`].
 ///
 /// The request holds its Flight-lane socket for the statement's entire life: Reply 1 carries
 /// `FlightExecReply` plus the worker `UnixStream` FD (or `Err(WireError)` with no FD), and
