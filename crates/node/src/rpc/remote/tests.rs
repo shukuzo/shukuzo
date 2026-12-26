@@ -964,7 +964,7 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
     worker.replace(&head_hash, head_form).unwrap();
     let worker = Arc::new(worker);
     let reader = make_reader(&Snapshot::initial(&H256::zero().0, 0));
-    let (backend, client, _pool) = build_client_bundle(
+    let (backend, _client, _pool) = build_client_bundle(
         transport,
         reader,
         worker,
@@ -991,29 +991,9 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
     // reason: next_storage_key retained the fetched value, so storage(&key_beta) made 0 extra StateGets.
     assert_eq!(state_gets.load(Ordering::Relaxed), 1);
 
-    // Merkle values and read proofs verify against the committed root.
+    // Merkle values come from the nodes of the committed root.
     assert!(trie.closest_merkle_value(&key_alpha).unwrap().is_some());
     assert!(trie.child_closest_merkle_value(&child, b"ck").unwrap().is_some());
-    let main_proof =
-        client.read_proof(live_block, &mut [key_alpha.as_slice()].into_iter()).unwrap();
-    let proved_main =
-        sp_state_machine::read_proof_check::<BlakeTwo256, _>(root, main_proof, [&key_alpha])
-            .unwrap();
-    assert_eq!(
-        proved_main.get(key_alpha.as_slice()).unwrap().as_deref(),
-        Some(b"v_alpha".as_slice())
-    );
-
-    let child_proof =
-        client.read_child_proof(live_block, &child, &mut [b"ck".as_slice()].into_iter()).unwrap();
-    let proved_child = sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(
-        root,
-        child_proof,
-        &child,
-        [b"ck"],
-    )
-    .unwrap();
-    assert_eq!(proved_child.get(b"ck".as_slice()).unwrap().as_deref(), Some(b"cv".as_slice()));
 
     // Mid-walk StateDiscarded preserves stock's "State already discarded for ..." error.
     let pruned_trie = RemoteTrie::new(backend.boundary().clone(), &pruned_block, &root);

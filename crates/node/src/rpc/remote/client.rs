@@ -28,7 +28,6 @@ use sp_core::H256;
 use sp_externalities::Extensions;
 use sp_runtime::generic::{BlockId, SignedBlock};
 use sp_runtime::{Justifications, OpaqueExtrinsic};
-use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, KeyValueStates, KeyValueStorageLevel, StorageProof};
 use sp_storage::{ChildInfo, StorageData, StorageKey};
 use sp_trie::{CompactProof, MerkleValue};
@@ -37,9 +36,9 @@ use tokio::sync::broadcast;
 
 use crate::boundary::wire::{
     self, BlockChangesRequest, BlockImportRecord, ChainEventKind, ChainEventsRequest,
-    StateAvailability, StateHashRequest, WireBlockchainError, WireError,
+    StateAvailability, StateHashRequest, StateProofRequest, WireBlockchainError, WireError,
 };
-use crate::boundary::{BoundaryError, OnFatal};
+use crate::boundary::{self, BoundaryError, OnFatal};
 use crate::rpc::answer::ResponseLimit;
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
 use crate::rpc::remote::cache::FlightError;
@@ -1283,19 +1282,30 @@ impl RemoteClient {
         }
     }
 
-    fn prove<E: fmt::Display, F: FnOnce(RemoteTrie) -> Result<StorageProof, E>>(
+    /// The nodes that prove `keys`, asked for in batches the node answers.
+    fn prove(
         &self,
-        hash: &H256,
-        read: F,
+        block: &H256,
+        child: Option<&ChildInfo>,
+        keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> Result<StorageProof, Box<sp_blockchain::Error>> {
-        let state = self.backend.state_at(*hash, TrieCacheContext::Untrusted)?;
-        let db = state.as_trie_backend().backend_storage().clone();
-        read(state).map_err(|error| {
-            Box::new(match db.take_blockchain_error() {
-                Some(cause) => cause,
-                None => sp_blockchain::Error::Execution(Box::new(format!("{error}"))),
-            })
-        })
+        let mut nodes = Vec::new();
+        // Bound: one step per page of keys; a page that is not full is the last.
+        loop {
+            let page: Vec<Vec<u8>> = (&mut *keys).take(boundary::PAGE).map(Vec::from).collect();
+            let more = page.len() == boundary::PAGE;
+            let child = child.map(|child| Vec::from(child.storage_key()));
+            let request = StateProofRequest { block: *block, child, keys: page };
+            nodes.extend(
+                self.backend
+                    .boundary()
+                    .call(request)
+                    .map_err(|error| Box::new(error.into_blockchain_error()))?,
+            );
+            if !more {
+                return Ok(StorageProof::new(nodes));
+            }
+        }
     }
 }
 
@@ -1732,7 +1742,7 @@ impl ProofProvider<Block> for RemoteClient {
         hash: H256,
         keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        self.prove(&hash, |state| sp_state_machine::prove_read(state, keys)).map_err(|error| *error)
+        self.prove(&hash, None, keys).map_err(|error| *error)
     }
 
     fn read_child_proof(
@@ -1741,8 +1751,7 @@ impl ProofProvider<Block> for RemoteClient {
         child_info: &ChildInfo,
         keys: &mut dyn Iterator<Item = &[u8]>,
     ) -> sp_blockchain::Result<StorageProof> {
-        self.prove(&hash, |state| sp_state_machine::prove_child_read(state, child_info, keys))
-            .map_err(|error| *error)
+        self.prove(&hash, Some(child_info), keys).map_err(|error| *error)
     }
 
     fn execution_proof(

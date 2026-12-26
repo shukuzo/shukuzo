@@ -12,8 +12,8 @@ use jsonrpsee::core::client::{TransportReceiverT as _, TransportSenderT as _};
 use jsonrpsee::core::server::{ConnectionId, MethodCallback, MethodResponse, ResponsePayload};
 use jsonrpsee::types::{ErrorObjectOwned, Id, Params};
 use parity_scale_codec::Encode as _;
-use sc_client_api::StorageProvider as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use sc_client_api::{ProofProvider, StorageProvider as _};
 use sc_rpc::utils::Subscription;
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::chain::ChainApiServer as _;
@@ -2077,6 +2077,17 @@ async fn storage_reads_answer_as_the_sdk() {
     store.commit_operation(operation).unwrap();
 
     let remote = RemoteFixture::new(store, Arc::clone(&client));
+    let mut keys: Vec<Vec<u8>> =
+        (0..1000_u32).map(|key| [&[0xFE][..], &key.to_be_bytes()].concat()).collect();
+    keys.extend([b"a".to_vec(), b":code".to_vec()]);
+    for count in [0, 1, 1000, keys.len()] {
+        let prove = |client: &dyn ProofProvider<shukuzo_core::block::Block>| {
+            let keys = || keys.iter().take(count).map(Vec::as_slice);
+            let main = client.read_proof(hash, &mut keys()).unwrap();
+            (main, client.read_child_proof(hash, &child, &mut keys()).unwrap())
+        };
+        assert_eq!(prove(&*remote.client), prove(&*client), "{count} keys");
+    }
     let executor = Arc::new(sp_core::testing::TaskExecutor::new());
     let (state, children) = sc_rpc::state::new_full::<
         shukuzo_store::Store,

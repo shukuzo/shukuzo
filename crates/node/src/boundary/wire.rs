@@ -93,6 +93,8 @@ pub enum Request {
     FlightExec(FlightExecRequest),
     /// Batched point read of top-level or child storage values at one block.
     StateGetBatch(StateGetBatchRequest),
+    /// The trie nodes that prove a batch of top-level or child storage values.
+    StateProof(StateProofRequest),
 }
 
 impl Request {
@@ -107,6 +109,7 @@ impl Request {
             | Self::StateHash(_)
             | Self::StatePage(_)
             | Self::StateNode(_)
+            | Self::StateProof(_)
             | Self::HaveState(_)
             | Self::BlockChanges(_)
             | Self::ChainEvents(_)
@@ -272,6 +275,22 @@ pub struct StateNodeRequest {
 impl Operation for StateNodeRequest {
     type Reply = Option<Vec<u8>>;
     const REQUEST: fn(Self) -> Request = Request::StateNode;
+}
+
+/// Request for `StateProof`, returning the encoded trie nodes between the state root and `keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct StateProofRequest {
+    /// Block hash to prove state at.
+    pub block: H256,
+    /// Optional default child storage key.
+    pub child: Option<Vec<u8>>,
+    /// Storage keys to prove, held or absent.
+    pub keys: Vec<Vec<u8>>,
+}
+
+impl Operation for StateProofRequest {
+    type Reply = Vec<Vec<u8>>;
+    const REQUEST: fn(Self) -> Request = Request::StateProof;
 }
 
 /// State availability of a block on the node.

@@ -34,7 +34,7 @@ use shukuzo_core::scale;
 use shukuzo_executor::{FormError, PendingForm};
 use shukuzo_store::frame::{self, FrameError, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
-use shukuzo_store::{Store, StoreError, ethereum};
+use shukuzo_store::{BlockTrie, Store, StoreError, ethereum};
 use shukuzo_wasm_form::{FormFile, PeerWeight};
 use shukuzo_workers::shared_page::{ChainEventUpdate, SharedPageWriter};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
@@ -42,8 +42,12 @@ use sp_core::H256;
 use sp_keystore::KeystorePtr;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::BlockId;
+use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::transaction_validity::TransactionSource;
-use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
+use sp_state_machine::{
+    Backend as _, DefaultError, IterArgs, StorageIterator as _, TrieBackendBuilder,
+    TrieBackendStorage,
+};
 use sp_storage::ChildInfo;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
@@ -57,9 +61,9 @@ use crate::boundary::wire::{
     FlightExit, HaveStateRequest, PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest,
     PoolSubmitReply, PoolSubmitRequest, PooledTransaction, ReadAt, Request, ServiceCallReply,
     ServiceCallRequest, StateAvailability, StateCodeReply, StateCodeRequest, StateHashRequest,
-    StateNodeRequest, StatePageReply, StatePageRequest, StorageChangesReply, StorageChangesRequest,
-    TransitionKeysReply, TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError,
-    WireRefusal,
+    StateNodeRequest, StatePageReply, StatePageRequest, StateProofRequest, StorageChangesReply,
+    StorageChangesRequest, TransitionKeysReply, TransitionKeysRequest, WireBlockchainError,
+    WireError, WirePoolError, WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -1087,6 +1091,7 @@ fn dispatch(
         Request::StateHash(op) => reply.gated(op, |op, store, _| handle_state_hash(op, store)),
         Request::StatePage(op) => reply.gated(op, handle_state_page),
         Request::StateNode(op) => reply.gated(op, handle_state_node),
+        Request::StateProof(op) => reply.gated(op, handle_state_proof),
         Request::HaveState(op) => reply.gated(op, |op, store, _| handle_have_state(op, store)),
         Request::BlockChanges(op) => reply.gated(op, handle_block_changes),
         Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
@@ -1166,7 +1171,7 @@ fn unknown_block(hash: &H256) -> WireError {
     )))
 }
 
-fn open_state(store: &Store, hash: &H256) -> Result<shukuzo_store::BlockTrie, WireError> {
+fn open_state(store: &Store, hash: &H256) -> Result<BlockTrie, WireError> {
     store
         .state_at(*hash, TrieCacheContext::Untrusted)
         .map_err(|error| map_state_error(store, hash, error))
@@ -1288,15 +1293,20 @@ fn handle_state_get_batch(
     store: &Store,
     charge: &mut Charge,
 ) -> Result<ReadAt<Vec<Option<Vec<u8>>>>, WireError> {
-    if op.keys.len() > boundary::PAGE {
+    check_batch(&op.keys)?;
+    let values = state_values(store, &op.block, op.child.as_deref(), &op.keys, charge)?;
+    read_at(store, &op.block, values)
+}
+
+fn check_batch(keys: &[Vec<u8>]) -> Result<(), WireError> {
+    if keys.len() > boundary::PAGE {
         return Err(WireError::InvalidRequest(format!(
             "state batch {} exceeds limit {}",
-            op.keys.len(),
+            keys.len(),
             boundary::PAGE
         )));
     }
-    let values = state_values(store, &op.block, op.child.as_deref(), &op.keys, charge)?;
-    read_at(store, &op.block, values)
+    Ok(())
 }
 
 fn state_values(
@@ -1391,6 +1401,94 @@ fn handle_state_node(
         .map_err(map_store_error)?;
     drop(trie);
     Ok(node)
+}
+
+/// The trie nodes read for one proof, each read and charged once.
+struct ProofNodes<'read> {
+    trie: &'read BlockTrie,
+    held: Mutex<HeldNodes<'read>>,
+}
+
+struct HeldNodes<'read> {
+    nodes: BTreeMap<H256, Vec<u8>>,
+    charge: &'read mut Charge,
+    /// The trie reports a failed read as text alone.
+    failure: Option<StoreError>,
+}
+
+impl HeldNodes<'_> {
+    fn read(
+        &mut self,
+        trie: &BlockTrie,
+        hash: &H256,
+        prefix: &(&[u8], Option<u8>),
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(node) = self.nodes.get(hash) {
+            return Ok(Some(node.clone()));
+        }
+        shukuzo_store::import::check_batch(self.charge, self.nodes.len())?;
+        let held = self.charge.bytes();
+        let node = trie.read_node(None, hash, prefix, self.charge)?;
+        // The read also charged what it rebuilt the node from.
+        self.charge.shrink(self.charge.bytes() - held);
+        if let Some(node) = &node {
+            self.charge.grow(node.len())?;
+            // reason: the lookup above found no node of this hash.
+            let _ = self.nodes.insert(*hash, node.clone());
+        }
+        Ok(node)
+    }
+}
+
+impl TrieBackendStorage<BlakeTwo256> for ProofNodes<'_> {
+    fn get(
+        &self,
+        key: &H256,
+        prefix: (&[u8], Option<u8>),
+    ) -> Result<Option<Vec<u8>>, DefaultError> {
+        let mut held = self.held.lock();
+        match held.read(self.trie, key, &prefix) {
+            Ok(node) => Ok(node),
+            Err(error) => {
+                let text = format!("{error}");
+                held.failure = Some(error);
+                Err(text)
+            }
+        }
+    }
+}
+
+fn handle_state_proof(
+    op: &StateProofRequest,
+    store: &Store,
+    charge: &mut Charge,
+) -> Result<Vec<Vec<u8>>, WireError> {
+    check_batch(&op.keys)?;
+    let trie = open_state(store, &op.block)?;
+    let child = op.child.as_deref().map(ChildInfo::new_default);
+    let held = Mutex::new(HeldNodes { nodes: BTreeMap::new(), charge, failure: None });
+    let nodes = ProofNodes { trie: &trie, held };
+    let state = TrieBackendBuilder::<_, BlakeTwo256>::new(&nodes, *trie.root()).build();
+    let mut read = Ok(());
+    for key in &op.keys {
+        read = match &child {
+            None => state.storage(key),
+            Some(child) => state.child_storage(child, key),
+        }
+        .map(drop);
+        if read.is_err() {
+            break;
+        }
+    }
+    drop(state);
+    let HeldNodes { nodes, charge: _, failure } = nodes.held.into_inner();
+    match (read, failure) {
+        (Ok(()), _) => Ok(nodes.into_values().collect()),
+        (Err(_), Some(error)) => Err(map_store_error(error)),
+        (Err(error), None) => {
+            Err(map_blockchain_wire_error(sp_blockchain::Error::Execution(Box::new(error))))
+        }
+    }
 }
 
 fn handle_have_state(op: &HaveStateRequest, store: &Store) -> Result<StateAvailability, WireError> {
@@ -1791,8 +1889,9 @@ mod tests {
         FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest,
         PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest,
         ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeRequest,
-        StateGetBatchRequest, StatePageRequest, StorageChangesRequest, TransitionKeysRequest,
-        TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError, WireError, WireRefusal, WireTransactionSource,
+        StateGetBatchRequest, StatePageRequest, StateProofRequest, StorageChangesRequest,
+        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError, WireError,
+        WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -3510,6 +3609,14 @@ mod tests {
         let hist_proof =
             sp_state_machine::prove_child_read(hist_trie, &child_info, [b"ck1".as_slice()])
                 .unwrap();
+        let proven = |block, key: &[u8]| {
+            let child = Some(child_key.clone());
+            let nodes = client
+                .call(StateProofRequest { block, child, keys: vec![key.to_vec(), key.to_vec()] })
+                .unwrap();
+            sp_state_machine::StorageProof::new(nodes)
+        };
+        assert_eq!(proven(hash1, b"ck1"), hist_proof);
         let checked_hist = sp_state_machine::read_child_proof_check::<
             sp_runtime::traits::BlakeTwo256,
             _,
@@ -3526,6 +3633,7 @@ mod tests {
         let head_proof =
             sp_state_machine::prove_child_read(head_trie, &child_info, [b"ck2".as_slice()])
                 .unwrap();
+        assert_eq!(proven(hash2, b"ck2"), head_proof);
         let checked_head = sp_state_machine::read_child_proof_check::<
             sp_runtime::traits::BlakeTwo256,
             _,
