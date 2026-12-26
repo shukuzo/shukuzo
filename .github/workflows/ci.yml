@@ -72,7 +72,7 @@ jobs:
                 test=true
                 website=true
                 ;;
-              crates/*|benches/*|vendor/*|vectors/*|README.md)
+              crates/*|benches/*|vendor/*|vectors/*|.cargo/*|README.md)
                 test=true
                 ;;
             esac
@@ -244,9 +244,44 @@ jobs:
             --partition "count:${{ matrix.shard }}/6" \
             --no-fail-fast
 
+  macos:
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: brew install protobuf cargo-nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-macos
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+
+      - name: Build tests
+        run: |
+          cargo nextest list --locked --list-type binaries-only \
+            --message-format json > binaries.json
+
+      - name: Run custom harness tests
+        run: |
+          for id in shukuzo-executor::worker shukuzo-flight::flight shukuzo-sql::worker shukuzo-workers::suite; do
+            "$(jq -er --arg id "${id}" '.["rust-binaries"][$id]["binary-path"]' binaries.json)"
+          done
+
+      - name: Run the tests of the crates that differ by system
+        run: |
+          cargo nextest run --locked --no-fail-fast -E '
+            package(=shukuzo) | package(=shukuzo-allocator) | package(=shukuzo-platform) |
+            package(=shukuzo-wasm-form) | package(=shukuzo-wasm-memory) |
+            (package(=shukuzo-workers) & kind(lib)) |
+            (package(=shukuzo-node) & test(/^(listener|pool::validation|rpc::server)::/))'
+
   ci:
     if: always()
-    needs: [changes, fmt, deny, website, build, test]
+    needs: [changes, fmt, deny, website, build, test, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -258,8 +293,10 @@ jobs:
           WEBSITE: ${{ needs.website.result }}
           BUILD: ${{ needs.build.result }}
           TEST: ${{ needs.test.result }}
+          MACOS: ${{ needs.macos.result }}
         run: |
-          for result in "${CHANGES}" "${FMT}" "${DENY}" "${WEBSITE}" "${BUILD}" "${TEST}"; do
+          for result in "${CHANGES}" "${FMT}" "${DENY}" "${WEBSITE}" "${BUILD}" "${TEST}" \
+            "${MACOS}"; do
             case "${result}" in
               success|skipped) ;;
               *) exit 1 ;;

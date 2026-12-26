@@ -1,3 +1,7 @@
 # A version is resolved only after it has been public for two weeks.
 [registry]
 global-min-publish-age = "14 days"
+
+# The oldest macOS that a build runs on.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "15.0"
