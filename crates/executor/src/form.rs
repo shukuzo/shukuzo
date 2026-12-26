@@ -12,6 +12,7 @@ use std::{fs, io, thread};
 
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::{Condvar, Mutex};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use rustix::event::{self, PollFd, PollFlags};
 use sc_executor::error::WasmError;
 use shukuzo_wasm_form::{Directory, FormFile, PeerWeight};
@@ -351,6 +352,7 @@ impl Compiler {
         };
         let pages = shared.heap_pages;
         let weight = shared.compiler_weight;
+        let pool = pool(rayon::current_num_threads(), weight).map_err(access)?;
         let queue =
             Arc::new(Queue { jobs: Mutex::new(Some(VecDeque::new())), ready: Condvar::new() });
         let jobs = Arc::clone(&queue);
@@ -361,7 +363,10 @@ impl Compiler {
         )]
         let _ = thread::Builder::new()
             .name(String::from("runtime-forms"))
-            .spawn(move || compile(&jobs, &engine, pages, weight))
+            .spawn(move || {
+                lower(weight);
+                compile(&jobs, &engine, pages, pool.as_ref());
+            })
             .map_err(access)?;
         Ok(Self { directory, queue })
     }
@@ -378,7 +383,22 @@ impl Drop for Compiler {
     }
 }
 
-fn compile(queue: &Queue, engine: &Engine, pages: u32, weight: PeerWeight) {
+/// The threads of the background compiles; one CPU compiles on the queue's own thread.
+pub(crate) fn pool(
+    threads: usize,
+    weight: PeerWeight,
+) -> Result<Option<ThreadPool>, rayon::ThreadPoolBuildError> {
+    if threads == 1 {
+        return Ok(None);
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .start_handler(move |_| lower(weight))
+        .build()
+        .map(Some)
+}
+
+fn lower(weight: PeerWeight) {
     if let Err(error) = weight.take() {
         tracing::warn!(
             target: "shukuzo::executor",
@@ -386,10 +406,16 @@ fn compile(queue: &Queue, engine: &Engine, pages: u32, weight: PeerWeight) {
             "Cannot lower runtime compiler priority; compiling at default priority"
         );
     }
+}
+
+fn compile(queue: &Queue, engine: &Engine, pages: u32, pool: Option<&ThreadPool>) {
     // Bound: each pass takes one queued code until the executor closes the queue.
     while let Some(Job { announce, form, load }) = queue.next() {
         let state = match load() {
-            Ok(blob) => form.prepare(engine, &blob, pages),
+            Ok(blob) => match pool {
+                Some(threads) => threads.install(|| form.prepare(engine, &blob, pages)),
+                None => form.prepare(engine, &blob, pages),
+            },
             Err(error) => Outcome::Failed(Arc::new(error)),
         };
         match &state {

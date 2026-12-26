@@ -47,7 +47,7 @@ use sp_wasm_interface::{
 };
 use wasmtime::{
     Caller, Engine, ExternType, FuncType, InstanceAllocationStrategy, InstancePre, Linker, Module,
-    OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store, Val, ValType, WasmFeatures,
+    OptLevel, PoolingAllocationConfig, Store, Val, ValType, WasmFeatures,
 };
 
 /// The wasm page, in bytes.
@@ -509,6 +509,9 @@ fn config() -> wasmtime::Config {
     let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
     // Mach ports need a thread, which a forked worker does not have.
     let _ = config.macos_use_mach_ports(false);
+    // Wasmtime names and walks frames without the tables that debuggers and unwinders read.
+    let _ = config.debug_symbols(false);
+    let _ = config.native_unwind_info(false);
 
     config
 }
@@ -532,19 +535,6 @@ impl Executor {
         // sc-executor-wasmtime's `common_config` (`runtime.rs:232-330`) before the choice of pooling
         // and copy-on-write initialization.
         let mut config = compiler();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the SDK reads this variable in the same builder, and every caller of `Executor::try_new` expects that"
-        )]
-        let _ = config.profiler(match std::env::var_os("WASMTIME_PROFILING_STRATEGY") {
-            None => ProfilingStrategy::None,
-            Some(value) if value == "jitdump" => ProfilingStrategy::JitDump,
-            Some(value) => {
-                return Err(WasmError::Other(format!(
-                    "WASMTIME_PROFILING_STRATEGY is {value:?}; the executor knows only `jitdump`"
-                )));
-            }
-        });
         let copy_on_write = reuse_restores_memory(&config)?;
         if !copy_on_write {
             tracing::warn!(
@@ -555,7 +545,7 @@ impl Executor {
         let mut uncached = config.clone();
         let _ = uncached.allocation_strategy(pooling(1));
         let _ = config.allocation_strategy(pooling(instances.get()));
-        let worker = engine(compiler().parallel_compilation(false))?;
+        let worker = engine(compiler().parallel_compilation(rayon::current_num_threads() > 1))?;
         let engine = engine(&config)?;
         let compiler_weight = PeerWeight::below_caller();
         let directory = cache_path.map(|path| Arc::new(form::directory(path, &engine, &worker)));

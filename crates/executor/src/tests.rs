@@ -1174,3 +1174,13 @@ fn worker_form_compiles_when_priority_change_fails() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn background_compiles_run_below_their_caller() {
+    let nice = || shukuzo_platform::process::thread_nice().unwrap();
+    let weight = shukuzo_wasm_form::PeerWeight::below_caller();
+    assert!(crate::form::pool(1, weight).unwrap().is_none());
+    let threads = crate::form::pool(3, weight).unwrap().unwrap();
+    let lowered = (nice() + 10).min(shukuzo_platform::process::MAX_NICE);
+    assert_eq!(threads.broadcast(|_| nice()), [lowered; 3]);
+}

@@ -22,7 +22,7 @@ rayon.workspace = true
 rustix = { workspace = true, features = ["event"] }
 sp-maybe-compressed-blob.workspace = true
 rustc-demangle.workspace = true
-wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
+wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "pooling-allocator", "runtime"] }
 shukuzo-wasm-form.workspace = true
 shukuzo-wasm-memory.workspace = true
 sc-allocator.workspace = true
