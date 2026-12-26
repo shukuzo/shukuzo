@@ -219,8 +219,6 @@ async fn subscription_id_credit(escaping: Escaping) {
         ConnectionId(0),
         Some(Subscriptions::new(
             1,
-            Arc::clone(&connection.shared.subscriptions),
-            connection.shared.max_global_subscriptions,
             Arc::clone(&connection.shared.ids),
             1,
             connection.endpoint.max_response,

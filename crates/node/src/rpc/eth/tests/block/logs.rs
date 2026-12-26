@@ -550,7 +550,7 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
     let before = answers.remaining();
     let id = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
     shukuzo_test_utils::wait::completed("the idle subscription releases its answer", async {
-        while answers.remaining() != before {
+        while answers.remaining() != before - crate::rpc::server::call::SUBSCRIPTION_BYTES {
             tokio::task::yield_now().await;
         }
     })

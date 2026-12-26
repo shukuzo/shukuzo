@@ -55,12 +55,6 @@ const RESPONSE_CEILING_BYTES: usize = 1 << 30;
 /// Threshold for small requests and answers that may draw from `SMALL_RESERVE_BYTES` (covers
 /// fresh HTTP header credit, small completions, `system_health`, and `/health`).
 pub const SMALL_CREDIT_BYTES: usize = 64 << 10;
-/// Cap on simultaneously active subscriptions across all connections.
-const MAX_GLOBAL_SUBSCRIPTIONS: usize = 16_384;
-/// Floor for the global subscription cap on tiny synthetic test budgets.
-const MIN_GLOBAL_SUBSCRIPTIONS: usize = 64;
-/// Root budget bytes budgeted per global subscription slot.
-const SUBSCRIPTION_BUDGET_UNIT: usize = 64 << 10;
 
 /// Small-request reserve parameters applied to the serving process's root `Budget`.
 #[must_use]
@@ -111,11 +105,6 @@ pub(crate) fn filter_budget(root: &Arc<Budget>) -> Result<Arc<Budget>, StoreErro
         }
     })?;
     Ok(Arc::new(budget))
-}
-
-pub(crate) fn global_subscriptions(budget_bytes: usize) -> usize {
-    (budget_bytes / SUBSCRIPTION_BUDGET_UNIT)
-        .clamp(MIN_GLOBAL_SUBSCRIPTIONS, MAX_GLOBAL_SUBSCRIPTIONS)
 }
 
 /// What the connections of one listener answer from, fixed at start.
@@ -169,9 +158,6 @@ pub(crate) struct Shared {
     eth_filters: Arc<Budget>,
     /// Shared socket permit pool and idle-eviction table across JSON-RPC IPv4/IPv6 and Flight SQL.
     sockets: Arc<crate::sockets::Sockets>,
-    /// Global active subscription semaphore shared across all WebSocket connections.
-    subscriptions: Arc<Semaphore>,
-    max_global_subscriptions: u32,
     pool_exempt: Arc<crate::rpc::answer::PoolExempt>,
     ids: Arc<dyn IdProvider>,
     node: tokio::runtime::Handle,
@@ -759,6 +745,7 @@ pub fn prepare_serving(
         None => crate::sockets::Sockets::shared_seeded(maximum_connections, first_request, hasher),
     };
     let eth_filters = filter_budget(&budget)?;
+    let inputs = root_budget(inputs.max(largest.saturating_add(budget::SMALL_RESERVE_BYTES)))?;
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
     let connections = AtomicUsize::new(0);
     let shared = Arc::new(Shared {
@@ -767,9 +754,6 @@ pub fn prepare_serving(
         budget: Budgets { root: budget, inputs },
         eth_filters,
         sockets,
-        subscriptions: Arc::new(Semaphore::new(global_subs)),
-        max_global_subscriptions: u32::try_from(global_subs)
-            .expect("global subscription cap fits u32"),
         pool_exempt: Arc::new(pool_exempt),
         ids,
         node: runtime.clone(),

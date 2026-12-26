@@ -705,6 +705,22 @@ impl Request {
         self.kept_async(PendingAnswer::from_response(answer)).await
     }
 
+    /// Grows `reservation` to two copies of `reply` bytes and a queue's `entry`, waiting for room
+    /// as an answer does.
+    pub(crate) async fn reserve(
+        &self,
+        reservation: &Serialization,
+        reply: usize,
+        entry: usize,
+    ) -> io::Result<()> {
+        let bytes = 2 * (reply + Writer::metadata()) + entry;
+        let shortfall = bytes.saturating_sub(reservation.charge.lock().bytes);
+        self.budget.admit(shortfall).await?;
+        let mut added = self.budget.charge(shortfall)?;
+        reservation.charge.lock().bytes += core::mem::take(&mut added.bytes);
+        Ok(())
+    }
+
     /// Charges a previously computed [`PendingAnswer`], awaiting the background grower up to
     /// `TARGET` without waiting on peer completion credit.
     pub(crate) async fn kept_async(&self, pending: PendingAnswer) -> Result<Answer, RpcError> {

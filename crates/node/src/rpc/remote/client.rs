@@ -148,10 +148,7 @@ impl BlockTopChanges {
         watched: &[Vec<u8>],
         mut visit: F,
     ) -> bool {
-        if self.entries.is_empty() || watched.is_empty() {
-            return true;
-        }
-        if watched.len().saturating_mul(8) < self.entries.len() {
+        if watched.len() < self.entries.len() {
             for key in watched {
                 if let Ok(index) =
                     self.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key.as_slice()))
@@ -162,16 +159,10 @@ impl BlockTopChanges {
                 }
             }
         } else {
-            let mut left = 0;
-            let mut right = 0;
-            // Bound: advances at least one index toward `self.entries.len()` or `watched.len()`.
-            while let (Some(entry), Some(key)) = (self.entries.get(left), watched.get(right)) {
-                let order = entry.key.as_slice().cmp(key.as_slice());
-                if order.is_eq() && !visit(entry) {
+            for entry in &self.entries {
+                if watched.binary_search(&entry.key).is_ok() && !visit(entry) {
                     return false;
                 }
-                left += usize::from(order.is_le());
-                right += usize::from(order.is_ge());
             }
         }
         true
@@ -276,6 +267,8 @@ pub(crate) enum StorageSnapshotError {
     Boundary(BoundaryError),
     /// Serving root budget refused raw snapshot bytes.
     Busy,
+    /// The subscriber left before its snapshot was read.
+    Closed,
     /// Encoded snapshot would exceed the caller's configured response byte limit.
     Exceeded { maximum: usize },
 }
@@ -710,6 +703,7 @@ impl RemoteClient {
         keys: &[StorageKey],
         limit: ResponseLimit,
         root: Option<&Arc<Budget>>,
+        closed: &dyn Fn() -> bool,
     ) -> Result<StorageSnapshot, StorageSnapshotError> {
         let prefix_len = br#"{"block":"0x"#.len()
             + 2 * H256::len_bytes()
@@ -746,8 +740,8 @@ impl RemoteClient {
                 chunk.iter().map(|key| StorageKey(Vec::from(*key))).collect();
             let batch = self
                 .backend
-                .storage_batch_sync(block, None, &batch_keys, &|| false)?
-                .expect("uncancellable storage batch always returns values");
+                .storage_batch_sync(block, None, &batch_keys, closed)?
+                .ok_or(StorageSnapshotError::Closed)?;
             collector.append_chunk(batch_keys, counts, batch)?;
         }
         Ok(StorageSnapshot {

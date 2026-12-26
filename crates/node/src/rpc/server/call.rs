@@ -25,7 +25,7 @@ use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, Params};
 use parking_lot::Mutex;
 use sc_service::config::RpcBatchRequestConfig;
 use shukuzo_core::memory::{Budget, Charge};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serialization, Writer};
 use crate::rpc::point::Prepared;
@@ -42,6 +42,8 @@ const SHAPE_BYTES: usize = 128;
 
 /// Minimum retained capacity before shrinking per-connection reply tracking maps.
 const MIN_MAP_CAPACITY: usize = 16;
+/// What the task of a subscription holds.
+pub(crate) const SUBSCRIPTION_BYTES: usize = 8 << 10;
 
 /// What the task of a subscription holds.
 pub(crate) const SUBSCRIPTION_BYTES: usize = 8 << 10;
@@ -507,13 +509,12 @@ pub(crate) enum MessageError {
 pub(crate) struct Subscriptions {
     local: Arc<Semaphore>,
     max_per_conn: u32,
-    global: Arc<Semaphore>,
-    max_global: u32,
+    /// The memory of the running subscriptions.
     #[expect(
         clippy::disallowed_types,
-        reason = "the connection's one task reconciles global permits against its local semaphore"
+        reason = "the connection's one task reconciles the charge against its local semaphore"
     )]
-    global_held: RefCell<Vec<OwnedSemaphorePermit>>,
+    held: RefCell<Vec<Charge>>,
     ids: Arc<dyn IdProvider>,
     /// `--rpc-message-buffer-capacity-per-connection`.
     capacity: usize,
@@ -584,7 +585,7 @@ struct Channel {
     pending_chunk: Option<PendingChunk>,
     in_flight: HashMap<usize, Serialization, BuildHasherDefault<DefaultHasher>>,
     ready_replies:
-        HashMap<bytes::Bytes, VecDeque<Serialization>, BuildHasherDefault<DefaultHasher>>,
+        HashMap<bytes::Bytes, VecDeque<Option<Serialization>>, BuildHasherDefault<DefaultHasher>>,
 }
 
 impl Subscriptions {
@@ -594,8 +595,6 @@ impl Subscriptions {
     )]
     pub(crate) fn new(
         max_per_conn: u32,
-        global: Arc<Semaphore>,
-        max_global: u32,
         ids: Arc<dyn IdProvider>,
         capacity: usize,
         max_response: usize,
@@ -605,9 +604,7 @@ impl Subscriptions {
         Self {
             local: Arc::new(Semaphore::new(local_permits)),
             max_per_conn,
-            global,
-            max_global,
-            global_held: RefCell::new(Vec::new()),
+            held: RefCell::new(Vec::new()),
             ids,
             capacity,
             max_response,
@@ -619,17 +616,14 @@ impl Subscriptions {
         }
     }
 
-    /// Releases global subscription permits for subscriptions that have ended on this connection.
+    /// Returns the memory of the subscriptions that have ended on this connection.
     pub(crate) fn reconcile(&self) {
         let max = crate::cast::widen_u32_to_usize(self.max_per_conn);
-        let active = max.saturating_sub(self.local.available_permits());
-        let mut held = self.global_held.borrow_mut();
-        if held.len() > active {
-            held.truncate(active);
-            if held.is_empty() && held.capacity() > MIN_MAP_CAPACITY {
-                *held = Vec::new();
-            }
-        }
+        let channel = self.channel.borrow();
+        let followed = channel.as_ref().map(|channel| channel.follows.len()).unwrap_or(0);
+        drop(channel);
+        let active = max.saturating_sub(self.local.available_permits() + followed);
+        self.held.borrow_mut().truncate(active);
     }
 
     pub(crate) fn poll_stalled(&self, context: &Context<'_>) -> Poll<()> {
@@ -785,40 +779,37 @@ impl Subscriptions {
         answer: MethodResponse,
         maximum: usize,
     ) -> Result<Reply, RpcError> {
-        let key = reservation.key();
-        if !answer.is_subscription() || answer.as_result().len() > maximum {
-            {
-                let mut owner = self.channel.borrow_mut();
-                let channel = owner
-                    .as_mut()
-                    .expect("a subscription call made the channel before its completion");
-                let _ = channel.in_flight.remove(&key);
-                if channel.in_flight.is_empty() && channel.in_flight.capacity() > MIN_MAP_CAPACITY {
-                    channel.in_flight.shrink_to_fit();
-                }
+        {
+            let mut channel = self.channel();
+            let _ = channel.in_flight.remove(&reservation.key());
+            if channel.in_flight.is_empty() && channel.in_flight.capacity() > MIN_MAP_CAPACITY {
+                channel.in_flight.shrink_to_fit();
             }
-            self.reconcile();
-            if answer.as_result().len() > maximum {
-                return Err(RpcError::Exceeded { maximum });
-            }
+        }
+        self.reconcile();
+        if answer.as_result().len() > maximum {
+            return Err(RpcError::Exceeded { maximum });
+        }
+        if !answer.is_subscription() {
             return request.returned_async(answer).await.map(Reply::Native);
         }
-        let queued = reservation
-            .queued(answer.as_result().len(), size_of::<(bytes::Bytes, Serialization)>())?;
         let success = answer.is_success();
         let mut raw = answer.into_result().into_bytes();
         raw.shrink_to_fit();
-        let bytes = crate::rpc::answer::encoded(raw, Some(reservation.clone()))?;
-        let mut owner = self.channel.borrow_mut();
-        let channel =
-            owner.as_mut().expect("a subscription call made the channel before its completion");
-        let _ = channel.in_flight.remove(&key);
-        if channel.in_flight.is_empty() && channel.in_flight.capacity() > MIN_MAP_CAPACITY {
-            channel.in_flight.shrink_to_fit();
-        }
+        // An error may be longer than the reply the reservation was made for.
+        let entry = size_of::<(bytes::Bytes, Serialization)>();
+        let reserved = request.reserve(reservation, raw.capacity(), entry).await;
+        let (bytes, queued) = match reserved {
+            Ok(()) => {
+                let queued = reservation.queued(raw.len(), entry)?;
+                (crate::rpc::answer::encoded(raw, Some(reservation.clone()))?, Some(queued))
+            }
+            // The channel has its copy already and waits for this entry, so it gets one.
+            Err(_) => (bytes::Bytes::from(raw), None),
+        };
+        let mut channel = self.channel();
         channel.ready_replies.entry(bytes.clone()).or_insert(VecDeque::new()).push_back(queued);
-        drop(owner);
-        self.reconcile();
+        drop(channel);
         if let Some(waiting) = self.waiting.take() {
             waiting.wake();
         }
@@ -854,7 +845,7 @@ impl Channel {
 
     fn take_ready_reply(&mut self, key: &[u8]) -> ReadyReply {
         let Some(queue) = self.ready_replies.get_mut(key) else { return ReadyReply::Pending };
-        let reserved = queue.pop_front();
+        let Some(reserved) = queue.pop_front() else { return ReadyReply::Pending };
         if queue.is_empty() {
             let _ = self.ready_replies.remove(key);
             if self.ready_replies.is_empty() && self.ready_replies.capacity() > MIN_MAP_CAPACITY {
@@ -871,7 +862,6 @@ impl Drop for Subscriptions {
             gate.close();
         }
         *self.channel.get_mut() = None;
-        self.global_held.get_mut().clear();
     }
 }
 
@@ -1707,27 +1697,21 @@ impl Calls {
             )
             .await;
         };
-        let Ok(global_permit) = Arc::clone(&subscriptions.global).try_acquire_owned() else {
-            drop(permit);
-            return refuse(
-                request,
-                &id.value,
-                error::reject_too_many_subscriptions(subscriptions.max_global),
-            )
-            .await;
-        };
         let delivery = subscription_delivery(name);
         let prepared =
             self.prepare_subscription(request, subscriptions, &id.value, delivery, input).await;
         let (reservation, extensions) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                drop(global_permit);
                 drop(permit);
                 return refuse(request, &id.value, ErrorObjectOwned::from(error)).await;
             }
         };
-        subscriptions.global_held.borrow_mut().push(global_permit);
+        let Ok(held) = subscriptions.root.charge_async(SUBSCRIPTION_BYTES).await else {
+            drop((permit, reservation, extensions));
+            return refuse(request, &id.value, ErrorObjectOwned::from(RpcError::Busy)).await;
+        };
+        subscriptions.held.borrow_mut().push(held);
         let permits = self.connection.acquire().await;
         let InputId { value, decoded } = id;
         let sink = subscriptions.sink(reservation.clone(), delivery);
@@ -2638,13 +2622,12 @@ pub(crate) mod tests {
                 drop(pending.accept().await);
             })
             .unwrap();
-        let root = Arc::new(Budget::try_new(small + 3 * SMALL_MAXIMUM).unwrap());
+        let root =
+            Arc::new(Budget::try_new(small + 3 * SMALL_MAXIMUM + SUBSCRIPTION_BYTES).unwrap());
         let mut calls = calls(module, Vec::new(), SMALL_MAXIMUM);
         calls.answers = Arc::clone(&root);
         calls.subscriptions = Some(Subscriptions::new(
             1,
-            Arc::new(Semaphore::new(4)),
-            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             2,
             SMALL_MAXIMUM,
@@ -2671,6 +2654,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap()
+        drop(calls);
         .unwrap();
         drop(message);
         assert_eq!(root.remaining(), root.limit());
@@ -2769,8 +2753,6 @@ pub(crate) mod tests {
         let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), SMALL_MAXIMUM);
         let subscriptions = Subscriptions::new(
             2,
-            Arc::new(Semaphore::new(4)),
-            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             2,
             SMALL_MAXIMUM,
@@ -2847,8 +2829,6 @@ pub(crate) mod tests {
         let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), SMALL_MAXIMUM);
         let subscriptions = Subscriptions::new(
             1,
-            Arc::new(Semaphore::new(4)),
-            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             1,
             SMALL_MAXIMUM,
@@ -2881,6 +2861,41 @@ pub(crate) mod tests {
         drop(request);
         drop(reply);
         assert_eq!(calls.answers.remaining(), calls.answers.limit());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_subscription_rejection_leaves_its_channel_with_and_without_room() {
+        let calls = calls(jsonrpsee::RpcModule::new(()), Vec::new(), SMALL_MAXIMUM);
+        let ids = Arc::new(sc_rpc_server::RandomStringIdProvider::new(16));
+        let root = &Arc::new(Budget::try_new(1 << 20).unwrap());
+        let subscriptions = Subscriptions::new(1, ids, 2, SMALL_MAXIMUM, Arc::clone(root));
+        for room in [true, false] {
+            let request =
+                Request::admitted(SMALL_MAXIMUM, 0, calls.connection.clone(), root).await.unwrap();
+            let id = Id::Number(1);
+            let entry = size_of::<(bytes::Bytes, Serialization)>();
+            let response = request.response(&id).unwrap();
+            let reservation = response.subscription_reply(&id, entry).await.unwrap();
+            let sink = subscriptions.sink(reservation.clone(), Delivery::Ungated);
+            let error = ErrorObjectOwned::owned(1, "x".repeat(500), None::<()>);
+            let payload = ResponsePayload::<()>::error(error);
+            let answer = MethodResponse::subscription_response(id, payload, usize::MAX);
+            let text = answer.as_result().to_owned();
+            sink.send(text.clone()).await.unwrap();
+
+            let filled = root.charge(root.remaining()).unwrap();
+            let mut completed =
+                Box::pin(subscriptions.completed(&request, &reservation, answer, SMALL_MAXIMUM));
+            assert!(futures::poll!(&mut completed).is_pending());
+            let filled = (!room).then_some(filled);
+            let reply = completed.await.unwrap();
+            drop((reservation, request));
+            let sent = core::future::poll_fn(|cx| subscriptions.poll_message(cx, SMALL_MAXIMUM));
+            assert_eq!(sent.await.unwrap().unwrap().as_slice(), text.as_bytes());
+            assert_eq!(reply.into_bytes(), text);
+            drop(filled);
+        }
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3663,8 +3678,6 @@ pub(crate) mod tests {
         calls.answers = Arc::clone(&root);
         calls.subscriptions = Some(Subscriptions::new(
             4,
-            Arc::new(Semaphore::new(4)),
-            4,
             Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
             8,
             LARGE_MAXIMUM,
@@ -3761,11 +3774,7 @@ pub(crate) mod tests {
             Budget::with_account(
                 256 << 10,
                 |bytes| {
-                    if bytes <= (16 << 10) {
-                        Ok(())
-                    } else {
-                        Err(shukuzo_core::memory::MemoryError::Exhausted)
-                    }
+                    if bytes <= (16 << 10) { Ok(()) } else { Err(MemoryError::Exhausted) }
                 },
                 |_bytes| {},
             )
@@ -3884,8 +3893,6 @@ pub(crate) mod tests {
         calls.answers = Arc::clone(&root);
         calls.subscriptions = Some(Subscriptions::new(
             4,
-            Arc::new(Semaphore::new(4)),
-            4,
             Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
             8,
             LARGE_MAXIMUM,
@@ -3985,8 +3992,6 @@ pub(crate) mod tests {
         let mut calls = calls(module, Vec::new(), LARGE_MAXIMUM);
         calls.answers = Arc::clone(&root);
         calls.subscriptions = Some(Subscriptions::new(
-            4,
-            Arc::new(Semaphore::new(4)),
             4,
             Arc::new(jsonrpsee::server::RandomIntegerIdProvider),
             8,

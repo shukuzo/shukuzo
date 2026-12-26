@@ -1,4 +1,4 @@
-//! `transaction_v1_broadcast` and `transaction_v1_stop`, bounded across the process.
+//! `transaction_v1_broadcast` and `transaction_v1_stop`.
 
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -9,18 +9,20 @@ use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::core::server::ConnectionId;
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{Extensions, RpcModule};
-use parity_scale_codec::Decode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::Mutex;
 use sc_rpc_spec_v2::transaction::error::ErrorBroadcast;
 use sc_service::SpawnTaskHandle;
 use sc_transaction_pool_api::error::IntoPoolError as _;
 use sc_transaction_pool_api::{TransactionPool as _, TransactionSource, TransactionStatus};
 use serde::Deserialize;
+use shukuzo_core::memory::Budget;
 use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use tokio::sync::oneshot;
 
 use crate::rpc::RpcError;
+use crate::rpc::answer::Response;
 use crate::rpc::concurrency::Connection;
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::remote::services::RemotePool;
@@ -28,67 +30,68 @@ use crate::rpc::remote::services::RemotePool;
 /// Broadcasts one connection runs, the SDK's own limit.
 const CONNECTION_BROADCASTS: usize = 16;
 
-/// Broadcasts the process runs.
+/// Broadcasts the node runs. Each new block wakes them all, and each submits its transaction.
 const BROADCASTS: usize = 1024;
 
 /// How long a broadcast submits its transaction again, past the 64 blocks of a usual mortal era.
 const BROADCAST_AGE: Duration = Duration::from_mins(15);
 
-struct Broadcast {
-    connection: ConnectionId,
-    stop: oneshot::Sender<()>,
-}
+/// What stops each broadcast, by its connection and operation.
+type Running = BTreeMap<(usize, String), oneshot::Sender<()>>;
 
 struct Broadcasts {
     client: Arc<RemoteClient>,
     pool: Arc<RemotePool>,
     spawner: SpawnTaskHandle,
-    running: Arc<Mutex<BTreeMap<String, Broadcast>>>,
+    running: Arc<Mutex<Running>>,
 }
 
 impl Broadcasts {
-    /// The operation that broadcasts `extrinsic`, or `None` at a limit. A transaction that does not
-    /// decode gets an operation that does nothing, as the specification has it.
-    fn start(
+    /// The operation that broadcasts `extrinsic`, or `None` at the limits and where `root` has no
+    /// memory for it. A transaction that does not decode gets an operation that does nothing, as
+    /// the specification has it.
+    async fn start(
         &self,
-        connection: ConnectionId,
+        connection: usize,
         peer: Option<Connection>,
+        root: Option<Arc<Budget>>,
         extrinsic: Option<OpaqueExtrinsic>,
     ) -> Option<String> {
-        let id = format!("{:032x}", rand::random::<u128>());
-        let (stop, stopped) = oneshot::channel();
-        let extrinsic = {
-            let mut running = self.running.lock();
-            let held =
-                running.values().filter(|broadcast| broadcast.connection == connection).count();
-            if held >= CONNECTION_BROADCASTS || running.len() >= BROADCASTS {
-                return None;
-            }
-            let Some(extrinsic) = extrinsic else { return Some(id) };
-            let _ = running.insert(id.clone(), Broadcast { connection, stop });
-            extrinsic
+        let charge = match (root, &extrinsic) {
+            (Some(root), Some(sent)) => Some(root.charge_async(sent.encoded_size()).await.ok()?),
+            _ => None,
         };
+        let id = format!("{:032x}", rand::random::<u128>());
+        let mut running = self.running.lock();
+        let held = running.keys().filter(|(owner, _)| *owner == connection).count();
+        if held >= CONNECTION_BROADCASTS || running.len() >= BROADCASTS {
+            return None;
+        }
+        let Some(extrinsic) = extrinsic else { return Some(id) };
+        let (stop, stopped) = oneshot::channel();
+        let ended = (connection, id.clone());
+        let _ = running.insert(ended.clone(), stop);
+        drop(running);
         let task =
             broadcast(Arc::clone(&self.client), Arc::clone(&self.pool), extrinsic, stopped, peer);
-        let (ended, table) = (id.clone(), Arc::clone(&self.running));
+        let table = Arc::clone(&self.running);
         self.spawner.spawn("transaction-broadcast", Some("rpc"), async move {
             task.await;
+            drop(charge);
             let _ = table.lock().remove(&ended);
         });
         Some(id)
     }
 
-    fn stop(&self, connection: ConnectionId, id: &str) -> Result<(), RpcError> {
-        let mut running = self.running.lock();
-        if running.get(id).is_some_and(|broadcast| broadcast.connection == connection)
-            && let Some(broadcast) = running.remove(id)
-        {
-            // The task may have ended by itself.
-            let _ = broadcast.stop.send(()).ok();
-            return Ok(());
-        }
-        let refusal = ErrorObjectOwned::from(ErrorBroadcast::InvalidOperationID);
-        Err(RpcError::Refuse(Box::new(refusal)))
+    fn stop(&self, connection: usize, id: String) -> Result<(), RpcError> {
+        let stopped = self.running.lock().remove(&(connection, id));
+        let Some(stop) = stopped else {
+            let refusal = ErrorObjectOwned::from(ErrorBroadcast::InvalidOperationID);
+            return Err(RpcError::Refuse(Box::new(refusal)));
+        };
+        // The task may have ended by itself.
+        let _ = stop.send(()).ok();
+        Ok(())
     }
 }
 
@@ -178,8 +181,8 @@ struct StopParams {
     operation_id: String,
 }
 
-fn connection(extensions: &Extensions) -> ConnectionId {
-    *extensions.get::<ConnectionId>().expect("dispatch installs the connection's id")
+fn connection(extensions: &Extensions) -> usize {
+    extensions.get::<ConnectionId>().expect("dispatch installs the connection's id").0
 }
 
 pub(crate) fn module(
@@ -193,29 +196,32 @@ pub(crate) fn module(
         spawner,
         running: Arc::new(Mutex::new(BTreeMap::new())),
     });
-    let _ =
-        module.register_method("transaction_v1_broadcast", |params, broadcasts, extensions| {
+    let _ = module.register_async_method(
+        "transaction_v1_broadcast",
+        async |params, broadcasts, extensions| {
             let BroadcastParams { bytes } = crate::rpc::parameters(&params, |sequence| {
                 Ok(BroadcastParams { bytes: sequence.next().map_err(Box::new)? })
             })?;
             let extrinsic = OpaqueExtrinsic::decode(&mut &*bytes).ok();
             let peer = extensions.get::<Connection>().cloned();
-            Ok::<_, RpcError>(broadcasts.start(connection(extensions), peer, extrinsic))
-        })?;
+            let root = extensions.get::<Response>().map(|response| Arc::clone(response.root()));
+            let connection = connection(&extensions);
+            Ok::<_, RpcError>(broadcasts.start(connection, peer, root, extrinsic).await)
+        },
+    )?;
     let _ = module.register_method("transaction_v1_stop", |params, broadcasts, extensions| {
         let StopParams { operation_id } = crate::rpc::parameters(&params, |sequence| {
             Ok(StopParams { operation_id: sequence.next().map_err(Box::new)? })
         })?;
-        broadcasts.stop(connection(extensions), &operation_id)
+        broadcasts.stop(connection(extensions), operation_id)
     })?;
-    Ok(module.remove_context())
+    Ok(crate::rpc::answer::pool_exempt(module.remove_context(), &["transaction_v1_broadcast"]))
 }
 
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use parity_scale_codec::Encode as _;
     use shukuzo_test_utils::wait;
     use shukuzo_workers::shared_page::Snapshot;
 
@@ -232,7 +238,7 @@ mod tests {
         for _ in 0..count {
             let (stop, _) = oneshot::channel();
             let id = format!("{owner}/{}", running.len());
-            let _ = running.insert(id, Broadcast { connection: ConnectionId(owner), stop });
+            let _ = running.insert((owner, id), stop);
         }
     }
 
@@ -247,18 +253,26 @@ mod tests {
             running: Arc::new(Mutex::new(BTreeMap::new())),
         };
         running(&broadcasts, 0, CONNECTION_BROADCASTS);
-        assert!(broadcasts.start(ConnectionId(0), None, None).is_none());
-        assert!(broadcasts.start(ConnectionId(1), None, None).is_some());
+        let root = Arc::new(Budget::try_new(1 << 20).unwrap());
+        let start = async |owner, bytes: Option<Vec<u8>>| {
+            let extrinsic = bytes.map(|bytes| OpaqueExtrinsic::from_bytes(&bytes.encode()));
+            let extrinsic = extrinsic.transpose().unwrap();
+            broadcasts.start(owner, None, Some(Arc::clone(&root)), extrinsic).await
+        };
+        assert!(start(0, None).await.is_none());
+        assert!(start(1, None).await.is_some());
 
-        let _ = broadcasts.stop(ConnectionId(1), "0/0").unwrap_err();
-        broadcasts.stop(ConnectionId(0), "0/0").unwrap();
-        let _ = broadcasts.stop(ConnectionId(0), "0/0").unwrap_err();
-        assert!(broadcasts.start(ConnectionId(0), None, None).is_some());
+        let _ = broadcasts.stop(1, "0/0".to_owned()).unwrap_err();
+        broadcasts.stop(0, "0/0".to_owned()).unwrap();
+        let _ = broadcasts.stop(0, "0/0".to_owned()).unwrap_err();
+        assert!(start(0, None).await.is_some());
 
-        for owner in 1..=BROADCASTS / CONNECTION_BROADCASTS {
-            running(&broadcasts, owner, CONNECTION_BROADCASTS);
-        }
-        assert!(broadcasts.start(ConnectionId(usize::MAX), None, None).is_none());
+        assert!(start(1, Some(vec![0; 600 << 10])).await.is_some());
+        assert!(start(1, Some(vec![0; 600 << 10])).await.is_none());
+
+        let left = BROADCASTS - broadcasts.running.lock().len();
+        running(&broadcasts, 2, left);
+        assert!(start(3, None).await.is_none());
     }
 
     #[tokio::test]
@@ -285,12 +299,12 @@ mod tests {
         let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
         let peer =
             Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1).with_pause(Some(pause_rx));
-        let id = broadcasts.start(ConnectionId(7), Some(peer), Some(extrinsic)).unwrap();
+        let id = broadcasts.start(7, Some(peer), None, Some(extrinsic)).await.unwrap();
         let _ = wait::completed("the broadcast submitted once", submitted_rx.recv()).await;
-        assert!(broadcasts.running.lock().contains_key(&id));
+        assert!(broadcasts.running.lock().contains_key(&(7, id.clone())));
         drop(pause_tx);
         wait::completed("closing the connection clears its broadcast", async {
-            while broadcasts.running.lock().contains_key(&id) {
+            while broadcasts.running.lock().contains_key(&(7, id.clone())) {
                 tokio::task::yield_now().await;
             }
         })
@@ -348,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broadcast_and_stop_run_inline_without_serving_permits() {
+    async fn broadcast_and_stop_run_without_serving_permits() {
         let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
         let (client, pool) = RemoteClient::point_client_with_pool();
         let module = module(client, pool, tasks.spawn_handle()).unwrap();
@@ -363,11 +377,8 @@ mod tests {
             "params": ["0x"],
         })
         .to_string();
-        let Inline::Answered(Some(reply)) =
-            calls.inline(Shape::Single, start_body.as_bytes(), None)
-        else {
-            panic!("transaction_v1_broadcast must answer inline without waiting for a permit")
-        };
+        let start = calls.answer(Shape::Single, start_body.as_bytes(), None, None);
+        let reply = wait::completed("a broadcast needs no permit", start).await.unwrap();
         let started: serde_json::Value = serde_json::from_slice(&reply.into_bytes()).unwrap();
         let operation = started["result"].as_str().unwrap();
 

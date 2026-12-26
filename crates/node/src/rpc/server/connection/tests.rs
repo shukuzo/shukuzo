@@ -89,8 +89,6 @@ pub(crate) fn shared_with(sockets: Arc<Sockets>) -> Arc<Shared> {
         budget: crate::rpc::server::tests::budgets(root),
         eth_filters,
         sockets,
-        subscriptions: Arc::new(Semaphore::new(64)),
-        max_global_subscriptions: 64,
         pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(crate::rpc::server::ID_LENGTH)),
         node: tokio::runtime::Handle::current(),

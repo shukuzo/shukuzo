@@ -158,9 +158,14 @@ impl Connection {
         }
     }
 
+    /// Whether the connection's output watch has closed.
+    fn is_closed(&self) -> bool {
+        self.paused.as_ref().is_some_and(|paused| paused.has_changed().is_err())
+    }
+
     /// The live output-full watch; a dropped sender means the connection is gone and never full.
     fn live_pause(&self) -> Option<&watch::Receiver<bool>> {
-        self.paused.as_ref().filter(|paused| paused.has_changed().is_ok())
+        self.paused.as_ref().filter(|_| !self.is_closed())
     }
 }
 
@@ -174,6 +179,11 @@ pub(crate) struct Subscription {
 impl Subscription {
     pub(crate) fn new(connection: Option<Connection>, pool: Arc<Semaphore>) -> Self {
         Self { connection, pool, waiting: Mutex::new(Duration::ZERO) }
+    }
+
+    /// Whether the connection of the subscriber is gone.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.connection.as_ref().is_some_and(Connection::is_closed)
     }
 
     pub(crate) fn start_update(&self) {

@@ -243,8 +243,6 @@ fn calls(
         id,
         Some(call::Subscriptions::new(
             endpoint.max_subscriptions,
-            Arc::clone(&connection.shared.subscriptions),
-            connection.shared.max_global_subscriptions,
             Arc::clone(&connection.shared.ids),
             endpoint.message_buffer,
             endpoint.max_response,
@@ -1159,7 +1157,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpSocket, TcpStream};
 
-    use crate::rpc::server::call::{Reply, Shape, Subscriptions};
+    use crate::rpc::server::call::{Calls, Reply, Shape, Subscriptions};
     use crate::rpc::server::connection::{self, Output};
     use crate::rpc::server::metrics::Transport;
 
@@ -1306,8 +1304,6 @@ mod tests {
         calls.transport = Transport::Ws;
         calls.subscriptions = Some(Subscriptions::new(
             1,
-            Arc::new(tokio::sync::Semaphore::new(4)),
-            4,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             1,
             4 << 20,
@@ -1428,8 +1424,6 @@ mod tests {
         let mut calls = crate::rpc::server::call::tests::calls(module, Vec::new(), 4096);
         calls.subscriptions = Some(Subscriptions::new(
             32,
-            Arc::new(tokio::sync::Semaphore::new(64)),
-            64,
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
             32,
             4096,
@@ -2174,7 +2168,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn global_subscription_cap_and_notification_gate_bound_subscriptions() {
+    async fn memory_and_the_notification_gate_bound_subscriptions() {
         let mut module = RpcModule::new(());
         let _ = module
             .register_subscription("sub", "item", "unsub", async |_, pending, _, _| {
@@ -2183,17 +2177,14 @@ mod tests {
                 }
             })
             .unwrap();
-        let root = crate::rpc::server::root_budget(4 << 20).unwrap();
-        let global = Arc::new(tokio::sync::Semaphore::new(2));
+        let root = Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         let make_calls = || {
             let mut calls =
                 crate::rpc::server::call::tests::calls(module.clone(), Vec::new(), 4096);
             calls.transport = Transport::Ws;
             calls.answers = Arc::clone(&root);
             calls.subscriptions = Some(Subscriptions::new(
-                10,
-                Arc::clone(&global),
-                2,
+                u32::MAX,
                 Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
                 4,
                 4096,
@@ -2201,25 +2192,35 @@ mod tests {
             ));
             calls
         };
-        let conn1 = make_calls();
-        let conn2 = make_calls();
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"sub","params":[]}"#;
-        let sub1 = conn1.answer(Shape::Single, body, None, None).await.unwrap();
-        assert!(matches!(sub1, Reply::Subscription { success: true, bytes: _ }));
-        let sub2 = conn1.answer(Shape::Single, body, None, None).await.unwrap();
-        assert!(matches!(sub2, Reply::Subscription { success: true, bytes: _ }));
-        // A 3rd subscription on a second connection hits the global cap of 2.
-        let refused = conn2.answer(Shape::Single, body, None, None).await.unwrap();
-        let bytes = refused.into_bytes();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(value.get("error").is_some(), "expected global cap refusal, got {value}");
-        drop((sub1, sub2, bytes, conn1));
-        assert_eq!(global.available_permits(), 2);
-        // Once connection 1 closes, connection 2 can subscribe again.
-        let sub3 = conn2.answer(Shape::Single, body, None, None).await.unwrap();
-        assert!(matches!(sub3, Reply::Subscription { success: true, bytes: _ }));
-        drop((sub3, conn2));
-        assert_eq!(global.available_permits(), 2);
+        let subscribe = async |calls: &Calls| {
+            let reply = calls.answer(Shape::Single, body, None, None).await.unwrap();
+            let Reply::Subscription { success: true, bytes: _ } = reply else {
+                return Some(reply.into_bytes());
+            };
+            let subscriptions = calls.subscriptions.as_ref().unwrap();
+            let sent = core::future::poll_fn(|context| subscriptions.poll_message(context, 4096));
+            let _ = sent.await.unwrap().unwrap();
+            None
+        };
+        let (first, second) = (make_calls(), make_calls());
+        let mut opened = 0;
+        // Bound: each subscription holds a part of the root.
+        let refused = loop {
+            if let Some(refused) = subscribe(&first).await {
+                break refused;
+            }
+            opened += 1;
+        };
+        assert!(opened > 1);
+        let refusal: serde_json::Value = serde_json::from_slice(&refused).unwrap();
+        drop(refused);
+        let busy = ErrorObjectOwned::from(crate::rpc::RpcError::Busy);
+        assert_eq!(refusal["error"], serde_json::to_value(busy).unwrap());
+        // Once the first connection closes, the second can subscribe.
+        drop(first);
+        assert!(subscribe(&second).await.is_none());
+        drop(second);
         wait::completed("subscription tasks return every root byte", async {
             while root.remaining() != root.limit() {
                 tokio::task::yield_now().await;

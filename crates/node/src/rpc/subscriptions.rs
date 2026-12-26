@@ -5,7 +5,6 @@
 //! wrap their own JSON-RPC notification envelope. All initial snapshots run asynchronously off the
 //! connection event-loop threads.
 
-use core::fmt;
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -16,7 +15,6 @@ use jsonrpsee::core::server::{
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{PendingSubscriptionSink, RpcModule};
 use sc_rpc_api::{DenyUnsafe, state};
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use shukuzo_core::memory::{Budget, Charge};
 use sp_core::storage::StorageKey;
@@ -30,51 +28,6 @@ use crate::rpc::remote::client::{
     RuntimeVersionUpdate, StorageSnapshotError,
 };
 use crate::rpc::server::{AdmitOutcome, NotificationGate, NotificationPermit, call};
-
-/// Maximum storage keys a single `state_subscribeStorage` subscription may watch.
-const MAX_WATCHED_STORAGE_KEYS: usize = 1_024;
-
-/// Maximum aggregate raw key bytes a single `state_subscribeStorage` subscription may watch.
-const MAX_WATCHED_STORAGE_BYTES: usize = 128 << 10;
-
-struct BoundedStorageKeys(Vec<StorageKey>);
-
-struct KeysVisitor;
-
-impl<'de> Visitor<'de> for KeysVisitor {
-    type Value = BoundedStorageKeys;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a bounded array of storage keys")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut keys = Vec::new();
-        let mut total_bytes: usize = 0;
-        // Bound: terminates when `seq` ends or `MAX_WATCHED_STORAGE_KEYS` / `MAX_WATCHED_STORAGE_BYTES` is exceeded.
-        while let Some(key) = seq.next_element::<StorageKey>()? {
-            if keys.len() >= MAX_WATCHED_STORAGE_KEYS {
-                return Err(de::Error::custom(format!(
-                    "storage subscription exceeds {MAX_WATCHED_STORAGE_KEYS} keys"
-                )));
-            }
-            total_bytes = total_bytes.saturating_add(key.0.len());
-            if total_bytes > MAX_WATCHED_STORAGE_BYTES {
-                return Err(de::Error::custom(format!(
-                    "storage subscription keys exceed {MAX_WATCHED_STORAGE_BYTES} bytes"
-                )));
-            }
-            keys.push(key);
-        }
-        Ok(BoundedStorageKeys(keys))
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BoundedStorageKeys {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_seq(KeysVisitor)
-    }
-}
 
 enum FeedPayload {
     Shared(Arc<RawValue>),
@@ -99,7 +52,7 @@ pub(crate) enum SendOutcome {
 
 #[derive(serde::Deserialize)]
 struct StorageSubscriptionParams {
-    keys: Option<BoundedStorageKeys>,
+    keys: Option<Vec<StorageKey>>,
 }
 
 /// Builds the Substrate subscription RPC module with all exact SDK method and unsubscribe aliases.
@@ -180,18 +133,31 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
                 None => gate.as_ref().map(|gate| Arc::clone(gate.root())),
             };
             // Keep `ext` (and its input `Charge`) alive through parameter deserialization.
+            let text = params.as_str().unwrap_or("");
+            let mut watched = match charge_keys(text, root.as_ref()).await {
+                Ok(charge) => charge,
+                Err(error) => {
+                    pending.reject(ErrorObjectOwned::from(error)).await;
+                    return SubscriptionCloseResponse::None;
+                }
+            };
             let parsed = crate::rpc::parameters(&params, |sequence| {
                 Ok(StorageSubscriptionParams { keys: sequence.optional_next().map_err(Box::new)? })
             });
             drop(params);
             drop(ext);
             let keys = match parsed {
-                Ok(StorageSubscriptionParams { keys }) => keys.map(|bounded| bounded.0),
+                Ok(StorageSubscriptionParams { keys }) => keys,
                 Err(error) => {
                     pending.reject(*error).await;
                     return SubscriptionCloseResponse::None;
                 }
             };
+            let held: usize =
+                keys.iter().flatten().map(|key| size_of::<StorageKey>() + key.0.capacity()).sum();
+            if let Some(watched) = &mut watched {
+                watched.shrink(watched.bytes() - held);
+            }
             match keys {
                 None => {
                     serve_storage_wildcard(client.as_ref(), deny_unsafe, gate.as_deref(), pending)
@@ -209,7 +175,7 @@ fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), Register
                         admission,
                         gate,
                         root,
-                        keys,
+                        Watched { keys, held: watched },
                         pending,
                     )
                     .await
@@ -345,34 +311,26 @@ async fn serve_storage_empty(
     SubscriptionCloseResponse::None
 }
 
-async fn prepare_watched_keys(
-    keys: &[StorageKey],
-    root: Option<&Arc<Budget>>,
-) -> Result<(Vec<Vec<u8>>, Option<Charge>), RpcError> {
-    let mut watched: Vec<Vec<u8>> = keys.iter().map(|key| key.0.clone()).collect();
-    watched.sort_unstable();
-    watched.dedup();
-    watched.shrink_to_fit();
-    let watched_bytes = watched
-        .capacity()
-        .saturating_mul(size_of::<Vec<u8>>())
-        .saturating_add(watched.iter().map(Vec::capacity).sum::<usize>());
-    let charge = match root {
-        Some(budget) => match budget.try_charge(watched_bytes) {
-            Ok(charge) => Some(charge),
-            Err(_) => {
-                match tokio::time::timeout(concurrency::TARGET, budget.charge_wait(watched_bytes))
-                    .await
-                {
-                    Ok(Ok(charge)) => Some(charge),
-                    Ok(Err(error)) => return Err(RpcError::ChargeAnswer(error)),
-                    Err(_) => return Err(RpcError::Busy),
-                }
-            }
-        },
-        None => None,
-    };
-    Ok((watched, charge))
+/// The keys a subscription watches and their charge for as long as it runs.
+struct Watched {
+    keys: Vec<StorageKey>,
+    held: Option<Charge>,
+}
+
+/// The most one key takes beside its own bytes: its place in the old and the new list, and the
+/// allocator's share of a small allocation.
+const KEY_BYTES: usize = 3 * size_of::<StorageKey>() + 2 * size_of::<usize>();
+
+/// Charges the most that the keys in `params` can take: each opens the list or follows a comma,
+/// and has a byte for two digits.
+async fn charge_keys(params: &str, root: Option<&Arc<Budget>>) -> Result<Option<Charge>, RpcError> {
+    let Some(root) = root else { return Ok(None) };
+    let keys = 1 + params.bytes().filter(|byte| *byte == b',').count();
+    let bytes = keys * KEY_BYTES + params.len() / 2;
+    match tokio::time::timeout(concurrency::TARGET, root.charge_wait(bytes)).await {
+        Ok(charge) => charge.map(Some).map_err(RpcError::ChargeAnswer),
+        Err(_) => Err(RpcError::Busy),
+    }
 }
 
 async fn admit_initial(
@@ -392,30 +350,31 @@ async fn serve_storage_filtered(
     admission: Option<Subscription>,
     gate: Option<Arc<NotificationGate>>,
     root: Option<Arc<Budget>>,
-    keys: Vec<StorageKey>,
+    named: Watched,
     pending: PendingSubscriptionSink,
 ) -> SubscriptionCloseResponse {
+    let Watched { mut keys, held: _held_guard } = named;
+    keys.shrink_to_fit();
     let permit = match admission.as_ref() {
         Some(subscription) => Some(subscription.admit().await),
         None => None,
     };
     let (initial_block, mut updates) = client.subscribe_storage_filtered();
-    let (watched, _watched_charge_guard) = match prepare_watched_keys(&keys, root.as_ref()).await {
-        Ok(parts) => parts,
-        Err(error) => {
-            drop((permit, admission));
-            pending.reject(ErrorObjectOwned::from(error)).await;
-            return SubscriptionCloseResponse::None;
-        }
-    };
     let reader = Arc::clone(&client);
-    let read_root = root.clone();
     let initial = crate::blocking::run(move || {
-        reader.read_storage_snapshot(&initial_block, &keys, limit, read_root.as_ref())
+        let snapshot =
+            reader.read_storage_snapshot(&initial_block, &keys, limit, root.as_ref(), &|| {
+                admission.as_ref().is_some_and(Subscription::is_closed)
+            })?;
+        let mut watched: Vec<Vec<u8>> = keys.into_iter().map(|key| key.0).collect();
+        watched.sort_unstable();
+        watched.dedup();
+        Ok((snapshot, watched))
     })
     .await;
-    drop((permit, admission));
-    let Some((pending, snapshot)) = unwrap_or_reject_snapshot(initial, pending).await else {
+    drop(permit);
+    let Some((pending, (snapshot, watched))) = unwrap_or_reject_snapshot(initial, pending).await
+    else {
         return SubscriptionCloseResponse::None;
     };
     let Some(sink) = send_initial_snapshot(pending, snapshot, gate.as_deref()).await else {
@@ -439,17 +398,18 @@ async fn serve_storage_filtered(
     }
 }
 
-async fn unwrap_or_reject_snapshot(
-    initial: Result<Result<client::StorageSnapshot, StorageSnapshotError>, tokio::task::JoinError>,
+async fn unwrap_or_reject_snapshot<Snapshot>(
+    initial: Result<Result<Snapshot, StorageSnapshotError>, tokio::task::JoinError>,
     pending: PendingSubscriptionSink,
-) -> Option<(PendingSubscriptionSink, client::StorageSnapshot)> {
+) -> Option<(PendingSubscriptionSink, Snapshot)> {
     match initial {
         Ok(Ok(snapshot)) => Some((pending, snapshot)),
         Ok(Err(StorageSnapshotError::Exceeded { maximum })) => {
             pending.reject(ErrorObjectOwned::from(RpcError::Exceeded { maximum })).await;
             None
         }
-        Ok(Err(StorageSnapshotError::Busy)) => {
+        // Nobody reads the refusal of a subscriber that has left.
+        Ok(Err(StorageSnapshotError::Busy | StorageSnapshotError::Closed)) => {
             pending.reject(ErrorObjectOwned::from(RpcError::Busy)).await;
             None
         }
@@ -1550,21 +1510,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_subscription_bounds_keys_and_drops_initial_snapshot_after_send() {
+    async fn storage_subscription_charges_keys_and_drops_initial_snapshot_after_send() {
         let test = harness(DenyUnsafe::No);
         let genesis_hash = test.genesis.hash();
         let big_value: Vec<u8> = vec![0xAB; 128 << 10];
         let _ = test.state.lock().storage.insert((genesis_hash, b":code".to_vec()), big_value);
 
-        // Over MAX_WATCHED_STORAGE_KEYS must be rejected during deserialization.
-        let too_many: Vec<String> =
-            (0..=MAX_WATCHED_STORAGE_KEYS).map(|index| format!("0x{index:04x}")).collect();
-        let error = test
-            .module
-            .subscribe("state_subscribeStorage", [json!(too_many)], 4)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, MethodsError::JsonRpc(_)), "expected param error, got {error:?}");
+        // Many keys are watched; the memory they hold is their only bound.
+        let keys: Vec<String> = (0..5_000).map(|index| format!("0x{index:04x}")).collect();
+        let mut many =
+            test.module.subscribe("state_subscribeStorage", [json!(keys)], 4).await.unwrap();
+        let initial = next_json("initial snapshot of many keys", &mut many).await;
+        assert_eq!(initial["changes"].as_array().unwrap().len(), keys.len());
+        drop(many);
 
         // Large watched snapshot (`:code`) is delivered and dropped immediately after send.
         let mut rpc = test.module.clone();
@@ -1596,6 +1554,22 @@ mod tests {
             }
         })
         .await;
+
+        // Keys that can take more than there is are refused before any is decoded.
+        let refused = rpc.subscribe("state_subscribeStorage", [json!(vec![""; 50_000])], 4).await;
+        assert!(matches!(refused.unwrap_err(), MethodsError::JsonRpc(_)));
+
+        // A subscriber that has left ends the reads of its snapshot.
+        let (output, paused) = tokio::sync::watch::channel(false);
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let connection = Connection::new(pool, 1).with_pause(Some(paused));
+        let _ = rpc.extensions_mut().insert(connection);
+        drop(output);
+        let read = test.counters.state_get_batch.load(Ordering::Relaxed);
+        let gone = rpc.subscribe("state_subscribeStorage", [json!(["0x01"])], 4).await;
+        assert!(matches!(gone.unwrap_err(), MethodsError::JsonRpc(_)));
+        assert_eq!(test.counters.state_get_batch.load(Ordering::Relaxed), read);
+        assert_eq!(root.remaining(), root.limit());
 
         // Filtered diff exceeding ResponseLimit is rejected before allocation.
         let huge_pair = format!(r#"["0x01","0x{}"]"#, "ab".repeat(4096));

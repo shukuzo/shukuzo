@@ -1696,8 +1696,6 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
             Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap(),
         ),
         sockets: Arc::new(sockets::Sockets::new(4, sockets::FIRST_REQUEST)),
-        subscriptions: Arc::new(Semaphore::new(64)),
-        max_global_subscriptions: 64,
         pool_exempt: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
