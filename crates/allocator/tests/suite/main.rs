@@ -264,10 +264,10 @@ fn refused_grant_does_not_block_reset_to_frozen() {
 
 const KEPT_CHILD: &str = "SHUKUZO_TEST_KEPT";
 
-/// An armed process keeps what it frees while it has grown little, gives all of it back when it
-/// grows, and holds none of it after the reset.
+/// An armed process keeps what it frees while its floor covers it, gives all of it back before it
+/// asks for a grant, and holds none of it after the reset.
 #[test]
-fn freed_memory_is_kept_until_the_process_grows() {
+fn freed_memory_is_kept_within_the_floor() {
     #[expect(
         clippy::disallowed_methods,
         reason = "the test re-runs itself to own a fresh grant ledger"
@@ -275,7 +275,7 @@ fn freed_memory_is_kept_until_the_process_grows() {
     let parent = std::env::var_os(KEPT_CHILD).is_none();
     if parent {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "freed_memory_is_kept_until_the_process_grows", "--nocapture"])
+            .args(["--exact", "freed_memory_is_kept_within_the_floor", "--nocapture"])
             .env(KEPT_CHILD, "1")
             .env(memory::JEMALLOC_OPTIONS, memory::BOUNDED_JEMALLOC)
             .output()
@@ -290,9 +290,9 @@ fn freed_memory_is_kept_until_the_process_grows() {
     let image = shukuzo_allocator::freeze().unwrap();
     shukuzo_allocator::arm(grants).unwrap();
     for _ in 0..2 {
-        drop(vec![1_u8; 1 << 20]);
-        assert!(shukuzo_allocator::data_bytes().unwrap() >= image + (1 << 20));
-        drop(vec![1_u8; 2 << 20]);
+        drop(vec![1_u8; 16 << 20]);
+        assert!(shukuzo_allocator::data_bytes().unwrap() >= image + (16 << 20));
+        drop(vec![1_u8; 20 << 20]);
         assert!(shukuzo_allocator::data_bytes().unwrap() < image + (1 << 20));
         assert!(shukuzo_allocator::reset_to_frozen());
         shukuzo_allocator::rearm().unwrap();

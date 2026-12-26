@@ -323,9 +323,8 @@ struct Ledger {
     /// What the kernel counts beside granted memory, which the limit covers above `soft_bytes`.
     apart: usize,
     grew: bool,
-    /// Whether the threads' arena keeps what the process frees. It does up to [`GRANT_BYTES`]
-    /// above the image: a kept byte is reused without a hook, which leaves less of the limit to
-    /// the mappings that have none, such as a grown stack.
+    /// Whether the threads' arena keeps what the process frees. It does while the floor covers
+    /// the process: those bytes are granted to it whether it uses them or not.
     keeps_freed: bool,
     /// What the process maps beside its charged bytes, or zero until [`account`] states it.
     fixed_bytes: usize,
@@ -422,9 +421,6 @@ impl Ledger {
         }
         let effective = if self.in_flight == 0 { count } else { count.max(self.tracked_bytes) };
         let Some(sum) = effective.checked_add(want) else { return Plan::Refused };
-        if self.keeps_freed && sum > self.frozen_image.saturating_add(GRANT_BYTES) {
-            return Plan::GiveBack(count);
-        }
         let Some(head) = head_bytes(effective) else { return Plan::Refused };
         let reserve = if want == 0 { 0 } else { reserve_bytes() };
         let Some(minimum) = sum.checked_add(reserve) else { return Plan::Refused };
@@ -446,7 +442,11 @@ impl Ledger {
         let needed = min_rounded.max(floor);
         let target = wanted.max(floor);
         if current < needed {
-            Plan::Up { fd: grants_fd, needed, target, count }
+            if self.keeps_freed {
+                Plan::GiveBack(count)
+            } else {
+                Plan::Up { fd: grants_fd, needed, target, count }
+            }
         } else if current > target
             && current >= kept.saturating_add(head.saturating_mul(2))
             && self.in_flight == 0
