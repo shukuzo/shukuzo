@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, Date32Array, DurationMillisecondArray, DurationSecondArray, Float16Array,
-    Float32Array, ListArray, RecordBatch, StringArray, StructArray, TimestampSecondArray,
+    Array as _, ArrayRef, AsArray as _, Date32Array, DurationMillisecondArray, DurationSecondArray,
+    Float16Array, Float32Array, ListArray, RecordBatch, StringArray, StructArray,
+    TimestampSecondArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float16Type, Schema};
@@ -10,6 +11,7 @@ use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatchWriter as _;
 
 use crate::export::{self, Format, Kind, Text, Writer};
+use crate::history;
 
 #[test]
 fn export_parquet_row_groups_bounded() {
@@ -101,6 +103,27 @@ fn nested_text_survives_each_outer_format() {
             "pallet": "Example", "name": "Rejected", "value": payload
         }}])
     );
+    let values = batch.columns().iter().map(|column| {
+        let json = export::json(&[Arc::clone(column)]).unwrap();
+        json.as_string::<i32>().value(0).to_owned()
+    });
+    let [items, module] = values.collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(export(Format::Json), format!(r#"[{{"items":{items},"Module":{module}}}]"#));
+}
+
+#[tokio::test]
+async fn to_json_takes_every_value() {
+    let (_directory, store) = history::tests::genesis_store(1);
+    let mut session = history::tests::session(&store).await;
+    let sql = "SELECT to_json(named_struct('a', X'07', 'b', NULL, 'c', [substr('xyz', 2)])), \
+               to_json(block), to_json(NULL) FROM blocks";
+    let row = history::tests::rows(&mut session, sql).await;
+    let values: Vec<_> = row
+        .columns()
+        .iter()
+        .map(|column| column.as_string::<i32>().iter().next().unwrap())
+        .collect();
+    assert_eq!(values, [Some(r#"{"a":"0x07","b":null,"c":["yz"]}"#), Some("0"), None]);
 }
 
 #[test]

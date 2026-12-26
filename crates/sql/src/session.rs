@@ -140,6 +140,7 @@ pub(crate) fn template(
     let mut scalars = SessionStateDefaults::default_scalar_functions();
     scalars.push(Arc::new(ss58::encode(format)));
     scalars.push(Arc::new(ss58::decode(format)));
+    scalars.push(Arc::new(crate::export::to_json()));
     let comparisons = Arc::new(ss58::Comparisons);
     let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
     let mut existing_planners = SessionStateDefaults::default_expr_planners();

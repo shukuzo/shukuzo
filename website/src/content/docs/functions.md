@@ -17,6 +17,7 @@ lede: Read storage keys at any block or time, find every place an account appear
 | [`events(account)`](#keys-and-events-by-account) | Table | Every event whose payload names `account` |
 | [`ss58(bytes)`](#ss58-and-from_ss58) | Scalar | A 32-byte account encoded in the chain's SS58 format |
 | [`from_ss58(address)`](#ss58-and-from_ss58) | Scalar | The 32-byte account of a valid SS58 address for this chain |
+| [`to_json(value)`](#to_json) | Scalar | A value, nested ones included, as JSON text |
 
 Storage lookups, runtime API calls and view functions accept an optional final `block => N` or `timestamp => T` argument, defaulting to the statement's block. `NULL` maps to `None` for `Option<T>` parameters and otherwise returns `NULL`, including for `block` and `timestamp`. When a declaration has changed incompatibly since, a call at a constant `block` or `timestamp` returns the type declared at that block. A function the statement's block no longer declares still answers at the blocks that declared it, so give it a `block` or `timestamp`.
 
@@ -141,4 +142,14 @@ SQL represents accounts as SS58 text using `properties.ss58Format` (42 on Finney
 ```sql
 SELECT ss58(X'e89aa995790e0a9113e236b1d7bda74005f5d3e0e369a2c8e869f920f130d516') AS address,
        encode(from_ss58('5HKgun2NsgGUsJkamtEXHno5HiSrjnEAWq3zEUaJicfEHCy9'), 'hex') AS raw
+```
+
+## `to_json`
+
+`to_json(value)` writes any value as the JSON that `--format json` gives for it, for clients that cannot show nested columns. `NULL` stays `NULL`.
+
+```sql
+SELECT to_json(value) AS account
+FROM System.Account VERSION AS OF 8868000
+WHERE key_0 = '5HKgun2NsgGUsJkamtEXHno5HiSrjnEAWq3zEUaJicfEHCy9'
 ```
