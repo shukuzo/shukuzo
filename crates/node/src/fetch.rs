@@ -19,6 +19,7 @@ use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
 use sc_network_common::sync::message::{BlockAttributes, BlockRequest, Direction, FromBlock};
 use sc_network_sync::SyncEvent;
 use shukuzo_core::block::Block;
+use sp_core::H256;
 
 use crate::backfill::{BackfillError, Handlers, Reporting};
 use crate::request::{Decoded, Downloader, Peer, Reserved};
@@ -186,17 +187,19 @@ impl<T> Fetch<T> {
         }
     }
 
-    /// Asks for `fields` of the wanted windows, nearest first, each of a peer with room beside its
-    /// requests already `flying`. Gives the number of requests sent.
+    /// Asks for `fields` of the wanted windows, nearest first, each starting at the block `from`
+    /// names by its key, of a peer with room beside its requests already `flying`. Gives the
+    /// number of requests sent.
     ///
     /// Once half the planned windows are held behind the nearest one it is late, and a second peer
     /// is asked for its headers: the first good answer is held and the other dropped. A window's
     /// bodies are asked of one peer at a time, as they are large and spend its durable counts.
-    pub(crate) async fn request(
+    pub(crate) async fn request<F: Fn(u32) -> FromBlock<H256, u32>>(
         &mut self,
         downloader: &Downloader,
         flying: &mut BTreeMap<PeerId, usize>,
         fields: BlockAttributes,
+        from: F,
     ) -> Result<usize, BackfillError> {
         let direction = self.direction;
         let headers = fields == BlockAttributes::HEADER;
@@ -221,7 +224,7 @@ impl<T> Fetch<T> {
                 if flying < allowed && !window.asked.contains(id) { Some(flying) } else { None }
             }) {
                 let _ = window.asked.insert(peer);
-                let request = block_request(key, window.blocks, fields, direction);
+                let request = block_request(from(key), window.blocks, fields, direction);
                 let Some(reserved) = downloader.reserve(&peer, request).await? else { continue };
                 *flying.entry(peer).or_insert(0) += 1;
                 self.requests.push(sent(Target::Window(key), &peer, reserved));
@@ -296,7 +299,7 @@ impl<T> Fetch<T> {
         self.release_expired(|_, _| {});
         self.plan(next, horizon, end);
         let mut flying = self.flying();
-        let _ = self.request(downloader, &mut flying, fields).await?;
+        let _ = self.request(downloader, &mut flying, fields, FromBlock::Number).await?;
         Ok(())
     }
 
@@ -398,18 +401,12 @@ pub(crate) fn sent(
 }
 
 pub(crate) fn block_request(
-    number: u32,
+    from: FromBlock<H256, u32>,
     blocks: u32,
     fields: BlockAttributes,
     direction: Direction,
 ) -> BlockRequest<Block> {
-    BlockRequest::<Block> {
-        id: 0,
-        fields,
-        from: FromBlock::Number(number),
-        direction,
-        max: Some(blocks),
-    }
+    BlockRequest::<Block> { id: 0, fields, from, direction, max: Some(blocks) }
 }
 
 /// What a peer's answer to a request gave.

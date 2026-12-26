@@ -13,7 +13,7 @@ use std::sync::Arc;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use sc_network::{PeerId, ReputationChange};
-use sc_network_common::sync::message::{BlockAttributes, Direction};
+use sc_network_common::sync::message::{BlockAttributes, Direction, FromBlock};
 use sc_network_sync::SyncEvent;
 use shukuzo_store::{Ancestry, ErrorKind, Settlement, Store};
 use sp_core::H256;
@@ -800,7 +800,7 @@ impl Backfill {
             }) {
                 let _ = required.asked.insert(peer);
                 let request = crate::fetch::block_request(
-                    required.number,
+                    FromBlock::Number(required.number),
                     1,
                     BlockAttributes::JUSTIFICATION,
                     Direction::Descending,
@@ -820,7 +820,8 @@ impl Backfill {
         if self.fetching.as_ref().is_none_or(|fetching| !fetching.ancestry.repairs_bodies()) {
             fields |= BlockAttributes::JUSTIFICATION;
         }
-        let sent = self.fetch.request(&self.downloader, &mut flying, fields).await?;
+        let sent =
+            self.fetch.request(&self.downloader, &mut flying, fields, FromBlock::Number).await?;
         counts.send_modify(|counts| {
             counts.requested += crate::cast::widen_usize_to_u64(sent);
         });

@@ -5,10 +5,12 @@
 
 use core::num::NonZeroU32;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::{fs, io};
 
+use futures::channel::oneshot;
 use parity_scale_codec::{Compact, Encode as _};
 use parking_lot::Mutex;
 use sc_network::{IfDisconnected, PeerId, ProtocolName, RequestFailure};
@@ -17,7 +19,6 @@ use sc_network_common::sync::message::{
 };
 use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_store::execution::Requests;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::network::Peer;
@@ -30,7 +31,7 @@ use crate::fetch::{Connected, Fetch};
 use crate::history::cursor::{Blocks, Committing, Done, End, Fetched, Job};
 use crate::history::files::Files;
 use crate::history::hashes;
-use crate::request::{Downloader, rep};
+use crate::request::rep;
 
 /// The genesis the history protocol of the tests' peers names.
 const GENESIS: H256 = H256::zero();
@@ -406,9 +407,9 @@ async fn a_committed_range_retires_its_request_counts() {
     let peer = PeerId::random();
     let admitted = async |first| {
         let request = crate::fetch::block_request(
-            first,
+            FromBlock::Number(first),
             8,
-            crate::history::cursor::CLIMB_FIELDS,
+            crate::history::cursor::FIELDS,
             Direction::Ascending,
         );
         downloader.reserve(&peer, request).await.unwrap().is_some()
@@ -551,4 +552,87 @@ async fn head_preparation_reports_the_unavailable_parent_state() {
     );
     assert_eq!(store.head(), head);
     assert_eq!(counts(&work), (0, 0, 0));
+}
+
+/// Answers each peer's block request with its response and records the request.
+#[derive(Debug)]
+struct Answers {
+    responses: BTreeMap<PeerId, Vec<u8>>,
+    asked: Mutex<Vec<(PeerId, BlockRequest<Block>)>>,
+    protocol: ProtocolName,
+}
+
+#[jsonrpsee::core::async_trait]
+impl BlockDownloader<Block> for Answers {
+    fn protocol_name(&self) -> &ProtocolName {
+        &self.protocol
+    }
+
+    async fn download_blocks(
+        &self,
+        who: PeerId,
+        request: BlockRequest<Block>,
+    ) -> Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled> {
+        self.asked.lock().push((who, request));
+        Ok(Ok((self.responses[&who].clone(), self.protocol.clone())))
+    }
+
+    fn block_response_into_blocks(
+        &self,
+        _: &BlockRequest<Block>,
+        _: Vec<u8>,
+    ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
+        unreachable!("history decodes its responses itself")
+    }
+}
+
+/// A block is asked for by its hash with its body and justifications. An answer without the body
+/// or with another one is refused, and the next peer's is accepted under either trie layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetched_block_has_the_body_its_header_commits_to() {
+    let [extrinsic, other] = [3_u8, 7].map(|byte| vec![byte; 64].encode());
+    for (layout, wrong) in [(StateVersion::V0, vec![]), (StateVersion::V1, vec![other])] {
+        let scratch = shukuzo_test_utils::directory::scratch();
+        let root = BlakeTwo256::ordered_trie_root(vec![extrinsic.clone()], layout);
+        let header = Header { extrinsics_root: root, ..chain(agreeing)[40].clone() };
+        let response = |body: Vec<Vec<u8>>| {
+            let block = sc_network_sync::BlockData {
+                hash: header.hash().encode(),
+                header: header.encode(),
+                body,
+                justification: vec![5; 9],
+                ..Default::default()
+            };
+            let response = sc_network_sync::BlockResponse { blocks: vec![block] };
+            prost_sdk::Message::encode_to_vec(&response)
+        };
+        let peers = [PeerId::random(), PeerId::random()];
+        let bodies = [wrong, vec![extrinsic.clone()]];
+        let answers = Arc::new(Answers {
+            responses: peers.into_iter().zip(bodies.map(response)).collect(),
+            asked: Mutex::new(Vec::new()),
+            protocol: "/blocks/1".into(),
+        });
+        let store = scratch.path().join("store");
+        let reports = hashes::tests::asking(&store, answers.clone(), peers, async |peers| {
+            let fetched = crate::history::cursor::fetch_block(peers, header.number, &header.hash())
+                .await
+                .unwrap();
+            assert_eq!(fetched.header, header);
+            assert_eq!(fetched.body.encode(), vec![vec![3_u8; 64]].encode());
+            assert_eq!(fetched.justification, Some(vec![5; 9]));
+        })
+        .await;
+        assert_eq!(reports, [(peers[0], rep::VERIFICATION_FAIL)]);
+        let request = BlockRequest::<Block> {
+            id: 0,
+            fields: BlockAttributes::HEADER
+                | BlockAttributes::BODY
+                | BlockAttributes::JUSTIFICATION,
+            from: FromBlock::Hash(header.hash()),
+            direction: Direction::Ascending,
+            max: Some(1),
+        };
+        assert_eq!(*answers.asked.lock(), peers.map(|peer| (peer, request.clone())));
+    }
 }

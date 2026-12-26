@@ -13,7 +13,7 @@ use futures::StreamExt as _;
 use futures::future::{BoxFuture, OptionFuture};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_network::{PeerId, ReputationChange};
-use sc_network_common::sync::message::{BlockAttributes, Direction};
+use sc_network_common::sync::message::{BlockAttributes, Direction, FromBlock};
 use shukuzo_core::block::Header;
 use shukuzo_store::replay::Received;
 use shukuzo_store::{BlockTrie, ErrorKind, Materialized, Store, StoreError};
@@ -32,10 +32,10 @@ use crate::warp::{Climb, WarpError, Warping};
 
 /// A served block, its header the one its record names and its body the one the header commits
 /// to, with the GRANDPA justification the store verifies.
-struct Fetched {
-    header: Header,
-    body: Vec<OpaqueExtrinsic>,
-    justification: Option<Vec<u8>>,
+pub(crate) struct Fetched {
+    pub header: Header,
+    pub body: Vec<OpaqueExtrinsic>,
+    pub justification: Option<Vec<u8>>,
 }
 
 const _: () = assert!(
@@ -92,6 +92,10 @@ pub(crate) struct Top {
     pub justification: Option<Vec<u8>>,
 }
 
+/// The fields a fetched block is asked with.
+const FIELDS: BlockAttributes =
+    BlockAttributes::HEADER.union(BlockAttributes::BODY).union(BlockAttributes::JUSTIFICATION);
+
 /// The most blocks a job commits. Between jobs the climb takes up a file completed meanwhile, so
 /// few executed blocks pass before its rows replace the next ones.
 const JOB_BLOCKS: usize = 8;
@@ -105,9 +109,6 @@ type Job = BoxFuture<'static, Result<(Committing, Result<Done, WarpError>), Warp
 /// One job commits one window at a time while the next windows are fetched. A block whose
 /// justification the store refuses refuses its peer and is fetched again from another; a file
 /// whose rows fail a block is deleted and its provider refused, and the block is executed.
-const CLIMB_FIELDS: BlockAttributes =
-    BlockAttributes::HEADER.union(BlockAttributes::BODY).union(BlockAttributes::JUSTIFICATION);
-
 pub(crate) async fn climb(
     store: &Arc<Store>,
     calls: Arc<RuntimeCalls>,
@@ -159,12 +160,12 @@ pub(crate) async fn climb(
                 horizon,
                 |key| (key / per_file * per_file + per_file - 1).min(top.number),
                 peers.downloader,
-                CLIMB_FIELDS,
+                FIELDS,
             )
             .await?;
         tokio::select! {
             Some(answer) = fetch.requests.next() => {
-                answered(&mut fetch, answer, CLIMB_FIELDS, peers, hashes)?;
+                answered(&mut fetch, answer, peers, |number| hashes.record(number))?;
             }
             event = peers.events.next() => {
                 let _ = fetch.connect(event)?;
@@ -223,27 +224,32 @@ fn advance_work(
     Ok(())
 }
 
-/// Fetches block `number`, the one `hashes` records, from `peers` with its body.
-pub(crate) async fn block(
+/// Fetches block `number` from `peers` by its `hash`.
+pub(crate) async fn fetch_block(
     peers: &mut Peers<'_>,
-    hashes: &Hashes,
     number: u32,
-) -> Result<(Header, Vec<OpaqueExtrinsic>), WarpError> {
+    hash: &H256,
+) -> Result<Fetched, WarpError> {
     let connected = core::mem::take(&mut peers.connected);
     let mut fetch =
         Fetch::new(Direction::Ascending, peers.blocks_per_request, peers.timeout, connected);
+    let _ = fetch.windows.insert(number, Window::wanted(1));
     // Bound: each pass takes one answer, sync event or lapsed hold, and the held block ends the
     // fetch.
     loop {
         if let Some((_, _, Blocks { peer: _, blocks })) = fetch.take_held(number) {
             peers.connected = fetch.connected;
-            let held = blocks.into_iter().next().expect("a held window holds a block");
-            return Ok((held.header, held.body));
+            return Ok(blocks.into_iter().next().expect("a held window holds a block"));
         }
-        let fields = BlockAttributes::HEADER | BlockAttributes::BODY;
-        fetch.step(Some(number), number, |_| number, peers.downloader, fields).await?;
+        fetch.release_expired(|_, _| {});
+        let mut flying = fetch.flying();
+        let _ = fetch
+            .request(peers.downloader, &mut flying, FIELDS, |_| FromBlock::Hash(*hash))
+            .await?;
         tokio::select! {
-            Some(answer) = fetch.requests.next() => answered(&mut fetch, answer, fields, peers, hashes)?,
+            Some(answer) = fetch.requests.next() => {
+                answered(&mut fetch, answer, peers, |_| Ok(*hash))?;
+            }
             event = peers.events.next() => {
                 let _ = fetch.connect(event)?;
             }
@@ -316,19 +322,19 @@ fn ended(
     }
 }
 
-/// Holds the checked blocks an answer gave for the window it requested.
-fn answered(
+/// Holds the checked blocks an answer gave for the window it requested, each the one `record`
+/// names by its number.
+fn answered<R: Fn(u32) -> Result<H256, WarpError>>(
     fetch: &mut Fetch<Blocks>,
     answer: Answer,
-    fields: BlockAttributes,
     peers: &Peers<'_>,
-    hashes: &Hashes,
+    record: R,
 ) -> Result<(), WarpError> {
     let Target::Window(key) = answer.target else { return Ok(()) };
     let (peer, elapsed) = (answer.peer, answer.elapsed);
-    let held = fetch.accept(key, answer, fields, &peers.handlers, |_, blocks, _| {
+    let held = fetch.accept(key, answer, FIELDS, &peers.handlers, |_, blocks, _| {
         let records: Result<Vec<H256>, WarpError> =
-            (key..).take(blocks.len()).map(|number| hashes.record(number)).collect();
+            (key..).take(blocks.len()).map(record).collect();
         Ok::<_, WarpError>(checked(blocks, &records?).map(|blocks| Blocks { peer, blocks }))
     })?;
     if held {

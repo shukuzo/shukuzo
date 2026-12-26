@@ -23,24 +23,23 @@ use sc_network::config::SyncMode;
 use sc_network::request_responses::{IncomingRequest, OutgoingResponse};
 use sc_network::service::traits::NetworkService;
 use sc_network::{KademliaKey, Litep2pNetworkBackend, NetworkBackend, ProtocolName};
-use sc_network_sync::strategy::warp::WarpSyncResult;
-use sc_network_sync::{SyncEvent, SyncEventStream as _};
+use sc_network_sync::SyncEvent;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::chain::Chain;
 use shukuzo_store::{Store, StoreError, prepare};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
-use sp_runtime::Justifications;
 use tokio::sync::watch;
 
-use crate::backfill::{Handlers, Reporting};
+use crate::backfill::Reporting;
 use crate::cli::logging::event::Receiving;
 use crate::fetch::Connected;
+use crate::history::cursor::Fetched;
 use crate::prepared::RuntimeCalls;
 use crate::request::Downloader;
 use crate::warp::{Network, WarpError, Warping};
 
-mod cursor;
+pub(crate) mod cursor;
 mod files;
 mod hashes;
 
@@ -142,18 +141,19 @@ pub(crate) fn directory(data: &Path) -> PathBuf {
 /// The directory in history's that holds the received changes files.
 const RECEIVED: &str = "received";
 
-/// What history's fetches ask peers through: SDK sync's block downloader and the peers its events
-/// name, its reputation handlers, the request bounds and the warp's status the fetches publish.
-struct Peers<'run> {
-    downloader: &'run Arc<Downloader>,
-    events: BoxStream<'static, SyncEvent>,
-    connected: Connected,
-    blocks_per_request: u32,
-    timeout: Duration,
+/// What the warp's fetches of blocks ask peers through: SDK sync's block downloader and the peers
+/// its events name, its reputation handlers, the request bounds and the warp's status the fetches
+/// publish.
+pub(crate) struct Peers<'run> {
+    pub downloader: &'run Arc<Downloader>,
+    pub events: BoxStream<'static, SyncEvent>,
+    pub connected: Connected,
+    pub blocks_per_request: u32,
+    pub timeout: Duration,
     /// How far past its next block a fetch plans: two file ranges.
-    ahead: u32,
-    handlers: Reporting<'run>,
-    status: &'run watch::Sender<Option<Warping>>,
+    pub ahead: u32,
+    pub handlers: Reporting<'run>,
+    pub status: &'run watch::Sender<Option<Warping>>,
 }
 
 /// Receives the history `start` names below the warp's proven target `top` into `store`,
@@ -174,8 +174,8 @@ pub(crate) async fn receive(
     data: &Path,
     calls: Arc<RuntimeCalls>,
     network: &Network,
-    status: &watch::Sender<Option<Warping>>,
-) -> Result<(u32, prepare::Target, WarpSyncResult<Block>), WarpError> {
+    mut peers: Peers<'_>,
+) -> Result<(u32, prepare::Target, Fetched), WarpError> {
     let complete = store.first_complete_block();
     let from = match (complete, history) {
         (Some(from), _) => from,
@@ -197,20 +197,6 @@ pub(crate) async fn receive(
         directory.join(RECEIVED),
     )
     .await?;
-    let (blocks_per_request, timeout) = network.fetch;
-    let mut peers = Peers {
-        downloader: &network.blocks,
-        events: network.sync.event_stream("history"),
-        connected: Connected::new(),
-        blocks_per_request,
-        timeout,
-        ahead: 2 * store.chain().blocks_per_file(),
-        handlers: Handlers {
-            report: &|peer, change| network.service.report_peer(peer, change),
-            disconnect: &|peer| network.service.disconnect_peer(peer, network.announce.clone()),
-        },
-        status,
-    };
     let mut hashes = hashes::Hashes::open(&directory)?;
     match hashes.top() {
         None => hashes.descend(&mut peers, top, from, None).await?,
@@ -230,19 +216,12 @@ pub(crate) async fn receive(
         store.recovery_history(hashes.take_forced());
     }
     if complete.is_none() {
-        bootstrap(store, &mut peers, &hashes, from, network, status).await?;
+        bootstrap(store, &mut peers, &hashes, from, network, &mut files).await?;
     }
     let cursor::Top { block, body, justification } =
         cursor::climb(store, calls, from, &hashes, &mut peers, &mut files, top).await?;
     let target = prepare::Target::Committed { block: Arc::new(block), body: body.encode() };
-    let justifications = justification
-        .map(|proof| Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)));
-    let fetched = WarpSyncResult {
-        target_header: top.clone(),
-        target_body: Some(body),
-        target_justifications: justifications,
-    };
-    Ok((from, target, fetched))
+    Ok((from, target, Fetched { header: top.clone(), body, justification }))
 }
 
 /// The first block of a window of `blocks` blocks ending at the warp target `top`, or block 0 for
@@ -270,10 +249,11 @@ async fn bootstrap(
     hashes: &hashes::Hashes,
     number: u32,
     network: &Network,
-    status: &watch::Sender<Option<Warping>>,
 ) -> Result<(), WarpError> {
-    let (header, body) = cursor::block(peers, hashes, number).await?;
-    let completed = crate::warp::receive(store, header, network, status).await?;
+    let hash = hashes.record(number)?;
+    let Fetched { header, body, justification: _ } =
+        cursor::fetch_block(peers, number, &hash).await?;
+    let completed = crate::warp::receive(store, header, network, peers.status).await?;
     let store = Arc::clone(store);
     let _ = crate::blocking::run(move || {
         let _import_guard = store.import_lock().write();

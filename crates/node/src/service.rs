@@ -38,7 +38,7 @@ use sc_network_sync::SyncEventStream as _;
 use sc_network_sync::block_request_handler::BlockRequestHandler;
 use sc_network_sync::engine::SyncingEngine;
 use sc_network_sync::service::network::NetworkServiceProvider;
-use sc_network_sync::strategy::warp::{WarpSync, WarpSyncProvider};
+use sc_network_sync::strategy::warp::WarpSyncProvider;
 use sc_service::config::{ExecutorConfiguration, SyncMode};
 use sc_service::{
     BuildGenesisBlock, BuildNetworkAdvancedParams, ClientConfig, Configuration, KeystoreContainer,
@@ -1203,13 +1203,12 @@ fn new_full(
             begin,
             set_id,
             authorities,
-            protocol: warp_protocol.clone(),
+            protocol: warp_protocol,
             required: config
                 .network
                 .min_peers_to_start_warp_sync
                 .unwrap_or(MIN_PEERS_TO_START_WARP_SYNC),
         };
-        let (sdk_client, sdk_downloader) = (Arc::clone(&client), Arc::clone(&downloader));
         let warp_network = crate::warp::Network {
             sync: Arc::clone(&sync_service),
             handle: warp_handle,
@@ -1231,15 +1230,6 @@ fn new_full(
                 crate::warp::warp(
                     Arc::clone(&store),
                     proving,
-                    move |target| {
-                        WarpSync::new(
-                            sdk_client,
-                            WarpSyncConfig::WithTarget(target),
-                            Some(warp_protocol),
-                            sdk_downloader,
-                            None,
-                        )
-                    },
                     engines,
                     warp_network,
                     (start, config.data_path.clone()),

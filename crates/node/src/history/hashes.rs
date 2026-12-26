@@ -267,4 +267,4 @@ fn answered(fetch: &mut Fetch<Linked>, answer: Answer, peers: &Peers<'_>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

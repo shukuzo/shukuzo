@@ -110,6 +110,19 @@ async fn with_peers<T: AsyncFnOnce(&mut Peers<'_>)>(
     headers: &[Header],
     test: T,
 ) -> Vec<(PeerId, ReputationChange)> {
+    let (honest, forger) = (PeerId::random(), PeerId::random());
+    let serving = Serving { headers: headers.to_vec(), forger, protocol: "/blocks/1".into() };
+    asking(directory, Arc::new(serving), [forger, honest], test).await
+}
+
+/// Runs `test` with the peers a fetch over a store at `directory` asks through `serving`, the two
+/// `connected` in their order, and gives the reports made of them.
+pub(crate) async fn asking<T: AsyncFnOnce(&mut Peers<'_>)>(
+    directory: &Path,
+    serving: Arc<dyn BlockDownloader<Block>>,
+    connected: [PeerId; 2],
+    test: T,
+) -> Vec<(PeerId, ReputationChange)> {
     let (chain, _) = Request::try_new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &shukuzo_test_support::runtime::executor(),
@@ -130,10 +143,8 @@ async fn with_peers<T: AsyncFnOnce(&mut Peers<'_>)>(
         )
         .unwrap(),
     );
-    let (honest, forger) = (PeerId::random(), PeerId::random());
-    let serving = Serving { headers: headers.to_vec(), forger, protocol: "/blocks/1".into() };
-    let downloader = crate::request::Downloader::new(Arc::new(serving), store, requests);
-    let connected = [forger, honest].map(SyncEvent::PeerConnected);
+    let downloader = crate::request::Downloader::new(serving, store, requests);
+    let connected = connected.map(SyncEvent::PeerConnected);
     let reports = Mutex::new(Vec::new());
     let report = |peer: PeerId, change: ReputationChange| reports.lock().push((peer, change));
     let disconnect = |_: PeerId| {};
