@@ -270,19 +270,25 @@ pub(crate) fn walk_small_6g(mut socket: UnixStream) {
     let initial = shukuzo_allocator::limit_bytes();
     let mut max_rise = 0_usize;
     let mut batch = 0_usize;
+    let mut region = 0_usize;
     // Bound: each batch allocates 1 MiB of 64-byte objects until writable data reaches 6 GiB.
     while shukuzo_allocator::data_bytes().unwrap() < SMALL_WALK_TARGET {
         let before = shukuzo_allocator::data_bytes().unwrap();
         let reserve = shukuzo_allocator::reserve_bytes();
+        let mut entered = false;
         for _ in 0..SMALL_BATCH_OBJECTS {
             // SAFETY: libc::malloc accepts any size; this worker exits at the end of the call.
             let raw = unsafe { libc::malloc(SMALL_OBJECT_BYTES) };
             assert!(!raw.is_null(), "64-byte malloc failed at batch {batch} (count {before})");
-            let _ = hint::black_box(raw);
+            let at = hint::black_box(raw).addr() >> 31_u32;
+            entered |= at != region;
+            region = at;
         }
         let after = shukuzo_allocator::data_bytes().unwrap();
         let non_hook = after.saturating_sub(before).saturating_sub(SMALL_BATCH_BYTES);
-        if non_hook > 0 {
+        // The reserve is for one block. On macOS the address index has blocks of its own, and maps one
+        // where the heap enters another 2 GiB of addresses, which may be the batch that maps the other.
+        if non_hook > 0 && !entered {
             assert!(
                 non_hook + shukuzo_allocator::GRANT_BYTES <= reserve,
                 "64-byte unhooked rise {non_hook} plus alignment exceeded reserve {reserve} at batch {batch} (count {before})"
@@ -333,10 +339,10 @@ pub(crate) fn walk_exact_need(mut socket: UnixStream) {
         }
     }
     socket.write_all(b"D").unwrap();
-    // Phase 2: step 32 MiB per turn while less than its head (84 MiB) is free.
-    // Bound: crossing the 40 MiB block takes at most 2 GiB (64 turns) from block 12.
+    // Phase 2: step 16 MiB per turn while less than its head (84 MiB) is free.
+    // Bound: crossing the 40 MiB block takes at most 2 GiB (128 turns) from block 12.
     while socket.read_exact(&mut command).is_ok() && command[0] == b'+' {
-        for _ in 0..32 {
+        for _ in 0..16 {
             let count = shukuzo_allocator::data_bytes().unwrap();
             let soft = shukuzo_allocator::limit_bytes();
             assert!(
@@ -653,8 +659,8 @@ pub(crate) fn check_small_6g() {
             drop(call.request);
             call.released.await.unwrap_or(());
             assert_idle_pool(&pool, parent, &limits).await;
-            // The serving process holds the rest, so the walker finds room for a turn, and less than
-            // the 42 MiB its head would add.
+            // The serving process holds the rest, so the walker finds room for a turn and a block of the
+            // address index, and less than the 42 MiB its head would add.
             let room = 36 << 20;
             let hold = pool.serving().reserve_initial().await.unwrap();
             let (walker, _, _) = crate::take(&pool, 1).await;
@@ -664,7 +670,7 @@ pub(crate) fn check_small_6g() {
             walker.request.socket().write_all(b"D").unwrap();
             assert_eq!(reply(&walker).await, Some(b'D'));
             let mut exhausted_on_block = false;
-            for _ in 0..64 {
+            for _ in 0..128 {
                 walker.request.socket().write_all(b"+").unwrap();
                 match reply(&walker).await {
                     Some(b'+') => {}
@@ -677,7 +683,7 @@ pub(crate) fn check_small_6g() {
                 let used = room.saturating_sub(pool.free_bytes());
                 let _ = hold.down(hold.granted_bytes() - used).unwrap();
             }
-            assert!(exhausted_on_block, "walker did not hit the 40 MiB block within 64 turns");
+            assert!(exhausted_on_block, "walker did not hit the 40 MiB block within 128 turns");
             let exhausted = walker.status.await.unwrap();
             assert_eq!(exhausted.status.code(), Some(shukuzo_allocator::EXIT_ALLOCATION));
             let Some(refusal) = exhausted.refusal else {
