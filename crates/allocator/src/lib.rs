@@ -154,6 +154,10 @@ impl Apart {
         if lock.leave_apart(rest).is_err() {
             exit_grant();
         }
+        // The thing is unmapped before its account ends. A look between the two missed `bytes`,
+        // which are no new block of the allocator.
+        let Ok(count) = lock.count() else { exit_grant() };
+        lock.update_tracked(count, 0);
     }
 }
 
