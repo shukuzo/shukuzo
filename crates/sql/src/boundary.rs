@@ -971,7 +971,7 @@ requests! {
     StartDefinitions [Clone, Copy] definitions(kind: Kind, through: u32) -> Handle;
     NextDefinitions [Clone, Copy] next_definitions(id: Handle, limit: NonZeroU32) -> Vec<NameRun>;
     Layouts layouts(id: Handle, values: Vec<LayoutRequest>) -> Vec<Option<(u32, [Option<Stored>; 2])>>;
-    Executed executed_codes(states: Blocks, blocks: Blocks) -> Vec<declared::Execution>;
+    Executed executed_codes(blocks: Blocks) -> Vec<declared::Execution>;
     RecordBatch records(hashes: Vec<[u8; HASH_BYTES]>, metadata: bool) -> Records;
     Pairs point_pairs(entry: Entry, pairs: Vec<(Option<Bytes>, u32)>, whole: bool, provenance: Provenance) -> (Vec<import::Answer>, Reads);
     AsOf as_of_rows(entry: Entry, block: u32, prefixes: Vec<Vec<u8>>, after: Option<Vec<u8>>, columns: import::Columns, rows: NonZeroU32) -> (import::Page, Reads);
@@ -1163,10 +1163,8 @@ impl Node {
     }
 
     fn executed_codes(&self, request: Executed, charge: &mut Charge) -> Answer<Executed> {
-        let Executed { states, blocks } = request;
-        let view = self.view();
-        let source = view.code_history(&self.head, states, Some(&self.budget))?;
-        Ok(declared::executed_codes(&view, &source, &blocks, charge)?)
+        let Executed { blocks } = request;
+        Ok(declared::executed_codes(&self.view(), &self.head, &blocks, charge)?)
     }
 
     fn records(&self, request: RecordBatch, charge: &mut Charge) -> Answer<RecordBatch> {

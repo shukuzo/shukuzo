@@ -68,11 +68,8 @@ impl Rows<Held> {
 
     /// First block executed under the code selected at this state.
     pub(crate) fn first_block(state: u32) -> u32 {
-        *code::typing([(state..=state, ())], &(0..=u32::MAX))
-            .next()
-            .expect("an execution selection types a block")
-            .blocks
-            .start()
+        // reason: state zero types genesis too.
+        if state == 0 { 0 } else { state + 1 }
     }
 
     /// The rows of the `kind` name `pallet`.`member` as the runtimes typing the blocks through

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
 
@@ -184,11 +184,19 @@ impl Store {
             CallContext::Onchain if header.number > 0 => (header.number - 1, header.parent_hash),
             CallContext::Onchain | CallContext::Offchain => (header.number, head.hash()),
         };
-        let capture = code::capture(self, head, at.0..=at.0, None)?.check(self)?;
-        let Some((_, Some(source))) = capture.sources().next() else {
-            return Err(StoreError::MissingCode { block: at.0 });
+        let published = self.core.published.load_full();
+        let (chain, runtimes) = (self.chain(), self.runtimes());
+        let state = &(at.0..=at.0);
+        let kept = code::history::kept(chain, &published, state, &mut Charge::default())?;
+        let hash = match code::history::at(&published, at.0)? {
+            Some(Some(hash)) if !kept.is_empty() => hash,
+            Some(_) | None => return Err(StoreError::MissingCode { block: at.0 }),
         };
-        source.prepare()?.ok_or(StoreError::MissingCode { block: at.0 })
+        let publication = crate::state::kept::Publication::new(&self.core, published);
+        let content = code::history::read(&publication, runtimes, at.0, &hash)?
+            .ok_or(StoreError::RecordMismatch)?;
+        let code = content.code(&hash, runtimes)?;
+        Ok(code::Selection::new(chain, runtimes, at.0, code))
     }
 
     /// Verifies decoded fragments and folds them for a state import.

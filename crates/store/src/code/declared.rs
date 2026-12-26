@@ -704,7 +704,7 @@ pub struct Execution {
 /// Lists the codes that executed the blocks through the requested head.
 pub fn executed_codes(
     view: &crate::ReadView,
-    capture: &code::Capture,
+    head: &crate::finality::Finalized,
     blocks: &core::ops::RangeInclusive<u32>,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<Execution>, StoreError> {
@@ -712,36 +712,22 @@ pub fn executed_codes(
     if blocks.is_empty() {
         return Ok(runs);
     }
-    charge.reserve(&mut runs, capture.sources().len())?;
-    let mut expected = *blocks.start();
-    for run in code::typing(capture.sources(), blocks) {
-        let block = *run.blocks.start();
-        if block > expected {
-            return Err(StoreError::MissingHistory { block: expected });
-        }
-        let source = run.value.ok_or(StoreError::MissingCode { block })?;
-        let hash = if source.replacement_possible() {
-            let table = view.committed().read.open_table(DECLARATIONS)?;
-            let (_, runtime) = selections(&table, 0..=source.state)?
-                .next_back()
-                .transpose()?
-                .ok_or(StoreError::MissingRecord)?;
-            runtime.code().ok_or(StoreError::RecordMismatch)?
-        } else {
-            source.stored_hash().0
-        };
-        let end = *run.blocks.end();
-        if let Some(last) = runs.last_mut()
-            && last.hash == hash
-        {
-            last.blocks = *last.blocks.start()..=end;
-        } else {
-            runs.push(Execution { blocks: run.blocks, hash });
-        }
-        if end == *blocks.end() {
-            return Ok(runs);
-        }
-        expected = end + 1;
-    }
-    Err(StoreError::MissingHistory { block: expected })
+    crate::availability::requested(blocks, head)?;
+    reader::complete(
+        view.store().chain(),
+        view.committed(),
+        blocks,
+        charge,
+        |run, runtime, spent| {
+            let hash = runtime.code().ok_or(StoreError::MissingCode { block: *run.start() })?;
+            if let Some(last) = runs.last_mut()
+                && last.hash == hash
+            {
+                last.blocks = *last.blocks.start()..=*run.end();
+                return Ok(());
+            }
+            history::push(&mut runs, Execution { blocks: run, hash }, spent)
+        },
+    )?;
+    Ok(runs)
 }

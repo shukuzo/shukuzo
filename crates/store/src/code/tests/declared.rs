@@ -1458,6 +1458,35 @@ fn missing_metadata_keeps_the_missing_source_state() {
 }
 
 #[test]
+fn a_block_before_the_first_recorded_runtime_is_refused() {
+    let input = Input {
+        first: 0,
+        codes: [acting::<u32>(1), acting::<u32>(2)],
+        substitutes: serde_json::json!({}),
+    };
+    let (_directory, store, _) =
+        tests::coded(input, |state| usize::from(state >= 4), &[], |_| None, 8, None, 1024);
+    selected_metadata(&store, 4).unwrap();
+    for (from, refused) in [(4, 1..=4), (u32::MAX, 1..=8)] {
+        let write = store.core().db.begin_write().unwrap();
+        write
+            .open_table(declared::DECLARATIONS)
+            .unwrap()
+            .retain(|(_, (_, state)), _| state >= from)
+            .unwrap();
+        store.commit_flushed(write, store.core().facts()).unwrap();
+        for block in 1..=8 {
+            let read = selected_metadata(&store, block);
+            if refused.contains(&block) {
+                assert!(matches!(read, Err(StoreError::MissingRecord)), "{block}: {read:?}");
+            } else {
+                read.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn an_unchanged_storage_declaration_resumes_after_missing_and_unread_metadata() {
     let good = runtime(1, "Physical", &[("Kept", scale_info::meta_type::<u32>())]);
     let mut native = registry::<Multi>();

@@ -115,20 +115,19 @@ fn aura_slot_duration_persists_before_sharing() {
 #[test]
 fn a_later_answer_restores_the_metadata_index_after_pruning() {
     let blob = crate::import::tests::kept::runtime(true);
-    for typed in [true, false] {
+    for cold in [false, true] {
         let mut history =
             crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
         let mut code = history.store.runtime(&blob).unwrap();
         let hash = code.hash();
         let identity = code.metadata().unwrap().identity();
-        if !typed {
+        if cold {
             drop(code);
             history = history.reopened();
             code = history.store.runtime(&blob).unwrap();
         }
         let facts = code.record().unwrap();
         assert!(facts.selected.get().is_some());
-        assert_eq!(facts.typed.get().is_some(), typed);
         let write = history.store.core().db.begin_write().unwrap();
         runtime::follow_code(&write, &history.store).unwrap();
         write.commit().unwrap();
@@ -138,12 +137,11 @@ fn a_later_answer_restores_the_metadata_index_after_pruning() {
             assert!(read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().is_none());
         }
         let _ = code.aura_slot_duration().unwrap();
-        assert_eq!(facts.typed.get().is_some(), typed);
         {
             let read = history.store.core().db.begin_read().unwrap();
             assert!(
                 read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().is_some(),
-                "typed={typed}"
+                "cold={cold}"
             );
         }
         let _ = history.commit(
@@ -156,7 +154,7 @@ fn a_later_answer_restores_the_metadata_index_after_pruning() {
 }
 
 #[test]
-fn cold_core_version_reads_one_record_without_typing_metadata() {
+fn cold_core_version_reads_one_record() {
     let mut history = crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
     let blob = crate::import::tests::kept::runtime(true);
     let _ =
@@ -170,9 +168,7 @@ fn cold_core_version_reads_one_record_without_typing_metadata() {
     let (version, _) = runtime::record(&history.store.read_view(), &code.hash(), None).unwrap();
     assert_eq!(*code.version(), version);
     assert_eq!(lookups() - before, 1);
-    let facts = code.record().unwrap();
-    assert!(facts.selected.get().is_some());
-    assert!(facts.typed.get().is_none());
+    assert!(code.record().unwrap().selected.get().is_some());
 }
 
 #[test]
@@ -218,7 +214,7 @@ fn version_and_recorded_answers_do_not_decode_the_type_registry() {
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let runtime = store.chain().code();
     let outcome: Resolution = Err(Unread::Version(13));
-    let selected: runtime::Choice<_> = Some(Ok((outcome, None::<u32>)));
+    let selected: Option<runtime::Selection<_>> = Some(Ok((outcome, None::<u32>)));
     let row = (runtime.version(), selected, None::<Vec<u8>>).encode();
     let write = store.core().db.begin_write().unwrap();
     let _ = write
@@ -396,7 +392,6 @@ fn metadata_preparation_flushes_before_sharing() {
         matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { table: _, key: _, value: _ })),
         "{error}"
     );
-    assert!(facts.typed.get().is_none(), "failed flush must not share typing");
     assert_eq!(facts.snapshot(), before, "failed flush must not share raw facts");
 
     let write = store.core().db.begin_write().unwrap();

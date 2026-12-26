@@ -9,7 +9,7 @@ use parity_scale_codec::Encode as _;
 use redb::backends::InMemoryBackend;
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, StorageBackend};
 use sc_client_api::backend::Backend as _;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use sp_core::traits::CallContext;
@@ -21,8 +21,7 @@ use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::availability::Provenance;
 use crate::chain::Request;
-use crate::code::history::{CodeHash, Content, Family, HeapPages};
-use crate::code::{Capture, Source};
+use crate::code::history::{CodeHash, Family, HeapPages};
 use crate::file::{Kind, Storage};
 use crate::import::tests::kept;
 use crate::pruning::Pruning;
@@ -35,17 +34,26 @@ fn causes(error: &StoreError) -> impl Iterator<Item = &(dyn core::error::Error +
     core::iter::successors(core::error::Error::source(error), |cause| cause.source())
 }
 
-/// The capture's code-entry hashes, each run of one hash as one interval.
-pub(crate) fn hashes(capture: &Capture) -> Vec<(RangeInclusive<u32>, Option<H256>)> {
+/// The hash of the stored code at each kept state of `states`, each run of one as one interval.
+fn hashes(store: &Store, states: &RangeInclusive<u32>) -> Vec<(RangeInclusive<u32>, Option<H256>)> {
+    let published = store.core().published.load_full();
+    let kept =
+        crate::code::history::kept(store.chain(), &published, states, &mut Charge::default());
     let mut runs: Vec<(RangeInclusive<u32>, Option<H256>)> = Vec::new();
-    for (range, source) in capture.sources() {
-        let hash = source.map(Source::stored_hash);
+    for state in kept.unwrap().into_iter().flatten() {
+        let hash = crate::code::history::at(&published, state).unwrap().unwrap();
         match runs.last_mut() {
-            Some((run, last)) if *last == hash => *run = *run.start()..=*range.end(),
-            Some(_) | None => runs.push((range, hash)),
+            Some((run, last)) if *last == hash => *run = *run.start()..=state,
+            Some(_) | None => runs.push((state..=state, hash)),
         }
     }
     runs
+}
+
+/// The heap pages recorded for `state`.
+fn heap_pages(read: &redb::ReadTransaction, state: u32) -> Option<u64> {
+    let table = read.open_table(HeapPages::TABLE).unwrap();
+    crate::code::history::before::<HeapPages, _>(&table, state).unwrap().unwrap()
 }
 
 #[test]
@@ -59,7 +67,6 @@ fn captures_without_files_keep_core() {
     )
     .unwrap();
     let version = chain.code().version().state_version();
-    let expected = chain.code().hash();
     let header = chain.genesis().clone();
     let finalized =
         chain.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
@@ -78,7 +85,6 @@ fn captures_without_files_keep_core() {
     crate::store::tests::forget(&store, &files);
     let store_owner = Arc::downgrade(&store);
     let owner = Arc::downgrade(store.core());
-    let code = store.read_view().code_history(&finalized, 0..=0, None).unwrap();
     let blocks = store.blocks(&finalized, 0..=0, None).unwrap();
     let history = store
         .read_view()
@@ -92,9 +98,6 @@ fn captures_without_files_keep_core() {
     drop(store);
     assert!(store_owner.upgrade().is_none());
     assert!(owner.upgrade().is_some());
-    let sources: Vec<_> = code.sources().collect();
-    let selected = sources[0].1.unwrap().prepare().unwrap().unwrap();
-    assert_eq!(selected.code().hash(), expected);
     let headers = blocks
         .headers(0..=0, crate::import::Direction::Forward, crate::import::HeaderProof::Held, None)
         .collect::<Result<Vec<_>, _>>()
@@ -102,8 +105,6 @@ fn captures_without_files_keep_core() {
     assert_eq!(headers.len(), 1);
     assert_eq!(headers[0].0.header, header);
     history.require(&BTreeSet::new(), 0..=0, None).unwrap();
-    drop(code);
-    assert!(owner.upgrade().is_some());
     drop(blocks);
     assert!(owner.upgrade().is_some());
     drop(history);
@@ -257,82 +258,10 @@ fn code_read_failure_is_not_absence() {
     assert!(causes(&error).any(|cause| cause.is::<redb::Error>()), "{error:?}");
 }
 
+/// Naming the executed codes and typing their blocks reads recorded facts alone: neither loads a
+/// code, a substituted one included.
 #[test]
-fn code_selection_is_one_pipeline() {
-    // Every partition of states 0..=5 into runs, over every block window.
-    for cuts in 0u32..1 << 5 {
-        let mut runs = Vec::new();
-        let mut from = 0;
-        for state in 0..=5 {
-            if state == 5 || cuts & (1 << state) != 0 {
-                runs.push((from..=state, from));
-                from = state + 1;
-            }
-        }
-        for first in 0..=6 {
-            for last in first..=6 {
-                let blocks = first..=last;
-                let parents = crate::code::parents(&blocks);
-                let typed: Vec<_> = crate::code::typing(
-                    runs.iter()
-                        .filter(|(states, _)| {
-                            states.start() <= parents.end() && parents.start() <= states.end()
-                        })
-                        .cloned(),
-                    &blocks,
-                )
-                .collect();
-                let mut covered = Vec::new();
-                for crate::code::Typed { blocks: range, value: run } in &typed {
-                    for block in range.clone() {
-                        let state = crate::code::state(block);
-                        assert!(parents.contains(&state));
-                        let (states, start) =
-                            runs.iter().find(|(states, _)| states.contains(&state)).unwrap();
-                        assert_eq!((run, states.contains(&state)), (start, true));
-                        assert_eq!(crate::code::execution(block).is_some(), block > 0);
-                        covered.push(block);
-                    }
-                }
-                assert_eq!(covered, blocks.collect::<Vec<_>>());
-            }
-        }
-    }
-}
-
-#[test]
-fn statement_reads_no_cached_code() {
-    // reason: the bootstrap runtime is the chain input's; the upgrade at the next block is not.
-    let bootstrap = kept::runtime(false);
-    let upgrade = kept::runtime(true);
-    let expected = [&bootstrap, &upgrade].map(|code| sp_crypto_hashing::blake2_256(code));
-    let (_directory, store, _) =
-        kept::history([bootstrap, upgrade.clone(), upgrade.clone(), upgrade]);
-    let head = store.authority_set().head().unwrap().clone();
-    let statement = || {
-        let capture =
-            store.read_view().code_history(&head, 0..=head.header().number, None).unwrap();
-        capture
-            .sources()
-            .filter_map(|(_, source)| source)
-            .map(|source| source.prepare().unwrap().unwrap().code().hash())
-            .collect::<Vec<_>>()
-    };
-    store.runtimes().forget_code(expected[1]);
-    assert!(store.runtimes().cached(&expected[1]).is_none());
-    let cold = statement();
-    assert_ne!(cold, Vec::<[u8; 32]>::new());
-    assert_eq!(cold, expected);
-    let cached = cold.iter().map(|hash| store.runtimes().cached(hash).unwrap()).collect::<Vec<_>>();
-    assert_eq!(statement(), cold);
-    drop(cached);
-}
-
-/// A source declares and identifies what `prepare` selects under a substitute, read from
-/// `runtimes` by the stored code's hash, and block typing declares the same, so typing or
-/// naming a recorded runtime loads no code.
-#[test]
-fn declared_sources_load_no_recorded_code() {
+fn recorded_runtimes_load_no_code() {
     let runtime = |spec_version, system_version, entry| {
         shukuzo_test_support::runtime::metadata_code(
             spec_version,
@@ -349,7 +278,7 @@ fn declared_sources_load_no_recorded_code() {
     let input = Input {
         first: 0,
         codes: [runtime(1, 1, "Stored"), runtime(2, 1, "Second"), runtime(3, 1, "Substituted")],
-        substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(substitute))}),
+        substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(&substitute))}),
     };
     let code = |number| match number {
         0..10 => 0,
@@ -358,51 +287,38 @@ fn declared_sources_load_no_recorded_code() {
     };
     let (_directory, store, codes) = coded(input, code, &[], |_| None, 40, None, 32);
     let head = store.authority_set().head().unwrap().clone();
-    let capture = store.read_view().code_history(&head, 0..=head.header().number, None).unwrap();
-    let sources: Vec<_> = capture.sources().filter_map(|(_, source)| source).collect();
-    let selections: Vec<_> =
-        sources.iter().map(|source| source.prepare().unwrap().unwrap()).collect();
-    let kinds: BTreeSet<_> = selections.iter().map(|selection| selection.substitute()).collect();
-    assert_eq!(kinds, BTreeSet::from([None, Some(30)]));
-    let mut charge = capture.charge().unwrap();
-    let identified: Vec<_> = crate::code::prepare(capture.sources(), &mut charge)
-        .unwrap()
-        .into_iter()
-        .map(|run| run.selection.unwrap().code().hash())
-        .collect();
-    assert_eq!(identified.len(), 4);
-    let expected_identities: Vec<_> = selections
-        .iter()
-        .map(|selection| selection.code().metadata().unwrap().identity())
-        .collect();
     let hashes = codes.each_ref().map(|code| crate::code::history::hash(code).0);
+    let mut expected = Vec::new();
     for hash in &hashes {
-        let _ = store.prepared(hash).unwrap().unwrap().1;
+        expected.push((*hash, store.prepared(hash).unwrap().unwrap().1));
         store.runtimes().forget_code(*hash);
     }
+    let substitute = store.runtime(&substitute).unwrap();
+    expected.push((substitute.hash(), substitute.metadata().unwrap().identity()));
     let executed = crate::code::declared::executed_codes(
         &store.read_view(),
-        &capture,
+        &head,
         &(0..=head.header().number),
-        &mut charge,
+        &mut Charge::default(),
     )
     .unwrap();
-    assert_eq!(executed.iter().map(|run| run.hash).collect::<Vec<_>>(), identified);
+    assert_eq!(
+        executed.iter().map(|run| (run.blocks.clone(), run.hash)).collect::<Vec<_>>(),
+        [0..=10, 11..=20, 21..=30, 31..=40]
+            .into_iter()
+            .zip(expected.iter().map(|(hash, _)| *hash))
+            .collect::<Vec<_>>()
+    );
     let runs = store
         .read_view()
-        .runtime_runs(&(1..=head.header().number), &mut shukuzo_core::memory::Charge::default())
+        .runtime_runs(&(1..=head.header().number), &mut Charge::default())
         .unwrap();
     let mut identities: Vec<_> =
         runs.iter().map(|run| run.resolution.as_ref().unwrap().identity).collect();
     identities.dedup();
-    let mut expected = expected_identities;
-    expected.dedup();
-    assert_eq!(identities, expected);
+    assert_eq!(identities, expected.iter().map(|(_, identity)| *identity).collect::<Vec<_>>());
     assert!(hashes.iter().all(|hash| store.runtimes().cached(hash).is_none()));
-    assert_eq!(
-        store.state().unwrap().code().unwrap().code().version(),
-        selections.last().unwrap().code().version()
-    );
+    assert_eq!(store.state().unwrap().code().unwrap().code().version(), substitute.version());
 }
 
 /// Written code is compiled ahead for the workers as the code that runs, so not at all where the
@@ -443,7 +359,7 @@ fn cold_and_warm_metadata_answers_match_the_runtime() {
         kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade.clone()]);
     let answer = || {
         let hash = store.state().unwrap().code().unwrap().code().hash();
-        let mut charge = shukuzo_core::memory::Charge::default();
+        let mut charge = Charge::default();
         let (_, metadata) =
             crate::runtime::record(&store.read_view(), &hash, Some(&mut charge)).unwrap();
         (hash, metadata.unwrap())
@@ -634,11 +550,8 @@ fn code_bytes_read_the_value_path_only() {
         }
         store.runtimes().forget_code(expected);
         assert!(store.runtimes().cached(&expected).is_none());
-        let head = store.authority_set().head().unwrap().clone();
-        let capture = store.read_view().code_history(&head, 4092..=4092, None).unwrap();
-        let selected = capture.sources().next().unwrap().1.unwrap().prepare().unwrap().unwrap();
-        assert_eq!(selected.code().hash(), expected);
-        assert_eq!(selected.code().blob(), codes[1]);
+        let read = crate::code::history::runtime(&store, &expected, None).unwrap();
+        assert_eq!(read.blob(), codes[1]);
     }
 }
 
@@ -668,10 +581,8 @@ fn code_history_keeps_an_open_tail_after_three_closed_ranges() {
         }
     }
     assert_eq!(merkle, 4, "bootstrap and three closed ranges");
-    let head = store.authority_set().head().unwrap().clone();
-    let capture = store.read_view().code_history(&head, first..=end, None).unwrap();
     assert_eq!(
-        hashes(&capture),
+        hashes(&store, &(first..=end)),
         [
             (first..=upgrade - 1, Some(crate::code::history::hash(&codes[0]))),
             (upgrade..=end, Some(crate::code::history::hash(&codes[1]))),
@@ -757,11 +668,8 @@ fn native_code_history_is_kept_code_history() {
         }
         runs
     };
-    let history = |states: RangeInclusive<u32>| {
-        store.read_view().code_history(&finalized, states, None).map(|capture| hashes(&capture))
-    };
     assert_eq!(
-        history(blocks_per_file - 4..=head).unwrap(),
+        hashes(&store, &(blocks_per_file - 4..=head)),
         [
             (blocks_per_file - 4..=upgrades[0] - 1, hash(0)),
             (upgrades[0]..=open - 1, hash(1)),
@@ -784,18 +692,18 @@ fn native_code_history_is_kept_code_history() {
         open + 287..=head,
         open + 292..=head,
     ] {
-        assert_eq!(history(states.clone()).unwrap(), expected(states.clone()), "{states:?}");
+        assert_eq!(hashes(&store, &states), expected(states.clone()), "{states:?}");
     }
     // Every single state reads the same code as the whole history.
     for state in (open - 2..=head).step_by(7) {
-        assert_eq!(history(state..=state).unwrap(), expected(state..=state), "{state}");
+        assert_eq!(hashes(&store, &(state..=state)), expected(state..=state), "{state}");
     }
     // The shared value path answers the drained Open version.
     crate::state::kept::value(
         &crate::state::kept::Publication::current(store.core()),
         open + 200,
         &crate::state::kept::Target { child: None, key: sp_storage::well_known_keys::CODE },
-        &mut shukuzo_core::memory::Charge::default(),
+        &mut Charge::default(),
         &mut |value| {
             assert_eq!(value.unwrap().bytes.as_ref(), codes[1]);
             Ok(())
@@ -803,7 +711,7 @@ fn native_code_history_is_kept_code_history() {
     )
     .unwrap();
     let point = *open_files[8].1.end();
-    assert_eq!(history(point..=point).unwrap(), [(point..=point, hash(1))]);
+    assert_eq!(hashes(&store, &(point..=point)), [(point..=point, hash(1))]);
     for from in [open_files[7].0, last] {
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
@@ -815,11 +723,11 @@ fn native_code_history_is_kept_code_history() {
             }
         }
         store.commit_flushed(write, publication).unwrap();
-        assert_eq!(history(point..=point).unwrap(), [(point..=point, hash(1))]);
+        assert_eq!(hashes(&store, &(point..=point)), [(point..=point, hash(1))]);
     }
-    assert_eq!(history(open + 1..=head).unwrap(), expected(open + 1..=head));
+    assert_eq!(hashes(&store, &(open + 1..=head)), expected(open + 1..=head));
     // The closed states before it still answer.
-    assert_eq!(history(upgrades[0]..=open - 1).unwrap(), expected(upgrades[0]..=open - 1));
+    assert_eq!(hashes(&store, &(upgrades[0]..=open - 1)), expected(upgrades[0]..=open - 1));
 }
 
 /// The catalogue keys of `store`'s segments starting at `from`.
@@ -834,129 +742,6 @@ fn segments_at(store: &Store, from: u32) -> Vec<(Kind, u32)> {
         .filter(|(kind, start)| *start == from && crate::close::tests::segment(store, kind, from))
         .cloned()
         .collect()
-}
-
-/// A capture owns its facts and a lease: closing replaces the generations it read with files
-/// while it lives, it answers unchanged without holding any file, a new capture reads the
-/// replacement and answers the same, and dropping both releases the lease.
-#[test]
-fn capture_outlives_replaced_sources() {
-    let upgrade = kept::runtime(true);
-    let (_directory, store, _) =
-        kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade]);
-    let head = store.authority_set().head().unwrap().clone();
-    let states = 4091..=head.header().number;
-    let held = store.read_view().code_history(&head, states.clone(), None).unwrap();
-    let runs = hashes(&held);
-    assert_eq!(runs.len(), 2);
-    assert_eq!(store.core().leased(), Some(4091));
-    {
-        let _closing = store.import_lock().upgradable_read();
-        assert!(store.close().unwrap().is_some());
-    }
-    assert!(store.core().published.load().published.generations.is_empty());
-    assert!(crate::store::tests::only_published(&store));
-    assert_eq!(hashes(&held), runs);
-    let latest = store.read_view().code_history(&head, states, None).unwrap();
-    assert_eq!(hashes(&latest), runs);
-    let source = held.sources().next_back().unwrap().1.unwrap().clone();
-    drop(held);
-    assert_eq!(store.core().leased(), Some(4091));
-    drop(latest);
-    assert_eq!(store.core().leased(), Some(4091));
-    store.runtimes().forget_code(source.hash.0);
-    let selected = source.prepare().unwrap().unwrap();
-    assert_eq!(selected.code().blob(), kept::runtime(true));
-    drop(source);
-    assert_eq!(store.core().leased(), None);
-}
-
-/// Code bytes a cold capture returns keep their charge on the caller's budget for as long as any
-/// owner holds them, and release it with the last.
-#[test]
-fn returned_code_bytes_keep_their_charge() {
-    let upgrade = kept::runtime(true);
-    let (_directory, store, _) =
-        kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade.clone()]);
-    store.runtimes().forget_code(crate::code::history::hash(&upgrade).0);
-    let head = store.authority_set().head().unwrap().clone();
-    let caller = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let capture =
-        store.read_view().code_history(&head, 4091..=head.header().number, Some(&caller)).unwrap();
-    let blob = capture
-        .sources()
-        .filter_map(|(_, source)| source?.content(Some(&caller)).unwrap())
-        .find_map(|content| match content {
-            Content::Blob(blob) => Some(blob),
-            Content::Code(_) => None,
-        })
-        .expect("a cold source reads the upgrade's bytes");
-    assert_eq!(blob.bytes(), upgrade.as_slice());
-    // reason: the blob is shared behind an `Arc`, whose header its charge also counts.
-    assert_eq!(
-        blob.charged(),
-        upgrade.len() + crate::code::history::arc_bytes::<crate::code::history::Blob>()
-    );
-    drop(capture);
-    assert_eq!(caller.remaining() + blob.charged(), caller.limit());
-    drop(blob);
-    assert_eq!(caller.remaining(), caller.limit());
-}
-
-/// A cold read of closed code needs room for its bytes once: the read's charge becomes the blob's.
-#[test]
-fn closed_code_is_charged_once() {
-    // A custom section of 1 << 19 bytes, longer than the file reader's workspace.
-    let mut code = kept::runtime(true);
-    code.extend([0, 0x80, 0x80, 0x20, 1, b'p']);
-    code.resize(code.len() + (1 << 19) - 2, 0);
-    let blocks_per_file = crate::limits::SEGMENT_BLOCKS;
-    let (_directory, store, [_, code]) = coded(
-        Input { codes: [kept::runtime(false), code], ..Input::kept(0) },
-        |number| usize::from(number != 0),
-        &[],
-        |_| None,
-        blocks_per_file + 1,
-        None,
-        blocks_per_file,
-    );
-    let hash = crate::code::history::hash(&code);
-    store.runtimes().forget_code(hash.0);
-    let caller = Arc::new(Budget::try_new(code.len() + (384 << 10)).unwrap());
-    let content = crate::code::history::read(
-        &crate::state::kept::Publication::current(store.core()),
-        store.runtimes(),
-        1,
-        &hash,
-        Some(&caller),
-    )
-    .unwrap();
-    let Some(Content::Blob(blob)) = content else { panic!("cold code is read as its bytes") };
-    assert_eq!(blob.bytes(), code);
-    assert_eq!(caller.remaining() + blob.charged(), caller.limit());
-}
-
-/// A capture requested under a caller's budget charges its sources to that budget, keeps it for
-/// the preparation of its runs, and returns every byte when it drops; a budget too small for its
-/// first slot refuses the capture.
-#[test]
-fn capture_keeps_its_caller_budget() {
-    let upgrade = kept::runtime(true);
-    let (_directory, store, _) =
-        kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade]);
-    let head = store.authority_set().head().unwrap().clone();
-    let states = 4091..=head.header().number;
-    let caller = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let capture = store.read_view().code_history(&head, states.clone(), Some(&caller)).unwrap();
-    assert!(Arc::ptr_eq(capture.charge().unwrap().budget().unwrap(), &caller));
-    assert!(caller.remaining() < caller.limit());
-    drop(capture);
-    assert_eq!(caller.remaining(), caller.limit());
-    let small = Arc::new(Budget::try_new(1).unwrap());
-    assert!(matches!(
-        store.read_view().code_history(&head, states, Some(&small)),
-        Err(ref error) if error.kind() == ErrorKind::Exhausted
-    ));
 }
 
 /// Genesis code is the first ordinary storage version, including after pruning and reopen.
@@ -990,7 +775,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             &crate::state::kept::Publication::current(store.core()),
             block,
             &crate::state::kept::Target { child: None, key: sp_storage::well_known_keys::CODE },
-            &mut shukuzo_core::memory::Charge::default(),
+            &mut Charge::default(),
             &mut |value| {
                 assert_eq!(value.unwrap().bytes.as_ref(), expected.as_slice());
                 Ok(())
@@ -1029,7 +814,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
                         block,
                         sp_storage::well_known_keys::CODE,
                         Provenance::Applied,
-                        &mut shukuzo_core::memory::Charge::default()
+                        &mut Charge::default()
                     )
                     .0
                     .is_err(),
@@ -1186,17 +971,13 @@ fn code_identities_survive_reopen_and_pruning() {
     identities.sort_unstable_by_key(|(block, _)| *block);
     identities.dedup();
     let rows = |opened: &Arc<Store>| crate::code::history::tests::identities(opened, 0..=head);
-    let hashes = |store: &Arc<Store>, states| {
-        let head = store.authority_set().head().unwrap().clone();
-        hashes(&store.read_view().code_history(&head, states, None).unwrap())
-    };
     let expected = changes
         .iter()
         .zip(changes.iter().skip(1).map(|(next, _)| next - 1).chain([head]))
         .map(|((from, hash), to)| (*from..=to, *hash))
         .collect::<Vec<_>>();
     assert_eq!(rows(&store), identities);
-    assert_eq!(hashes(&store, 0..=head), expected);
+    assert_eq!(hashes(&store, &(0..=head)), expected);
     let chain = Arc::clone(store.chain());
     let reopen = || {
         crate::testing::open(
@@ -1233,7 +1014,7 @@ fn code_identities_survive_reopen_and_pruning() {
         "{reopened:?}"
     );
     assert_eq!(rows(&store), identities);
-    assert_eq!(hashes(&store, 0..=head), expected);
+    assert_eq!(hashes(&store, &(0..=head)), expected);
     head_reuses_code_hash(&store);
     let _ = store.prune().unwrap();
     let kept = sources(&store);
@@ -1275,7 +1056,7 @@ fn code_identities_survive_reopen_and_pruning() {
     assert_eq!(rows(&store), pruned);
     let mut named = expected[changes.partition_point(|(block, _)| *block <= first) - 1..].to_vec();
     named[0].0 = first..=*named[0].0.end();
-    assert_eq!(hashes(&store, first..=head), named);
+    assert_eq!(hashes(&store, &(first..=head)), named);
     {
         let published = store.core().published.load_full();
         assert!(!crate::code::history::before_ethereum(&store, &published, 1..=first).unwrap());
@@ -1297,7 +1078,7 @@ fn code_identities_survive_reopen_and_pruning() {
     drop(store);
     let store = reopen();
     assert_eq!(rows(&store), pruned);
-    assert_eq!(hashes(&store, first..=head), named);
+    assert_eq!(hashes(&store, &(first..=head)), named);
 }
 
 /// `:heappages`, the other half of the SDK's `RuntimeCode`, is code history too: each commit
@@ -1385,9 +1166,7 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
     };
     let pages = |store: &Arc<Store>, states: RangeInclusive<u32>| {
         let read = store.core().db.begin_read().unwrap();
-        states
-            .map(|state| crate::code::history::heap_pages(&read, state).unwrap())
-            .collect::<Vec<_>>()
+        states.map(|state| heap_pages(&read, state)).collect::<Vec<_>>()
     };
     let expected = |states: RangeInclusive<u32>| {
         states.map(|state| identity(&value(state))).collect::<Vec<_>>()
@@ -1448,9 +1227,7 @@ fn heap_pages_snapshots_bound_earlier_sources_in_any_order() {
                 (block.value(), pages.value())
             })
             .collect::<Vec<_>>();
-        let answers = (0..=80)
-            .map(|state| crate::code::history::heap_pages(&read, state).unwrap())
-            .collect::<Vec<_>>();
+        let answers = (0..=80).map(|state| heap_pages(&read, state)).collect::<Vec<_>>();
         (rows, answers)
     };
     let sources = [(0, None), (32, Some(1024)), (64, None)];

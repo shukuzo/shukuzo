@@ -3702,35 +3702,6 @@ pub(crate) mod tests {
         check(&kept, &first, None, original);
     }
 
-    /// Open-state code history leaves unrelated inventory out of the caller's budget.
-    #[test]
-    fn code_history_budget_does_not_include_other_entries() {
-        for count in [0_u32, 512] {
-            let rows = (0..count)
-                .map(|index| {
-                    let mut key = index.to_be_bytes().repeat(8);
-                    key.push(1);
-                    (key, Some(vec![1]))
-                })
-                .collect();
-            let signed = Signed::bootstrapped(vec![(None, rows)]);
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = signed.open(directory.path(), None);
-            let head = store.authority_set().head().unwrap().clone();
-            let number = head.header().number;
-            let bytes = 16 << 10;
-            let budget = Arc::new(shukuzo_core::memory::Budget::try_new(bytes).unwrap());
-            let captured = store
-                .read_view()
-                .code_history(&head, number..=number, Some(&budget))
-                .expect("code history copies only its requested entry");
-            assert_eq!(
-                crate::code::tests::hashes(&captured),
-                [(number..=number, Some(H256(store.chain().code().hash())))],
-            );
-        }
-    }
-
     type Journal = (
         u32,
         StateVersion,

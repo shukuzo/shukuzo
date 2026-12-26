@@ -156,20 +156,6 @@ impl ReadView {
         Ok(Some(header))
     }
 
-    /// Captures the code identities and byte locations from this publication.
-    pub fn code_history(
-        &self,
-        head: &Finalized,
-        states: RangeInclusive<u32>,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<crate::code::Capture, StoreError> {
-        crate::code::capture(&self.store, head, states, budget)?.check_in(
-            &self.store,
-            &self.published,
-            crate::code::Headers::Captured,
-        )
-    }
-
     /// What a statement at `head` opens with, read once per publication for its own head.
     pub fn head_runtime(&self, head: &Finalized) -> Result<HeadRuntime, StoreError> {
         let at = (head.header().number, head.hash());
@@ -713,13 +699,13 @@ impl ReadView {
             return Ok(HeadRuntime { code: None, declaration_key });
         }
         let parent = crate::code::state(number);
-        let captured = self.code_history(head, parent..=parent, None)?;
-        let source = captured.sources().next().and_then(|(_, source)| source);
-        let code = match source {
-            Some(source) => source.prepare()?,
-            None => None,
+        let (chain, charge) = (self.store.chain(), &mut Charge::default());
+        let kept = crate::code::history::kept(chain, &self.published, &(parent..=parent), charge)?;
+        let code = if kept.is_empty() || (parent != 0 && self.header_source(parent)?.is_none()) {
+            None
+        } else {
+            selected_runtime_through(&self.published, number, number)?.1.code().map(H256)
         };
-        let code = code.map(|selection| H256(selection.code().hash()));
         Ok(HeadRuntime { code, declaration_key })
     }
 

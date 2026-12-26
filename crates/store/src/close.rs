@@ -327,16 +327,15 @@ fn write_files(
 ) -> Result<Outputs, StoreError> {
     let end = *closing.blocks().end();
     let opened = applied_state(store, &published, closing, head)?;
-    let Captured { published: captured, revisions, execution_pending } =
-        captures(store, origin, closing, head)?;
+    let captured = store.core().published.load_full();
+    let revisions = Revisions::capture(captured.blocks()?, origin.headers()..=end, Some(head))?;
     let mut entries = merkle_entries(&published, &opened.state, origin, closing)?;
     drop((published, counting));
     settled_entries(&opened.state, origin, closing, &mut entries)?;
-    let indices = typed_schemas(store, &captured, execution_pending, since(closing)..=end)?;
+    let changes::Indices { last: indices, sources } =
+        changes::Indices::try_new(store.chain(), &captured, &(since(closing)..=end))?;
     // Interval proofs need raw snapshots even for declared key sources with no writes.
-    for run in indices.values().flatten().filter_map(|(_, run)| run.as_ref()) {
-        entries.extend(run.sources.keys().cloned());
-    }
+    entries.extend(sources);
     let Opened { state, view } = opened;
     let written =
         written_files(store, origin, closing, &view, Typed { state, captured, entries, indices })?;
@@ -416,40 +415,6 @@ fn applied_state(
     Ok(Opened { state, view })
 }
 
-/// What a closing captures from the published state before it writes.
-struct Captured {
-    published: Arc<crate::store::Committed>,
-    revisions: Revisions,
-    execution_pending: crate::code::Unchecked,
-}
-
-fn captures(
-    store: &Store,
-    origin: HistoryStart,
-    closing: &file::Range,
-    head: u32,
-) -> Result<Captured, StoreError> {
-    let end = *closing.blocks().end();
-    let captured = store.core().published.load_full();
-    let (revisions, committed_head) = {
-        let blocks = captured.blocks()?;
-        let revisions = Revisions::capture(blocks, origin.headers()..=end, Some(head))?;
-        let tables = crate::finality::HeaderTables { blocks, published: &captured.published };
-        let Some(committed_head) = crate::finality::at(store, tables, head, Some(head))? else {
-            return Err(StoreError::MissingHeader { block: head });
-        };
-        (revisions, committed_head)
-    };
-    let from = since(closing);
-    let execution_pending = crate::code::capture(
-        store,
-        &committed_head,
-        from.saturating_sub(1)..=end.saturating_sub(1),
-        None,
-    )?;
-    Ok(Captured { published: captured, revisions, execution_pending })
-}
-
 fn merkle_entries(
     published: &crate::store::Committed,
     state: &BlockTrie,
@@ -500,24 +465,6 @@ fn settled_entries(
     Ok(())
 }
 
-fn typed_schemas(
-    store: &Store,
-    captured: &crate::store::Committed,
-    execution_pending: crate::code::Unchecked,
-    blocks: RangeInclusive<u32>,
-) -> Result<changes::Indices, StoreError> {
-    let execution_capture = execution_pending.check(store)?;
-    let mut code = execution_capture.charge()?;
-    let execution_code = crate::code::prepare(execution_capture.sources(), &mut code)?;
-    drop(execution_capture);
-    // reason: the prepared runtimes serve only the typing, and drop with it.
-    changes::prepared(
-        &execution_code,
-        |block| crate::code::history::heap_pages(&captured.read, block),
-        blocks,
-    )
-}
-
 /// What a closing writes its files from, once it has opened its state and typed its entries.
 struct Typed {
     /// The state the closing applied.
@@ -526,8 +473,8 @@ struct Typed {
     captured: Arc<crate::store::Committed>,
     /// The entries the closing writes.
     entries: BTreeSet<Entry>,
-    /// The sources of each index entry, by range.
-    indices: changes::Indices,
+    /// Each index the last block's runtime declares.
+    indices: BTreeMap<Entry, index::IndexRun>,
 }
 
 fn written_files(
@@ -832,7 +779,7 @@ struct Closing<'output> {
     state: &'output BlockTrie,
     range: &'output file::Range,
     lease: &'output Arc<crate::store::Lease>,
-    indices: &'output changes::Indices,
+    indices: &'output BTreeMap<Entry, index::IndexRun>,
     view: &'output crate::store::view::View,
 }
 
@@ -950,20 +897,18 @@ impl Closing<'_> {
             range: file::Range::Snapshot(point),
         };
         write_kind(self.writing, &binding, |mut packed, encoded| {
-            for (entry, declarations) in self.indices {
-                let Some((_, Some(run))) = declarations.last() else { continue };
+            for (entry, run) in self.indices {
                 let physical = Occurrence::Keys.entry(entry)?;
                 let builder = index::RunBuilder::new_in(
                     self.writing.scratch()?,
                     point,
                     Arc::clone(self.lease),
                 );
-                let source =
-                    match index::snapshot_from_state(builder, self.state, entry, declarations) {
-                        Ok(source) => source,
-                        Err(error) if index::refuses(error.kind()) => continue,
-                        Err(error) => return Err(error),
-                    };
+                let source = match index::snapshot_from_state(builder, self.state, run) {
+                    Ok(source) => source,
+                    Err(error) if index::refuses(error.kind()) => continue,
+                    Err(error) => return Err(error),
+                };
                 let kind = Kind::Storage(file::Storage::Snapshot(physical));
                 let range = file::Range::Snapshot(point);
                 let (next, facts) = packed.append(

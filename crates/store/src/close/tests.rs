@@ -2309,6 +2309,54 @@ fn code_history_follows_the_intervals_before_and_after_pruning() {
     }
 }
 
+/// Closing takes a range's indices from what its runtimes are recorded to declare: the last
+/// block's are snapshotted, the sources of all are proven, and a runtime whose metadata call
+/// fails declares none and still closes.
+#[test]
+fn closed_indices_follow_recorded_runtimes() {
+    let chain = Signed::new();
+    let per_file = chain.blocks_per_file;
+    let first = chain.headers[0].number + 2;
+    let version =
+        shukuzo_test_support::runtime::version("kept", 3, 1, &[("Core", 4), ("Metadata", 1)]);
+    let upgrades = [
+        (first, kept_runtime(&["Written", "Second"])),
+        (per_file + 3, kept_runtime(&["Second", "Third"])),
+        (
+            2 * per_file + 3,
+            shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]),
+        ),
+    ];
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let _ = close_behind_finality(
+        &chain,
+        &store,
+        3,
+        |block| {
+            let written = upgrades.iter().filter(|(number, _)| *number == block);
+            written.map(|(_, code)| (well_known_keys::CODE.to_vec(), Some(code.clone()))).collect()
+        },
+        |_, _| {},
+    );
+    let published = store.core().published.load_full();
+    let declared = |blocks| {
+        let close::changes::Indices { last, sources } =
+            close::changes::Indices::try_new(store.chain(), &published, &blocks).unwrap();
+        let held = |name| {
+            let prefix = frame_decode::storage::encode_storage_key_prefix("Kept", name);
+            let entry = Entry::Main(Entry::of(&prefix).into_owned());
+            (last.values().any(|run| run.sources.contains_key(&entry)), sources.contains(&entry))
+        };
+        ["Written", "Third"].map(held)
+    };
+    let [first, second, unread] = upgrades.map(|(number, _)| number + 1);
+    assert_eq!(declared(first..=second - 1), [(true, true), (false, false)]);
+    assert_eq!(declared(first..=second), [(false, true), (true, true)]);
+    assert_eq!(declared(first..=unread), [(false, true), (false, true)]);
+    assert_eq!(declared(unread..=unread), [(false, false); 2]);
+}
+
 /// A store keeping every entry, bootstrapped with `:code` it never changes, keeps the code
 /// snapshot below its window while a later prune removes the Merkle values after it. Code history
 /// answers there from the identity rows, and an interval proof of `:code` at a window block

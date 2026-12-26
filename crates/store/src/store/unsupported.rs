@@ -82,9 +82,7 @@ impl Store {
             {
                 walk.retain(&code.hash());
             }
-            if let Some((number, _)) = head {
-                crate::code::history::retain(self, &mut walk, number)?;
-            }
+            crate::code::history::retain(self, &mut walk)?;
             for block in self.tree.read().blocks() {
                 if let Some(hash) = block.state.as_ref().and_then(|(held, _)| held.code) {
                     walk.retain(&hash.0);

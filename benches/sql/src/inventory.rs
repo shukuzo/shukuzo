@@ -23,8 +23,7 @@ fn runs(
     let view = store.read_view();
     let start = view.starting_state().unwrap();
     let head = at.header().number;
-    let captured = view.code_history(at, start..=head, charge.budget()).unwrap();
-    code::declared::executed_codes(&view, &captured, &(start + 1..=head), charge).unwrap()
+    code::declared::executed_codes(&view, at, &(start + 1..=head), charge).unwrap()
 }
 
 fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> RecordBatch {

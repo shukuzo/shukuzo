@@ -1050,33 +1050,21 @@ fn index_sources_survive_pruning() {
             store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), headers[1].number).is_ok(),
             "{window:?}: Later keeps its own state at the window floor"
         );
-        let history = store
-            .read_view()
-            .code_history(
-                finalized.last().unwrap(),
-                headers[1].number..=headers[3].number,
-                Some(&crate::budget()),
-            )
-            .unwrap();
-        let mut selected = Vec::new();
-        for shukuzo_store::code::Run { states, selection } in
-            shukuzo_store::code::prepare(history.sources(), &mut history.charge().unwrap()).unwrap()
-        {
-            if let Some(selection) = &selection {
-                let _ = selection.code().metadata().unwrap();
-            }
-            selected.push((states, selection.is_some()));
+        // reason: state 29 holds the added code and 30 the one that removes it; under the window
+        // no `:code` snapshot at or below them is kept.
+        let (first, last) = (headers[2].number, headers[3].number);
+        let executed = crate::code::executed(&store, finalized.last().unwrap(), first..=last);
+        match window {
+            None => assert_eq!(
+                executed.unwrap().into_iter().map(|(blocks, _)| blocks).collect::<Vec<_>>(),
+                [first..=first, last..=last]
+            ),
+            Some(_) => assert!(
+                matches!(executed, Err(StoreError::MissingHistory { block }) if block == first)
+            ),
         }
-        // reason: state 29 runs the added code and 30 and 31 the code that removes it; under the
-        // window no `:code` snapshot at or below them is kept, so no run is emitted.
-        let (first, last) = (headers[1].number, headers[3].number);
-        let expected = match window {
-            None => vec![(first..=first, true), (first + 1..=last, true)],
-            Some(_) => Vec::new(),
-        };
-        assert_eq!(selected, expected, "{window:?}");
         if window.is_some() && blocks.is_none() {
-            drop((history, store));
+            drop(store);
             let pruning = Pruning { states: NonZeroU32::new(1), blocks };
             let store = crate::code::open(directory.path(), &document, Some(pruning));
             let head = finalized.last().unwrap();

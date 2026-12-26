@@ -16,12 +16,13 @@ use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 
+use crate::code::declared::reader;
 use crate::file::Row;
 use crate::file::raw::{self, Presence};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{self, derive};
 use crate::import::tests::{Call, PalletCall};
-use crate::{ErrorKind, IndexInput, StoreError};
+use crate::{IndexInput, StoreError};
 
 pub(crate) type Keys = BTreeMap<Entry, BTreeSet<Vec<u8>>>;
 
@@ -271,22 +272,24 @@ pub(crate) fn schema(
     metadata: &crate::runtime::Metadata,
     entry: &Entry,
 ) -> Result<Option<index::IndexRun>, StoreError> {
-    let mut point = crate::code::declared::reader::Point::fresh(metadata)?;
-    Ok(index::schemas(&mut point, Some(&BTreeSet::from([entry.clone()])))?.remove(entry))
+    let entries = BTreeSet::from([entry.clone()]);
+    reader::tests::declared(metadata, |point| {
+        Ok(index::schemas(point, Some(&entries))?.remove(entry))
+    })
 }
 
 pub(crate) fn event_storage(
     metadata: &crate::runtime::Metadata,
 ) -> Result<Option<crate::code::declared::Resolved>, StoreError> {
-    let mut point = crate::code::declared::reader::Point::fresh(metadata)?;
-    Ok(point.event_storage(&mut admission())?.map(|(_, storage)| storage))
+    reader::tests::declared(metadata, |point| {
+        Ok(point.event_storage(&mut admission())?.map(|(_, storage)| storage))
+    })
 }
 
 pub(crate) fn signer_of(
     metadata: &crate::runtime::Metadata,
 ) -> Option<Arc<shukuzo_core::extrinsic::table::Signer>> {
-    let mut point = crate::code::declared::reader::Point::fresh(metadata).unwrap();
-    point.signer(&mut admission()).unwrap()
+    reader::tests::declared(metadata, |point| point.signer(&mut admission())).unwrap()
 }
 
 #[test]
@@ -498,11 +501,11 @@ fn flat_snapshot_removes_its_scratch_when_dropped() {
     }
     store.commit_flushed(write, store.core().facts()).unwrap();
     crate::store::tests::overlay(&store, merkle);
-    let schemas = [(10..=10, declaration)];
-    let expected = storage(10, schemas[0].1.as_ref().unwrap(), &keys).unwrap();
+    let run = declaration.unwrap();
+    let expected = storage(10, &run, &keys).unwrap();
     assert_eq!(expected.len(), 448);
     let state = crate::store::tests::state(&store).unwrap();
-    let snapshot = from_state(&store, &state, &index, &schemas).unwrap();
+    let snapshot = from_state(&store, &state, &run).unwrap();
     let actual = snapshot
         .indexed_rows()
         .unwrap()
@@ -514,11 +517,10 @@ fn flat_snapshot_removes_its_scratch_when_dropped() {
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
     let directory = snapshot.directory().path().to_path_buf();
-    let run = schemas[0].1.as_ref().unwrap();
-    let sources = index::items::sources(run);
+    let sources = index::items::sources(&run);
     let expected = index::items::pack(expected, &sources, &sources).unwrap();
     let mut actual = BTreeMap::new();
-    index::items::snapshot(&snapshot, run, 10, &mut |row| {
+    index::items::snapshot(&snapshot, &run, 10, &mut |row| {
         assert_eq!(row.block, 10);
         let items = crate::file::storage(row.payload())?.unwrap();
         assert!(!items.hashed);
@@ -529,15 +531,13 @@ fn flat_snapshot_removes_its_scratch_when_dropped() {
     assert_eq!(actual, expected);
     drop(snapshot);
     assert!(!directory.exists());
-    assert_eq!(from_state(&store, &state, &index, &[]).err().unwrap().kind(), ErrorKind::Damaged);
 }
 
-/// The snapshot at block 10 of `index` from the flat rows `state` holds, as closing derives it.
+/// The snapshot at block 10 of the index `run` declares from the flat rows `state` holds, as closing derives it.
 fn from_state(
     store: &crate::Store,
     state: &crate::BlockTrie,
-    index: &Entry,
-    schemas: &[(RangeInclusive<u32>, Option<index::IndexRun>)],
+    run: &index::IndexRun,
 ) -> Result<index::Runs, StoreError> {
     let lease = {
         let _files_guard = store.core().files.read();
@@ -548,7 +548,7 @@ fn from_state(
         10,
         Arc::new(lease),
     );
-    index::snapshot_from_state(builder, state, index, schemas)
+    index::snapshot_from_state(builder, state, run)
 }
 
 #[test]
@@ -612,67 +612,6 @@ fn v14_bodies_resolve_their_signers() {
             }
         }
         assert!(signed > 0, "spec {spec} signed bodies");
-    }
-}
-
-#[test]
-fn earlier_declaration_change_rederives_snapshot() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let base = schema(&metadata(false), &index).unwrap();
-    let changed = schema(&metadata(true), &index).unwrap();
-    let writing = crate::close::Writing::try_new(&store).unwrap();
-    let lease = Arc::new({
-        let _files = store.core().files.read();
-        store.core().lease(4095)
-    });
-    let account = [3_u8; 32];
-    let mut state = sp_state_machine::new_in_mem::<BlakeTwo256>();
-    state.insert(
-        vec![(
-            None,
-            vec![(
-                [
-                    frame_decode::storage::encode_storage_key_prefix("Keys", "First").as_slice(),
-                    &account,
-                ]
-                .concat(),
-                Some(0_u32.encode()),
-            )],
-        )],
-        StateVersion::V1,
-    );
-    for (case, declarations) in [
-        vec![(4095..=5000, base.clone()), (5001..=8191, changed.clone())],
-        vec![(4095..=5000, None), (5001..=8191, base.clone())],
-        vec![(4095..=5000, base.clone()), (5001..=6000, changed), (6001..=8191, base.clone())],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let builder =
-            index::RunBuilder::new_in(writing.scratch().unwrap(), 8191, Arc::clone(&lease));
-        let snapshot = index::snapshot_from_state(builder, &state, &index, &declarations).unwrap();
-        let actual = snapshot
-            .indexed_rows()
-            .unwrap()
-            .map(|row| {
-                let row = row.unwrap();
-                (
-                    row.key().to_vec(),
-                    row.block,
-                    crate::file::storage(row.payload()).unwrap().is_some(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let expected = if case == 0 {
-            Vec::new()
-        } else {
-            vec![((account.as_slice(), entry("First"), account.as_slice()).encode(), 8191, true)]
-        };
-        assert_eq!(actual, expected);
     }
 }
 

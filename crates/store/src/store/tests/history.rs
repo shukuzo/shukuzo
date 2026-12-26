@@ -316,11 +316,10 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
                 })
                 .collect::<Vec<_>>();
 
-            assert!(matches!(
-                crate::code::history::heap_pages(&read, 3),
-                Err(crate::StoreError::MissingRecord)
-            ));
-            (rows, crate::code::history::heap_pages(&read, 4).unwrap())
+            let table = read.open_table(HeapPages::TABLE).unwrap();
+            let at = |state| crate::code::history::before::<HeapPages, _>(&table, state).unwrap();
+            assert_eq!(at(3), None);
+            (rows, at(4).unwrap())
         };
         let expected = (vec![(4, pages)], pages);
         drop(store);

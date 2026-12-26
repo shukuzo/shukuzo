@@ -169,13 +169,6 @@ pub(crate) async fn session(store: &Arc<Store>) -> Session {
         .unwrap()
 }
 
-fn prepared(
-    store: &Arc<Store>,
-    head: &shukuzo_store::finality::Finalized,
-) -> shukuzo_store::code::Capture {
-    store.read_view().code_history(head, 0..=head.header().number, None).unwrap()
-}
-
 fn statement(session: &Session) -> crate::tables::Statement {
     crate::tables::Statement::capture(Arc::clone(session.client()))
 }
