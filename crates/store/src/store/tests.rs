@@ -4992,7 +4992,7 @@ fn packed_block_changes_page_through_rows_larger_than_the_page() {
         let mut rows = Vec::new();
         let mut charge = shukuzo_core::memory::Charge::default();
         let more = store
-            .block_changes(hash, None, after, max_bytes, &mut charge, &mut |_, key, value| {
+            .block_changes(hash, after, max_bytes, &mut charge, &mut |key, value| {
                 rows.push((key.to_vec(), value.map(<[u8]>::to_vec)));
             })
             .unwrap();

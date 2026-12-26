@@ -786,12 +786,11 @@ mod tests {
                 }
                 Request::BlockChanges(op) => {
                     let _ = self.counters.block_changes.fetch_add(1, Ordering::Relaxed);
-                    let reply =
-                        state.block_changes.get(&op.block).cloned().unwrap_or(BlockChangesReply {
-                            top: Vec::new(),
-                            children: Vec::new(),
-                            next: None,
-                        });
+                    let reply = state
+                        .block_changes
+                        .get(&op.block)
+                        .cloned()
+                        .unwrap_or(BlockChangesReply { top: Vec::new(), has_more: false });
                     Ok(reply.encode())
                 }
                 _ => Err(BoundaryError::Unsupported),
@@ -1175,8 +1174,7 @@ mod tests {
                     (vec![0x01], Some(vec![0xCC])),
                     (vec![0x50], Some(vec![0xDD])),
                 ],
-                children: Vec::new(),
-                next: None,
+                has_more: false,
             },
         );
         test.publish_store_state(Some(&block1), None);
@@ -1363,8 +1361,7 @@ mod tests {
                     hash,
                     BlockChangesReply {
                         top: vec![(vec![0x01], Some(vec![byte]))],
-                        children: Vec::new(),
-                        next: None,
+                        has_more: false,
                     },
                 );
             }
@@ -1429,11 +1426,7 @@ mod tests {
             let _ = guard.storage.insert((fork_hash, vec![0x01]), vec![0xFF]);
             let _ = guard.block_changes.insert(
                 fork_hash,
-                BlockChangesReply {
-                    top: vec![(vec![0x01], Some(vec![0xFF]))],
-                    children: Vec::new(),
-                    next: None,
-                },
+                BlockChangesReply { top: vec![(vec![0x01], Some(vec![0xFF]))], has_more: false },
             );
         }
         test.publish_store_state(Some(&best), None);

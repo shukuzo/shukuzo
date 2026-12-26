@@ -36,10 +36,10 @@ use sp_storage::{ChildInfo, StorageKey};
 use sp_trie::{KeySpacedDBMut, LayoutV1, PrefixedMemoryDB, TrieDBMutBuilder, TrieMut as _};
 
 use crate::boundary::wire::{
-    BlockChangesCursor, BlockChangesReply, BlockImportRecord, ChainEventKind, ChainEventRecord,
-    ChainEventsReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
-    PooledTransaction, ReadyPromotion, Request, StateAvailability, StateCodeReply, StatePageReply,
-    TxStatus, TxStatusOutcome, TxStatusRecord, WireBlockOrigin, WireError,
+    BlockChangesReply, BlockImportRecord, ChainEventKind, ChainEventRecord, ChainEventsReply,
+    PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply, PooledTransaction,
+    ReadyPromotion, Request, StateAvailability, StateCodeReply, StatePageReply, TxStatus,
+    TxStatusOutcome, TxStatusRecord, WireBlockOrigin, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
 use crate::rpc::answer::ResponseLimit;
@@ -549,23 +549,21 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         Request::BlockChanges(changes_request) => {
             let page = block_changes_counter.fetch_add(1, Ordering::SeqCst);
             if page.is_multiple_of(2) {
-                assert!(changes_request.cursor.is_none());
+                assert!(changes_request.after.is_none());
                 Ok((
                     BlockChangesReply {
                         top: vec![(b"a".to_vec(), Some(b"1".to_vec()))],
-                        children: Vec::new(),
-                        next: Some(BlockChangesCursor::Top(b"a".to_vec())),
+                        has_more: true,
                     }
                     .encode(),
                     None,
                 ))
             } else {
-                assert_eq!(changes_request.cursor, Some(BlockChangesCursor::Top(b"a".to_vec())));
+                assert_eq!(changes_request.after, Some(b"a".to_vec()));
                 Ok((
                     BlockChangesReply {
                         top: vec![(b"b".to_vec(), Some(b"2".to_vec()))],
-                        children: Vec::new(),
-                        next: None,
+                        has_more: false,
                     }
                     .encode(),
                     None,
@@ -710,8 +708,8 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     // notify_block_import pages all BlockChanges for live side forks AND new-best blocks (matching stock),
     // while skipping MajorSync imports.
     let mut heads = client.import_notification_stream();
-    let mut every_heads = client.every_import_notification_stream();
-    let mut storage_stream = client.storage_changes_notification_stream(None, None).unwrap();
+    let (_, mut best_heads) = client.subscribe_best_heads();
+    let mut storage_changes = client.subscribe_storage_wildcard();
     let header = Header {
         parent_hash: H256::zero(),
         number: 1,
@@ -721,7 +719,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
     };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-    // MajorSync import skips BlockChanges and delivers only to every_import_notification_stream.
+    // MajorSync import skips BlockChanges and announces only the best head.
     client
         .notify_block_import(
             header.clone(),
@@ -732,7 +730,9 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 0);
-    assert_eq!(runtime.block_on(every_heads.next()).unwrap().header.number, 1);
+    assert_eq!(best_heads.try_recv().unwrap(), (1, header.hash()));
+    let changes =
+        format!(r#"{{"block":"{:?}","changes":[["0x61","0x31"],["0x62","0x32"]]}}"#, header.hash());
 
     // Live side fork DOES pull paged BlockChanges and emit storage notifications (matching stock).
     client
@@ -745,8 +745,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 2);
-    let fork_storage = runtime.block_on(storage_stream.next()).unwrap();
-    assert_eq!(fork_storage.changes.iter().count(), 2);
+    assert_eq!(storage_changes.try_recv().unwrap().as_raw().get(), changes);
     assert_eq!(runtime.block_on(heads.next()).unwrap().header.number, 1);
 
     // Live new-best block pulls paged BlockChanges before broadcasting head.
@@ -760,8 +759,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         )
         .unwrap();
     assert_eq!(block_changes_pages.load(Ordering::SeqCst), 4);
-    let best_storage = runtime.block_on(storage_stream.next()).unwrap();
-    assert_eq!(best_storage.changes.iter().count(), 2);
+    assert_eq!(storage_changes.try_recv().unwrap().as_raw().get(), changes);
     assert_eq!(runtime.block_on(heads.next()).unwrap().header.number, 1);
 }
 
@@ -1276,8 +1274,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
             let _ = changes_calls_seen.fetch_add(1, Ordering::Relaxed);
             Ok(BlockChangesReply {
                 top: vec![(b"k".to_vec(), Some(b"v".to_vec()))],
-                children: Vec::new(),
-                next: None,
+                has_more: false,
             }
             .encode())
         }
@@ -1325,7 +1322,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     // Subscribe to import, finality, and storage notifications; advance all active domains.
     let mut imports = client.import_notification_stream();
     let mut finalities = client.finality_notification_stream();
-    let mut storage_stream = client.storage_changes_notification_stream(None, None).unwrap();
+    let mut storage_changes = client.subscribe_storage_wildcard();
     let mut snap_active = snap_unsubscribed;
     snap_active.chain_seq = 4;
     snap_active.pool_seq = 1;
@@ -1352,8 +1349,10 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     assert_eq!(finalized.hash, hash_two);
     assert_eq!(finalized.stale_heads.as_ref(), &[stale_head]);
     assert_eq!(finalized.tree_route.as_ref(), &[hash_fork]);
-    assert_eq!(runtime.block_on(storage_stream.next()).unwrap().block, hash_one);
-    assert_eq!(runtime.block_on(storage_stream.next()).unwrap().block, hash_two);
+    for block in [hash_one, hash_two] {
+        let changes = format!(r#"{{"block":"{block:?}","changes":[["0x6b","0x76"]]}}"#);
+        assert_eq!(storage_changes.try_recv().unwrap().as_raw().get(), changes);
+    }
 
     // Missing header closes active subscriptions with lag semantics instead of silently skipping.
     let mut snap_missing = snap_active;
@@ -1364,7 +1363,10 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
         .unwrap();
     assert!(runtime.block_on(imports.next()).is_none());
     assert!(runtime.block_on(finalities.next()).is_none());
-    assert!(runtime.block_on(storage_stream.next()).is_none());
+    assert_eq!(
+        storage_changes.try_recv().unwrap_err(),
+        tokio::sync::broadcast::error::TryRecvError::Closed
+    );
 
     // Finalizing a retracted fork closes subscriptions with lag semantics instead of silently falling back.
     let mut retracted_finalities = client.finality_notification_stream();
@@ -1377,14 +1379,17 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
 
     // Lag (since_chain_seq + 1 < earliest_seq) closes all active chain and storage streams cleanly.
     let mut lag_imports = client.import_notification_stream();
-    let mut lag_storage = client.storage_changes_notification_stream(None, None).unwrap();
+    let mut lag_storage = client.subscribe_storage_wildcard();
     let mut snap_lagged = snap_retracted;
     snap_lagged.chain_seq = 100;
     client
         .dispatch_snapshot(&mut tracker, &snap_lagged, &pool, &system, WatcherPoll::OnChange)
         .unwrap();
     assert!(runtime.block_on(lag_imports.next()).is_none());
-    assert!(runtime.block_on(lag_storage.next()).is_none());
+    assert_eq!(
+        lag_storage.try_recv().unwrap_err(),
+        tokio::sync::broadcast::error::TryRecvError::Closed
+    );
 }
 
 #[test]

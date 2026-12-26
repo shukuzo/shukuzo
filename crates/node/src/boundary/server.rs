@@ -52,14 +52,14 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::boundary::wire::{
-    self, AuxGetRequest, BlockChangesCursor, BlockChangesReply, BlockChangesRequest,
-    BodyRawRequest, ChainEventKind, ChainEventRecord, ChainEventsReply, FlightEnding,
-    FlightExecReply, FlightExecRequest, FlightExit, HaveStateRequest, PoolRemoveRequest,
-    PoolStatusesReply, PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, PooledTransaction,
-    Request, ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeReply,
-    StateCodeRequest, StateHashRequest, StateNodeRequest, StatePageReply, StatePageRequest,
-    StorageChangesReply, StorageChangesRequest, TransitionKeysReply, TransitionKeysRequest,
-    WireBlockchainError, WireError, WirePoolError, WireRefusal,
+    self, AuxGetRequest, BlockChangesReply, BlockChangesRequest, BodyRawRequest, ChainEventKind,
+    ChainEventRecord, ChainEventsReply, FlightEnding, FlightExecReply, FlightExecRequest,
+    FlightExit, HaveStateRequest, PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest,
+    PoolSubmitReply, PoolSubmitRequest, PooledTransaction, Request, ServiceCallReply,
+    ServiceCallRequest, StateAvailability, StateCodeReply, StateCodeRequest, StateHashRequest,
+    StateNodeRequest, StatePageReply, StatePageRequest, StorageChangesReply, StorageChangesRequest,
+    TransitionKeysReply, TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError,
+    WireRefusal,
 };
 use crate::boundary::{self, UnsafeGate};
 use crate::informant::Status;
@@ -1396,68 +1396,23 @@ fn handle_have_state(op: &HaveStateRequest, store: &Store) -> Result<StateAvaila
     }
 }
 
-fn append_block_change(
-    top: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    children: &mut wire::ChildChanges,
-    child: Option<&[u8]>,
-    key: &[u8],
-    value: Option<&[u8]>,
-) {
-    let entry = (Vec::from(key), value.map(Vec::from));
-    match child {
-        None => top.push(entry),
-        Some(child_key) => {
-            if let Some((_, entries)) =
-                children.last_mut().filter(|(existing, _)| existing.as_slice() == child_key)
-            {
-                entries.push(entry);
-            } else {
-                children.push((Vec::from(child_key), vec![entry]));
-            }
-        }
-    }
-}
-
 fn handle_block_changes(
     op: &BlockChangesRequest,
     store: &Store,
     charge: &mut Charge,
 ) -> Result<BlockChangesReply, WireError> {
-    let (child, after) = match &op.cursor {
-        None => (None, None),
-        Some(BlockChangesCursor::Top(after)) => (None, Some(after.as_slice())),
-        Some(BlockChangesCursor::Child { child, after }) => {
-            (Some(child.as_slice()), after.as_deref())
-        }
-    };
     let mut top = Vec::new();
-    let mut children = Vec::new();
     match store
         .block_changes(
             &op.block,
-            child,
-            after,
+            op.after.as_deref(),
             MAX_PAGE_PAYLOAD_BYTES,
             charge,
-            &mut |child_key, key, value| {
-                append_block_change(&mut top, &mut children, child_key, key, value);
-            },
+            &mut |key, value| top.push((Vec::from(key), value.map(Vec::from))),
         )
         .map_err(map_store_error)?
     {
-        Some(has_more) => {
-            let next = if has_more {
-                if let Some((child_key, entries)) = children.last() {
-                    let last_key = entries.last().map(|(key, _)| key.clone());
-                    Some(BlockChangesCursor::Child { child: child_key.clone(), after: last_key })
-                } else {
-                    top.last().map(|(key, _)| BlockChangesCursor::Top(key.clone()))
-                }
-            } else {
-                None
-            };
-            Ok(BlockChangesReply { top, children, next })
-        }
+        Some(has_more) => Ok(BlockChangesReply { top, has_more }),
         None => {
             if store.number(op.block).map_err(map_blockchain_wire_error)?.is_some() {
                 Err(WireError::StateDiscarded { hash: op.block })
@@ -1820,17 +1775,16 @@ mod tests {
     use crate::boundary::flight::{FlightLanes, FlightLease};
     use crate::boundary::server::{
         AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, ServiceMethods,
-        Services, append_block_change, build_service_methods, spawn_flight_lane, unsafe_ceiling,
+        Services, build_service_methods, spawn_flight_lane, unsafe_ceiling,
     };
     use crate::boundary::wire::{
-        self, AuxGetRequest, BlockChangesCursor, BlockChangesRequest, BlockHashRequest,
-        BlockImportRecord, BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding,
-        FlightExecRequest, FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest,
-        PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest,
-        PoolSubmitRequest, ServiceCallReply, ServiceCallRequest, StateAvailability,
-        StateCodeRequest, StateGetBatchRequest, StatePageRequest, StorageChangesRequest,
-        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError,
-        WireError, WireRefusal, WireTransactionSource,
+        self, AuxGetRequest, BlockChangesRequest, BlockHashRequest, BlockImportRecord,
+        BlockNumberRequest, ChainEventKind, ChainEventsRequest, FlightEnding, FlightExecRequest,
+        FlightExit, HaveStateRequest, HeaderRequest, MetricsGatherRequest, PoolReadyRequest,
+        PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest,
+        ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeRequest,
+        StateGetBatchRequest, StatePageRequest, StorageChangesRequest, TransitionKeysRequest,
+        TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError, WireError, WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -1895,7 +1849,7 @@ mod tests {
             &self,
             parent: H256,
             top: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-            children: wire::ChildChanges,
+            children: sp_state_machine::ChildStorageCollection,
             finalize: bool,
         ) -> (H256, H256) {
             let store = &self.partial.parts.backend;
@@ -2252,7 +2206,7 @@ mod tests {
         let tiny_budget = Arc::new(Budget::try_new(8).unwrap());
         let mut tight_charge = tiny_budget.charge(0).unwrap();
         let memory_err = store
-            .block_changes(&block_hash, None, None, 4096, &mut tight_charge, &mut |_, _, _| {})
+            .block_changes(&block_hash, None, 4096, &mut tight_charge, &mut |_, _| {})
             .unwrap_err();
         assert!(matches!(memory_err.reservation(), StoreError::InsufficientMemory));
         let full_budget = Arc::new(Budget::try_new(1 << 20).unwrap());
@@ -2262,82 +2216,35 @@ mod tests {
                 .block_changes(
                     &H256::repeat_byte(0xEE),
                     None,
-                    None,
                     4096,
                     &mut full_charge,
-                    &mut |_, _, _| {},
+                    &mut |_, _| {},
                 )
                 .unwrap()
                 .is_none()
         );
-        // Force multi-page scan with 1-byte page cap (emits 1 entry per page across top & children).
-        let mut collected_top = Vec::new();
-        let mut collected_children: wire::ChildChanges = Vec::new();
-        let mut cursor: Option<BlockChangesCursor> = None;
-        let mut pages: usize = 0;
+        // A page of one byte holds one change.
+        let mut collected_top: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         loop {
-            let (child, after) = match &cursor {
-                None => (None, None),
-                Some(BlockChangesCursor::Top(after)) => (None, Some(after.as_slice())),
-                Some(BlockChangesCursor::Child { child, after }) => {
-                    (Some(child.as_slice()), after.as_deref())
-                }
-            };
-            let mut page_top = Vec::new();
-            let mut page_children = Vec::new();
-            let page_has_more = store
+            let after = collected_top.last().map(|(key, _)| key.clone());
+            let has_more = store
                 .block_changes(
                     &block_hash,
-                    child,
-                    after,
+                    after.as_deref(),
                     1,
                     &mut full_charge,
-                    &mut |child_key, key, value| {
-                        append_block_change(
-                            &mut page_top,
-                            &mut page_children,
-                            child_key,
-                            key,
-                            value,
-                        );
-                    },
+                    &mut |key, value| collected_top.push((key.to_vec(), value.map(<[u8]>::to_vec))),
                 )
                 .unwrap()
                 .unwrap();
-            pages += 1;
-            let next = if page_has_more {
-                if let Some((child, entries)) = page_children.last() {
-                    Some(BlockChangesCursor::Child {
-                        child: child.clone(),
-                        after: entries.last().map(|(key, _)| key.clone()),
-                    })
-                } else {
-                    page_top.last().map(|(key, _)| BlockChangesCursor::Top(key.clone()))
-                }
-            } else {
-                None
-            };
-            collected_top.extend(page_top);
-            for (child, entries) in page_children {
-                if let Some((_, existing)) =
-                    collected_children.iter_mut().find(|(existing, _)| *existing == child)
-                {
-                    existing.extend(entries);
-                } else {
-                    collected_children.push((child, entries));
-                }
-            }
-            if next.is_none() {
+            if !has_more {
                 break;
             }
-            assert_ne!(cursor, next);
-            cursor = next;
         }
-        assert!(pages >= 5);
         for entry in &top_changes {
             assert!(collected_top.contains(entry));
         }
-        assert_eq!(collected_children, child_changes);
+        assert!(collected_top.is_sorted_by(|left, right| left.0 < right.0));
 
         // Populate bounded ChainEventLog (Import + Finalized with stale_heads).
         let chain_events = Arc::new(ChainEventLog::default());
@@ -2452,12 +2359,11 @@ mod tests {
             );
 
             let changes =
-                client.call(BlockChangesRequest { block: block_hash, cursor: None }).unwrap();
-            assert!(changes.next.is_none());
+                client.call(BlockChangesRequest { block: block_hash, after: None }).unwrap();
+            assert!(!changes.has_more);
             for entry in &top_changes {
                 assert!(changes.top.contains(entry));
             }
-            assert_eq!(changes.children, child_changes);
 
             let storage_changes = client
                 .call(StorageChangesRequest {

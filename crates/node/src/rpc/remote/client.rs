@@ -5,10 +5,9 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, FinalizeSummary, StorageProvider, TrieCacheContext};
 use sc_client_api::execution_extensions::ExecutionExtensions;
-use sc_client_api::notifications::StorageNotifications;
 use sc_client_api::{
     BlockBackend, BlockImportNotification, BlockchainEvents, CallExecutor as _, ExecutorProvider,
     FinalityNotification, FinalityNotifications, HeaderBackend, ImportNotifications, KeysIter,
@@ -37,9 +36,8 @@ use sp_version::RuntimeVersion;
 use tokio::sync::broadcast;
 
 use crate::boundary::wire::{
-    self, BlockChangesCursor, BlockChangesRequest, BlockImportRecord, ChainEventKind,
-    ChainEventsRequest, HeaderRequest, StateAvailability, StateHashRequest, WireBlockchainError,
-    WireError,
+    self, BlockChangesRequest, BlockImportRecord, ChainEventKind, ChainEventsRequest,
+    HeaderRequest, StateAvailability, StateHashRequest, WireBlockchainError, WireError,
 };
 use crate::boundary::{BoundaryError, OnFatal};
 use crate::rpc::answer::ResponseLimit;
@@ -49,19 +47,15 @@ use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::service::runtime_apis::RuntimeApi;
 
-struct ChildMutations {
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-}
-
 /// Warning threshold on unbounded notification channels before tracing logs backpressure.
 const NOTIFICATION_WARNING_THRESHOLD: usize = 100_000;
 
-/// Classification of an imported block for `import_notification_stream` vs `every_import_notification_stream`.
+/// Whether a block arrived at the head or while the node was still catching up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSync {
-    /// Normal live import; delivered to both `import_notification_stream` and `every_import_notification_stream`.
+    /// Delivered to `import_notification_stream` and the head, storage and version feeds.
     Live,
-    /// Major sync import; delivered only to `every_import_notification_stream`.
+    /// Announced as a best head only.
     MajorSync,
 }
 
@@ -580,10 +574,8 @@ pub struct RemoteClient {
     backend: Arc<RemoteBackend>,
     executor: RemoteCallExecutor,
     shared_page: Arc<SharedPageReader>,
-    storage_notifications: RwLock<StorageNotifications<Block>>,
     unpin_tx: TracingUnboundedSender<UnpinWorkerMessage<Block>>,
     import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
-    every_import_sinks: Mutex<Vec<TracingUnboundedSender<BlockImportNotification<Block>>>>,
     finality_sinks: Mutex<Vec<TracingUnboundedSender<FinalityNotification<Block>>>>,
     feeds: Mutex<SharedFeeds>,
     header_init: tokio::sync::Mutex<()>,
@@ -603,10 +595,8 @@ impl RemoteClient {
             backend,
             executor,
             shared_page,
-            storage_notifications: RwLock::new(StorageNotifications::new(None)),
             unpin_tx,
             import_sinks: Mutex::new(Vec::new()),
-            every_import_sinks: Mutex::new(Vec::new()),
             finality_sinks: Mutex::new(Vec::new()),
             feeds: Mutex::new(SharedFeeds::with_capacity(SHARED_FEED_CAPACITY)),
             header_init: tokio::sync::Mutex::new(()),
@@ -842,9 +832,7 @@ impl RemoteClient {
                 }
             }
         }
-        let need_every = !self.every_import_sinks.lock().is_empty();
-        let need_live = sync == ImportSync::Live && !self.import_sinks.lock().is_empty();
-        if need_every || need_live {
+        if sync == ImportSync::Live && !self.import_sinks.lock().is_empty() {
             let notification = BlockImportNotification::new(
                 hash,
                 origin,
@@ -853,12 +841,7 @@ impl RemoteClient {
                 tree_route,
                 self.unpin_tx.clone(),
             );
-            if need_every {
-                broadcast_notification(&self.every_import_sinks, &notification);
-            }
-            if need_live {
-                broadcast_notification(&self.import_sinks, &notification);
-            }
+            broadcast_notification(&self.import_sinks, &notification);
         }
         if head_role == HeadRole::NewBest {
             broadcast_send(&self.feeds.lock().best_heads, (number, hash));
@@ -918,10 +901,8 @@ impl RemoteClient {
     /// Closes and rotates all open chain subscription channels after a chain-event lag.
     pub(crate) fn close_chain_subscriptions(&self) {
         self.import_sinks.lock().clear();
-        self.every_import_sinks.lock().clear();
         self.finality_sinks.lock().clear();
         *self.feeds.lock() = SharedFeeds::with_capacity(SHARED_FEED_CAPACITY);
-        *self.storage_notifications.write() = StorageNotifications::new(None);
     }
 
     fn fetch_and_cache_header(
@@ -1044,12 +1025,9 @@ impl RemoteClient {
     }
 
     fn has_chain_subscribers(&self) -> bool {
-        let has_legacy = !self.import_sinks.lock().is_empty()
-            || !self.every_import_sinks.lock().is_empty()
-            || !self.finality_sinks.lock().is_empty();
-        has_legacy
+        !self.import_sinks.lock().is_empty()
+            || !self.finality_sinks.lock().is_empty()
             || self.feeds.lock().has_any_subscribers()
-            || self.has_legacy_storage_subscribers()
     }
 
     fn lag_chain_subscriptions(&self, tracker: &mut ChainTracker, seq: u64, snapshot: &Snapshot) {
@@ -1115,9 +1093,8 @@ impl RemoteClient {
             Err(error) => return Err(error),
         };
         let sync = if import.is_major_syncing { ImportSync::MajorSync } else { ImportSync::Live };
-        let need_legacy = !self.every_import_sinks.lock().is_empty()
-            || (sync == ImportSync::Live && !self.import_sinks.lock().is_empty());
-        let tree_route = if need_legacy {
+        let need_route = sync == ImportSync::Live && !self.import_sinks.lock().is_empty();
+        let tree_route = if need_route {
             let RouteOutcome::Found(route) =
                 self.compute_import_tree_route(&tracker.best_hash, import)
             else {
@@ -1209,22 +1186,8 @@ impl RemoteClient {
         RouteOutcome::Found(route.enacted().iter().map(|entry| entry.hash).collect())
     }
 
-    fn has_legacy_storage_subscribers(&self) -> bool {
-        let mut active = false;
-        self.storage_notifications.read().trigger(
-            &H256::zero(),
-            core::iter::from_fn(|| {
-                active = true;
-                None::<(Vec<u8>, Option<Vec<u8>>)>
-            }),
-            core::iter::empty::<(Vec<u8>, core::iter::Empty<(Vec<u8>, Option<Vec<u8>>)>)>(),
-        );
-        active
-    }
-
     fn deliver_live_storage(&self, block: &H256, head_role: HeadRole) -> Result<(), BoundaryError> {
-        let has_legacy = self.has_legacy_storage_subscribers();
-        if !has_legacy {
+        {
             let mut feeds = self.feeds.lock();
             if !feeds.has_storage_subscribers() {
                 if head_role == HeadRole::NewBest {
@@ -1233,37 +1196,18 @@ impl RemoteClient {
                 return Ok(());
             }
         }
-        let mut top = Vec::new();
-        let mut children: BTreeMap<Vec<u8>, ChildMutations> = BTreeMap::new();
-        let mut cursor: Option<BlockChangesCursor> = None;
-        // Bound: each page with `next.is_some()` must advance the cursor strictly.
+        let mut top: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        // Bound: a page holds at least one change, all of them after the last one of `top`.
         loop {
-            let page = self
-                .backend
-                .boundary()
-                .call(BlockChangesRequest { block: *block, cursor: cursor.clone() })?;
+            let after = top.last().map(|(key, _)| key.clone());
+            let page =
+                self.backend.boundary().call(BlockChangesRequest { block: *block, after })?;
             top.extend(page.top);
-            if has_legacy {
-                for (child, entries) in page.children {
-                    append_child_mutations(&mut children, child, entries);
-                }
-            }
-            match page.next {
-                None => break,
-                Some(next) if cursor.as_ref() == Some(&next) => {
-                    return Err(BoundaryError::Frame(FrameError::Malformed));
-                }
-                Some(next) => cursor = Some(next),
+            if !page.has_more {
+                break;
             }
         }
         self.broadcast_storage_changes(block, &top, head_role);
-        if has_legacy {
-            self.storage_notifications.read().trigger(
-                block,
-                top.into_iter(),
-                children.into_iter().map(|(child, batch)| (child, batch.entries.into_iter())),
-            );
-        }
         Ok(())
     }
 
@@ -1335,19 +1279,6 @@ impl RemoteClient {
                 None => sp_blockchain::Error::Execution(Box::new(format!("{error}"))),
             })
         })
-    }
-}
-
-fn append_child_mutations(
-    children: &mut BTreeMap<Vec<u8>, ChildMutations>,
-    child: Vec<u8>,
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-) {
-    match children.entry(child) {
-        Entry::Occupied(mut slot) => slot.get_mut().entries.extend(entries),
-        Entry::Vacant(slot) => {
-            let _ = slot.insert(ChildMutations { entries });
-        }
     }
 }
 
@@ -1843,12 +1774,8 @@ impl BlockchainEvents<Block> for RemoteClient {
     }
 
     fn every_import_notification_stream(&self) -> ImportNotifications<Block> {
-        let (tx, rx) = mpsc::tracing_unbounded(
-            "remote-every-import-notifications",
-            NOTIFICATION_WARNING_THRESHOLD,
-        );
-        self.every_import_sinks.lock().push(tx);
-        rx
+        mpsc::tracing_unbounded("remote-every-import-notifications", NOTIFICATION_WARNING_THRESHOLD)
+            .1
     }
 
     fn finality_notification_stream(&self) -> FinalityNotifications<Block> {
@@ -1862,10 +1789,10 @@ impl BlockchainEvents<Block> for RemoteClient {
 
     fn storage_changes_notification_stream(
         &self,
-        filter_keys: Option<&[StorageKey]>,
-        child_filter_keys: Option<&[(StorageKey, Option<Vec<StorageKey>>)]>,
+        _filter_keys: Option<&[StorageKey]>,
+        _child_filter_keys: Option<&[(StorageKey, Option<Vec<StorageKey>>)]>,
     ) -> sp_blockchain::Result<StorageEventStream<H256>> {
-        Ok(self.storage_notifications.read().listen(filter_keys, child_filter_keys))
+        Err(BoundaryError::Unsupported.into_blockchain_error())
     }
 }
 

@@ -22,9 +22,6 @@ use crate::boundary::CallLane;
 /// Length in bytes of a runtime code hash.
 pub const CODE_HASH_BYTES: usize = 32;
 
-/// Child-trie storage mutations grouped by child storage key.
-pub type ChildChanges = Vec<(Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
-
 /// Pairs one non-descriptor boundary operation with its exact SCALE reply type and lane.
 pub trait Operation: Sized {
     /// Reply payload encoded by the node on success.
@@ -291,27 +288,13 @@ impl Operation for HaveStateRequest {
     const REQUEST: fn(Self) -> Request = Request::HaveState;
 }
 
-/// Continuation cursor resuming a paged `BlockChanges` scan across top-level and child tries.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub enum BlockChangesCursor {
-    /// Resume top-level storage changes strictly after this key.
-    Top(Vec<u8>),
-    /// Resume child storage changes at `child` strictly after `after` (`None` starts at its first key).
-    Child {
-        /// Default child storage key.
-        child: Vec<u8>,
-        /// Exclusive continuation key within `child`.
-        after: Option<Vec<u8>>,
-    },
-}
-
 /// Request for `BlockChanges`, paged by key cursor so blocks larger than `CALL_BYTES` never fail with `Limit`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct BlockChangesRequest {
     /// Imported block hash whose storage changes are requested.
     pub block: H256,
-    /// Exclusive continuation cursor from the previous page (`None` starts at the beginning).
-    pub cursor: Option<BlockChangesCursor>,
+    /// The last key of the previous page (`None` starts at the beginning).
+    pub after: Option<Vec<u8>>,
 }
 
 /// Reply for `BlockChanges`.
@@ -319,10 +302,8 @@ pub struct BlockChangesRequest {
 pub struct BlockChangesReply {
     /// Top-level storage mutations in this page.
     pub top: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    /// Child-trie storage mutations grouped by child storage key in this page.
-    pub children: ChildChanges,
-    /// Continuation cursor when additional mutations remain in the block.
-    pub next: Option<BlockChangesCursor>,
+    /// Whether the block has more of them after this page.
+    pub has_more: bool,
 }
 
 impl Operation for BlockChangesRequest {
