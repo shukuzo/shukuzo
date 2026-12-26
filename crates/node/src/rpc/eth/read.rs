@@ -332,18 +332,13 @@ async fn query<R: DecodeAll>(
     selector: Option<&BlockNumberOrHash>,
     message: &'static str,
 ) -> Result<R, RpcError> {
-    let selector = selector.copied();
-    let found = calls
-        .read(extensions, move |calls| {
-            block::resolve(&calls, selector.as_ref(), |source| {
-                RpcError::from(EthError::Read {
-                    message: "Fetch block hash failed",
-                    source: Box::new(source),
-                })
-            })
+    let at = block::state(calls, extensions, selector, |source| {
+        RpcError::from(EthError::Read {
+            message: "Fetch block hash failed",
+            source: Box::new(source),
         })
-        .await?;
-    let Some(at) = found else { return Err(RpcError::from(EthError::MissingHeader)) };
+    })
+    .await?;
     call(calls, extensions, function, arguments, &at, message).await
 }
 

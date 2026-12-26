@@ -148,7 +148,7 @@ impl Simulation {
         let hash = if is_pending {
             self.calls.client.info().best_hash
         } else {
-            self.resolve_block_hash(ext, selector).await?
+            crate::rpc::eth::block::state(&self.calls, ext, selector, runtime::error).await?
         };
         let connection = Connection::of(ext);
         let slot = connection.slot().await;
@@ -198,20 +198,6 @@ impl Simulation {
         })
         .await
         .map_err(RpcError::Task)?
-    }
-
-    async fn resolve_block_hash(
-        &self,
-        ext: &Extensions,
-        selector: Option<&BlockNumberOrHash>,
-    ) -> Result<sp_core::H256, RpcError> {
-        let selector = selector.copied();
-        self.calls
-            .read(ext, move |calls| {
-                Ok(crate::rpc::eth::block::resolve(&calls, selector.as_ref(), runtime::error)?
-                    .ok_or(crate::rpc::eth::EthError::MissingHeader)?)
-            })
-            .await
     }
 }
 

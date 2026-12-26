@@ -308,3 +308,27 @@ pub(crate) fn resolve(
         Some(BlockNumberOrHash::Pending) => Err(RpcError::from(EthError::PendingState)),
     }
 }
+
+/// The native block whose state `selector` names. Only a block the process does not know yet
+/// leaves the caller's thread.
+pub(crate) async fn state(
+    calls: &RuntimeCalls,
+    extensions: &Extensions,
+    selector: Option<&BlockNumberOrHash>,
+    read_error: fn(sp_blockchain::Error) -> RpcError,
+) -> Result<H256, RpcError> {
+    let known = match selector {
+        Some(BlockNumberOrHash::Number(number)) => {
+            calls.client.backend().try_cached_block_hash(height(*number)?)
+        }
+        Some(BlockNumberOrHash::Hash { hash: _, canonical: _ }) => None,
+        tag => resolve(calls, tag, read_error)?,
+    };
+    let found = match (known, selector.copied()) {
+        (None, Some(unknown)) => {
+            calls.read(extensions, move |calls| resolve(&calls, Some(&unknown), read_error)).await?
+        }
+        (known, _) => known,
+    };
+    Ok(found.ok_or(EthError::MissingHeader)?)
+}
