@@ -321,10 +321,9 @@ fn recorded_runtimes_load_no_code() {
     assert_eq!(store.state().unwrap().code().unwrap().code().version(), substitute.version());
 }
 
-/// Written code is compiled ahead for the workers as the code that runs, so not at all where the
-/// chain input replaces it.
+/// Written code is compiled for the workers when they first ask for it.
 #[test]
-fn replaced_code_is_not_compiled_ahead() {
+fn written_code_is_not_compiled_for_the_workers_ahead() {
     let runtime = |spec_version, system_version| {
         let metadata = shukuzo_test_support::runtime::empty_metadata();
         shukuzo_test_support::runtime::metadata_code(spec_version, system_version, metadata)
@@ -336,7 +335,7 @@ fn replaced_code_is_not_compiled_ahead() {
         substitutes: serde_json::json!({"1": format!("0x{}", hex::encode(&substitute))}),
     };
     let _store = coded(input, |number| number as usize, &[], |_| None, 2, None, 32);
-    for (code, ahead) in [(kept, true), (replaced, false), (substitute, true)] {
+    for code in [kept, replaced, substitute] {
         let asked = Arc::new(AtomicBool::new(false));
         let load = Arc::clone(&asked);
         let _ = shukuzo_test_support::runtime::executor()
@@ -347,7 +346,7 @@ fn replaced_code_is_not_compiled_ahead() {
             .unwrap()
             .wait(None)
             .unwrap();
-        assert_eq!(asked.load(Ordering::SeqCst), !ahead);
+        assert!(asked.load(Ordering::SeqCst));
     }
 }
 

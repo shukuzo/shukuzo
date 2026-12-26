@@ -106,8 +106,8 @@ pub(crate) fn execution_code(
     Ok(selected)
 }
 
-/// Prepares the code admitted with a block or a warp target, and compiles ahead the one that
-/// runs: itself or the replacement the chain specification selects.
+/// Prepares the code admitted with a block or a warp target, and the replacement the chain
+/// specification selects where one runs instead.
 pub(crate) fn prepare_blob(
     chain: &Chain,
     runtimes: &runtime::Cache,
@@ -117,13 +117,9 @@ pub(crate) fn prepare_blob(
 ) -> Result<(), StoreError> {
     let (number, identity) = at;
     let version = runtimes.prepare(identity, blob, pages)?;
-    let Some((_, substitute)) = replaced(chain, number, version.spec_version) else {
-        runtimes.warm(identity, Arc::from(blob));
-        return Ok(());
-    };
-    let hash = H256(substitute.hash());
-    let _ = runtimes.prepare(&hash, substitute.blob(), pages)?;
-    runtimes.warm(&hash, Arc::from(substitute.blob()));
+    if let Some((_, substitute)) = replaced(chain, number, version.spec_version) {
+        let _ = runtimes.prepare(&H256(substitute.hash()), substitute.blob(), pages)?;
+    }
     Ok(())
 }
 

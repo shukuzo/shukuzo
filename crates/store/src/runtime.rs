@@ -826,13 +826,6 @@ impl Cache {
         Ok(names)
     }
 
-    /// Import depends only on the execution form.
-    pub(crate) fn warm(&self, hash: &H256, bytes: Arc<[u8]>) {
-        if let Err(error) = self.executor.worker_form(&hash.0, move || Ok(Arc::clone(&bytes))) {
-            log::warn!("Cannot queue runtime {hash:#x}: {error}");
-        }
-    }
-
     /// Returns the version the executor prepared for this blob and heap without consulting
     /// the store's runtime records. A state enters the store only once its code is prepared.
     pub(crate) fn prepare(
