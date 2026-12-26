@@ -63,7 +63,6 @@ pub(crate) struct Declared {
     pub catalogs: Arc<dyn CatalogProviderList>,
     pub functions: Arc<Functions>,
     pub versions: Arc<planner::VersionPlanner>,
-    pub wasm_used: parking_lot::Mutex<bool>,
 }
 
 impl Declared {
@@ -80,7 +79,6 @@ impl Declared {
             catalogs: Arc::new(catalogs),
             functions: Arc::new(functions),
             versions: Arc::clone(versions),
-            wasm_used: parking_lot::Mutex::new(false),
         })
     }
 
@@ -342,7 +340,6 @@ impl Session {
             prepared,
             &self.control,
             &self.executor,
-            &self.declared.wasm_used,
             parameters,
         );
         let listing = if information_schema

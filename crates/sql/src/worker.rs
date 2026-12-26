@@ -40,7 +40,7 @@ use crate::session::control::{Cost, StatementControl};
 use crate::session::planner::{ParameterFields, VersionPlanner};
 use crate::session::{self, Declared, Session};
 use crate::tables::Reading;
-use crate::{flight, status};
+use crate::{call, flight, status};
 
 /// Failure returned when loading a zygote or serving a worker call.
 #[derive(Debug)]
@@ -108,7 +108,8 @@ impl fmt::Debug for Loaded {
     }
 }
 
-/// Loads the SQL session state, Wasmtime runtime, and optional head declarations on the zygote.
+/// Loads the SQL session state, Wasmtime runtime, and optional head declarations and their called
+/// runtime on the zygote.
 ///
 /// Drops the temporary declaration client before returning so the frozen zygote holds no open
 /// connections and no head facts.
@@ -118,7 +119,7 @@ pub fn load(socket: UnixStream) -> Result<Loaded, WorkerError> {
     Ok(loaded)
 }
 
-fn load_with(socket: UnixStream, executor: Worker) -> Result<Loaded, WorkerError> {
+fn load_with(socket: UnixStream, mut executor: Worker) -> Result<Loaded, WorkerError> {
     session::control::install_tracer();
     let DeclarationInit { ss58_format, client } = Client::connect_declaration(socket)?;
     let control = Arc::new(StatementControl::default());
@@ -126,7 +127,10 @@ fn load_with(socket: UnixStream, executor: Worker) -> Result<Loaded, WorkerError
     let mut state = session::template(ss58_format, &control, &versions)?;
     let declared = match client {
         Some(client) => {
-            let declared = Arc::new(Declared::load(&Arc::new(client), &versions, Reading::Ahead)?);
+            let client = Arc::new(client);
+            let declared = Arc::new(Declared::load(&client, &versions, Reading::Ahead)?);
+            // A head whose runtime does not answer still serves tables, and its calls say why.
+            let (Ok(()) | Err(_)) = call::call_head(&client, &mut executor);
             state.register_catalog_list(Arc::clone(&declared.catalogs));
             Some(declared)
         }
@@ -190,13 +194,10 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<Option<UnixStream>, 
         .declared
         .as_ref()
         .is_some_and(|declared| declared.key == client.open().declaration_key);
+    let linked = loaded.executor.lock().head().map(|(hash, _)| *hash);
     let outcome = session::control::contained(|| run_task(loaded, &client, &mut results, task));
     loaded.versions.clear();
     loaded.control.reset();
-    let wasm_attempted = loaded
-        .declared
-        .as_deref()
-        .is_some_and(|declared| core::mem::take(&mut *declared.wasm_used.lock()));
     let clean_completion = matches!(outcome, Ok(Ok(_)));
     let terminal = match outcome {
         Ok(Ok(terminal)) => terminal,
@@ -215,10 +216,10 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<Option<UnixStream>, 
         Err(error) => return Err(WorkerError::from(error)),
     };
     let calls = Arc::into_inner(client).map(Client::into_socket);
-    let wasm_touched = wasm_attempted || loaded.executor.lock().head().is_some();
+    let head_kept = loaded.executor.lock().head().map(|(hash, _)| *hash) == linked;
     let pool_empty = loaded.state.runtime_env().memory_pool.reserved() == 0;
     let statement_ok = clean_completion && sent_ok && declaration_matches;
-    let state_clean = !wasm_touched && pool_empty;
+    let state_clean = head_kept && pool_empty;
     Ok(calls.filter(|_| statement_ok && state_clean))
 }
 

@@ -26,7 +26,7 @@ use shukuzo_store::StoreError;
 use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_wasm_form::FormFile;
 
-use crate::boundary::{Calls, Client, Failure};
+use crate::boundary::{Calls, Client, Failure, Remote};
 use crate::session::control::StatementControl;
 use crate::{block, error, relation, storage};
 
@@ -167,7 +167,6 @@ pub(crate) struct Bindings<'plan> {
     statement: &'plan crate::tables::Statement,
     control: &'plan Arc<StatementControl>,
     executor: &'plan Arc<parking_lot::Mutex<Worker>>,
-    wasm_used: &'plan parking_lot::Mutex<bool>,
     parameters: Option<&'plan ParamValues>,
     scope: Option<Arc<Scope>>,
 }
@@ -179,10 +178,9 @@ impl<'plan> Bindings<'plan> {
         statement: &'plan crate::tables::Statement,
         control: &'plan Arc<StatementControl>,
         executor: &'plan Arc<parking_lot::Mutex<Worker>>,
-        wasm_used: &'plan parking_lot::Mutex<bool>,
         parameters: Option<&'plan ParamValues>,
     ) -> Self {
-        Self { functions, state, statement, control, executor, wasm_used, parameters, scope: None }
+        Self { functions, state, statement, control, executor, parameters, scope: None }
     }
 
     pub(crate) fn listing(&mut self) -> Arc<Listing> {
@@ -239,11 +237,6 @@ impl<'plan> Bindings<'plan> {
         at: u32,
         removed: Option<Removed>,
     ) -> Result<Arc<ScalarUDF>> {
-        if matches!(descriptor.function, Function::Method(_))
-            || matches!(descriptor.conflict, Some(Function::Method(_)))
-        {
-            *self.wasm_used.lock() = true;
-        }
         let scope = self.scope();
         let udf = Arc::new(ScalarUDF::from(Callable::new(descriptor, &scope, at, removed)));
         let _ = self.state.register_udf(Arc::clone(&udf))?;
@@ -840,6 +833,35 @@ impl fmt::Display for Descriptor {
     }
 }
 
+/// Calls the runtime of the head once, so that the zygote's workers inherit it linked, with what
+/// the first call makes once in a process.
+pub(crate) fn call_head(client: &Arc<Client>, worker: &mut Worker) -> Result<()> {
+    let mut calls = Calls::new(Arc::clone(client));
+    let mut remote = calls.begin(client.open().head.number, None).map_err(Failure::into_error)?;
+    let _ = run(worker, &mut remote, "Core_version", &[])?;
+    Ok(())
+}
+
+/// Calls the runtime that `remote` opened, and links it before if the node sent its form.
+fn run(
+    worker: &mut Worker,
+    remote: &mut Remote<'_>,
+    method: &str,
+    input: &[u8],
+) -> Result<Vec<u8>> {
+    if let Some(file) = remote.take_form() {
+        // SAFETY: this private socket receives only immutable forms from Store::worker_form.
+        let form = unsafe { FormFile::received(file) };
+        worker.replace(&remote.opened().hash, form).map_err(error::external("runtime call"))?;
+    }
+    let (_, linked) = worker.head().expect("the node supplies every missing form");
+    let mut overlay = sp_state_machine::OverlayedChanges::default();
+    let mut extensions = sp_externalities::Extensions::default();
+    extensions.register(Worker::version_reader());
+    let mut ext = sp_state_machine::Ext::new(&mut overlay, &*remote, Some(&mut extensions));
+    worker.call(linked, &mut ext, method, input).map_err(error::external("runtime call"))
+}
+
 struct Runtime {
     calls: Calls,
     worker: Arc<parking_lot::Mutex<Worker>>,
@@ -882,18 +904,7 @@ impl Runtime {
                 request.name,
             )));
         }
-        if let Some(file) = remote.take_form() {
-            let hash = &remote.opened().hash;
-            // SAFETY: this private statement socket receives only immutable forms from Store::worker_form.
-            let form = unsafe { FormFile::received(file) };
-            worker.replace(hash, form).map_err(error::external("runtime call"))?;
-        }
-        let (_, linked) = worker.head().expect("the node supplies every missing form");
-        let mut overlay = sp_state_machine::OverlayedChanges::default();
-        let mut extensions = sp_externalities::Extensions::default();
-        extensions.register(Worker::version_reader());
-        let mut ext = sp_state_machine::Ext::new(&mut overlay, &remote, Some(&mut extensions));
-        worker.call(linked, &mut ext, method, input).map_err(error::external("runtime call"))
+        run(&mut worker, &mut remote, method, input)
     }
 }
 

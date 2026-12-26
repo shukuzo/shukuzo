@@ -42,6 +42,9 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::{Code, Request, Status};
 
+#[path = "../sql/slice.rs"]
+mod slice;
+
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 
@@ -101,6 +104,7 @@ fn main() -> ExitCode {
         stack_positive_controls().await;
         allocation_refusal_carries_four_exact_figures().await;
         clean_worker_reuse_and_retirement().await;
+        the_first_call_of_a_chains_runtime_keeps_its_worker().await;
     });
     println!("shukuzo-sql worker integration tests: ok");
     ExitCode::SUCCESS
@@ -896,7 +900,7 @@ fn parse_peak_bytes(cost: &str) -> u64 {
     number.parse().unwrap()
 }
 
-fn reuse_runtime_code() -> Vec<u8> {
+fn reuse_runtime_code(spec: u32) -> Vec<u8> {
     let pallet = v15::PalletMetadata {
         name: "System",
         storage: Some(v15::PalletStorageMetadata {
@@ -947,7 +951,7 @@ fn reuse_runtime_code() -> Vec<u8> {
     .into();
     let version = shukuzo_test_support::runtime::version(
         "generated",
-        1,
+        spec,
         1,
         &[("Core", 4), ("Metadata", 1), ("Example", 1), ("AuraApi", 1)],
     );
@@ -957,18 +961,20 @@ fn reuse_runtime_code() -> Vec<u8> {
             ("Metadata_metadata", Encode::encode(&Encode::encode(&metadata))),
             ("AuraApi_slot_duration", Encode::encode(&1000_u64)),
         ],
-        &[("Example_read", Vec::new(), Encode::encode(&7_u32))],
+        &[("Example_read", Vec::new(), Encode::encode(&spec))],
     )
 }
 
 fn make_reuse_store(path: &Path) -> Arc<Store> {
-    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), reuse_runtime_code())]);
-    let root = BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1);
+    let [state, upgraded] = [1, 2]
+        .map(|spec| BTreeMap::from([(well_known_keys::CODE.to_vec(), reuse_runtime_code(spec))]));
+    let [root, upgraded_root] = [&state, &upgraded]
+        .map(|state| BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1));
     let empty_ext = BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1);
     let headers = shukuzo_test_support::history::headers(
         0,
         sp_core::H256::zero(),
-        [(root, empty_ext), (root, empty_ext)],
+        [(root, empty_ext), (upgraded_root, empty_ext)],
     );
     let forks: Vec<_> =
         headers.iter().map(|header| spec::fork(0, (header.hash(), header.number))).collect();
@@ -995,7 +1001,7 @@ fn make_reuse_store(path: &Path) -> Arc<Store> {
     shukuzo_store::testing::commit(
         &store,
         headers[1].clone(),
-        Vec::new(),
+        upgraded.into_iter().map(|(key, code)| (key, Some(code))).collect(),
         Vec::new(),
         shukuzo_test_support::history::empty_body(),
         &head_1,
@@ -1096,13 +1102,18 @@ async fn clean_worker_reuse_and_retirement() {
     let _ = run_sql(&running.server, "SELECT 1 / 0").await.unwrap_err();
     let after_error = replaced(after_growth).await;
 
-    // Wasm runtime API invocation must force worker exit.
-    let (wasm_batches, _) =
-        run_sql(&running.server, "SELECT Example.read() AS value").await.unwrap();
-    assert_eq!(
-        ScalarValue::try_from_array(wasm_batches[0].column(0), 0).unwrap(),
-        ScalarValue::UInt32(Some(7))
-    );
+    // Calls of the head's runtime reuse the worker, and one of another runtime ends it.
+    let read = async |sql: &str| {
+        let (batches, _) = run_sql(&running.server, sql).await.unwrap();
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap()
+    };
+    for _ in 0..2 {
+        let value = read("SELECT Example.read() AS value").await;
+        assert_eq!(value, ScalarValue::UInt32(Some(2)));
+        assert_eq!(wait_worker(|_, _| true).await, (zygote_pid, after_error));
+    }
+    let value = read("SELECT Example.read(block => 0) AS value").await;
+    assert_eq!(value, ScalarValue::UInt32(Some(1)));
     let after_wasm = replaced(after_error).await;
 
     // Cancellation (dropping an active DoGet stream) must force worker exit.
@@ -1130,6 +1141,19 @@ async fn clean_worker_reuse_and_retirement() {
     let _ = run_sql(&running.server, "SELECT 1 AS n").await.unwrap();
     assert_eq!(wait_worker(|_, _| true).await, (new_zygote, new_worker));
     assert!(running.journal.text().is_empty(), "unexpected journal: {}", running.journal.text());
+    running.shutdown().await;
+}
+
+async fn the_first_call_of_a_chains_runtime_keeps_its_worker() {
+    let built = slice::build(32);
+    let running =
+        RunningServer::start_with_prefork(built.store, 2 << 30, flight::STACK_BYTES, 1).await;
+    let forked = wait_worker(|_, _| true).await;
+    for _ in 0..2 {
+        let sql = "SELECT SubnetInfoRuntimeApi.get_metagraph(1) AS metagraph";
+        let _ = run_sql(&running.server, sql).await.unwrap();
+        assert_eq!(wait_worker(|_, _| true).await, forked);
+    }
     running.shutdown().await;
 }
 
