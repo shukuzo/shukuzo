@@ -1017,6 +1017,37 @@ fn open_tail_postings_store() -> Captured {
     Captured { directory, store, head, entry, blocks: 3..=31, budget }
 }
 
+/// Open rows are kept by block, closed ones by groups that end with their file.
+#[test]
+fn a_cursor_steps_over_the_groups_that_hold_postings() {
+    let Captured { directory: _directory, store, head, entry, blocks, budget } =
+        open_tail_postings_store();
+    let groups = |member: u32| -> Vec<_> {
+        let view = store.read_view();
+        let (index, _) = view
+            .prepare_lookup(
+                &head,
+                entry.clone(),
+                Occurrence::Keys,
+                blocks.clone(),
+                Direction::Forward,
+                &budget,
+            )
+            .unwrap();
+        let admit = budget.charge(0).unwrap();
+        let member = account(member).encode();
+        let mut cursor = index
+            .cursor_in(blocks.clone(), &member, Direction::Forward, usize::MAX, &admit)
+            .unwrap();
+        core::iter::from_fn(|| cursor.group(&index, &admit)).map(Result::unwrap).collect()
+    };
+    assert_eq!(groups(3), [3..=3, 5..=5, 10..=10, 20..=20, 30..=30, 31..=31]);
+    assert_eq!(groups(99), []);
+    store.close_all().unwrap();
+    assert_eq!(groups(3), [3..=31]);
+    assert_eq!(groups(99), []);
+}
+
 #[test]
 fn postings_resume_across_open_tail_drain_has_no_duplicates_or_drops() {
     let exact = account(3).encode();

@@ -387,6 +387,18 @@ impl Candidates {
         self.finish(posting)
     }
 
+    /// Advances the cursor to the next group of blocks with a posting, and past the others in it.
+    pub fn group(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+    ) -> Option<Result<RangeInclusive<u32>, StoreError>> {
+        let group =
+            self.read(index, admission).map(|found| found.map(|(cursor, _)| cursor.group()));
+        self.items = None;
+        self.finish(group)
+    }
+
     /// Consumes the cursor and returns its stateless logical position for resuming on a fresh
     /// reader, invariant across open-tail drains into closed index files.
     pub fn into_position(self) -> CandidatePosition {

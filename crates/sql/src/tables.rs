@@ -1612,12 +1612,10 @@ fn signer_postings(
     let Some(format) = statement.client.format() else { return Ok(Vec::new()) };
     let Some(Some(text)) = signer.1.try_as_str() else { return Ok(Vec::new()) };
     let Ok(bytes) = format.decode(text) else { return Ok(Vec::new()) };
-    let literal = ScalarValue::FixedSizeBinary(32, Some(Vec::from(bytes.as_slice())));
     let path = shukuzo_core::schema::declaration::account_path();
     let sources = storage::Rows::changes(&statement.client, Kind::Sources, "", "", blocks)?;
     let indices =
         storage::Rows::changes(&statement.client, Kind::Index, "", &format!("{path}"), blocks)?;
-    let entry = Entry::Index(path);
     let mut signed = Vec::new();
     let mut next = Some(*blocks.start());
     for (_, span, row) in sources.typed(blocks) {
@@ -1634,7 +1632,7 @@ fn signer_postings(
                 signed.push((first..=*part.start() - 1, None));
             }
             next = part.end().checked_add(1);
-            let lookup = lookup::Request::new(statement, &entry, Occurrence::Signers, &literal);
+            let lookup = lookup::Request::account(&statement.client, Occurrence::Signers, bytes);
             signed.push((part, Some(lookup)));
         }
     }

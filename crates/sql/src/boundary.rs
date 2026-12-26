@@ -991,6 +991,7 @@ requests! {
     Seek seek(id: Handle, prefix: Vec<u8>, direction: Direction) -> ();
     NextPostings [Clone, Copy] postings(id: Handle, rows: NonZeroU32) -> (Vec<(Row, bool)>, u64);
     NextOrdinals [Clone, Copy] ordinals(id: Handle, rows: NonZeroU32) -> (Vec<import::Posting>, u64);
+    Groups [Clone, Copy] groups(id: Handle) -> (BlockSet, u64);
     StateOpen state_open(block: u32, have: Option<[u8; HASH_BYTES]>) -> Opened;
     StateGet state_get(handle: Handle, child: Option<Vec<u8>>, key: Vec<u8>) -> Option<Vec<u8>>;
     StatePage state_page(handle: Handle, child: Option<Vec<u8>>, prefix: Vec<u8>, start: Vec<u8>, bytes: u32) -> (Page, bool);
@@ -1620,6 +1621,14 @@ impl Node {
             return Err(Failure::InvalidHandle);
         };
         capture.ordinals(&view, &self.head, &self.budget, rows, charge)
+    }
+
+    fn groups(&self, request: Groups, charge: &mut Charge) -> Answer<Groups> {
+        let Groups { id } = request;
+        let Some((Capture::Postings(capture), _)) = self.captures.get(&id) else {
+            return Err(Failure::InvalidHandle);
+        };
+        capture.groups(&self.view(), &self.head, &self.budget, charge)
     }
 
     fn release(&mut self, request: Release, _charge: &Charge) -> Answer<Release> {

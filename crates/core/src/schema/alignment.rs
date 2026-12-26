@@ -48,6 +48,11 @@ impl Shape {
         Node::describe_pair(&before.root, &after.root, path)
     }
 
+    /// Whether the member at `path` is an SDK account, or an `Option` of one.
+    pub fn is_account(&self, path: &[String]) -> bool {
+        self.root.at_path(path).is_some_and(Node::is_account)
+    }
+
     /// Whether the selected fields need the runtime's error resolver.
     pub fn uses_errors(&self) -> bool {
         self.root.uses_errors(decode::ARROW)
@@ -62,13 +67,6 @@ impl Shape {
         format: Option<ss58::Format>,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
         self.root.literal(array, row, Input::NativeLiteral, format)
-    }
-
-    /// Whether the root is an SDK account, or an `Option` of one.
-    pub fn is_account(&self) -> bool {
-        let root = &self.root.kind;
-        matches!(root, Kind::Leaf(Leaf::Account))
-            || matches!(root, Kind::Option(some) if matches!(some.kind, Kind::Leaf(Leaf::Account)))
     }
 
     /// Whether both shapes admit the same values with the same encoded keys.
@@ -973,6 +971,11 @@ impl Node {
                 },
             )),
         }
+    }
+
+    fn is_account(&self) -> bool {
+        matches!(&self.kind, Kind::Leaf(Leaf::Account))
+            || matches!(&self.kind, Kind::Option(some) if matches!(some.kind, Kind::Leaf(Leaf::Account)))
     }
 
     fn at_path(&self, path: &[String]) -> Option<&Self> {

@@ -445,7 +445,7 @@ fn encode_argument(
 
 fn array(value: &ScalarValue, domain: &Column<()>) -> Result<ArrayRef> {
     let field = domain.field();
-    if domain.shape().is_account() && relation::is_binary(&value.data_type()) {
+    if domain.shape().is_account(&[]) && relation::is_binary(&value.data_type()) {
         let fixed = Field::new(
             field.name(),
             arrow::datatypes::DataType::FixedSizeBinary(crate::ss58::account_len()),

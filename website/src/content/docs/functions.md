@@ -116,6 +116,8 @@ Two table functions read the store's account index instead of scanning tables:
 - `keys(account)` returns `(block, timestamp, pallet, name, key, present)` whenever a storage key starts (`present = true`) or stops (`present = false`) naming `account` in a reversible key part. Updating the value leaves no row.
 - `events(account)` returns `(block, timestamp, event, phase, pallet, name, topics, encoded)` for every event whose payload names `account`.
 
+Comparing an account column of an `events.Pallet.Event` table with one address reads the same index.
+
 ```sql
 SELECT block, pallet, name, key, present
 FROM keys(ss58(X'fe72cf3000ee3e66c6d592a76ad140e80996406d30e64b3bdc540e401884f3a2'))

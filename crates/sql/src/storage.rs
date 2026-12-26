@@ -127,7 +127,10 @@ impl KeyPart {
         let source = value.data_type();
         let values = if source.is_nested() {
             value.to_array(1)?
-        } else if usage == KeyUse::Argument && native.is_account() && relation::is_binary(&source) {
+        } else if usage == KeyUse::Argument
+            && native.is_account(&[])
+            && relation::is_binary(&source)
+        {
             Self::input(value, &DataType::FixedSizeBinary(crate::ss58::account_len()), usage)?
         } else {
             Self::input(value, field.data_type(), usage)?

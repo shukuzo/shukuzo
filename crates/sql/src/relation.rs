@@ -6,7 +6,7 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
-use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, ScalarValue};
+use datafusion::common::{Column, DFSchema, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, Operator, utils};
@@ -736,12 +736,17 @@ fn find_address_equality(filter: &Expr) -> Option<(String, ScalarValue)> {
     None
 }
 
-fn address_side(mut target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
+/// The column and field names that `target` reads, under any casts.
+pub(crate) fn member(mut target: &Expr) -> Option<(&Column, Vec<&str>)> {
     // Bound: each pass peels one outer cast.
     while let Expr::Cast(cast) = target {
         target = &cast.expr;
     }
-    let (column, names) = history::projection::path(target)?;
+    history::projection::path(target)
+}
+
+fn address_side(target: &Expr, other: &Expr) -> Option<(String, ScalarValue)> {
+    let (column, names) = member(target)?;
     if column.name != "address" {
         return None;
     }

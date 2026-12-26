@@ -249,6 +249,25 @@ fn events_code() -> Vec<u8> {
     events_runtime(1, "Events", Some(Vec::<AccountRecord>::new().encode()))
 }
 
+/// [`events_code`] at version 2, whose accounts no index holds, for it declares their type twice.
+fn twice_declared_accounts_code() -> Vec<u8> {
+    let mut metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
+        "Events",
+        Some(Vec::<AccountRecord>::new().encode()),
+        9,
+    );
+    let mut duplicate = metadata
+        .types
+        .types
+        .iter()
+        .find(|item| item.ty.path.ident().as_deref() == Some("AccountId32"))
+        .unwrap()
+        .clone();
+    duplicate.id = u32::try_from(metadata.types.types.len()).unwrap();
+    metadata.types.types.push(duplicate);
+    shukuzo_test_support::runtime::metadata_code(2, 1, metadata.into())
+}
+
 /// [`events_code`] at `version` with its events under `event_entry`, which declares `default`.
 fn events_runtime(version: u32, event_entry: &'static str, default: Option<Vec<u8>>) -> Vec<u8> {
     records_runtime::<AccountRecord, RuntimeEvent, Transfers>(version, event_entry, default, 9)
@@ -2300,21 +2319,7 @@ async fn account_events_refuses_ineligible_middle_runtime_across_single_index_fi
     let event_source =
         frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let ok_code = events_code();
-    let mut bad_metadata = records_metadata::<AccountRecord, RuntimeEvent, Transfers>(
-        "Events",
-        Some(Vec::<AccountRecord>::new().encode()),
-        9,
-    );
-    let mut duplicate = bad_metadata
-        .types
-        .types
-        .iter()
-        .find(|item| item.ty.path.ident().as_deref() == Some("AccountId32"))
-        .unwrap()
-        .clone();
-    duplicate.id = u32::try_from(bad_metadata.types.types.len()).unwrap();
-    bad_metadata.types.types.push(duplicate);
-    let bad_code = shukuzo_test_support::runtime::metadata_code(2, 1, bad_metadata.into());
+    let bad_code = twice_declared_accounts_code();
     let ok_state = BTreeMap::from([
         (well_known_keys::CODE.to_vec(), ok_code),
         (event_source.clone(), Vec::<AccountRecord>::new().encode()),
@@ -2522,6 +2527,142 @@ async fn indexed_bodies_stream_within_batch_bytes_in_both_directions() {
         assert!(batches.len() >= 2, "{sql} expected multiple batches, got {}", batches.len());
         let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
         assert_eq!(event_block_indices(&rows), expected, "{sql}");
+    }
+}
+
+const FOUR: [AccountId32; 4] = [
+    AccountId32::new([3; 32]),
+    AccountId32::new([5; 32]),
+    AccountId32::new([7; 32]),
+    AccountId32::new([9; 32]),
+];
+
+/// Transfers among three of four accounts in blocks 4093 to 4096, the last under `last_code`.
+fn transfers_store(last_code: Vec<u8>) -> (Scratch, Arc<Store>) {
+    let [alice, bob, carol, _] = FOUR;
+    let transfer = |from: &AccountId32, to: &AccountId32| Transfers::Transfer {
+        from: from.clone(),
+        to: to.clone(),
+        amount: 1,
+    };
+    let events = [
+        vec![transfer(&carol, &alice)],
+        vec![transfer(&alice, &bob), Transfers::Endowed(Some(carol.clone()))],
+        vec![transfer(&bob, &carol), transfer(&alice, &alice)],
+        vec![transfer(&bob, &bob)],
+    ];
+    let entry = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let mut states = events.map(|events| {
+        let events = events.into_iter().map(|event| AccountRecord {
+            phase: Phase::ApplyExtrinsic(0),
+            event: RuntimeEvent::Balances(event),
+            topics: Vec::new(),
+        });
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), events_code()),
+            (entry.clone(), events.collect::<Vec<_>>().encode()),
+        ])
+    });
+    let _ = states[2].insert(well_known_keys::CODE.to_vec(), last_code);
+    let (directory, store, _, _) = tests::bootstrapped(
+        events_code(),
+        Vec::from(states),
+        [const { Vec::new() }; 4],
+        &tests::Setup { format: Some(42), snapshots: &[], close: true },
+    );
+    (directory, store)
+}
+
+/// A filter that names one account reads the blocks whose events name it, and holds on the rows it
+/// holds on when every event of the arm is read.
+#[tokio::test]
+async fn a_filter_on_an_account_reads_the_blocks_that_name_it() {
+    let (_directory, store) = transfers_store(events_code());
+    let [alice, bob, carol, dave] =
+        FOUR.map(|account| account.to_ss58check_with_version(42_u16.into()));
+    for (table, filter, blocks, rows) in [
+        ("Transfer", format!("value.\"from\" = '{alice}'"), 3, 2),
+        ("Transfer", format!("'{carol}' = value.\"to\" AND value.amount = 1"), 2, 1),
+        ("Transfer", format!("value.\"from\" = '{alice}' OR value.\"to\" = '{alice}'"), 3, 3),
+        ("Transfer", format!("value.\"to\" IN ('{dave}')"), 0, 0),
+        ("Transfer", format!("value.\"from\" = '{alice}' OR value.\"from\" = '{bob}'"), 4, 4),
+        ("Transfer", format!("value.\"from\" = '{alice}' OR value.amount = 1"), 4, 5),
+        ("Transfer", format!("value.\"from\" <> '{alice}'"), 4, 3),
+        ("Transfer", String::from("value.\"from\" = 'alice'"), 4, 0),
+        ("Endowed", format!("value._0 = '{carol}'"), 1, 1),
+    ] {
+        for tail in ["ORDER BY block, event", "ORDER BY block DESC, event DESC"] {
+            let answer = async |filter: &str| {
+                let session = tests::session(&store).await;
+                let sql = format!(
+                    "SELECT block, event, value FROM events.Balances.{table} WHERE block BETWEEN 4093 AND 4096 AND {filter} {tail}"
+                );
+                (tests::ordered_rows(&session, &sql).await, session.control().blocks_read())
+            };
+            let (found, read) = answer(&format!("({filter})")).await;
+            assert_eq!((read, found.num_rows()), (blocks, rows), "{filter} {tail}");
+            assert_eq!(found, answer(&format!("({filter}) IS TRUE")).await.0, "{filter} {tail}");
+        }
+    }
+}
+
+/// A runtime without an account index answers from the event's own postings, the others still from
+/// the account's.
+#[tokio::test]
+async fn a_filter_on_an_account_reads_runtimes_without_its_index() {
+    let (_directory, store) = transfers_store(twice_declared_accounts_code());
+    let [_, bob, _, dave] = FOUR.map(|account| account.to_ss58check_with_version(42_u16.into()));
+    // Block 4095 is the one whose runtime has none.
+    for (account, blocks, read) in [(bob, [4095, 4096].as_slice(), 3), (dave, [].as_slice(), 1)] {
+        for order in ["ASC", "DESC"] {
+            let session = tests::session(&store).await;
+            let rows = tests::ordered_rows(
+                &session,
+                &format!(
+                    "SELECT block FROM events.Balances.Transfer WHERE block BETWEEN 4093 AND 4096 AND value.\"from\" = '{account}' ORDER BY block {order}"
+                ),
+            )
+            .await;
+            let mut found = rows.column(0).as_primitive::<UInt32Type>().values().to_vec();
+            found.sort_unstable();
+            assert_eq!(found, blocks, "{account} {order}");
+            assert_eq!(session.control().blocks_read(), read, "{account} {order}");
+        }
+    }
+}
+
+/// Read newest first past the blocks kept, a filter on an account answers the rows and ends with
+/// the error of the scan that reads every event of the arm.
+#[tokio::test]
+async fn a_filter_on_an_account_ends_where_history_does() {
+    let (_directory, store) = transfers_store(events_code());
+    let alice = FOUR[0].to_ss58check_with_version(42_u16.into());
+    // The store starts at the state of 4092, and later keeps no block before 4094.
+    for (first, kept, missing) in [(4080, 4080, 4092), (4093, 4094, 4093)] {
+        if kept > first {
+            store.record_first_kept_test(kept).unwrap();
+        }
+        for test in ["", "IS TRUE"] {
+            let session = tests::session(&store).await;
+            let sql = format!(
+                "SELECT block FROM events.Balances.Transfer WHERE block BETWEEN {first} AND 4096 AND (value.\"from\" = '{alice}') {test} ORDER BY block DESC"
+            );
+            let mut stream = session.stream(&sql, Vec::new()).await.unwrap();
+            let mut found = Vec::new();
+            let refused = loop {
+                match stream.try_next().await {
+                    Ok(Some(rows)) => {
+                        found.extend_from_slice(
+                            rows.column(0).as_primitive::<UInt32Type>().values(),
+                        );
+                    }
+                    Ok(None) => panic!("{sql}"),
+                    Err(error) => break crate::error::wording(&error).to_string(),
+                }
+            };
+            assert_eq!(found, [4095, 4094], "{sql}");
+            assert_eq!(refused, format!("events: no history is kept at block {missing}"), "{sql}");
+        }
     }
 }
 

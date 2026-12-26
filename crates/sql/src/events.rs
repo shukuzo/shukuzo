@@ -294,6 +294,7 @@ impl Run {
     fn cursor(
         &self,
         prepared: &mut lookup::Prepared,
+        account: Option<&Arc<Request>>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<Option<lookup::PostingCursor>> {
         let blocks = self.blocks.clone();
@@ -305,7 +306,11 @@ impl Run {
             Selected::Arm(tags) => Some(tags.as_slice()),
             Selected::All => None,
         };
-        prepared.enter(blocks, Some(self.source()), member, control).map(Some)
+        let cursor = prepared.enter(blocks, Some(self.source()), member, control)?;
+        match account {
+            Some(request) => cursor.through(request).map(Some),
+            None => Ok(Some(cursor)),
+        }
     }
 
     fn new(blocks: RangeInclusive<u32>, outcomes: Outcomes) -> Self {
@@ -822,9 +827,17 @@ impl TableProvider for EventsTable {
             matches!(mode, ScanMode::Indexed(_))
                 && filter.column_refs().iter().all(|column| posted(&column.name))
         });
+        let account = match &self.input.typed {
+            Some(runs) => runs.account(filters)?,
+            None => None,
+        };
+        let client = &self.input.reader.client;
+        let account =
+            account.map(|account| Arc::new(Request::account(client, Occurrence::Events, account)));
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
             mode,
+            account,
             output: Arc::new(Projection { schema: projected_schema, value: self.output.clone() }),
             posted: Predicate::compile(state, &self.schema, of_postings.into_iter())?,
             predicate: Predicate::compile(state, &self.schema, of_events.into_iter())?,
@@ -842,6 +855,8 @@ impl TableProvider for EventsTable {
 pub(crate) struct EventsScan {
     input: Arc<Input>,
     mode: ScanMode,
+    /// The account that every row passing the filters names, in a scan of one arm.
+    account: Option<Arc<Request>>,
     output: Arc<Projection>,
     /// The filters that an event's posting answers, for a scan that reads postings.
     posted: Option<Arc<Predicate>>,
@@ -1785,7 +1800,8 @@ fn next_indexed_batch(
         let Some((entry, cursor)) = &mut state.cursor else {
             let Some(block) = state.prepared.block()? else { return Ok(None) };
             let run = scan.indexed_run(block, &state.prepared)?;
-            let cursor = run.cursor(&mut state.prepared, control.cloned())?;
+            let cursor =
+                run.cursor(&mut state.prepared, scan.account.as_ref(), control.cloned())?;
             state.cursor =
                 cursor.map(|cursor| (run.source(), cursor.grouped(scan.limit, state.batch_rows)));
             continue;
@@ -1803,6 +1819,8 @@ fn next_indexed_batch(
             }
             let compiled = state.compiled.as_mut().expect("compiled for matched block");
             let mut postings = cursor.page(&compiled.run.blocks)?;
+            let selected = compiled.records.selected;
+            postings.retain(|posting| selected.matches(&posting.tags));
             compiled.decoding.retain(&scan.input.reader.client, &mut postings)?;
             state.postings = postings.into_iter();
             continue;

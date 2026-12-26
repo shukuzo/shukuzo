@@ -14,7 +14,8 @@ use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{
-    Answer, BlockHeaders, Blocks, Failure, Handle, NextOrdinals, NextPostings, Reads, Wanted,
+    Answer, BlockHeaders, Blocks, Failure, Groups, Handle, NextOrdinals, NextPostings, Reads,
+    Wanted,
 };
 use crate::history;
 
@@ -363,6 +364,33 @@ impl Postings {
             Ok(false)
         })?;
         Ok((rows, read))
+    }
+
+    /// The blocks left to read, without the groups of them that hold no posting.
+    pub(crate) fn groups(
+        &self,
+        view: &ReadView,
+        head: &Finalized,
+        budget: &Arc<Budget>,
+        charge: &mut Charge,
+    ) -> Answer<Groups> {
+        let Some(PostingSeek { prefix, blocks, .. }) = &self.seek else {
+            return Err(Failure::InvalidHandle);
+        };
+        let index = self.open(view, head, self.direction, budget)?;
+        let mut groups = Vec::new();
+        let mut read = 0;
+        for range in blocks.ranges() {
+            let mut cursor =
+                index.cursor_in(range, prefix, Direction::Forward, usize::MAX, charge)?;
+            // Bound: each pass takes one group of the range.
+            while let Some(group) = cursor.group(&index, charge) {
+                charge.reserve(&mut groups, 1)?;
+                groups.push(group?);
+            }
+            read += cursor.read_bytes();
+        }
+        Ok((groups.into_iter().collect(), read))
     }
 
     /// Calls `read` with a cursor over one range after the other, while it answers that it read

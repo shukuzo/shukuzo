@@ -47,6 +47,13 @@ impl Request {
         }
     }
 
+    /// The occurrences of the account whose public key is `account`.
+    pub(crate) fn account(client: &Arc<Client>, occurrence: Occurrence, account: [u8; 32]) -> Self {
+        let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
+        let value = ScalarValue::FixedSizeBinary(32, Some(Vec::from(account)));
+        Self { client: Arc::clone(client), occurrence, typed: Some((entry, value)) }
+    }
+
     pub(crate) fn member(client: &Arc<Client>, occurrence: Occurrence) -> Arc<Self> {
         Arc::new(Self { client: Arc::clone(client), occurrence, typed: None })
     }
@@ -251,6 +258,36 @@ impl PostingCursor {
 
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.prefix
+    }
+
+    /// The postings of `request` in the groups of blocks that hold this cursor's, all of one
+    /// runtime, or this cursor where the index of `request` does not cover those blocks.
+    pub(crate) fn through(self, request: &Request) -> Result<Self> {
+        let client = self.client();
+        let (blocks, read) = client.groups(self.index.id).map_err(failure)?;
+        if let Some(control) = &self.control {
+            control.add_bytes_fetched(read);
+        }
+        if blocks.is_empty() {
+            return Ok(self);
+        }
+        let hull = blocks.hull();
+        let (entry, value) = request.typed.as_ref().expect("a typed index");
+        let found =
+            client.prepare_lookup(entry.clone(), request.occurrence, blocks, self.direction);
+        let found = match found {
+            Err(Failure::UnknownIndex(_) | Failure::MissingIndexRows { index: _, block: _ }) => {
+                return Ok(self);
+            }
+            found => found.map_err(failure)?,
+        };
+        let index = Capture { client: Arc::clone(client), id: found.id };
+        if found.blocks != hull {
+            return Ok(self);
+        }
+        let prefix = encode(&index, value, *hull.start())?;
+        client.seek(index.id, prefix.clone(), self.direction).map_err(failure)?;
+        Ok(Self { index, blocks: hull, prefix, ..self })
     }
 
     pub(crate) fn rows(&self, limit: NonZeroU32) -> Result<Vec<(file::Row, bool)>> {
