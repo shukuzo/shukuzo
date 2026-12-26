@@ -408,8 +408,9 @@ impl Graph {
         Ok(Self::changes_in(2 * self.entries.len(), budget)?.updates)
     }
 
-    /// The exact bound on the status changes an admission can make without future promotions or
-    /// existing ready dependencies; `None` where only the general bound, two per entry, holds.
+    /// The exact bound on the status changes an admission can make in a queue within its limit,
+    /// without future promotions or existing ready dependencies; `None` where only the general
+    /// bound, two per entry, holds.
     pub(crate) fn admission_statuses(&self, bytes: usize) -> Option<usize> {
         let room = self.ready_limit.total_bytes.saturating_sub(self.status.ready_bytes);
         if self.status.future != 0 || bytes > room {
@@ -420,7 +421,11 @@ impl Graph {
             return Some(2);
         }
         // reason: count pressure removes at most one old root and the candidate that needs it.
-        if self.edge_count > 0 { None } else { Some(3) }
+        if self.status.ready == self.ready_limit.count && self.edge_count == 0 {
+            Some(3)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn entries_and_candidate(&self) -> usize {
