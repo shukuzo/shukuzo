@@ -9,7 +9,6 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Int64Type, TimestampMillisecondType, UInt32Type};
 use datafusion::catalog::{MemTable, TableProvider as _};
-use datafusion::common::DataFusionError;
 use datafusion::common::tree_node::TreeNode as _;
 use datafusion::prelude::SessionContext;
 use frame_metadata::v15;
@@ -48,13 +47,12 @@ fn refused<T>(
     kind: ErrorKind,
     expected: fn(&shukuzo_store::StoreError) -> bool,
 ) {
-    let Err(DataFusionError::Context(_, error)) = result else {
+    let Err(refusal) = result else {
         panic!("a block refusal");
     };
-    let DataFusionError::External(error) = *error else {
-        panic!("a store refusal");
-    };
-    let error = error.downcast_ref::<shukuzo_store::StoreError>().unwrap();
+    let refusal: &dyn core::error::Error = &refusal;
+    let mut causes = core::iter::successors(Some(refusal), |error| error.source());
+    let error = causes.find_map(|error| error.downcast_ref::<shukuzo_store::StoreError>()).unwrap();
     assert_eq!(error.kind(), kind, "{error}");
     assert!(expected(error), "{error:?}");
 }

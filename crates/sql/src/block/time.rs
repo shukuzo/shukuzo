@@ -18,7 +18,7 @@ use shukuzo_store::{Clock, StoreError};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{Client, Failure};
-use crate::error::{self, SqlError};
+use crate::error::{self, Place as _, SqlError};
 use crate::relation::{self, Exact, Span};
 use crate::session::arithmetic;
 
@@ -116,7 +116,7 @@ pub(crate) fn from(client: &Client) -> Result<u32> {
 }
 
 fn timestamp(failure: Failure) -> DataFusionError {
-    failure.into_error().context("timestamp")
+    failure.into_error().at("timestamp")
 }
 
 /// Refuses `reached` when it begins below the blocks whose time the node can state.

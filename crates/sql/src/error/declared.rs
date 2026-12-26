@@ -8,7 +8,7 @@ use shukuzo_store::StoreError;
 use shukuzo_store::code::declared::{Held, Kind, Outcomes, Run, Runtime, Unread};
 
 use crate::boundary::Client;
-use crate::error::{self, SqlError};
+use crate::error::{self, Place as _, SqlError};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Rule {
@@ -136,7 +136,7 @@ fn missing_runtime(client: &Client, operation: &'static str, block: u32) -> Data
     let error = match client.selection(block) {
         Ok((_, Runtime::Missing)) => StoreError::MissingMetadata { block },
         Ok((_, Runtime::Read(_) | Runtime::Unread(_))) => StoreError::RecordMismatch,
-        Err(error) => return error.into_error().context(operation),
+        Err(error) => return error.into_error().at(operation),
     };
     error::external(operation)(error)
 }

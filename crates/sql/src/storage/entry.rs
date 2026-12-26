@@ -11,10 +11,11 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::{StoreError, code, file};
 
+use crate::error::{self, Place as _};
+use crate::errors;
 use crate::session::control::StatementControl;
 use crate::storage::declared::selection;
 use crate::storage::{Aligned, Declaration, Declared, KeyPart, KeyUse};
-use crate::{error, errors};
 
 /// One entry, typed at the session block, with the history that encodes its keys and values.
 pub(crate) struct Reader<'query> {
@@ -99,10 +100,10 @@ impl Reader<'_> {
                 active = value.run;
             }
             let resolver = errors.as_mut().map(|errors| (value.block, errors.as_resolver()));
-            let (next, rest) =
-                decoder.append_with(bytes, resolver).map_err(invalid).map_err(|error| {
-                    error.context(format!("{} at block {}", self.name, value.block))
-                })?;
+            let (next, rest) = decoder
+                .append_with(bytes, resolver)
+                .map_err(invalid)
+                .map_err(|error| error.at(format!("{} at block {}", self.name, value.block)))?;
             if !rest.is_empty() {
                 return Err(DataFusionError::Execution(format!(
                     "{} at block {} leaves {} undecoded bytes",

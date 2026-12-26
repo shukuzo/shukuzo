@@ -20,6 +20,7 @@ use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys;
 
 use crate::block::set::BlockSet;
+use crate::error::Place as _;
 use crate::history::tests::bodies::{self, Call, EventRecord, Ledger};
 use crate::history::tests::{self, runtimes};
 use crate::session::Session;
@@ -765,7 +766,7 @@ fn records_with<
         &mut reply,
         None,
     )
-    .map_err(|failure| failure.context(format!("events at block {block}")))?;
+    .map_err(|failure| failure.at(format!("events at block {block}")))?;
     let payload = rows.pop().flatten().map(|row| row.payload);
     let scan = run.scan(reader)?;
     crate::events::records_from_row(&scan, block, payload, witnesses)?.walk(each)

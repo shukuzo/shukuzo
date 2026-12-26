@@ -36,6 +36,7 @@ use sp_core::H256;
 
 use crate::block::set::BlockSet;
 use crate::boundary::Client;
+use crate::error::Place as _;
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
@@ -459,7 +460,7 @@ impl BlocksTable {
                 let number = self
                     .client
                     .numbers(vec![hash])
-                    .map_err(|failure| failure.into_error().context("blocks"))?
+                    .map_err(|failure| failure.into_error().at("blocks"))?
                     .pop()
                     .expect("one answer for the requested hash");
                 blocks = match number {
@@ -728,7 +729,7 @@ impl BlocksTable {
             let id = self
                 .client
                 .history(vec![request])
-                .map_err(|failure| failure.into_error().context("tables"))?;
+                .map_err(|failure| failure.into_error().at("tables"))?;
             *input.source = Some((
                 history::Capture { client: Arc::clone(&self.client), id },
                 input.file.clone(),
@@ -743,7 +744,7 @@ impl BlocksTable {
         let (rows, (requested, payloads, decodes)) = self
             .client
             .headers(capture.id, ranges, self.direction())
-            .map_err(|failure| failure.into_error().context("block"))?;
+            .map_err(|failure| failure.into_error().at("block"))?;
         input.record(&[requested, payloads, decodes]);
         input.held = rows;
         Ok(())

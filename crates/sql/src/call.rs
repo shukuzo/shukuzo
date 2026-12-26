@@ -27,8 +27,9 @@ use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_wasm_form::FormFile;
 
 use crate::boundary::{Calls, Client, Failure, Remote};
+use crate::error::{self, Place as _};
 use crate::session::control::StatementControl;
-use crate::{block, error, relation, storage};
+use crate::{block, relation, storage};
 
 mod declared;
 #[expect(
@@ -928,7 +929,7 @@ fn values(
                 .client
                 .require_state_range(block..=block)
                 .map_err(Failure::into_error)
-                .map_err(|error| error.context(format!("{request} at block {block}")))?;
+                .map_err(|error| error.at(format!("{request} at block {block}")))?;
         }
         let Some((index, input)) = encoded? else {
             outputs.push(None);
@@ -938,7 +939,7 @@ fn values(
             .runtime
             .lock()
             .invoke(&scope.client, request, block, methods.method(), &input)
-            .map_err(|error| error.context(format!("{request} at block {block}")))?;
+            .map_err(|error| error.at(format!("{request} at block {block}")))?;
         outputs.push(Some((block, index, output)));
     }
     decode(methods, request, scope, &outputs)
@@ -980,9 +981,9 @@ fn decode(
             builder = builder.bind(program).map_err(error::external("runtime call"))?;
             active = (span.clone(), *sig);
         }
-        let (next, rest) = builder.append_with(value, resolver).map_err(|error| {
-            invalid_result(error).context(format!("{request} at block {block}"))
-        })?;
+        let (next, rest) = builder
+            .append_with(value, resolver)
+            .map_err(|error| invalid_result(error).at(format!("{request} at block {block}")))?;
         if !rest.is_empty() {
             return Err(DataFusionError::Execution(format!(
                 "{request} at block {block}: runtime call result leaves {} undecoded bytes",

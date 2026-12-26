@@ -10,7 +10,7 @@ use shukuzo_store::code;
 use shukuzo_store::code::declared::{Definition, Held, Kind, References, Runtime, Storage, Unread};
 
 use crate::boundary::Client;
-use crate::error;
+use crate::error::{self, Place as _};
 
 /// One change of a storage name, before binding the executing runtime's outers.
 pub(crate) struct Declaration {
@@ -313,7 +313,7 @@ impl Declared {
         for (position, (first, row)) in self.rows.0.iter().enumerate().take(index).rev() {
             let declared = match row {
                 Row::Unread(reason) => {
-                    return Err(self.unread(name, *first, Some(reason))?.context(context));
+                    return Err(self.unread(name, *first, Some(reason))?.at(context));
                 }
                 Row::Untyped => return Err(missing_owner(name, *first)),
                 Row::Typed { declared: Some(declared), retained: _ }
@@ -332,7 +332,7 @@ impl Declared {
                 if matches!(runtime, Runtime::Missing) {
                     return Err(missing_owner(name, *blocks.start()));
                 }
-                return Err(self.unread(name, *gap.end(), None)?.context(context));
+                return Err(self.unread(name, *gap.end(), None)?.at(context));
             }
             return Ok(Arc::clone(declared));
         }

@@ -13,11 +13,12 @@ use shukuzo_store::{StoreError, file};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{self, Client, Failure};
+use crate::error::{self, Place as _};
 use crate::history::{self, Capture};
 use crate::pruning::Pruning;
+use crate::relation;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{error, relation};
 
 const MAX_POSTINGS: NonZeroU32 = NonZeroU32::new(file::PAGE_ROWS).expect("a page holds postings");
 pub(crate) struct Prepared {
@@ -158,7 +159,7 @@ impl Prepared {
             return Err(unindexed(&self.request, block)?);
         }
         if let Failure::MissingHistory(_) = error {
-            return Err(error.into_error().context(self.request.source_name()));
+            return Err(error.into_error().at(self.request.source_name()));
         }
         Err(failure(error))
     }
@@ -190,7 +191,7 @@ impl Prepared {
             let name = request.source_name();
             let (span, refusal) = client
                 .kept_extent(source, blocks, direction)
-                .map_err(|error| error.into_error().context(name))?;
+                .map_err(|error| error.into_error().at(name))?;
             self.refuse(refusal, &span);
             blocks = span;
         }
@@ -230,7 +231,7 @@ fn failure(error: Failure) -> DataFusionError {
     if matches!(error, Failure::MissingIndexRows { index: _, block: _ } | Failure::KeysPending(_)) {
         return error.into_error();
     }
-    error.into_error().context("lookup")
+    error.into_error().at("lookup")
 }
 
 /// One seek in the runtime the scan has entered.
@@ -276,7 +277,7 @@ impl PostingCursor {
                 .index
                 .client
                 .source_names(self.index.id, block)
-                .map_err(|error| error.into_error().context("index key name"))?;
+                .map_err(|error| error.into_error().at("index key name"))?;
             if previous {
                 self.previous = Some(index);
             } else {
@@ -380,7 +381,7 @@ fn encode(index: &Capture, value: &ScalarValue, block: u32) -> Result<Vec<u8>> {
     let declarations = index.client.encoding(index.id, block).map_err(failure)?;
     let encoding = declarations.encoding().map_err(error::external("lookup"))?;
     let typed = literal(value, encoding.field())
-        .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
+        .map_err(|error| error.at(format!("invalid lookup value at block {block}")))?;
     let ss58 = index.client.format();
     let [_, Some(prefix)] =
         encoding.prefixes(typed.as_ref(), 0, ss58).map_err(error::external("lookup"))?

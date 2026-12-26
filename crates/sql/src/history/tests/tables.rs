@@ -1881,6 +1881,21 @@ async fn refusals_say_what_was_written_and_what_to_write() {
     }
 }
 
+/// The rule and the expression of the engine that met a failure are not told with it.
+#[tokio::test]
+async fn a_failure_reads_as_its_cause_alone() {
+    let (_directory, store) = tests::point_read::stored(2);
+    let session = tests::session(&store).await;
+    let error = session
+        .schema("SELECT value FROM Measure.Map WHERE key_0 = 'abc'", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "Cannot cast string 'abc' to value of UInt32 type"
+    );
+}
+
 #[tokio::test]
 async fn unsupported_versions_fail_before_table_resolution() {
     let (_directory, store) = tests::point_read::stored(2);

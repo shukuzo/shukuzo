@@ -34,11 +34,12 @@ use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::block::set::BlockSet;
 use crate::boundary::{Client, Handle};
+use crate::error::{self, Place as _};
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, error, relation, session, status, table};
+use crate::{block, relation, session, status, table};
 
 mod batches;
 mod decode;
@@ -196,6 +197,36 @@ pub(crate) struct Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         let (Ok(()) | Err(_)) = self.client.release(self.id);
+    }
+}
+
+impl Capture {
+    pub(crate) fn history(
+        client: &Arc<Client>,
+        entry: &Entry,
+        blocks: RangeInclusive<u32>,
+        operation: &'static str,
+    ) -> Result<Self> {
+        let input = crate::boundary::scan::requested(entry, blocks);
+        let id = client.history(vec![input]).map_err(|error| error.into_error().at(operation))?;
+        Ok(Self { client: Arc::clone(client), id })
+    }
+
+    /// A capture for `blocks`, and the part of it that holds the first of them in reading order:
+    /// that one alone when no part does, so that its read refuses it.
+    pub(crate) fn entered(
+        client: &Arc<Client>,
+        entry: &Entry,
+        blocks: &BlockSet,
+        direction: Direction,
+        relation: &'static str,
+    ) -> Result<(Self, RangeInclusive<u32>)> {
+        let hull = blocks.hull();
+        let captured = Self::history(client, entry, hull.clone(), relation)?;
+        let covered = client
+            .enter(captured.id, entry.clone(), hull, direction)
+            .map_err(|error| error.into_error().at(relation))?;
+        Ok((captured, covered))
     }
 }
 
@@ -941,7 +972,7 @@ impl ExecutionPlan for Scan {
                 Some(targets.len())
             } else if self.predicate.is_none() && self.pruning.is_empty() {
                 let stored = self.source.client.stored_rows(entry.clone(), *block);
-                let stored = stored.map_err(|error| error.into_error().context("storage"))?;
+                let stored = stored.map_err(|error| error.into_error().at("storage"))?;
                 stored.map(|rows| usize::try_from(rows).expect("a count fits memory"))
             } else {
                 None

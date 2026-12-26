@@ -41,12 +41,13 @@ use shukuzo_store::{StoreError, schema};
 use crate::block::set::BlockSet;
 use crate::boundary::Client;
 use crate::calls::{self, Selected};
+use crate::error::{self, Place as _};
 use crate::lookup::{self, Request};
 use crate::predicate::{self, Predicate};
 use crate::pruning::Pruning;
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, error, history, status, storage, table};
+use crate::{block, history, status, storage, table};
 
 /// Maximum same-run blocks resolved in one batched `AsOf` pair lookup.
 const INDEXED_PAIR_BATCH_LEN: usize = 64;
@@ -374,13 +375,13 @@ pub(crate) fn fields(client: &Client, head: u32, arm: Option<&calls::Arm>) -> Re
     let blocks = head..=head;
     let sources = client
         .timeline(Kind::Sources, String::new(), String::new(), blocks.clone())
-        .map_err(|failure| failure.into_error().context("events"))?;
+        .map_err(|failure| failure.into_error().at("events"))?;
     let Some(source) = sources.last().and_then(|row| row.sources().0) else {
         return Ok(base_schema());
     };
     let rows = client
         .timeline(Kind::Storage, source.pallet.clone(), source.name.clone(), blocks)
-        .map_err(|failure| failure.into_error().context("events"))?;
+        .map_err(|failure| failure.into_error().at("events"))?;
     let Some(Ok(Some(definition))) =
         rows.last().map(shukuzo_store::code::declared::Row::definition)
     else {
@@ -1477,6 +1478,14 @@ impl EventsStream {
             .map_err(error::remote("events"))?;
         let blocks = blocks.within(&covered);
         let span = blocks.hull();
+        reader
+            .client
+            .require_state_range(span.clone())
+            .map_err(|failure| failure.into_error().at("events"))?;
+        reader
+            .client
+            .require(captured.id, BTreeSet::from([entry.clone()]), span.clone())
+            .map_err(error::remote("events"))?;
         let _ = self.remaining.take(usize::MAX, &span, direction);
         let (first, last) = (*span.start(), *span.end());
         let mut values = VecDeque::new();
@@ -1527,7 +1536,7 @@ impl EventsStream {
             self.control.as_deref(),
         )
         .map_err(|failure| match blocks.clone().next() {
-            Some(first) => failure.context(format!("events at block {first}")),
+            Some(first) => failure.at(format!("events at block {first}")),
             None => failure,
         })?;
         let mut values = VecDeque::with_capacity(rows.len());
@@ -1799,7 +1808,7 @@ fn next_indexed_batch(
                 &mut state.reply,
                 control.map(AsRef::as_ref),
             )
-            .map_err(|failure| failure.context(format!("events at block {first}")))?;
+            .map_err(|failure| failure.at(format!("events at block {first}")))?;
             // reason: `as_of_blocks` returns one slot per submitted block in order.
             for ((block, postings), row) in items.iter().zip(&stored) {
                 let payload = row.map(|found| found.payload);

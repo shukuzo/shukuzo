@@ -115,6 +115,43 @@ impl fmt::Display for SqlError {
 
 impl error::Error for SqlError {}
 
+/// A failure and the place of this crate that met it, which its reader is told. The engine names
+/// places too, the rules of its optimizer, in a [`DataFusionError::Context`]: those say nothing to
+/// the statement's author.
+#[derive(Debug)]
+struct Placed {
+    place: String,
+    cause: DataFusionError,
+}
+
+impl fmt::Display for Placed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.place, self.cause)
+    }
+}
+
+impl error::Error for Placed {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Names the place a failure was met in.
+pub(crate) trait Place {
+    fn at<Name>(self, place: Name) -> Self
+    where
+        String: From<Name>;
+}
+
+impl Place for DataFusionError {
+    fn at<Name>(self, place: Name) -> Self
+    where
+        String: From<Name>,
+    {
+        Self::External(Box::new(Placed { place: String::from(place), cause: self }))
+    }
+}
+
 /// A statement's failure as its author reads it, and the class the transport answers it with.
 #[derive(Debug)]
 pub(crate) struct Refusal {
@@ -224,10 +261,7 @@ fn engine(failure: &DataFusionError, depth: Depth) -> Refusal {
             Refusal::new(Code::ResourceExhausted, String::from(text))
         }
         DataFusionError::External(source) => words(source.as_ref(), depth),
-        DataFusionError::Context(operation, cause) => {
-            let Refusal { code, text } = words(cause.as_ref(), depth);
-            Refusal::new(code, format!("{operation}: {text}"))
-        }
+        DataFusionError::Context(_, cause) => words(cause.as_ref(), depth),
         DataFusionError::Diagnostic(diagnostic, cause) => {
             let ambiguous = matches!(
                 cause.as_ref(),
@@ -377,6 +411,10 @@ fn words(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
     if let Some(source) = failure.downcast_ref::<ArrowError>() {
         return arrow(source, below);
     }
+    if let Some(Placed { place, cause }) = failure.downcast_ref::<Placed>() {
+        let Refusal { code, text } = engine(cause, below);
+        return Refusal::new(code, format!("{place}: {text}"));
+    }
     if let Some(status) = failure.downcast_ref::<Status>() {
         return Refusal::new(status.code(), String::from(status.message()));
     }
@@ -395,8 +433,9 @@ fn words(failure: &(dyn error::Error + 'static), depth: Depth) -> Refusal {
 }
 
 pub(crate) fn named(name: &str, failure: DataFusionError) -> DataFusionError {
-    // A Context names the place that raised it, never the declaration; Plan and Undeclared carry it.
-    if matches!(failure, DataFusionError::Context(_, _)) { failure.context(name) } else { failure }
+    // A place is never the declaration; Plan and Undeclared carry it.
+    let placed = matches!(&failure, DataFusionError::External(source) if source.is::<Placed>());
+    if placed { failure.at(name) } else { failure }
 }
 
 /// Restores a statement failure with the operation that issued the request.
@@ -410,7 +449,7 @@ pub(crate) fn at(failure: crate::boundary::Failure, operation: &str) -> DataFusi
     if matches!(failure, crate::boundary::Failure::Limit | crate::boundary::Failure::Closed) {
         failure.into_error()
     } else {
-        failure.into_error().context(operation)
+        failure.into_error().at(operation)
     }
 }
 
@@ -422,7 +461,7 @@ pub(crate) fn contextual(error: StoreError, context: String) -> DataFusionError 
         | ErrorKind::Newer
         | ErrorKind::Source
         | ErrorKind::Request
-        | ErrorKind::Unavailable => converted(error).context(context),
+        | ErrorKind::Unavailable => converted(error).at(context),
     }
 }
 
@@ -431,7 +470,7 @@ pub(crate) fn external<E>(operation: &'static str) -> impl Fn(E) -> DataFusionEr
 where
     Box<dyn error::Error + Send + Sync>: From<E>,
 {
-    move |failure| converted(failure).context(operation)
+    move |failure| converted(failure).at(operation)
 }
 
 /// Converts an invariant failure of this crate into an external `DataFusionError` carrying no

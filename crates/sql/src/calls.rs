@@ -19,9 +19,10 @@ use shukuzo_store::code::declared::{Definition, Held, Kind, Unread};
 use shukuzo_store::import::Direction;
 
 use crate::boundary::Client;
+use crate::error::{self, Place as _};
 use crate::errors::{Errors, ResolutionPoint};
 use crate::predicate::{self, Predicate};
-use crate::{error, relation, storage};
+use crate::{relation, storage};
 
 /// One run of an arm. Its indices can change at the next declaration of the same name.
 pub(crate) struct Payload {
@@ -51,9 +52,7 @@ impl Payload {
                 Some((origin, reports)) => decoder.append_call(payload, origin, reports, resolver),
                 None => decoder.append_with(payload, resolver),
             }
-            .map_err(|failure| {
-                error::external("payload")(failure).context(format!("block {block}"))
-            })?;
+            .map_err(|failure| error::external("payload")(failure).at(format!("block {block}")))?;
             if !rest.is_empty() {
                 return Err(DataFusionError::Execution(format!(
                     "payload at block {block} leaves {} undecoded bytes",
@@ -192,7 +191,7 @@ impl Arm {
                 String::from(self.name.table()),
                 block..=block,
             )
-            .map_err(|failure| failure.into_error().context("declarations"))?;
+            .map_err(|failure| failure.into_error().at("declarations"))?;
         Ok(rows.pop().expect("a point has a declaration outcome").1)
     }
 
@@ -599,7 +598,7 @@ impl Source {
                     self.programs.emit(&input, &mut result, limit - start, &mut columns)
                 })
                 .map_err(|failure| {
-                    error::external("calls")(failure).context(format!("block {block}"))
+                    error::external("calls")(failure).at(format!("block {block}"))
                 })??;
             if let Some(parents) = &mut result.parents {
                 parents.resize(result.count, u32::try_from(row).expect("a batch fits in u32"));

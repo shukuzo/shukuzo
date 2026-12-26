@@ -27,10 +27,11 @@ use shukuzo_store::code::declared::{Definition, Kind, Method, References, ValueU
 
 use crate::block::set::BlockSet;
 use crate::boundary::{Client, Handle, LayoutRequest};
+use crate::error::{self, Place as _};
 use crate::errors::Errors;
 use crate::relation::{self, Exact};
 use crate::session::execution::reader::{Reader, Source};
-use crate::{error, export, preparation, storage, table};
+use crate::{export, preparation, storage, table};
 
 const KINDS: [(Kind, &str); 7] = [
     (Kind::Storage, "entry"),
@@ -463,7 +464,7 @@ impl<'declaration> Pending<'declaration> {
         };
         let block = storage::Rows::first_block(*step.states.start());
         let text = Row::value(&binding, item.bytes, block, &scan.client).map_err(|failure| {
-            failure.context(format!(
+            failure.at(format!(
                 "{}.{} at blocks {} to {}",
                 self.row.pallet,
                 self.row.name,

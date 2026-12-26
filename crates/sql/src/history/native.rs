@@ -23,10 +23,11 @@ use shukuzo_store::{StoreError, schema};
 use crate::block::set::BlockSet;
 use crate::boundary::scan::{self, Versions};
 use crate::boundary::{self, Client, Failure, Handle, Sought, Wanted};
+use crate::error::{self, Place as _};
 use crate::history::keys::Target;
 use crate::history::{self, Capture, Input, Read, Scan, batches};
+use crate::lookup;
 use crate::session::control::StatementControl;
-use crate::{error, lookup};
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
 const READ_COUNTERS: usize = 4;
@@ -177,7 +178,7 @@ impl FileRows {
     fn next(&mut self, bound: NonZeroUsize) -> Result<Option<(Versions, usize)>> {
         let next = self.deliveries.next(bound);
         let Some(scan::Delivery { versions, read, reads, rest: _ }) =
-            next.map_err(|error| error.into_error().context("history"))?
+            next.map_err(|error| error.into_error().at("history"))?
         else {
             return Ok(None);
         };
@@ -294,7 +295,7 @@ impl IndexedRows {
         let (lengths, values, read) = self
             .client
             .extrinsics(bodies.id, self.posted.iter().copied().collect())
-            .map_err(|error| error.into_error().context("indexed body"))?;
+            .map_err(|error| error.into_error().at("indexed body"))?;
         let rows = lengths.len();
         let sizes = lengths.iter().flatten();
         let offsets = OffsetBuffer::from_lengths(
@@ -434,7 +435,7 @@ impl PointRows {
         }
         if self.exact { self.read_keys() } else { self.read_prefixes() }
             .map(Some)
-            .map_err(|error| error.into_error().context("storage"))
+            .map_err(|error| error.into_error().at("storage"))
     }
 
     fn read_keys(&mut self) -> Result<(Page, Reads), Failure> {
@@ -532,7 +533,7 @@ pub(crate) fn rows(
             if reading.scan.counts()
                 && let (Some(count), reads) = client
                     .live_rows(entry.clone(), *block)
-                    .map_err(|error| error.into_error().context("storage"))?
+                    .map_err(|error| error.into_error().at("storage"))?
             {
                 let count = usize::try_from(count).expect("a count fits memory");
                 if let Some(control) = &control
@@ -614,7 +615,7 @@ fn file_rows(
         wanted,
         rows,
     )
-    .map_err(|error| error.into_error().context(relation))?;
+    .map_err(|error| error.into_error().at(relation))?;
     let control = context.session_config().get_extension::<StatementControl>();
     Ok(FileRows {
         index,
@@ -692,7 +693,7 @@ impl KeyWrites {
         loop {
             let next = match &mut self.deliveries {
                 Some(deliveries) => {
-                    deliveries.next(bound).map_err(|error| error.into_error().context("events"))?
+                    deliveries.next(bound).map_err(|error| error.into_error().at("events"))?
                 }
                 None => None,
             };
@@ -709,8 +710,7 @@ impl KeyWrites {
                     Wanted::Rows,
                     bound,
                 );
-                self.deliveries =
-                    Some(opened.map_err(|error| error.into_error().context("events"))?);
+                self.deliveries = Some(opened.map_err(|error| error.into_error().at("events"))?);
                 continue;
             };
             if let Some(control) = &self.control {
