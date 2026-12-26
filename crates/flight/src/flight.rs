@@ -11,7 +11,7 @@ use std::sync::{self, Arc};
 use arrow_flight::flight_service_server::{FlightService as _, FlightServiceServer};
 use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, Ticket};
 use bytes::Bytes;
-use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
+use futures::{Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _, stream};
 use h2::server::SendResponse;
 use h2::{Ping, PingPong, Reason, SendStream};
 use http_body::{Body as _, Frame};
@@ -93,23 +93,30 @@ fn failure_to_wire_error(error: Failure) -> WireError {
     }
 }
 
+async fn release_call(call: pool::Call) {
+    drop((call.returned, call.status, call.request));
+    // reason: `released` closes when the last `Request` drops and never carries a value.
+    call.released.await.unwrap_or(());
+}
+
 async fn finish_flight_call(
-    call: pool::Call,
-    serve_done: tokio::task::JoinHandle<()>,
+    request: Arc<pool::Request>,
+    mut status: oneshot::Receiver<pool::Ending>,
+    released: oneshot::Receiver<()>,
+    serve_done: tokio::task::JoinHandle<Result<(), Failure>>,
     cancel_rx: oneshot::Receiver<()>,
 ) -> Result<FlightEnding, WireError> {
     let abort_guard = AbortOnDrop(serve_done.abort_handle());
-    let mut status = call.status;
     tokio::select! {
         biased;
         _ = cancel_rx => {
             drop(status);
             abort_guard.0.abort();
             // reason: wait for the cancelled bridge task to drop its request clone.
-            serve_done.await.unwrap_or(());
-            drop(call.request);
+            drop(serve_done.await);
+            drop(request);
             // reason: `released` closes when the last `Request` drops after reap.
-            call.released.await.unwrap_or(());
+            released.await.unwrap_or(());
             Err(WireError::FlightCancelled)
         }
         outcome = &mut status => {
@@ -119,10 +126,10 @@ async fn finish_flight_call(
             };
             // reason: wait for any final `AnswerFrame` to flush before closing the
             // bridge socket and sending Reply 2.
-            serve_done.await.unwrap_or(());
-            drop(call.request);
+            drop(serve_done.await);
+            drop(request);
             // reason: `released` closes when the last `Request` drops after reap.
-            call.released.await.unwrap_or(());
+            released.await.unwrap_or(());
             result
         }
     }
@@ -195,17 +202,23 @@ pub fn admitter(
             };
             let head = publication.head();
             let worker_socket = Arc::clone(&call.request);
-            let serve_done = tokio::spawn(async move {
-                let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
-                    worker_socket,
-                    pool::Request::socket,
-                    server_stream,
-                    publication,
-                    blocking,
-                )
-                .await;
-            });
-            let ending = Box::pin(finish_flight_call(call, serve_done, cancel_rx));
+            let returned = call.returned;
+            let served = shukuzo_sql::boundary::serve_flight_call(
+                worker_socket,
+                server_stream,
+                publication,
+                blocking,
+            );
+            // reason: the pool may have let the worker go already.
+            let served = served.map_ok(|()| returned.send(()).unwrap_or(()));
+            let serve_done = tokio::spawn(served);
+            let ending = Box::pin(finish_flight_call(
+                call.request,
+                call.status,
+                call.released,
+                serve_done,
+                cancel_rx,
+            ));
             Ok(AdmittedFlight { head, worker: OwnedFd::from(client_stream), ending })
         })
     })

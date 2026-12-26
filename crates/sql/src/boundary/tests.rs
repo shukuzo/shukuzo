@@ -36,23 +36,26 @@ impl Client {
 }
 
 fn serve(
-    socket: Arc<UnixStream>,
+    socket: UnixStream,
     publication: Option<Publication>,
-    forms: Arc<Forms>,
+    forms: impl FnOnce(&Arc<DontWaitSocket>) -> Arc<Forms>,
 ) -> Result<(), Failure> {
-    let mut frames = Frames::new(Arc::clone(&socket), |socket| socket);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let _entered = rt.enter();
+    let socket = Arc::new(DontWaitSocket::try_new(socket)?);
+    let forms = forms(&socket);
+    let mut frames = Frames::new(Arc::clone(&socket), DontWaitSocket::blocking);
     let open = publication.as_ref().map(|publication| &*publication.open);
     send_reply(&mut frames, &Ok(Init { ss58_format: None, open }))?;
     let Some(publication) = publication else { return Ok(()) };
     let reader = Arc::clone(&socket);
-    let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
+    let budget =
+        frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(reader.blocking()));
     let node = Node::try_new(publication, forms, budget, frames.pass())?;
-    let rt = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
-    let blocking = rt.handle().clone();
-    rt.block_on(async move {
-        let mut worker_async = DontWaitSocket::try_new(&reader)?;
-        serve_loop(node, frames, &mut worker_async, None, &blocking).await
-    })
+    match rt.block_on(serve_loop(node, frames, &socket, None, rt.handle())) {
+        Err(Failure::Closed) => Ok(()),
+        outcome => outcome,
+    }
 }
 
 fn loopback_view(
@@ -61,13 +64,12 @@ fn loopback_view(
     reads: ReadGate,
 ) -> Result<Option<Arc<Client>>, DataFusionError> {
     let (client, server) = UnixStream::pair().map_err(|error| Failure::from(error).into_error())?;
-    let server = Arc::new(server);
-    let forms = forms_for(view.store(), &server, |socket| socket);
+    let store = Arc::clone(view.store());
     let publication = Publication::capture(view, at, reads).map_err(Failure::into_error)?;
     let handle = std::thread::Builder::new()
         .name(String::from("shukuzo-boundary-test"))
         .spawn(move || {
-            let _ = serve(server, publication, forms);
+            let _ = serve(server, publication, |socket| forms_for(&store, socket));
         })
         .map_err(|error| Failure::from(error).into_error())?;
     let connected =
@@ -137,7 +139,7 @@ fn socket_pair(
     publication: Publication,
 ) -> (UnixStream, std::thread::JoinHandle<Result<(), Failure>>) {
     let (client, server) = UnixStream::pair().unwrap();
-    (client, std::thread::spawn(move || serve(Arc::new(server), Some(publication), forms())))
+    (client, std::thread::spawn(move || serve(server, Some(publication), |_| forms())))
 }
 
 fn extrinsic() -> Vec<u8> {
@@ -252,13 +254,9 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     let (peer, answer) = UnixStream::pair().unwrap();
     let server = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
-        rt.block_on(serve_flight_call(
-            Arc::new(worker),
-            |socket| socket,
-            answer,
-            captured,
-            rt.handle().clone(),
-        ))
+        let _entered = rt.enter();
+        let worker = Arc::new(DontWaitSocket::try_new(worker).unwrap());
+        rt.block_on(serve_flight_call(worker, answer, captured, rt.handle().clone()))
     });
     let mut flight = FlightWire::new(peer);
     flight.send_task(&Task::Prepare { sql: String::from("SELECT 1") }).unwrap();
@@ -282,7 +280,7 @@ fn the_decoded_request_fits_the_same_account_as_its_frame() {
     assert_eq!(call_wire::<(), _>(&mut client.wire.lock(), &request), Err(Failure::Limit));
     let status = crate::flight::failure_status(flight.next_answer().unwrap_err());
     assert_eq!(status.code(), Code::ResourceExhausted);
-    server.join().unwrap().unwrap();
+    assert_eq!(server.join().unwrap(), Err(Failure::Limit));
     assert_eq!(Arc::strong_count(&store), baseline);
 }
 
@@ -532,6 +530,7 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
         .max_blocking_threads(1)
         .build()
         .unwrap();
+    let _entered = rt.enter();
     let blocking = rt.handle().clone();
     let mut servers = Vec::new();
     let mut pairs = Vec::new();
@@ -541,8 +540,7 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
         let (flight_client, flight_server) = UnixStream::pair().unwrap();
         let handle = blocking.clone();
         servers.push(rt.spawn(serve_flight_call(
-            Arc::new(worker_server),
-            |socket| socket,
+            Arc::new(DontWaitSocket::try_new(worker_server).unwrap()),
             flight_server,
             captured,
             handle,
@@ -573,7 +571,7 @@ fn concurrent_flight_calls_do_not_pin_blocking_threads() {
     rt.block_on(async {
         tokio::time::timeout(core::time::Duration::from_secs(15), async {
             for server in servers {
-                server.await.unwrap().unwrap();
+                assert_eq!(server.await.unwrap(), Err(Failure::Closed));
             }
         })
         .await

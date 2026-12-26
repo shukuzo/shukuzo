@@ -125,7 +125,8 @@ fn load(mut socket: UnixStream) -> io::Result<Declaration> {
     Ok(Declaration { key, payload })
 }
 
-fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<bool> {
+/// Gives `socket` back if the worker can serve on.
+fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<Option<UnixStream>> {
     let mut command = [0];
     socket.read_exact(&mut command)?;
     if declaration.key == LARGE_KEY {
@@ -158,33 +159,31 @@ fn serve_once(declaration: &Declaration, mut socket: UnixStream) -> io::Result<b
         b'h' => loop {
             std::thread::park();
         },
+        b'C' => workers::close_grants(&socket),
         b'R' => {
-            workers::reuse_trivial(socket);
-            return Ok(true);
+            workers::reuse_trivial(&socket);
+            return Ok(Some(socket));
         }
         b'A' => {
-            workers::reuse_alloc_in_floor(socket);
-            return Ok(true);
+            workers::reuse_alloc_in_floor(&socket);
+            return Ok(Some(socket));
         }
         b'G' => {
-            workers::reuse_after_growth(socket);
-            return Ok(true);
+            workers::reuse_after_growth(&socket);
+            return Ok(Some(socket));
         }
         _ => {}
     }
-    Ok(false)
+    Ok(None)
 }
 
-fn serve(declaration: Declaration, mut socket: UnixStream) -> io::Result<()> {
-    loop {
-        if !serve_once(&declaration, socket)? {
-            return Ok(());
-        }
-        let Some(next) = zygote::try_reuse() else {
-            return Ok(());
-        };
+fn serve(declaration: &Declaration, mut socket: UnixStream) -> io::Result<()> {
+    while let Some(next) = serve_once(declaration, socket)?
+        && zygote::try_reuse(&next)
+    {
         socket = next;
     }
+    Ok(())
 }
 
 fn declaration(key: &u8) -> io::Result<UnixStream> {

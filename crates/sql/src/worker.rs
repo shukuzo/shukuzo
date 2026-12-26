@@ -163,30 +163,26 @@ fn warmup(state: &SessionState) -> Result<(), WorkerError> {
 const MAX_REUSES: usize = 256;
 
 /// Serves one or more statement calls inside a forked worker process.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "matches shukuzo_workers::zygote::run's fn(T, UnixStream) worker entry point"
-)]
-pub fn serve(loaded: Loaded, mut socket: UnixStream) -> Result<(), WorkerError> {
+pub fn serve(loaded: &Loaded, mut socket: UnixStream) -> Result<(), WorkerError> {
     let mut reuses: usize = 0;
     // Bound: each pass serves one statement and exits once any reuse predicate fails
     // or `reuses` reaches `MAX_REUSES`.
     loop {
-        let reusable = serve_one(&loaded, socket)?;
-        if !reusable || reuses >= MAX_REUSES {
+        let Some(calls) = serve_one(loaded, socket)? else { break };
+        if reuses >= MAX_REUSES || !shukuzo_workers::zygote::try_reuse(&calls) {
             break;
         }
-        let Some(next) = shukuzo_workers::zygote::try_reuse() else { break };
-        socket = next;
+        socket = calls;
         reuses += 1;
     }
     Ok(())
 }
 
-fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
+/// Serves the statement that `socket` brings, and gives `socket` back if it left nothing behind.
+fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<Option<UnixStream>, WorkerError> {
     let (client, task) = match Client::connect_work(socket) {
         Ok(work) => work,
-        Err(Failure::Closed) => return Ok(false),
+        Err(Failure::Closed) => return Ok(None),
         Err(error) => return Err(WorkerError::from(error)),
     };
     let client = Arc::new(client);
@@ -218,13 +214,12 @@ fn serve_one(loaded: &Loaded, socket: UnixStream) -> Result<bool, WorkerError> {
         Err(Failure::Closed) => false,
         Err(error) => return Err(WorkerError::from(error)),
     };
-    let exclusive_client = Arc::strong_count(&client) == 1;
-    drop(client);
+    let calls = Arc::into_inner(client).map(Client::into_socket);
     let wasm_touched = wasm_attempted || loaded.executor.lock().head().is_some();
     let pool_empty = loaded.state.runtime_env().memory_pool.reserved() == 0;
     let statement_ok = clean_completion && sent_ok && declaration_matches;
-    let state_clean = exclusive_client && !wasm_touched && pool_empty;
-    Ok(statement_ok && state_clean)
+    let state_clean = !wasm_touched && pool_empty;
+    Ok(calls.filter(|_| statement_ok && state_clean))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {

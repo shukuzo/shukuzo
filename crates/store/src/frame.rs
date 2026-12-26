@@ -315,13 +315,23 @@ pub async fn write_framed_async<W: AsyncWrite + Unpin>(
         let position = if end == total { FramePosition::Last } else { FramePosition::More };
         let frame_kind = if offset == 0 { kind } else { ReplyKind::Reply };
         let header = encode_header(chunk.len(), frame_kind, position);
-        stream.write_all(&header).await.map_err(FrameError::from_io)?;
-        stream.write_all(chunk).await.map_err(FrameError::from_io)?;
+        write_both_async(stream, &header, chunk).await.map_err(FrameError::from_io)?;
         if matches!(position, FramePosition::Last) {
             return Ok(());
         }
         offset = end;
     }
+}
+
+/// Writes `head` and `tail` as [`write_both`] does.
+async fn write_both_async<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    head: &[u8],
+    tail: &[u8],
+) -> io::Result<()> {
+    let written = stream.write_vectored(&[IoSlice::new(head), IoSlice::new(tail)]).await?;
+    stream.write_all(head.get(written..).unwrap_or(&[])).await?;
+    stream.write_all(tail.get(written.saturating_sub(head.len())..).unwrap_or(&[])).await
 }
 
 /// Asynchronously sends one `SCM_RIGHTS` file descriptor over a non-blocking Unix stream.
@@ -348,10 +358,10 @@ pub struct Frames<S> {
 }
 
 impl<S> Frames<S> {
-    /// Creates a streaming frame writer over `socket` with one reusable `FRAME_BYTES` buffer.
+    /// Creates a streaming frame writer over `socket`. The first reply makes the one `FRAME_BYTES`
+    /// buffer that all of them use.
     pub fn new(socket: Arc<S>, stream: fn(&S) -> &UnixStream) -> Self {
-        let mut bytes = Vec::with_capacity(FRAME_BYTES);
-        bytes.resize(PREFIX_BYTES, 0);
+        let bytes = vec![0; PREFIX_BYTES];
         Self { pass: Arc::default(), socket, stream, bytes, flags: 0, error: None }
     }
 
@@ -462,6 +472,7 @@ impl<S> Output for Frames<S> {
         while !bytes.is_empty() && self.error.is_none() {
             let available = FRAME_BYTES - self.bytes.len();
             if bytes.len() < available {
+                self.bytes.reserve_exact(available);
                 self.bytes.extend_from_slice(bytes);
                 break;
             }
@@ -619,6 +630,11 @@ impl Wire {
             }
             start = needed;
         }
+    }
+
+    /// Gives the socket back.
+    pub fn into_socket(self) -> UnixStream {
+        self.socket
     }
 }
 

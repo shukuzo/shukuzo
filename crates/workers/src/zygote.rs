@@ -5,13 +5,14 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::fs::File;
 use std::io::{self, Error, ErrorKind, Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 
 use rustix::event::{self, PollFd, PollFlags};
 use rustix::fs::{self, Dir, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::mm::{self, MapFlags, ProtFlags};
+use rustix::net::{self, RecvFlags};
 use rustix::process::{self, Pid, Resource, Signal, WaitOptions};
 use rustix::stdio;
 use signal_hook::low_level;
@@ -29,6 +30,9 @@ pub(crate) const BUDGET: &str = "SHUKUZO_QUERY_BUDGET";
 
 /// The worker failed to install its inherited process policy.
 const EXIT_SETUP: i32 = 71;
+
+/// A worker's last word on a statement: a frame of no bytes. Its calls are free for the next.
+const RETURNED: [u8; 4] = [0; 4];
 
 /// Chunk size for draining the `SIGCHLD` self-pipe.
 const NOTIFICATIONS: usize = 256;
@@ -266,12 +270,21 @@ fn ready(node: &mut UnixStream) -> io::Result<bool> {
     write_node(node, &image.to_le_bytes())
 }
 
+/// Waits for the next call on `calls` and leaves it unread, since a worker that waits has no
+/// memory. False once the node has none for it.
+fn await_call(calls: &UnixStream) -> io::Result<bool> {
+    let (_, count) =
+        rustix::io::retry_on_intr(|| net::recv(calls, &mut [0_u8; 1], RecvFlags::PEEK))?;
+    Ok(count > 0)
+}
+
 fn prepare_child(
     parent: Pid,
     exits_write: RawFd,
     altstack: &mut [u8],
+    calls: &UnixStream,
     grants: UnixStream,
-) -> io::Result<Option<UnixStream>> {
+) -> io::Result<bool> {
     shukuzo_platform::process::name(c"shukuzo-worker")?;
     redirect_output()?;
     shukuzo_platform::process::harden_child(parent)?;
@@ -281,9 +294,11 @@ fn prepare_child(
     let _ = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // SAFETY: only the child closes its inherited copy of this descriptor.
     unsafe { rustix::io::close(exits_write) };
-    let Some(calls) = control::receive_fd(grants.as_fd())? else { return Ok(None) };
+    if !await_call(calls)? {
+        return Ok(false);
+    }
     shukuzo_allocator::arm(grants)?;
-    Ok(Some(calls))
+    Ok(true)
 }
 
 struct Children {
@@ -337,15 +352,17 @@ impl Children {
     fn child<T, E>(
         mut self,
         parent: Pid,
+        calls: UnixStream,
         grants: UnixStream,
-        declaration: T,
-        serve: fn(T, UnixStream) -> Result<(), E>,
+        declaration: &T,
+        serve: fn(&T, UnixStream) -> Result<(), E>,
     ) -> ! {
         drop(self.node);
         drop(self.exits);
-        let status = match prepare_child(parent, self.exits_write, &mut self.altstack, grants) {
-            Ok(Some(socket)) => i32::from(serve(declaration, socket).is_err()),
-            Ok(None) => 0_i32,
+        let ready = prepare_child(parent, self.exits_write, &mut self.altstack, &calls, grants);
+        let status = match ready {
+            Ok(true) => i32::from(serve(declaration, calls).is_err()),
+            Ok(false) => 0_i32,
             Err(_) => EXIT_SETUP,
         };
         // SAFETY: _exit ends only the child without running inherited destructors.
@@ -354,13 +371,13 @@ impl Children {
 
     fn run<T, E>(
         mut self,
-        declaration: T,
-        serve: fn(T, UnixStream) -> Result<(), E>,
+        declaration: &T,
+        serve: fn(&T, UnixStream) -> Result<(), E>,
     ) -> io::Result<()> {
         let parent = process::getpid();
         let ended = self.supervise();
-        if let Ok(Some(grants)) = ended {
-            self.child(parent, grants, declaration, serve)
+        if let Ok(Some((calls, grants))) = ended {
+            self.child(parent, calls, grants, declaration, serve)
         }
         for pid in self.slots.into_iter().flatten() {
             process::kill_process(pid, Signal::KILL)?;
@@ -369,8 +386,8 @@ impl Children {
     }
 
     /// Forks and kills for the node until it closes the socket. Returns a second time in each
-    /// child, there with its grant socket.
-    fn supervise(&mut self) -> io::Result<Option<UnixStream>> {
+    /// child, there with the sockets of its calls and its grants.
+    fn supervise(&mut self) -> io::Result<Option<(UnixStream, UnixStream)>> {
         // Bound: each turn consumes a command or child notifications up to control EOF.
         loop {
             let mut pipes =
@@ -395,11 +412,8 @@ impl Children {
             };
             let index = usize::try_from(slot).map_err(Error::other)?;
             let child = self.slots.get_mut(index).ok_or(ErrorKind::InvalidData)?;
-            let grants = match command {
-                Command::Single(grants) => grants,
-                Command::Pair { calls: _, grants: _ } => {
-                    return Err(Error::from(ErrorKind::InvalidData));
-                }
+            let sockets = match command {
+                Command::Pair { calls, grants } => (calls, grants),
                 Command::Kill => {
                     if let Some(pid) = *child {
                         process::kill_process(pid, Signal::KILL)?;
@@ -415,12 +429,12 @@ impl Children {
             }
             if let Some(pid) = Pid::from_raw(raw) {
                 *child = Some(pid);
-                drop(grants);
+                drop(sockets);
                 if !write_node(&mut self.node, &slot.to_le_bytes())? {
                     return Ok(None);
                 }
             } else {
-                return Ok(Some(grants));
+                return Ok(Some(sockets));
             }
         }
     }
@@ -430,14 +444,12 @@ impl Children {
 /// single-threaded with no open connection. Each worker owns its copy of the declaration.
 pub fn run<T, E: core::fmt::Display>(
     load: fn(UnixStream) -> Result<T, E>,
-    serve: fn(T, UnixStream) -> Result<(), E>,
+    serve: fn(&T, UnixStream) -> Result<(), E>,
 ) -> io::Result<()> {
     let mut node = enter_child(c"shukuzo-zygote")?;
     let (count, declaration_socket, grants) = match control::receive(&node) {
         Ok((count, Command::Pair { calls, grants })) => (count, calls, grants),
-        Ok((_, Command::Kill | Command::Single(_))) => {
-            return Err(Error::from(ErrorKind::InvalidData));
-        }
+        Ok((_, Command::Kill)) => return Err(Error::from(ErrorKind::InvalidData)),
         Err(error)
             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) =>
         {
@@ -454,41 +466,28 @@ pub fn run<T, E: core::fmt::Display>(
     if !ready(&mut node)? {
         return Ok(());
     }
-    Children { node, exits, exits_write, altstack, slots }.run(declaration, serve)
+    Children { node, exits, exits_write, altstack, slots }.run(&declaration, serve)
 }
 
-/// Attempts to return a cleanly finished worker to the warm pool and await a fresh calls socket.
+/// Gives a cleanly finished worker back to the pool and waits for its next call on `calls`.
 ///
-/// Returns `None` outside a forked worker or when allocator state cannot reset to the frozen
-/// baseline. Once reset succeeds, if the supervisor instructs the worker to retire instead of
-/// re-admitting it, this exits immediately via `_exit(0)` without running destructors under the
-/// frozen `RLIMIT_DATA`.
+/// Returns `false` outside a forked worker or when allocator state cannot reset to the frozen
+/// baseline. Once reset succeeds, a worker without a next call exits here via `_exit` without
+/// running destructors under the frozen `RLIMIT_DATA`.
 #[must_use]
-pub fn try_reuse() -> Option<UnixStream> {
-    let grants = shukuzo_allocator::grants_fd()?;
+pub fn try_reuse(mut calls: &UnixStream) -> bool {
     if !shukuzo_allocator::reset_to_frozen() {
-        return None;
+        return false;
     }
-    if shukuzo_allocator::send_message(grants, shukuzo_allocator::OP_IDLE, 0, 0).is_none() {
-        // SAFETY: supervisor closed grants or retired this worker after statement completion.
-        unsafe { libc::_exit(0) }
-    }
-    let calls = match control::receive_fd(grants) {
-        Ok(Some(calls)) => calls,
-        Ok(None) => {
-            // SAFETY: retire without running destructors under the frozen limit.
-            unsafe { libc::_exit(0) }
-        }
-        Err(_) => {
-            // SAFETY: the next call could not be admitted under the frozen limit.
-            unsafe { libc::_exit(EXIT_SETUP) }
-        }
+    let next = calls.write_all(&RETURNED).and_then(|()| await_call(calls));
+    let status = match next {
+        Ok(true) if shukuzo_allocator::rearm().is_ok() => return true,
+        Ok(true) => EXIT_SETUP,
+        // The node ended the calls, before the word or after it.
+        Ok(false) | Err(_) => 0_i32,
     };
-    if shukuzo_allocator::rearm().is_err() {
-        // SAFETY: re-arming RLIMIT_DATA or reading statm failed before serving the next call.
-        unsafe { libc::_exit(EXIT_SETUP) }
-    }
-    Some(calls)
+    // SAFETY: retire without running destructors under the frozen limit.
+    unsafe { libc::_exit(status) }
 }
 
 #[cfg(test)]

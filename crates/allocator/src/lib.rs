@@ -81,9 +81,6 @@ pub const OP_UP: u8 = 1;
 /// Grant socket operation reporting a lowered soft writable memory limit.
 pub const OP_DOWN: u8 = 2;
 
-/// Grant socket operation reporting a cleanly reset worker awaiting reuse.
-pub const OP_IDLE: u8 = 3;
-
 /// Grant socket operation requesting immediately free pool memory without preempting SQL workers.
 pub const OP_TRY_UP: u8 = 4;
 
@@ -821,18 +818,6 @@ pub fn arm(grants: UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Borrows the armed worker's grant socket descriptor, or `None` outside an armed worker.
-#[must_use]
-pub fn grants_fd() -> Option<BorrowedFd<'static>> {
-    // reason: synchronizes with the descriptor published at install or arm.
-    let raw = GRANTS.load(Ordering::Acquire);
-    if raw < 0_i32 {
-        return None;
-    }
-    // SAFETY: `GRANTS` stays open for the lifetime of an armed worker until `_exit`.
-    Some(unsafe { BorrowedFd::borrow_raw(raw) })
-}
-
 fn flush_and_purge() -> i32 {
     let flush = ctl(c"thread.tcache.flush", ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
     if flush != 0_i32 {
@@ -916,7 +901,7 @@ fn exit_grant() -> ! {
 }
 
 /// Sends one complete grant request without allocating.
-pub fn send_message(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<()> {
+fn send_message(socket: BorrowedFd<'_>, op: u8, first: usize, second: usize) -> Option<()> {
     let mut message = [0; MESSAGE_BYTES];
     let [operation, limits @ ..] = &mut message;
     *operation = op;

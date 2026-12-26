@@ -34,6 +34,7 @@ use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::spec;
 use shukuzo_workers::pool::{self, Limits, Started, Supervisor};
+use shukuzo_workers::socket::DontWaitSocket;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
@@ -207,10 +208,14 @@ impl WorkerBackend {
 
 async fn finish_call(
     call: pool::Call,
-    handle: tokio::task::JoinHandle<()>,
+    handle: tokio::task::JoinHandle<Result<(), Failure>>,
 ) -> Option<pool::Ending> {
+    if handle.await.is_ok_and(|served| served.is_ok()) {
+        call.returned.send(()).unwrap_or(());
+    } else {
+        drop(call.returned);
+    }
     let ending = call.status.await.ok();
-    let _ = handle.await;
     drop(call.request);
     let _ = call.released.await;
     ending
@@ -219,7 +224,7 @@ async fn finish_call(
 struct Execution {
     rx: tokio::sync::mpsc::Receiver<Result<AnswerFrame, Failure>>,
     call: pool::Call,
-    handle: tokio::task::JoinHandle<()>,
+    handle: tokio::task::JoinHandle<Result<(), Failure>>,
     stack_bytes: usize,
     metrics: Option<Arc<Metrics>>,
     timers: (Option<flight::HistogramTimer>, Option<flight::HistogramTimer>),
@@ -243,18 +248,12 @@ impl flight::StatementBackend for WorkerBackend {
             let (_, head) = publication.head();
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
-            let worker_sock = Arc::clone(&call.request);
-            let blocking = backend.blocking.clone();
-            let serve_handle = tokio::spawn(async move {
-                let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
-                    worker_sock,
-                    pool::Request::socket,
-                    server_end,
-                    publication,
-                    blocking,
-                )
-                .await;
-            });
+            let serve_handle = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
+                Arc::clone(&call.request),
+                server_end,
+                publication,
+                backend.blocking.clone(),
+            ));
             let answer = backend
                 .blocking
                 .spawn_blocking(move || {
@@ -310,18 +309,12 @@ impl flight::StatementBackend for WorkerBackend {
             let publication = backend.capture(at.as_ref()).await?;
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
-            let worker_sock = Arc::clone(&call.request);
-            let blocking = backend.blocking.clone();
-            let serve_handle = tokio::spawn(async move {
-                let (Ok(()) | Err(_)) = shukuzo_sql::boundary::serve_flight_call(
-                    worker_sock,
-                    pool::Request::socket,
-                    server_end,
-                    publication,
-                    blocking,
-                )
-                .await;
-            });
+            let serve_handle = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
+                Arc::clone(&call.request),
+                server_end,
+                publication,
+                backend.blocking.clone(),
+            ));
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let task = shukuzo_sql::boundary::Task::Execute { query };
             drop(backend.blocking.spawn_blocking(move || {
@@ -1155,14 +1148,13 @@ async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
     bootstrap(&store, &head);
     let (worker_node, worker_peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let (client_node, _client_stalled) = std::os::unix::net::UnixStream::pair().unwrap();
-    let worker = Arc::new(worker_node);
+    let worker = Arc::new(DontWaitSocket::try_new(worker_node).unwrap());
     let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
     let publication = shukuzo_sql::boundary::Publication::capture(store.read_view(), None, reads)
         .unwrap()
         .unwrap();
     let bridge = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
         worker,
-        |socket| socket,
         client_node,
         publication,
         tokio::runtime::Handle::current(),
@@ -1175,7 +1167,7 @@ async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
         .await
         .expect("bridge must abort promptly on worker exit without waiting on stalled client")
         .unwrap();
-    assert!(outcome.is_ok(), "worker exit must abort bridge cleanly: {outcome:?}");
+    assert_eq!(outcome, Err(Failure::Closed), "worker exit must abort the bridge cleanly");
 }
 
 async fn flight_bridge_aborts_on_worker_exit_during_ack_wait() {
@@ -1190,14 +1182,13 @@ async fn flight_bridge_aborts_on_worker_exit_during_ack_wait() {
     let mut worker_peer = tokio::net::UnixStream::from_std(worker_peer).unwrap();
     let mut client_peer = tokio::net::UnixStream::from_std(client_peer).unwrap();
 
-    let worker = Arc::new(worker_node);
+    let worker = Arc::new(DontWaitSocket::try_new(worker_node).unwrap());
     let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
     let publication = shukuzo_sql::boundary::Publication::capture(store.read_view(), None, reads)
         .unwrap()
         .unwrap();
     let bridge = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
         worker,
-        |socket| socket,
         client_node,
         publication,
         tokio::runtime::Handle::current(),
@@ -1241,5 +1232,5 @@ async fn flight_bridge_aborts_on_worker_exit_during_ack_wait() {
         .await
         .expect("bridge must abort promptly on worker exit during ack wait")
         .unwrap();
-    assert!(outcome.is_ok(), "worker exit during ack wait must abort cleanly: {outcome:?}");
+    assert_eq!(outcome, Err(Failure::Closed), "worker exit during the ack wait must abort cleanly");
 }

@@ -33,7 +33,6 @@ arrow-json.workspace = true
 parquet = { workspace = true, features = ["arrow", "zstd"] }
 futures = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync"] }
-rustix = { workspace = true, features = ["net", "std"] }
 sp-state-machine.workspace = true
 sp-storage.workspace = true
 sp-trie.workspace = true

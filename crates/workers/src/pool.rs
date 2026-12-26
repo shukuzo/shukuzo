@@ -2,6 +2,7 @@
 
 use core::future;
 use core::num::NonZero;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
@@ -22,6 +23,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+use crate::socket::{CallSocket, DontWaitSocket};
 use crate::zygote;
 
 /// Maximum workers alive at once per available CPU.
@@ -370,9 +372,9 @@ impl Drop for RequestTracker {
     }
 }
 
-/// One call's socket, pool charge and worker place, held until both sides finish.
+/// One call's worker, pool charge and worker place, held until both sides finish.
 pub struct Request {
-    socket: UnixStream,
+    calls: Arc<DontWaitSocket>,
     slot: Reservation,
     #[expect(dead_code, reason = "keeps the worker place held until both sides finish")]
     permit: Arc<OwnedSemaphorePermit>,
@@ -380,11 +382,16 @@ pub struct Request {
     tracker: RequestTracker,
 }
 
+impl CallSocket for Request {
+    fn calls(&self) -> &DontWaitSocket {
+        &self.calls
+    }
+}
+
 impl Request {
     /// The blocking socket for the call's store requests and replies.
-    /// Keep it blocking for the duration of the call.
-    pub const fn socket(&self) -> &UnixStream {
-        &self.socket
+    pub fn socket(&self) -> &UnixStream {
+        self.calls.blocking()
     }
 
     fn release_worker(&self) {
@@ -402,6 +409,9 @@ impl Request {
 pub struct Call {
     /// The node's share of the slot.
     pub request: Arc<Request>,
+    /// Gives the worker's socket back once its last word on the call is read. Dropped before that,
+    /// it ends the socket and with it the worker.
+    pub returned: oneshot::Sender<()>,
     /// The worker's raw exit or signal. Closed if cancelled or if the zygote died.
     pub status: oneshot::Receiver<Ending>,
     /// Resolves after the last [`Request`] drops and its reservation bytes return to the pool.
@@ -910,12 +920,11 @@ pub fn channel<K>(limits: &Limits, initial: K) -> io::Result<(Pool<K>, Superviso
 
 enum Phase {
     Warm,
-    /// Darwin drops a socket whose last open descriptor closes before the peer has received it, so
-    /// `passed` keeps the worker's end of its calls until the worker answers.
     Serving {
         send: oneshot::Sender<Ending>,
         admitted: u64,
-        passed: UnixStream,
+        /// The caller's word that it reads the worker's socket no more, until it came.
+        returned: Option<oneshot::Receiver<()>>,
     },
     Preempting {
         send: oneshot::Sender<Ending>,
@@ -934,10 +943,12 @@ struct Ask {
 }
 
 struct Worker {
+    calls: Arc<DontWaitSocket>,
     grants: net::UnixStream,
     request: Option<Arc<Request>>,
-    /// The worker's end of `grants`, kept until the zygote reports the fork.
-    passed: Option<UnixStream>,
+    /// The worker's ends of both sockets, kept until the zygote reports the fork: Darwin drops a
+    /// socket whose last open descriptor closes before the peer has received it.
+    passed: Option<[UnixStream; 2]>,
     warm_hold: Reservation,
     permit: Arc<OwnedSemaphorePermit>,
     state: Phase,
@@ -945,11 +956,16 @@ struct Worker {
     ask: Option<Ask>,
     grant_buf: [u8; shukuzo_allocator::MESSAGE_BYTES],
     grant_len: usize,
-    /// Whether its asks are read. Not once it ends, and then its bytes are about to return.
+    /// Whether its asks are read. Not once it is killed, and then its bytes are about to return.
     grants_open: bool,
 }
 
 impl Worker {
+    fn end_calls(&self, how: Shutdown) {
+        // reason: the worker may have closed its end already.
+        self.calls.blocking().shutdown(how).unwrap_or(());
+    }
+
     const fn is_waiting(&self) -> bool {
         self.passed.is_none() && self.is_warm()
     }
@@ -992,7 +1008,7 @@ struct Parent {
     warm_cost: usize,
     admit_cost: usize,
     warm_cap: usize,
-    /// False from the death of a worker before its first call until one ends a call well.
+    /// False from the abnormal end of a worker until one ends a call well.
     forks_ahead: bool,
     zygote_hold: ZygoteReservation,
     memory: Arc<Memory>,
@@ -1005,28 +1021,8 @@ async fn pass(pipe: &net::UnixStream, value: u32, rights: &[BorrowedFd<'_>]) -> 
     .await
 }
 
-async fn write_bytes(stream: &net::UnixStream, bytes: &[u8]) -> io::Result<()> {
-    let mut written = 0;
-    // Bound: each successful write advances the offset until every byte is sent.
-    while written < bytes.len() {
-        let Some(rest) = bytes.get(written..) else {
-            return Err(Error::from(ErrorKind::InvalidData));
-        };
-        match stream.try_write(rest) {
-            Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
-            Ok(count) => written += count,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                stream.writable().await?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn write_reply(stream: &net::UnixStream, value: usize) -> io::Result<()> {
-    let encoded = u64::try_from(value).map_err(Error::other)?.to_le_bytes();
-    write_bytes(stream, &encoded).await
+pub(crate) async fn write_reply(stream: &mut net::UnixStream, value: usize) -> io::Result<()> {
+    stream.write_u64_le(u64::try_from(value).map_err(Error::other)?).await
 }
 
 async fn read_slot(
@@ -1049,7 +1045,15 @@ async fn read_slot(
 
 enum Action {
     Kill(usize),
-    Settle { index: usize, op: u8, first: usize, second: usize },
+    /// The worker closed its grants, as a dying one does. Its exit report ends the call.
+    Ended(usize),
+    Returned(usize),
+    Settle {
+        index: usize,
+        op: u8,
+        first: usize,
+        second: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1077,11 +1081,8 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
         };
         match worker.grants.try_read(rest) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            // Dying with a call unread resets the socket, and the exit report ends the call.
-            Ok(0) | Err(_) => {
-                worker.grants_open = false;
-                return Poll::Pending;
-            }
+            // Dying with a call unread resets the socket.
+            Ok(0) | Err(_) => return Poll::Ready(Action::Ended(index)),
             Ok(read) => {
                 worker.grant_len += read;
                 if worker.grant_len == shukuzo_allocator::MESSAGE_BYTES {
@@ -1096,11 +1097,20 @@ fn poll_grants(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> 
 }
 
 fn poll_worker(worker: &mut Worker, index: usize, context: &mut Context<'_>) -> Poll<Action> {
-    let Phase::Serving { send, admitted: _, passed: _ } = &mut worker.state else {
+    let Phase::Serving { send, admitted: _, returned } = &mut worker.state else {
         return Poll::Pending;
     };
     if send.poll_closed(context).is_ready() {
         return Poll::Ready(Action::Kill(index));
+    }
+    if let Some(receiver) = returned
+        && let Poll::Ready(word) = Pin::new(receiver).poll(context)
+    {
+        *returned = None;
+        if word.is_ok() {
+            return Poll::Ready(Action::Returned(index));
+        }
+        worker.end_calls(Shutdown::Both);
     }
     if !worker.grants_open || worker.ask.is_some() {
         return Poll::Pending;
@@ -1412,15 +1422,18 @@ impl Parent {
             .enumerate()
             .find(|(_, worker)| worker.is_none())
             .ok_or(ErrorKind::InvalidData)?;
-        let (grants_node, worker_grants) = UnixStream::pair()?;
-        grants_node.set_nonblocking(true)?;
-        let grants_node = net::UnixStream::from_std(grants_node)?;
+        let (calls, worker_calls) = shukuzo_platform::socket::pair()?;
+        let calls = Arc::new(DontWaitSocket::try_new(calls)?);
+        let (grants, worker_grants) = UnixStream::pair()?;
+        grants.set_nonblocking(true)?;
+        let grants = net::UnixStream::from_std(grants)?;
         let slot = u32::try_from(index).map_err(Error::other)?;
-        pass(&self.pipe, slot, &[worker_grants.as_fd()]).await?;
+        pass(&self.pipe, slot, &[worker_calls.as_fd(), worker_grants.as_fd()]).await?;
         *entry = Some(Worker {
-            grants: grants_node,
+            calls,
+            grants,
             request: None,
-            passed: Some(worker_grants),
+            passed: Some([worker_calls, worker_grants]),
             warm_hold,
             permit: Arc::new(permit),
             state: Phase::Warm,
@@ -1440,7 +1453,7 @@ impl Parent {
         self.pipe.write_u32_le(u32::try_from(index).map_err(Error::other)?).await
     }
 
-    async fn admit(
+    fn admit(
         &mut self,
         index: usize,
         caller: oneshot::Sender<Call>,
@@ -1448,32 +1461,21 @@ impl Parent {
     ) -> io::Result<()> {
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
-        let (node_calls, worker_calls) = shukuzo_platform::socket::pair()?;
-        let grants = &worker.grants;
-        let sent = grants
-            .async_io(Interest::WRITABLE, || {
-                shukuzo_platform::socket::send(grants, &[1], &[worker_calls.as_fd()])
-            })
-            .await;
         let (released_tx, released_rx) = oneshot::channel();
         let request = Arc::new(Request {
-            socket: node_calls,
+            calls: Arc::clone(&worker.calls),
             slot: guard,
             permit: Arc::clone(&worker.permit),
             tracker: RequestTracker::new(Arc::clone(&self.memory), released_tx),
         });
         let (send, status) = oneshot::channel();
         worker.request = Some(Arc::clone(&request));
+        let (returned, word) = oneshot::channel();
         worker.state =
-            Phase::Serving { send, admitted: self.memory.next_admission(), passed: worker_calls };
-        let call = Call { request, status, released: released_rx };
+            Phase::Serving { send, admitted: self.memory.next_admission(), returned: Some(word) };
+        let call = Call { request, returned, status, released: released_rx };
         // reason: losing the caller drops its receiver and cancels the slot.
         caller.send(call).unwrap_or(());
-        // The exit report of a worker that could not take its call ends the call.
-        if sent.is_err() {
-            self.forks_ahead = false;
-            self.kill(index).await?;
-        }
         Ok(())
     }
 
@@ -1495,9 +1497,10 @@ impl Parent {
             return Ok(None);
         };
         let (send, ending) = match exited.state {
-            Phase::Serving { send, admitted: _, passed: _ } => {
+            Phase::Serving { send, admitted: _, returned: _ } => {
+                // One that died before it read its call looks like one that died of it.
+                self.forks_ahead = !Abnormal::is_abnormal(status);
                 if status.success() {
-                    self.forks_ahead = true;
                     request.release_worker();
                 } else {
                     request.release_all();
@@ -1541,7 +1544,7 @@ impl Parent {
         let mut youngest: Option<(usize, u64)> = None;
         for (index, entry) in self.workers.iter().enumerate() {
             let Some(worker) = entry.as_ref() else { continue };
-            if let Phase::Serving { send: _, admitted, passed: _ } = worker.state
+            if let Phase::Serving { send: _, admitted, returned: _ } = worker.state
                 && youngest.is_none_or(|(_, best)| admitted > best)
             {
                 youngest = Some((index, admitted));
@@ -1552,7 +1555,7 @@ impl Parent {
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
         let base = self.memory.stack + self.memory.call;
         let request = worker.request.as_ref().ok_or(ErrorKind::InvalidData)?;
-        let Phase::Serving { send, admitted: _, passed: _ } =
+        let Phase::Serving { send, admitted: _, returned: _ } =
             core::mem::replace(&mut worker.state, Phase::Stopping)
         else {
             return Err(Error::from(ErrorKind::InvalidData));
@@ -1591,7 +1594,7 @@ impl Parent {
         }
         let mut running = u64::MAX;
         for worker in self.workers.iter().flatten() {
-            if let Phase::Serving { send: _, admitted, passed: _ } = worker.state
+            if let Phase::Serving { send: _, admitted, returned: _ } = worker.state
                 && worker.ask.is_none()
             {
                 // A refused statement ends, whenever it began.
@@ -1604,7 +1607,7 @@ impl Parent {
         let mut youngest = None;
         for (index, entry) in self.workers.iter().enumerate() {
             let Some(worker) = entry.as_ref() else { continue };
-            if let Phase::Serving { send: _, admitted, passed: _ } = worker.state
+            if let Phase::Serving { send: _, admitted, returned: _ } = worker.state
                 && worker.ask.is_some_and(|ask| ask.admitted < running)
             {
                 youngest = youngest.max(Some((admitted, index)));
@@ -1638,8 +1641,8 @@ impl Parent {
                 0
             }
         };
-        if write_reply(&asker.grants, answer).await.is_err() {
-            self.kill(index).await?;
+        if write_reply(&mut asker.grants, answer).await.is_err() {
+            self.kill(index).await;
         }
         Ok(())
     }
@@ -1656,43 +1659,36 @@ impl Parent {
         Some(needed_cost.checked_sub(held)?.saturating_sub(self.memory.free()))
     }
 
-    async fn handle_idle(&mut self, index: usize, reuse: Reuse) -> io::Result<()> {
+    /// Ends the call of a worker that said its last word, and keeps the worker or stops it.
+    async fn take_back(&mut self, index: usize, reuse: Reuse) -> io::Result<()> {
         self.forks_ahead = true;
         let worker =
             self.workers.get_mut(index).and_then(Option::as_mut).ok_or(ErrorKind::InvalidData)?;
-        // A kept worker's charge returns through `reclaim_warm` when another call needs it.
-        if reuse == Reuse::Allowed
-            && worker.refusal.is_none()
-            && let Phase::Serving { send: sender, admitted: _, passed: _ } = &worker.state
-            && !sender.is_closed()
-        {
-            let Phase::Serving { send, admitted: _, passed } =
-                core::mem::replace(&mut worker.state, Phase::Warm)
-            else {
-                return Err(Error::from(ErrorKind::InvalidData));
-            };
-            drop(passed);
-            let request = worker.request.take().ok_or(ErrorKind::InvalidData)?;
-            request.release_worker();
-            drop(request);
-            let ending =
-                Ending { status: ExitStatus::from_raw(0), refusal: None, preempted: false };
-            // reason: the caller may have cancelled after the idle report.
-            send.send(ending).unwrap_or(());
-            return Ok(());
-        }
-        worker.grants_open = false;
-        if write_bytes(&worker.grants, &[0]).await.is_err() {
+        let refusal = worker.refusal.take();
+        let asking = worker.ask.take().is_some();
+        let kept = reuse == Reuse::Allowed && refusal.is_none() && !asking && worker.grants_open;
+        let next = if kept { Phase::Warm } else { Phase::Stopping };
+        let Phase::Serving { send, admitted: _, returned: _ } =
+            core::mem::replace(&mut worker.state, next)
+        else {
+            return Err(Error::from(ErrorKind::InvalidData));
+        };
+        if kept {
+            // Its charge returns through `reclaim_warm` when another call needs it.
+            worker.request.take().ok_or(ErrorKind::InvalidData)?.release_worker();
+        } else {
             self.kill(index).await?;
         }
+        let ending = Ending { status: ExitStatus::from_raw(0), refusal, preempted: false };
+        // reason: the caller may have cancelled after the worker's last word.
+        send.send(ending).unwrap_or(());
         Ok(())
     }
 
     async fn handle(&mut self, command: Action, reuse: Reuse) -> io::Result<()> {
         let index = match command {
-            Action::Settle { index, op: shukuzo_allocator::OP_IDLE, first: _, second: _ } => {
-                return self.handle_idle(index, reuse).await;
-            }
+            Action::Returned(index) => return self.take_back(index, reuse).await,
+            Action::Ended(index) => return self.kill(index).await,
             Action::Settle { index, op: shukuzo_allocator::OP_UP, first, second } => {
                 let admitted = self.memory.admitted();
                 let worker = self
@@ -1710,8 +1706,8 @@ impl Parent {
                     .and_then(Option::as_mut)
                     .ok_or(ErrorKind::InvalidData)?;
                 if let Some(answer) = handle_worker_down(&self.memory, worker, first) {
-                    if write_reply(&worker.grants, answer).await.is_err() {
-                        self.kill(index).await?;
+                    if write_reply(&mut worker.grants, answer).await.is_err() {
+                        self.kill(index).await;
                     }
                     return Ok(());
                 }
@@ -1731,11 +1727,9 @@ impl Parent {
         let status = self.zygote.child.wait().await?;
         drop(self.zygote);
         for mut worker in self.workers.into_iter().flatten() {
-            if let Some(active) = &worker.request {
-                drop(active.socket.shutdown(Shutdown::Write));
-            }
+            worker.end_calls(Shutdown::Write);
             worker.passed = None;
-            // Only the grant socket stays open across calls until the orphan exits.
+            // A caller may still read the calls, so the grants tell when the orphan exits.
             match tokio::io::copy(&mut worker.grants, &mut tokio::io::sink()).await {
                 Ok(_) => {}
                 // reason: the worker exited with a grant answer unread.
@@ -1976,7 +1970,7 @@ impl<K> Supervisor<K> {
         match memory.try_reserve(parent.admit_cost) {
             Reserve::Taken(guard) => {
                 let caller = pending.take().ok_or(ErrorKind::InvalidData)?;
-                parent.admit(index, caller, guard).await?;
+                parent.admit(index, caller, guard)?;
                 Ok(true)
             }
             Reserve::Refused(free) => {

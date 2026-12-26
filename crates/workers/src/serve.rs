@@ -398,7 +398,7 @@ fn elapsed_since(started: std::time::Instant) -> Duration {
 
 async fn handle_grant_message(
     child: &mut Child,
-    grants: &tokio::net::UnixStream,
+    grants: &mut tokio::net::UnixStream,
     hold: &ServingReservation,
     last_refused: &mut Option<usize>,
     stop: &mut watch::Receiver<bool>,
@@ -541,7 +541,7 @@ impl Spawned {
                         grant_len = 0;
                         match handle_grant_message(
                             &mut self.child,
-                            &self.grants,
+                            &mut self.grants,
                             hold,
                             last_refused,
                             stop,

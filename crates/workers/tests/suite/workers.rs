@@ -3,7 +3,7 @@ use core::time::Duration;
 use core::{hint, ptr};
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
@@ -15,8 +15,9 @@ use rustix::mm::{self, MapFlags, ProtFlags};
 use rustix::process::{self, Pid, Resource, Rlimit, Signal, WaitOptions};
 use shukuzo_allocator::Mapping;
 use shukuzo_platform::testing;
-use shukuzo_workers::pool::{self, Call, Limits, Pool, ServingReservation};
+use shukuzo_workers::pool::{self, Call, Limits, Pool, Request, ServingReservation};
 use tokio::runtime::Builder;
+use tokio::sync::oneshot;
 
 use crate::Zygote;
 
@@ -384,12 +385,25 @@ pub(crate) fn segfault() {
     let _ = hint::black_box(byte);
 }
 
-pub(crate) fn reuse_trivial(mut socket: UnixStream) {
+/// Closes every descriptor but `calls`, and lives on.
+pub(crate) fn close_grants(calls: &UnixStream) -> ! {
+    for descriptor in 3..64 {
+        if descriptor != calls.as_raw_fd() {
+            // SAFETY: nothing in this worker uses another descriptor any more.
+            let _ = unsafe { libc::close(descriptor) };
+        }
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+pub(crate) fn reuse_trivial(mut socket: &UnixStream) {
     let peak = u64::try_from(shukuzo_allocator::peak_bytes().unwrap()).unwrap();
     socket.write_all(&peak.to_le_bytes()).unwrap();
 }
 
-pub(crate) fn reuse_alloc_in_floor(mut socket: UnixStream) {
+pub(crate) fn reuse_alloc_in_floor(mut socket: &UnixStream) {
     let mut buffer = crate::CBuffer::allocate(8 << 20).expect("8 MiB fits inside worker floor");
     buffer.touch(0x33);
     let peak = u64::try_from(shukuzo_allocator::peak_bytes().unwrap()).unwrap();
@@ -397,7 +411,7 @@ pub(crate) fn reuse_alloc_in_floor(mut socket: UnixStream) {
     socket.write_all(&peak.to_le_bytes()).unwrap();
 }
 
-pub(crate) fn reuse_after_growth(mut socket: UnixStream) {
+pub(crate) fn reuse_after_growth(mut socket: &UnixStream) {
     let mut buffer = crate::CBuffer::allocate(80 << 20).expect("80 MiB triggers OP_UP");
     buffer.touch(0x44);
     drop(buffer);
@@ -556,9 +570,13 @@ pub(crate) fn check_beside_others_in_flight() {
                 for round in 0..1_000 {
                     // Every eighth call ends its worker, so workers start beside the others too.
                     let (call, _, _) = crate::take(&pool, 1).await;
-                    let command = if round % 8 == 0 { b"x" } else { b"R" };
-                    call.request.socket().write_all(command).unwrap();
-                    assert!(call.status.await.unwrap().status.success());
+                    if round % 8 == 0 {
+                        crate::finish(call).await;
+                    } else {
+                        call.request.socket().write_all(b"R").unwrap();
+                        let _ = read_u64(&call).await;
+                        drop(give_back(call).await);
+                    }
                 }
             };
             let others = async {
@@ -852,6 +870,24 @@ async fn read_u64(call: &Call) -> u64 {
     .unwrap()
 }
 
+/// Ends `call` as the node does: its socket goes back once the worker's last word is read.
+async fn give_back(call: Call) -> (Arc<Request>, oneshot::Receiver<()>) {
+    let request = Arc::clone(&call.request);
+    let word = tokio::task::spawn_blocking(move || {
+        let mut word = [1_u8; 4];
+        request.socket().read_exact(&mut word).map(|()| word).ok()
+    });
+    match word.await.unwrap() {
+        Some(word) => {
+            assert_eq!(word, [0; 4]);
+            call.returned.send(()).unwrap();
+        }
+        None => drop(call.returned),
+    }
+    assert!(call.status.await.unwrap().status.success());
+    (call.request, call.released)
+}
+
 #[derive(Clone, Copy)]
 enum ReuseOp {
     Trivial,
@@ -874,9 +910,9 @@ async fn run_reuse(pool: &Pool<u8>, key: u8, op: ReuseOp) -> (Pid, Zygote, u64) 
         }
         ReuseOp::AllocInFloor | ReuseOp::Trivial => read_u64(&call).await,
     };
-    assert!(call.status.await.unwrap().status.success());
-    drop(call.request);
-    call.released.await.unwrap_or(());
+    let (request, released) = give_back(call).await;
+    drop(request);
+    released.await.unwrap_or(());
     (pid, parent, peak)
 }
 
@@ -900,14 +936,14 @@ pub(crate) fn check_clean_reuse() {
             assert_eq!(pid, first);
             held.request.socket().write_all(b"R").unwrap();
             let _ = read_u64(&held).await;
-            assert!(held.status.await.unwrap().status.success());
+            let (request, released) = give_back(held).await;
             assert_eq!(pool.free_bytes(), warm_free - pool::charge(limits.call_bytes).unwrap());
             for round in 1..100_usize {
                 let (pid, zygote, _) = run_reuse(&pool, 1, ReuseOp::Trivial).await;
                 assert_eq!((pid, zygote), (first, parent), "round {round}");
             }
-            drop(held.request);
-            held.released.await.unwrap_or(());
+            drop(request);
+            released.await.unwrap_or(());
             assert_eq!(pool.free_bytes(), warm_free);
 
             let (high_pid, _, high) = run_reuse(&pool, 1, ReuseOp::AllocInFloor).await;
@@ -922,6 +958,22 @@ pub(crate) fn check_clean_reuse() {
             let (fresh, _, _) = run_reuse(&pool, 1, ReuseOp::Trivial).await;
             assert_ne!(fresh, grown, "growth must force worker exit");
             assert_idle_pool(&pool, parent, &limits).await;
+
+            // What a call left unread goes with its worker.
+            let (call, unread, _) = crate::take(&pool, 1).await;
+            assert_eq!(unread, fresh);
+            call.request.socket().write_all(b"R").unwrap();
+            assert!(reply(&call).await.is_some());
+            drop((call.returned, call.request));
+            assert!(call.status.await.unwrap().status.success());
+            wait_reaped(&[unread]).await;
+
+            // The pool stops a worker that it can hear no more.
+            let (call, unheard, _) = crate::take(&pool, 1).await;
+            call.request.socket().write_all(b"C").unwrap();
+            assert_eq!(call.status.await.unwrap().status.signal(), Some(libc::SIGKILL));
+            drop((call.returned, call.request));
+            wait_reaped(&[unheard]).await;
 
             let (old_pid, old_parent, _) = run_reuse(&pool, 1, ReuseOp::Trivial).await;
             pool.finalized(2);
@@ -941,9 +993,9 @@ pub(crate) fn check_clean_reuse() {
                 for (call, _, _) in calls {
                     call.request.socket().write_all(b"R").unwrap();
                     let _ = read_u64(&call).await;
-                    assert!(call.status.await.unwrap().status.success());
-                    drop(call.request);
-                    call.released.await.unwrap_or(());
+                    let (request, released) = give_back(call).await;
+                    drop(request);
+                    released.await.unwrap_or(());
                 }
                 pairs.last_mut().unwrap().sort_unstable();
             }

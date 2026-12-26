@@ -97,7 +97,7 @@ fn descriptors(forms: usize) {
     assert_eq!(testing::threads(rustix::process::getpid()), 1);
 }
 
-fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
+fn serve(state: &Declaration, mut socket: UnixStream) -> io::Result<()> {
     let mut command = [0];
     socket.read_exact(&mut command)?;
     let Declaration { worker, directory, name } = state;
@@ -112,7 +112,7 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
             writeln!(socket, "{error}")?;
         }
         [b'g'] => {
-            let linked = match worker.link(directory.open(&name)?) {
+            let linked = match worker.link(directory.open(name)?) {
                 Ok(linked) => linked,
                 Err(error) => return writeln!(socket, "{error}"),
             };
@@ -121,7 +121,7 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
         }
         [b'k'] => {
             let socket = Arc::new(socket);
-            let file = directory.open(&name)?;
+            let file = directory.open(name)?;
             sample(&socket)?;
             let linked = worker.link(file).unwrap();
             sample(&socket)?;
@@ -131,7 +131,7 @@ fn serve(state: Declaration, mut socket: UnixStream) -> io::Result<()> {
             let socket = Arc::new(socket);
             ext.register_extension(ReadRuntimeVersionExt::new(Sample(Arc::clone(&socket))));
             descriptors(1);
-            let file = directory.open(&name)?;
+            let file = directory.open(name)?;
             assert_eq!(rustix::fs::fcntl_getfl(file.file())? & OFlags::ACCMODE, OFlags::RDONLY);
             descriptors(2);
             sample(&socket)?;

@@ -15,6 +15,7 @@ use prost::Message as _;
 use shukuzo_core::block::Block;
 use shukuzo_store::Store;
 use shukuzo_workers::pool;
+use shukuzo_workers::socket::DontWaitSocket;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::Registry;
 use tonic::{Code, Request, Status};
@@ -63,19 +64,19 @@ pub(crate) async fn run_task(
     let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
     let loaded = load(store, reads.clone());
     let (call_node, call_worker) = UnixStream::pair().unwrap();
-    let call_node = Arc::new(call_node);
     let publication = Publication::capture(store.read_view(), at.as_ref(), reads)
         .unwrap()
         .expect("test store has a finalized head");
     let (client_end, server_end) = UnixStream::pair().unwrap();
     let worker_handle = std::thread::spawn(move || {
-        worker::serve(loaded, call_worker).unwrap();
+        worker::serve(&loaded, call_worker).unwrap();
     });
     let node_handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let _entered = rt.enter();
+        let call_node = Arc::new(DontWaitSocket::try_new(call_node).unwrap());
         let (Ok(()) | Err(_)) = rt.block_on(boundary::serve_flight_call(
             call_node,
-            |socket| socket,
             server_end,
             publication,
             rt.handle().clone(),
