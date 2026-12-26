@@ -91,6 +91,11 @@ impl ReadView {
         store::opened(&self.published.clock, || Clock::capture(self).map(Arc::new)).map(Arc::clone)
     }
 
+    /// The commit that made this publication, as [`Store::latest_commit`] names it.
+    pub fn commit(&self) -> u64 {
+        self.published.commit
+    }
+
     /// The catalogue revision of this publication.
     pub fn revision(&self) -> u64 {
         self.published.published.revision

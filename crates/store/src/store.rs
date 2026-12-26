@@ -3671,6 +3671,11 @@ impl Store {
         self.core.published.load().published.committed.map(|head| (head.number(), head.hash()))
     }
 
+    /// The commit whose publication readers take now.
+    pub fn latest_commit(&self) -> u64 {
+        self.core.published.load().commit
+    }
+
     /// The lowest finalized canonical block number guaranteed unpruned, when finalized state is
     /// held.
     pub fn first_kept_state(&self) -> Option<u32> {

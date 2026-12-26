@@ -591,7 +591,6 @@ pub struct Publication {
     head: Finalized,
     clock: Result<Arc<Clock>, Failure>,
     open: Arc<Open>,
-    forms: Arc<Forms>,
     reads: ReadGate,
 }
 
@@ -606,7 +605,6 @@ impl Publication {
     pub fn capture(
         view: ReadView,
         requested: Option<&BlockId<Block>>,
-        forms: Arc<Forms>,
         reads: ReadGate,
     ) -> Result<Option<Self>, Failure> {
         let Some(at) = view.finalized(requested)? else { return Ok(None) };
@@ -637,12 +635,69 @@ impl Publication {
             token_decimals: chain.token_decimals(),
         };
         drop(view);
-        Ok(Some(Self { store, head: at, clock, open: Arc::new(open), forms, reads }))
+        Ok(Some(Self { store, head: at, clock, open: Arc::new(open), reads }))
     }
 
     /// Number and hash of the selected finalized head block.
     pub fn head(&self) -> (u32, H256) {
         (self.head.header().number, self.head.hash())
+    }
+}
+
+/// The publications statements start from. The one at the store's head is kept until the store
+/// commits again.
+pub struct Publications {
+    store: Arc<Store>,
+    reads: ReadGate,
+    kept: Mutex<Option<(u64, Publication)>>,
+}
+
+impl core::fmt::Debug for Publications {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Publications").finish_non_exhaustive()
+    }
+}
+
+impl Publications {
+    /// The publications of `store`, whose statements read through `reads`.
+    pub const fn new(store: Arc<Store>, reads: ReadGate) -> Self {
+        Self { store, reads, kept: Mutex::new(None) }
+    }
+
+    /// The publication at `requested` if it is the one kept. Reads nothing.
+    pub fn kept(&self, requested: Option<&BlockId<Block>>) -> Option<Publication> {
+        let kept = self.kept.lock();
+        let (commit, publication) = kept.as_ref()?;
+        let (number, hash) = publication.head();
+        let head = match requested {
+            None => true,
+            Some(BlockId::Number(requested)) => *requested == number,
+            Some(BlockId::Hash(requested)) => *requested == hash,
+        };
+        if head && *commit == self.store.latest_commit() { Some(publication.clone()) } else { None }
+    }
+
+    /// Captures the publication at `requested`, and keeps it if it is the head and whole.
+    pub fn capture(
+        &self,
+        requested: Option<&BlockId<Block>>,
+    ) -> Result<Option<Publication>, Failure> {
+        let view = self.store.read_view();
+        let commit = view.commit();
+        let captured = Publication::capture(view, requested, self.reads.clone())?;
+        if let Some(publication) = &captured {
+            let open = &publication.open;
+            // reason: a read that failed can succeed for the next statement.
+            let whole = open.clock.is_ok() && open.first.is_ok() && open.starting_state.is_ok();
+            if whole && open.latest == publication.head() {
+                let mut kept = self.kept.lock();
+                // A capture that a commit overtook comes after the one that saw it.
+                if kept.as_ref().is_none_or(|(newest, _)| commit > *newest) {
+                    *kept = Some((commit, publication.clone()));
+                }
+            }
+        }
+        Ok(captured)
     }
 }
 
@@ -659,7 +714,7 @@ fn wait_worker_form(
 }
 
 /// Builds the node-side compiled-form provider bound to `store` and cancellation peer `socket`.
-pub fn forms_for<S: Send + Sync + 'static>(
+fn forms_for<S: Send + Sync + 'static>(
     store: &Arc<Store>,
     socket: &Arc<S>,
     stream: fn(&S) -> &UnixStream,
@@ -810,7 +865,7 @@ fn prepare_declaration(
     let ss58_format = store.chain().ss58_format().map(u16::from);
     let mut frames = Frames::new(Arc::clone(&socket), |sock| sock);
     let forms = forms_for(store, &socket, |sock| sock);
-    let publication = match Publication::capture(store.read_view(), None, forms, reads) {
+    let publication = match Publication::capture(store.read_view(), None, reads) {
         Ok(publication) => publication,
         Err(error) => {
             drop(send_reply(&mut frames, &Err::<(), _>(error.clone())));
@@ -824,7 +879,7 @@ fn prepare_declaration(
     let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
     let open = Arc::clone(&publication.open);
     let pass = frames.pass();
-    let node = match Node::try_new(publication, budget, pass) {
+    let node = match Node::try_new(publication, forms, budget, pass) {
         Ok(node) => node,
         Err(error) => {
             drop(send_reply(&mut frames, &Err::<(), _>(error.clone())));
@@ -873,12 +928,13 @@ pub async fn serve_flight_call<S: Send + Sync + 'static>(
     let mut client_async = tokio::net::UnixStream::from_std(client)?;
     let mut worker_async = DontWaitSocket::try_new(stream(&worker))?;
 
+    let forms = forms_for(&publication.store, &worker, stream);
     let worker_frames = Frames::new(Arc::clone(&worker), stream);
     let budget = worker_frames
         .budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(stream(&worker)));
     let open = Arc::clone(&publication.open);
     let pass = worker_frames.pass();
-    let node = match Node::try_new(publication, budget, pass) {
+    let node = match Node::try_new(publication, forms, budget, pass) {
         Ok(node) => node,
         Err(error) => {
             send_answer_failure_async(&mut client_async, &error).await;
@@ -1171,12 +1227,13 @@ requests! {
 impl Node {
     fn try_new(
         publication: Publication,
+        forms: Arc<Forms>,
         mut budget: Budget,
         pass: Arc<Pass>,
     ) -> Result<Self, Failure> {
         budget.spend(TRANSPORT_BYTES + size_of::<Self>())?;
         let budget = Arc::new(budget);
-        let Publication { store, head, clock, forms, reads, open } = publication;
+        let Publication { store, head, clock, reads, open } = publication;
         let clock = match clock {
             Ok(clock) => Ok(clock.reader(budget.charge(0)?)),
             Err(error) => Err(error),

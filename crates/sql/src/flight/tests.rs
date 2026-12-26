@@ -64,8 +64,7 @@ pub(crate) async fn run_task(
     let loaded = load(store, reads.clone());
     let (call_node, call_worker) = UnixStream::pair().unwrap();
     let call_node = Arc::new(call_node);
-    let forms = boundary::forms_for(store, &call_node, |socket| socket);
-    let publication = Publication::capture(store.read_view(), at.as_ref(), forms, reads)
+    let publication = Publication::capture(store.read_view(), at.as_ref(), reads)
         .unwrap()
         .expect("test store has a finalized head");
     let (client_end, server_end) = UnixStream::pair().unwrap();

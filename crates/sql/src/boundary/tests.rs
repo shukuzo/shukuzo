@@ -4,6 +4,7 @@ use std::sync::{Mutex, Weak};
 use shukuzo_test_support::runtime;
 
 use super::*;
+use crate::history::tests::runtimes;
 
 const FIRST: u32 = 4094;
 const LAST: u32 = 4095;
@@ -34,14 +35,18 @@ impl Client {
     }
 }
 
-fn serve(socket: Arc<UnixStream>, publication: Option<Publication>) -> Result<(), Failure> {
+fn serve(
+    socket: Arc<UnixStream>,
+    publication: Option<Publication>,
+    forms: Arc<Forms>,
+) -> Result<(), Failure> {
     let mut frames = Frames::new(Arc::clone(&socket), |socket| socket);
     let open = publication.as_ref().map(|publication| &*publication.open);
     send_reply(&mut frames, &Ok(Init { ss58_format: None, open }))?;
     let Some(publication) = publication else { return Ok(()) };
     let reader = Arc::clone(&socket);
     let budget = frames.budget(Budget::try_new(CALL_BYTES)?, move || import::waiting(&socket));
-    let node = Node::try_new(publication, budget, frames.pass())?;
+    let node = Node::try_new(publication, forms, budget, frames.pass())?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
     let blocking = rt.handle().clone();
     rt.block_on(async move {
@@ -58,11 +63,11 @@ fn loopback_view(
     let (client, server) = UnixStream::pair().map_err(|error| Failure::from(error).into_error())?;
     let server = Arc::new(server);
     let forms = forms_for(view.store(), &server, |socket| socket);
-    let publication = Publication::capture(view, at, forms, reads).map_err(Failure::into_error)?;
+    let publication = Publication::capture(view, at, reads).map_err(Failure::into_error)?;
     let handle = std::thread::Builder::new()
         .name(String::from("shukuzo-boundary-test"))
         .spawn(move || {
-            let _ = serve(server, publication);
+            let _ = serve(server, publication, forms);
         })
         .map_err(|error| Failure::from(error).into_error())?;
     let connected =
@@ -132,7 +137,7 @@ fn socket_pair(
     publication: Publication,
 ) -> (UnixStream, std::thread::JoinHandle<Result<(), Failure>>) {
     let (client, server) = UnixStream::pair().unwrap();
-    (client, std::thread::spawn(move || serve(Arc::new(server), Some(publication))))
+    (client, std::thread::spawn(move || serve(Arc::new(server), Some(publication), forms())))
 }
 
 fn extrinsic() -> Vec<u8> {
@@ -173,16 +178,14 @@ fn populated() -> (shukuzo_test_utils::directory::Scratch, Publication) {
     (directory, publication(store.read_view()))
 }
 
+fn forms() -> Arc<Forms> {
+    Arc::new(|_, _| Ok(std::fs::File::open("Cargo.toml")?))
+}
+
 fn publication(view: ReadView) -> Publication {
-    let forms: Arc<Forms> = Arc::new(|_, _| Ok(std::fs::File::open("Cargo.toml")?));
-    Publication::capture(
-        view,
-        None,
-        forms,
-        ReadGate::new(std::thread::available_parallelism().unwrap()),
-    )
-    .unwrap()
-    .unwrap()
+    Publication::capture(view, None, ReadGate::new(std::thread::available_parallelism().unwrap()))
+        .unwrap()
+        .unwrap()
 }
 
 #[test]
@@ -619,4 +622,47 @@ fn raw_frame_charge_stays_counted_until_buffer_drops() {
         drop(frame_charge);
         assert_eq!(budget.remaining(), budget.limit());
     });
+}
+
+#[test]
+fn the_head_is_captured_once_for_each_commit() {
+    let code = crate::history::tests::code(Vec::new());
+    let states: Vec<_> = (0..3_u32)
+        .map(|block| {
+            BTreeMap::from([
+                (Vec::from(sp_storage::well_known_keys::CODE), code.clone()),
+                (key(), block.encode()),
+            ])
+        })
+        .collect();
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    let publications =
+        Publications::new(Arc::clone(&store), ReadGate::new(core::num::NonZeroUsize::MIN));
+    let mut held = Vec::new();
+    for block in 1..3 {
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[block],
+            &states[block - 1],
+            &states[block],
+        );
+        assert!(publications.kept(None).is_none());
+        let captured = publications.capture(None).unwrap().unwrap();
+        assert_eq!(captured.head(), (headers[block].number, headers[block].hash()));
+        let old = BlockId::Number(headers[block].number - 1);
+        assert!(publications.capture(Some(&old)).unwrap().is_some());
+        assert!(publications.kept(Some(&old)).is_none());
+        for at in [
+            None,
+            Some(BlockId::Number(headers[block].number)),
+            Some(BlockId::Hash(headers[block].hash())),
+        ] {
+            let kept = publications.kept(at.as_ref()).unwrap();
+            assert!(Arc::ptr_eq(&kept.open, &captured.open));
+        }
+        held.push(captured);
+    }
+    assert!(!Arc::ptr_eq(&held[0].open, &held[1].open));
 }

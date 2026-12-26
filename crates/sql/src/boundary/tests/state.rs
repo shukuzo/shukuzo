@@ -304,9 +304,13 @@ fn capture_and_passes_refuse_growth_before_filling_the_call() {
                 if bytes > limit { Err(MemoryError::Exhausted) } else { Ok(()) }
             })
             .unwrap();
-            let mut node =
-                Node::try_new(tests::publication(store.read_view()), budget, Arc::default())
-                    .unwrap();
+            let mut node = Node::try_new(
+                tests::publication(store.read_view()),
+                tests::forms(),
+                budget,
+                Arc::default(),
+            )
+            .unwrap();
             let baseline = node.budget.remaining();
             let mut charge = node.budget.charge(0).unwrap();
             let open = StateOpen { block: 4092, have: None };
@@ -382,8 +386,13 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
         &pair.0
     });
     let pass = frames.pass();
-    let mut node =
-        Node::try_new(publication, Budget::try_new(boundary::CALL_BYTES).unwrap(), pass).unwrap();
+    let mut node = Node::try_new(
+        publication,
+        tests::forms(),
+        Budget::try_new(boundary::CALL_BYTES).unwrap(),
+        pass,
+    )
+    .unwrap();
     let mut charge = node.budget.charge(0).unwrap();
     let handle =
         node.state_open(StateOpen { block: tests::LAST, have: None }, &mut charge).unwrap().handle;
@@ -411,8 +420,13 @@ fn streaming_a_large_row_returns_the_permit_for_every_write() {
 fn a_cancelled_rebuild_stops_between_frames() {
     let (_directory, store) = with_child(1024);
     let budget = Budget::try_new(boundary::CALL_BYTES).unwrap();
-    let mut node =
-        Node::try_new(tests::publication(store.read_view()), budget, Arc::default()).unwrap();
+    let mut node = Node::try_new(
+        tests::publication(store.read_view()),
+        tests::forms(),
+        budget,
+        Arc::default(),
+    )
+    .unwrap();
     let open = StateOpen { block: 4092, have: None };
     let mut charge = node.budget.charge(0).unwrap();
     let opened = node.state_open(open, &mut charge).unwrap();

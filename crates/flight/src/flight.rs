@@ -24,7 +24,7 @@ use shukuzo_node::listener::{self, SendCap};
 use shukuzo_node::service::{self, AdmittedFlight, FlightAdmitter};
 use shukuzo_node::sockets::{self, Sockets};
 use shukuzo_sql::boundary::{
-    AnswerFrame, Failure, Publication, QueryPayload, ReadGate, Task, Terminal,
+    AnswerFrame, Failure, Publication, Publications, QueryPayload, ReadGate, Task, Terminal,
 };
 use shukuzo_sql::flight::{
     self, Answers, BlockTarget, Budget, Call, DataStream, DeclarationKey, H256, HistogramTimer,
@@ -93,12 +93,6 @@ fn failure_to_wire_error(error: Failure) -> WireError {
     }
 }
 
-async fn release_call(call: pool::Call) {
-    drop((call.status, call.request));
-    // reason: `released` closes when the last `Request` drops and never carries a value.
-    call.released.await.unwrap_or(());
-}
-
 async fn finish_flight_call(
     call: pool::Call,
     serve_done: tokio::task::JoinHandle<()>,
@@ -134,6 +128,25 @@ async fn finish_flight_call(
     }
 }
 
+/// The publication a statement at `requested` starts from. Only one that is not kept is read, on
+/// `blocking`.
+async fn published(
+    publications: Arc<Publications>,
+    requested: Option<&BlockTarget>,
+    blocking: &tokio::runtime::Handle,
+) -> Result<Publication, WireError> {
+    if let Some(publication) = publications.kept(requested) {
+        return Ok(publication);
+    }
+    let requested = requested.copied();
+    match blocking.spawn_blocking(move || publications.capture(requested.as_ref())).await {
+        Ok(Ok(Some(publication))) => Ok(publication),
+        Ok(Ok(None)) => Err(WireError::EmptyPublication),
+        Ok(Err(error)) => Err(failure_to_wire_error(error)),
+        Err(error) => Err(WireError::Internal(format!("capture publication: {error}"))),
+    }
+}
+
 /// Builds the node-side [`FlightAdmitter`] bridging `FlightExec` leases onto `pool` and
 /// `shukuzo_sql::boundary::serve_flight_call` on `blocking`.
 pub fn admitter(
@@ -142,10 +155,10 @@ pub fn admitter(
     reads: ReadGate,
     blocking: tokio::runtime::Handle,
 ) -> FlightAdmitter {
+    let publications = Arc::new(Publications::new(store, reads));
     Arc::new(move |requested, mut cancel_rx| {
-        let store = Arc::clone(&store);
+        let publications = Arc::clone(&publications);
         let pool = pool.clone();
-        let reads = reads.clone();
         let blocking = blocking.clone();
         Box::pin(async move {
             let (server_stream, client_stream) =
@@ -164,32 +177,21 @@ pub fn admitter(
                 },
                 _ = &mut cancel_rx => return Err(WireError::FlightCancelled),
             };
-            let forms =
-                shukuzo_sql::boundary::forms_for(&store, &call.request, pool::Request::socket);
-            let capture = blocking.spawn_blocking(move || {
-                Publication::capture(store.read_view(), requested.as_ref(), forms, reads)
-            });
+            // reason: only a free worker's statement takes its head, which waiting would age.
             let publication = tokio::select! {
                 biased;
-                _ = &mut cancel_rx => {
-                    release_call(call).await;
-                    return Err(WireError::FlightCancelled);
+                _ = &mut cancel_rx => Err(WireError::FlightCancelled),
+                publication = published(publications, requested.as_ref(), &blocking) => publication,
+            };
+            let publication = match publication {
+                Ok(publication) => publication,
+                Err(error) => {
+                    drop((call.returned, call.status, call.request));
+                    // reason: `released` closes when the last `Request` drops and never carries a
+                    // value.
+                    call.released.await.unwrap_or(());
+                    return Err(error);
                 }
-                captured = capture => match captured {
-                    Ok(Ok(Some(publication))) => publication,
-                    Ok(Ok(None)) => {
-                        release_call(call).await;
-                        return Err(WireError::EmptyPublication);
-                    }
-                    Ok(Err(error)) => {
-                        release_call(call).await;
-                        return Err(failure_to_wire_error(error));
-                    }
-                    Err(error) => {
-                        release_call(call).await;
-                        return Err(WireError::Internal(format!("capture publication: {error}")));
-                    }
-                },
             };
             let head = publication.head();
             let worker_socket = Arc::clone(&call.request);

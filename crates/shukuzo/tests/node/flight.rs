@@ -355,7 +355,8 @@ fn catalogs(batches: &[RecordBatch]) {
 }
 
 /// Waits until only `owners` own the store: the caller, the server's head owner, and, once a
-/// call read the latest finalized head, the tables that owner holds for it.
+/// call read the latest finalized head, the tables that owner holds for it and the head kept for
+/// the next call.
 async fn released(store: &Arc<Store>, owners: usize, serving: &Serving) {
     wait::eventually(
         "the connections' store owners ended",
@@ -599,7 +600,7 @@ async fn flight_sql() {
             "{sql}"
         );
     }
-    released(&store, 3, &task).await;
+    released(&store, 4, &task).await;
 
     let info = task
         .wait("the Flight query executes", client.execute("SELECT 9 AS value".into(), None))
@@ -632,7 +633,7 @@ async fn flight_sql() {
     while task.wait("the Flight result frame arrives", stream.message()).await.unwrap().is_some() {}
     assert!(stream.trailers().await.unwrap().unwrap().contains_key("shukuzo-cost"));
     drop(stream);
-    released(&store, 3, &task).await;
+    released(&store, 4, &task).await;
 
     let sql = "SELECT block FROM blocks WHERE block >= 100";
     let info = task
@@ -640,7 +641,7 @@ async fn flight_sql() {
         .await
         .unwrap();
     drop(client);
-    released(&store, 3, &task).await;
+    released(&store, 4, &task).await;
     let mut fresh = crate::flight::client(&uri, &task).await;
     assert_eq!(
         rows(&mut fresh, info, &task).await.iter().map(RecordBatch::num_rows).sum::<usize>(),

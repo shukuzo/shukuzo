@@ -185,19 +185,16 @@ impl WorkerBackend {
     async fn capture(
         &self,
         at: Option<&flight::BlockTarget>,
-        socket: &Arc<pool::Request>,
     ) -> Result<shukuzo_sql::boundary::Publication, Status> {
         let store = Arc::clone(&self.store);
         let reads = self.reads.clone();
         let target = at.copied();
-        let forms = shukuzo_sql::boundary::forms_for(&store, socket, pool::Request::socket);
         let captured = self
             .blocking
             .spawn_blocking(move || {
                 shukuzo_sql::boundary::Publication::capture(
                     store.read_view(),
                     target.as_ref(),
-                    forms,
                     reads,
                 )
             })
@@ -242,7 +239,7 @@ impl flight::StatementBackend for WorkerBackend {
             let Some(call) = backend.pool.acquire().await else {
                 return Err(Status::unavailable("query worker pool is closed"));
             };
-            let publication = backend.capture(at.as_ref(), &call.request).await?;
+            let publication = backend.capture(at.as_ref()).await?;
             let (_, head) = publication.head();
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
@@ -310,7 +307,7 @@ impl flight::StatementBackend for WorkerBackend {
             let Some(call) = backend.pool.acquire().await else {
                 return Err(Status::unavailable("query worker pool is closed"));
             };
-            let publication = backend.capture(at.as_ref(), &call.request).await?;
+            let publication = backend.capture(at.as_ref()).await?;
             let (client_end, server_end) = std::os::unix::net::UnixStream::pair()
                 .map_err(|error| Status::internal(format!("{error}")))?;
             let worker_sock = Arc::clone(&call.request);
@@ -1159,12 +1156,10 @@ async fn flight_bridge_aborts_on_worker_exit_while_client_stalls() {
     let (worker_node, worker_peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let (client_node, _client_stalled) = std::os::unix::net::UnixStream::pair().unwrap();
     let worker = Arc::new(worker_node);
-    let forms = shukuzo_sql::boundary::forms_for(&store, &worker, |socket| socket);
     let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
-    let publication =
-        shukuzo_sql::boundary::Publication::capture(store.read_view(), None, forms, reads)
-            .unwrap()
-            .unwrap();
+    let publication = shukuzo_sql::boundary::Publication::capture(store.read_view(), None, reads)
+        .unwrap()
+        .unwrap();
     let bridge = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
         worker,
         |socket| socket,
@@ -1196,12 +1191,10 @@ async fn flight_bridge_aborts_on_worker_exit_during_ack_wait() {
     let mut client_peer = tokio::net::UnixStream::from_std(client_peer).unwrap();
 
     let worker = Arc::new(worker_node);
-    let forms = shukuzo_sql::boundary::forms_for(&store, &worker, |socket| socket);
     let reads = ReadGate::new(core::num::NonZeroUsize::MIN);
-    let publication =
-        shukuzo_sql::boundary::Publication::capture(store.read_view(), None, forms, reads)
-            .unwrap()
-            .unwrap();
+    let publication = shukuzo_sql::boundary::Publication::capture(store.read_view(), None, reads)
+        .unwrap()
+        .unwrap();
     let bridge = tokio::spawn(shukuzo_sql::boundary::serve_flight_call(
         worker,
         |socket| socket,
