@@ -1566,7 +1566,7 @@ mod tests {
         let notify = Arc::clone(&filled);
         entries.push((
             "fill",
-            crate::rpc::server::call::tests::point_entry(move |_, output, _| {
+            crate::rpc::server::call::tests::point_entry(move |_, output| {
                 output.reserve_exact(FILL_BYTES + 3);
                 output.push(b'"');
                 output.resize(output.len() + FILL_BYTES, b'x');
@@ -1850,7 +1850,7 @@ mod tests {
             })
             .unwrap();
         let _ = module.register_async_method("later", async |_, _, _| "ok").unwrap();
-        let chunk = |_: Params<'_>, output: &mut Vec<u8>, _: usize| {
+        let chunk = |_: Params<'_>, output: &mut Vec<u8>| {
             output.push(b'"');
             output.resize(output.len() + 2 * crate::rpc::answer::SMALL_BYTES, b'a');
             output.push(b'"');

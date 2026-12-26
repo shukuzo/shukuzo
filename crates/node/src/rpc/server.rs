@@ -38,7 +38,7 @@ pub(crate) const PER_CONN_NOTIFICATION_BYTES: usize = 256 << 10;
 mod connection;
 mod envelope;
 mod framing;
-pub(crate) mod input;
+mod input;
 pub(crate) mod metrics;
 pub mod prometheus;
 mod websocket;
@@ -161,6 +161,8 @@ enum ProxyHeader {
 /// What every listener's connections share.
 pub(crate) struct Shared {
     pool: Arc<Semaphore>,
+    /// The permits of `pool`, held or free.
+    width: usize,
     /// Single root budget shared by request input, responses, and notification queues.
     budget: Budgets,
     /// Dedicated bounded budget for Ethereum filters and `eth_subscribe("logs")`, backed by `budget`.
@@ -760,6 +762,7 @@ pub fn prepare_serving(
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
     let connections = AtomicUsize::new(0);
     let shared = Arc::new(Shared {
+        width: serving.available_permits(),
         pool: serving,
         budget: Budgets { root: budget, inputs },
         eth_filters,

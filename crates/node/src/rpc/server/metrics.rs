@@ -256,12 +256,17 @@ impl Metrics {
             .observe(seconds);
     }
 
-    /// A call labelled `method`, a name of the method table or `UNKNOWN`, starts.
-    pub(crate) fn started(&self, transport: Transport, method: &'static str) -> Call<'_> {
+    /// A call labelled `method`, a name of the method table or `UNKNOWN`, that starts at `at`.
+    pub(crate) fn started(
+        &self,
+        transport: Transport,
+        method: &'static str,
+        at: Instant,
+    ) -> Call<'_> {
         let (label, series) = self.series(transport, method);
         let labels = [transport.label(), label];
         series.started.get_or_init(|| self.calls_started.with_label_values(&labels)).inc();
-        Call { metrics: self, transport, method: label, series, started: now() }
+        Call { metrics: self, transport, method: label, series, started: at }
     }
 
     /// Resumes an already-started call from its original `started` timestamp without incrementing
@@ -314,7 +319,7 @@ impl Call<'_> {
     clippy::disallowed_methods,
     reason = "the serving owner reads the clock for the SDK's call and session times only"
 )]
-fn now() -> Instant {
+pub(crate) fn now() -> Instant {
     Instant::now()
 }
 

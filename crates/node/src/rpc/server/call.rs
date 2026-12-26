@@ -12,7 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::DefaultHasher;
 use std::sync::Arc;
 
-use futures::FutureExt as _;
+use futures::stream::FuturesOrdered;
+use futures::{FutureExt as _, StreamExt as _};
 use jsonrpsee::Extensions;
 use jsonrpsee::core::server::{
     ConnectionId, MethodCallback, MethodResponse, MethodSink, Methods, SubscriptionMethod,
@@ -27,7 +28,8 @@ use shukuzo_core::memory::{Budget, Charge};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serialization, Writer};
-use crate::rpc::point::{PointStart, Prepared};
+use crate::rpc::point::Prepared;
+use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::server::connection::Chunk;
 use crate::rpc::server::envelope::{self, CallKind, Envelope};
 use crate::rpc::server::input::Receipt;
@@ -40,6 +42,9 @@ const SHAPE_BYTES: usize = 128;
 
 /// Minimum retained capacity before shrinking per-connection reply tracking maps.
 const MIN_MAP_CAPACITY: usize = 16;
+
+/// What the task of a subscription holds.
+pub(crate) const SUBSCRIPTION_BYTES: usize = 8 << 10;
 
 /// Fixed JSON punctuation of a `jsonrpsee` `SubscriptionResponse` envelope:
 /// `{"jsonrpc":"2.0","method":"","params":{"subscription":,"result":}}`.
@@ -421,7 +426,7 @@ impl ReturnedAnswer {
 
 pub(crate) struct PendingPoint {
     name: &'static str,
-    read: Prepared,
+    prepared: Prepared,
 }
 
 const _: () = assert!(size_of::<PendingPoint>() <= 128, "a deferred point read stays compact");
@@ -895,6 +900,8 @@ pub(crate) struct Calls {
     )]
     pub extensions: RefCell<Extensions>,
     pub connection: concurrency::Connection,
+    /// The most reads of one batch in flight, which is all the serving pool can run at once.
+    pub width: usize,
     pub answers: Arc<Budget>,
     /// The names in `methods` that dispatch runs without acquiring a serving-pool permit.
     pub pool_exempt: Arc<PoolExempt>,
@@ -1186,7 +1193,7 @@ impl Calls {
         request: &Request,
         batch: Entries,
         limiter: Option<&Limiter>,
-        input: Option<&Arc<Receipt>>,
+        input: Option<&Arc<Charge>>,
     ) -> Result<Option<Writer<[Extensions; 0]>>, RpcError> {
         let mut answers = None;
         let mut points = FuturesOrdered::new();
@@ -1196,28 +1203,94 @@ impl Calls {
                 // of point or sync calls yields fairly without a driver poll on every element.
                 tokio::task::consume_budget().await;
             }
-            if answers.is_some()
-                && let Err(error) = request.trim().await
-            {
-                drop(answers);
-                return refused_batch(request, ErrorObjectOwned::from(error)).await;
-            }
-            let answer = match self.member(request, entry, limiter, input).await {
-                Ok(Some(answer)) => answer,
-                Ok(None) => continue,
-                Err(error) => {
-                    drop(answers);
-                    return refused_batch(request, ErrorObjectOwned::from(error)).await;
+            let envelope = Envelope::parse(entry);
+            let method = envelope.as_ref().and_then(|envelope| self.method(&envelope.method));
+            match (envelope, method) {
+                // reason: an entry that has to wait here for the rate limit or a full output
+                // would hold the permits of the reads before it.
+                (
+                    Some(Envelope { id, method: _, params }),
+                    Some(Method::CachedPoint { name, point }),
+                ) if !self.connection.is_paused() && limiter.is_none_or(Limiter::admits) => {
+                    let begun = self.metrics.as_ref().map(|_| metrics::now());
+                    let prepared = point.open(&Params::new(params));
+                    let waits = match &prepared {
+                        Ok(Prepared::Read(_)) => true,
+                        Ok(Prepared::Found(_)) | Err(_) => !points.is_empty(),
+                        Ok(_) => false,
+                    };
+                    let found = Pointed { id, name, begun, prepared };
+                    if waits {
+                        points.push_back(self.read(found));
+                        self.written(request, &mut answers, &mut points, self.width).await?;
+                    } else {
+                        self.written(request, &mut answers, &mut points, 0).await?;
+                        let answer = self.pointed(request, found).await?;
+                        answers = Some(Self::joined(request, answers, answer).await?);
+                    }
                 }
-            };
-            answers = match Self::joined(request, answers.take(), answer).await {
-                Ok(writer) => Some(writer),
-                Err(error) => return refused_batch(request, ErrorObjectOwned::from(error)).await,
-            };
+                (envelope, method) => {
+                    self.written(request, &mut answers, &mut points, 0).await?;
+                    let answer =
+                        self.member(request, entry, envelope, method, limiter, input).await?;
+                    if let Some(answer) = answer {
+                        answers = Some(Self::joined(request, answers, answer).await?);
+                    }
+                }
+            }
         }
-        let mut joined = answers?;
-        joined.replace_last(b']');
-        Some(Reply::Batch(joined.into_bytes()))
+        self.written(request, &mut answers, &mut points, 0).await?;
+        Ok(answers)
+    }
+
+    /// Writes the answers of the batch's oldest `points` until `left` of them remain.
+    async fn written<'calls, F: Future<Output = Pointed<'calls>>>(
+        &self,
+        request: &Request,
+        answers: &mut Option<Writer<[Extensions; 0]>>,
+        points: &mut FuturesOrdered<F>,
+        left: usize,
+    ) -> Result<(), RpcError> {
+        // Bound: each pass takes one of the points and stops at `left`.
+        while points.len() > left
+            && let Some(point) = points.next().await
+        {
+            let answer = self.pointed(request, point).await?;
+            *answers = Some(Self::joined(request, answers.take(), answer).await?);
+        }
+        Ok(())
+    }
+
+    /// A batch's point entry with what its read found, where it has one to wait for.
+    async fn read<'calls>(&'calls self, point: Pointed<'calls>) -> Pointed<'calls> {
+        let Pointed { id, name, begun, prepared } = point;
+        let prepared = match prepared {
+            Ok(Prepared::Read(read)) => {
+                let permits = self.connection.acquire().await;
+                let future = core::pin::pin!(read.found(permits));
+                Entered { node: &self.node, future }.await.map(Prepared::Found)
+            }
+            ready => ready,
+        };
+        Pointed { id, name, begun, prepared }
+    }
+
+    /// The bytes that answer a batch's point entry, which counts as a call once it has them.
+    async fn pointed(
+        &self,
+        request: &Request,
+        point: Pointed<'_>,
+    ) -> Result<bytes::Bytes, RpcError> {
+        request.trim().await?;
+        let Pointed { id, name, begun, prepared } = point;
+        let answer = self.resolve(request, &id, prepared).await.map(Reply::Native);
+        if let Some(metrics) = &self.metrics
+            && let Some(begun) = begun
+        {
+            let outcome = answer.as_ref().map(Reply::outcome).unwrap_or(Outcome::Error);
+            metrics.started(self.transport, name, begun).finished(outcome, Limit::Passed);
+        }
+        answer.map(Reply::into_bytes)
     }
 
     /// The answer to one member of a batch, `None` for a notification, or the refusal that ends
@@ -1226,11 +1299,16 @@ impl Calls {
         &self,
         request: &Request,
         entry: &[u8],
+        envelope: Option<Envelope<'_>>,
+        found: Option<Method<'_>>,
         limiter: Option<&Limiter>,
         input: Option<&Arc<Receipt>>,
     ) -> Result<Option<bytes::Bytes>, RpcError> {
-        match Envelope::parse(entry) {
-            Some(envelope) => self.element(request, envelope, limiter, input).await.map(Some),
+        request.trim().await?;
+        match envelope {
+            Some(envelope) => {
+                self.element(request, envelope, found, limiter, input).await.map(Some)
+            }
             None if envelope::notification(entry) => Ok(None),
             None => {
                 let id = match envelope::invalid(entry) {
@@ -1269,10 +1347,10 @@ impl Calls {
         &self,
         request: &Request,
         envelope: Envelope<'_>,
+        found: Option<Method<'_>>,
         limiter: Option<&Limiter>,
         input: Option<&Arc<Receipt>>,
     ) -> Result<bytes::Bytes, RpcError> {
-        let found = self.method(&envelope.method);
         let Envelope { id, method, params } = envelope;
         drop(method);
         self.call(
@@ -1334,19 +1412,17 @@ impl Calls {
         if !matches!(request.refusal(&envelope.id).now_or_never(), Some(Ok(()))) {
             return Inline::Deferred(Shape::Single);
         }
-        let result = match point.open(
-            &envelope.id,
-            &Params::new(envelope.params),
-            self.max_response,
-            request,
-        ) {
-            PointStart::Pending(read) => {
-                return Inline::Deferred(Shape::Pending {
-                    id: envelope.id.into_owned(),
-                    point: Box::new(PendingPoint { name, read }),
-                });
-            }
-            PointStart::Done(result) => result,
+        let result = match point.open(&Params::new(envelope.params)) {
+            Ok(prepared) => match prepared.try_answer(&envelope.id, self.max_response, request) {
+                Some(result) => result,
+                None => {
+                    return Inline::Deferred(Shape::Pending {
+                        id: envelope.id.into_owned(),
+                        point: Box::new(PendingPoint { name, prepared }),
+                    });
+                }
+            },
+            Err(error) => Err(error),
         };
         if !limiter.is_none_or(Limiter::admits) {
             drop(result);
@@ -1355,36 +1431,28 @@ impl Calls {
         inline_answer(request, &envelope.id, self.started(name), result)
     }
 
-    async fn point_answer(
-        &self,
-        request: &Request,
-        id: &Id<'_>,
-        params: &Params<'_>,
-        point: &CachedPoint,
-    ) -> Result<Answer, RpcError> {
-        self.connection.ready().await;
-        let result = match point.open(id, params, self.max_response, request) {
-            PointStart::Done(result) => result,
-            PointStart::Pending(read) => return self.resolve(request, id, read).await,
-        };
-        point_result(request, id, result).await
-    }
-
     async fn resolve(
         &self,
         request: &Request,
         id: &Id<'_>,
-        read: Prepared,
+        prepared: Result<Prepared, RpcError>,
     ) -> Result<Answer, RpcError> {
-        let permits = self.connection.acquire().await;
-        let future = Box::pin(read.resolve_for(permits, id, self.max_response, request));
-        let result = (Entered { node: &self.node, future }).await;
+        let result = match prepared {
+            Ok(prepared) => {
+                let permits = self.connection.acquire();
+                let answer = prepared.answer(permits, id, self.max_response, request);
+                Entered { node: &self.node, future: Box::pin(answer) }.await
+            }
+            Err(error) => Err(error),
+        };
         point_result(request, id, result).await
     }
 
     /// The SDK's call metrics: a call starts.
     fn started(&self, method: &'static str) -> Option<metrics::Call<'_>> {
-        self.metrics.as_deref().map(|metrics| metrics.started(self.transport, method))
+        self.metrics
+            .as_deref()
+            .map(|metrics| metrics.started(self.transport, method, metrics::now()))
     }
 
     /// The extensions of one call holding `permits`.
@@ -1533,13 +1601,13 @@ impl Calls {
             }
             Method::Sdk { name: _, callback, admission } => (callback, admission),
             Method::CachedPoint { name: _, point } => {
-                return self
-                    .point_answer(request, &id.value, &params, point)
-                    .await
-                    .map(Reply::Native);
+                self.connection.ready().await;
+                let prepared = point.open(&params);
+                return self.resolve(request, &id.value, prepared).await.map(Reply::Native);
             }
             Method::Pending(point) => {
-                return self.resolve(request, &id.value, point.read).await.map(Reply::Native);
+                let prepared = Ok(point.prepared);
+                return self.resolve(request, &id.value, prepared).await.map(Reply::Native);
             }
             Method::Native { name: _, producer } => {
                 return self.native(request, id, params, producer, input).await;
@@ -1782,6 +1850,14 @@ impl Method<'_> {
     }
 }
 
+/// A batch's point entry until its turn to be written.
+struct Pointed<'body> {
+    id: Id<'body>,
+    name: &'static str,
+    begun: Option<std::time::Instant>,
+    prepared: Result<Prepared, RpcError>,
+}
+
 /// What a call's extensions are built for.
 #[derive(Clone, Copy)]
 enum Called<'table> {
@@ -1878,7 +1954,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn point_entry<
-        F: Fn(Params<'_>, &mut Vec<u8>, usize) -> Result<(), RpcError> + Send + Sync + 'static,
+        F: Fn(Params<'_>, &mut Vec<u8>) -> Result<(), RpcError> + Send + Sync + 'static,
     >(
         render: F,
     ) -> Entry {
@@ -1913,6 +1989,7 @@ pub(crate) mod tests {
             entries: Arc::new(entries),
             extensions: RefCell::new(Extensions::new()),
             connection: concurrency::Connection::new(Arc::new(Semaphore::new(1)), 1),
+            width: 1,
             answers: crate::rpc::server::tests::input().unwrap(),
             id: ConnectionId(0),
             max_response: maximum,
@@ -2195,7 +2272,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn waiting_point_reads_move_only_lists_to_the_blocking_pool() {
         let (sent, received) = std::sync::mpsc::channel();
-        let point = point_entry(move |_, buffer: &mut Vec<u8>, _| {
+        let point = point_entry(move |_, buffer: &mut Vec<u8>| {
             sent.send(std::thread::current().id()).unwrap();
             buffer.push(b'1');
             Ok(())
@@ -2225,7 +2302,7 @@ pub(crate) mod tests {
         let (entered, mut started) = mpsc::unbounded_channel();
         let (release, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(wait);
-        let point = point_entry(move |_, _, _| {
+        let point = point_entry(move |_, _| {
             entered.send(()).unwrap();
             wait.lock().recv().unwrap();
             panic!("list lookup failed")
@@ -2392,7 +2469,7 @@ pub(crate) mod tests {
     async fn a_batch_holding_joined_bytes_refuses_busy_while_small_credit_waits() {
         let small = crate::rpc::answer::SMALL_BYTES;
         let payload = format!("\"{}\"", "a".repeat(2 * small));
-        let point = point_entry(move |_, output: &mut Vec<u8>, _| {
+        let point = point_entry(move |_, output: &mut Vec<u8>| {
             output.extend_from_slice(payload.as_bytes());
             Ok(())
         });
@@ -3296,6 +3373,7 @@ pub(crate) mod tests {
             entries: Arc::new(Vec::new()),
             extensions: RefCell::new(Extensions::new()),
             connection: concurrency::Connection::new(Arc::new(Semaphore::new(1)), 1),
+            width: 1,
             answers: crate::rpc::server::tests::input().unwrap(),
             pool_exempt: Arc::default(),
             id: ConnectionId(0),
@@ -3375,14 +3453,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         let peak = allocations::peak(1);
-        let PointStart::Pending(read) =
-            point.open(&Id::Number(1), &Params::new(Some(&params)), 1024, &request)
-        else {
-            panic!("a list runs on the blocking pool")
-        };
-        let resolved = read
-            .resolve_for(crate::rpc::tests::point_permits().await, &Id::Number(1), 1024, &request)
-            .await;
+        let list = point.open(&Params::new(Some(&params))).unwrap();
+        let permits = calls.connection.acquire();
+        let resolved = list.answer(permits, &Id::Number(1), 1024, &request).await;
         let peak_bytes = peak.bytes();
         drop(peak);
         let bytes = match resolved {
@@ -3447,7 +3520,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn inline_point_answers_charge_the_shared_answer_account() {
         let payload_len = 8 << 10;
-        let point = point_entry(move |_, output: &mut Vec<u8>, _| {
+        let point = point_entry(move |_, output: &mut Vec<u8>| {
             output.reserve_exact(payload_len + 3);
             output.push(b'"');
             output.resize(output.len() + payload_len, b'x');
@@ -3473,21 +3546,9 @@ pub(crate) mod tests {
             "queued point answer retained {payload_len} bytes but charged only {charged}"
         );
 
-        let Inline::Answered(Some(second)) = calls.inline(Shape::Single, request, None) else {
-            panic!("the second point answer refuses busy when the account is full");
-        };
-        assert!(!second.is_success());
-        assert_eq!(
-            second.into_bytes().as_ref(),
-            MethodResponse::error(Id::Number(1), ErrorObjectOwned::from(RpcError::Busy))
-                .as_result()
-                .as_bytes()
-        );
-        assert_eq!(
-            root.limit() - root.remaining(),
-            charged,
-            "refusing the second point answer drops its allocation before returning"
-        );
+        let second = calls.inline(Shape::Single, request, None);
+        assert!(matches!(second, Inline::Deferred(Shape::Pending { id: _, point: _ })));
+        assert_eq!(root.limit() - root.remaining(), charged, "the second answer waits for room");
 
         drop(output);
         assert_eq!(root.remaining(), root.limit());
@@ -3497,7 +3558,7 @@ pub(crate) mod tests {
     async fn a_batch_of_point_and_sync_calls_yields_between_elements() {
         let mut module = jsonrpsee::RpcModule::new(());
         let _ = module.register_method("sync", |_, _, _| "s").unwrap();
-        let point = point_entry(|_, output: &mut Vec<u8>, _| {
+        let point = point_entry(|_, output: &mut Vec<u8>| {
             output.extend_from_slice(br#""p""#);
             Ok(())
         });

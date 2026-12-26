@@ -3196,11 +3196,9 @@ async fn point_result(
     let request = crate::rpc::answer::Request::admitted(16 << 20, params.len(), connection, &root)
         .await
         .unwrap();
-    let resolved = match entry.open(&Id::Null, &Params::new(Some(params)), 16 << 20, &request) {
-        crate::rpc::point::PointStart::Done(result) => result,
-        crate::rpc::point::PointStart::Pending(read) => {
-            read.resolve_for(point_permits().await, &Id::Null, 16 << 20, &request).await
-        }
+    let resolved = match entry.open(&Params::new(Some(params))) {
+        Ok(prepared) => prepared.answer(point_permits(), &Id::Null, 16 << 20, &request).await,
+        Err(error) => Err(error),
     };
     match resolved {
         Ok(answer) => {

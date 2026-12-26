@@ -1198,7 +1198,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
         .unwrap();
     let points = Arc::new(AtomicUsize::new(0));
     let read = Arc::clone(&points);
-    let point = call::tests::point_entry(move |_, buffer: &mut Vec<u8>, _| {
+    let point = call::tests::point_entry(move |_, buffer: &mut Vec<u8>| {
         let _ = read.fetch_add(1, Ordering::Relaxed);
         buffer.extend_from_slice(br#""point""#);
         Ok(())
@@ -1690,6 +1690,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
     let root = input().unwrap();
     let shared = Arc::new(Shared {
         pool: Arc::new(Semaphore::new(4)),
+        width: 4,
         budget: budgets(root),
         eth_filters: Arc::new(
             Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap(),

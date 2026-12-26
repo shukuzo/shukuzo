@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::thread;
 
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use jsonrpsee::types::ErrorObjectOwned;
 use parity_scale_codec::{Decode as _, Encode};
 use parking_lot::Mutex;
@@ -23,6 +23,7 @@ use shukuzo_core::block::Header;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::SeedableRandomState;
 use shukuzo_store::frame::FrameError;
+use shukuzo_test_utils::wait;
 use shukuzo_workers::shared_page::{self, SharedPageReader, Snapshot};
 use sp_blockchain::HeaderMetadata as _;
 use sp_consensus::BlockOrigin;
@@ -37,6 +38,7 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _, TrieBackendStorage as _};
 use sp_storage::{ChildInfo, StorageKey};
 use sp_trie::{KeySpacedDBMut, LayoutV1, PrefixedMemoryDB, TrieDBMutBuilder, TrieMut as _};
+use substrate_prometheus_endpoint::Registry;
 
 use crate::boundary::wire::{
     BlockChangesReply, BlockImportRecord, BranchReply, ChainEventKind, ChainEventRecord,
@@ -51,6 +53,8 @@ use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
 use crate::rpc::remote::client::{ChainTracker, HeadRole, ImportSync, RemoteClient, WatcherPoll};
 use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
+use crate::rpc::server::call::Shape;
+use crate::rpc::server::metrics::Metrics;
 use crate::rpc::{Changes, QueryStorage, Recorded, RpcError};
 
 fn read_at<T: Encode>(finalized: Option<u32>, value: T) -> Vec<u8> {
@@ -2183,6 +2187,83 @@ async fn an_open_storage_query_still_refuses_the_walk() {
         ask(true, DenyUnsafe::No, 2).await,
         json!([{"block": first.hash(), "changes": [["0x02", "0x02"]]}])
     );
+}
+
+const MAX_BATCH_BYTES: usize = 4096;
+
+/// A batch asks the node for its entries at the same time and answers them in their order.
+#[tokio::test]
+async fn a_batch_reads_its_entries_together() {
+    let arrived = Arc::new((Mutex::new(0_usize), parking_lot::Condvar::new()));
+    let reads = Arc::clone(&arrived);
+    let transport = Arc::new(FnTransport(move |request, _| {
+        let Request::StateGet(params) = request else { panic!("unexpected request: {request:?}") };
+        let mut count = reads.0.lock();
+        *count += 1;
+        let _ = reads.1.notify_all();
+        let waited = reads.1.wait_while_for(&mut count, |count| *count < 3, wait::ANSWER);
+        assert!(!waited.timed_out(), "a read waits for the answers before it");
+        Ok((unfinalized(Some(params.key)), None))
+    }));
+    let reader = make_reader(&Snapshot::initial(&[0xAA; 32], 0));
+    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
+    let executor =
+        RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
+            .unwrap();
+    let client = Arc::new(RemoteClient::new(backend, executor, reader));
+    let mut calls = crate::rpc::server::call::tests::calls(
+        jsonrpsee::RpcModule::new(()),
+        crate::rpc::point::entries(client),
+        MAX_BATCH_BYTES,
+    );
+    calls.width = 3;
+    calls.connection =
+        crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(3)), 3);
+    let body = br#"[{"jsonrpc":"2.0","id":1,"method":"state_getStorage","params":["0x01"]},
+        {"jsonrpc":"2.0","id":2,"method":"state_getStorage","params":["0x02"]},
+        {"jsonrpc":"2.0","id":3,"method":"state_getStorage","params":["0x03"]},1]"#;
+    let answer = calls.answer(Shape::Batch, body, None, None).await.unwrap().into_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer).unwrap(),
+        json!([
+            {"jsonrpc": "2.0", "id": 1, "result": "0x01"},
+            {"jsonrpc": "2.0", "id": 2, "result": "0x02"},
+            {"jsonrpc": "2.0", "id": 3, "result": "0x03"},
+            {"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Invalid request"}},
+        ])
+    );
+    drop(answer);
+    assert_eq!(calls.answers.remaining(), calls.answers.limit());
+
+    // Behind a read that is not back, cached values take no room before their turn.
+    let get = |key: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "state_getStorage", "params": [key]});
+    let large = get(&format!("0x{}", "ab".repeat(MAX_BATCH_BYTES / 4)));
+    let warm = calls.answer(Shape::Single, large.to_string().as_bytes(), None, None).await;
+    assert!(warm.unwrap().into_bytes().len() > MAX_BATCH_BYTES / 2);
+    let registry = Registry::new();
+    let metrics = Metrics::try_new(&registry, ["state_getStorage"].into_iter()).unwrap();
+    calls.metrics = Some(Arc::new(metrics));
+    let body = json!([get("0x04"), large, large, large]).to_string();
+    let mut answer = Box::pin(calls.answer(Shape::Batch, body.as_bytes(), None, None));
+    let held = arrived.0.lock();
+    assert!(answer.as_mut().now_or_never().is_none());
+    drop(held);
+    let used = calls.answers.limit() - calls.answers.remaining();
+    assert_eq!(used, crate::rpc::answer::SMALL_BYTES);
+    // An answer too long ends the batch, and what it never reached was never a call.
+    let answer = answer.await.unwrap().into_bytes();
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(
+        answer["error"]["code"],
+        ErrorObjectOwned::from(RpcError::ExceededBatch { maximum: MAX_BATCH_BYTES }).code()
+    );
+    let counted = |name| {
+        let families = registry.gather();
+        let family = families.iter().find(|family| family.get_name() == name).unwrap();
+        family.get_metric().iter().map(|metric| metric.get_counter().get_value()).sum::<f64>()
+    };
+    assert_eq!(counted("substrate_rpc_calls_started"), 3.0);
+    assert_eq!(counted("substrate_rpc_calls_finished"), 3.0);
 }
 
 #[test]

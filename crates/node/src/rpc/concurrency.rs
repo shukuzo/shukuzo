@@ -44,6 +44,11 @@ impl Connection {
         extensions.get().expect("dispatch installs the connection")
     }
 
+    /// Whether the connection's output is full.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.live_pause().is_some_and(|paused| *paused.borrow())
+    }
+
     pub(crate) async fn ready(&self) {
         let Some(paused) = self.live_pause() else { return };
         if !*paused.borrow() {
@@ -82,7 +87,7 @@ impl Connection {
         &self,
         runtime: &Arc<Semaphore>,
     ) -> Option<(OwnedSemaphorePermit, Permits)> {
-        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
+        if self.is_paused() {
             return None;
         }
         let call = self.slot().await;
@@ -115,7 +120,7 @@ impl Connection {
         &self,
         semaphore: &Arc<Semaphore>,
     ) -> Option<OwnedSemaphorePermit> {
-        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
+        if self.is_paused() {
             return None;
         }
         if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {

@@ -423,6 +423,7 @@ impl Connection {
             entries: Arc::clone(&self.shared.entries),
             extensions: RefCell::new(extensions),
             connection,
+            width: self.shared.width,
             answers: Arc::clone(&self.shared.budget.root),
             pool_exempt: Arc::clone(&self.shared.pool_exempt),
             id,

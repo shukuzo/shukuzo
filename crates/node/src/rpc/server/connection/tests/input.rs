@@ -137,7 +137,7 @@ async fn point_refusals_borrow_escaped_request_ids() {
     let (stream, peer) = listener.accept().await.unwrap();
     let (mut connection, _owner) =
         crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
-    let point = crate::rpc::server::call::tests::point_entry(|_, _, _| {
+    let point = crate::rpc::server::call::tests::point_entry(|_, _| {
         Err(crate::rpc::RpcError::Refuse(Box::new(ErrorObject::from(ErrorCode::InvalidParams))))
     });
     Arc::get_mut(&mut connection.shared).unwrap().entries = Arc::new(vec![("point", point)]);

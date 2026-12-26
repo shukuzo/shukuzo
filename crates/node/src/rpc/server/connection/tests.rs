@@ -85,6 +85,7 @@ pub(crate) fn shared_with(sockets: Arc<Sockets>) -> Arc<Shared> {
     );
     Arc::new(Shared {
         pool: Arc::new(Semaphore::new(4)),
+        width: 4,
         budget: crate::rpc::server::tests::budgets(root),
         eth_filters,
         sockets,
