@@ -46,7 +46,7 @@ fn received_open_bounds_its_readers_before_reading() {
             chain.blocks_per_file(),
             crate::testing::declared(&BLOCKS, Some(header)),
         );
-        Received::open(file, BLOCKS, chain)
+        Received::open(file, BLOCKS, 0, chain)
     };
     let past = open(replay::REPLAY_BYTES as u64 + 1);
     assert!(matches!(past, Err(StoreError::InsufficientMemory)), "{past:?}");
@@ -65,7 +65,7 @@ fn received_open_refuses_another_binding() {
     let open = |binding: &packed::Binding, range| {
         let file =
             crafted(binding, chain.blocks_per_file(), crate::testing::declared(&BLOCKS, None));
-        Received::open(file, range, chain)
+        Received::open(file, range, 0, chain)
     };
     let own = bound(chain.genesis_hash(), packed::Kind::Changes);
     for (case, refused) in [
@@ -135,7 +135,8 @@ fn a_replayed_changes_file_closes_to_the_same_file() {
     let range = blocks[0].header().number..=parent.number;
     let mut received = Received::open(
         std::fs::File::open(source.core().shared.directory.join(file.name())).unwrap(),
-        range,
+        range.clone(),
+        *range.start(),
         replica.chain(),
     )
     .unwrap();
@@ -161,7 +162,8 @@ fn key(at: u8) -> Vec<u8> {
 }
 
 /// A Changes file over four segments, whose hot keys' arrays fill several Array pages in each
-/// segment between cold keys' inline versions on several Keys pages, replays in one pass.
+/// segment between cold keys' inline versions on several Keys pages, replays in one pass. Opened
+/// at its last block, it reads that block without the pages of the blocks before.
 #[test]
 fn a_replay_decodes_each_page_once() {
     let replayed_once = |main: fn(u32) -> sp_state_machine::StorageCollection| {
@@ -185,14 +187,14 @@ fn a_replay_decodes_each_page_once() {
         .unwrap();
         let pin = kept.held(&store.chain().genesis_hash(), &kind);
         let counts = pin.sized().unwrap().descriptor().counts;
-        let mut received = Received::open(
-            std::fs::File::open(store.core().shared.directory.join(pin.file().name())).unwrap(),
-            range,
-            store.chain(),
-        )
-        .unwrap();
-        for (number, main) in committed {
-            assert_eq!(received.rows(number).unwrap(), (main, Vec::new()), "{number}");
+        let open = |first| {
+            let path = store.core().shared.directory.join(pin.file().name());
+            let file = std::fs::File::open(path).unwrap();
+            Received::open(file, range.clone(), first, store.chain()).unwrap()
+        };
+        let mut received = open(*range.start());
+        for (number, main) in &committed {
+            assert_eq!(received.rows(*number).unwrap(), (main.clone(), Vec::new()), "{number}");
         }
         let [region] = &received.regions[..] else { panic!("one Changes region") };
         assert_eq!(
@@ -201,6 +203,12 @@ fn a_replay_decodes_each_page_once() {
             "{counts:?}"
         );
         assert!(received.workspace() < replay::REPLAY_BYTES, "{}", received.workspace());
+
+        let (last, main) = committed.pop().unwrap();
+        let mut received = open(last);
+        assert_eq!(received.rows(last).unwrap(), (main, Vec::new()));
+        let [region] = &received.regions[..] else { panic!("one Changes region") };
+        assert!(region.rows.reads().unit_decodes < counts.pages + counts.array_pages, "{counts:?}");
         counts
     };
 
@@ -286,7 +294,7 @@ fn received_multi_child_file_decodes_with_trained_keys_dictionary() {
         writer = writer.push(key, domain, rows).unwrap();
     }
     let _ = writer.finish().unwrap();
-    let mut received = Received::open(output, BLOCKS, chain).unwrap();
+    let mut received = Received::open(output, BLOCKS, 0, chain).unwrap();
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     let expected: Vec<_> = (0_u8..)
         .zip(children)
@@ -371,7 +379,7 @@ fn received_file_keeps_shared_keys_dictionary_across_empty_regions() {
         })
         .unwrap();
     assert!(has_dictionary, "sample must train a shared Keys dictionary");
-    let mut received = Received::open(output, BLOCKS, chain).unwrap();
+    let mut received = Received::open(output, BLOCKS, 0, chain).unwrap();
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     let expected: Vec<_> = (1_u8..)
         .zip(children)
@@ -420,7 +428,7 @@ fn a_received_block_past_the_bound_is_refused() {
         .finish()
         .unwrap();
     drop(rows);
-    let mut received = Received::open(output, BLOCKS, chain).unwrap();
+    let mut received = Received::open(output, BLOCKS, 0, chain).unwrap();
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     let refused = received.rows(1).map(|(main, children)| (main.len(), children.len()));
     assert!(

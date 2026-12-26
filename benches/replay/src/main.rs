@@ -430,8 +430,9 @@ impl Replay {
         output: &mut W,
     ) -> Result<(), RunError> {
         let chain = self.source.chain();
-        let mut received =
-            timed(&mut self.stages.read, || Received::open(input, blocks.clone(), chain))?;
+        let mut received = timed(&mut self.stages.read, || {
+            Received::open(input, blocks.clone(), *blocks.start(), chain)
+        })?;
         self.figures.measure(file, &blocks, received.workspace());
         let head = self.target.head().map(|(number, _)| number).unwrap_or(0);
         let mut closed = None;

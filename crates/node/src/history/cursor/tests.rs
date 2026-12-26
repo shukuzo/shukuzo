@@ -369,6 +369,41 @@ async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     assert_eq!(reading(&committing), Some((0, replacement)));
 }
 
+/// A job commits the first blocks of a held window. The rest stays held for the next job, and the
+/// blocks a short answer left out are wanted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_commits_a_few_blocks_of_a_window() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (_, mut committing) = receiving(directory.path());
+    let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Connected::new());
+    let mut blocks = window(&chain(|_| None), 1..=20);
+    let (mut next, mut left) = (1, 24);
+    let peer = PeerId::random();
+    for (committed, held) in [(8, 12), (16, 4), (20, 0)] {
+        let served = Blocks { peer, blocks };
+        let job = crate::history::cursor::hand(
+            &mut fetch, &mut next, left, served, committing, None, TOP,
+        );
+        committing = job.await.unwrap().0;
+        assert_eq!(
+            (next, counts(&committing)),
+            (committed + 1, (committed, 0, u64::from(committed)))
+        );
+        blocks = match fetch.take_held(next) {
+            Some((window, _, rest)) => {
+                left = window;
+                assert_eq!((window, rest.peer), (24 - committed, peer));
+                rest.blocks
+            }
+            None => Vec::new(),
+        };
+        assert_eq!(blocks.len(), held);
+    }
+    let wanted = &fetch.windows[&21];
+    assert!(wanted.is_wanted());
+    assert_eq!(wanted.blocks, 4);
+}
+
 #[tokio::test]
 async fn cursor_executes_the_pre_seal_header() {
     sealed_header(false).await;

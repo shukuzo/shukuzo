@@ -22,7 +22,7 @@ use sp_runtime::OpaqueExtrinsic;
 
 use crate::backfill::Reporting;
 use crate::cli::logging::event::Receiving;
-use crate::fetch::{Answer, Fetch, Target, Window};
+use crate::fetch::{Answer, Delivery, Fetch, Target, Window};
 use crate::history::Peers;
 use crate::history::files::Files;
 use crate::history::hashes::Hashes;
@@ -90,6 +90,10 @@ pub(crate) struct Top {
     pub body: Vec<OpaqueExtrinsic>,
     pub justification: Option<Vec<u8>>,
 }
+
+/// The most blocks a job commits. Between jobs the climb takes up a file completed meanwhile, so
+/// few executed blocks pass before its rows replace the next ones.
+const JOB_BLOCKS: usize = 8;
 
 type Job = BoxFuture<'static, Result<(Committing, Result<Done, WarpError>), WarpError>>;
 
@@ -246,7 +250,7 @@ pub(crate) async fn block(
     }
 }
 
-/// Hands the window held at `next` to a job committing its blocks over `work`, with the received
+/// Hands the first blocks held at `next` to a job committing them over `work`, with the received
 /// `file` of their range and its provider where the window reads it first, the warp target `top`
 /// materialized where the window holds it, and moves `next` past the blocks it holds.
 fn hand(
@@ -258,10 +262,16 @@ fn hand(
     file: Option<(PeerId, fs::File)>,
     top: u32,
 ) -> Job {
-    let Blocks { peer, blocks } = fetched;
+    let Blocks { peer, mut blocks } = fetched;
+    #[expect(clippy::disallowed_methods, reason = "the index is at most the length")]
+    let later = blocks.split_off(blocks.len().min(JOB_BLOCKS));
     let count = u32::try_from(blocks.len()).expect("one response's blocks fit in u32");
     if count < window_blocks {
-        let _ = fetch.windows.insert(*next + count, Window::wanted(window_blocks - count));
+        let mut window = Window::wanted(window_blocks - count);
+        if !later.is_empty() {
+            window.state = Delivery::Held(Blocks { peer, blocks: later });
+        }
+        let _ = fetch.windows.insert(*next + count, window);
     }
     *next += count;
     Box::pin(async move {
@@ -452,21 +462,14 @@ impl Committing {
         Ok((block, false))
     }
 
-    /// The reader of the received `file` of range `range`, at block `number`: the rows of the
-    /// blocks before it are read and dropped, as a reader reads blocks in order.
+    /// The reader of the received `file` of range `range`, from block `number`.
     fn open(&self, range: u32, number: u32, file: fs::File) -> Result<Opened, WarpError> {
         let chain = self.store.chain();
         let blocks = chain.changes_range(range).expect("a block's file range ends below u32::MAX");
-        let mut read = match Received::open(file, blocks.clone(), chain) {
-            Ok(read) => read,
-            Err(error) => return Ok(Opened::Refused(refusal(error)?)),
-        };
-        for passed in *blocks.start()..number {
-            if let Err(error) = read.rows(passed) {
-                return Ok(Opened::Refused(refusal(error)?));
-            }
-        }
-        Ok(Opened::Ready(read))
+        Ok(match Received::open(file, blocks, number, chain) {
+            Ok(read) => Opened::Ready(read),
+            Err(error) => Opened::Refused(refusal(error)?),
+        })
     }
 }
 

@@ -76,14 +76,15 @@ struct Region {
 const _: () = assert!(size_of::<Region>() == 712, "a region holds its block reader inline");
 
 impl Received {
-    /// Opens `file` as `chain`'s Changes file over `range`. Its regions' readers together hold at
-    /// most [`REPLAY_BYTES`], the file's Keys dictionary counted once: each region's reader takes
-    /// what it holds at least and a share of the rest in proportion to what a pass of all its rows
-    /// holds, all bound by the descriptors before any page is read. A region whose rows fit its
-    /// share is read once.
+    /// Opens `file` as `chain`'s Changes file over `range`, to read its blocks from `first` on.
+    /// Its regions' readers together hold at most [`REPLAY_BYTES`], the file's Keys dictionary
+    /// counted once: each region's reader takes what it holds at least and a share of the rest in
+    /// proportion to what a pass of all its rows holds, all bound by the descriptors before any
+    /// page is read. A region whose rows fit its share is read once.
     pub fn open(
         file: fs::File,
         range: RangeInclusive<u32>,
+        first: u32,
         chain: &Chain,
     ) -> Result<Self, StoreError> {
         let (mut directory, binding, _) = declared(
@@ -96,6 +97,7 @@ impl Received {
         if binding.kind != packed::Kind::Changes || binding.range != Range::Changes(range.clone()) {
             return Err(StoreError::BindingMismatch);
         }
+        let blocks = first..=*range.end();
         let file = Arc::new(file);
         let mut keys = None;
         let mut changes = Vec::new();
@@ -139,10 +141,10 @@ impl Received {
             if let Some(prepared) = pages.keys() {
                 keys = Some(prepared);
             }
-            let rows = BlockRows::budgeted(pages, range.clone());
+            let rows = BlockRows::budgeted(pages, blocks.clone());
             regions.push(Region { child, rows });
         }
-        Ok(Self { regions, blocks: range })
+        Ok(Self { regions, blocks })
     }
 
     /// The readers' workspace, counting their shared dictionary once.
@@ -161,8 +163,8 @@ impl Received {
     }
 
     /// The rows block `number` changes, main and child, held within [`BLOCK_BYTES`]; a block
-    /// past it is refused. Blocks are read one after another from the range's start; any other
-    /// number is refused.
+    /// past it is refused. Blocks are read one after another from the first it was opened at; any
+    /// other number is refused.
     pub fn rows(
         &mut self,
         number: u32,
