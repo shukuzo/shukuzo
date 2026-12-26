@@ -17,12 +17,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{RecordBatchIterator, RecordBatchReader};
+use arrow::array::{RecordBatch, RecordBatchIterator};
+use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
+use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::client::FlightSqlServiceClient;
-use futures::TryStreamExt as _;
+use futures::{FutureExt as _, TryStreamExt as _};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
@@ -72,6 +74,8 @@ enum CommandError {
     Edit(ReadlineError),
     /// The Flight SQL server refused the query or a result.
     Flight(FlightError),
+    /// SIGINT stopped the shell's statement.
+    Interrupted,
     /// The Flight SQL URI does not parse.
     InvalidUri(InvalidUri),
     /// The operating system refused an operation.
@@ -137,6 +141,7 @@ impl fmt::Display for CommandError {
             Self::Listen(source) => fmt::Display::fmt(source, f),
             Self::Logging(source) => fmt::Display::fmt(source, f),
             Self::MalformedStatement(source) => fmt::Display::fmt(source, f),
+            Self::Interrupted => f.write_str("the statement was stopped"),
             Self::MissingTicket => f.write_str("Flight endpoint has no ticket"),
             Self::Open(source) => fmt::Display::fmt(source, f),
             Self::Output(source) => fmt::Display::fmt(source, f),
@@ -165,6 +170,7 @@ impl error::Error for CommandError {
             // connection; the other refusals have no cause.
             Self::Flight(FlightError::Tonic(_))
             | Self::Connect { address: _ }
+            | Self::Interrupted
             | Self::MissingTicket
             | Self::UnsupportedRedirect => None,
             Self::Flight(source) => error::Error::source(source),
@@ -1113,7 +1119,7 @@ fn run(
     service::global_pool(cpus)?;
     Ok(match &cli.command {
         Command::Run(run) => run_node(run, &cli.log, wasm, cpus, started)?,
-        Command::Maintain { location, action } => output(async |handle| {
+        Command::Maintain { location, action } => output(async |handle, _| {
             let mut writer = io::BufWriter::new(stdout.lock());
             action
                 .run(location, handle, wasm, &mut environment.input.lock(), stderr, &mut writer)
@@ -1121,28 +1127,34 @@ fn run(
             writer.flush()?;
             Ok(())
         })?,
-        Command::Query(query) => output(async |_| {
+        Command::Query(query) => output(async |_, signals| {
             let channel = connect(query).await?;
-            let prompt =
-                if environment.input.is_terminal() { Prompt::Shown } else { Prompt::Hidden };
+            let prompt = if environment.input.is_terminal() {
+                Prompt::Shown(signals)
+            } else {
+                Prompt::Hidden
+            };
             match &query.sql {
-                Some(sql) => Box::pin(query_run(query, channel, sql, None, stdout, stderr)).await,
+                Some(sql) => {
+                    let never = futures::future::pending();
+                    Box::pin(query_run(query, channel, sql, None, never, stdout, stderr)).await
+                }
                 None => Box::pin(shell_run(query, channel, prompt, stdout, stderr)).await,
             }
         })?,
-        Command::Prove(prove) => output(async |handle| {
+        Command::Prove(prove) => output(async |handle, _| {
             let (config, document) = prove.location.run().load(handle, wasm)?;
             let store = open_existing(&config, document, hasher(&entropy())).await?;
             Ok(prove.run(store, shukuzo_store::proof::VERIFY_BYTES).await?)
         })?,
-        Command::Verify(verify) => output(async |handle| {
+        Command::Verify(verify) => output(async |handle, _| {
             let location = cli::Location { chain: verify.chain.clone(), base: None };
             let (config, document) = location.run().load(handle, wasm)?;
             let (chain, _) = service::chain(&config, document, None, None, None)?;
             Ok(verify.run(&chain, stdout)?)
         })?,
-        Command::CheckStore(location) => output(async |_| check_store(location, stdout).await)?,
-        Command::Status(status) => output(async |_| {
+        Command::CheckStore(location) => output(async |_, _| check_store(location, stdout).await)?,
+        Command::Status(status) => output(async |_, _| {
             let text = status.run().await?;
             stdout.write_all(text.as_bytes())?;
             Ok(())
@@ -1320,18 +1332,19 @@ fn stopped(block: Option<u32>, started: Instant, running: &[&'static str]) {
 /// interrupted status.
 fn output<
     T: std::process::Termination,
-    F: AsyncFnOnce(tokio::runtime::Handle) -> Result<T, CommandError>,
+    F: AsyncFnOnce(tokio::runtime::Handle, &stop::Signals) -> Result<T, CommandError>,
 >(
     operation: F,
 ) -> Result<ExitCode, CommandError> {
     let runtime = cli::runtime()?;
     let signals = runtime.block_on(async { stop::Signals::capture() })?;
-    let operation = operation(runtime.handle().clone());
+    let operation = operation(runtime.handle().clone(), &signals);
     let ended = runtime.block_on(async {
         tokio::select! {
+            // reason: an operation that waits for SIGINT itself takes it first.
             biased;
-            signal = signals.next() => Err(signal),
             result = operation => Ok(result),
+            signal = signals.next() => Err(signal),
         }
     });
     match ended {
@@ -2010,12 +2023,12 @@ async fn connect(query: &Query) -> Result<Channel, CommandError> {
     Ok(channel)
 }
 
-async fn read(
+/// The statement's first batch, its schema and the stream of its other batches.
+async fn open(
     channel: Channel,
     sql: &str,
     at: Option<&BlockId<Block>>,
-    completed: oneshot::Sender<String>,
-) -> Result<Box<dyn RecordBatchReader + Send>, CommandError> {
+) -> Result<(Option<RecordBatch>, SchemaRef, FlightRecordBatchStream), CommandError> {
     let mut client = FlightSqlServiceClient::new_from_inner(
         FlightServiceClient::new(channel).max_decoding_message_size(flight::MAX_RESULT_BYTES),
     );
@@ -2043,24 +2056,16 @@ async fn read(
     let Some(schema) = messages.schema().cloned() else {
         return Err(CommandError::Flight(FlightError::protocol("expected the statement's schema")));
     };
-    let batches = futures::stream::try_unfold((messages, completed), async |(mut input, send)| {
-        if let Some(batch) = input.try_next().await? {
-            return Ok(Some((batch, (input, send))));
-        }
-        let cost = flight::cost_line(input.trailers().as_ref())?;
-        drop(send.send(cost));
-        Ok(None)
-    })
-    .map_err(|error| ArrowError::ExternalError(Box::new(CommandError::Flight(error))));
-    let batches = futures::executor::block_on_stream(Box::pin(batches));
-    Ok(Box::new(RecordBatchIterator::new(first.into_iter().map(Ok).chain(batches), schema)))
+    Ok((first, schema, messages))
 }
 
-async fn query_run(
+/// Runs one statement to its end, or until `stop`, after which it writes nothing more.
+async fn query_run<Stop: Future<Output = ()> + Send + Unpin + 'static>(
     query: &Query,
     channel: Channel,
     sql: &str,
     at: Option<&BlockId<Block>>,
+    mut stop: Stop,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> Result<(), CommandError> {
@@ -2069,15 +2074,38 @@ async fn query_run(
         reason = "the binary owns the clock: a table's footer states the query's time"
     )]
     let started = Instant::now();
+    let opening = Box::pin(open(channel, sql, at));
+    let (first, schema, messages) = tokio::select! {
+        biased;
+        () = &mut stop => return Err(CommandError::Interrupted),
+        opened = opening => opened?,
+    };
     let (completed, cost) = oneshot::channel();
-    let batches = Box::pin(read(channel, sql, at, completed)).await?;
+    let batches = futures::stream::try_unfold(
+        (messages, completed, stop),
+        async |(mut input, send, mut halt)| {
+            let next = tokio::select! {
+                biased;
+                () = &mut halt => return Err(CommandError::Interrupted),
+                next = input.try_next() => next?,
+            };
+            if let Some(batch) = next {
+                return Ok(Some((batch, (input, send, halt))));
+            }
+            drop(send.send(flight::cost_line(input.trailers().as_ref())?));
+            Ok(None)
+        },
+    )
+    .map_err(|error| ArrowError::ExternalError(Box::new(error)));
+    let batches = futures::executor::block_on_stream(Box::pin(batches));
+    let batches = RecordBatchIterator::new(first.into_iter().map(Ok).chain(batches), schema);
     #[expect(
         clippy::disallowed_methods,
         reason = "`output::query` hands its writer to a render task that owns it, which a borrowed handle cannot be"
     )]
     let owned = io::stdout();
-    let (schema, rows) = output::query(query, batches, Box::new(owned)).await?;
-    let Some(status) = schema.metadata().get(shukuzo_sql::status::STATUS) else {
+    let (written, rows) = output::query(query, Box::new(batches), Box::new(owned)).await?;
+    let Some(status) = written.metadata().get(shukuzo_sql::status::STATUS) else {
         return Err(CommandError::Flight(FlightError::protocol("expected the statement's status")));
     };
     event::Ending::Query { status: status.as_str() }.emit();
@@ -2102,6 +2130,7 @@ async fn shell_statement(
     at: &mut Option<BlockId<Block>>,
     query: &Query,
     channel: &Channel,
+    prompt: Prompt<'_>,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> bool {
@@ -2140,35 +2169,81 @@ async fn shell_statement(
                 *at = None;
                 return false;
             }
-            shell::Command::Tables => String::from("SHOW TABLES"),
+            shell::Command::Tables(None) => String::from("SHOW TABLES"),
+            shell::Command::Tables(Some(pattern)) => format!(
+                "SELECT * FROM information_schema.tables \
+                 WHERE concat(table_schema, '.', table_name) ILIKE '%{}%'",
+                pattern.replace('\'', "''")
+            ),
             shell::Command::Schema(name) => format!("DESCRIBE {name}"),
         }
     } else {
         String::from(line)
     };
-    if let Err(error) =
-        Box::pin(query_run(query, channel.clone(), &sql, at.as_ref(), stdout, stderr)).await
-    {
+    let ended = shell_query(query, channel, &sql, at.as_ref(), prompt, stdout, stderr).await;
+    if let Err(error) = ended {
         // reason: standard error is the last channel; a failed write has nowhere to be reported.
         writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
     }
     false
 }
 
+/// Runs a statement of the shell to its end, or until a SIGINT that is the shell's to take.
+async fn shell_query(
+    query: &Query,
+    channel: &Channel,
+    sql: &str,
+    at: Option<&BlockId<Block>>,
+    prompt: Prompt<'_>,
+    stdout: &mut Stdout,
+    stderr: &mut Stderr,
+) -> Result<(), CommandError> {
+    let (stop, stopped) = oneshot::channel::<()>();
+    let stopped = stopped.map(drop);
+    let mut running = Box::pin(query_run(query, channel.clone(), sql, at, stopped, stdout, stderr));
+    let signal = tokio::select! {
+        biased;
+        signal = prompt.interrupted() => signal,
+        ended = &mut running => return ended,
+    };
+    drop(stop);
+    // reason: the statement is awaited, so nothing of it is written after the next prompt.
+    // Bound: each pass drops one signal, until the statement ends.
+    let ended = loop {
+        tokio::select! {
+            biased;
+            Ok(()) = prompt.interrupted() => {}
+            ended = &mut running => break ended,
+        }
+    };
+    ended?;
+    signal.map_err(CommandError::Io)
+}
+
 /// Whether the SQL shell shows a prompt on standard output.
 #[derive(Clone, Copy)]
-enum Prompt {
+enum Prompt<'signals> {
     /// Non-interactive input writes no prompt.
     Hidden,
-    /// Interactive terminal input prompts for each line.
-    Shown,
+    /// Interactive terminal input prompts for each line, and SIGINT stops the running statement.
+    Shown(&'signals stop::Signals),
+}
+
+impl Prompt<'_> {
+    /// The next SIGINT that is the shell's to take.
+    async fn interrupted(self) -> io::Result<()> {
+        match self {
+            Self::Hidden => futures::future::pending().await,
+            Self::Shown(signals) => signals.interrupted().await,
+        }
+    }
 }
 
 /// The prompt of a query without SQL: each statement runs as a query of its own, as a table.
 async fn shell_run(
     arguments: &Query,
     channel: Channel,
-    prompt: Prompt,
+    prompt: Prompt<'_>,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> Result<(), CommandError> {
@@ -2181,8 +2256,8 @@ async fn shell_run(
     loop {
         let line_prompt = match prompt {
             Prompt::Hidden => "",
-            Prompt::Shown if pending.is_empty() => "shukuzo> ",
-            Prompt::Shown => "     ...> ",
+            Prompt::Shown(_) if pending.is_empty() => "shukuzo> ",
+            Prompt::Shown(_) => "     ...> ",
         };
         let (returned, line) = blocking::run(move || {
             let line = input.readline(line_prompt);
@@ -2197,10 +2272,8 @@ async fn shell_run(
                 false
             }
             Err(ReadlineError::Eof) => true,
+            Err(ReadlineError::Interrupted) if pending.is_empty() => return Ok(()),
             Err(ReadlineError::Interrupted) => {
-                if pending.is_empty() {
-                    return Ok(());
-                }
                 pending.clear();
                 continue;
             }
@@ -2225,11 +2298,14 @@ async fn shell_run(
                 }
             };
             remainder = rest;
+            let text = text.trim_ascii();
+            let _ = input.add_history_entry(text)?;
             let ended = Box::pin(shell_statement(
-                text.trim_ascii(),
+                text,
                 &mut at,
                 &query,
                 &channel,
+                prompt,
                 &mut *stdout,
                 &mut *stderr,
             ))

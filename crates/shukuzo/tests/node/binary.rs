@@ -1,7 +1,7 @@
 mod output;
 
 use core::time::Duration;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -9,7 +9,9 @@ use std::sync::{Arc, mpsc};
 use std::{fs, thread};
 
 use redb::ReadableDatabase as _;
+use rustix::fs::{Mode, OFlags};
 use rustix::process::Pid;
+use rustix::pty::{self, OpenptFlags};
 use shukuzo_core::block::Header;
 use shukuzo_platform::testing;
 use shukuzo_store::{ErrorKind, file};
@@ -508,6 +510,96 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
         ),
         "{stderr}"
     );
+}
+
+/// At a terminal a statement that SIGINT stops leaves the shell at its block, and the up arrow
+/// brings back what ran.
+#[test]
+fn a_shell_outlives_a_stopped_statement() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let base = directory.path().join("store");
+    let (store, generated) = setup::native(&base, 29, 31, |base, document| {
+        setup::store(&setup::store_directory(base, document), document, 32)
+    });
+    let chain = directory.path().join("chain.json");
+    fs::write(&chain, &generated.document).unwrap();
+    drop(store);
+    let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
+    let [_, flight] = announced(&lines);
+    let tables = shell(&["--connect", &flight], "\\tables ic.it\n\\tables ic.i%x\n");
+    let tables = String::from_utf8(tables.stdout).unwrap();
+    let named: Vec<_> = tables.lines().filter(|line| line.contains("VIEW")).collect();
+    assert!(!named.is_empty(), "{tables}");
+    assert!(named.iter().all(|line| line.contains("Public") && line.contains("Item")), "{tables}");
+    let flags = OFlags::RDWR | OFlags::NOCTTY;
+    let terminal = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    pty::grantpt(&terminal).unwrap();
+    pty::unlockpt(&terminal).unwrap();
+    let name = pty::ptsname(&terminal, Vec::new()).unwrap();
+    let side = fs::File::from(rustix::fs::open(name, flags, Mode::empty()).unwrap());
+    let mut shell = Running::new(
+        command(&["query", "--connect", &flight])
+            .env("TERM", "xterm")
+            .stdin(side.try_clone().unwrap())
+            .stdout(side.try_clone().unwrap())
+            .stderr(side)
+            .spawn()
+            .unwrap(),
+    );
+    let mut terminal = fs::File::from(terminal);
+    let mut output = terminal.try_clone().unwrap();
+    // reason: the terminal is read only as the test asks, so an endless answer blocks the shell.
+    let (send, shown) = mpsc::sync_channel(0);
+    shell.1 = Some(thread::spawn(move || {
+        let mut part = [0; 4096];
+        // Bound: the terminal's reads end with the shell that holds its other side.
+        while let Ok(length @ 1..) = output.read(&mut part) {
+            let _ = send.send(part[..length].to_vec());
+        }
+    }));
+    let mut text = Vec::new();
+    let mut after = |expected: &str| {
+        let deadline = wait::Deadline::new(wait::START);
+        // Bound: the deadline ends the wait for the text.
+        loop {
+            let found = text.windows(expected.len()).position(|part| part == expected.as_bytes());
+            if let Some(start) = found {
+                drop(text.drain(..start + expected.len()));
+                return;
+            }
+            match shown.recv_timeout(deadline.remaining()) {
+                Ok(part) => text.extend(part),
+                Err(error) => {
+                    panic!("no {expected:?}: {error}: {}", String::from_utf8_lossy(&text))
+                }
+            }
+        }
+    };
+    after("shukuzo> ");
+    terminal.write_all(b"\\at 30\r").unwrap();
+    after("shukuzo> ");
+    let endless = b"SELECT value FROM generate_series(1, 100000000000) AS t(value);\r";
+    terminal.write_all(endless).unwrap();
+    after("value\r\n");
+    for _ in 0..2 {
+        let interrupted =
+            Command::new("/bin/kill").args(["-INT", &shell.id().to_string()]).status().unwrap();
+        assert!(interrupted.success());
+    }
+    after("the statement was stopped");
+    terminal
+        .write_all(b"SELECT 'at ' || max(block) AS pin FROM blocks WHERE block > 28;\r")
+        .unwrap();
+    after("at 30");
+    terminal.write_all(b"\x1B[A\r").unwrap();
+    after("at 30");
+    terminal.write_all(b"\\quit\r").unwrap();
+    // reason: the shell's next prompt waits until the terminal has read all before it.
+    drop(shown);
+    let status = wait::exit(shell.0.as_mut().unwrap(), wait::STOP);
+    shell.0 = None;
+    assert!(status.success());
+    assert!(node.stop("-INT", wait::STOP).success());
 }
 
 /// A limit below what the memory plan and store need beside the node's other descriptors.

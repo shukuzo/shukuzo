@@ -45,11 +45,14 @@ End each SQL statement with `;`. Prompt commands take one line:
 | Command | Effect |
 |---|---|
 | `\tables` | List the relations at the selected block |
+| `\tables PATTERN` | List only the relations whose `Pallet.Name` contains the pattern, in any case. `%` stands for any text |
 | `\schema NAME` | Describe one relation |
 | `\at BLOCK` | Run following statements at a finalized block number or 0x-prefixed hash |
 | `\head` | Follow the finalized head |
 | `\help` | Print prompt commands |
 | `\quit` | Exit (or Ctrl-D) |
+
+The up arrow brings back the statements of this session. Ctrl-C stops a running statement and keeps the prompt and its `\at` block.
 
 Four catalogs group relations at the selected block: `chain` (default, fixed tables and current storage), `changes`, `events` and `calls` ([Relations](/docs/relations)).
 

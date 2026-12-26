@@ -105,6 +105,11 @@ impl Signals {
         }
     }
 
+    /// The next delivered SIGINT.
+    pub async fn interrupted(&self) -> std::io::Result<()> {
+        self.interrupt.next().await
+    }
+
     /// A further delivered signal, checked by a direct nonblocking read before the exit decision.
     pub fn pending(&self) -> std::io::Result<bool> {
         Ok(self.interrupt.pending()? || self.terminate.pending()?)

@@ -45,7 +45,6 @@ shukuzo-test-support = { workspace = true, features = ["node"] }
 shukuzo-test-utils.workspace = true
 shukuzo-store = { workspace = true, features = ["testing"] }
 shukuzo-platform = { workspace = true, features = ["testing"] }
-rustix = { workspace = true, features = ["process", "std"] }
 fdlimit.workspace = true
 sc-client-db = { workspace = true, features = ["test-helpers"] }
 sp-crypto-hashing.workspace = true
@@ -58,6 +57,7 @@ sc-tracing.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util", "time"] }
 bytes.workspace = true
 rcgen.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "pty", "std"] }
 tokio-rustls.workspace = true
 parking_lot.workspace = true
 shukuzo-executor = { workspace = true, features = ["testing"] }

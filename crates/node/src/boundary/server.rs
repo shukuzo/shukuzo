@@ -1921,8 +1921,8 @@ mod tests {
         PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest, PoolSubmitRequest,
         ServiceCallReply, ServiceCallRequest, StateAvailability, StateCodeRequest,
         StateGetBatchRequest, StatePageRequest, StateProofRequest, StorageChangesRequest,
-        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError, WireError,
-        WireRefusal, WireTransactionSource,
+        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError,
+        WireError, WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
