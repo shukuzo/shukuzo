@@ -1,7 +1,5 @@
 //! What tests read of processes and sockets.
 
-#[cfg(target_os = "macos")]
-use std::ffi::{CString, OsString};
 #[cfg(target_os = "linux")]
 use std::io::Read as _;
 use std::io::{self, Error};
@@ -27,9 +25,10 @@ pub fn children(parent: Pid) -> Vec<Pid> {
         target_os = "linux" => {
             let mut children = Vec::new();
             for thread in std::fs::read_dir(file(parent, "task")).into_iter().flatten().flatten() {
-                let ids =
-                    std::fs::read_to_string(thread.path().join("children")).unwrap_or_default();
-                let ids = ids.split_ascii_whitespace().map(|id| id.parse().unwrap());
+                // reason: a thread that ended since has no children.
+                let Ok(ids) = read(&thread.path().join("children")) else { continue };
+                let ids = ids.split_ascii_whitespace();
+                let ids = ids.map(|id| id.parse().expect("the kernel lists numbers"));
                 children.extend(ids.filter_map(Pid::from_raw));
             }
             children
@@ -66,32 +65,35 @@ pub fn listening(process: Pid) -> Vec<u16> {
     cfg_select! {
         target_os = "linux" => {
             let mut sockets = std::collections::BTreeSet::new();
-            for entry in std::fs::read_dir(file(process, "fd")).unwrap() {
+            for entry in std::fs::read_dir(file(process, "fd")).expect("the process still lives") {
                 // reason: a descriptor that the process closes after the listing names nothing.
-                let link = match std::fs::read_link(entry.unwrap().path()) {
-                    Ok(link) => link,
+                let link = match std::fs::read_link(entry.expect("the process still lives").path()) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => panic!("{error}"),
+                    link => link.expect("a descriptor is a link"),
                 };
                 if let Some(inode) = link
                     .to_str()
                     .and_then(|link| link.strip_prefix("socket:["))
                     .and_then(|link| link.strip_suffix(']'))
                 {
-                    let _ = sockets.insert(inode.to_owned());
+                    let _ = sockets.insert(String::from(inode));
                 }
             }
             let mut ports = Vec::new();
             // `proc_net_tcp(5)`: the local address is the second column, the state the fourth, `0A`
             // for a listener, and the inode the tenth.
             for table in ["net/tcp", "net/tcp6"] {
-                for row in std::fs::read_to_string(file(process, table)).unwrap().lines().skip(1) {
-                    let columns = row.split_whitespace().collect::<Vec<_>>();
+                let rows = read(&file(process, table)).expect("the process still lives");
+                for row in rows.lines().skip(1) {
+                    let columns = row.split_ascii_whitespace().collect::<Vec<_>>();
+                    let [_, local, _, "0A", _, _, _, _, _, inode, ..] = columns.as_slice() else {
+                        continue;
+                    };
                     // reason: a namespace-wide table can repeat a row when another listener changes
                     // between reads. Each descriptor inode is counted once.
-                    if columns[3] == "0A" && sockets.remove(columns[9]) {
-                        let (_, port) = columns[1].rsplit_once(':').unwrap();
-                        ports.push(u16::from_str_radix(port, 16).unwrap());
+                    if sockets.remove(*inode) {
+                        let (_, port) = local.rsplit_once(':').expect("an address has a port");
+                        ports.push(u16::from_str_radix(port, 16).expect("ports are hexadecimal"));
                     }
                 }
             }
@@ -118,7 +120,7 @@ pub fn listening(process: Pid) -> Vec<u16> {
 pub fn fix_addresses() {
     cfg_select! {
         target_os = "linux" => {
-            let fixed = libc::ADDR_NO_RANDOMIZE.cast_unsigned().into();
+            let fixed = libc::c_ulong::from(libc::ADDR_NO_RANDOMIZE.cast_unsigned());
             // SAFETY: the call takes a number and changes this process and its children alone.
             let before = unsafe { libc::personality(fixed) };
             assert_ne!(before, -1_i32, "{}", Error::last_os_error());
@@ -158,7 +160,9 @@ pub fn fix_addresses() {
 /// How many threads a process has.
 pub fn threads(process: Pid) -> usize {
     cfg_select! {
-        target_os = "linux" => std::fs::read_dir(file(process, "task")).unwrap().count(),
+        target_os = "linux" => {
+            std::fs::read_dir(file(process, "task")).expect("the process still lives").count()
+        }
         target_os = "macos" => {
             usize::try_from(task(process).pti_threadnum).expect("a process has some threads")
         }
@@ -188,10 +192,10 @@ pub fn address_bytes() -> usize {
 pub fn is_hardened() -> bool {
     cfg_select! {
         target_os = "linux" => {
-            process::dumpable_behavior().unwrap() == DumpableBehavior::NotDumpable
-                && process::parent_process_death_signal().unwrap() == Some(Signal::KILL)
-                && std::fs::read_to_string("/proc/self/oom_score_adj").unwrap().trim_ascii()
-                    == "1000"
+            let own = "a process knows its own state";
+            process::dumpable_behavior().expect(own) == DumpableBehavior::NotDumpable
+                && process::parent_process_death_signal().expect(own) == Some(Signal::KILL)
+                && read(&file(process::getpid(), "oom_score_adj")).expect(own) == "1000\n"
         }
         target_os = "macos" => process::getrlimit(Resource::Core).current == Some(0),
     }
@@ -242,11 +246,25 @@ fn file(process: Pid, name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/proc/{}/{name}", process.as_raw_pid()))
 }
 
+/// The table of some hundred thousand sockets, the longest file that [`read`] takes.
+#[cfg(target_os = "linux")]
+const MOST: u64 = 64 << 20;
+
+/// What the kernel writes of a process.
+#[cfg(target_os = "linux")]
+fn read(file: &std::path::Path) -> io::Result<String> {
+    let mut content = String::new();
+    let length = std::fs::File::open(file)?.take(MOST).read_to_string(&mut content)?;
+    assert!(u64::try_from(length).is_ok_and(|length| length < MOST), "{file:?} is too long");
+    Ok(content)
+}
+
 #[cfg(target_os = "linux")]
 fn status_bytes(process: Pid, key: &str) -> usize {
-    let status = std::fs::read_to_string(file(process, "status")).unwrap();
-    let line = status.lines().find(|line| line.starts_with(key)).unwrap();
-    let kib: usize = line.split_ascii_whitespace().nth(1).unwrap().parse().unwrap();
+    let status = read(&file(process, "status")).expect("the process still lives");
+    let mut counts = status.lines().filter_map(|line| line.strip_prefix(key));
+    let count = counts.next().and_then(|count| count.split_ascii_whitespace().next());
+    let kib: usize = count.expect("the kernel gives the count").parse().expect("it is a number");
     kib * 1024
 }
 

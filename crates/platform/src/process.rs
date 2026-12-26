@@ -26,18 +26,18 @@ pub(crate) const IDLE_NICE: i32 = 20;
 const DEFAULT_PRIORITY: i32 = 31;
 
 /// The file of the running program, to take at its start: it never names one that replaced it.
+#[cfg(target_os = "linux")]
+#[expect(clippy::unnecessary_wraps, reason = "macOS can lose the file before the same call")]
 pub fn own_image() -> io::Result<PathBuf> {
-    cfg_select! {
-        target_os = "linux" => Ok(PathBuf::from("/proc/self/exe")),
-        target_os = "macos" => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "macOS names the file of a program nowhere else"
-            )]
-            let file = std::env::current_exe()?.metadata()?;
-            Ok(PathBuf::from(format!("/.vol/{}/{}", file.dev(), file.ino())))
-        }
-    }
+    Ok(PathBuf::from("/proc/self/exe"))
+}
+
+/// The file of the running program, to take at its start: it never names one that replaced it.
+#[cfg(target_os = "macos")]
+pub fn own_image() -> io::Result<PathBuf> {
+    #[expect(clippy::disallowed_methods, reason = "macOS names the file of a program nowhere else")]
+    let file = std::env::current_exe()?.metadata()?;
+    Ok(PathBuf::from(format!("/.vol/{}/{}", file.dev(), file.ino())))
 }
 
 /// Names the calling thread. On Linux that names the process too when it is the only one.
@@ -63,20 +63,20 @@ unsafe extern "C" {
 }
 
 /// What a thread does before its own code.
-pub trait Begin {
+pub trait Begin: Sized {
     /// Does it on the calling thread.
     fn begin();
-}
 
-/// Has every thread begin with `B` from now on, and returns whether the system does that. Only
-/// macOS can.
-pub fn begin_threads<B: Begin>() -> bool {
-    cfg_select! {
-        target_os = "linux" => false,
-        target_os = "macos" => {
-            // SAFETY: `observe` takes all that the system tells of a thread, at any time.
-            let _ = unsafe { pthread_introspection_hook_install(observe::<B>) };
-            true
+    /// Has every thread begin so from now on, and returns whether the system does that. Only macOS
+    /// can.
+    fn begin_threads() -> bool {
+        cfg_select! {
+            target_os = "linux" => false,
+            target_os = "macos" => {
+                // SAFETY: `observe` takes all that the system tells of a thread, at any time.
+                let _ = unsafe { pthread_introspection_hook_install(observe::<Self>) };
+                true
+            }
         }
     }
 }

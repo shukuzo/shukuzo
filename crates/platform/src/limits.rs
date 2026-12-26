@@ -2,9 +2,9 @@
 
 #[cfg(target_os = "macos")]
 use core::ffi::CStr;
-#[cfg(target_os = "linux")]
-use std::io::ErrorKind;
 use std::io::{self, Error};
+#[cfg(target_os = "linux")]
+use std::io::{ErrorKind, Read as _};
 
 use rustix::process::{self, Resource};
 
@@ -12,9 +12,15 @@ use rustix::process::{self, Resource};
 pub fn machine_bytes() -> io::Result<usize> {
     cfg_select! {
         target_os = "linux" => {
-            total_memory(&std::fs::read_to_string("/proc/meminfo")?).ok_or_else(|| {
-                Error::new(ErrorKind::InvalidData, "missing or invalid MemTotal in /proc/meminfo")
-            })
+            // The total is in the first line, so what a longer file has more is not needed.
+            let mut content = [0; 4096];
+            let length = std::fs::File::open("/proc/meminfo")?.read(&mut content)?;
+            let content = content.get(..length).and_then(|content| str::from_utf8(content).ok());
+            let Some(bytes) = content.and_then(total_memory) else {
+                let message = "missing or invalid MemTotal in /proc/meminfo";
+                return Err(Error::new(ErrorKind::InvalidData, message));
+            };
+            Ok(bytes)
         }
         target_os = "macos" => {
             let mut bytes: u64 = 0;

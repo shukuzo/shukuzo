@@ -739,7 +739,7 @@ pub fn image_bytes() -> usize {
 /// arena of their own there. It is made without the hooks, because jemalloc asks those that an
 /// arena is made with for its `base` blocks too, and holds locks then.
 fn hook_extents(hooks: *mut extent_hooks_t) -> i32 {
-    if shukuzo_platform::process::begin_threads::<HookedArena>() {
+    if HookedArena::begin_threads() {
         let mut arena: c_uint = 0;
         let mut len = size_of::<c_uint>();
         let old = (&raw mut arena).cast::<c_void>();
