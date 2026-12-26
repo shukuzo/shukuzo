@@ -12,7 +12,7 @@ shukuzo-store.workspace = true
 shukuzo-sql.workspace = true
 arrow.workspace = true
 arrow-flight.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["tls-native-roots", "tls-ring"] }
 futures = { workspace = true, features = ["std", "executor"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "macros"] }
 sc-service.workspace = true
@@ -57,6 +57,8 @@ sp-runtime-interface.workspace = true
 sc-tracing.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util", "time"] }
 bytes.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
 parking_lot.workspace = true
 shukuzo-executor = { workspace = true, features = ["testing"] }
 sc-executor-common.workspace = true

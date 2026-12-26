@@ -5416,7 +5416,7 @@ dependencies = [
  "futures-rustls",
  "libp2p-core",
  "libp2p-identity",
- "rcgen",
+ "rcgen 0.11.3",
  "ring 0.17.14",
  "rustls",
  "rustls-webpki 0.101.7",
@@ -7421,6 +7421,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring 0.17.14",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "recursive"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9277,6 +9290,7 @@ dependencies = [
  "prost 0.12.6",
  "prost 0.14.4",
  "rayon",
+ "rcgen 0.13.2",
  "redb",
  "rustix 1.1.6",
  "rustyline",
@@ -9341,6 +9355,7 @@ dependencies = [
  "substrate-prometheus-endpoint",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tonic",
  "tracing",
  "tracing-log",
@@ -9553,6 +9568,7 @@ dependencies = [
  "http-body-util",
  "httparse",
  "hyper 1.11.1",
+ "hyper-rustls",
  "hyper-util",
  "jsonrpsee",
  "log",
@@ -11533,9 +11549,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2 0.6.5",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower 0.5.3",

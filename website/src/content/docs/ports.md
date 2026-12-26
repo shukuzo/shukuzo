@@ -36,7 +36,7 @@ Serves metrics at `http://127.0.0.1:9615/metrics` ([Metrics](/docs/metrics)). `-
 
 ## Flight SQL
 
-Serves SQL over kept relations, runtime API calls and view functions. `shukuzo query` connects over `http://`, while ADBC, `pyarrow.flight` and Arrow JDBC connect over plain gRPC ([SQL](/docs/sql#other-flight-sql-clients)).
+Serves SQL over kept relations, runtime API calls and view functions. `shukuzo query` connects over `http://`, or over `https://` to a TLS proxy, while ADBC, `pyarrow.flight` and Arrow JDBC connect over plain gRPC ([SQL](/docs/sql#other-flight-sql-clients)).
 
 > **Warning** JSON-RPC, Flight SQL and Prometheus have no authentication or TLS. `--rpc-external` and `--prometheus-external` log `Warning Public listeners`. Expose them only behind an authenticating TLS reverse proxy.
 
@@ -52,7 +52,7 @@ node.example.org {
 }
 ```
 
-Start the node with `--rpc-methods safe`, because every request reaches it from localhost, and add authentication to the site unless anyone may use it. Clients then connect to `https://node.example.org`.
+Start the node with `--rpc-methods safe`, because every request reaches it from localhost, and add authentication to the site unless anyone may use it. Clients, `shukuzo query` and `shukuzo status` among them, then connect to `https://node.example.org`.
 
 ## When a port is in use
 

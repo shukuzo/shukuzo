@@ -4,6 +4,7 @@ use core::{error, fmt};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
+use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use jsonrpsee::core::ClientError;
@@ -38,7 +39,7 @@ impl error::Error for StatusError {
 /// One request for the running node's status.
 #[derive(Debug)]
 pub struct Status {
-    /// The running node's HTTP JSON-RPC URI.
+    /// The JSON-RPC URI of the running node, or of the proxy that adds TLS to it.
     pub uri: url::Url,
 }
 
@@ -54,7 +55,6 @@ impl Status {
 
     async fn request(&self) -> Result<Response, Box<ClientError>> {
         // reason: the pinned jsonrpsee client accepts a successful reply without `jsonrpc`.
-        let client = Client::builder(TokioExecutor::new()).build_http();
         let request = hyper::Request::post(&self.uri[..url::Position::AfterQuery])
             .header(http::header::CONTENT_TYPE, "application/json")
             .header(http::header::CONNECTION, "close")
@@ -62,9 +62,17 @@ impl Status {
                 br#"{"jsonrpc":"2.0","id":1,"method":"shukuzo_status","params":[]}"#,
             )))
             .map_err(|error| Box::new(transport(error)))?;
+        let client = Client::builder(TokioExecutor::new());
+        let response = if self.uri.scheme() == "https" {
+            let connector = HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .map_err(|error| Box::new(transport(error)))?;
+            client.build(connector.https_only().enable_http1().build()).request(request)
+        } else {
+            client.build_http().request(request)
+        };
         let read = async {
-            let response =
-                client.request(request).await.map_err(|error| Box::new(transport(error)))?;
+            let response = response.await.map_err(|error| Box::new(transport(error)))?;
             let status = response.status();
             if !status.is_success() {
                 return Err(Box::new(ClientError::Custom(format!(

@@ -177,7 +177,15 @@ Start the node, or pass `--connect http://HOST:PORT` with its JSON-RPC port.
 no node answers at 127.0.0.1:8815. Start the node, or name another with --connect.
 ```
 
-Confirm the node logged `Running Flight SQL server` and connect with `http://` (no TLS).
+Confirm the node logged `Running Flight SQL server` and connect with `http://`, because the port itself has no TLS.
+
+### No secure connection to a node behind a TLS proxy
+
+```text
+no secure connection to node.example.org: transport error: invalid peer certificate: …
+```
+
+The text after the address is the reason. `invalid peer certificate` means that your system does not trust the proxy's certificate, or that it is for another name or has expired.
 
 ### Duplicate column names in JSON or Parquet export
 

@@ -20,6 +20,8 @@ use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::well_known_keys;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
 use crate::setup;
 
@@ -395,6 +397,68 @@ fn a_query_without_a_node_names_the_address() {
         assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
         assert_eq!(stderr.matches(refusal).count(), 1, "{stderr}");
     }
+}
+
+/// Both clients reach a node through a proxy that adds TLS on one address, and refuse the proxy
+/// whose certificate no root of theirs signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_reach_a_node_through_tls() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    let (process, lines) = node_with(&chain, None, &["--no-prometheus", "--rpc-cors", "all"], 32);
+    let [rpc, flight] = announced(&lines);
+    let flight = String::from(flight.strip_prefix("http://").unwrap());
+    let [certificate, stranger] =
+        [(); 2].map(|()| rcgen::generate_simple_self_signed([String::from("localhost")]).unwrap());
+    let [trusted, foreign] =
+        [("trusted.pem", &certificate), ("foreign.pem", &stranger)].map(|(name, certificate)| {
+            let path = directory.path().join(name);
+            fs::write(&path, certificate.cert.pem()).unwrap();
+            path
+        });
+    let key = PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der());
+    let mut config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert.der().clone()], key.into())
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("localhost:{}", listener.local_addr().unwrap().port());
+    let proxy = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            // reason: a client that refuses the certificate ends its handshake.
+            let Ok(mut client) = acceptor.accept(socket).await else { continue };
+            let is_flight = client.get_ref().1.alpn_protocol() == Some(b"h2");
+            let node = if is_flight { &flight } else { &rpc };
+            let mut node = tokio::net::TcpStream::connect(node).await.unwrap();
+            drop(tokio::spawn(async move {
+                tokio::io::copy_bidirectional(&mut client, &mut node).await
+            }));
+        }
+    });
+    let uri = format!("https://{address}");
+    let through = |roots: &Path, args: &[&str]| {
+        let mut client = command(args);
+        let _ = client.args(["--connect", &uri]).env("SSL_CERT_FILE", roots);
+        let output = collected(&mut client, None, wait::START);
+        let [text, errors] =
+            [output.stdout, output.stderr].map(|bytes| String::from_utf8(bytes).unwrap());
+        (output.status.success(), text, errors)
+    };
+    let (succeeded, text, errors) = through(&trusted, &["query", "SELECT 41 + 1"]);
+    assert!(succeeded && values(&text) == ["42"], "{text}{errors}");
+    let (succeeded, text, errors) = through(&trusted, &["status"]);
+    assert!(succeeded && text.contains(&uri), "{text}{errors}");
+    let cause = "invalid peer certificate: BadSignature";
+    let (succeeded, _, errors) = through(&foreign, &["query", "SELECT 1"]);
+    let refusal = format!("no secure connection to {address}: transport error: {cause}");
+    assert!(!succeeded && errors.contains(&refusal), "{errors}");
+    let (succeeded, _, errors) = through(&foreign, &["status"]);
+    assert!(!succeeded && errors.contains(cause), "{errors}");
+    proxy.abort();
+    assert!(process.stop("-INT", wait::STOP).success());
 }
 
 /// A node that ends while its answer streams leaves the query with a failure that says so.

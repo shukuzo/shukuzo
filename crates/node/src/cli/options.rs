@@ -1352,7 +1352,7 @@ impl Subcommand {
                 let value = reader.value(&option, inline)?;
                 let Some(uri) =
                     value.to_str().and_then(|text| url::Url::parse(text).ok()).filter(|uri| {
-                        uri.scheme() == "http"
+                        matches!(uri.scheme(), "http" | "https")
                             && uri.username().is_empty()
                             && uri.password().is_none()
                     })

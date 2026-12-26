@@ -53,7 +53,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinError;
 use tonic::codegen::http::uri::InvalidUri;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, ClientTlsConfig};
 
 /// Bytes drawn once when invoking a command that can create a store.
 const ENTROPY_BYTES: usize = 32;
@@ -94,6 +94,13 @@ enum CommandError {
     Proof(ProofError),
     /// The query memory budget could not be determined from host limits.
     QueryMemory(BudgetError),
+    /// No TLS connection to the Flight SQL address was made.
+    Secure {
+        /// The host and port the connection tried.
+        address: Box<str>,
+        /// What refused it: the name, the connection or the certificate.
+        source: tonic::transport::Error,
+    },
     /// The SDK service was not built or started.
     Service(Box<sc_service::Error>),
     /// The running node's status was not read.
@@ -135,6 +142,9 @@ impl fmt::Display for CommandError {
             Self::Output(source) => fmt::Display::fmt(source, f),
             Self::Proof(source) => fmt::Display::fmt(source, f),
             Self::QueryMemory(source) => fmt::Display::fmt(source, f),
+            Self::Secure { address, source: _ } => {
+                write!(f, "no secure connection to {address}")
+            }
             Self::Service(source) => fmt::Display::fmt(source, f),
             Self::Status(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
@@ -168,6 +178,7 @@ impl error::Error for CommandError {
             Self::Output(source) => error::Error::source(source),
             Self::Proof(source) => error::Error::source(source),
             Self::QueryMemory(source) => error::Error::source(source),
+            Self::Secure { address: _, source } => Some(source),
             Self::Service(source) => error::Error::source(&**source),
             Self::Status(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
@@ -1985,6 +1996,13 @@ async fn open_existing(
 async fn connect(query: &Query) -> Result<Channel, CommandError> {
     let endpoint = Channel::from_shared(String::from(query.uri.as_str()))?;
     let address = Box::from(query.uri.authority());
+    if query.uri.scheme() == "https" {
+        let connected = match endpoint.tls_config(ClientTlsConfig::new().with_native_roots()) {
+            Ok(endpoint) => endpoint.connect().await,
+            Err(error) => Err(error),
+        };
+        return connected.map_err(|source| CommandError::Secure { address, source });
+    }
     let connected = endpoint.connect().await;
     // reason: the refusal names the address and what to do; the transport's cause adds nothing
     // the operator acts on.

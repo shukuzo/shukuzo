@@ -140,7 +140,7 @@ Runs SQL on the running node over Flight SQL. Without `SQL` it opens the interac
 
 | Flag | Value | Default | Effect |
 |---|---|---|---|
-| `--connect` | `URI` | `http://127.0.0.1:8815` | The running node's Flight SQL URI |
+| `--connect` | `URI` | `http://127.0.0.1:8815` | The running node's Flight SQL URI, `http://` or `https://` |
 | `--format` | `table`, `json`, `csv`, `parquet` | `table` | Output format |
 | `--output` | `PATH` | standard output | Output file (required for `parquet`) |
 
@@ -162,7 +162,7 @@ Prints the running node's chain, peers, kept blocks, history and sync state from
 
 | Flag | Value | Default | Effect |
 |---|---|---|---|
-| `--connect` | `URI` | `http://127.0.0.1:9944` | The running node's HTTP JSON-RPC URI |
+| `--connect` | `URI` | `http://127.0.0.1:9944` | The running node's JSON-RPC URI, `http://` or `https://` |
 
 ## shukuzo prove
 

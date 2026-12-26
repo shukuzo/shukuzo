@@ -23,6 +23,7 @@ httparse.workspace = true
 soketto.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
+hyper-rustls.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
 # Production builds compile trace-level events and records out of the whole graph; debug stays.

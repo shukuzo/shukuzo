@@ -9,7 +9,7 @@ spot: query
 
 ## Connect to a running node
 
-`shukuzo query` connects to the running node's Flight SQL port (`--connect` defaults to `http://127.0.0.1:8815`).
+`shukuzo query` connects to the running node's Flight SQL port (`--connect` defaults to `http://127.0.0.1:8815`). A node behind a TLS proxy takes `--connect https://node.example.org`, and its certificate is checked against the roots your system trusts.
 
 ```sh
 shukuzo query "SELECT block, timestamp, encode(hash, 'hex') AS hash FROM blocks ORDER BY block DESC LIMIT 5"
@@ -19,7 +19,7 @@ shukuzo query
 
 With no SQL argument, `shukuzo query` opens the interactive prompt, or runs piped and redirected statements without one.
 
-> **Warning** Flight SQL has no authentication or encryption, so `--connect` takes `http://`. Read [Ports](/docs/ports#flight-sql) before exposing it with `--rpc-external`.
+> **Warning** The Flight SQL port has no authentication or encryption. Read [Ports](/docs/ports#flight-sql) before exposing it with `--rpc-external`.
 
 ### What a result looks like
 
