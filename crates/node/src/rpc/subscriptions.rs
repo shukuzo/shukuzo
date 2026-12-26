@@ -8,6 +8,8 @@
 use core::time::Duration;
 use std::sync::Arc;
 
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt as _, future};
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::core::server::{
     SendTimeoutError, SubscriptionCloseResponse, SubscriptionMessage, SubscriptionSink,
@@ -24,24 +26,11 @@ use crate::rpc::RpcError;
 use crate::rpc::answer::{Response, ResponseLimit};
 use crate::rpc::concurrency::{self, Connection, Subscription};
 use crate::rpc::remote::client::{
-    self, BlockTopChanges, ChargedRaw, EncodedHeader, HeadFeedKind, RemoteClient,
-    RuntimeVersionUpdate, StorageSnapshotError,
+    self, BlockTopChanges, HeadFeedKind, RemoteClient, StorageSnapshotError,
 };
-use crate::rpc::server::{AdmitOutcome, NotificationGate, NotificationPermit, call};
-
-enum FeedPayload {
-    Shared(Arc<RawValue>),
-    Charged(Arc<ChargedRaw>),
-}
-
-impl FeedPayload {
-    fn as_raw(&self) -> &RawValue {
-        match self {
-            Self::Shared(raw) => raw,
-            Self::Charged(charged) => charged.as_raw(),
-        }
-    }
-}
+use crate::rpc::server::{
+    AdmitOutcome, Entries, Entry, NotificationGate, NotificationPermit, call,
+};
 
 /// Result of admitting and delivering one gated subscription notification.
 pub(crate) enum SendOutcome {
@@ -55,70 +44,130 @@ struct StorageSubscriptionParams {
     keys: Option<Vec<StorageKey>>,
 }
 
-/// Builds the Substrate subscription RPC module with all exact SDK method and unsubscribe aliases.
+/// A feed of Substrate whose notifications are the same for every subscriber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Feed {
+    Heads(HeadFeedKind),
+    RuntimeVersion,
+}
+
+/// The results of a feed's notifications, each encoded once for all its subscribers. They end
+/// where the subscriber fell behind the feed.
+pub(crate) type Notifications = BoxStream<'static, Arc<RawValue>>;
+
+impl Feed {
+    /// The method its notifications name.
+    pub(crate) const fn notification(self) -> &'static str {
+        match self {
+            Self::Heads(HeadFeedKind::New) => "chain_newHead",
+            Self::Heads(HeadFeedKind::All) => "chain_allHead",
+            Self::Heads(HeadFeedKind::Finalized) => "chain_finalizedHead",
+            Self::RuntimeVersion => "state_runtimeVersion",
+        }
+    }
+
+    /// What is current, where it can be read, and every change after it.
+    pub(crate) async fn open(
+        self,
+        client: &Arc<RemoteClient>,
+    ) -> Result<Notifications, Box<ErrorObjectOwned>> {
+        match self {
+            Self::Heads(kind) => {
+                let (hash, cached, updates) = client.subscribe_head_feed(kind);
+                let initial = match cached {
+                    Some(header) => Some(header),
+                    None => client.load_initial_header(kind, &hash).await,
+                };
+                let mut skip = initial.as_ref().map(|header| header.hash);
+                Ok(notifications(initial.map(|header| header.json), updates, move |header| {
+                    let sent = skip.take().is_some_and(|sent| sent == header.hash);
+                    if sent { None } else { Some(header.json) }
+                }))
+            }
+            Self::RuntimeVersion => {
+                let (best, cached, updates) = client.subscribe_runtime_version();
+                let mut current = match cached {
+                    Some(version) => version,
+                    None => client
+                        .load_initial_runtime_version(&best)
+                        .await
+                        .map_err(|error| Box::new(state_client_error(error)))?,
+                };
+                Ok(notifications(Some(Arc::clone(&current.json)), updates, move |version| {
+                    if version.code_hash == current.code_hash
+                        || version.json.get() == current.json.get()
+                    {
+                        return None;
+                    }
+                    current = version;
+                    Some(Arc::clone(&current.json))
+                }))
+            }
+        }
+    }
+}
+
+fn notifications<
+    T: Clone + Send + 'static,
+    F: FnMut(T) -> Option<Arc<RawValue>> + Send + 'static,
+>(
+    initial: Option<Arc<RawValue>>,
+    updates: broadcast::Receiver<T>,
+    mut accept: F,
+) -> Notifications {
+    let changes = stream::unfold(updates, async |mut feed| {
+        let update = feed.recv().await.ok()?;
+        Some((update, feed))
+    });
+    stream::iter(initial)
+        .chain(changes.filter_map(move |update| future::ready(accept(update))))
+        .boxed()
+}
+
+/// The methods that open and end the subscriptions to a [`Feed`], under all the SDK's names.
+pub(crate) fn entries(client: &Arc<RemoteClient>) -> Entries {
+    let feeds: &[(_, &[_], &[_])] = &[
+        (
+            Feed::Heads(HeadFeedKind::New),
+            &["chain_subscribeNewHeads", "chain_subscribeNewHead", "subscribe_newHead"],
+            &["chain_unsubscribeNewHeads", "chain_unsubscribeNewHead", "unsubscribe_newHead"],
+        ),
+        (
+            Feed::Heads(HeadFeedKind::All),
+            &["chain_subscribeAllHeads"],
+            &["chain_unsubscribeAllHeads"],
+        ),
+        (
+            Feed::Heads(HeadFeedKind::Finalized),
+            &["chain_subscribeFinalizedHeads", "chain_subscribeFinalisedHeads"],
+            &["chain_unsubscribeFinalizedHeads", "chain_unsubscribeFinalisedHeads"],
+        ),
+        (
+            Feed::RuntimeVersion,
+            &["state_subscribeRuntimeVersion", "chain_subscribeRuntimeVersion"],
+            &["state_unsubscribeRuntimeVersion", "chain_unsubscribeRuntimeVersion"],
+        ),
+    ];
+    let mut entries = Entries::new();
+    for (feed, follow, unfollow) in feeds {
+        entries.extend(
+            follow
+                .iter()
+                .map(|name| (*name, Entry::Follow { client: Arc::clone(client), feed: *feed })),
+        );
+        entries.extend(unfollow.iter().map(|name| (*name, Entry::Unfollow(*feed))));
+    }
+    entries
+}
+
+/// `state_subscribeStorage`, whose notifications differ by the keys each subscriber names.
 pub(crate) fn module(client: Arc<RemoteClient>) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut rpc = RpcModule::new(client);
-    register_heads(&mut rpc)?;
-    register_state(&mut rpc)?;
+    register_storage(&mut rpc)?;
     Ok(rpc.remove_context())
 }
 
-fn register_heads(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), RegisterMethodError> {
-    let _ = rpc.register_subscription(
-        "chain_subscribeNewHeads",
-        "chain_newHead",
-        "chain_unsubscribeNewHeads",
-        async |_params, pending, client, ext| {
-            let gate = ext.get::<Arc<NotificationGate>>().cloned();
-            drop(ext);
-            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::New, gate, pending).await
-        },
-    )?;
-    rpc.register_alias("subscribe_newHead", "chain_subscribeNewHeads")?;
-    rpc.register_alias("chain_subscribeNewHead", "chain_subscribeNewHeads")?;
-    rpc.register_alias("unsubscribe_newHead", "chain_unsubscribeNewHeads")?;
-    rpc.register_alias("chain_unsubscribeNewHead", "chain_unsubscribeNewHeads")?;
-
-    let _ = rpc.register_subscription(
-        "chain_subscribeAllHeads",
-        "chain_allHead",
-        "chain_unsubscribeAllHeads",
-        async |_params, pending, client, ext| {
-            let gate = ext.get::<Arc<NotificationGate>>().cloned();
-            drop(ext);
-            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::All, gate, pending).await
-        },
-    )?;
-
-    let _ = rpc.register_subscription(
-        "chain_subscribeFinalizedHeads",
-        "chain_finalizedHead",
-        "chain_unsubscribeFinalizedHeads",
-        async |_params, pending, client, ext| {
-            let gate = ext.get::<Arc<NotificationGate>>().cloned();
-            drop(ext);
-            serve_heads(Arc::clone(client.as_ref()), HeadFeedKind::Finalized, gate, pending).await
-        },
-    )?;
-    rpc.register_alias("chain_subscribeFinalisedHeads", "chain_subscribeFinalizedHeads")?;
-    rpc.register_alias("chain_unsubscribeFinalisedHeads", "chain_unsubscribeFinalizedHeads")?;
-    Ok(())
-}
-
-fn register_state(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), RegisterMethodError> {
-    let _ = rpc.register_subscription(
-        "state_subscribeRuntimeVersion",
-        "state_runtimeVersion",
-        "state_unsubscribeRuntimeVersion",
-        async |_params, pending, client, ext| {
-            let gate = ext.get::<Arc<NotificationGate>>().cloned();
-            drop(ext);
-            serve_runtime_version(Arc::clone(client.as_ref()), gate, pending).await
-        },
-    )?;
-    rpc.register_alias("chain_subscribeRuntimeVersion", "state_subscribeRuntimeVersion")?;
-    rpc.register_alias("chain_unsubscribeRuntimeVersion", "state_unsubscribeRuntimeVersion")?;
-
+fn register_storage(rpc: &mut RpcModule<Arc<RemoteClient>>) -> Result<(), RegisterMethodError> {
     let _ = rpc.register_subscription(
         "state_subscribeStorage",
         "state_storage",
@@ -198,80 +247,24 @@ async fn serve_storage_wildcard(
     }
     let mut updates = client.subscribe_storage_wildcard();
     let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
-    drive_feed(sink, None, gate, &mut updates, |item: Arc<ChargedRaw>| {
-        Some(FeedPayload::Charged(item))
-    })
-    .await
+    // Bound: exits when the subscriber closes, unsubscribes, or lags past the feed's capacity.
+    loop {
+        let changes = tokio::select! {
+            biased;
+            () = sink.closed() => return SubscriptionCloseResponse::None,
+            changes = updates.recv() => changes,
+        };
+        let Ok(changes) = changes else { return SubscriptionCloseResponse::None };
+        let timeout = crate::sockets::KEEPALIVE_TIMEOUT;
+        let sent = send_gated(&sink, changes.as_raw(), gate, timeout).await;
+        if !matches!(sent, SendOutcome::Sent) {
+            return SubscriptionCloseResponse::None;
+        }
+    }
 }
 
 fn state_client_error(error: Box<sp_blockchain::Error>) -> ErrorObjectOwned {
     ErrorObjectOwned::from(state::Error::Client(error))
-}
-
-async fn serve_heads(
-    client: Arc<RemoteClient>,
-    kind: HeadFeedKind,
-    gate: Option<Arc<NotificationGate>>,
-    pending: PendingSubscriptionSink,
-) -> SubscriptionCloseResponse {
-    let (initial_hash, cached, mut updates) = client.subscribe_head_feed(kind);
-    let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
-    let initial = match cached {
-        Some(encoded) => Some(encoded),
-        None => {
-            tokio::select! {
-                biased;
-                () = sink.closed() => return SubscriptionCloseResponse::None,
-                loaded = client.load_initial_header(kind, &initial_hash) => loaded,
-            }
-        }
-    };
-    let mut skip = initial.as_ref().map(|header| header.hash);
-    let raw = initial.map(|header| FeedPayload::Shared(header.json));
-    drive_feed(sink, raw, gate.as_deref(), &mut updates, |item: EncodedHeader| {
-        if skip.take().is_some_and(|sent| sent == item.hash) {
-            None
-        } else {
-            Some(FeedPayload::Shared(item.json))
-        }
-    })
-    .await
-}
-
-async fn serve_runtime_version(
-    client: Arc<RemoteClient>,
-    gate: Option<Arc<NotificationGate>>,
-    pending: PendingSubscriptionSink,
-) -> SubscriptionCloseResponse {
-    let (best, cached, mut updates) = client.subscribe_runtime_version();
-    let initial = match cached {
-        Some(update) => update,
-        None => match client.load_initial_runtime_version(&best).await {
-            Ok(update) => update,
-            Err(error) => {
-                pending.reject(state_client_error(error)).await;
-                return SubscriptionCloseResponse::None;
-            }
-        },
-    };
-    let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
-    let mut code_hash = initial.code_hash;
-    let mut json = Arc::clone(&initial.json);
-    drive_feed(
-        sink,
-        Some(FeedPayload::Shared(initial.json)),
-        gate.as_deref(),
-        &mut updates,
-        |item: RuntimeVersionUpdate| {
-            if item.code_hash == code_hash || item.json.get() == json.get() {
-                return None;
-            }
-            code_hash = item.code_hash;
-            json = Arc::clone(&item.json);
-            Some(FeedPayload::Shared(item.json))
-        },
-    )
-    .await
 }
 
 async fn serve_storage_empty(
@@ -607,39 +600,6 @@ pub(crate) async fn send_gated(
     send_message(sink, message, permit, gate, timeout).await
 }
 
-async fn drive_feed<T: Clone, F: FnMut(T) -> Option<FeedPayload>>(
-    sink: SubscriptionSink,
-    initial: Option<FeedPayload>,
-    gate: Option<&NotificationGate>,
-    updates: &mut broadcast::Receiver<T>,
-    mut accept: F,
-) -> SubscriptionCloseResponse {
-    if let Some(payload) = initial {
-        let sent =
-            send_gated(&sink, payload.as_raw(), gate, crate::sockets::KEEPALIVE_TIMEOUT).await;
-        drop(payload);
-        if !matches!(sent, SendOutcome::Sent) {
-            return SubscriptionCloseResponse::None;
-        }
-    }
-    // Bound: exits when the subscriber closes, unsubscribes, or lags past broadcast capacity.
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = sink.closed() => return SubscriptionCloseResponse::None,
-            event = updates.recv() => event,
-        };
-        let Ok(item) = next else { return SubscriptionCloseResponse::None };
-        let Some(payload) = accept(item) else { continue };
-        if !matches!(
-            send_gated(&sink, payload.as_raw(), gate, crate::sockets::KEEPALIVE_TIMEOUT).await,
-            SendOutcome::Sent
-        ) {
-            return SubscriptionCloseResponse::None;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -672,6 +632,8 @@ mod tests {
     use crate::rpc::remote::backend::RemoteBackend;
     use crate::rpc::remote::client::{HeadRole, ImportSync};
     use crate::rpc::remote::executor::RemoteCallExecutor;
+
+    const NEW_HEADS: Feed = Feed::Heads(HeadFeedKind::New);
 
     #[derive(Default)]
     struct MockChain {
@@ -793,6 +755,11 @@ mod tests {
         shukuzo_test_support::runtime::version("subtensor", spec_version, 1, &[])
     }
 
+    async fn next_head(label: &str, notifications: &mut Notifications) -> Value {
+        let raw = shukuzo_test_utils::wait::completed(label, notifications.next()).await.unwrap();
+        serde_json::from_str(raw.get()).unwrap()
+    }
+
     async fn next_json(label: &str, sub: &mut jsonrpsee::core::server::Subscription) -> Value {
         shukuzo_test_utils::wait::completed(label, sub.next::<Value>()).await.unwrap().unwrap().0
     }
@@ -829,6 +796,10 @@ mod tests {
     }
 
     impl Harness {
+        async fn follow(&self, feed: Feed) -> Notifications {
+            feed.open(&self.client).await.unwrap()
+        }
+
         fn publish_store_state(&self, best: Option<&Header>, finalized: Option<&Header>) {
             {
                 let mut guard = self.state.lock();
@@ -899,8 +870,12 @@ mod tests {
 
         let before: BTreeSet<String> = sdk.method_names().map(String::from).collect();
         let replacement = module(Arc::clone(&test.client)).unwrap();
-        let replacement_names: BTreeSet<String> =
-            replacement.method_names().map(String::from).collect();
+        let entries = entries(&test.client);
+        let replacement_names: BTreeSet<String> = replacement
+            .method_names()
+            .chain(entries.iter().map(|(name, _)| *name))
+            .map(String::from)
+            .collect();
         crate::rpc::replace(&mut sdk, replacement).unwrap();
         let after: BTreeSet<String> = sdk.method_names().map(String::from).collect();
 
@@ -935,37 +910,24 @@ mod tests {
     async fn concurrent_head_subscribers_share_one_encode_and_zero_duplicate_ipcs() {
         let test = harness(DenyUnsafe::No);
         let total = 24_usize;
-        let methods = ["chain_subscribeNewHeads", "chain_subscribeNewHead", "subscribe_newHead"];
-
-        let mut join_subs = Vec::with_capacity(total);
-        for index in 0..total {
-            let rpc = test.module.clone();
-            let method = methods[index % methods.len()];
-            join_subs.push(tokio::spawn(async move {
-                rpc.subscribe(method, EmptyServerParams::new(), 8).await.unwrap()
-            }));
+        let mut opened = Vec::with_capacity(total);
+        for _ in 0..total {
+            let client = Arc::clone(&test.client);
+            opened.push(tokio::spawn(async move { NEW_HEADS.open(&client).await.unwrap() }));
         }
         let mut new_subs = Vec::with_capacity(total);
-        for handle in join_subs {
+        for handle in opened {
             new_subs.push(handle.await.unwrap());
         }
-        let mut all_sub = test
-            .module
-            .subscribe("chain_subscribeAllHeads", EmptyServerParams::new(), 8)
-            .await
-            .unwrap();
-        let mut fin_sub = test
-            .module
-            .subscribe("chain_subscribeFinalisedHeads", EmptyServerParams::new(), 8)
-            .await
-            .unwrap();
+        let mut all_sub = test.follow(Feed::Heads(HeadFeedKind::All)).await;
+        let mut fin_sub = test.follow(Feed::Heads(HeadFeedKind::Finalized)).await;
 
         let expected_genesis = serde_json::to_value(&test.genesis).unwrap();
         for sub in &mut new_subs {
-            assert_eq!(next_json("initial newHead", sub).await, expected_genesis);
+            assert_eq!(next_head("initial newHead", sub).await, expected_genesis);
         }
-        assert_eq!(next_json("initial allHead", &mut all_sub).await, expected_genesis);
-        assert_eq!(next_json("initial finalizedHead", &mut fin_sub).await, expected_genesis);
+        assert_eq!(next_head("initial allHead", &mut all_sub).await, expected_genesis);
+        assert_eq!(next_head("initial finalizedHead", &mut fin_sub).await, expected_genesis);
 
         let init_ipcs = test.counters.header.load(Ordering::Relaxed);
         assert!(init_ipcs <= 2, "expected <= 2 cold HeaderRequest IPCs, got {init_ipcs}");
@@ -974,7 +936,7 @@ mod tests {
         let fork = make_header(&test.genesis.hash(), 1, 99);
         test.import_live(fork.clone(), HeadRole::Fork);
         assert_eq!(
-            next_json("fork allHead", &mut all_sub).await,
+            next_head("fork allHead", &mut all_sub).await,
             serde_json::to_value(&fork).unwrap()
         );
 
@@ -984,13 +946,13 @@ mod tests {
         test.import_live(block1.clone(), HeadRole::NewBest);
         let expected_b1 = serde_json::to_value(&block1).unwrap();
         for sub in &mut new_subs {
-            assert_eq!(next_json("block 1 newHead", sub).await, expected_b1);
+            assert_eq!(next_head("block 1 newHead", sub).await, expected_b1);
         }
-        assert_eq!(next_json("block 1 allHead", &mut all_sub).await, expected_b1);
+        assert_eq!(next_head("block 1 allHead", &mut all_sub).await, expected_b1);
 
         // Finalized block reaches finalizedHeads with zero extra HeaderRequest IPCs.
         test.emit_finalized(block1);
-        assert_eq!(next_json("block 1 finalizedHead", &mut fin_sub).await, expected_b1);
+        assert_eq!(next_head("block 1 finalizedHead", &mut fin_sub).await, expected_b1);
         assert_eq!(test.counters.header.load(Ordering::Relaxed), init_ipcs);
     }
 
@@ -1000,15 +962,13 @@ mod tests {
         let total = 16_usize;
         let v100 = make_version(100);
         let v101 = make_version(101);
-        let methods = ["state_subscribeRuntimeVersion", "chain_subscribeRuntimeVersion"];
 
         let mut handles = Vec::with_capacity(total);
-        for index in 0..total {
-            let rpc = test.module.clone();
-            let method = methods[index % methods.len()];
-            handles.push(tokio::spawn(async move {
-                rpc.subscribe(method, EmptyServerParams::new(), 4).await.unwrap()
-            }));
+        for _ in 0..total {
+            let client = Arc::clone(&test.client);
+            handles.push(tokio::spawn(
+                async move { Feed::RuntimeVersion.open(&client).await.unwrap() },
+            ));
         }
         let mut subs = Vec::with_capacity(total);
         for handle in handles {
@@ -1017,7 +977,7 @@ mod tests {
 
         let expected_v100 = serde_json::to_value(&v100).unwrap();
         for sub in &mut subs {
-            assert_eq!(next_json("initial runtimeVersion", sub).await, expected_v100);
+            assert_eq!(next_head("initial runtimeVersion", sub).await, expected_v100);
         }
         assert_eq!(test.counters.state_code.load(Ordering::Relaxed), 1);
 
@@ -1033,9 +993,7 @@ mod tests {
             parent = hash;
         }
         assert_eq!(test.counters.state_code.load(Ordering::Relaxed), 4);
-        let _ = tokio::time::timeout(Duration::from_millis(50), subs[0].next::<Value>())
-            .await
-            .unwrap_err();
+        let _ = tokio::time::timeout(Duration::from_millis(50), subs[0].next()).await.unwrap_err();
 
         // Upgrade at block 4 broadcasts to all subscribers.
         let upgraded = make_header(&parent, 4, 44);
@@ -1049,7 +1007,7 @@ mod tests {
         test.import_live(upgraded, HeadRole::NewBest);
         let expected_v101 = serde_json::to_value(&v101).unwrap();
         for sub in &mut subs {
-            assert_eq!(next_json("upgraded runtimeVersion", sub).await, expected_v101);
+            assert_eq!(next_head("upgraded runtimeVersion", sub).await, expected_v101);
         }
         assert_eq!(test.counters.state_code.load(Ordering::Relaxed), 5);
 
@@ -1175,61 +1133,151 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_subscriber_closes_without_blocking_fast_subscribers_and_lag_closes_cleanly() {
         let test = harness(DenyUnsafe::No);
-        let mut fast = test
-            .module
-            .subscribe("chain_subscribeNewHeads", EmptyServerParams::new(), 64)
-            .await
-            .unwrap();
-        let mut slow = test
-            .module
-            .subscribe("chain_subscribeNewHeads", EmptyServerParams::new(), 1)
-            .await
-            .unwrap();
+        let mut fast = test.follow(NEW_HEADS).await;
+        let mut slow = test.follow(NEW_HEADS).await;
 
-        let _ = next_json("initial fast head", &mut fast).await;
+        let _ = next_head("initial fast head", &mut fast).await;
         let mut parent = test.genesis.hash();
-        let total_blocks = u32::try_from(client::SHARED_FEED_CAPACITY + 2).unwrap();
+        let total_blocks = u32::try_from(client::SHARED_FEED_CAPACITY + 1).unwrap();
         for number in 1..=total_blocks {
             let header = make_header(&parent, number, u8::try_from(number + 20).unwrap());
             let hash = header.hash();
             test.publish_store_state(Some(&header), None);
             test.import_live(header.clone(), HeadRole::NewBest);
             assert_eq!(
-                next_json("fast head", &mut fast).await,
+                next_head("fast head", &mut fast).await,
                 serde_json::to_value(&header).unwrap()
             );
             parent = hash;
         }
-
-        let mut drained = 0_usize;
-        // Bound: slow subscriber channel holds at most two items before closing.
-        while let Ok(Some(_)) =
-            tokio::time::timeout(Duration::from_millis(200), slow.next::<Value>()).await
-        {
-            drained += 1;
-            assert!(drained <= 2, "slow subscriber must close instead of buffering unboundedly");
-        }
-        assert!(
-            shukuzo_test_utils::wait::completed("slow subscription closes", slow.next::<Value>())
-                .await
-                .is_none()
-        );
+        // The slow one gets what was current when it began, and then its end.
+        let _ = next_head("initial slow head", &mut slow).await;
+        let end = shukuzo_test_utils::wait::completed("slow subscription ends", slow.next());
+        assert!(end.await.is_none());
 
         test.client.close_chain_subscriptions();
-        assert!(
-            shukuzo_test_utils::wait::completed("lagged subscription closes", fast.next::<Value>())
-                .await
-                .is_none()
-        );
-        let mut fresh = test
-            .module
-            .subscribe("chain_subscribeNewHeads", EmptyServerParams::new(), 4)
-            .await
-            .unwrap();
+        let end = shukuzo_test_utils::wait::completed("lagged subscription ends", fast.next());
+        assert!(end.await.is_none());
+        let mut fresh = test.follow(NEW_HEADS).await;
         assert_eq!(
-            next_json("fresh head after lag", &mut fresh).await["number"],
+            next_head("fresh head after lag", &mut fresh).await["number"],
             format!("{total_blocks:#x}")
         );
+    }
+
+    #[tokio::test]
+    async fn followed_feeds_send_their_reply_first_and_end_one_by_one() {
+        let test = harness(DenyUnsafe::No);
+        let mut calls = call::tests::calls(RpcModule::new(()), entries(&test.client), 1 << 20);
+        let root = Arc::new(Budget::try_new(8 << 20).unwrap());
+        calls.answers = Arc::clone(&root);
+        calls.subscriptions = Some(call::Subscriptions::new(
+            2,
+            Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
+            1,
+            1 << 20,
+            Arc::clone(&root),
+        ));
+        let ask = async |shape, body: Value| -> Value {
+            let reply = calls.answer(shape, body.to_string().as_bytes(), None, None).await;
+            serde_json::from_slice(&reply.unwrap().into_bytes()).unwrap()
+        };
+        let request = |id: u32, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let sent = async || -> Value {
+            let subscriptions = calls.subscriptions.as_ref().unwrap();
+            let sent =
+                core::future::poll_fn(|context| subscriptions.poll_message(context, 1 << 20));
+            let sent = shukuzo_test_utils::wait::completed("a message", sent).await;
+            serde_json::from_slice(sent.unwrap().unwrap().as_slice()).unwrap()
+        };
+
+        let replies = ask(
+            call::Shape::Batch,
+            json!([
+                request(1, "chain_subscribeNewHeads", json!([])),
+                request(2, "chain_subscribeNewHeads", json!([])),
+                request(3, "chain_subscribeNewHeads", json!([])),
+            ]),
+        )
+        .await;
+        assert_eq!(replies[2]["error"]["code"], -32006);
+        let block = make_header(&test.genesis.hash(), 1, 2);
+        test.publish_store_state(Some(&block), None);
+        test.import_live(block.clone(), HeadRole::NewBest);
+        let mut messages = [Vec::new(), Vec::new()];
+        for _ in 0..6 {
+            let message = sent().await;
+            let id = message.get("result").unwrap_or(&message["params"]["subscription"]);
+            let of = usize::from(*id == replies[1]["result"]);
+            messages[of].push(message);
+        }
+        for (messages, reply) in messages.iter().zip(replies.as_array().unwrap()) {
+            let notification = |head: &Header| {
+                json!({"jsonrpc": "2.0", "method": "chain_newHead",
+                    "params": {"subscription": reply["result"], "result": head}})
+            };
+            let expected = [reply.clone(), notification(&test.genesis), notification(&block)];
+            assert_eq!(messages.as_slice(), expected);
+        }
+
+        let first = json!([replies[0]["result"]]);
+        for (method, params, ended) in [
+            ("chain_unsubscribeAllHeads", &first, false),
+            ("chain_unsubscribeNewHeads", &json!([]), false),
+            ("chain_unsubscribeNewHeads", &first, true),
+            ("chain_unsubscribeNewHeads", &first, false),
+        ] {
+            let answer = ask(call::Shape::Single, request(4, method, params.clone())).await;
+            assert_eq!(answer["result"], ended, "{method} {params}");
+        }
+        let next = make_header(&block.hash(), 2, 3);
+        test.publish_store_state(Some(&next), None);
+        test.import_live(next.clone(), HeadRole::NewBest);
+        // A head waits for room; the connection stays.
+        let filled = root.charge(root.remaining()).unwrap();
+        let mut head = Box::pin(sent());
+        assert!(futures::poll!(&mut head).is_pending());
+        drop(filled);
+        assert_eq!(head.await["params"]["subscription"], replies[1]["result"]);
+        let finalized = request(5, "chain_subscribeFinalizedHeads", json!([]));
+        let again = ask(call::Shape::Single, finalized.clone()).await;
+        assert!(again["result"].is_string(), "{again}");
+        // An ended subscription gives its place to the next request of its batch.
+        let end = request(6, "chain_unsubscribeFinalizedHeads", json!([again["result"]]));
+        let next = ask(call::Shape::Batch, json!([end, finalized])).await;
+        assert!(next[1]["result"].is_string(), "{next}");
+        drop(calls);
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test]
+    async fn a_feed_that_cannot_be_followed_leaves_nothing() {
+        let test = harness(DenyUnsafe::No);
+        let mut calls = call::tests::calls(RpcModule::new(()), entries(&test.client), 1 << 20);
+        let root = Arc::new(Budget::try_new(8 << 20).unwrap());
+        calls.answers = Arc::clone(&root);
+        let ids = Arc::new(sc_rpc_server::RandomStringIdProvider::new(64 << 10));
+        let subscriptions = call::Subscriptions::new(1, ids, 1, 1 << 20, Arc::clone(&root));
+        calls.subscriptions = Some(subscriptions);
+        let follow = r#"{"jsonrpc":"2.0","id":1,"method":"chain_subscribeNewHeads"}"#;
+
+        // Without room for a subscription, only the entry of the batch that asked for it is refused.
+        let batch = format!("[{follow},{}]", follow.replace("subscribeNewHeads", "none"));
+        let filled = root.charge(root.remaining() - (32 << 10)).unwrap();
+        let answer = calls.answer(call::Shape::Batch, batch.as_bytes(), None, None).await;
+        let answer: Value = serde_json::from_slice(&answer.unwrap().into_bytes()).unwrap();
+        let busy = ErrorObjectOwned::from(RpcError::Busy);
+        assert_eq!(answer[0]["error"], serde_json::to_value(busy).unwrap());
+        assert_eq!(answer[1]["error"]["code"], -32601);
+        drop(filled);
+
+        // So is one whose reply is too long, and nothing follows it.
+        calls.max_response = 1 << 10;
+        let answer = calls.answer(call::Shape::Batch, batch.as_bytes(), None, None).await;
+        let answer: Value = serde_json::from_slice(&answer.unwrap().into_bytes()).unwrap();
+        assert_eq!(answer[0]["error"]["code"], jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE);
+        assert_eq!(answer[1]["error"]["code"], -32601);
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1333,22 +1381,14 @@ mod tests {
         test.import_live(block1, HeadRole::NewBest);
         test.publish_store_state(Some(&block3), None);
 
-        let mut head_sub = test
-            .module
-            .subscribe("chain_subscribeNewHeads", EmptyServerParams::new(), 8)
-            .await
-            .unwrap();
-        let mut rv_sub = test
-            .module
-            .subscribe("state_subscribeRuntimeVersion", EmptyServerParams::new(), 8)
-            .await
-            .unwrap();
+        let mut head_sub = test.follow(NEW_HEADS).await;
+        let mut rv_sub = test.follow(Feed::RuntimeVersion).await;
         let mut storage_sub =
             test.module.subscribe("state_subscribeStorage", [json!(["0x01"])], 8).await.unwrap();
 
-        assert_eq!(next_json("monotonic initial head", &mut head_sub).await["number"], "0x1");
+        assert_eq!(next_head("monotonic initial head", &mut head_sub).await["number"], "0x1");
         assert_eq!(
-            next_json("monotonic initial runtimeVersion", &mut rv_sub).await,
+            next_head("monotonic initial runtimeVersion", &mut rv_sub).await,
             serde_json::to_value(&v100).unwrap()
         );
         let storage_init = next_json("monotonic initial storage", &mut storage_sub).await;
@@ -1361,7 +1401,7 @@ mod tests {
             let hash = header.hash();
             test.import_live(header, HeadRole::NewBest);
             assert_eq!(
-                next_json("next monotonic head", &mut head_sub).await["number"],
+                next_head("next monotonic head", &mut head_sub).await["number"],
                 expected_num
             );
             let next_storage = next_json("next monotonic storage", &mut storage_sub).await;
@@ -1369,7 +1409,7 @@ mod tests {
             assert_eq!(next_storage["changes"], json!([["0x01", expected_val]]));
         }
         assert_eq!(
-            next_json("monotonic upgraded runtimeVersion", &mut rv_sub).await,
+            next_head("monotonic upgraded runtimeVersion", &mut rv_sub).await,
             serde_json::to_value(&v101).unwrap()
         );
     }
@@ -1458,13 +1498,9 @@ mod tests {
         }
 
         // Start with no prior live import (`last_delivered == None`), matching restart/major sync.
-        let mut active = test
-            .module
-            .subscribe("state_subscribeRuntimeVersion", EmptyServerParams::new(), 4)
-            .await
-            .unwrap();
+        let mut active = test.follow(Feed::RuntimeVersion).await;
         assert_eq!(
-            next_json("initial runtimeVersion", &mut active).await,
+            next_head("initial runtimeVersion", &mut active).await,
             serde_json::to_value(&v100).unwrap()
         );
 
@@ -1480,31 +1516,27 @@ mod tests {
             )
             .unwrap();
 
-        let mut late = test
-            .module
-            .subscribe("state_subscribeRuntimeVersion", EmptyServerParams::new(), 4)
-            .await
-            .unwrap();
+        let mut late = test.follow(Feed::RuntimeVersion).await;
         assert_eq!(
-            next_json("late initial runtimeVersion", &mut late).await,
+            next_head("late initial runtimeVersion", &mut late).await,
             serde_json::to_value(&v101).unwrap()
         );
 
         test.publish_store_state(Some(&live), None);
         test.import_live(live, HeadRole::NewBest);
         assert_eq!(
-            next_json("upgraded runtimeVersion after major sync", &mut active).await,
+            next_head("upgraded runtimeVersion after major sync", &mut active).await,
             serde_json::to_value(&v101).unwrap()
         );
 
         test.publish_store_state(Some(&next), None);
         test.import_live(next, HeadRole::NewBest);
         assert_eq!(
-            next_json("subsequent upgrade on active", &mut active).await,
+            next_head("subsequent upgrade on active", &mut active).await,
             serde_json::to_value(&v102).unwrap()
         );
         assert_eq!(
-            next_json("subsequent upgrade on late without duplicate v101", &mut late).await,
+            next_head("subsequent upgrade on late without duplicate v101", &mut late).await,
             serde_json::to_value(&v102).unwrap()
         );
     }
@@ -1641,7 +1673,7 @@ mod tests {
     fn take_ready(gate: &NotificationGate, actual: usize, expected: usize) -> Charge {
         match gate.take_or_wait(actual, expected) {
             call::Taken::Ready(charge) => charge,
-            call::Taken::Wait { taken: _, wait: _ } | call::Taken::Exhausted => {
+            call::Taken::Wait { taken: _, wait: _ } => {
                 panic!("expected ready notification charge")
             }
         }

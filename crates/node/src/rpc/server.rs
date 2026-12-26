@@ -28,6 +28,8 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::cast;
 use crate::listener::{self, Presence};
+use crate::rpc::remote::client::RemoteClient;
+use crate::rpc::subscriptions::Feed;
 
 pub(crate) mod call;
 pub(crate) use call::{AdmitOutcome, NotificationGate, NotificationPermit};
@@ -149,9 +151,9 @@ enum ProxyHeader {
 
 /// What every listener's connections share.
 pub(crate) struct Shared {
-    pool: Arc<Semaphore>,
     /// The permits of `pool`, held or free.
     width: usize,
+    pool: Arc<Semaphore>,
     /// Single root budget shared by request input, responses, and notification queues.
     budget: Budgets,
     /// Dedicated bounded budget for Ethereum filters and `eth_subscribe("logs")`, backed by `budget`.
@@ -189,6 +191,10 @@ pub(crate) enum Entry {
     CachedPoint(CachedPoint),
     /// A key enumeration, written on the blocking pool through the answer budget.
     Native(Arc<crate::rpc::answer::Producer>),
+    /// Subscribes the connection to a feed.
+    Follow { client: Arc<RemoteClient>, feed: Feed },
+    /// Ends one of the connection's subscriptions to a feed.
+    Unfollow(Feed),
 }
 
 /// The node's entries by method name, an alias under its own name, consulted before the method

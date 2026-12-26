@@ -3,7 +3,7 @@
 //! as jsonrpsee-server 0.24.11 answers them (`src/server.rs:1274-1353`,
 //! `src/middleware/rpc/layer/rpc_service.rs:82-149`).
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell, RefMut};
 use core::hash::BuildHasherDefault;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -12,29 +12,30 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::DefaultHasher;
 use std::sync::Arc;
 
-use futures::stream::FuturesOrdered;
-use futures::{FutureExt as _, StreamExt as _};
+use futures::stream::{FuturesOrdered, SelectAll};
+use futures::{FutureExt as _, Stream, StreamExt as _};
 use jsonrpsee::Extensions;
 use jsonrpsee::core::server::{
-    ConnectionId, MethodCallback, MethodResponse, MethodSink, Methods, SubscriptionMethod,
-    SubscriptionState,
+    ConnectionId, MethodCallback, MethodResponse, MethodSink, Methods, ResponsePayload,
+    SubscriptionMethod, SubscriptionState,
 };
 use jsonrpsee::core::traits::IdProvider;
 use jsonrpsee::types::error::{self, ErrorCode};
-use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, Params};
+use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, Params, SubscriptionId};
 use parking_lot::Mutex;
 use sc_service::config::RpcBatchRequestConfig;
-use shukuzo_core::memory::{Budget, Charge};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serialization, Writer};
-use crate::rpc::point::Prepared;
+use crate::rpc::point::{Found, PointStart, Prepared, Read};
 use crate::rpc::remote::client::RemoteClient;
 use crate::rpc::server::connection::Chunk;
 use crate::rpc::server::envelope::{self, CallKind, Envelope};
 use crate::rpc::server::input::Receipt;
 use crate::rpc::server::metrics::{self, Limit, Limiter, Metrics, Outcome};
 use crate::rpc::server::{CachedPoint, Entry};
+use crate::rpc::subscriptions::{Feed, Notifications};
 use crate::rpc::{RpcError, concurrency};
 
 /// The bytes jsonrpsee reads to tell a single call from a batch (`http_helpers.rs:155-170`).
@@ -64,19 +65,7 @@ enum Delivery {
 }
 
 fn subscription_delivery(name: &str) -> Delivery {
-    if matches!(
-        name,
-        "chain_subscribeNewHeads"
-            | "chain_subscribeNewHead"
-            | "subscribe_newHead"
-            | "chain_subscribeAllHeads"
-            | "chain_subscribeFinalizedHeads"
-            | "chain_subscribeFinalisedHeads"
-            | "state_subscribeRuntimeVersion"
-            | "chain_subscribeRuntimeVersion"
-            | "state_subscribeStorage"
-            | "eth_subscribe"
-    ) {
+    if matches!(name, "state_subscribeStorage" | "eth_subscribe") {
         Delivery::Gated
     } else {
         Delivery::Ungated
@@ -86,15 +75,13 @@ fn subscription_delivery(name: &str) -> Delivery {
 /// Exact UTF-8 wire length of `SubscriptionMessage::new(method, sub_id, &raw)`.
 pub(crate) fn notification_wire_len(
     method: &str,
-    sub_id: &jsonrpsee::types::SubscriptionId<'_>,
+    sub_id: &SubscriptionId<'_>,
     result_len: usize,
 ) -> usize {
     let id_len = match sub_id {
-        jsonrpsee::types::SubscriptionId::Num(number) => {
-            usize::try_from(number.checked_ilog10().unwrap_or(0) + 1)
-                .expect("u64 decimal digit count fits usize")
-        }
-        jsonrpsee::types::SubscriptionId::Str(text) => match crate::rpc::answer::length(text) {
+        SubscriptionId::Num(number) => usize::try_from(number.checked_ilog10().unwrap_or(0) + 1)
+            .expect("u64 decimal digit count fits usize"),
+        SubscriptionId::Str(text) => match crate::rpc::answer::length(text) {
             Ok(len) => len,
             Err(_) => text.len().saturating_add(2),
         },
@@ -390,18 +377,21 @@ fn take_from_root(root: &Arc<Budget>, own: usize, bytes: usize, taken: Option<Ch
             }
             None => added,
         }),
-        Err(_) if root.has_grower() => {
+        Err(_) => {
             let taken = match taken {
                 Some(base) => base,
                 None => root.try_charge(0).expect("a zero-byte charge never fails"),
             };
             let root = Arc::clone(root);
-            Taken::Wait {
-                taken,
-                wait: Box::pin(async move { root.charge_async_for(own, bytes).await }),
-            }
+            let wait = Box::pin(async move {
+                let added = root.charge_wait_for(own, bytes);
+                match tokio::time::timeout(crate::sockets::KEEPALIVE_TIMEOUT, added).await {
+                    Ok(added) => added,
+                    Err(_) => Err(MemoryError::Exhausted),
+                }
+            });
+            Taken::Wait { taken, wait }
         }
-        Err(_) => Taken::Exhausted,
     }
 }
 
@@ -509,7 +499,7 @@ pub(crate) enum MessageError {
 pub(crate) struct Subscriptions {
     local: Arc<Semaphore>,
     max_per_conn: u32,
-    /// The memory of the running subscriptions.
+    /// The memory of the SDK's running subscriptions.
     #[expect(
         clippy::disallowed_types,
         reason = "the connection's one task reconciles the charge against its local semaphore"
@@ -527,8 +517,8 @@ pub(crate) struct Subscriptions {
         reason = "the connection's one task initializes the gate through `&self`, never across an await"
     )]
     notifications: RefCell<Option<Arc<NotificationGate>>>,
-    /// The sink and the receiver the connection drains, made by its first subscription: a
-    /// channel's first block is most of an idle connection's bytes.
+    /// What the connection drains, made by its first subscription: a channel's first block is
+    /// most of an idle connection's bytes.
     #[expect(
         clippy::disallowed_types,
         reason = "the connection's one task reads and writes the channel through `&self`, never across an await"
@@ -548,8 +538,7 @@ pub(crate) struct Subscriptions {
     stalled_waiting: Cell<Option<Waker>>,
 }
 
-type ChargeFuture =
-    Pin<Box<dyn Future<Output = Result<Charge, shukuzo_core::memory::MemoryError>>>>;
+type ChargeFuture = Pin<Box<dyn Future<Output = Result<Charge, MemoryError>>>>;
 
 struct PendingChunk {
     raw: Vec<u8>,
@@ -560,7 +549,6 @@ struct PendingChunk {
 pub(crate) enum Taken {
     Ready(Charge),
     Wait { taken: Charge, wait: ChargeFuture },
-    Exhausted,
 }
 
 struct Pipe {
@@ -576,12 +564,77 @@ impl Pipe {
     }
 }
 
+/// What a subscription of the connection sends.
+enum Message {
+    Text {
+        text: String,
+        delivery: Delivery,
+    },
+    /// The reply that carries the id of a followed feed's subscription.
+    Reply(bytes::Bytes),
+}
+
+/// A subscription to a [`Feed`]: its reply, then the feed's notifications under its id.
+#[clippy::has_significant_drop]
+struct Follow {
+    feed: Feed,
+    id: SubscriptionId<'static>,
+    reply: Option<bytes::Bytes>,
+    /// A notification up to its result.
+    opening: String,
+    /// None once the client has unsubscribed.
+    live: Option<Live>,
+    /// The connection's task while no notification is ready.
+    waiting: Option<Waker>,
+}
+
+/// What a subscription has until its client ends it.
+#[clippy::has_significant_drop]
+struct Live {
+    notifications: Notifications,
+    #[expect(dead_code, reason = "the drop returns the connection's place")]
+    permit: OwnedSemaphorePermit,
+    #[expect(dead_code, reason = "the drop returns the subscription's memory")]
+    held: Charge,
+}
+
+impl Follow {
+    fn end(&mut self) {
+        self.live = None;
+        if let Some(waiting) = self.waiting.take() {
+            waiting.wake();
+        }
+    }
+}
+
+impl Stream for Follow {
+    type Item = Message;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Message>> {
+        if let Some(reply) = self.reply.take() {
+            return Poll::Ready(Some(Message::Reply(reply)));
+        }
+        let Some(live) = &mut self.live else { return Poll::Ready(None) };
+        let Poll::Ready(result) = live.notifications.poll_next_unpin(cx) else {
+            self.waiting = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        Poll::Ready(result.map(|result| Message::Text {
+            text: [self.opening.as_str(), result.get(), "}}"].concat(),
+            delivery: Delivery::Ungated,
+        }))
+    }
+}
+
+/// What the connection's subscriptions send, made by the first of them.
+#[derive(Default)]
 struct Channel {
+    follows: SelectAll<Follow>,
     gated: Option<Pipe>,
     ungated: Option<Pipe>,
     prefer_gated: bool,
     // reason: a dequeued SDK clone must drop before the reservation that covers it.
-    pending: Option<(String, Delivery)>,
+    pending: Option<Message>,
     pending_chunk: Option<PendingChunk>,
     in_flight: HashMap<usize, Serialization, BuildHasherDefault<DefaultHasher>>,
     ready_replies:
@@ -616,14 +669,17 @@ impl Subscriptions {
         }
     }
 
-    /// Returns the memory of the subscriptions that have ended on this connection.
+    /// Returns the memory of the SDK's subscriptions that have ended on this connection.
     pub(crate) fn reconcile(&self) {
+        let mut held = self.held.borrow_mut();
+        if held.is_empty() {
+            return;
+        }
         let max = crate::cast::widen_u32_to_usize(self.max_per_conn);
         let channel = self.channel.borrow();
-        let followed = channel.as_ref().map(|channel| channel.follows.len()).unwrap_or(0);
-        drop(channel);
-        let active = max.saturating_sub(self.local.available_permits() + followed);
-        self.held.borrow_mut().truncate(active);
+        let follows = channel.iter().flat_map(|channel| channel.follows.iter());
+        let followed = follows.filter(|follow| follow.live.is_some()).count();
+        held.truncate(max.saturating_sub(self.local.available_permits() + followed));
     }
 
     pub(crate) fn poll_stalled(&self, context: &Context<'_>) -> Poll<()> {
@@ -646,24 +702,21 @@ impl Subscriptions {
     ) -> Poll<Option<Result<Chunk, MessageError>>> {
         self.reconcile();
         let mut owner = self.channel.borrow_mut();
-        let Some(channel) = owner.as_mut() else {
-            let waiting = match self.waiting.take() {
-                Some(waiting) if waiting.will_wake(context.waker()) => waiting,
-                _ => context.waker().clone(),
-            };
-            self.waiting.set(Some(waiting));
-            return Poll::Pending;
-        };
+        let Some(channel) = owner.as_mut() else { return self.pending(context) };
         if let Some(pending) = channel.pending_chunk.take() {
             drop(owner);
             return self.poll_pending_chunk(pending, context);
         }
-        let (message, delivery) = match channel.pending.take() {
-            Some(item) => item,
+        let message = match channel.pending.take() {
+            Some(message) => message,
             None => match channel.poll_next(context) {
-                Poll::Ready(item) => item,
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(message) => message,
+                Poll::Pending => return self.pending(context),
             },
+        };
+        let (message, delivery) = match message {
+            Message::Reply(reply) => return Poll::Ready(Some(Ok(Chunk::from(reply)))),
+            Message::Text { text, delivery } => (text, delivery),
         };
         if message.len() > maximum {
             return Poll::Ready(Some(Err(MessageError::TooLarge)));
@@ -671,9 +724,8 @@ impl Subscriptions {
         if message.starts_with(crate::rpc::answer::PREFIX) {
             let ReadyReply::Ready(reserved) = channel.take_ready_reply(message.as_bytes()) else {
                 // reason: the SDK enqueues its clone before completing the callback's response.
-                channel.pending = Some((message, delivery));
-                self.waiting.set(Some(context.waker().clone()));
-                return Poll::Pending;
+                channel.pending = Some(Message::Text { text: message, delivery });
+                return self.pending(context);
             };
             drop(owner);
             let encoded = crate::rpc::answer::encoded(message.into_bytes(), reserved)
@@ -700,8 +752,64 @@ impl Subscriptions {
             Taken::Wait { taken, wait } => {
                 self.poll_pending_chunk(PendingChunk { raw, taken, wait }, context)
             }
-            Taken::Exhausted => Poll::Ready(Some(Err(MessageError::BudgetExhausted))),
         }
+    }
+
+    /// Keeps the connection's task for what a call of the connection adds to the channel.
+    fn pending<T>(&self, context: &Context<'_>) -> Poll<T> {
+        let waiting = match self.waiting.take() {
+            Some(waiting) if waiting.will_wake(context.waker()) => waiting,
+            _ => context.waker().clone(),
+        };
+        self.waiting.set(Some(waiting));
+        Poll::Pending
+    }
+
+    fn channel(&self) -> RefMut<'_, Channel> {
+        RefMut::map(self.channel.borrow_mut(), |owner| &mut **owner.get_or_insert_default())
+    }
+
+    /// A place among the subscriptions of the connection.
+    fn admit(&self) -> Result<OwnedSemaphorePermit, Box<ErrorObjectOwned>> {
+        self.reconcile();
+        Arc::clone(&self.local)
+            .try_acquire_owned()
+            .map_err(|_error| Box::new(error::reject_too_many_subscriptions(self.max_per_conn)))
+    }
+
+    /// A subscription to `feed` that sends `notifications`, once its `reply` is set.
+    async fn follow(
+        &self,
+        feed: Feed,
+        notifications: Notifications,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Follow, RpcError> {
+        let id = self.ids.next_id();
+        let text = serde_json::to_string(&id).expect("a subscription's id is a number or a text");
+        let opening = [
+            r#"{"jsonrpc":"2.0","method":""#,
+            feed.notification(),
+            r#"","params":{"subscription":"#,
+            &text,
+            r#","result":"#,
+        ]
+        .concat();
+        let bytes = size_of::<Follow>() + size_of_val(&*notifications) + opening.capacity();
+        let held = self.root.charge_async(bytes).await.map_err(|_refused| RpcError::Busy)?;
+        let live = Some(Live { notifications, permit, held });
+        Ok(Follow { feed, id, reply: None, opening, live, waiting: None })
+    }
+
+    /// Ends the connection's subscription `id` to `feed`; false where it has none.
+    fn unfollow(&self, feed: Feed, id: &SubscriptionId<'_>) -> bool {
+        let mut channel = self.channel.borrow_mut();
+        let Some(channel) = channel.as_mut() else { return false };
+        channel
+            .follows
+            .iter_mut()
+            .find(|follow| follow.feed == feed && follow.id == *id && follow.live.is_some())
+            .map(Follow::end)
+            .is_some()
     }
 
     /// Lazily initializes and returns this connection's notification gate on first subscription.
@@ -742,21 +850,7 @@ impl Subscriptions {
     /// The connection's sink for a gated or ungated subscription; the first wakes the connection
     /// to drain it.
     fn sink(&self, reservation: Serialization, delivery: Delivery) -> MethodSink {
-        let mut owner = self.channel.borrow_mut();
-        if owner.is_none() {
-            // reason: subscription state is allocated only when needed, outside the idle
-            // WebSocket's future.
-            *owner = Some(Box::new(Channel {
-                gated: None,
-                ungated: None,
-                prefer_gated: false,
-                pending: None,
-                pending_chunk: None,
-                in_flight: HashMap::with_hasher(BuildHasherDefault::new()),
-                ready_replies: HashMap::with_hasher(BuildHasherDefault::new()),
-            }));
-        }
-        let channel = owner.as_mut().expect("the channel exists once its first sink is made");
+        let mut channel = self.channel();
         let _ = channel.in_flight.insert(reservation.key(), reservation);
         let slot = match delivery {
             Delivery::Gated => &mut channel.gated,
@@ -765,7 +859,7 @@ impl Subscriptions {
         let created = slot.is_none();
         let sink =
             slot.get_or_insert_with(|| Pipe::new(self.capacity, self.max_response)).sink.clone();
-        drop(owner);
+        drop(channel);
         if created && let Some(waiting) = self.waiting.take() {
             waiting.wake();
         }
@@ -823,7 +917,10 @@ enum ReadyReply {
 }
 
 impl Channel {
-    fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<(String, Delivery)> {
+    fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Message> {
+        if let Poll::Ready(Some(message)) = self.follows.poll_next_unpin(context) {
+            return Poll::Ready(message);
+        }
         let order = if self.prefer_gated {
             [Delivery::Gated, Delivery::Ungated]
         } else {
@@ -837,7 +934,7 @@ impl Channel {
             let Some(pipe) = slot.as_mut() else { continue };
             if let Poll::Ready(Some(message)) = pipe.receiver.poll_recv(context) {
                 self.prefer_gated = matches!(delivery, Delivery::Ungated);
-                return Poll::Ready((message, delivery));
+                return Poll::Ready(Message::Text { text: message, delivery });
             }
         }
         Poll::Pending
@@ -1528,6 +1625,10 @@ impl Calls {
             return Some(match entry {
                 Entry::CachedPoint(point) => Method::CachedPoint { name: registered, point },
                 Entry::Native(producer) => Method::Native { name: registered, producer },
+                Entry::Follow { client, feed } => {
+                    Method::Follow { name: registered, client, feed: *feed }
+                }
+                Entry::Unfollow(feed) => Method::Unfollow { name: registered, feed: *feed },
             });
         }
         let (name, callback) = self.methods.method_with_name(name)?;
@@ -1602,6 +1703,12 @@ impl Calls {
             Method::Native { name: _, producer } => {
                 return self.native(request, id, params, producer, input).await;
             }
+            Method::Follow { name: _, client, feed } => {
+                return self.follow(request, &id.value, client, feed).await;
+            }
+            Method::Unfollow { name: _, feed } => {
+                return self.unfollow(request, &id.value, &params, feed).await;
+            }
         };
         let permits = self.connection.admit(callback, admission).await;
         let answer = if let MethodCallback::Async(asynchronous) = callback {
@@ -1674,6 +1781,66 @@ impl Calls {
         Entered { node: &self.node, future }.await.map(Reply::Native)
     }
 
+    /// One call that subscribes to a feed. Its reply is the first message of the subscription, so
+    /// that nothing precedes the id it carries.
+    async fn follow(
+        &self,
+        request: &Request,
+        id: &Id<'_>,
+        client: &Arc<RemoteClient>,
+        feed: Feed,
+    ) -> Result<Reply, RpcError> {
+        let Some(subscriptions) = &self.subscriptions else {
+            return refuse(request, id, ErrorObjectOwned::from(ErrorCode::InternalError)).await;
+        };
+        let permit = match subscriptions.admit() {
+            Ok(permit) => permit,
+            Err(error) => return refuse(request, id, *error).await,
+        };
+        let future = Box::pin(feed.open(client));
+        let notifications = match (Entered { node: &self.node, future }).await {
+            Ok(notifications) => notifications,
+            Err(error) => return refuse(request, id, *error).await,
+        };
+        let mut follow = match subscriptions.follow(feed, notifications, permit).await {
+            Ok(follow) => follow,
+            Err(error) => return refuse(request, id, ErrorObjectOwned::from(error)).await,
+        };
+        let payload = ResponsePayload::success_borrowed(&follow.id);
+        let id = crate::rpc::answer::borrowed_id(id);
+        let answer = MethodResponse::response(id, payload, self.max_response);
+        if !answer.is_success() {
+            return request.returned_async(answer).await.map(Reply::Native);
+        }
+        let bytes = request.returned_async(answer).await?.into_bytes();
+        follow.reply = Some(bytes.clone());
+        subscriptions.channel().follows.push(follow);
+        if let Some(waiting) = subscriptions.waiting.take() {
+            waiting.wake();
+        }
+        Ok(Reply::Subscription { bytes, success: true })
+    }
+
+    /// One call that ends a subscription to a feed.
+    async fn unfollow(
+        &self,
+        request: &Request,
+        id: &Id<'_>,
+        params: &Params<'_>,
+        feed: Feed,
+    ) -> Result<Reply, RpcError> {
+        let Some(subscriptions) = &self.subscriptions else {
+            return refuse(request, id, ErrorObjectOwned::from(RpcError::NoSubscriptions)).await;
+        };
+        let ended = params
+            .one::<SubscriptionId<'_>>()
+            .is_ok_and(|subscription| subscriptions.unfollow(feed, &subscription));
+        let id = crate::rpc::answer::borrowed_id(id);
+        let answer =
+            MethodResponse::response(id, ResponsePayload::success(ended), self.max_response);
+        request.returned_async(answer).await.map(Reply::Native)
+    }
+
     /// One call of a subscription method: its sink, the SDK's constructor and the completed answer.
     async fn subscribed(
         &self,
@@ -1688,14 +1855,9 @@ impl Calls {
             return refuse(request, &id.value, ErrorObjectOwned::from(ErrorCode::InternalError))
                 .await;
         };
-        subscriptions.reconcile();
-        let Ok(permit) = Arc::clone(&subscriptions.local).try_acquire_owned() else {
-            return refuse(
-                request,
-                &id.value,
-                error::reject_too_many_subscriptions(subscriptions.max_per_conn),
-            )
-            .await;
+        let permit = match subscriptions.admit() {
+            Ok(permit) => permit,
+            Err(error) => return refuse(request, &id.value, *error).await,
         };
         let delivery = subscription_delivery(name);
         let prepared =
@@ -1821,6 +1983,8 @@ enum Method<'table> {
     Sdk { name: &'static str, callback: &'table MethodCallback, admission: concurrency::Admission },
     CachedPoint { name: &'static str, point: &'table CachedPoint },
     Native { name: &'static str, producer: &'table Arc<Producer> },
+    Follow { name: &'static str, client: &'table Arc<RemoteClient>, feed: Feed },
+    Unfollow { name: &'static str, feed: Feed },
 }
 
 impl Method<'_> {
@@ -1829,7 +1993,9 @@ impl Method<'_> {
             Self::Pending(point) => point.name,
             Self::Sdk { name, callback: _, admission: _ }
             | Self::CachedPoint { name, point: _ }
-            | Self::Native { name, producer: _ } => name,
+            | Self::Native { name, producer: _ }
+            | Self::Follow { name, client: _, feed: _ }
+            | Self::Unfollow { name, feed: _ } => name,
         }
     }
 }
@@ -1914,7 +2080,6 @@ impl<F: Future + Unpin> Future for Entered<'_, F> {
 pub(crate) mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use jsonrpsee::core::server::ResponsePayload;
     use shukuzo_test_utils::allocations;
     use tokio::io::AsyncReadExt as _;
     use tokio::sync::watch;
@@ -2654,9 +2819,9 @@ pub(crate) mod tests {
         )
         .await
         .unwrap()
-        drop(calls);
         .unwrap();
         drop(message);
+        drop(calls);
         assert_eq!(root.remaining(), root.limit());
     }
 
@@ -3063,7 +3228,7 @@ pub(crate) mod tests {
         shukuzo_test_utils::wait::completed(
             "every answer owns only its unfinished prefix",
             core::future::poll_fn(|context| {
-                assert!(futures::Stream::poll_next(Pin::new(&mut waiting), context).is_pending());
+                assert!(Stream::poll_next(Pin::new(&mut waiting), context).is_pending());
                 if started.load(Ordering::Acquire) == REQUESTS {
                     Poll::Ready(())
                 } else {
@@ -3447,8 +3612,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn block_hash_list_stops_at_the_response_limit() {
-        let entries =
-            crate::rpc::point::entries(crate::rpc::remote::client::RemoteClient::point_client());
+        let entries = crate::rpc::point::entries(RemoteClient::point_client());
         let Some((_, Entry::CachedPoint(point))) =
             entries.iter().find(|(name, _)| *name == "chain_getBlockHash")
         else {
@@ -3496,8 +3660,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn oversized_block_hash_list_reaches_the_client_as_oversized() {
-        let entries =
-            crate::rpc::point::entries(crate::rpc::remote::client::RemoteClient::point_client());
+        let entries = crate::rpc::point::entries(RemoteClient::point_client());
         let mut calls = calls(jsonrpsee::RpcModule::new(()), entries, SMALL_MAXIMUM);
         calls.answers =
             Arc::new(Budget::try_new(crate::rpc::answer::SMALL_BYTES + SMALL_MAXIMUM).unwrap());
@@ -3612,8 +3775,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cached_point_cold_miss_defers_without_blocking_or_double_charging_limiter() {
-        let entries =
-            crate::rpc::point::entries(crate::rpc::remote::client::RemoteClient::point_client());
+        let entries = crate::rpc::point::entries(RemoteClient::point_client());
         let calls = calls(jsonrpsee::RpcModule::new(()), entries, LARGE_MAXIMUM);
         let limiter = Limiter::per_minute(core::num::NonZeroU32::new(2).unwrap());
         let request = br#"{"jsonrpc":"2.0","id":1,"method":"chain_getHeader","params":[]}"#;
