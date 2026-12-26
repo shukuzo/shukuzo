@@ -664,25 +664,23 @@ async fn stalled_http_output_releases_its_connection() {
 async fn slow_http_output_is_written_whole() {
     let (mut client, stream, peer, held) = fixed_buffers().await;
     let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
-    let total = 6 * held;
-    connection.output.push(Chunk::Bytes(vec![7; total]));
+    connection.output.push(Chunk::Bytes(vec![7; 5 * held]));
     connection.socket.requested();
+    // reason: beside a blocking task the paused clock moves in `advance` alone. It would otherwise
+    // jump to the flush's deadline while bytes are under way between the sockets.
+    let (_running, ended) = tokio::sync::oneshot::channel::<()>();
+    let _task = tokio::task::spawn_blocking(move || ended.blocking_recv());
     let started = tokio::time::Instant::now();
     let reading = async {
-        let mut received = Vec::new();
         let mut buffer = vec![0; held];
-        while received.len() < total {
-            if started.elapsed() <= sockets::KEEPALIVE_TIMEOUT {
-                tokio::time::sleep(sockets::KEEPALIVE_TIMEOUT / 4).await;
-            }
-            let read = client.read(&mut buffer).await.unwrap();
-            received.extend_from_slice(buffer.get(..read).unwrap());
+        for _ in 0..5 {
+            tokio::time::advance(sockets::KEEPALIVE_TIMEOUT / 4).await;
+            let _ = client.read_exact(&mut buffer).await.unwrap();
+            assert!(buffer.iter().all(|byte| *byte == 7));
         }
-        received
     };
-    let (written, received) = tokio::join!(connection.flushed(), reading);
-    assert!(written);
-    assert_eq!(received, vec![7; total]);
+    let writing = async { assert!(connection.flushed().await) };
+    let ((), ()) = tokio::join!(writing, reading);
     assert!(started.elapsed() > sockets::KEEPALIVE_TIMEOUT);
 }
 
