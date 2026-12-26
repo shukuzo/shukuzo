@@ -317,7 +317,7 @@ pub(crate) async fn run_supervisor<K>(
 fn check_minimum_budget() {
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     for (query_memory, expected) in
-        [(80 << 20, "required to start a worker"), (110 << 20, "required for one worker")]
+        [(80 << 20, "required to start a worker"), (105 << 20, "required for one worker")]
     {
         let too_small = Limits { query_memory, ..BUDGET };
         let (_pool, supervisor) = pool::channel(&too_small, 1_u8).unwrap();
