@@ -21,15 +21,13 @@ sc-network.workspace = true
 rustyline.workspace = true
 shukuzo-allocator.workspace = true
 shukuzo-workers.workspace = true
+shukuzo-wasm-form.workspace = true
 shukuzo-flight.workspace = true
 shukuzo-node.workspace = true
 shukuzo-core.workspace = true
 sp-runtime = { workspace = true, features = ["std"] }
 sp-panic-handler.workspace = true
 substrate-prometheus-endpoint.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-shukuzo-wasm-form.workspace = true
 
 [dev-dependencies]
 shukuzo-node = { workspace = true, features = ["testing"] }
@@ -45,6 +43,8 @@ jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport
 shukuzo-test-support = { workspace = true, features = ["node"] }
 shukuzo-test-utils.workspace = true
 shukuzo-store = { workspace = true, features = ["testing"] }
+shukuzo-platform = { workspace = true, features = ["testing"] }
+rustix = { workspace = true, features = ["process", "std"] }
 fdlimit.workspace = true
 sc-client-db = { workspace = true, features = ["test-helpers"] }
 sp-crypto-hashing.workspace = true

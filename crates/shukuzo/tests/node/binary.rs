@@ -1,7 +1,6 @@
 mod output;
 
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,9 @@ use std::sync::{Arc, mpsc};
 use std::{fs, thread};
 
 use redb::ReadableDatabase as _;
+use rustix::process::Pid;
 use shukuzo_core::block::Header;
+use shukuzo_platform::testing;
 use shukuzo_store::{ErrorKind, file};
 use shukuzo_test_support::{runtime, spec};
 use shukuzo_test_utils::wait;
@@ -304,11 +305,7 @@ fn binary_commands() {
     let plain = run(&query_args);
     assert_eq!(plain.stdout, output.stdout);
     let (_, _, peak) = cost(measured);
-    if cfg!(target_os = "linux") {
-        assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
-    } else {
-        assert_eq!(peak, None);
-    }
+    assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
     assert_eq!(plain.stderr, format!("{measured}\n").as_bytes());
     for format in ["table", "csv", "json", "parquet"] {
         let path = directory.path().join(format);
@@ -357,11 +354,7 @@ fn binary_commands() {
     let errors = String::from_utf8(output.stderr).unwrap();
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
     assert_eq!((blocks, bytes), (0, 0));
-    if cfg!(target_os = "linux") {
-        assert!(peak >= Some(5 << 20));
-    } else {
-        assert_eq!(peak, None);
-    }
+    assert!(peak >= Some(5 << 20));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let value = value[0]["value"].as_str().unwrap();
     assert_eq!(value.len(), 5 << 20);
@@ -381,11 +374,7 @@ fn binary_commands() {
         panic!("one refusal and two costs: {errors}");
     };
     assert!(!refusal.contains("bytes held"));
-    if cfg!(target_os = "linux") {
-        assert!(cost(old).2.is_some_and(|bytes| bytes > 0));
-    } else {
-        assert_eq!(cost(old).2, None);
-    }
+    assert!(cost(old).2.is_some_and(|bytes| bytes > 0));
     assert_eq!(*latest, *measured);
     assert_eq!(*refusal, "declarations: no history is kept at block 29");
     assert!(!errors.contains("Tonic error") && !errors.contains("code:"), "{errors}");
@@ -501,8 +490,7 @@ fn accept_errors_do_not_end_service() {
     );
     let flight = format!("http://{flight_address}");
     let _ = run(&["query", "--connect", &flight, "--format", "json", "SELECT 1 AS value"]);
-    #[cfg(target_os = "linux")]
-    let initial_children = direct_children(process.id());
+    let initial_children = testing::children(process.id());
     let upgrade = format!(
         "GET / HTTP/1.1\r\nHost: {rpc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
@@ -525,69 +513,21 @@ fn accept_errors_do_not_end_service() {
         || format!("JSON-RPC at {rpc} did not accept requests after releasing held connections"),
         || try_rpc(&rpc, "system_health", serde_json::json!([]), Duration::from_secs(1)).is_ok(),
     );
-    #[cfg(target_os = "linux")]
-    {
-        let current_children = direct_children(process.id());
-        assert!(
-            initial_children.iter().all(|pid| current_children.contains(pid)),
-            "serving child exited during descriptor exhaustion: before={initial_children:?}, after={current_children:?}"
-        );
-    }
+    let current_children = testing::children(process.id());
+    assert!(
+        initial_children.iter().all(|pid| current_children.contains(pid)),
+        "serving child exited during descriptor exhaustion: before={initial_children:?}, after={current_children:?}"
+    );
     let output = run(&["query", "--connect", &flight, "--format", "json", "SELECT 30 AS value"]);
     let errors = String::from_utf8(output.stderr).unwrap();
     let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
     assert_eq!((blocks, bytes), (0, 0));
-    if cfg!(target_os = "linux") {
-        assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
-    } else {
-        assert_eq!(peak, None);
-    }
+    assert!(peak.is_some_and(|bytes| bytes < 4 << 20), "unexpected peak: {peak:?}");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])
     );
     assert!(process.stop("-INT", wait::STOP).success());
-}
-
-#[cfg(target_os = "linux")]
-fn process_tree() -> BTreeMap<u32, Vec<u32>> {
-    let mut tree: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for entry in fs::read_dir("/proc").unwrap() {
-        let Some(pid) =
-            entry.unwrap().file_name().to_str().and_then(|text| text.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        let Some((_, rest)) = stat.rsplit_once(") ") else { continue };
-        let Some(ppid) = rest.split_whitespace().nth(1).and_then(|text| text.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        tree.entry(ppid).or_default().push(pid);
-    }
-    tree
-}
-
-#[cfg(target_os = "linux")]
-fn direct_children(root: u32) -> Vec<u32> {
-    process_tree().remove(&root).unwrap_or_default()
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn descendants(root: u32) -> Vec<u32> {
-    let tree = process_tree();
-    let mut found = Vec::new();
-    let mut queue = std::collections::VecDeque::from([root]);
-    while let Some(parent) = queue.pop_front() {
-        if let Some(next) = tree.get(&parent) {
-            for &child in next {
-                found.push(child);
-                queue.push_back(child);
-            }
-        }
-    }
-    found
 }
 
 #[test]
@@ -925,8 +865,8 @@ impl Drop for Running {
 
 impl Running {
     /// The process's id.
-    pub(crate) fn id(&self) -> u32 {
-        self.0.as_ref().unwrap().id()
+    pub(crate) fn id(&self) -> Pid {
+        Pid::from_child(self.0.as_ref().unwrap())
     }
 
     /// Stops the process with `signal`, as an operator does, and returns its exit status.

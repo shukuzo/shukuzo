@@ -4,13 +4,12 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::TcpStream;
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
 
-#[cfg(target_os = "linux")]
+use rustix::process::Pid;
 use sc_network::multiaddr::Protocol;
+use shukuzo_platform::testing;
 use shukuzo_test_utils::wait;
 
 use crate::binary::{self, Running};
@@ -159,7 +158,6 @@ fn node_starts_and_stops() {
                     " Running Prometheus server: addr=",
                 ],
             );
-            #[cfg(target_os = "linux")]
             only_announced_and_p2p(running.id(), [&rpc, &flight, &prometheus]);
             ([rpc[0].clone(), format!("http://{}", flight[0])], Some(prometheus[0].clone()))
         } else {
@@ -379,21 +377,12 @@ fn status(rpc: &str, prometheus: &str) {
             .parse::<u64>()
             .unwrap()
     };
-    #[cfg(target_os = "linux")]
-    {
-        // reason: the node raises its open-file limit to the hard limit it inherits from this process.
-        let limits = fs::read_to_string("/proc/self/limits").unwrap();
-        let hard = limits
-            .lines()
-            .find(|line| line.starts_with("Max open files"))
-            .and_then(|line| line.split_whitespace().nth(4))
-            .unwrap();
-        assert_eq!(
-            descriptors("shukuzo_open_files_limit"),
-            hard.parse::<u64>().unwrap(),
-            "{phases}"
-        );
-    }
+    // reason: the node raises its open-file limit to the most that this process may have too.
+    assert_eq!(
+        descriptors("shukuzo_open_files_limit"),
+        u64::try_from(shukuzo_platform::limits::most_descriptors().unwrap()).unwrap(),
+        "{phases}"
+    );
     assert!(
         descriptors("shukuzo_open_files") <= descriptors("shukuzo_open_files_limit"),
         "{phases}"
@@ -677,8 +666,7 @@ fn public_listeners_warn_once() {
 }
 
 /// Asserts that the process owns exactly the announced listeners and its bound P2P listener.
-#[cfg(target_os = "linux")]
-fn only_announced_and_p2p(id: u32, announced: [&[String]; 3]) {
+fn only_announced_and_p2p(id: Pid, announced: [&[String]; 3]) {
     // reason: the SDK answers from the live network service after bind. The P2P log line
     // names the configured address, whose port is zero in this test.
     let deadline = wait::Deadline::new(wait::ANSWER);
@@ -706,9 +694,9 @@ fn only_announced_and_p2p(id: u32, announced: [&[String]; 3]) {
     wait::until(
         "the complete TCP listener inventory",
         deadline.remaining(),
-        || format!("expected {expected:?}, last read {:?}", listening(id)),
+        || format!("expected {expected:?}, last read {:?}", testing::listening(id)),
         || {
-            let mut actual = listening(id);
+            let mut actual = testing::listening(id);
             actual.sort_unstable();
             let mut ports = expected.iter();
             assert!(
@@ -720,55 +708,16 @@ fn only_announced_and_p2p(id: u32, announced: [&[String]; 3]) {
     );
 }
 
-/// The TCP port of each socket process `id` listens on, from its descriptors and the kernel's
-/// socket tables (`proc_net_tcp(5)`: the local address is the second column, the state the fourth,
-/// `0A` for a listener, and the inode the tenth).
-#[cfg(target_os = "linux")]
-fn listening(id: u32) -> Vec<u16> {
-    let process = Path::new("/proc").join(id.to_string());
-    let mut sockets = BTreeSet::new();
-    for entry in fs::read_dir(process.join("fd")).unwrap() {
-        // reason: a descriptor the node closes after the listing names nothing.
-        let link = match fs::read_link(entry.unwrap().path()) {
-            Ok(link) => link,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => panic!("{error}"),
-        };
-        if let Some(inode) = link
-            .to_str()
-            .and_then(|link| link.strip_prefix("socket:["))
-            .and_then(|link| link.strip_suffix(']'))
-        {
-            let _ = sockets.insert(inode.to_owned());
-        }
-    }
-    let mut ports = Vec::new();
-    for table in ["tcp", "tcp6"] {
-        let rows = fs::read_to_string(process.join("net").join(table)).unwrap();
-        for row in rows.lines().skip(1) {
-            let columns = row.split_whitespace().collect::<Vec<_>>();
-            // reason: a namespace-wide table can repeat a row when another listener changes
-            // between reads. Each descriptor inode is counted once.
-            if columns[3] == "0A" && sockets.remove(columns[9]) {
-                let (_, port) = columns[1].rsplit_once(':').unwrap();
-                ports.push(u16::from_str_radix(port, 16).unwrap());
-            }
-        }
-    }
-    ports
-}
-
 /// Simulates systemd `KillMode=control-group`: every child (serving child, query zygote, and
 /// pre-forked workers) receives `SIGTERM` alongside the node itself, yet shutdown prints only
 /// `Stopping on SIGTERM` and `Stopped after ...` with no respawn or zygote error lines.
-#[cfg(target_os = "linux")]
 #[test]
 fn group_sigterm_prints_only_stopping_and_stopped() {
     let (_directory, chain, base) = generated_chain();
     let (running, lines) = binary::node(&chain, &base);
     let _ = binary::announced(&lines);
-    let root = running.0.as_ref().unwrap().id();
-    let children = binary::descendants(root);
+    let root = running.id();
+    let children = testing::descendants(root);
     assert!(
         children.len() >= 2,
         "expected serving child and query zygote under {root}: {children:?}"
@@ -790,7 +739,7 @@ fn child_processes_name_themselves_without_renaming_node() {
     let (_directory, chain, base) = generated_chain();
     let (running, lines) = binary::node(&chain, &base);
     let _ = binary::announced(&lines);
-    let root = running.0.as_ref().unwrap().id();
+    let root = running.id();
     let root_comm = fs::read_to_string(format!("/proc/{root}/comm")).unwrap();
     let root_comm = root_comm.trim();
     assert!(
@@ -798,7 +747,7 @@ fn child_processes_name_themselves_without_renaming_node() {
         "node process must keep its executable name, got {root_comm:?}"
     );
     let child_names = || {
-        binary::descendants(root)
+        testing::descendants(root)
             .into_iter()
             .filter_map(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok())
             .map(|comm| comm.trim().to_owned())

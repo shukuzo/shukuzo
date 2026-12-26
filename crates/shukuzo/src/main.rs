@@ -6,16 +6,12 @@ mod allocator;
 mod output;
 mod shell;
 
-#[cfg(target_os = "linux")]
 use core::net::SocketAddr;
-#[cfg(target_os = "linux")]
 use core::time::Duration;
 use core::{error, fmt};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _, Stderr, Stdout, Write as _};
-#[cfg(target_os = "linux")]
 use std::os::fd::AsFd as _;
-#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -29,39 +25,30 @@ use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures::TryStreamExt as _;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
-#[cfg(target_os = "linux")]
 use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
 use sc_service::Configuration;
-#[cfg(target_os = "linux")]
 use shukuzo_allocator::Mapping;
 use shukuzo_core::block::Block;
 use shukuzo_node::blocking;
 use shukuzo_node::cli::logging::{LoggingError, event};
 use shukuzo_node::cli::output::OutputError;
 use shukuzo_node::cli::proof::ProofError;
-#[cfg(target_os = "linux")]
 use shukuzo_node::cli::pruning::Existence;
 use shukuzo_node::cli::query::Query;
 use shukuzo_node::cli::status::StatusError;
 use shukuzo_node::cli::{self, Command, ConfigurationError, Format, stop};
-#[cfg(target_os = "linux")]
 use shukuzo_node::listener::{self, Presence};
 use shukuzo_node::rpc::serving;
 use shukuzo_node::service::{self, OpenError};
 use shukuzo_sql::flight;
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
-#[cfg(target_os = "linux")]
 use shukuzo_store::frame::ReadGate;
 use shukuzo_store::{SeedableRandomState, Store, StoreError};
-#[cfg(target_os = "linux")]
 use shukuzo_wasm_form::PeerWeight;
 use shukuzo_workers::budget::BudgetError;
-#[cfg(target_os = "linux")]
 use shukuzo_workers::pool::{self, Limits, Pool, Running, Started};
 use sp_runtime::generic::BlockId;
-#[cfg(target_os = "linux")]
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-#[cfg(target_os = "linux")]
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinError;
@@ -304,7 +291,6 @@ fn maybe_serve() -> Option<ExitCode> {
     None
 }
 
-#[cfg(target_os = "linux")]
 fn enter_zygote_child() -> ExitCode {
     match shukuzo_workers::zygote::run(shukuzo_sql::worker::load, shukuzo_sql::worker::serve) {
         Ok(()) => ExitCode::SUCCESS,
@@ -315,13 +301,6 @@ fn enter_zygote_child() -> ExitCode {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn enter_zygote_child() -> ExitCode {
-    report_child_error("query zygote", "running a node requires Linux");
-    ExitCode::FAILURE
-}
-
-#[cfg(target_os = "linux")]
 fn enter_serving_child() -> ExitCode {
     match shukuzo_workers::serve::run(|inherited, ready| {
         let receive_form = ready.form_receiver();
@@ -336,12 +315,6 @@ fn enter_serving_child() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn enter_serving_child() -> ExitCode {
-    report_child_error("serving child", "running a node requires Linux");
-    ExitCode::FAILURE
 }
 
 fn report_child_error(role: &str, message: &str) {
@@ -391,11 +364,9 @@ fn main() -> ExitCode {
 }
 
 /// Keepalive long enough that fixed serving blocking threads are never retired and respawned.
-#[cfg(target_os = "linux")]
 const SERVING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Errors raised while assembling or running the isolated serving child process.
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 enum ServingError {
     Allocation,
@@ -407,7 +378,6 @@ enum ServingError {
     SharedPage { detail: &'static str, errno: Option<i32> },
 }
 
-#[cfg(target_os = "linux")]
 impl fmt::Display for ServingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -425,7 +395,6 @@ impl fmt::Display for ServingError {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl error::Error for ServingError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
@@ -440,21 +409,18 @@ impl error::Error for ServingError {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl From<shukuzo_node::boundary::BoundaryError> for ServingError {
     fn from(source: shukuzo_node::boundary::BoundaryError) -> Self {
         Self::Boundary(source)
     }
 }
 
-#[cfg(target_os = "linux")]
 impl From<io::Error> for ServingError {
     fn from(source: io::Error) -> Self {
         Self::Io(source)
     }
 }
 
-#[cfg(target_os = "linux")]
 fn open_shared_page(
     descriptors: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
 ) -> Result<Arc<shukuzo_workers::shared_page::SharedPageReader>, ServingError> {
@@ -472,7 +438,6 @@ fn open_shared_page(
     Ok(Arc::new(reader))
 }
 
-#[cfg(target_os = "linux")]
 fn prewarm_blocking_pool(
     runtime: &tokio::runtime::Runtime,
     count: usize,
@@ -507,14 +472,12 @@ fn prewarm_blocking_pool(
     })
 }
 
-#[cfg(target_os = "linux")]
 struct ServingRuntimeBudget {
     lanes: shukuzo_node::boundary::LaneCounts,
     blocking_threads: usize,
     runtime_permits: core::num::NonZero<usize>,
 }
 
-#[cfg(target_os = "linux")]
 fn serving_runtime(budget: &ServingRuntimeBudget) -> Result<tokio::runtime::Runtime, ServingError> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     let _ = builder
@@ -531,7 +494,6 @@ fn serving_runtime(budget: &ServingRuntimeBudget) -> Result<tokio::runtime::Runt
 }
 
 /// Owned serving-child resources declared in teardown drop order.
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 struct ServingChild {
     rpc_prepared: Option<serving::Prepared<()>>,
@@ -547,21 +509,18 @@ struct ServingChild {
     memory: Arc<shukuzo_core::memory::Budget>,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for ServingChild {
     fn drop(&mut self) {
         self.memory.stop_grower();
     }
 }
 
-#[cfg(target_os = "linux")]
 struct PreparedServing {
     budget: ServingRuntimeBudget,
     runtime: tokio::runtime::Runtime,
     child: ServingChild,
 }
 
-#[cfg(target_os = "linux")]
 impl PreparedServing {
     fn teardown(self) {
         let Self { budget: _, runtime, child } = self;
@@ -693,7 +652,6 @@ impl PreparedServing {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn leak_service_methods(names: Vec<String>) -> Vec<&'static str> {
     let mut leaked = Vec::with_capacity(names.len());
     for name in names {
@@ -707,7 +665,6 @@ fn leak_service_methods(names: Vec<String>) -> Vec<&'static str> {
     leaked
 }
 
-#[cfg(target_os = "linux")]
 async fn next_rpc_failure(
     failed: &mut Option<tokio::sync::mpsc::Receiver<Box<dyn error::Error + Send + Sync>>>,
 ) -> Option<Box<dyn error::Error + Send + Sync>> {
@@ -717,7 +674,6 @@ async fn next_rpc_failure(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn spawn_wakeup_guard(
     services: &serving::Services,
     on_fatal: shukuzo_node::boundary::OnFatal,
@@ -728,7 +684,6 @@ fn spawn_wakeup_guard(
         .map_err(ServingError::from)
 }
 
-#[cfg(target_os = "linux")]
 fn serving_runtime_budget(
     cpus: core::num::NonZero<usize>,
     flight_slots: usize,
@@ -751,7 +706,6 @@ fn serving_runtime_budget(
     )
 }
 
-#[cfg(target_os = "linux")]
 fn init_serving_logging(
     config: &shukuzo_node::rpc::server::ServingConfiguration,
 ) -> Result<(), ServingError> {
@@ -774,7 +728,6 @@ fn init_serving_logging(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn serving_root_budget(limit: usize) -> Result<Arc<shukuzo_core::memory::Budget>, ServingError> {
     let small = shukuzo_node::rpc::server::small_reserve();
     if !shukuzo_allocator::reserve(small.reserve) {
@@ -798,7 +751,6 @@ fn serving_root_budget(limit: usize) -> Result<Arc<shukuzo_core::memory::Budget>
     Ok(Arc::new(budget))
 }
 
-#[cfg(target_os = "linux")]
 fn spawn_grant_thread(budget: &Arc<shukuzo_core::memory::Budget>) -> Result<(), ServingError> {
     let worker_budget = Arc::clone(budget);
     let stack = Mapping::Memory(shukuzo_workers::budget::THREAD_BYTES);
@@ -817,13 +769,11 @@ fn spawn_grant_thread(budget: &Arc<shukuzo_core::memory::Budget>) -> Result<(), 
 }
 
 /// The endpoints of the SQL server and the sockets over which the node lends it workers.
-#[cfg(target_os = "linux")]
 struct LentFlight {
     listeners: Vec<TcpListener>,
     lanes: shukuzo_node::boundary::flight::FlightLanes,
 }
 
-#[cfg(target_os = "linux")]
 impl LentFlight {
     /// Registers what the node passed with `runtime`. A node without SQL passes no listener.
     fn try_new(
@@ -844,7 +794,6 @@ impl LentFlight {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn build_serving_child(
     runtime: &tokio::runtime::Runtime,
     budget: &ServingRuntimeBudget,
@@ -902,7 +851,6 @@ fn build_serving_child(
     })
 }
 
-#[cfg(target_os = "linux")]
 fn prepare_granted_serving(
     inherited: shukuzo_workers::serve::Inherited,
     serving_config: shukuzo_node::rpc::server::ServingConfiguration,
@@ -977,7 +925,6 @@ fn prepare_granted_serving(
     Ok(prepared)
 }
 
-#[cfg(target_os = "linux")]
 fn serve_inherited<F: FnOnce() -> io::Result<()>>(
     mut inherited: shukuzo_workers::serve::Inherited,
     receive_form: shukuzo_workers::serve::FormReceiver,
@@ -1023,7 +970,6 @@ fn serve_inherited<F: FnOnce() -> io::Result<()>>(
 }
 
 /// The clock and values drawn for one service start.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct Startup {
     cpus: core::num::NonZero<usize>,
@@ -1033,7 +979,6 @@ struct Startup {
     hasher_seed: u64,
 }
 
-#[cfg(target_os = "linux")]
 impl Startup {
     fn new(
         cpus: core::num::NonZero<usize>,
@@ -1101,7 +1046,6 @@ fn hasher(entropy: &[u8; ENTROPY_BYTES]) -> SeedableRandomState {
 }
 
 /// The persisted identity is a hash of the draw, so it does not expose the filter or map seed.
-#[cfg(target_os = "linux")]
 fn store_randomness(entropy: &[u8; ENTROPY_BYTES]) -> shukuzo_store::Randomness {
     shukuzo_store::Randomness { identity: BlakeTwo256::hash(entropy).0 }
 }
@@ -1232,7 +1176,6 @@ async fn check_store(
     Ok(status)
 }
 
-#[cfg(target_os = "linux")]
 fn run_node(
     run: &cli::Run,
     log: &cli::Log,
@@ -1246,20 +1189,6 @@ fn run_node(
     service(run, log, wasm, &Startup::new(cpus, started, &entropy()))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn run_node(
-    _run: &cli::Run,
-    _log: &cli::Log,
-    _wasm: Option<&OsStr>,
-    _cpus: core::num::NonZero<usize>,
-    _started: &service::Moment,
-) -> Result<ExitCode, CommandError> {
-    Err(CommandError::Service(Box::new(sc_service::Error::Other(String::from(
-        "running a node requires Linux",
-    )))))
-}
-
-#[cfg(target_os = "linux")]
 struct Cleanup<'cleanup> {
     opened: &'cleanup mut Option<Arc<Store>>,
     tasks: &'cleanup mut Option<sc_service::TaskManager>,
@@ -1272,7 +1201,6 @@ struct Cleanup<'cleanup> {
 /// of an opened store then waits for its database close, naming what may hold it past the bound.
 /// An interrupted start instead shuts the runtime down in the background, so store opening cannot
 /// delay the exit.
-#[cfg(target_os = "linux")]
 fn service(
     run: &cli::Run,
     log: &cli::Log,
@@ -1348,7 +1276,6 @@ fn service(
 }
 
 /// The deadline of a stop that starts now.
-#[cfg(target_os = "linux")]
 fn deadline() -> Instant {
     #[expect(
         clippy::disallowed_methods,
@@ -1360,7 +1287,6 @@ fn deadline() -> Instant {
 
 /// The last line of a stop: the store's consistent head, the process's uptime and the tasks still
 /// running at the bound.
-#[cfg(target_os = "linux")]
 fn stopped(block: Option<u32>, started: Instant, running: &[&'static str]) {
     #[expect(clippy::disallowed_methods, reason = "the binary owns the clock: the node's uptime")]
     let uptime = started.elapsed();
@@ -1404,7 +1330,6 @@ fn output<
 }
 
 /// Started Flight SQL worker pool and read runtime, held until `service::start` hands them off.
-#[cfg(target_os = "linux")]
 struct FlightWorkers {
     sockets: Vec<std::net::TcpListener>,
     started: Started,
@@ -1418,7 +1343,6 @@ struct FlightWorkers {
 }
 
 /// What the start's blocking work hands back once the store is open and the client assembled.
-#[cfg(target_os = "linux")]
 struct Opened {
     config: Configuration,
     partial: service::Service,
@@ -1427,7 +1351,6 @@ struct Opened {
     bytes: Option<u64>,
 }
 
-#[cfg(target_os = "linux")]
 fn pool_limits(query_memory: usize, cpus: core::num::NonZero<usize>) -> Limits {
     Limits {
         query_memory,
@@ -1439,7 +1362,6 @@ fn pool_limits(query_memory: usize, cpus: core::num::NonZero<usize>) -> Limits {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn store_memory_plan(
     store: &Store,
     cpus: core::num::NonZero<usize>,
@@ -1454,7 +1376,6 @@ fn store_memory_plan(
     Ok((plan, source))
 }
 
-#[cfg(target_os = "linux")]
 fn resolve_memory_plan(
     cpus: core::num::NonZero<usize>,
     store_files: usize,
@@ -1468,7 +1389,6 @@ fn resolve_memory_plan(
     })?)
 }
 
-#[cfg(target_os = "linux")]
 fn reserve(
     config: &mut Configuration,
     run: &cli::Run,
@@ -1490,18 +1410,15 @@ fn reserve(
     Ok((listeners, flight))
 }
 
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 struct StopServing(tokio::sync::watch::Sender<bool>);
 
-#[cfg(target_os = "linux")]
 impl Drop for StopServing {
     fn drop(&mut self) {
         let _ = self.0.send_replace(true);
     }
 }
 
-#[cfg(target_os = "linux")]
 struct ServingChildLaunch {
     boundary: service::Boundary,
     serving_pool: pool::ServingPool,
@@ -1511,7 +1428,6 @@ struct ServingChildLaunch {
     payload: Vec<u8>,
 }
 
-#[cfg(target_os = "linux")]
 async fn run_serving_supervisor(
     boundary: service::Boundary,
     serving_pool: pool::ServingPool,
@@ -1554,7 +1470,6 @@ async fn run_serving_supervisor(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn spawn_serving_supervisor(
     task_manager: &sc_service::TaskManager,
     store: &Arc<Store>,
@@ -1613,7 +1528,6 @@ async fn spawn_serving_supervisor(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn prepare_serving_pool(
     query_memory: usize,
     store: &Arc<Store>,
@@ -1661,7 +1575,6 @@ async fn prepare_serving_pool(
     ))
 }
 
-#[cfg(target_os = "linux")]
 fn attach_flight_workers(
     task_manager: &sc_service::TaskManager,
     store: &Arc<Store>,
@@ -1713,7 +1626,6 @@ fn attach_flight_workers(
     (boundary, sockets)
 }
 
-#[cfg(target_os = "linux")]
 fn serving_configuration(
     configured: &Configuration,
     run: &cli::Run,
@@ -1752,7 +1664,6 @@ fn serving_configuration(
 /// opens on Tokio's blocking pool, so a stop signal ends the command while its integrity check
 /// runs. Its start lines name the release and chain, the genesis block only where the store is
 /// created from it, the store it opened, how it syncs and each address it serves.
-#[cfg(target_os = "linux")]
 async fn serve(
     mut config: Configuration,
     run: &cli::Run,
@@ -1834,7 +1745,6 @@ async fn serve(
     Ok((task_manager, store, shutdown))
 }
 
-#[cfg(target_os = "linux")]
 async fn open_store_for_serve(
     mut config: Configuration,
     run: &cli::Run,
@@ -1882,11 +1792,9 @@ async fn open_store_for_serve(
 
 /// The store-read runtime SQL workers use on the node. Dropping shuts it down in the background
 /// so a task may own it without panicking inside an async drop.
-#[cfg(target_os = "linux")]
 #[clippy::has_significant_drop]
 struct SqlReads(Option<tokio::runtime::Runtime>);
 
-#[cfg(target_os = "linux")]
 impl Drop for SqlReads {
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
@@ -1895,7 +1803,6 @@ impl Drop for SqlReads {
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn observe_finality(
     mut finalized: sc_client_api::FinalityNotifications<Block>,
     store: Arc<Store>,
@@ -1921,7 +1828,6 @@ async fn observe_finality(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn announce_start(config: &Configuration, run: &cli::Run) {
     event::Opening::Shukuzo {
         version: cli::version(),
@@ -1933,7 +1839,6 @@ fn announce_start(config: &Configuration, run: &cli::Run) {
 }
 
 /// The start's lines for the store it opened: its data, its unclosed range and how it syncs.
-#[cfg(target_os = "linux")]
 fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
     let info = opened.partial.parts.client.info();
     if opened.new {
@@ -1961,7 +1866,6 @@ fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
 
 /// The start's lines for the addresses the node serves: its peer-to-peer ones, JSON-RPC's and
 /// Flight SQL's and Prometheus's, then one warning naming every public service.
-#[cfg(target_os = "linux")]
 fn announce_serving(
     run: &cli::Run,
     network: &dyn sc_network::service::traits::NetworkService,
@@ -2008,7 +1912,6 @@ fn announce_serving(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn announce_query_memory(started: &Started, source: &shukuzo_workers::budget::Source) {
     let source_text = format!("{source}");
     event::Serving::QueryMemory {
@@ -2024,7 +1927,6 @@ fn announce_query_memory(started: &Started, source: &shukuzo_workers::budget::So
 /// Reserves the `name` sockets at `port` on `interfaces`, as sc-cli's `--rpc-external` binds
 /// JSON-RPC (`rpc_params.rs:240-285,315-326`): IPv4, and IPv6 unless the host has no IPv6
 /// interface. A busy port refuses startup only when explicitly requested.
-#[cfg(target_os = "linux")]
 fn bind(
     name: &str,
     flag: &str,
@@ -2042,7 +1944,6 @@ fn bind(
 }
 
 /// The addresses `sockets` bound, comma-separated as sc-rpc-server logs its own.
-#[cfg(target_os = "linux")]
 fn addresses(sockets: &[std::net::TcpListener]) -> Result<String, CommandError> {
     let mut bound = Vec::new();
     for socket in sockets {
@@ -2322,23 +2223,16 @@ async fn shell_run(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     use core::time::Duration;
     use std::ffi::OsString;
-    #[cfg(target_os = "linux")]
     use std::fs;
 
-    #[cfg(target_os = "linux")]
     use redb::ReadableTable as _;
-    #[cfg(target_os = "linux")]
     use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
     use shukuzo_node::cli;
-    #[cfg(target_os = "linux")]
     use shukuzo_store::testing;
-    #[cfg(target_os = "linux")]
     use shukuzo_test_support::generated;
 
-    #[cfg(target_os = "linux")]
     const ANSWER: Duration = Duration::from_secs(30);
 
     pub(crate) fn parse(arguments: &[&str]) -> cli::Cli {
@@ -2347,7 +2241,6 @@ mod tests {
     }
 
     /// The service command and its configuration of `arguments`.
-    #[cfg(target_os = "linux")]
     fn service_of(arguments: &[&std::ffi::OsStr]) -> (cli::Run, sc_service::Configuration) {
         let mut line = vec![OsString::from("shukuzo")];
         line.extend(arguments.iter().map(|argument| argument.to_os_string()));
@@ -2365,7 +2258,6 @@ mod tests {
     }
 
     /// Starts the service of `run` over `config` with the chain `document`.
-    #[cfg(target_os = "linux")]
     async fn serve(
         config: sc_service::Configuration,
         run: &cli::Run,
@@ -2396,7 +2288,6 @@ mod tests {
         Ok((task_manager, store, shutdown))
     }
 
-    #[cfg(target_os = "linux")]
     fn startup() -> crate::Startup {
         crate::Startup {
             cpus: core::num::NonZero::<usize>::MIN,
@@ -2407,7 +2298,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_prepare_returns_before_the_store_closes() {
         let directory = tempfile::tempdir().unwrap();
@@ -2451,7 +2341,6 @@ mod tests {
         assert!(closed.wait(ANSWER));
     }
 
-    #[cfg(target_os = "linux")]
     fn startup_service(
         chain: &std::path::Path,
         base: &std::path::Path,
@@ -2471,7 +2360,6 @@ mod tests {
         ])
     }
 
-    #[cfg(target_os = "linux")]
     fn create_test_store(
         config: &sc_service::Configuration,
         run: &cli::Run,
@@ -2506,7 +2394,6 @@ mod tests {
         path
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn incompatible_store_refuses_service_start_before_creating_side_files() {
         let directory = tempfile::tempdir().unwrap();
@@ -2549,7 +2436,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn write_capable_commands_refuse_incompatible_consensus_before_changing_the_directory() {
         let work = tempfile::tempdir().unwrap();
@@ -2601,7 +2487,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn change_consensus_tag(
         store: &std::path::Path,
         version_key: &[u8],
@@ -2675,7 +2560,6 @@ mod tests {
         assert_eq!(shukuzo_core::error::report(&errors[7]), "file read failed: disk");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn serving_error_does_not_repeat_its_source() {
         let errors = [
@@ -2717,7 +2601,6 @@ mod tests {
         assert_eq!(shukuzo_core::error::report(&stream), "table 'missing' not found");
     }
 
-    #[cfg(target_os = "linux")]
     fn test_serving_config(
         cors: Option<Vec<String>>,
     ) -> shukuzo_node::rpc::server::ServingConfiguration {
@@ -2757,7 +2640,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     struct ServingFixture {
         inherited: shukuzo_workers::serve::Inherited,
         fast_node: std::os::unix::net::UnixStream,
@@ -2765,7 +2647,6 @@ mod tests {
         writer: shukuzo_workers::shared_page::SharedPageWriter,
     }
 
-    #[cfg(target_os = "linux")]
     fn nonblocking_listener() -> (std::net::TcpListener, core::net::SocketAddr) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -2773,12 +2654,10 @@ mod tests {
         (listener, address)
     }
 
-    #[cfg(target_os = "linux")]
     fn unused_form_receiver() -> shukuzo_workers::serve::FormReceiver {
         std::sync::Arc::new(|_, _| unreachable!("test does not execute wasm forms"))
     }
 
-    #[cfg(target_os = "linux")]
     fn serving_child_fixture(
         config: &shukuzo_node::rpc::server::ServingConfiguration,
         rpc: Vec<std::net::TcpListener>,
@@ -2806,7 +2685,6 @@ mod tests {
         ServingFixture { inherited, fast_node, control_node, writer }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn serving_stacks_fit_a_quarter_of_query_memory() {
         let mut config = test_serving_config(None);
@@ -2834,7 +2712,6 @@ mod tests {
         assert!(edge.stack_bytes() <= config.query_memory / 4);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn serving_child_stays_alive_serving_adopted_listeners_until_fatal() {
         let (rpc_listener, rpc_address) = nonblocking_listener();
@@ -2946,7 +2823,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn shared_page_chain_observes_commits_before_and_after_listener_registration() {
         let directory = tempfile::tempdir().unwrap();
@@ -2999,7 +2875,6 @@ mod tests {
         drop(started);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn serving_child_signals_ready_before_accepting_clients() {
         let (rpc_listener, rpc_address) = nonblocking_listener();
@@ -3060,7 +2935,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn serving_child_activation_failure_never_signals_ready() {
         let (rpc_listener, _) = nonblocking_listener();
@@ -3085,7 +2959,6 @@ mod tests {
         drop((fixture.fast_node, fixture.control_node, fixture.writer));
     }
 
-    #[cfg(target_os = "linux")]
     fn start_test_node_with_reads(
         directory: &std::path::Path,
         reads: shukuzo_store::frame::ReadGate,
@@ -3138,7 +3011,6 @@ mod tests {
         (started, boundary, store)
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn boundary_shares_unified_read_gate_with_caller() {
         let directory = tempfile::tempdir().unwrap();

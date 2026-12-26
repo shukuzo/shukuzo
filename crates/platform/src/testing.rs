@@ -37,6 +37,68 @@ pub fn children(parent: Pid) -> Vec<Pid> {
     }
 }
 
+/// All processes below a process: its children, theirs, and so on.
+pub fn descendants(root: Pid) -> Vec<Pid> {
+    let mut found = children(root);
+    let mut next = 0;
+    // Bound: once for each process found.
+    while let Some(&parent) = found.get(next) {
+        found.extend(children(parent));
+        next += 1;
+    }
+    found
+}
+
+/// The TCP ports that a process listens on.
+pub fn listening(process: Pid) -> Vec<u16> {
+    cfg_select! {
+        target_os = "linux" => {
+            let mut sockets = std::collections::BTreeSet::new();
+            for entry in std::fs::read_dir(file(process, "fd")).unwrap() {
+                // reason: a descriptor that the process closes after the listing names nothing.
+                let link = match std::fs::read_link(entry.unwrap().path()) {
+                    Ok(link) => link,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => panic!("{error}"),
+                };
+                if let Some(inode) = link
+                    .to_str()
+                    .and_then(|link| link.strip_prefix("socket:["))
+                    .and_then(|link| link.strip_suffix(']'))
+                {
+                    let _ = sockets.insert(inode.to_owned());
+                }
+            }
+            let mut ports = Vec::new();
+            // `proc_net_tcp(5)`: the local address is the second column, the state the fourth, `0A`
+            // for a listener, and the inode the tenth.
+            for table in ["net/tcp", "net/tcp6"] {
+                for row in std::fs::read_to_string(file(process, table)).unwrap().lines().skip(1) {
+                    let columns = row.split_whitespace().collect::<Vec<_>>();
+                    // reason: a namespace-wide table can repeat a row when another listener changes
+                    // between reads. Each descriptor inode is counted once.
+                    if columns[3] == "0A" && sockets.remove(columns[9]) {
+                        let (_, port) = columns[1].rsplit_once(':').unwrap();
+                        ports.push(u16::from_str_radix(port, 16).unwrap());
+                    }
+                }
+            }
+            ports
+        }
+        target_os = "macos" => {
+            let listed = std::process::Command::new("/usr/sbin/lsof")
+                .args(["-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p"])
+                .arg(format!("{}", process.as_raw_pid()))
+                .output()
+                .expect("macOS has lsof");
+            let listed = String::from_utf8(listed.stdout).expect("lsof escapes names");
+            let addresses = listed.lines().filter_map(|line| line.strip_prefix('n'));
+            let ports = addresses.filter_map(|name| name.rsplit_once(':'));
+            ports.map(|(_, port)| port.parse().expect("lsof -P prints numbers")).collect()
+        }
+    }
+}
+
 /// How many threads a process has.
 pub fn threads(process: Pid) -> usize {
     cfg_select! {
