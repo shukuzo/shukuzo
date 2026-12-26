@@ -44,7 +44,7 @@ impl CheckedFile {
 }
 
 /// A region's checked descriptor and, once a reader has read its checked `PageIndex`, the
-/// region's key bounds, kept with the file's identity: they answer a key no page holds with no
+/// region's key bounds, kept with the file's identity: they answer a cursor outside them with no
 /// read and no reader.
 pub(crate) struct CheckedRegion {
     region: crate::file::packed::Region,
@@ -107,14 +107,6 @@ impl CheckedRegion {
         &self,
     ) -> &std::sync::OnceLock<Option<crate::file::raw::paged::Bounds>> {
         &self.bounds
-    }
-
-    /// Whether the kept bounds place `key` on no page of this region; false until a reader has
-    /// read its `PageIndex`.
-    pub(crate) fn excludes(&self, key: &[u8]) -> bool {
-        self.bounds
-            .get()
-            .is_some_and(|held| held.as_ref().is_none_or(|bounds| bounds.excludes(key)))
     }
 
     fn kept(&self) -> bool {

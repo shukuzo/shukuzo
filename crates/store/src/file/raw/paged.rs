@@ -408,14 +408,6 @@ pub(crate) struct Bounds {
     pub last: Box<[u8]>,
 }
 
-impl Bounds {
-    /// Whether the bounds place `key` on no page: before the first page's fence or past the
-    /// region's last key.
-    pub(crate) fn excludes(&self, key: &[u8]) -> bool {
-        key < &*self.first || key > &*self.last
-    }
-}
-
 /// A region's `PageIndex`, read from its checked bytes: fixed-width rows, the fences, then the
 /// region's last key, which bounds the fences above, so a key past it reaches no page.
 #[derive(Debug, Clone)]

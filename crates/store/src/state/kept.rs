@@ -1278,10 +1278,9 @@ pub(crate) struct Opened {
     open: Option<Open>,
 }
 
-/// An opened file's region, its reader, the decoding that reader alone uses, and the charge for
-/// their workspace.
+/// An opened file's reader, the decoding that reader alone uses, and the charge for their
+/// workspace.
 struct Open {
-    region: Arc<crate::pin::CheckedRegion>,
     pages: file::raw::paged::Pages<'static>,
     decoding: file::raw::paged::Decoding,
     #[expect(dead_code, reason = "keeps the reader workspace charged until the file closes")]
@@ -1302,41 +1301,15 @@ impl Opened {
         core: &Core,
     ) -> Result<(&mut file::raw::paged::Pages<'static>, &mut file::raw::paged::Decoding), StoreError>
     {
-        // reason: an unconditional opening accepts every region.
-        Ok(self
-            .open_if(core, |_, _| Ok(true))?
-            .expect("an unconditional opening yields its reader"))
-    }
-
-    /// Constructs and charges an unopened reader only if `accept` accepts its region. The
-    /// predicate receives discovery counts, or an already-open reader's pending counts.
-    pub(crate) fn open_if<
-        F: FnOnce(&crate::pin::CheckedRegion, &mut file::raw::Reads) -> Result<bool, StoreError>,
-    >(
-        &mut self,
-        core: &Core,
-        accept: F,
-    ) -> Result<
-        Option<(&mut file::raw::paged::Pages<'static>, &mut file::raw::paged::Decoding)>,
-        StoreError,
-    > {
         let open = match &mut self.open {
-            Some(open) => {
-                if !accept(&open.region, open.pages.reads_mut())? {
-                    return Ok(None);
-                }
-                open
-            }
+            Some(open) => open,
             slot @ None => {
                 let chain = core.chain.genesis_hash();
                 let ((kind, _), kept) = self.file.row();
-                let (region, mut opening) = match self.file.region() {
+                let (region, opening) = match self.file.region() {
                     Some(region) => (Arc::clone(region), file::raw::Reads::default()),
                     None => self.file.find(&chain)?,
                 };
-                if !accept(&region, &mut opening)? {
-                    return Ok(None);
-                }
                 let pin = kept.held(&chain, kind).owned();
                 let bytes = pin.region_bytes(&region)?;
                 let Some(workspace) =
@@ -1347,10 +1320,10 @@ impl Opened {
                 let charge = crate::import::charge(self.budget.as_ref(), workspace)?;
                 let pages = pin.into_region(&region, opening, bytes)?;
                 let decoding = file::raw::paged::Decoding::default();
-                slot.insert(Open { region, pages, decoding, workspace: charge })
+                slot.insert(Open { pages, decoding, workspace: charge })
             }
         };
-        Ok(Some((&mut open.pages, &mut open.decoding)))
+        Ok((&mut open.pages, &mut open.decoding))
     }
 
     /// `file`, unopened, its reader's workspace charged to `budget` while open.
@@ -3389,78 +3362,6 @@ pub(crate) mod tests {
         assert_eq!(budget.remaining(), remaining);
         drop(selection);
         assert_eq!(budget.remaining(), available);
-    }
-
-    #[test]
-    fn a_state_opens_no_reader_for_a_key_excluded_by_kept_fences() {
-        let segment = limits::SEGMENT_BLOCKS;
-        let keys: Vec<_> = (0..16_u8).map(|key| [[0x5E; 32].as_slice(), &[key]].concat()).collect();
-        let mut history = crate::store::drain::tests::History::new(segment, Vec::new());
-        for number in segment..2 * segment {
-            let length = [(segment + 1, 8), (2 * segment - 1, 9)];
-            let length = length.iter().find(|(written, _)| *written == number);
-            let writes = length.into_iter().flat_map(|(_, length)| {
-                keys.iter().map(|key| (key.clone(), Some(vec![key[32]; *length])))
-            });
-            let _ = history.commit(writes.collect(), Vec::new());
-            crate::store::drain::tests::drain_frozen(&history.store);
-        }
-        history.store.close_all().unwrap();
-
-        let store = &history.store;
-        let block = limits::SEGMENT_BLOCKS + 8;
-        let warm = state(store, block);
-        assert_eq!(warm.storage(&keys[0]).unwrap(), Some(vec![0; 8]));
-        drop(warm);
-        let key = [[0x5E; 32].as_slice(), &[255]].concat();
-        let entry = Entry::Main(Entry::of(&key).into_owned());
-        let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
-        let published = store.core().published.load_full();
-        let (_, kept) =
-            published.published.catalogue.iter().find(|((held, _), _)| *held == kind).unwrap();
-        let region = kept.held(&store.chain().genesis_hash(), &kind).region().unwrap().0;
-        assert!(region.excludes(&key), "the kept fences prove absence");
-        let expected = history
-            .states
-            .iter()
-            .find(|(header, _)| header.number == block)
-            .unwrap()
-            .1
-            .storage(&key)
-            .unwrap();
-        assert!(expected.is_none());
-        let fresh = state(store, block);
-        assert_eq!(fresh.storage(&key).unwrap(), expected);
-        let head = store.finalized(None).unwrap().unwrap();
-        let captured = store
-            .read_view()
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: std::collections::BTreeSet::from([entry.clone()]),
-                    blocks: block..=block,
-                }],
-                None,
-            )
-            .unwrap();
-        let (present, present_reads) = captured.point_row(
-            &entry,
-            block,
-            &keys[0],
-            crate::import::history::point::Provenance::Applied,
-            &mut Charge::default(),
-        );
-        assert!(present.unwrap().is_some());
-        assert_ne!(present_reads, []);
-        let (row, reads) = captured.point_row(
-            &entry,
-            block,
-            &key,
-            crate::import::history::point::Provenance::Applied,
-            &mut Charge::default(),
-        );
-        assert!(row.unwrap().is_none());
-        assert_eq!(reads, []);
     }
 
     /// Merkle values below the drained state inside an earlier small close match the values read

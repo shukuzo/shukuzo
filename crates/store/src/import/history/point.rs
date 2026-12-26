@@ -1917,12 +1917,7 @@ impl Reading<'_> {
                 continue;
             }
             let file = kept.record().file;
-            let Some((reader, decoding)) = opened.open_if(self.core, |region, reads| {
-                reader_wanted(region, key, &file, reads, tally)
-            })?
-            else {
-                continue;
-            };
+            let (reader, decoding) = opened.open(self.core)?;
             let found = reader.select(decoding, key, below);
             counted(tally, &file, &mem::take(reader.reads_mut()))?;
             if let Some(version) = found?
@@ -2156,22 +2151,6 @@ pub(crate) fn sources<'catalogue>(
     range: u32,
 ) -> impl DoubleEndedIterator<Item = &'catalogue Arc<crate::pin::RangeFile>> {
     catalogue.sources(entry, range..=range)
-}
-
-/// Whether a reader opens for `key` in `region`, which it does not where the region's kept fences
-/// place the key on no page; the reads that found the region are then counted.
-fn reader_wanted(
-    region: &crate::pin::CheckedRegion,
-    key: &[u8],
-    file: &crate::File,
-    reads: &mut file::raw::Reads,
-    stats: &mut Option<&mut Reads>,
-) -> Result<bool, StoreError> {
-    if !region.excludes(key) {
-        return Ok(true);
-    }
-    counted(stats, file, &mem::take(reads))?;
-    Ok(false)
 }
 
 pub(crate) fn indexed_version(
@@ -2649,7 +2628,6 @@ fn push_bucket<V>(map: &mut BTreeMap<u32, Vec<V>>, key: u32, value: V) {
 fn scan_range_items(
     reader: &mut file::raw::paged::Pages<'_>,
     decoding: &mut file::raw::paged::Decoding,
-    region: &crate::pin::CheckedRegion,
     blocks: &RangeInclusive<u32>,
     items: &mut [RangeWork<'_>],
     readers: &mut shukuzo_core::memory::Charge,
@@ -2657,7 +2635,7 @@ fn scan_range_items(
 ) -> Result<(), StoreError> {
     for item in items {
         item.unread |= item.best.is_none() && filled.full();
-        if !item.wants(blocks) || region.excludes(item.key) {
+        if !item.wants(blocks) {
             continue;
         }
         let Some(chosen) = reader.select(decoding, item.key, item.walk.below)? else { continue };
@@ -2711,13 +2689,9 @@ impl<'batch> PairBatch<'batch> {
         }
     }
 
-    fn resolve(
-        &mut self,
-        admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
+    fn resolve(&mut self, admit: &mut shukuzo_core::memory::Charge) -> Result<(), StoreError> {
         self.resolve_segments(admit)?;
-        self.resolve_ranges(admit, scratch)?;
+        self.resolve_ranges(admit)?;
         self.resolve_snapshots(admit)
     }
 
@@ -2892,7 +2866,6 @@ impl<'batch> PairBatch<'batch> {
     fn resolve_ranges(
         &mut self,
         admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         // Bound: each pass pops the highest pending file range and only requeues strictly lower ranges.
         while let Some((range, mut items)) = self.ranges.pop_last() {
@@ -2900,7 +2873,7 @@ impl<'batch> PairBatch<'batch> {
             if self.leaves(items.iter().map(|item| item.slot)) {
                 continue;
             }
-            self.scan_range(range, &mut items, admit, scratch)?;
+            self.scan_range(range, &mut items, admit)?;
             for item in items {
                 self.settle_range(item, range, admit)?;
             }
@@ -2913,7 +2886,6 @@ impl<'batch> PairBatch<'batch> {
         range: u32,
         items: &mut [RangeWork<'batch>],
         admit: &mut shukuzo_core::memory::Charge,
-        scratch: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for file in sources(self.catalogue, self.entry, range).rev() {
             crate::import::check(admit)?;
@@ -2930,13 +2902,6 @@ impl<'batch> PairBatch<'batch> {
                     (&*found.0, found.1)
                 }
             };
-            if !items.iter().any(|item| item.wants(&blocks) && !region.excludes(item.key)) {
-                if opening.requested_bytes > 0 || opening.unit_decodes > 0 || opening.cache_hits > 0
-                {
-                    self.merge_reads(&kept.record().file, &opening, scratch)?;
-                }
-                continue;
-            }
             let pin = kept.held(&self.chain, kind);
             let bytes = pin.region_bytes(region)?;
             let retained = bytes.checked_add(READ_ROW_BYTES).ok_or(StoreError::SizeOverflow)?;
@@ -2947,7 +2912,6 @@ impl<'batch> PairBatch<'batch> {
             let result = scan_range_items(
                 &mut reader,
                 &mut decoding,
-                region,
                 &blocks,
                 items,
                 &mut readers,
@@ -3015,7 +2979,6 @@ impl<'batch> PairBatch<'batch> {
             let result = self.read_snapshot_items(
                 &mut reader,
                 &mut decoding,
-                &region,
                 snap_block,
                 items,
                 &mut readers,
@@ -3028,22 +2991,17 @@ impl<'batch> PairBatch<'batch> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "snapshot pass borrows the open reader, region, pending items and accounting"
-    )]
     fn read_snapshot_items(
         &mut self,
         reader: &mut file::raw::paged::Pages<'_>,
         decoding: &mut file::raw::paged::Decoding,
-        region: &crate::pin::CheckedRegion,
         snap_block: u32,
         items: Vec<SnapshotWork<'batch>>,
         readers: &mut shukuzo_core::memory::Charge,
         admit: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for item in items {
-            if region.excludes(item.key) || self.leaves([item.slot]) {
+            if self.leaves([item.slot]) {
                 continue;
             }
             let point = KeyAt { key: item.key, block: item.block };
@@ -3115,23 +3073,6 @@ impl<'batch> PairBatch<'batch> {
         );
         Ok(())
     }
-
-    fn merge_reads(
-        &mut self,
-        file: &crate::File,
-        reads: &file::Reads,
-        scratch: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
-        if !self.stats.iter().any(|existing| existing.file == *file) {
-            scratch.reserve(&mut self.stats, 1)?;
-        }
-        count(
-            file,
-            &[reads.requested_bytes, reads.unit_decodes, 0, reads.cache_hits],
-            &mut self.stats,
-        );
-        Ok(())
-    }
 }
 
 /// Reads the `(key, block)` pairs of `entry` in this publication until their rows take
@@ -3176,7 +3117,7 @@ pub(crate) fn pairs(
             batch.classify(published, pair, &mut flat_cache, admit, &mut scratch)?;
         }
     }
-    batch.resolve(admit, &mut scratch)?;
+    batch.resolve(admit)?;
     Ok((batch.resolved, batch.stats))
 }
 
