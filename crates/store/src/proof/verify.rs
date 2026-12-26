@@ -1,35 +1,99 @@
-use std::collections::BTreeMap;
+//! Verifying a proof as its file is read.
+
+use core::ops::RangeInclusive;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, Read as _};
+use std::sync::Arc;
 
 use either::Either;
-use parity_scale_codec::{Decode, DecodeWithMemTracking};
-use shukuzo_core::merkle::{self, Key, MerkleValues, StorageBytes};
+use parity_scale_codec::{Compact, Decode, DecodeWithMemTracking, Input, IoReader};
+use shukuzo_core::block::Header;
+use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::merkle::{self, Entry, Key, MerkleValues, StorageBytes};
+use shukuzo_core::scale::{self, ScaleError};
+use sp_core::H256;
+use sp_storage::ChildInfo;
+use sp_trie::StorageProof;
 
-use crate::StoreError;
 use crate::chain::Spec;
 use crate::finality::Finalized;
-use crate::proof::Proof;
-use crate::proof::kind::{Kind, Merkle};
 use crate::verify::{self, Proven, Read};
+use crate::{File, StoreError};
 
 const HEADER_ENTRY_BYTES: usize =
     2 * (11 * size_of::<(u32, Finalized)>() + 16 * size_of::<usize>());
 
-pub(crate) fn verify<N>(
-    proof: &Proof,
+/// Verifies the proof `input` holds against the recipient's accepted `chain`.
+///
+/// Its parts are read in the order they stand. `budget` holds the finalized headers and either a
+/// point's rows or one block of an interval, never the file. Verification authenticates no SQL
+/// computation.
+pub fn verify<N, Source: BufRead>(
+    mut input: Source,
     chain: &Spec<N>,
-    budget: &std::sync::Arc<shukuzo_core::memory::Budget>,
+    budget: &Arc<Budget>,
 ) -> Result<Either<Read, Proven>, StoreError> {
-    let mut charge = budget.charge(0)?;
-    let expected = chain.genesis().hash();
-    if proof.chain != expected {
-        return Err(StoreError::GenesisMismatch { found: proof.chain });
+    let mut version = Vec::with_capacity(size_of::<u32>());
+    let _ = input
+        .by_ref()
+        .take(crate::cast::widen_usize_to_u64(size_of::<u32>()))
+        .read_to_end(&mut version)
+        .map_err(StoreError::Read)?;
+    let version = scale::decode_prefix(&mut version.as_slice())?;
+    if version != crate::proof::VERSION {
+        return Err(StoreError::UnsupportedProofVersion { version });
     }
+    let codec = &mut IoReader(&mut input);
+    let genesis: H256 = next(codec, &mut budget.charge(0)?)?;
+    if genesis != chain.genesis().hash() {
+        return Err(StoreError::GenesisMismatch { found: genesis });
+    }
+    let (_specification, _extension, _query): (H256, H256, Option<String>) =
+        next(codec, &mut budget.charge(0)?)?;
+    let mut charge = budget.charge(0)?;
+    let headers = finality(codec, chain, &mut charge)?;
+    let kind: u8 = next(codec, &mut charge)?;
+    let verified = match kind {
+        0 => Either::Left(point(codec, &headers, budget)?),
+        1 => Either::Right(interval(codec, &headers, charge)?),
+        _ => {
+            let unknown = parity_scale_codec::Error::from("unknown kind of proof");
+            return Err(StoreError::InvalidScale(ScaleError::Decode(unknown)));
+        }
+    };
+    let rest = input.fill_buf().map_err(StoreError::Read)?.len();
+    if rest != 0 {
+        return Err(StoreError::InvalidScale(ScaleError::UnexpectedBytes { count: rest }));
+    }
+    Ok(verified)
+}
+
+/// The next part of a proof, each allocation of it charged to `charge` before it is made.
+fn next<T: Decode, Source: Input>(
+    input: &mut Source,
+    charge: &mut Charge,
+) -> Result<T, StoreError> {
+    scale::decode_prefix_with(
+        input,
+        |bytes| charge.grow(bytes).map_err(StoreError::from),
+        StoreError::InvalidScale,
+    )
+}
+
+/// The headers the proof finalizes, by number.
+fn finality<N, Source: Input>(
+    input: &mut Source,
+    chain: &Spec<N>,
+    charge: &mut Charge,
+) -> Result<BTreeMap<u32, Finalized>, StoreError> {
     let mut authorities = chain.authority_set();
     let mut headers = BTreeMap::<u32, Finalized>::new();
     let mut path = Vec::new();
-    for (header, justification) in &proof.finality {
-        charge.grow(header_allocation(header)? + 3 * size_of::<shukuzo_core::block::Header>())?;
-        path.push(header.clone());
+    let Compact(count) = next::<Compact<u32>, _>(input, charge)?;
+    for _ in 0..count {
+        let (header, justification): (Header, Option<Vec<u8>>) = next(input, charge)?;
+        charge.grow(3 * size_of::<Header>())?;
+        path.push(header);
         let advanced = authorities.advance(&path, justification.as_deref())?;
         if let Some(mut finalized) = advanced {
             charge.grow(HEADER_ENTRY_BYTES)?;
@@ -44,40 +108,63 @@ pub(crate) fn verify<N>(
     if let Some(header) = path.last() {
         return Err(StoreError::MissingJustification { block: header.number });
     }
-    match &proof.kind {
-        Kind::Point { block, child, rows, proof } => {
-            let Some(finalized) = headers.get(block) else {
-                return Err(StoreError::ProofRangeMismatch);
-            };
-            let keys = rows.iter().map(|(key, _)| key);
-            let read = verify::read::read(finalized, child.as_ref(), proof, keys, budget)?;
-            for (key, value) in rows {
-                if read.values().get(key) != Some(value) {
-                    return Err(StoreError::InvalidProof);
-                }
-            }
-            Ok(Either::Left(read))
-        }
-        Kind::Interval { blocks: _, merkle, entries: _, files: _ } => {
-            Ok(Either::Right(interval(merkle, &headers, charge)?))
-        }
-    }
+    Ok(headers)
 }
 
-fn interval(
-    merkle: &Merkle,
+/// The storage rows a proof carries, each key with its value, `None` where absent.
+type Rows = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
+fn point<Source: Input>(
+    input: &mut Source,
     headers: &BTreeMap<u32, Finalized>,
-    charge: shukuzo_core::memory::Charge,
+    budget: &Arc<Budget>,
+) -> Result<Read, StoreError> {
+    let mut charge = budget.charge(0)?;
+    let (block, child): (u32, Option<ChildInfo>) = next(input, &mut charge)?;
+    let (rows, proof): (Rows, StorageProof) = next(input, &mut charge)?;
+    if rows.is_empty() || rows.array_windows().any(|[left, right]| left.0 >= right.0) {
+        return Err(StoreError::InvalidProof);
+    }
+    let finalized = finalized(headers, block)?;
+    let keys = rows.iter().map(|(key, _)| key);
+    let read = verify::read::read(&finalized, child.as_ref(), &proof, keys, budget)?;
+    if rows.iter().any(|(key, value)| read.values().get(key) != Some(value)) {
+        return Err(StoreError::InvalidProof);
+    }
+    Ok(read)
+}
+
+fn interval<Source: Input>(
+    input: &mut Source,
+    headers: &BTreeMap<u32, Finalized>,
+    mut charge: Charge,
 ) -> Result<Proven, StoreError> {
-    // reason: the merkle range matches the proven blocks (Proof::validate), so the finalized
-    // headers it names prove it.
-    let count = merkle.changes.len() + 1;
+    let (blocks, entries, first): (RangeInclusive<u32>, BTreeSet<Entry>, u32) =
+        next(input, &mut charge)?;
+    if blocks.is_empty() || first != *blocks.start() {
+        return Err(StoreError::ProofRangeMismatch);
+    }
+    if entries.is_empty() {
+        return Err(StoreError::InvalidProof);
+    }
+    let later = *blocks.end() - first;
+    #[expect(clippy::disallowed_methods, reason = "an empty range is refused above")]
+    let count = headers.range(blocks).count();
+    if count != crate::cast::widen_u32_to_usize(later) + 1 {
+        return Err(StoreError::ProofRangeMismatch);
+    }
     let mut base = crate::import::charge(charge.budget(), 0)?;
-    let rows: Vec<merkle::Row> = shukuzo_core::scale::decode_all_with(
-        &merkle.values,
+    let encoded: Vec<u8> = next(input, &mut base)?;
+    // reason: an interval commits to exactly the blocks it proves.
+    if next::<Compact<u32>, _>(input, &mut charge)? != Compact(later) {
+        return Err(StoreError::ProofRangeMismatch);
+    }
+    let rows: Vec<merkle::Row> = scale::decode_all_with(
+        &encoded,
         |bytes| base.grow(bytes).map_err(StoreError::from),
         crate::error::scale,
     )?;
+    drop(encoded);
     base.grow(3 * rows.len() * (size_of::<merkle::Row>() + MerkleValues::ELEMENT_BYTES))?;
     for row in &rows {
         base.grow(
@@ -88,24 +175,30 @@ fn interval(
         )?;
     }
     let values = MerkleValues::try_new(rows)?;
-    let mut block = merkle.first;
+    let mut block = first;
     let mut proven = Proven::try_new(values, finalized(headers, block)?, base, count, charge)?;
-    for change in &merkle.changes {
+    for _ in 0..later {
         let mut step = crate::import::charge(proven.budget(), 0)?;
-        let stored: Vec<Change> = shukuzo_core::scale::decode_all_with(
-            change,
+        let change: Vec<u8> = next(input, &mut step)?;
+        let stored: Vec<Change> = scale::decode_all_with(
+            &change,
             |bytes| step.grow(bytes).map_err(StoreError::from),
             crate::error::scale,
         )?;
+        drop(change);
         let changes = stored
             .into_iter()
             .map(|Change { key, value }| {
                 (key, value.map(|(hashed, bytes)| StorageBytes { hashed, bytes }))
             })
             .collect();
-        let next = verify::apply(proven.values(), changes, &mut step)?;
+        let applied = verify::apply(proven.values(), changes, &mut step)?;
         block += 1;
-        proven.push(next, finalized(headers, block)?, step)?;
+        proven.push(applied, finalized(headers, block)?, step)?;
+    }
+    let files: Vec<File> = next(input, &mut crate::import::charge(proven.budget(), 0)?)?;
+    if files.array_windows().any(|[left, right]| left.hash() >= right.hash()) {
+        return Err(StoreError::InvalidProof);
     }
     Ok(proven)
 }
@@ -113,25 +206,6 @@ fn interval(
 /// The finalized header the proof names at `block`.
 fn finalized(headers: &BTreeMap<u32, Finalized>, block: u32) -> Result<Finalized, StoreError> {
     headers.get(&block).cloned().ok_or(StoreError::ProofRangeMismatch)
-}
-
-fn header_allocation(header: &shukuzo_core::block::Header) -> Result<usize, StoreError> {
-    let logs = &header.digest.logs;
-    let Some(mut total) = logs.capacity().checked_mul(size_of::<sp_runtime::DigestItem>()) else {
-        return Err(StoreError::SizeOverflow);
-    };
-    for item in logs {
-        let bytes = match item {
-            sp_runtime::DigestItem::Other(bytes)
-            | sp_runtime::DigestItem::Consensus(_, bytes)
-            | sp_runtime::DigestItem::Seal(_, bytes)
-            | sp_runtime::DigestItem::PreRuntime(_, bytes) => bytes.capacity(),
-            sp_runtime::DigestItem::RuntimeEnvironmentUpdated => 0,
-        };
-        let Some(sum) = total.checked_add(bytes) else { return Err(StoreError::SizeOverflow) };
-        total = sum;
-    }
-    Ok(total)
 }
 
 /// One encoded change of a later block: the key and its value, `None` where the block removed it.
@@ -148,7 +222,6 @@ mod tests {
     use either::Either;
     use parity_scale_codec::Encode as _;
     use shukuzo_core::block::Header;
-    use shukuzo_core::memory::Charge;
     use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
     use shukuzo_test_support::spec;
     use sp_core::H256;
@@ -156,8 +229,8 @@ mod tests {
 
     use crate::StoreError;
     use crate::chain::tests::chain;
-    use crate::proof::Proof;
     use crate::proof::kind::{Kind, Merkle};
+    use crate::proof::{Proof, verify};
 
     type Stored = Vec<(Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>;
     type Rows = Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>;
@@ -192,7 +265,7 @@ mod tests {
             let (verified, copies) =
                 crate::tests::allocations_of(KEY_BYTES, || proof.verify(&chain, &budget).unwrap());
             let Either::Left(read) = verified else { panic!("point proof") };
-            assert_eq!(copies, usize::from(count));
+            assert_eq!(copies, 2 * usize::from(count), "the proof's key and the read's");
             assert_eq!(read.finalized().header(), &header);
             assert_eq!(read.values().len(), usize::from(count));
             let Kind::Point { rows, block: _, child: _, proof: _ } = &proof.kind else {
@@ -290,8 +363,9 @@ mod tests {
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         for last in 0..states.len() {
             let (chain, proof) = proof_over(&states[..=last]);
-            let decoded = Proof::read(&proof.encode()[..], &mut Charge::default()).unwrap();
-            let Either::Right(proven) = decoded.verify(&chain, &budget).unwrap() else {
+            let bytes = proof.encode();
+            let chunks = std::io::BufReader::with_capacity(last + 1, &bytes[..]);
+            let Either::Right(proven) = verify::verify(chunks, &chain, &budget).unwrap() else {
                 panic!("an interval yields proven merkle values")
             };
             assert_eq!(proven.blocks().len(), last + 1);
@@ -320,28 +394,6 @@ mod tests {
             .collect()
     }
 
-    /// Reading a proof charges what its decoding allocates, so a budget below that refuses the
-    /// proof before it is read whole and leaves the budget whole.
-    #[test]
-    fn reading_a_proof_charges_what_it_holds() {
-        let (_, proof) = proof_over(&sixty_four_blocks());
-        let bytes = proof.encode();
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 24).unwrap());
-        let mut held = budget.charge(0).unwrap();
-        let (read, peak) = crate::tests::allocated(|| Proof::read(&bytes[..], &mut held).unwrap());
-        assert!(held.bytes() >= peak * 9 / 10, "charged {} of a {peak}-byte peak", held.bytes());
-        assert_eq!(read.encode(), bytes);
-        drop((read, held));
-        assert_eq!(budget.remaining(), budget.limit());
-        let tight =
-            std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(peak * 9 / 10).unwrap());
-        let mut rest = &bytes[..];
-        let error = Proof::read(&mut rest, &mut tight.charge(0).unwrap()).unwrap_err();
-        assert!(matches!(error, StoreError::InsufficientMemory));
-        assert_ne!(rest, <&[u8]>::default());
-        assert_eq!(tight.remaining(), tight.limit());
-    }
-
     /// Verifying an interval holds one block's values beside its headers, whatever its length,
     /// and charges at least what it holds at its peak.
     #[test]
@@ -354,15 +406,15 @@ mod tests {
         let mut measured = Vec::new();
         for count in [8, 64] {
             let (chain, proof) = proof_over(&states[..count]);
-            let decoded = Proof::read(&proof.encode()[..], &mut Charge::default()).unwrap();
+            let bytes = proof.encode();
             let (verified, peak) =
-                crate::tests::allocated(|| decoded.verify(&chain, &budget).unwrap());
+                crate::tests::allocated(|| verify::verify(&bytes[..], &chain, &budget).unwrap());
             let Either::Right(proven) = verified else { panic!("interval") };
             assert_eq!(proven.values(), &states[count - 1]);
             drop(proven);
-            measured.push((chain, decoded, peak, peak - count * held));
+            measured.push((chain, bytes, peak, peak - count * held));
         }
-        let [(_, _, _, eight), (chain, decoded, peak, sixty_four)] = measured.as_slice() else {
+        let [(_, _, _, eight), (chain, bytes, peak, sixty_four)] = measured.as_slice() else {
             unreachable!("two lengths are measured")
         };
         assert!(
@@ -371,8 +423,25 @@ mod tests {
         );
         let tight =
             std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(peak * 9 / 10).unwrap());
-        assert!(matches!(decoded.verify(chain, &tight), Err(StoreError::InsufficientMemory)));
+        let mut rest = &bytes[..];
+        assert!(matches!(
+            verify::verify(&mut rest, chain, &tight),
+            Err(StoreError::InsufficientMemory)
+        ));
+        assert_ne!(rest, <&[u8]>::default(), "a refused proof is not read whole");
         assert_eq!(tight.remaining(), tight.limit());
+    }
+
+    /// The budget bounds what verifying holds at once, not the length of the proof.
+    #[test]
+    fn an_interval_longer_than_the_budget_verifies() {
+        let states: Vec<_> = (0..64_u8).map(|block| values(&[block; 8 << 10], None)).collect();
+        let (chain, proof) = proof_over(&states);
+        let bytes = proof.encode();
+        let budget =
+            std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(bytes.len() / 2).unwrap());
+        assert!(verify::verify(&bytes[..], &chain, &budget).unwrap().is_right());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 
     /// Invalid initial values, forged changes, missing or surplus blocks and trailing bytes
@@ -383,9 +452,7 @@ mod tests {
         let (chain, proof) = proof_over(&states);
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(1 << 20).unwrap());
         let refused = |altered: &Proof| {
-            let error = Proof::read(&altered.encode()[..], &mut Charge::default())
-                .and_then(|decoded| decoded.verify(&chain, &budget).map(drop))
-                .unwrap_err();
+            let error = altered.verify(&chain, &budget).unwrap_err();
             assert_eq!(budget.remaining(), budget.limit());
             error
         };
@@ -503,6 +570,15 @@ mod tests {
         let mut surplus = proof.clone();
         changes_of(&mut surplus).push(Rows::new().encode());
         assert!(matches!(refused(&surplus), StoreError::ProofRangeMismatch));
+
+        let mut claimed = proof.clone();
+        let Kind::Interval { blocks, merkle, entries: _, files: _ } = &mut claimed.kind else {
+            panic!("interval")
+        };
+        *blocks = *blocks.start()..=u32::MAX;
+        merkle.values = vec![0; 2 * budget.limit()];
+        let refusal = refused(&claimed);
+        assert!(matches!(refusal, StoreError::ProofRangeMismatch), "refused before its values");
 
         let mut trailing = proof.clone();
         changes_of(&mut trailing)[1].push(0);

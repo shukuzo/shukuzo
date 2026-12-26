@@ -8,12 +8,11 @@
 //!
 //! ```
 //! use either::Either;
-//! use parity_scale_codec::Encode;
 //! use shukuzo_core::block::Header;
 //! use shukuzo_core::merkle::StorageBytes;
 //! use shukuzo_store::Store;
 //! use shukuzo_store::chain::Request;
-//! use shukuzo_store::proof::Proof;
+//! use shukuzo_store::proof;
 //! use shukuzo_test_support::spec;
 //! use std::collections::BTreeSet;
 //! use std::num::NonZeroU32;
@@ -60,10 +59,10 @@
 //! assert_eq!(store.value(&head.hash(), key)?.as_ref(), Some(value));
 //!
 //! let keys = BTreeSet::from([key.clone()]);
-//! let bytes = shukuzo_store::proof::produce::point(&store, 100, None, &keys, None)?.encode();
+//! let mut bytes = Vec::new();
+//! proof::produce::write_point(&store, 100, None, &keys, None, &mut bytes)?;
 //! let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::try_new(8 << 20)?);
-//! let mut held = budget.charge(0)?;
-//! let Either::Left(read) = Proof::read(&bytes[..], &mut held)?.verify(&chain, &budget)? else {
+//! let Either::Left(read) = proof::verify::verify(&bytes[..], &chain, &budget)? else {
 //!     unreachable!("a point proof verifies to a read");
 //! };
 //! assert_eq!(read.values().get(key), Some(&Some(value.clone())));

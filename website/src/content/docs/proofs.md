@@ -51,6 +51,6 @@ shukuzo prove --base-path /srv/shukuzo --from 8874397 --to 8874496 \
 
 Interval proofs cover closed history files, so `--to` must stay below the open [file range](/docs/glossary#file-range) (`applied` in `shukuzo status`). Ranges reaching into it are [refused](/docs/troubleshooting#an-interval-reaching-the-open-file-range).
 
-`prove` refuses proofs exceeding `verify`'s 256 MiB memory budget. On Finney, a 100-block `System.Number` proof (`8874397..=8874496`) is 2.28 MB (verifies in 0.91 s), and a 1,000-block proof (`8873497..=8874496`) is 19.40 MB (1.06 s).
+`prove` writes and `verify` reads an interval block by block, so `verify`'s 256 MiB memory budget holds one block and the range's headers, not the whole file, and `prove` refuses only a proof that needs more. Releases up to 0.1.4 refuse a file over 256 MiB. On Finney, a 100-block `System.Number` proof (`8874397..=8874496`) is 2.28 MB (verifies in 0.91 s), and a 1,000-block proof (`8873497..=8874496`) is 19.40 MB (1.06 s).
 
 An interval proof bundles the range's header identities, finality proof, starting values, per-block changes and history-file identities so recipients can fetch and check the files against proven commitments.

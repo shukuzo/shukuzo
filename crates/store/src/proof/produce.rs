@@ -2,8 +2,9 @@
 
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write;
 
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Compact, Encode};
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 use sp_state_machine::Backend as _;
@@ -12,18 +13,18 @@ use sp_storage::{ChildInfo, well_known_keys};
 
 use crate::code::declared::{self, Runtime, reader};
 use crate::file::{self, Kind, Record};
-use crate::proof::{Proof, kind};
 use crate::{Store, StoreError, availability, finality};
 
 /// Export exact raw keys, including proved absence, from kept finalized state: their values and
 /// the SDK's read proof of them over the block's state.
-pub fn point(
+pub fn write_point<Output: Write>(
     store: &Store,
     block: u32,
     child: Option<ChildInfo>,
     keys: &BTreeSet<Vec<u8>>,
     query: Option<String>,
-) -> Result<Proof, StoreError> {
+    output: &mut Output,
+) -> Result<(), StoreError> {
     if keys.is_empty() {
         return Err(StoreError::InvalidRange);
     }
@@ -77,7 +78,9 @@ pub fn point(
     };
     let Ok(proof) = proved else { return Err(StoreError::ReadState) };
     drop(state);
-    Ok(envelope(store, query, finality, kind::Kind::Point { block, child, rows, proof }))
+    envelope(store, query, finality, output)?;
+    put(&(0_u8, block, child), output)?;
+    put(&(rows, proof), output)
 }
 
 /// Export the finality and merkle values of exactly `blocks`, with the identities of the closed
@@ -86,12 +89,13 @@ pub fn point(
 /// The files decide whether the interval is available and nothing else: a block they hold
 /// outside `blocks` is not committed to. Open IPC rows must first be closed before an interval
 /// can name immutable files.
-pub fn interval(
+pub fn write_interval<Output: Write>(
     store: &Store,
     blocks: RangeInclusive<u32>,
     entries: &BTreeSet<Entry>,
     query: Option<String>,
-) -> Result<Proof, StoreError> {
+    output: &mut Output,
+) -> Result<(), StoreError> {
     if entries.is_empty() || blocks.is_empty() {
         return Err(StoreError::InvalidRange);
     }
@@ -127,27 +131,20 @@ pub fn interval(
     }
     let finality = finalized_path?;
     let serves_state = entries.iter().any(|entry| !matches!(entry, Entry::Extrinsics));
-    let merkle = commitments(
+    envelope(store, query, finality, output)?;
+    put(&(1_u8, &blocks, entries), output)?;
+    commitments(
         &crate::state::kept::Publication::held(
             store.core(),
             std::sync::Arc::clone(&published),
             if serves_state { Some(crate::store::Hold::Captured(serving)) } else { None },
             serving,
         )?,
-        blocks.clone(),
+        blocks,
         admit,
+        output,
     )?;
-    Ok(envelope(
-        store,
-        query,
-        finality,
-        kind::Kind::Interval {
-            blocks,
-            entries: entries.clone(),
-            merkle,
-            files: files.into_values().collect(),
-        },
-    ))
+    put(&files.into_values().collect::<Vec<_>>(), output)
 }
 
 /// Captures the proof files, commitments and runtime declarations in one revision.
@@ -337,24 +334,29 @@ fn allowance() -> Result<shukuzo_core::memory::Charge, StoreError> {
         .charge(0)?)
 }
 
-fn envelope(
+/// Writes a proof's version, chain and `query`, then its `finality` path.
+fn envelope<Output: Write>(
     store: &Store,
     query: Option<String>,
     finality: Vec<finality::Row>,
-    kind: kind::Kind,
-) -> Proof {
-    Proof {
-        version: crate::proof::VERSION,
-        chain: store.chain().genesis_hash(),
-        specification: store.chain().hash(),
-        extension: store.chain().extension().hash(),
-        query,
-        finality: finality
-            .into_iter()
-            .map(|finality::Row { header, proof, encoded: _ }| (header, proof))
-            .collect(),
-        kind,
+    output: &mut Output,
+) -> Result<(), StoreError> {
+    let chain = store.chain();
+    put(&(crate::proof::VERSION, chain.genesis_hash()), output)?;
+    put(&(chain.hash(), chain.extension().hash(), query), output)?;
+    put(
+        &Compact(u32::try_from(finality.len()).map_err(|_error| StoreError::CountOverflow)?),
+        output,
+    )?;
+    for finality::Row { header, proof, encoded: _ } in finality {
+        put(&(header, proof), output)?;
     }
+    Ok(())
+}
+
+/// Writes `part` of a proof to `output`.
+fn put<Part: Encode, Output: Write>(part: &Part, output: &mut Output) -> Result<(), StoreError> {
+    part.using_encoded(|bytes| output.write_all(bytes)).map_err(StoreError::Write)
 }
 
 /// A proof's finality path over `blocks`: the configured hard forks up to the latest at or
@@ -557,15 +559,16 @@ fn justified(
         && (row.proof.is_some() || forks.iter().any(|fork| fork.block.1 == row.header.number))
 }
 
-/// The merkle values of the finalized `blocks`, read through `publication`, which the caller's
-/// lease at or below their first block keeps serving them: the first block's in full, and each
-/// later block's changes from the block before. Each block's values are released once the next
-/// block's changes are taken from them; what the proof keeps stays charged to `admit`.
-pub(crate) fn commitments(
+/// Writes the merkle values of the finalized `blocks`, read through `publication`, which the
+/// caller's lease at or below their first block keeps serving them: the first block's in full,
+/// and each later block's changes from the block before. Each block's values are released once
+/// the next block's changes are taken from them, and those once written.
+pub(crate) fn commitments<Output: Write>(
     publication: &crate::state::kept::Publication,
     blocks: RangeInclusive<u32>,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<kind::Merkle, StoreError> {
+    admit: &shukuzo_core::memory::Charge,
+    output: &mut Output,
+) -> Result<(), StoreError> {
     if publication
         .at(*blocks.end())?
         .published
@@ -574,24 +577,40 @@ pub(crate) fn commitments(
     {
         return Err(StoreError::MissingHistory { block: *blocks.start() });
     }
-    let first = *blocks.start();
-    let budget = admit.budget().cloned();
-    let (mut values, mut changes) = (Vec::new(), Vec::new());
-    crate::state::kept::values(publication, blocks, budget.as_ref(), |previous, next| {
-        match previous {
-            Some(previous) => {
-                let change = previous.changes(next)?.encode();
-                admit.grow(change.len())?;
-                changes.push(change);
-            }
-            None => {
-                values = next.encode();
-                admit.grow(values.len())?;
-            }
-        }
-        Ok(())
-    })?;
-    Ok(kind::Merkle { first, values, changes })
+    let (first, last) = (*blocks.start(), *blocks.end());
+    put(&first, output)?;
+    crate::state::kept::values(publication, blocks, admit.budget(), |previous, next| match previous
+    {
+        Some(previous) => put(&previous.changes(next)?.encode(), output),
+        None => put(&(next.encode(), Compact(last - first)), output),
+    })
+}
+
+/// The proof [`write_point`] writes.
+#[cfg(any(test, feature = "testing"))]
+pub fn point(
+    store: &Store,
+    block: u32,
+    child: Option<ChildInfo>,
+    keys: &BTreeSet<Vec<u8>>,
+    query: Option<String>,
+) -> Result<crate::proof::Proof, StoreError> {
+    let mut written = Vec::new();
+    write_point(store, block, child, keys, query, &mut written)?;
+    Ok(shukuzo_core::scale::decode_all(&written)?)
+}
+
+/// The proof [`write_interval`] writes.
+#[cfg(any(test, feature = "testing"))]
+pub fn interval(
+    store: &Store,
+    blocks: RangeInclusive<u32>,
+    entries: &BTreeSet<Entry>,
+    query: Option<String>,
+) -> Result<crate::proof::Proof, StoreError> {
+    let mut written = Vec::new();
+    write_interval(store, blocks, entries, query, &mut written)?;
+    Ok(shukuzo_core::scale::decode_all(&written)?)
 }
 
 #[cfg(test)]

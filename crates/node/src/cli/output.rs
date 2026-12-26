@@ -1,8 +1,8 @@
-//! Persisting proof bytes and completed query output.
+//! Persisting completed proofs and query output.
 
 use core::{error, fmt};
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use tokio::task::JoinError;
@@ -67,14 +67,6 @@ impl From<JoinError> for OutputError {
     fn from(source: JoinError) -> Self {
         Self::Join(source)
     }
-}
-
-pub async fn bytes(path: PathBuf, bytes: Vec<u8>) -> Result<(), OutputError> {
-    persist(path, async |mut file| {
-        crate::blocking::run(move || file.write_all(&bytes)).await??;
-        Ok(())
-    })
-    .await
 }
 
 /// Persists the temporary file only when the operation and its owning future complete.

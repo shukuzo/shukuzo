@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use either::Either;
 use frame_metadata::v14;
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
 use redb::{ReadableDatabase as _, TableHandle as _};
 use sc_client_api::backend::Backend as _;
 use serde_json::json;
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::finality::Finalized;
@@ -33,8 +32,7 @@ fn decode(
 ) -> Either<shukuzo_store::verify::Read, shukuzo_store::verify::Proven> {
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let encoded = proof.encode();
-    let proof = Proof::read(&encoded[..], &mut Charge::default()).unwrap();
-    assert_eq!(proof.encode(), encoded);
+    assert_eq!(Proof::decode(&mut &encoded[..]).unwrap().encode(), encoded);
     proof.verify(chain, &budget).unwrap()
 }
 

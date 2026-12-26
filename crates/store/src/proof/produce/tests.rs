@@ -19,6 +19,17 @@ use crate::store::drain::tests::History;
 
 type Stored = Vec<(Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>;
 
+/// The merkle values a proof of `blocks` carries.
+fn commitments(
+    publication: &crate::state::kept::Publication,
+    blocks: core::ops::RangeInclusive<u32>,
+) -> crate::proof::kind::Merkle {
+    let mut written = Vec::new();
+    let unbounded = shukuzo_core::memory::Charge::default();
+    crate::proof::produce::commitments(publication, blocks, &unbounded, &mut written).unwrap();
+    shukuzo_core::scale::decode_all(&written).unwrap()
+}
+
 #[test]
 fn interval_proof_workspace_is_independent_of_block_count() {
     let writes = (0..256).map(|index| (key(index), Some(vec![index as u8; 64]))).collect();
@@ -49,14 +60,7 @@ fn interval_proof_workspace_is_independent_of_block_count() {
     for count in [8, 64] {
         let blocks = 32..=31 + count;
         let publication = crate::state::kept::Publication::current(history.store.core());
-        let produce = || {
-            crate::proof::produce::commitments(
-                &publication,
-                blocks.clone(),
-                &mut shukuzo_core::memory::Charge::default(),
-            )
-            .unwrap()
-        };
+        let produce = || commitments(&publication, blocks.clone());
         drop(produce());
         let (merkle, peak) = crate::tests::allocated(produce);
         let retained = usize::try_from(crate::tests::live()).unwrap();
@@ -229,12 +233,7 @@ fn an_interval_across_the_drained_block_derives_every_block() {
     let publication = crate::state::kept::Publication::current(history.store.core());
     for blocks in [40..=50, 60..=70, 90..=100, 127..=131, 128..=134, 132..=139] {
         let expected = &expected[*blocks.start() as usize - 31..=*blocks.end() as usize - 31];
-        let merkle = crate::proof::produce::commitments(
-            &publication,
-            blocks.clone(),
-            &mut shukuzo_core::memory::Charge::default(),
-        )
-        .unwrap();
+        let merkle = commitments(&publication, blocks.clone());
         per_block_derives(&history.store, &merkle, blocks.clone(), expected);
         // reason: an interval names the closed files, which end where closing last drained.
         if *blocks.end() <= 95 {

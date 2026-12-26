@@ -185,7 +185,7 @@ Writes a state proof of storage values at one finalized block, or of entries' ch
 | `--base-path`, `-d` | `PATH` | platform data dir | The stopped store's data directory |
 | `--chain` | `CHAIN` | `finney` | `finney`, `dev`, `local` or a chain spec file |
 
-`prove` refuses any proof exceeding `verify`'s 256 MiB verification budget.
+`prove` refuses any proof that needs more memory than `verify`'s 256 MiB budget, which holds [one block at a time](/docs/proofs#prove-changes-over-a-range).
 
 ## shukuzo verify
 

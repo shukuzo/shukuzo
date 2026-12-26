@@ -1,15 +1,14 @@
 use core::{error, fmt};
 use std::fs::File;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Seek as _, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use either::Either;
-use parity_scale_codec::Encode as _;
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::chain::Spec;
-use shukuzo_store::proof::{self, Proof, produce};
+use shukuzo_store::proof::{self, produce};
 use shukuzo_store::{Store, StoreError, verify};
 use sp_runtime::generic::BlockId;
 use sp_storage::{ChildInfo, StorageKey};
@@ -224,30 +223,33 @@ impl Prove {
     /// command.
     pub async fn run(&self, store: Arc<Store>, budget: usize) -> Result<(), ProofError> {
         let scope = self.scope.clone();
-        let bytes = crate::blocking::run(move || {
-            let proof = match scope {
-                Scope::Point { at, keys, trie } => {
-                    let block = number(&store, &at)?;
-                    let keys = keys.into_iter().map(|key| key.0).collect();
-                    produce::point(&store, block, trie, &keys, None)
+        output::persist(self.output.clone(), async |file| {
+            crate::blocking::run(move || {
+                let mut file = io::BufWriter::new(file);
+                match scope {
+                    Scope::Point { at, keys, trie } => {
+                        let block = number(&store, &at)?;
+                        let keys = keys.into_iter().map(|key| key.0).collect();
+                        produce::write_point(&store, block, trie, &keys, None, &mut file)
+                    }
+                    Scope::Interval { from, to, entries } => {
+                        let entries = entries.into_iter().collect();
+                        produce::write_interval(&store, from..=to, &entries, None, &mut file)
+                    }
                 }
-                Scope::Interval { from, to, entries } => {
-                    let entries = entries.into_iter().collect();
-                    produce::interval(&store, from..=to, &entries, None)
-                }
-            }
-            .map_err(|error| refused(proof::VERIFY_BYTES, ProofError::from(error)))?;
-            let bytes = proof.encode();
-            drop(proof);
-            // reason: `verify` holds a proof's merkle values for every block it proves, which no
-            // whole-file read bounds, so a proof is written only once it verifies as `verify` reads it.
-            checked(&bytes[..], store.chain(), budget)
-                .map(drop)
-                .map_err(|error| refused(budget, error))?;
-            Ok::<_, ProofError>(bytes)
+                .map_err(|error| refused(proof::VERIFY_BYTES, ProofError::from(error)))?;
+                let mut file =
+                    file.into_inner().map_err(|error| ProofError::Write(error.into_error()))?;
+                file.rewind().map_err(ProofError::Write)?;
+                // reason: `verify` holds what no producer counts, so a proof takes its name only
+                // once it verifies as `verify` reads it.
+                checked(io::BufReader::new(file), store.chain(), budget)
+                    .map(drop)
+                    .map_err(|error| refused(budget, error))
+            })
+            .await?
         })
-        .await??;
-        Ok(output::bytes(self.output.clone(), bytes).await?)
+        .await
     }
 }
 
@@ -328,8 +330,7 @@ fn checked<T, R: BufRead>(
     budget: usize,
 ) -> Result<Either<verify::Read, verify::Proven>, ProofError> {
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(budget).map_err(StoreError::from)?);
-    let mut held = budget.charge(0).map_err(StoreError::from)?;
-    Ok(Proof::read(input, &mut held)?.verify(chain, &budget)?)
+    Ok(proof::verify::verify(input, chain, &budget)?)
 }
 
 #[cfg(test)]
