@@ -75,6 +75,9 @@ pub(crate) fn encode(format: Option<Format>) -> ScalarUDF {
                 DataType::LargeBinary,
                 DataType::FixedSizeBinary(account_len()),
                 DataType::Null,
+                DataType::Utf8,
+                DataType::Utf8View,
+                DataType::LargeUtf8,
             ]
             .into_iter()
             .map(|kind| TypeSignature::Exact(vec![kind]))
@@ -84,7 +87,13 @@ pub(crate) fn encode(format: Option<Format>) -> ScalarUDF {
         DataType::Utf8,
         Arc::new(move |arguments| {
             let format = required(format)?;
-            let (input, shape) = argument(arguments, &DataType::BinaryView)?;
+            let operand = match arguments {
+                [text] if text.data_type().is_string() => {
+                    &[fixed_hex_operand(arguments, account_len(), ss58::ACCOUNT_BYTES)?]
+                }
+                given => given,
+            };
+            let (input, shape) = argument(operand, &DataType::BinaryView)?;
             let input = input.as_binary_view();
             let mut output =
                 StringBuilder::with_capacity(input.len(), input.len() * ss58::MAX_TEXT);

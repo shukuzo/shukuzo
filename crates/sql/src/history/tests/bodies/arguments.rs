@@ -177,9 +177,12 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
     );
     let key =
         [storage::encode_storage_key_prefix("Storage", "Bytes").as_slice(), &[7; 32]].concat();
+    let account =
+        [storage::encode_storage_key_prefix("Storage", "Accounts").as_slice(), &[9; 32]].concat();
     let state = BTreeMap::from([
         (well_known_keys::CODE.to_vec(), runtime::metadata_code(1, 1, metadata.into())),
         (key, 23_u32.encode()),
+        (account, 29_u32.encode()),
     ]);
     let (_directory, store, _, _) = tests::closed(
         vec![state.clone(), state.clone(), state],
@@ -223,6 +226,24 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         .await;
     let error = account_binary.expect_err("raw binary must not bind an account key");
     assert_eq!(crate::error::wording(&error).to_string(), "argument cannot convert Binary to Utf8");
+    let hex = "09".repeat(32);
+    for account in [
+        format!("ss58(X'{hex}')"),
+        format!("ss58('0x{hex}')"),
+        format!("X'{hex}'"),
+        format!("from_ss58(ss58(X'{hex}'))"),
+    ] {
+        let sql = format!("SELECT Ledger.Accounts({account})");
+        let batch = session.execute(&sql, Vec::new()).await.unwrap();
+        let value = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
+        assert_eq!(value.iter().collect::<Vec<_>>(), [Some(29)], "{sql}");
+    }
+    let short = session.execute("SELECT ss58('0x07')", Vec::new()).await;
+    let error = short.expect_err("an account has 32 bytes");
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "fixed binary of 32 bytes requires 0x followed by 64 hex digits, got '0x07'"
+    );
     let text =
         session.prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text"))).into()]).await;
     let error = text.expect_err("a text value does not bind a binary key");

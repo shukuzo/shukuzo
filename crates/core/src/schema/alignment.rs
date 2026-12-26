@@ -64,6 +64,13 @@ impl Shape {
         self.root.literal(array, row, Input::NativeLiteral, format)
     }
 
+    /// Whether the root is an SDK account, or an `Option` of one.
+    pub fn is_account(&self) -> bool {
+        let root = &self.root.kind;
+        matches!(root, Kind::Leaf(Leaf::Account))
+            || matches!(root, Kind::Option(some) if matches!(some.kind, Kind::Leaf(Leaf::Account)))
+    }
+
     /// Whether both shapes admit the same values with the same encoded keys.
     pub fn same_encoding(&self, other: &Self) -> bool {
         self.root.same(&other.root, decode::ARROW)
@@ -321,13 +328,6 @@ impl<S> Column<S> {
     /// The selection for compiling a bound declaration directly into this domain's column.
     pub fn selection(&self) -> Selection {
         self.shape.root.selection(Arc::clone(&self.field))
-    }
-
-    /// Whether this aligned root is an SDK account, or an `Option` of one.
-    pub fn is_account(&self) -> bool {
-        let root = &self.shape.root.kind;
-        matches!(root, Kind::Leaf(Leaf::Account))
-            || matches!(root, Kind::Option(some) if matches!(some.kind, Kind::Leaf(Leaf::Account)))
     }
 
     /// Whether this aligned domain contains any SDK `ModuleError`.

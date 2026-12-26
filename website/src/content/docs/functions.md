@@ -22,7 +22,7 @@ Storage lookups, runtime API calls and view functions accept an optional final `
 
 ## Storage lookup functions
 
-Call any storage entry as `Pallet.Entry(key_0, ...)`. Absent keys return the declared default, or `NULL` for optional entries.
+Call any storage entry as `Pallet.Entry(key_0, ...)`. Absent keys return the declared default, or `NULL` for optional entries. An account is an SS58 address or its 32 bytes (`X'…'`).
 
 ```sql
 SELECT SubtensorModule.SubnetTAO(5, block => 8870703) AS subnet_tao
@@ -85,8 +85,8 @@ FROM (SELECT SubnetInfoRuntimeApi.get_dynamic_info(1, block => 8874496) AS d)
 ```
 
 ```text
-netuid              tao_in
-     1  25,162,319,062,623
+netuid    tao_in
+     1    25162319062623
 ```
 
 Omit inputs for zero-argument methods:
@@ -136,7 +136,7 @@ LIMIT 6
 
 ## `ss58` and `from_ss58`
 
-SQL represents accounts as SS58 text using `properties.ss58Format` (42 on Finney). `ss58(bytes)` encodes 32 bytes. `from_ss58(address)` decodes an address and rejects any other prefix.
+SQL represents accounts as SS58 text using `properties.ss58Format` (42 on Finney). `ss58(bytes)` encodes 32 bytes, also given as `'0x…'` text. `from_ss58(address)` decodes an address and rejects any other prefix.
 
 ```sql
 SELECT ss58(X'e89aa995790e0a9113e236b1d7bda74005f5d3e0e369a2c8e869f920f130d516') AS address,
