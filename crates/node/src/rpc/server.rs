@@ -360,7 +360,7 @@ impl Drop for Server {
 
 /// A connection the acceptor hands to a serving thread.
 struct Accepted {
-    stream: TcpStream,
+    stream: std::net::TcpStream,
     peer: SocketAddr,
     socket: crate::sockets::Socket,
     endpoint: Arc<Endpoint>,
@@ -795,7 +795,7 @@ fn spawn_threads(
         #[expect(clippy::disallowed_types, reason = "the count that `Thread::open` declares")]
         let open = Arc::new(AtomicUsize::new(0));
         threads.push(Thread { sender, open: Arc::clone(&open) });
-        let worker = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let worker = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let shared = Arc::clone(shared);
         let stopping = stopping.clone();
         #[expect(
@@ -927,6 +927,8 @@ async fn accept(
             .iter()
             .min_by_key(|thread| thread.open.load(Ordering::Relaxed))
             .expect("start spawns at least one serving thread");
+        // The thread that serves the socket polls it.
+        let Ok(stream) = stream.into_std() else { continue };
         let accepted = Accepted {
             stream,
             peer,
@@ -942,7 +944,7 @@ async fn accept(
     Ok(())
 }
 
-/// Polls the thread's connections and timers. The sockets stay registered with the node runtime.
+/// Polls the thread's connections, their sockets and timers.
 fn serve(
     runtime: &tokio::runtime::Runtime,
     mut receiver: mpsc::Receiver<Accepted>,
@@ -961,6 +963,7 @@ fn serve(
                     None => break,
                 },
             };
+            let Ok(stream) = TcpStream::from_std(accepted.stream) else { continue };
             drop(tokio::task::spawn_local(
                 connection::Connection {
                     read: input::Buffer::default(),

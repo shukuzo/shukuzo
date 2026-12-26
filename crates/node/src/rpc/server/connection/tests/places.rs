@@ -73,10 +73,11 @@ impl Listener {
             wait::completed("the listener hands over the connection", self.receiver.recv())
                 .await
                 .expect("the listener is open");
-        accepted.stream.set_nodelay(true).unwrap();
-        accepted.stream.writable().await.unwrap();
+        let stream = TcpStream::from_std(accepted.stream).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.writable().await.unwrap();
         Connection {
-            stream: accepted.stream,
+            stream,
             read: input::Buffer::default(),
             output: Output::default(),
             endpoint: accepted.endpoint,
