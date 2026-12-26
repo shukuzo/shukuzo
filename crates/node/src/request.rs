@@ -626,7 +626,8 @@ impl Downloader {
     /// is unknown or off the canonical chain retires once finality passes the head recorded at
     /// reservation.
     pub(crate) fn retire_finalized(&self) -> Result<(), shukuzo_store::StoreError> {
-        let Some((head, _)) = self.store.head() else { return Ok(()) };
+        let shukuzo_store::Window { start: _, bodies, head } = self.store.window();
+        let Some(head) = head else { return Ok(()) };
         self.counts.retire_blocks(|encoded, recorded| {
             let BlockKey { from, maximum, direction, fields, multiple: _ }: BlockKey<
                 FromBlock<sp_core::H256, u32>,
@@ -666,7 +667,8 @@ impl Downloader {
             }
             for number in low..=high {
                 let Some(hash) = self.store.hash(number)? else { return Ok(false) };
-                if fields.contains(BlockAttributes::BODY) && !self.store.has_body(&hash)? {
+                let required = fields.contains(BlockAttributes::BODY) && number >= bodies;
+                if required && !self.store.has_body(&hash)? {
                     return Ok(false);
                 }
             }

@@ -27,7 +27,7 @@ use crate::history::Peers;
 use crate::history::files::Files;
 use crate::history::hashes::Hashes;
 use crate::prepared::RuntimeCalls;
-use crate::request::{Decoded, rep};
+use crate::request::{Decoded, Downloader, rep};
 use crate::warp::{Climb, WarpError, Warping};
 
 /// A served block, its header the one its record names and its body the one the header commits
@@ -53,6 +53,7 @@ struct Blocks {
 struct Committing {
     store: Arc<Store>,
     calls: Arc<RuntimeCalls>,
+    downloader: Arc<Downloader>,
     /// The last block committed.
     head: u32,
     /// The reader of the received file of the range the last window was in, with its range and
@@ -129,6 +130,7 @@ pub(crate) async fn climb(
     let mut committing = Some(Committing {
         store: Arc::clone(store),
         calls,
+        downloader: Arc::clone(peers.downloader),
         head,
         reader: None,
         received: 0,
@@ -382,7 +384,8 @@ impl Committing {
 
     /// Commits `blocks`, which `peer` served from the head's child up, each with its rows from
     /// the received file of their range: the reader's, or the `file` handed over, read from the
-    /// first block. The warp target `top` is materialized rather than committed.
+    /// first block. The warp target `top` is materialized rather than committed. The counts of
+    /// the requests for a committed file range's blocks go with its last block.
     fn commit(
         &mut self,
         peer: &PeerId,
@@ -416,6 +419,9 @@ impl Committing {
                 Ok(()) => {
                     self.head = number;
                     *if rows { &mut self.received } else { &mut self.executed } += 1;
+                    if chain.is_file_range_end(number) {
+                        self.downloader.retire_finalized().map_err(Box::new)?;
+                    }
                 }
                 Err(reason) if reason.kind() == ErrorKind::Source => {
                     // The block's rows were read; its next attempt reads the file again.

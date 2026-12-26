@@ -145,7 +145,7 @@ const RECEIVED: &str = "received";
 /// What history's fetches ask peers through: SDK sync's block downloader and the peers its events
 /// name, its reputation handlers, the request bounds and the warp's status the fetches publish.
 struct Peers<'run> {
-    downloader: &'run Downloader,
+    downloader: &'run Arc<Downloader>,
     events: BoxStream<'static, SyncEvent>,
     connected: Connected,
     blocks_per_request: u32,

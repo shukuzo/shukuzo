@@ -10,9 +10,15 @@ use std::sync::Arc;
 use std::{fs, io};
 
 use parity_scale_codec::{Compact, Encode as _};
-use sc_network::{IfDisconnected, PeerId, ProtocolName};
-use sc_network_common::sync::message::Direction;
-use shukuzo_core::block::Header;
+use parking_lot::Mutex;
+use sc_network::{IfDisconnected, PeerId, ProtocolName, RequestFailure};
+use sc_network_common::sync::message::{
+    BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
+};
+use sc_network_sync::block_relay_protocol::{BlockDownloader, BlockResponseError};
+use shukuzo_core::block::{Block, Header};
+use shukuzo_store::execution::Requests;
+use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::network::Peer;
 use shukuzo_test_support::{generated, history};
@@ -23,6 +29,8 @@ use sp_storage::{StateVersion, well_known_keys};
 use crate::fetch::{Connected, Fetch};
 use crate::history::cursor::{Blocks, Committing, Done, End, Fetched, Job};
 use crate::history::files::Files;
+use crate::history::hashes;
+use crate::request::{Downloader, rep};
 
 /// The genesis the history protocol of the tests' peers names.
 const GENESIS: H256 = H256::zero();
@@ -103,10 +111,15 @@ fn id(peer: &Peer) -> PeerId {
 
 /// An empty store under `directory` and the commits over it, at genesis.
 fn receiving(directory: &Path) -> (Arc<Store>, Committing) {
-    receiving_chain(directory, &generated::document(&[(generated::genesis().hash(), 0)]))
+    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    receiving_chain(directory, &document, None)
 }
 
-fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing) {
+fn receiving_chain(
+    directory: &Path,
+    document: &[u8],
+    pruning: Option<Pruning>,
+) -> (Arc<Store>, Committing) {
     let path = directory.join("chain.json");
     fs::write(&path, document).unwrap();
     let base = directory.to_str().unwrap();
@@ -122,14 +135,25 @@ fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing
     let store = shukuzo_store::testing::open(
         &directory.join("store"),
         chain,
-        None,
+        pruning,
         shukuzo_store::sync::testing::observed,
     );
     let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let calls = partial.parts.consensus.calls();
+    let answers = Answers {
+        responses: BTreeMap::new(),
+        asked: Mutex::default(),
+        protocol: "/blocks/1".into(),
+    };
+    let counts = Requests::open(Arc::clone(&store), crate::service::STATE_REQUEST_CACHE_BYTES);
     let committing = Committing {
         store: Arc::clone(&store),
         calls,
+        downloader: Downloader::new(
+            Arc::new(answers),
+            Arc::clone(&store),
+            Arc::new(counts.unwrap()),
+        ),
         head: 0,
         reader: None,
         received: 0,
@@ -369,6 +393,38 @@ async fn a_replacement_after_an_executed_window_is_read_from_its_window() {
     assert_eq!(reading(&committing), Some((0, replacement)));
 }
 
+/// The counts of the requests for a file range's blocks go once its last block commits, also of
+/// blocks whose bodies the store no longer keeps, and those for later blocks stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_range_retires_its_request_counts() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    let pruning = Pruning { states: None, blocks: NonZeroU32::new(8) };
+    let (_, mut committing) = receiving_chain(directory.path(), &document, Some(pruning));
+    let downloader = Arc::clone(&committing.downloader);
+    let headers = chain(|_| None);
+    let peer = PeerId::random();
+    let admitted = async |first| {
+        let request = crate::fetch::block_request(
+            first,
+            8,
+            crate::history::cursor::CLIMB_FIELDS,
+            Direction::Ascending,
+        );
+        downloader.reserve(&peer, request).await.unwrap().is_some()
+    };
+    for first in [1, PER_FILE] {
+        while admitted(first).await {}
+    }
+    for last in [8, 16, 24, PER_FILE - 1] {
+        assert!(!admitted(1).await, "{last}");
+        let blocks = window(&headers, committing.head + 1..=last);
+        committing = job(committing, None, blocks).await.unwrap().0;
+    }
+    assert!(admitted(1).await);
+    assert!(!admitted(PER_FILE).await);
+}
+
 /// A job commits the first blocks of a held window. The rest stays held for the next job, and the
 /// blocks a short answer left out are wanted again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -453,7 +509,7 @@ async fn sealed_header(missing_method: bool) {
     ))
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, work) = receiving_chain(directory.path(), &document);
+    let (store, work) = receiving_chain(directory.path(), &document, None);
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let mut header = history::child(&genesis, root);
     header.digest.push(sp_runtime::DigestItem::Seal(
