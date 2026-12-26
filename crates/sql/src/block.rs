@@ -440,7 +440,7 @@ pub(crate) fn narrow(client: &Client, blocks: BlockSet, filters: &[Expr]) -> Res
 fn timed(client: &Client, mut blocks: BlockSet, filters: &[Expr]) -> Result<BlockSet> {
     for filter in filters {
         if !blocks.is_empty()
-            && let Some((times, _)) = relation::span(filter, "timestamp", time::literal)
+            && let Some((times, _)) = time::span(filter)
         {
             blocks = blocks.within(&time::select(client, blocks.hull(), &times, filter)?);
         }

@@ -243,3 +243,57 @@ async fn a_scan_read_from_its_end_changes_no_row() {
         }
     }
 }
+
+/// A condition above an outer join reaches a scan only where it rejects the rows the join adds.
+/// `@` makes a column an expression, which no scan takes.
+#[tokio::test]
+async fn a_condition_above_an_outer_join_changes_no_row() {
+    let (_scratch, store) = tests::genesis_store_at(4, 5);
+    let mut session = tests::session(&store).await;
+    let columns = "SELECT l.key_0, l.value, r.key_0, r.value FROM Ledger.Map l";
+    let right = "(SELECT * FROM Ledger.Map WHERE key_0 <> 1) r";
+    let past = "Ledger.Map VERSION AS OF 2 r";
+    let lateral = format!("SELECT * FROM {past} WHERE r.key_0 = l.key_0 AND r.key_0 < 3");
+    let mut joins = vec![
+        format!("{columns}, {right}"),
+        format!("{columns} LEFT JOIN {right} ON true"),
+        format!("{columns}, LATERAL ({lateral}) r"),
+        format!("{columns} LEFT JOIN LATERAL ({lateral}) r ON true"),
+        format!(
+            "SELECT l.key_0, m.value, (SELECT max(value) FROM Ledger.Map), r.value \
+             FROM Ledger.Map l JOIN LATERAL (SELECT r.value FROM {past} WHERE r.key_0 = l.key_0) m \
+             ON true JOIN Ledger.Map r ON r.key_0 = l.key_0"
+        ),
+        format!(
+            "SELECT l.key_0, l.value, r.key_0, r.value FROM (SELECT r.key_0, l.value \
+             FROM Ledger.Map l LEFT JOIN {right} ON r.key_0 = l.key_0) l \
+             LEFT JOIN {past} ON r.key_0 = l.key_0"
+        ),
+    ];
+    for kind in ["", "LEFT", "RIGHT", "FULL"] {
+        joins.push(format!("{columns} {kind} JOIN {right} ON r.key_0 = l.key_0"));
+        joins
+            .push(format!("{columns} {kind} JOIN {past} ON r.key_0 = l.key_0 + 1 AND l.key_0 > 0"));
+    }
+    for join in &joins {
+        for condition in [
+            "r.key_0@ = 2",
+            "l.key_0@ = 1",
+            "r.key_0@ = l.key_0@",
+            "r.key_0@ IS NULL",
+            "l.key_0@ IS NULL",
+            "r.key_0@ IS NULL OR r.key_0@ = 2",
+            "r.key_0@ = 2 OR l.key_0@ = 1",
+            "NOT (r.key_0@ = 2)",
+            "(r.key_0@ = 2) IS NOT TRUE",
+            "r.key_0@ IS NOT DISTINCT FROM l.key_0@",
+            "coalesce(r.key_0@, 2) = 2",
+            "r.key_0@ IN (0, 2) AND l.key_0@ IS NOT NULL",
+        ] {
+            let sql = format!("{join} WHERE {condition} ORDER BY 1, 2, 3, 4");
+            let rows = tests::rows(&mut session, &sql.replace('@', "")).await;
+            let expected = tests::rows(&mut session, &sql.replace('@', " + 0")).await;
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+}

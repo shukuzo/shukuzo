@@ -2606,6 +2606,7 @@ async fn a_time_that_selects_blocks_changes_no_row() {
         "NOT (CAST(timestamp@ AS DATE) = DATE '1970-01-02')",
         "CAST(timestamp@ AS DATE) IS NOT DISTINCT FROM NULL",
         "CAST(timestamp@ AS DATE) BETWEEN DATE '1970-01-02' AND DATE '1970-01-03'",
+        "CAST(timestamp@ AS DATE) IN (DATE '1970-01-01', '1970-01-03')",
         "CAST(timestamp@ AS DATE) NOT BETWEEN DATE '1970-01-02' AND DATE '1970-01-02'",
         "date_trunc('day', timestamp@) BETWEEN '1970-01-01' AND '1970-01-02T08:00:00Z'",
         "date_trunc('hour', timestamp@) = '1970-01-02T08:00:00Z'",
@@ -2669,11 +2670,34 @@ async fn a_time_that_selects_blocks_changes_no_row() {
             "newest first, until 2 rows",
         ),
         (format!("{} WHERE timestamp >= '1970-01-03'", tables[0]), "blocks 6 to 9"),
+        (
+            format!("{} WHERE CAST(timestamp AS DATE) = DATE '1970-01-02'", tables[1]),
+            "blocks 3 to 5",
+        ),
+        (
+            String::from(
+                "(SELECT hash, CAST(timestamp AS DATE) AS day FROM blocks) b \
+                 WHERE day BETWEEN '1970-01-02' AND DATE '1970-01-02' + 1",
+            ),
+            "blocks 3 to 8",
+        ),
+        (format!("{} WHERE timestamp >= DATE '1970-01-03'", tables[1]), "blocks 6 to 9"),
+        (
+            format!("{} WHERE DATE '1970-01-02' >= CAST(timestamp AS DATE)", tables[2]),
+            "blocks 1 to 5",
+        ),
+        (
+            String::from(
+                "(SELECT r.block, r.hash FROM blocks l LEFT JOIN blocks r ON l.block = r.block) j \
+                 WHERE j.block > 7",
+            ),
+            "blocks 8 to 9",
+        ),
     ] {
         let sql = format!("EXPLAIN SELECT * FROM {sql}");
-        let mut explanation = tests::session(&store).await.stream(&sql, Vec::new()).await.unwrap();
-        let batch = explanation.try_next().await.unwrap().unwrap();
-        let reads = batch.column(1).as_string::<i32>().value(0);
-        assert!(reads.contains(expected), "{sql}: {reads}");
+        let explanation = tests::session(&store).await.stream(&sql, Vec::new()).await.unwrap();
+        let batches: Vec<_> = explanation.try_collect().await.unwrap();
+        let mut reads = batches.iter().flat_map(|batch| batch.column(1).as_string::<i32>());
+        assert!(reads.any(|read| read.unwrap().contains(expected)), "{sql}: {batches:?}");
     }
 }

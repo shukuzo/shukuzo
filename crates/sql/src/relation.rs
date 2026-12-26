@@ -78,20 +78,20 @@ impl<T: Ord> Span<T> {
 }
 
 /// The comparison in column-first order, including the precision rewrite for time.
-pub(crate) fn comparison<'filter>(
-    expr: &'filter BinaryExpr,
-    name: &str,
-) -> Option<(Operator, &'filter Expr)> {
-    if column(&expr.left, name) {
+pub(crate) fn comparison<Column: Fn(&Expr) -> bool>(
+    expr: &BinaryExpr,
+    column: Column,
+) -> Option<(Operator, &Expr)> {
+    if column(&expr.left) {
         Some((expr.op, &expr.right))
-    } else if column(&expr.right, name) {
+    } else if column(&expr.right) {
         Some((expr.op.swap()?, &expr.left))
     } else {
         None
     }
 }
 
-fn column(expr: &Expr, name: &str) -> bool {
+pub(crate) fn column(expr: &Expr, name: &str) -> bool {
     if name == "timestamp"
         && let Expr::ScalarFunction(function) = expr
         && function.name() == "to_timestamp_nanos"
@@ -179,7 +179,7 @@ enum Step<'expr> {
 }
 
 /// The values of a column that a filter admits: what both or either of two filters admit.
-trait Admitted: Sized {
+pub(crate) trait Admitted: Sized {
     fn both(self, other: Self) -> Self;
     fn either(self, other: Self) -> (Self, Exact);
 }
@@ -230,26 +230,31 @@ fn combine_or<V: Admitted>(values: &mut Vec<Option<(V, Exact)>>) {
     values.push(combined);
 }
 
-/// The span of a column that one comparison with a `literal` admits.
+/// The span of what `column` recognises that one comparison with a `literal` admits.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "other expressions and comparison operators stay with DataFusion evaluation"
 )]
-fn compared<'filter, T: Ord + Clone, Literal: Fn(&'filter Expr) -> Option<T>>(
+pub(crate) fn compared<
+    'filter,
+    T: Ord + Clone,
+    Column: Fn(&Expr) -> bool,
+    Literal: Fn(&'filter Expr) -> Option<T>,
+>(
     filter: &'filter Expr,
-    name: &str,
-    literal: &Literal,
+    column: Column,
+    literal: Literal,
 ) -> Option<(Span<T>, Exact)> {
     match filter {
         Expr::BinaryExpr(expr) => {
-            let (op, other) = comparison(expr, name)?;
+            let (op, other) = comparison(expr, column)?;
             Some((Span::compared(op, literal(other)?)?, Exact::Yes))
         }
-        Expr::Between(expr) if !expr.negated && column(&expr.expr, name) => {
+        Expr::Between(expr) if !expr.negated && column(&expr.expr) => {
             let (low, high) = (literal(&expr.low)?, literal(&expr.high)?);
             Some((Span { low: Bound::Included(low), high: Bound::Included(high) }, Exact::Yes))
         }
-        Expr::InList(expr) if !expr.negated && column(&expr.expr, name) => {
+        Expr::InList(expr) if !expr.negated && column(&expr.expr) => {
             let (first, rest) = expr.list.split_first()?;
             let mut covered = Span::point(literal(first)?);
             for item in rest {
@@ -262,7 +267,7 @@ fn compared<'filter, T: Ord + Clone, Literal: Fn(&'filter Expr) -> Option<T>>(
 }
 
 /// What `filter` admits of a column, each of its comparisons read by `compared`.
-fn admitted<'filter, V: Admitted, F: Fn(&'filter Expr) -> Option<(V, Exact)>>(
+pub(crate) fn admitted<'filter, V: Admitted, F: Fn(&'filter Expr) -> Option<(V, Exact)>>(
     filter: &'filter Expr,
     compared: F,
 ) -> Option<(V, Exact)> {
@@ -465,7 +470,7 @@ pub(crate) fn span<'filter, T: Ord + Clone, F: Fn(&'filter Expr) -> Option<T>>(
     name: &str,
     literal: F,
 ) -> Option<(Span<T>, Exact)> {
-    admitted(filter, |filter| compared(filter, name, &literal))
+    admitted(filter, |filter| compared(filter, |expr| column(expr, name), &literal))
 }
 
 fn low_key<T>(bound: &Bound<T>) -> Option<(&T, bool)> {

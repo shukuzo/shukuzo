@@ -19,14 +19,57 @@ use shukuzo_store::{Clock, StoreError};
 use crate::block::set::BlockSet;
 use crate::boundary::{Client, Failure};
 use crate::error::{self, SqlError};
-use crate::relation::Span;
+use crate::relation::{self, Exact, Span};
 use crate::session::arithmetic;
 
 const MILLIS: i128 = 1_000_000;
+const DAY: i128 = 86_400 * 1_000 * MILLIS;
 
-pub(crate) fn literal(expr: &Expr) -> Option<i128> {
+fn literal(expr: &Expr) -> Option<i128> {
     let Expr::Literal(value, _) = expr else { return None };
     value_nanos(value)
+}
+
+/// The instants that `filter` admits as the time of a block.
+pub(crate) fn span(filter: &Expr) -> Option<(Span<i128>, Exact)> {
+    relation::admitted(filter, |filter| match relation::compared(filter, column, literal) {
+        Some(span) => Some(span),
+        None => dated(filter),
+    })
+}
+
+fn column(expr: &Expr) -> bool {
+    relation::column(expr, "timestamp")
+}
+
+/// The instants of the days that one comparison of a block's date admits.
+fn dated(filter: &Expr) -> Option<(Span<i128>, Exact)> {
+    let (days, _) = relation::compared(filter, is_date, day)?;
+    let low = match days.low {
+        Bound::Included(day) => Bound::Included(day * DAY),
+        Bound::Excluded(day) => Bound::Included((day + 1) * DAY),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    let high = match days.high {
+        Bound::Included(day) => Bound::Excluded((day + 1) * DAY),
+        Bound::Excluded(day) => Bound::Excluded(day * DAY),
+        Bound::Unbounded => Bound::Unbounded,
+    };
+    Some((Span { low, high }, Exact::Hull))
+}
+
+fn is_date(expr: &Expr) -> bool {
+    matches!(expr, Expr::Cast(cast) if *cast.field.data_type() == DataType::Date32
+        && matches!(&*cast.expr, Expr::Column(column) if column.name == "timestamp"))
+}
+
+fn day(expr: &Expr) -> Option<i128> {
+    let Expr::Literal(value, _) = expr else { return None };
+    if value.try_as_str().is_none() && value.data_type() != DataType::Date32 {
+        return None;
+    }
+    let ScalarValue::Date32(day) = value.cast_to(&DataType::Date32).ok()? else { return None };
+    day.map(i128::from)
 }
 
 pub(crate) fn value_nanos(value: &ScalarValue) -> Option<i128> {
@@ -144,9 +187,7 @@ pub(crate) struct Filter {
 /// Extracts the combined `timestamp` span and a human-readable written predicate from pushed-down
 /// `filters`.
 pub(crate) fn filter(filters: &[Expr]) -> Option<Filter> {
-    let mut spans = filters.iter().filter_map(|expr| {
-        crate::relation::span(expr, "timestamp", literal).map(|(span, _)| (span, expr))
-    });
+    let mut spans = filters.iter().filter_map(|expr| span(expr).map(|(span, _)| (span, expr)));
     let (mut span, first) = spans.next()?;
     for (other, _) in spans {
         span = span.intersect(other);
@@ -162,13 +203,14 @@ fn format_nanos(nanos: i128) -> String {
 
 fn format_filter(expr: &Expr) -> String {
     if let Expr::BinaryExpr(binary) = expr
-        && let Some((op, other)) = crate::relation::comparison(binary, "timestamp")
+        && let Some((op, other)) = relation::comparison(binary, column)
         && let Some(nanos) = literal(other)
     {
         return format!("timestamp {op} '{}'", format_nanos(nanos));
     }
     if let Expr::Between(between) = expr
         && !between.negated
+        && column(&between.expr)
         && let (Some(low), Some(high)) = (literal(&between.low), literal(&between.high))
     {
         return format!("timestamp BETWEEN '{}' AND '{}'", format_nanos(low), format_nanos(high));

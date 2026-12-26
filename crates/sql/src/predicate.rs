@@ -93,10 +93,7 @@ pub(crate) fn describe(
 
 pub(crate) fn ranged(filter: &Expr) -> bool {
     matches!(relation::blocks(filter, "block"), Some((_, Exact::Yes)))
-        || matches!(
-            relation::span(filter, "timestamp", block::time::literal),
-            Some((_, Exact::Yes))
-        )
+        || matches!(block::time::span(filter), Some((_, Exact::Yes)))
 }
 
 pub(crate) fn hashed(filter: &Expr) -> bool {

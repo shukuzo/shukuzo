@@ -25,7 +25,9 @@ use datafusion::logical_expr::{
     BinaryExpr, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
     TableProviderFilterPushDown, TableScan, TableType, utils,
 };
+use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use datafusion::optimizer::eliminate_outer_join::EliminateOuterJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
@@ -623,6 +625,32 @@ fn balanced_binary(mut terms: Vec<Expr>, op: Operator) -> Expr {
     terms.pop().expect("split_binary_owned returns at least one term")
 }
 
+/// Makes a plain join of each lateral one. A join above it takes the columns this adds into its own
+/// schema, by whose positions the projections are cut afterwards.
+#[derive(Debug)]
+struct JoinLaterals;
+
+impl OptimizerRule for JoinLaterals {
+    fn name(&self) -> &str {
+        "join_laterals"
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let rule = DecorrelateLateralJoin::new();
+        let joined = plan.transform_down_with_subqueries(|node| rule.rewrite(node, config))?;
+        if !joined.transformed {
+            return Ok(joined);
+        }
+        joined
+            .data
+            .transform_up_with_subqueries(|node| node.recompute_schema().map(Transformed::yes))
+    }
+}
+
 /// Keep a contradiction and its block bounds until the scans have recorded their inputs.
 #[derive(Debug)]
 struct PushDownScanFilters;
@@ -679,6 +707,11 @@ fn push_filters_and_projections(state: &SessionState, plan: LogicalPlan) -> Resu
     let optimizer = Optimizer::with_rules(vec![
         Arc::new(DecorrelatePredicateSubquery::new()),
         Arc::new(ScalarSubqueryToJoin::new()),
+        Arc::new(JoinLaterals),
+        // reason: a filter makes an outer join an inner one once it stands right above the join, and
+        // only then reaches the side that join fills.
+        Arc::new(PushDownScanFilters),
+        Arc::new(EliminateOuterJoin::new()),
         Arc::new(PushDownScanFilters),
         Arc::new(OptimizeProjections::new()),
     ]);

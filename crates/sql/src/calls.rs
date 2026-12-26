@@ -21,7 +21,7 @@ use shukuzo_store::import::Direction;
 use crate::boundary::Client;
 use crate::errors::{Errors, ResolutionPoint};
 use crate::predicate::{self, Predicate};
-use crate::{error, storage};
+use crate::{error, relation, storage};
 
 /// One run of an arm. Its indices can change at the next declaration of the same name.
 pub(crate) struct Payload {
@@ -139,7 +139,8 @@ impl Name {
 
 fn equality<'filter>(filter: &'filter Expr, column: &str) -> Option<&'filter str> {
     let Expr::BinaryExpr(binary) = filter else { return None };
-    let (Operator::Eq, Expr::Literal(value, _)) = crate::relation::comparison(binary, column)?
+    let (Operator::Eq, Expr::Literal(value, _)) =
+        relation::comparison(binary, |expr| relation::column(expr, column))?
     else {
         return None;
     };
