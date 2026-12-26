@@ -11,7 +11,7 @@ doctest = false
 bench = false
 
 [features]
-testing = []
+testing = ["dep:nix"]
 
 [dependencies]
 libc.workspace = true
@@ -19,6 +19,7 @@ rustix = { workspace = true, features = ["fs", "net", "param", "process", "std",
 
 [target.'cfg(target_os = "macos")'.dependencies]
 lock_api.workspace = true
+nix = { workspace = true, features = ["process"], optional = true }
 rustix = { workspace = true, features = ["shm"] }
 
 [lints]

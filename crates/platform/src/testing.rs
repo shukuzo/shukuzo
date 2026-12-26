@@ -1,13 +1,25 @@
 //! What tests read of processes and sockets.
 
+#[cfg(target_os = "macos")]
+use std::ffi::{CString, OsString};
+#[cfg(target_os = "linux")]
+use std::io::Read as _;
 use std::io::{self, Error};
 use std::os::fd::{AsFd, AsRawFd as _};
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStringExt as _;
 
+#[cfg(target_os = "macos")]
+use nix::spawn::{self, PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags};
 #[cfg(target_os = "macos")]
 use rustix::process::Resource;
 use rustix::process::{self, Pid};
 #[cfg(target_os = "linux")]
 use rustix::process::{DumpableBehavior, Signal};
+
+/// `_POSIX_SPAWN_DISABLE_ASLR` of `spawn_private.h`, by which debuggers start a program.
+#[cfg(target_os = "macos")]
+const DISABLE_ASLR: i32 = 0x0100;
 
 /// The children of a process, none when it is gone.
 pub fn children(parent: Pid) -> Vec<Pid> {
@@ -95,6 +107,50 @@ pub fn listening(process: Pid) -> Vec<u16> {
             let addresses = listed.lines().filter_map(|line| line.strip_prefix('n'));
             let ports = addresses.filter_map(|name| name.rsplit_once(':'));
             ports.map(|(_, port)| port.parse().expect("lsof -P prints numbers")).collect()
+        }
+    }
+}
+
+/// Gives the programs that this process starts the same addresses each time.
+///
+/// macOS gives them to a program as it starts, and to all that it starts then, so there this
+/// process starts its own program again.
+pub fn fix_addresses() {
+    cfg_select! {
+        target_os = "linux" => {
+            let fixed = libc::ADDR_NO_RANDOMIZE.cast_unsigned().into();
+            // SAFETY: the call takes a number and changes this process and its children alone.
+            let before = unsafe { libc::personality(fixed) };
+            assert_ne!(before, -1_i32, "{}", Error::last_os_error());
+        }
+        target_os = "macos" => {
+            #[expect(deprecated, reason = "the replacement is a crate for this one function")]
+            // SAFETY: the first image is the program, which stays loaded.
+            let slide = unsafe { libc::_dyld_get_image_vmaddr_slide(0) };
+            if slide == 0 {
+                return;
+            }
+            let text = |text: OsString| CString::new(text.into_vec()).expect("it was a C string");
+            #[expect(clippy::disallowed_methods, reason = "the program starts again as it did")]
+            let (arguments, variables) = (std::env::args_os(), std::env::vars_os());
+            let arguments: Vec<_> = arguments.map(text).collect();
+            let variables: Vec<_> = variables
+                .map(|(mut name, value)| {
+                    name.push("=");
+                    name.push(value);
+                    text(name)
+                })
+                .collect();
+            let program = arguments.first().expect("a test's first argument is its file");
+            let flags = PosixSpawnFlags::from_bits_retain(libc::POSIX_SPAWN_SETEXEC | DISABLE_ASLR);
+            let mut attributes = PosixSpawnAttr::init().expect("they take no memory of note");
+            attributes.set_flags(flags).expect("every flag fits");
+            let files = PosixSpawnFileActions::init().expect("they take no memory of note");
+            let failed = spawn::posix_spawn(
+                program.as_c_str(), &files, &attributes, &arguments, &variables,
+            );
+            // The call returns only when it fails.
+            let _ = failed.expect("the program starts again");
         }
     }
 }

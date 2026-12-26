@@ -119,7 +119,6 @@ fn main() {
         let mut worker = Worker::try_new().unwrap();
         worker.replace(&hash, file).unwrap();
         assert_eq!(log::max_level(), log::LevelFilter::Off);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(shukuzo_test_utils::process::signal_stack_bytes().unwrap() >= 256 * 1024);
         assert_eq!(
             Worker::version_reader().read_runtime_version(&wasm, &mut ext).unwrap_err(),

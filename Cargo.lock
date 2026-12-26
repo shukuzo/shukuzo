@@ -9698,6 +9698,7 @@ version = "0.1.4"
 dependencies = [
  "libc",
  "lock_api 0.4.14",
+ "nix 0.31.3",
  "rustix 1.1.6",
 ]
 
@@ -9743,7 +9744,6 @@ dependencies = [
  "frame-metadata",
  "futures",
  "hex",
- "nix 0.31.3",
  "parity-scale-codec",
  "parking_lot 0.12.5",
  "parquet",

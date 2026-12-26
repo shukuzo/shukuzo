@@ -93,8 +93,7 @@ fn main() -> ExitCode {
 
     // Jemalloc maps 2 MiB of index for every GiB of addresses it enters, so an image and its growth
     // are only the same in every child when the children's layout is.
-    #[cfg(target_os = "linux")]
-    let _ = nix::sys::personality::set(nix::sys::personality::Persona::ADDR_NO_RANDOMIZE).unwrap();
+    testing::fix_addresses();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     runtime.block_on(async {

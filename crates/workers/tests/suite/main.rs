@@ -502,15 +502,11 @@ fn main() {
         zygote::run(load, serve).unwrap();
         return;
     }
+    // Jemalloc maps 2 MiB of index for every GiB of addresses it enters, so an image and its growth
+    // are only the same in every child when the children's layout is.
+    testing::fix_addresses();
     #[cfg(target_os = "linux")]
-    {
-        // Jemalloc maps 2 MiB of index for every GiB of addresses it enters, so an image and its
-        // growth are only the same in every child when the children's layout is.
-        // SAFETY: personality takes no pointers and changes only this process and its children.
-        let persona = unsafe { libc::personality(libc::ADDR_NO_RANDOMIZE.try_into().unwrap()) };
-        assert_ne!(persona, -1);
-        process::set_child_subreaper(Some(Pid::INIT)).unwrap();
-    }
+    process::set_child_subreaper(Some(Pid::INIT)).unwrap();
     // Whether a process leaves a core file is the inherited limit's word until the process hardens.
     let core = process::getrlimit(Resource::Core);
     process::setrlimit(Resource::Core, Rlimit { current: core.maximum, ..core }).unwrap();
