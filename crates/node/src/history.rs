@@ -8,12 +8,9 @@
 //! little-endian `u32`, 0 when this node does not hold the range whole, then the file's bytes from
 //! `offset`, at most [`FILE_BYTES`] of them.
 
-use core::hash::BuildHasherDefault;
 use core::num::NonZeroU32;
 use core::time::Duration;
 use core::{error, fmt};
-use std::collections::HashSet;
-use std::hash::DefaultHasher;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,10 +49,14 @@ const FILE_BYTES: u32 = 2 * 1024 * 1024;
 /// The longest answer: the file's `u32` length, then the most file bytes.
 const ANSWER_BYTES: u64 =
     4 + crate::cast::widen_usize_to_u64(crate::cast::widen_u32_to_usize(FILE_BYTES));
+/// The parts of files one node asks for at once. Over a line of 100 Mbit/s with a round trip of
+/// 250 ms one provider sends 15 Mbit/s with one part in flight, 63 with eight and 66 with sixteen.
+const PARTS: usize = 8;
 /// A request's two `u32`s.
 const REQUEST_BYTES: u64 = 8;
-/// How long a requester waits for one answer.
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a requester waits for one answer, as long as for one of the SDK's state requests, whose
+/// answers are as large: a line of 0.5 Mbit/s receives one in time.
+const TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Which history a warping start receives before handing off to SDK full sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,20 +407,28 @@ pub(crate) fn config(
 }
 
 /// Answers requests until the network ends, each read off the runtime, as many at once as the queue
-/// has places. A peer has at most one answer in flight: its next request is refused until the
-/// network reports that answer written or dropped.
+/// has places. An answer is in flight until the network reports it written or dropped. While fewer
+/// than half the places are taken a peer has as many in flight as a node asks for at once, and one
+/// otherwise; a further request of it is refused.
 pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<IncomingRequest>) {
-    let mut busy = HashSet::with_hasher(BuildHasherDefault::<DefaultHasher>::new());
+    // The peer of each answer in flight.
+    let mut busy = Vec::new();
     let mut answering = FuturesUnordered::new();
+    let places = requests.capacity().expect("the queue is bounded");
     // Bound: take a completion first or one request until the request channel closes and drains.
     loop {
         tokio::select! {
             biased;
             Some(peer) = answering.next() => {
-                let _ = busy.remove(&peer);
+                if let Some(place) = busy.iter().position(|busy| *busy == peer) {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the place is an index found in the list"
+                    )]
+                    let _ = busy.swap_remove(place);
+                }
             }
-            request = requests.recv(),
-                if requests.capacity().is_none_or(|places| answering.len() < places) =>
+            request = requests.recv(), if busy.len() < places =>
             {
                 let Ok(IncomingRequest { peer, payload, pending_response }) = request else {
                     return;
@@ -429,9 +438,11 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
                 let Ok((range, offset)) = <(u32, u32)>::decode_all(&mut payload.as_slice()) else {
                     continue;
                 };
-                if !busy.insert(peer) {
+                let share = if 2 * busy.len() < places { PARTS } else { 1 };
+                if busy.iter().filter(|busy| **busy == peer).count() >= share {
                     continue;
                 }
+                busy.push(peer);
                 let store = Arc::clone(&store);
                 answering.push(async move {
                     let read = crate::blocking::run(move || answer(&store, range, offset)).await;

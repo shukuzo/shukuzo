@@ -162,7 +162,7 @@ async fn receiver(directory: &Path, providers: &[&Peer]) -> (Files, Peer) {
 /// Applies answers until `range`'s file is complete.
 async fn complete(files: &mut Files, range: u32) {
     while files.complete(range).is_none() {
-        files.step().await.unwrap().unwrap();
+        files.step().await.unwrap();
     }
 }
 

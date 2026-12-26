@@ -164,7 +164,7 @@ pub(crate) async fn climb(
                 let _ = fetch.connect(event)?;
             }
             () = fetch.holds.lapsed() => {}
-            Some(stepped) = files.step() => stepped?,
+            stepped = files.step() => stepped?,
             Some(finished) = OptionFuture::from(job.as_mut()) => {
                 job = None;
                 let (work, done) = finished?;

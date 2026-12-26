@@ -87,10 +87,9 @@ pub enum Peer {
 }
 
 impl Peer {
-    /// Its answer after `elapsed` was accepted: one well within the protocol's `timeout` allows
-    /// one request more.
+    /// Its answer after `elapsed` was accepted.
     pub(crate) fn accepted(&mut self, elapsed: Duration, timeout: Duration) {
-        let allowed = self.allowed() + usize::from(elapsed < timeout / 2);
+        let allowed = allowed(self.allowed(), elapsed, timeout);
         *self = Self::Served { latency: elapsed, allowed };
     }
 
@@ -123,11 +122,9 @@ impl Peer {
 }
 
 /// The requests that may be in flight at once to a peer `allowed` so many, once its answer after
-/// `elapsed` was accepted: one more where that took less than an eighth of the protocol's
-/// `timeout`. The answers under way at that point raise it too, so its queue takes up to a
-/// quarter of the timeout, and a connection that becomes slower still answers in time.
+/// `elapsed` was accepted: one more where that is well within the protocol's `timeout`.
 pub(crate) fn allowed(allowed: usize, elapsed: Duration, timeout: Duration) -> usize {
-    allowed + usize::from(elapsed < timeout / 8)
+    allowed + usize::from(elapsed < timeout / 2)
 }
 
 /// The peer of `connected` to ask first, of those `flying` gives the number of requests in flight
