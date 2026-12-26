@@ -163,7 +163,8 @@ impl Operation for StateCodeRequest {
 /// If the form is not yet compiled on disk, the node queues compilation once on its background
 /// `nice +10` `"runtime-forms"` thread (bumping `SharedPage::forms_seq` on completion or failure)
 /// and immediately replies `Err(WireError::FormPending)` with no FD. If background compilation
-/// failed for `code_hash`, the next `StateForm` replies `Err(WireError::InvalidForm(..))`.
+/// failed for `code_hash`, the next `StateForm` replies `Err(WireError::InvalidForm(..))`, or
+/// `Err(WireError::Blockchain(WireBlockchainError::VersionInvalid(..)))` for code the workers cannot run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct StateFormRequest {
     /// BLAKE2-256 content hash of the runtime code returned by `StateCode`.

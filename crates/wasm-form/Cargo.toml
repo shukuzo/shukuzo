@@ -13,7 +13,10 @@ bench = false
 [dependencies]
 shukuzo-platform.workspace = true
 tempfile.workspace = true
-wasmtime = { workspace = true, features = ["cranelift", "runtime"] }
+wasmtime = { workspace = true, features = ["runtime", "std"] }
+
+[dev-dependencies]
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "std"] }
 
 [lints]
 workspace = true

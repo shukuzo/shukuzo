@@ -174,8 +174,7 @@ impl core::fmt::Debug for Materialized {
 
 impl Materialized {
     /// The block of `header` and `hash` whose transition over `parent` is `update`, refused unless
-    /// its root is the header's: its merkle delta, payload and tries, held above `parent`, with
-    /// the code its state holds prepared where it is not `parent`'s.
+    /// its root is the header's: its merkle delta, payload and tries, held above `parent`.
     pub(crate) fn build(
         parent: &BlockTrie,
         header: Header,
@@ -202,11 +201,6 @@ impl Materialized {
         let changes = Arc::new(changes);
         let previous = parent.flat().code_hash()?;
         let code = crate::code::history::changed(&changes)?.unwrap_or(previous);
-        if let Some(identity) = &code
-            && code != previous
-        {
-            parent.prepare_written(&changes, identity)?;
-        }
         let overlay = crate::state::BlockOverlay::new(
             Arc::clone(parent.flat().overlay()),
             Arc::clone(&changes),
@@ -232,12 +226,12 @@ impl Materialized {
     pub(crate) fn try_new(state: &BlockTrie, mut block: Unfinalized) -> Result<Self, StoreError> {
         let update = Self::canonical(state, &mut block)?;
         let hash = block.header.hash();
-        Self::build(state, block.header, &hash, block.version, update)
+        Self::build(state, block.header, &hash, block.version, update)?.executable(state)
     }
 
     /// `header`'s rows as their source recorded them, materialized over its parent `state`: refused
     /// unless the root is the header's and canonicalizing keeps every row as received. The state
-    /// version is the parent runtime's.
+    /// version is the parent runtime's. Code it writes is prepared once a block runs on it.
     pub fn received(
         state: &BlockTrie,
         header: Header,
@@ -264,14 +258,14 @@ impl Materialized {
         let (update, version) = result.into_parts();
         let update = update
             .canonicalized(version, &|node, prefix| state.flat().node(None, node, &prefix))?;
-        Self::build(state, header, hash, version, update)
+        Self::build(state, header, hash, version, update)?.executable(state)
     }
 
     /// Replays the stored rows of `changes` over `parent`, checks the header root and derives the
     /// merkle delta and tries from that update, as import built them from the same transition: no
     /// block's nodes are stored, and the recorded merkle rows are not read. The stored rows are a
-    /// state difference, which canonicalizing leaves as they are. Its code is prepared as
-    /// [`Self::build`] prepares it, so a binary that cannot prepare it loads no state of the block.
+    /// state difference, which canonicalizing leaves as they are. A binary that cannot prepare
+    /// its code loads no state of the block.
     pub(crate) fn reloaded(
         parent: &BlockTrie,
         header: Header,
@@ -289,7 +283,7 @@ impl Materialized {
         // record's fault, not the block's.
         let result = Self::build(parent, header, &hash, changes.version(), update);
         let Err(StoreError::StateRootMismatch { block: _, found: _ }) = result else {
-            return result;
+            return result?.executable(parent);
         };
         Err(StoreError::RecordMismatch)
     }
@@ -310,6 +304,12 @@ impl Materialized {
         let head = self.overlay.head().cloned().expect("a held parent's child has tries");
         held.commit(&self.header.parent_hash, &self.hash, &self.changes, head)
             .expect("the finalized head and each block with state that the tree keeps are held")
+    }
+
+    /// This block with the code it writes over `parent` prepared, since its child may run it.
+    fn executable(self, parent: &BlockTrie) -> Result<Self, StoreError> {
+        parent.prepare_written(&self.changes, self.code.as_ref())?;
+        Ok(self)
     }
 
     /// `block`'s update over its parent's `state`: the root computed over its supplied changes,

@@ -117,13 +117,8 @@ const SDK_DATABASE_CACHE: usize = 1024;
 /// Concurrent runtime calls admitted across all runtimes, matching sc-cli's default per-runtime
 /// count (`RuntimeParams`, 8), with one slot reserved for on-chain work.
 const HEAD_INSTANCES: usize = 8;
-/// Linked runtimes kept by the executor, matching the store's code bound.
-const RUNTIME_CACHE: u8 = {
-    let [runtimes @ 1..=u8::MAX, 0, 0, 0] = shukuzo_store::runtime::RUNTIMES.to_le_bytes() else {
-        panic!("the store runtime bound fits in 1..=u8::MAX");
-    };
-    runtimes
-};
+/// Linked runtimes kept by the executor: the head's, and the other side of an upgrade.
+const RUNTIME_CACHE: u8 = 2;
 
 /// The data directory's names for the peer key and the keystore, as the SDK's node names them.
 const NETWORK_DIRECTORY: &str = "network";

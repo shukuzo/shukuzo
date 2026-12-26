@@ -18,7 +18,7 @@ use sp_core::{Pair as _, ecdsa, ed25519, sr25519};
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::{FunctionContext as _, HostFunctions as _};
 
-use crate::{CallError, Executor};
+use crate::{CallError, Executor, FormError};
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
@@ -1124,7 +1124,7 @@ fn stopping_leaves_the_running_compile() {
     drop(executor);
     let Err(error) = queued.wait(None) else { panic!("compiled queued code") };
     assert!(
-        matches!(&*error, sc_executor::error::WasmError::Other(message) if message == "runtime compiler stopped")
+        matches!(&error, FormError::MissingForm(source) if format!("{source}").contains("runtime compiler stopped"))
     );
     release.send(()).unwrap();
     drop(first.wait(None).unwrap());
@@ -1146,13 +1146,13 @@ fn a_failed_install_can_be_requested_again() {
         .unwrap();
     let Err(error) = first.wait(None) else { panic!("installed through a file") };
     assert!(
-        matches!(&*error, sc_executor::error::WasmError::Other(message) if message.contains("cannot access compiled runtime"))
+        matches!(&error, FormError::MissingForm(source) if format!("{source}").contains("cannot access compiled runtime"))
     );
     std::fs::remove_file(cache).unwrap();
     let next = executor.worker_form(&hash, || Ok(Arc::from(tagged(3)))).unwrap();
     drop(next.wait(None).unwrap());
     let Err(old) = first.wait(None) else { panic!("the first result changed") };
-    assert!(Arc::ptr_eq(&error, &old));
+    assert_eq!(format!("{error}"), format!("{old}"));
 }
 
 #[test]

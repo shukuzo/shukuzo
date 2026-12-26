@@ -1797,6 +1797,57 @@ async fn metadata_answers_as_the_sdk() {
     node.shutdown().await;
 }
 
+/// Every call that waits for the form of code the workers cannot run ends in the SDK client's
+/// refusal of that code, while its recorded version still answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_without_a_form_is_refused_as_the_sdk_refuses_it() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let node = start(directory.path(), &genesis_document(), &["--sync=full"], None);
+    let code = metadata_runtime(2, None, Some(named_metadata("Typed")));
+    let missing = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let executor = sc_executor::WasmExecutor::<shukuzo_executor::HostFunctions>::builder().build();
+    let refused = sc_executor::RuntimeVersionOf::runtime_version(
+        &executor,
+        &mut sp_state_machine::BasicExternalities::default(),
+        &sp_core::traits::RuntimeCode {
+            code_fetcher: &sp_core::traits::WrappedRuntimeCode(missing.as_slice().into()),
+            hash: vec![0],
+            heap_pages: None,
+        },
+    )
+    .unwrap_err();
+    let expected = ErrorObjectOwned::from(sc_rpc_api::state::error::Error::Client(Box::new(
+        sp_blockchain::Error::VersionInvalid(format!("{refused}")),
+    )));
+    // reason: import refuses such code, so its form is refused under the identity of code that runs.
+    let form = node
+        .store
+        .chain()
+        .executor()
+        .worker_form(&BlakeTwo256::hash(&code).0, move || Ok(Arc::from(missing)))
+        .unwrap();
+    let block = node.import(
+        &generated::genesis(),
+        &mut genesis_state(),
+        writes(None, &[(well_known_keys::CODE, Some(&code))]),
+        NewBlockState::Best,
+    );
+    let calls = futures::future::join_all(
+        (0..4).map(|_| node.call("state_getMetadata", json!([block.hash()]))),
+    );
+    for answer in calls.await {
+        let error: ErrorObjectOwned = serde_json::from_value(answer["error"].clone()).unwrap();
+        assert_eq!(error, expected);
+    }
+    assert!(form.wait(None).is_err());
+    let version = node.call("state_getRuntimeVersion", json!([block.hash()])).await;
+    assert_eq!(version["result"]["specVersion"], 2, "{version}");
+    node.shutdown().await;
+}
+
 /// Canonical metadata calls keep their exact SDK answers, including missing exports and
 /// arguments rejected by the selected code. Successful raw calls persist without requiring
 /// typed metadata.

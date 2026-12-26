@@ -3026,22 +3026,26 @@ fn opening_uses_the_heap_genesis_sets() {
     assert_eq!(compiled(cache.path()), 1);
 }
 
+/// A received block's code is compiled for its declarations alone, whose bytes no file keeps.
 #[test]
-fn admission_uses_the_heap_the_block_sets() {
-    let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
-    let code = large_runtime();
-    let states = [
-        BTreeMap::from([(well_known_keys::CODE.to_vec(), genesis)]),
-        BTreeMap::from([
-            (well_known_keys::CODE.to_vec(), code.clone()),
-            (well_known_keys::HEAP_PAGES.to_vec(), 100_u64.encode()),
-        ]),
-    ];
-    let (_directory, store, headers, _, _) = history(&states, 0, json!({}));
-    let parent = store.state().unwrap();
-    let changes = shukuzo_test_support::history::changes(&states[0], &states[1]);
-    let block = Materialized::received(&parent, headers[1].clone(), changes, Vec::new()).unwrap();
-    assert_eq!(block.code(&parent).unwrap(), Some(code));
+fn a_received_upgrade_writes_no_form() {
+    let codes = [scale_info::meta_type::<u32>(), scale_info::meta_type::<u64>()]
+        .map(|value| metadata_runtime(1, value, v14::StorageHasher::Identity));
+    let states = codes.clone().map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
+    let states = [states[0].clone(), states[1].clone(), states[1].clone()];
+    let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
+    drop(store);
+    let cache = shukuzo_test_utils::directory::scratch();
+    let store =
+        open_over(directory.path(), &document, None, &compiling(cache.path()), 64 << 20).unwrap();
+    advance_through(&store, &mut authority, &headers, &states);
+    assert_eq!(compiled(cache.path()), 1, "only the runtime of the open");
+    let runs = store.read_view().runtime_runs(&(1..=2), &mut Charge::default()).unwrap();
+    let identities: Vec<_> =
+        runs.iter().map(|run| run.resolution.as_ref().unwrap().identity).collect();
+    let recorded =
+        codes.map(|code| Code::try_new(&code, &executor()).unwrap().metadata().unwrap().identity());
+    assert_eq!(identities, recorded);
 }
 
 #[test]

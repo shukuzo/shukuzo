@@ -670,7 +670,13 @@ impl BlockTrie {
     /// The selected runtime admitted by the SDK under this state's execution settings.
     pub fn execution_code(&self) -> Result<Selection, StoreError> {
         let flat = self.flat();
-        code::execution_code(&flat.chain, &flat.runtimes, flat)
+        code::validated(&flat.chain, &flat.runtimes, flat, runtime::Code::validate_execution)
+    }
+
+    /// [`Self::execution_code`] for a call the workers run, which links no runtime here.
+    pub fn callable_code(&self) -> Result<Selection, StoreError> {
+        let flat = self.flat();
+        code::validated(&flat.chain, &flat.runtimes, flat, runtime::Code::validate_call)
     }
 
     /// The runtime code selected for this state.
@@ -679,11 +685,11 @@ impl BlockTrie {
         code::select(&flat.chain, &flat.runtimes, flat)
     }
 
-    /// Prepares the code `identity` that a child's `changes` write over this state.
+    /// Prepares the code `identity` that a child's `changes` write over this state, if any.
     pub(crate) fn prepare_written(
         &self,
         changes: &Arc<Changes>,
-        identity: &H256,
+        identity: Option<&H256>,
     ) -> Result<(), StoreError> {
         let flat = self.flat();
         code::prepare_written(&flat.chain, &flat.runtimes, flat, changes, identity)

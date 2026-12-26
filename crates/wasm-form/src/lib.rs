@@ -38,18 +38,10 @@ impl Directory {
         }
     }
 
-    /// Installs a compiled module without changing an existing mapping.
-    pub fn compile(&self, engine: &Engine, name: &str, wasm: &[u8]) -> wasmtime::Result<Module> {
-        self.install(engine, name, wasm)?;
-        self.link(engine, name)
-    }
-
-    /// Installs a worker module without linking it in the node.
-    pub fn install(&self, engine: &Engine, name: &str, wasm: &[u8]) -> wasmtime::Result<()> {
-        let bytes = engine.precompile_module(wasm)?;
+    /// Installs the bytes of a compiled module without changing an existing mapping.
+    pub fn install(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(self.path())?;
-        self.write(&self.module(name)?, &bytes)?;
-        Ok(())
+        self.write(&self.module(name)?, bytes)
     }
 
     /// Publishes the version once the module has linked.
@@ -148,7 +140,8 @@ mod tests {
     fn a_received_form_links_from_its_read_only_descriptor() {
         let directory = crate::Directory::temporary().unwrap();
         let engine = wasmtime::Engine::default();
-        directory.install(&engine, "empty", b"\0asm\x01\0\0\0").unwrap();
+        let bytes = engine.precompile_module(b"\0asm\x01\0\0\0").unwrap();
+        directory.install("empty", &bytes).unwrap();
         let file = directory.open("empty").unwrap();
         let descriptor = file.file().try_clone().unwrap();
         drop(file);

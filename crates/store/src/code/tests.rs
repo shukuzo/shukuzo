@@ -1138,6 +1138,22 @@ fn heap_pages_identities_follow_their_kept_sources() {
     assert!(pruned < recorded, "{pruned} of {recorded} rows");
 }
 
+/// Code that fits only under the heap its block sets is prepared for the block's child.
+#[test]
+fn imported_code_is_prepared_under_the_heap_its_block_sets() {
+    let large = wat::parse_str(r#"(module (memory (export "memory") 64000))"#).unwrap();
+    let version = shukuzo_test_support::runtime::version("large", 2, 1, &[("Core", 4)]);
+    let input = Input {
+        codes: [kept::runtime(false), shukuzo_test_support::runtime::embedded(large, &version)],
+        ..Input::kept(0)
+    };
+    let written = |number| number == 1;
+    let pages = |number| written(number).then(|| 100_u64.encode());
+    let (_directory, store, codes) =
+        coded(input, |number| usize::from(written(number)), &[], pages, 1, None, 32);
+    assert_eq!(store.state().unwrap().code().unwrap().code().blob(), codes[1]);
+}
+
 /// The rows `heappages/1` holds before and after blocks pruning of `window`, over the `writes`.
 fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize) {
     let (blocks_per_file, head) = (32, 200);

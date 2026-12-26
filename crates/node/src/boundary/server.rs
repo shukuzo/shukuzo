@@ -22,7 +22,6 @@ use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use sc_consensus_manual_seal::EngineCommand;
 use sc_consensus_manual_seal::rpc::{ManualSeal, ManualSealApiServer as _};
-use sc_executor::error::WasmError;
 use sc_rpc::author::AuthorApiServer as _;
 use sc_rpc::system::{self, SystemApiServer as _};
 use sc_rpc_api::DenyUnsafe;
@@ -32,7 +31,7 @@ use sc_utils::mpsc::TracingUnboundedSender;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::scale;
-use shukuzo_executor::PendingForm;
+use shukuzo_executor::{FormError, PendingForm};
 use shukuzo_store::frame::{self, FrameError, Frames, ReadGate, ReplyKind};
 use shukuzo_store::runtime::RecordedVersion;
 use shukuzo_store::{Store, StoreError, ethereum};
@@ -211,10 +210,14 @@ impl ChainEventLog {
     }
 }
 
-fn map_form_outcome(outcome: Result<FormFile, Arc<WasmError>>) -> Result<File, WireError> {
+fn map_form_outcome(outcome: Result<FormFile, FormError>) -> Result<File, WireError> {
     match outcome {
         Ok(form) => Ok(File::from(form)),
-        Err(error) => Err(WireError::InvalidForm(format!("{error}"))),
+        // reason: the SDK's client reports code it cannot run by the version it cannot read from it.
+        Err(FormError::Refused(error)) => {
+            Err(WireError::Blockchain(WireBlockchainError::VersionInvalid(format!("{error}"))))
+        }
+        Err(FormError::MissingForm(error)) => Err(WireError::InvalidForm(format!("{error}"))),
     }
 }
 
@@ -275,7 +278,7 @@ impl FormTracker {
         code_hash: &[u8; wire::CODE_HASH_BYTES],
         pending: PendingForm,
         page: Option<Arc<SharedPageWriter>>,
-    ) -> Option<Result<FormFile, Arc<WasmError>>> {
+    ) -> Option<Result<FormFile, FormError>> {
         let mut watched = self.watched.lock();
         match watched.entry(*code_hash) {
             Entry::Occupied(entry) => {
@@ -1244,7 +1247,7 @@ fn handle_state_code(
 ) -> Result<StateCodeReply, WireError> {
     let trie = open_state(store, &op.block)?;
     let root = *trie.root();
-    let selected = trie.execution_code().map_err(map_code_error)?;
+    let selected = trie.callable_code().map_err(map_code_error)?;
     let code = selected.code();
     let code_hash = code.hash();
     charge.grow(code.version().encoded_size()).map_err(map_memory_error)?;
@@ -1821,8 +1824,8 @@ mod tests {
         PoolReadyRequest, PoolRemoveRequest, PoolSnapshotRequest, PoolStatusesRequest,
         PoolSubmitRequest, ServiceCallReply, ServiceCallRequest, StateAvailability,
         StateCodeRequest, StateGetBatchRequest, StatePageRequest, StorageChangesRequest,
-        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireError, WireRefusal,
-        WireTransactionSource,
+        TransitionKeysRequest, TxStatus, TxStatusOutcome, WireBlockOrigin, WireBlockchainError,
+        WireError, WireRefusal, WireTransactionSource,
     };
     use crate::boundary::{
         self, BoundaryClient, BoundaryError, BoundaryPool, LaneCounts, OnFatal, UnsafeGate,
@@ -2490,7 +2493,7 @@ mod tests {
                 vec![Vec::from(b"k_alpha"), Vec::from(b"k_beta"), Vec::from(b"k_gamma")]
             );
 
-            // StateCode (no FD) + non-waiting StateForm (FormPending -> Ok + FD, InvalidForm).
+            // StateCode (no FD) + non-waiting StateForm (FormPending -> Ok + FD, refused code).
             let code_reply = client.call(StateCodeRequest { block: block_hash }).unwrap();
             assert_eq!(code_reply.root, header.state_root);
 
@@ -2517,8 +2520,13 @@ mod tests {
             assert!(invalid_pending.wait(None).is_err());
             let invalid_err = client.state_form(&invalid_hash).unwrap_err();
             assert!(
-                matches!(invalid_err, BoundaryError::Remote(WireError::InvalidForm(_))),
-                "refused wasm must return WireError::InvalidForm, got {invalid_err:?}"
+                matches!(
+                    invalid_err,
+                    BoundaryError::Remote(WireError::Blockchain(
+                        WireBlockchainError::VersionInvalid(_)
+                    ))
+                ),
+                "refused wasm must be reported as the SDK reports it, got {invalid_err:?}"
             );
 
             // Per-tx watched status lifecycle: unwatched -> Missing; watched -> terminal cleanup -> Missing.
@@ -3354,9 +3362,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             unknown,
-            BoundaryError::Remote(WireError::Blockchain(wire::WireBlockchainError::UnknownBlock(
-                _
-            )))
+            BoundaryError::Remote(WireError::Blockchain(WireBlockchainError::UnknownBlock(_)))
         ));
 
         let repeated_big = vec![b"big".to_vec(); (boundary::CALL_BYTES / (5 << 20)) + 2];

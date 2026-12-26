@@ -33,8 +33,9 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{OverlayedChanges, StateMachine, StorageProof, TrieBackendBuilder};
 
 use crate::boundary::BoundaryError;
-use crate::boundary::wire::{self, StateCodeReply, WireError};
+use crate::boundary::wire::{self, StateCodeReply, WireBlockchainError, WireError};
 use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie};
+use crate::rpc::remote::cache::FlightError;
 use crate::rpc::remote::metadata::{Form, Metadata};
 
 /// One runtime call's heap holds at most this part of the process's budget, so that a call which
@@ -70,7 +71,7 @@ enum LoadProgress {
     #[default]
     Pending,
     Ready(Arc<Linked>),
-    Failed(String),
+    Failed(FlightError),
 }
 
 #[derive(Default)]
@@ -92,8 +93,8 @@ impl FormLoad {
             match &*state {
                 LoadProgress::Pending => self.done.wait(&mut state),
                 LoadProgress::Ready(linked) => return Ok(Arc::clone(linked)),
-                LoadProgress::Failed(message) => {
-                    return Err(Box::new(sp_blockchain::Error::Backend(message.clone())));
+                LoadProgress::Failed(error) => {
+                    return Err(Box::new(error.clone().into_blockchain_error()));
                 }
             }
         }
@@ -131,9 +132,7 @@ impl Drop for LoadCleanup<'_> {
     fn drop(&mut self) {
         if !self.completed {
             let _ = self.forms.lock().in_flight.remove(&self.code_hash);
-            self.load.complete(LoadProgress::Failed(String::from(
-                "runtime form fetch aborted before completion",
-            )));
+            self.load.complete(LoadProgress::Failed(FlightError::Aborted));
         }
     }
 }
@@ -429,8 +428,9 @@ impl RemoteCallExecutor {
                 Ok(linked)
             }
             Err(error) => {
-                cleanup.finish(LoadProgress::Failed(format!("{error}")));
-                Err(error)
+                let error = FlightError::Boundary(Arc::new(error));
+                cleanup.finish(LoadProgress::Failed(error.clone()));
+                Err(Box::new(error.into_blockchain_error()))
             }
         }
     }
@@ -438,7 +438,7 @@ impl RemoteCallExecutor {
     fn fetch_and_link_form(
         &self,
         code_hash: &[u8; wire::CODE_HASH_BYTES],
-    ) -> Result<Arc<Linked>, Box<sp_blockchain::Error>> {
+    ) -> Result<Arc<Linked>, BoundaryError> {
         // Bound: each FormPending iteration waits for a strictly higher forms_seq until compiled or failed.
         loop {
             let seen_seq = self.backend.blockchain().snapshot().forms_seq;
@@ -446,14 +446,16 @@ impl RemoteCallExecutor {
                 Ok(passed) => {
                     let form = (self.receive_form)(code_hash, File::from(passed));
                     let linked = self.worker.link(form).map_err(|error| {
-                        Box::new(sp_blockchain::Error::Backend(format!("{error}")))
+                        BoundaryError::Remote(WireError::Blockchain(WireBlockchainError::Backend(
+                            format!("{error}"),
+                        )))
                     })?;
                     return Ok(Arc::new(linked));
                 }
                 Err(BoundaryError::Remote(WireError::FormPending)) => {
                     self.wait_for_forms_seq(seen_seq);
                 }
-                Err(error) => return Err(Box::new(error.into_blockchain_error())),
+                Err(error) => return Err(error),
             }
         }
     }

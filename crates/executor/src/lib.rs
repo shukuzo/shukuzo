@@ -131,6 +131,29 @@ pub struct Linked {
 #[derive(Clone)]
 pub struct PendingForm(Arc<form::Completion>);
 
+/// Why a code has no form for the workers.
+#[derive(Debug, Clone)]
+pub enum FormError {
+    /// The form could not be made or read; a later request makes it again.
+    MissingForm(Arc<WasmError>),
+    /// The workers cannot run the code.
+    Refused(Arc<WasmError>),
+}
+
+impl fmt::Display for FormError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::MissingForm(source) | Self::Refused(source)) = self;
+        fmt::Display::fmt(source, f)
+    }
+}
+
+impl core::error::Error for FormError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        let (Self::MissingForm(source) | Self::Refused(source)) = self;
+        source.source()
+    }
+}
+
 struct Shared {
     /// One engine for every runtime: under a static heap no engine value depends on the runtime.
     linker: Linker<Bound<Guest, FixedView>>,
@@ -140,8 +163,6 @@ struct Shared {
     worker: Engine,
     compiler_weight: PeerWeight,
     forms: Mutex<form::Forms>,
-    /// The legacy version read's engine: the same values, with one pooling slot.
-    uncached: wasmtime::Config,
     runtimes: Mutex<Runtimes>,
     instances: Instances,
     /// `HeapAllocStrategy::Static { extra_pages }`.
@@ -267,6 +288,14 @@ struct Preparing {
 }
 
 impl Runtimes {
+    fn new(kept: NonZeroU32) -> Self {
+        Self {
+            ready: LruMap::with_hasher(ByLength::new(kept.get()), BuildHasherDefault::new()),
+            preparing: HashMap::with_hasher(BuildHasherDefault::new()),
+            refused: HashMap::with_hasher(BuildHasherDefault::new()),
+        }
+    }
+
     /// Records what ended the preparation of `id`, for later calls and in `state` for the callers
     /// already waiting on it.
     fn settle(
@@ -542,8 +571,6 @@ impl Executor {
             );
         }
         let _ = config.memory_init_cow(copy_on_write);
-        let mut uncached = config.clone();
-        let _ = uncached.allocation_strategy(pooling(1));
         let _ = config.allocation_strategy(pooling(instances.get()));
         let worker = engine(compiler().parallel_compilation(rayon::current_num_threads() > 1))?;
         let engine = engine(&config)?;
@@ -561,24 +588,53 @@ impl Executor {
                 worker,
                 compiler_weight,
                 forms: Mutex::default(),
-                uncached,
-                runtimes: Mutex::new(Runtimes {
-                    ready: LruMap::with_hasher(
-                        ByLength::new(runtimes.get()),
-                        BuildHasherDefault::new(),
-                    ),
-                    preparing: HashMap::with_hasher(BuildHasherDefault::new()),
-                    refused: HashMap::with_hasher(BuildHasherDefault::new()),
-                }),
-                instances: Instances {
-                    count: instances.get(),
-                    taken: Mutex::new(0),
-                    onchain: Condvar::new(),
-                    offchain: Condvar::new(),
-                },
+                runtimes: Mutex::new(Runtimes::new(runtimes)),
+                instances: Instances::new(instances),
                 heap_pages,
             }),
         })
+    }
+
+    /// An executor for one code that no block runs yet: it keeps that one module in memory and
+    /// writes no file.
+    pub fn in_memory(&self) -> Result<Self, WasmError> {
+        let mut config = compiler();
+        let _ = config.memory_init_cow(false);
+        let _ = config.allocation_strategy(pooling(1));
+        let shared = &*self.shared;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                linker: linker(&engine(&config)?)?,
+                directory: None,
+                found: Mutex::default(),
+                worker: shared.worker.clone(),
+                compiler_weight: shared.compiler_weight,
+                forms: Mutex::default(),
+                runtimes: Mutex::new(Runtimes::new(NonZeroU32::MIN)),
+                instances: Instances::new(NonZeroU32::MIN),
+                heap_pages: shared.heap_pages,
+            }),
+        })
+    }
+
+    /// Whether the runtime `hash` names is compiled for this executor's own heap.
+    pub fn holds(&self, hash: &[u8; form::HASH_BYTES]) -> Result<bool, WasmError> {
+        let shared = &*self.shared;
+        let id = Id { code_hash: hash.as_slice(), heap_pages: shared.heap_pages };
+        if shared.runtimes.lock().ready.peek(&id).is_some() {
+            return Ok(true);
+        }
+        match &shared.directory {
+            Some(directory) => {
+                Ok(form::Form::new(directory, hash, shared.heap_pages).version()?.is_some())
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Whether the workers' heap holds what the SDK gives a call under the state's `heap_pages`.
+    pub fn heap_suffices(&self, heap_pages: Option<u64>) -> bool {
+        self.pages(heap_pages) <= self.shared.heap_pages
     }
 
     /// Queues an authenticated runtime once, leaving the caller free to release its read permit.
@@ -723,13 +779,13 @@ impl Executor {
         export_name: &str,
         call_data: &[u8],
     ) -> Result<Vec<u8>, CallError> {
-        let engine = engine(&self.shared.uncached).map_err(CallError::CreateModule)?;
+        let executor = self.in_memory().map_err(CallError::CreateModule)?;
+        let linker = &executor.shared.linker;
         let binary = sized(runtime_blob, Heap::Fixed(self.shared.heap_pages))
             .map_err(CallError::CreateModule)?;
-        let module = Module::new(&engine, binary)
+        let module = Module::new(linker.engine(), binary)
             .map_err(|error| CallError::CreateModule(format_module_error(&error)))?;
-        let linker = linker::<FixedView>(&engine).map_err(CallError::CreateModule)?;
-        let instance_pre = instance_pre(&linker, &module, missing)
+        let instance_pre = instance_pre(linker, &module, missing)
             .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
             ext,
@@ -905,6 +961,15 @@ impl Runtime {
 }
 
 impl Instances {
+    fn new(count: NonZeroU32) -> Self {
+        Self {
+            count: count.get(),
+            taken: Mutex::new(0),
+            onchain: Condvar::new(),
+            offchain: Condvar::new(),
+        }
+    }
+
     fn offchain_limit(&self) -> u32 {
         (self.count - 1).max(1)
     }

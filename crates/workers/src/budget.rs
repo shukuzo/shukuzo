@@ -8,13 +8,6 @@ use std::path::{Path, PathBuf};
 
 use crate::pool;
 
-/// Further runtimes an archive's calls can make the node keep beside the head's own.
-pub const ARCHIVE_RUNTIMES: usize = 15;
-
-/// Further runtimes a node keeping a window of recent states needs: such a window crosses one
-/// upgrade.
-pub const WINDOW_RUNTIMES: usize = 1;
-
 /// Connections the node serves by default on a host with room for them.
 pub const MOST_CONNECTIONS: u32 = 10_000;
 
@@ -32,7 +25,7 @@ pub const SMALL_RESERVE_BYTES: usize = 16 << 20;
 /// cache and the head's runtimes.
 const NODE_HEAP_BYTES: usize = 948 << 20;
 
-/// Private memory of one more cached runtime, measured.
+/// Private memory of the runtime the node keeps beside the head's, measured.
 const RUNTIME_BYTES: usize = 30 << 20;
 
 /// One history answer to each of the 8 outgoing, 32 incoming and 100 incoming light peers.
@@ -193,8 +186,6 @@ impl fmt::Display for Source {
 pub struct Needs {
     /// CPUs available to the node.
     pub cpus: NonZero<usize>,
-    /// Further runtimes the kept states need: [`ARCHIVE_RUNTIMES`] or [`WINDOW_RUNTIMES`].
-    pub runtimes: usize,
     /// Files the store keeps open.
     pub store_files: usize,
     /// `--query-memory`.
@@ -291,7 +282,7 @@ impl MemoryPlan {
     ) -> Result<Self, BudgetError> {
         let node = [
             Term { name: "node heap", bytes: NODE_HEAP_BYTES },
-            Term { name: "cached runtimes", bytes: needs.runtimes.saturating_mul(RUNTIME_BYTES) },
+            Term { name: "cached runtimes", bytes: RUNTIME_BYTES },
             Term { name: "history answers", bytes: HISTORY_BYTES },
             Term { name: "transaction pool", bytes: TRANSACTIONS_BYTES },
             Term { name: "boundary frames", bytes: BOUNDARY_BYTES },
@@ -584,7 +575,6 @@ mod tests {
     fn needs(cpus: usize) -> Needs {
         Needs {
             cpus: NonZero::new(cpus).unwrap(),
-            runtimes: budget::ARCHIVE_RUNTIMES,
             store_files: 500,
             query_memory: None,
             connections: None,
@@ -599,15 +589,15 @@ mod tests {
     fn hosts_get_the_connections_and_query_memory_they_have_room_for() {
         for cpus in [1, 4, 8, 16, 32, 64] {
             let small = plan(&needs(cpus), 4 * GIB).unwrap();
-            assert_eq!(small.connections, 3476);
-            assert!(small.query_memory > 1300 << 20);
+            assert_eq!(small.connections, 4207);
+            assert!(small.query_memory > 1600 << 20);
             for gib in [8, 16, 64] {
                 assert_eq!(plan(&needs(cpus), gib * GIB).unwrap().connections, 10_000);
             }
         }
         let refused = plan(&needs(4), 2 * GIB).unwrap_err().to_string();
-        assert!(refused.contains("cached runtimes 471859200, "), "{refused}");
-        assert!(refused.contains("query memory 0, of which serving needs "), "{refused}");
+        assert!(refused.contains("cached runtimes 31457280, "), "{refused}");
+        assert!(refused.contains("query memory 385675264, of which serving needs "), "{refused}");
     }
 
     #[test]
@@ -654,7 +644,7 @@ mod tests {
             asked(Some(room), None),
             asked(Some(64 << 20), None),
             asked(None, Some(40_000)),
-            asked(Some(4 * GIB), Some(12_000)),
+            asked(Some(4 * GIB), Some(13_000)),
         ] {
             assert!(matches!(plan(&needs, host), Err(BudgetError::MemoryExceeded(_))));
         }
@@ -676,7 +666,6 @@ mod tests {
     #[test]
     fn extreme_needs_are_refused() {
         let extreme = Needs {
-            runtimes: usize::MAX,
             query_memory: Some(usize::MAX),
             connections: NonZero::new(u32::MAX),
             ..needs(64)

@@ -92,17 +92,16 @@ pub(crate) fn select(
     Ok(Selection::new(chain, runtimes, number, code))
 }
 
-pub(crate) fn execution_code(
+/// The code selected for `state` once `validate` admits it under the state's heap setting.
+pub(crate) fn validated(
     chain: &Chain,
     runtimes: &runtime::Cache,
     state: &FlatStorage,
+    validate: fn(&Code, Option<u64>) -> Result<(), StoreError>,
 ) -> Result<Selection, StoreError> {
-    let (number, code) = original(runtimes, state)?;
-    let selected = Selection::new(chain, runtimes, number, code);
+    let selected = select(chain, runtimes, state)?;
     let value = state.get(None, well_known_keys::HEAP_PAGES)?;
-    selected
-        .code()
-        .validate_execution(heap_pages(value.as_ref().map(|value| value.bytes.as_slice())))?;
+    validate(selected.code(), heap_pages(value.as_ref().map(|value| value.bytes.as_slice())))?;
     Ok(selected)
 }
 
@@ -123,16 +122,17 @@ pub(crate) fn prepare_blob(
     Ok(())
 }
 
-/// Prepares the code a block writes under its new heap setting.
+/// Prepares the code `identity` a block writes, if it writes any, under its new heap setting.
 pub(crate) fn prepare_written(
     chain: &Chain,
     runtimes: &runtime::Cache,
     parent: &FlatStorage,
     changes: &Arc<crate::changes::Changes>,
-    identity: &H256,
+    identity: Option<&H256>,
 ) -> Result<(), StoreError> {
-    // reason: a changed code identity names the block's own write of `:code`.
-    let bytes = history::written_code(changes).expect("the block writes its code");
+    let (Some(identity), Some(bytes)) = (identity, history::written_code(changes)) else {
+        return Ok(());
+    };
     let pages = match history::heap_pages_changed(changes) {
         Some(pages) => pages,
         None => heap_pages(

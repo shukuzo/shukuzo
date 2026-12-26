@@ -1689,11 +1689,10 @@ fn runtime_calls_share_the_head_cache_across_upgrades() {
             &[spec::fork(0, (genesis.hash(), 0))],
         ))
         .unwrap();
-        let (mut config, command) =
+        let (config, command) =
             node::configuration(&document, directory.path(), &["--sync=full"], 32);
-        assert_eq!(config.executor.runtime_cache_size, 16);
+        assert_eq!(config.executor.runtime_cache_size, 2);
         assert_eq!(config.executor.max_runtime_instances, 8);
-        config.executor.runtime_cache_size = 2;
         let (store, storage) = node::store(&config, &command, &document).unwrap();
         let mut service =
             service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();

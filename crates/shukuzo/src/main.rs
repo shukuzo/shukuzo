@@ -1440,29 +1440,12 @@ fn pool_limits(query_memory: usize, cpus: core::num::NonZero<usize>) -> Limits {
 }
 
 #[cfg(target_os = "linux")]
-fn pre_plan_runtimes(run: &cli::Run) -> usize {
-    if matches!(
-        run.pruning.states,
-        Some(cli::pruning::Mode::Archive | cli::pruning::Mode::ArchiveCanonical)
-    ) {
-        shukuzo_workers::budget::ARCHIVE_RUNTIMES
-    } else {
-        shukuzo_workers::budget::WINDOW_RUNTIMES
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn store_memory_plan(
     store: &Store,
     cpus: core::num::NonZero<usize>,
     run: &cli::Run,
 ) -> Result<(shukuzo_workers::budget::MemoryPlan, shukuzo_workers::budget::Source), CommandError> {
-    let runtimes = if store.pruning().states.is_none() {
-        shukuzo_workers::budget::ARCHIVE_RUNTIMES
-    } else {
-        shukuzo_workers::budget::WINDOW_RUNTIMES
-    };
-    let plan = resolve_memory_plan(cpus, runtimes, store.open_file_count(), run)?;
+    let plan = resolve_memory_plan(cpus, store.open_file_count(), run)?;
     let source = if run.query_memory.is_some() {
         shukuzo_workers::budget::Source::Option
     } else {
@@ -1474,13 +1457,11 @@ fn store_memory_plan(
 #[cfg(target_os = "linux")]
 fn resolve_memory_plan(
     cpus: core::num::NonZero<usize>,
-    runtimes: usize,
     store_files: usize,
     run: &cli::Run,
 ) -> Result<shukuzo_workers::budget::MemoryPlan, CommandError> {
     Ok(shukuzo_workers::budget::MemoryPlan::resolve(&shukuzo_workers::budget::Needs {
         cpus,
-        runtimes,
         store_files,
         query_memory: run.query_memory,
         connections: run.rpc_max_connections,
@@ -1782,7 +1763,7 @@ async fn serve(
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(sc_service::TaskManager, Arc<Store>, service::consensus::Shutdown), CommandError> {
     announce_start(&config, run);
-    let pre_plan = resolve_memory_plan(startup.cpus, pre_plan_runtimes(run), 0, run)?;
+    let pre_plan = resolve_memory_plan(startup.cpus, 0, run)?;
     let (listeners, flight) = reserve(&mut config, run, &pre_plan)?;
     let (store, prepared) = open_store_for_serve(config, run, document, startup).await?;
     // reason: a failed start's report precedes the teardown that closes this store, so the start

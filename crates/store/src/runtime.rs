@@ -773,7 +773,12 @@ impl Cache {
             }
             None => None,
         };
-        let code = Code::authenticated(blob.as_ref(), hash, held, &self.executor, Weak::new())?;
+        let executor = if self.executor.holds(hash)? {
+            self.executor.clone()
+        } else {
+            self.executor.in_memory()?
+        };
+        let code = Code::authenticated(blob.as_ref(), hash, held, &executor, Weak::new())?;
         Ok(Some(Admitted::Executable(code)))
     }
 
@@ -928,6 +933,15 @@ impl Code {
     pub(crate) fn validate_execution(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
         let _ = version_of(&self.executor, &self.blob, &self.hash, heap_pages)?;
         Ok(())
+    }
+
+    /// [`Self::validate_execution`] for a call the workers run: the form they ask for refuses code
+    /// they cannot run, so only a heap larger than theirs is judged here.
+    pub(crate) fn validate_call(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
+        if self.executor.heap_suffices(heap_pages) {
+            return Ok(());
+        }
+        self.validate_execution(heap_pages)
     }
 
     /// Executes an export against the already built state, including a genesis trie.
