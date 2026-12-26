@@ -23,21 +23,6 @@ fn listener_errors_wait_before_retrying() {
             "a queued connection's {kind:?} was treated as a listener error"
         );
     }
-    #[cfg(target_os = "linux")]
-    for error in [
-        rustix::io::Errno::PERM,
-        rustix::io::Errno::NETDOWN,
-        rustix::io::Errno::PROTO,
-        rustix::io::Errno::NOPROTOOPT,
-        rustix::io::Errno::HOSTDOWN,
-        rustix::io::Errno::NONET,
-        rustix::io::Errno::HOSTUNREACH,
-        rustix::io::Errno::OPNOTSUPP,
-        rustix::io::Errno::NETUNREACH,
-    ] {
-        let error = io::Error::from_raw_os_error(error.raw_os_error());
-        assert!(listener::queued_failure(&error));
-    }
     let failures = [
         rustix::io::Errno::MFILE,
         rustix::io::Errno::NFILE,

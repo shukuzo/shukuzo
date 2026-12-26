@@ -178,6 +178,31 @@ pub fn unacknowledged<S: AsFd>(socket: S) -> bool {
     }
 }
 
+/// Whether `error`, from accepting a connection, is the network's word about one that waited. Only
+/// Linux gives that to the listener.
+pub fn is_network_failure(error: &Error) -> bool {
+    cfg_select! {
+        target_os = "linux" => matches!(
+            Errno::from_io_error(error),
+            Some(
+                Errno::PERM
+                    | Errno::NETDOWN
+                    | Errno::PROTO
+                    | Errno::NOPROTOOPT
+                    | Errno::HOSTDOWN
+                    | Errno::NONET
+                    | Errno::HOSTUNREACH
+                    | Errno::OPNOTSUPP
+                    | Errno::NETUNREACH
+            )
+        ),
+        target_os = "macos" => {
+            let _ = error;
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};

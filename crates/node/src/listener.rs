@@ -350,31 +350,7 @@ fn queued_failure(error: &io::Error) -> bool {
             | io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::Interrupted
-    ) || queued_network_failure(error.raw_os_error().map(Errno::from_raw_os_error))
-}
-
-// reason: the Linux kernel reports queued-connection network and firewall failures on the listener.
-#[cfg(target_os = "linux")]
-fn queued_network_failure(errno: Option<Errno>) -> bool {
-    matches!(
-        errno,
-        Some(
-            Errno::PERM
-                | Errno::NETDOWN
-                | Errno::PROTO
-                | Errno::NOPROTOOPT
-                | Errno::HOSTDOWN
-                | Errno::NONET
-                | Errno::HOSTUNREACH
-                | Errno::OPNOTSUPP
-                | Errno::NETUNREACH
-        )
-    )
-}
-
-#[cfg(not(target_os = "linux"))]
-fn queued_network_failure(_errno: Option<Errno>) -> bool {
-    false
+    ) || shukuzo_platform::socket::is_network_failure(error)
 }
 
 #[cfg(test)]
