@@ -6,6 +6,7 @@
 )]
 use core::cell::Cell;
 use core::task::{Context, Poll};
+use std::io::IoSliceMut;
 use std::sync::Arc;
 
 use shukuzo_core::memory::{Charge, MemoryError};
@@ -38,9 +39,42 @@ pub(crate) fn websocket_workspace(length: usize) -> usize {
     (1 + SDK_ID_COPIES) * length + OWNED_BYTES
 }
 
-pub(crate) fn poll_peek(stream: &TcpStream, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {
-    let mut byte = [0];
-    stream.poll_peek(cx, &mut tokio::io::ReadBuf::new(&mut byte))
+/// Whether the socket may have input: `true` as `receive` takes it.
+pub(crate) fn ready(stream: &TcpStream, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
+    stream.poll_read_ready(cx).map_ok(|()| true)
+}
+
+/// How far one receive may fill a buffer, and the credit that covers it.
+#[derive(Clone, Copy)]
+pub(crate) struct Room {
+    pub maximum: usize,
+    pub credit: usize,
+}
+
+fn would_block() -> std::io::Error {
+    // plainstyle-allow(io-error-constructor): a new variant would need mapping back to `WouldBlock`.
+    std::io::Error::from(std::io::ErrorKind::WouldBlock)
+}
+
+/// Reads what has arrived. Fewer bytes than there was room for are all of them, so the socket then
+/// waits for its next event without the read that would find it empty.
+pub(crate) fn read_arrived(
+    stream: &TcpStream,
+    room: &mut [IoSliceMut<'_>],
+) -> std::io::Result<usize> {
+    let length: usize = room.iter().map(|part| part.len()).sum();
+    let mut read = Err(would_block());
+    let cleared = stream.try_io(tokio::io::Interest::READABLE, || {
+        read = stream.try_read_vectored(room);
+        if read.as_ref().is_ok_and(|bytes| (1..length).contains(bytes)) {
+            Err(would_block())
+        } else {
+            Ok(())
+        }
+    });
+    // It only clears the readiness: `read` holds the outcome.
+    let _ = cleared.ok();
+    read
 }
 
 /// An input's bytes in the account of all inputs and in the root, which change together.
@@ -217,26 +251,22 @@ impl Buffer {
         Ok(())
     }
 
-    /// Reads no byte and allocates nothing until this read has credit.
+    /// Reads no byte and allocates nothing until this read has credit, and nothing more once
+    /// `ready` says the connection ends. The bytes after `room` go to `beyond`.
     /// A full root pauses this future; the connection still polls its call, output and stop.
     #[expect(
         clippy::disallowed_types,
         reason = "the pause flag is a bool the admission future and the connection task share on one thread"
     )]
-    pub(crate) async fn receive<Peek: FnMut(&mut Context<'_>) -> Poll<std::io::Result<usize>>>(
+    pub(crate) async fn receive<Ready: FnMut(&mut Context<'_>) -> Poll<std::io::Result<bool>>>(
         &mut self,
         stream: &TcpStream,
-        maximum: usize,
+        room: Room,
+        beyond: &mut [u8],
         budgets: &Budgets,
-        allowance: usize,
         paused: &Cell<bool>,
-        peek: Peek,
+        mut ready: Ready,
     ) -> std::io::Result<usize> {
-        if core::future::poll_fn(peek).await? == 0 {
-            return Ok(0);
-        }
-        self.admit(budgets, allowance, paused).await?;
-        paused.set(false);
         // Bound: wait for readiness after each WouldBlock until data, EOF, error or cancellation.
         loop {
             if !core::future::poll_fn(&mut ready).await? {
@@ -267,7 +297,9 @@ impl Buffer {
             admitted?;
             match self.try_receive(stream, room.maximum, beyond) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    core::future::poll_fn(|context| stream.poll_read_ready(context)).await?;
+                    if self.bytes.is_empty() {
+                        *self = Self::default();
+                    }
                 }
                 result => return result,
             }
@@ -321,18 +353,19 @@ impl Buffer {
         futures::future::Either::Right(Box::into_pin(admission))
     }
 
-    /// The one immediate drain used when answering an HTTP method without waiting for its body.
-    /// Its header already owns completion credit; this path never obtains another allocation account.
+    /// Reads what has arrived without obtaining credit: its caller owns the completion credit.
     pub(crate) fn try_receive(
         &mut self,
         stream: &TcpStream,
         maximum: usize,
+        beyond: &mut [u8],
     ) -> std::io::Result<usize> {
-        let room = maximum.saturating_sub(self.bytes().len()).min(READ_BYTES);
+        let left = maximum.saturating_sub(self.bytes().len()).max(1);
         let mut bytes = [0; READ_BYTES];
-        let read = stream
-            .try_read(bytes.get_mut(..room.max(1)).expect("room is within the read buffer"))?;
-        self.append(bytes.get(..read).expect("a read fits its buffer"), maximum)?;
+        let bytes = bytes.get_mut(..left.min(READ_BYTES)).expect("room is within the read buffer");
+        let beyond = if left <= READ_BYTES { beyond } else { &mut [] };
+        let read = read_arrived(stream, &mut [IoSliceMut::new(bytes), IoSliceMut::new(beyond)])?;
+        self.append(bytes.get(..read.min(bytes.len())).expect("a part of itself"), maximum)?;
         Ok(read)
     }
 
@@ -409,11 +442,11 @@ mod tests {
         }
     }
 
+    use shukuzo_core::memory::Budget;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
     use crate::rpc::server::tests::budgets;
-    use shukuzo_core::memory::Budget;
 
     #[tokio::test]
     async fn upgrade_read_ahead_obtains_websocket_credit_before_continuing() {
@@ -455,16 +488,20 @@ mod tests {
         // A successful read leaves readable readiness cached. Only a WouldBlock probe
         // clears it; that stale event must not admit the next request's completion credit.
         let root = Arc::new(Budget::try_new(1024).unwrap());
+        let held = root.charge(1024).unwrap();
         let mut input = Buffer::default();
         let paused = Cell::new(false);
         let budgets = budgets(Arc::clone(&root));
+        let room = Room { maximum: 32, credit: 1024 };
         {
             let receiving =
-                input.receive(&stream, 32, &budgets, 1024, &paused, |cx| poll_peek(&stream, cx));
+                input.receive(&stream, room, &mut [], &budgets, &paused, |cx| ready(&stream, cx));
             let mut receiving = core::pin::pin!(receiving);
             assert!(futures::poll!(receiving.as_mut()).is_pending());
-            assert_eq!(root.remaining(), 1024);
             assert_eq!(root.waiting(), 0);
+            assert!(!paused.get());
+            drop(held);
+            assert_eq!(root.remaining(), 1024);
         }
         assert_eq!(input.bytes().capacity(), 0);
     }

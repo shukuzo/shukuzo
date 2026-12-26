@@ -557,15 +557,20 @@ impl Connection {
         let paused = core::cell::Cell::new(false);
         let received = self.read.receive(
             &self.stream,
-            maximum,
+            input::Room { maximum, credit: allowance },
+            &mut [],
             &self.shared.budget,
-            allowance,
             &paused,
             |cx| {
                 if waiting {
-                    input::poll_peek(&self.stream, cx)
+                    input::ready(&self.stream, cx)
                 } else {
-                    self.parking.poll_peek(self.shared.sockets.idle(), &self.peer, &self.stream, cx)
+                    self.parking.poll_ready(
+                        self.shared.sockets.idle(),
+                        &self.peer,
+                        &self.stream,
+                        cx,
+                    )
                 }
             },
         );
@@ -1056,7 +1061,7 @@ impl Connection {
                 Ok(None) if !read => {
                     read = true;
                     if !matches!(
-                        self.read.try_receive(&self.stream, self.endpoint.input_limit()),
+                        self.read.try_receive(&self.stream, self.endpoint.input_limit(), &mut []),
                         Ok(1..)
                     ) {
                         return Next::Close;
@@ -1130,6 +1135,7 @@ async fn in_flight<F: Future>(
             Some(end) => end.min(maximum),
             None => maximum,
         };
+        let room = input::Room { maximum: limit, credit: queued.http_credit(limit) };
         tokio::select! {
             biased;
             answer = &mut call => return InFlight::Answered(answer),
@@ -1139,8 +1145,8 @@ async fn in_flight<F: Future>(
                 writing = false;
             }
             _ = &mut disconnected => return InFlight::PeerClosed,
-            received = queued.receive(stream, limit, budgets, queued.http_credit(limit), &paused,
-                |cx| input::poll_peek(stream, cx)), if !complete =>
+            received = queued.receive(stream, room, &mut [], budgets, &paused,
+                |cx| input::ready(stream, cx)), if !complete =>
                 match received {
                     Ok(0) => return InFlight::PeerClosed,
                     Err(_) => return InFlight::Aborted,

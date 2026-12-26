@@ -301,16 +301,13 @@ fn answered(
     writer: &mut crate::rpc::server::connection::Output,
     session: &mut Session,
 ) -> Option<End> {
-    let (opcode, length) = match received {
+    let (opcode, start, end) = match received {
         Err(end) => return Some(end),
         Ok(Received::Bytes) => return None,
-        Ok(Received::Control { opcode, length }) => (opcode, length),
+        Ok(Received::Control { opcode, start, end }) => (opcode, start, end),
     };
-    let payload = session
-        .input
-        .bytes
-        .get(HEADER_BYTES..HEADER_BYTES + length)
-        .expect("a received control frame lies in its input");
+    let payload =
+        session.input.bytes.get(start..end).expect("a received control frame lies in its input");
     match opcode {
         PING if writer.full() => session.pong = Some(Vec::from(payload)),
         PING => frame(writer, PONG, Chunk::from(Vec::from(payload))),
@@ -318,6 +315,7 @@ fn answered(
         CLOSE => return Some(closing(writer, payload)),
         _ => unreachable!("a validated control frame"),
     }
+    session.consume(end);
     None
 }
 
@@ -476,14 +474,15 @@ fn prepare<'calls>(
         pacing.heard = tokio::time::Instant::now();
         pacing.was_paused = false;
     }
-    let between_frames = !session.fragmented && session.discard == 0 && session.probed == 0;
-    if between_frames && connection.read.bytes().is_empty() {
+    let between_messages =
+        !session.fragmented && session.discard == 0 && connection.read.bytes().is_empty();
+    if between_messages {
         crate::rpc::server::connection::pin_recv(&connection.stream, &mut session.recv_unlocked);
         session.upload_started = None;
         session.upload_bytes = 0;
     }
     // reason: unread messages held at the bound are not input the client withholds.
-    if holding || between_frames && connection.read.bytes().is_empty() {
+    if holding || between_messages && session.probed == 0 {
         pacing.data.set(None);
         pacing.last_data = None;
     }
@@ -553,9 +552,9 @@ struct Session {
     /// The payload of the latest ping not yet answered, held while output is full: RFC 6455
     /// 5.5.3 lets a pong answer only the most recent ping.
     pong: Option<Vec<u8>>,
+    /// The first bytes of `input` in use: what one read brought of the next frames.
     probed: usize,
     input: Control,
-    received: usize,
     /// Receive-buffer unlock credit held while a large message (`> 64 KiB`) is arriving.
     recv_unlocked: Option<Charge>,
     upload_started: Option<tokio::time::Instant>,
@@ -574,7 +573,12 @@ struct Control {
 
 enum Received {
     Bytes,
-    Control { opcode: u8, length: usize },
+    /// A control frame whose payload lies between `start` and `end` of the control input.
+    Control {
+        opcode: u8,
+        start: usize,
+        end: usize,
+    },
 }
 
 impl Session {
@@ -592,7 +596,6 @@ impl Session {
             pong: None,
             probed: 0,
             input: Control { bytes: Box::new([0; CONTROL_INPUT_BYTES]), credit },
-            received: 0,
             recv_unlocked: None,
             upload_started: None,
             upload_bytes: 0,
@@ -635,21 +638,23 @@ impl Session {
         if read.bytes().len() == self.message && self.discard == 0 {
             let received =
                 core::future::poll_fn(|context| self.probe(stream, data, context)).await?;
-            if let Received::Control { opcode: _, length: _ } = received {
+            if let Received::Control { opcode: _, start: _, end: _ } = received {
                 return Ok(received);
             }
-            let probed = self
-                .input
-                .bytes
-                .get(..self.probed)
-                .expect("the probed bytes lie in the control input");
-            let header = Header::parse(probed).expect("probe completed the data header");
+            let header = Header::parse(self.probed()).expect("probe completed the data header");
             let total_payload = self.message.saturating_add(header.payload());
             let (limit, allowance) = self.frame_credit(&header, maximum, read);
             let Ok(()) = read.admit(budgets, allowance, paused).await else {
                 return Err(End::Gone);
             };
-            let Ok(()) = read.append(probed, limit) else { return Err(End::Gone) };
+            let arrived = self.probed.min(limit - self.message);
+            let frame = self.probed().get(..arrived).expect("a part of the probed bytes");
+            let Ok(()) = read.append(frame, limit) else { return Err(End::Gone) };
+            self.consume(arrived);
+            if self.probed > 0 {
+                // The bytes left begin a message of their own.
+                data.set(None);
+            }
             if total_payload > crate::listener::SOCKET_BUFFER_BYTES && total_payload <= maximum {
                 crate::rpc::server::connection::unlock_recv(
                     stream,
@@ -661,29 +666,32 @@ impl Session {
                     self.upload_bytes = 0;
                 }
             }
-            self.probed = 0;
             return Ok(Received::Bytes);
         }
         let pending = read.bytes().get(self.message..).expect("the message is buffered");
-        let (limit, allowance) = if self.discard > 0 {
+        let (limit, allowance, whole) = if self.discard > 0 {
             crate::rpc::server::connection::pin_recv(stream, &mut self.recv_unlocked);
             self.upload_started = None;
             self.upload_bytes = 0;
-            let limit = self.discard.min(input::READ_BYTES);
-            (limit, 2 * limit)
+            (self.discard, 2 * self.discard.min(input::READ_BYTES), true)
         } else if let Some(header) = Header::parse(pending) {
-            self.frame_credit(&header, maximum, read)
+            let (limit, allowance) = self.frame_credit(&header, maximum, read);
+            (limit, allowance, true)
         } else {
             // An upgrade can leave a partial header, including an empty final continuation.
             let limit = self.message + Header::needed(pending);
-            (limit, limit + input::websocket_workspace(self.message))
+            (limit, limit + input::websocket_workspace(self.message), false)
         };
-        match read
-            .receive(stream, limit, budgets, allowance, paused, |cx| input::poll_peek(stream, cx))
-            .await
-        {
+        let room = input::Room { maximum: limit, credit: allowance };
+        let beyond: &mut [u8] = if whole { &mut *self.input.bytes } else { &mut [] };
+        let before = read.bytes().len();
+        let received = read
+            .receive(stream, room, beyond, budgets, paused, |cx| input::ready(stream, cx))
+            .await;
+        match received {
             Ok(0) | Err(_) => Err(End::Gone),
             Ok(bytes) => {
+                self.probed = bytes - (read.bytes().len() - before);
                 if let Some(started) = self.upload_started {
                     self.upload_bytes = self.upload_bytes.saturating_add(bytes);
                     if crate::rpc::server::connection::keeps_pace(started, self.upload_bytes) {
@@ -695,8 +703,8 @@ impl Session {
         }
     }
 
-    /// Header and control progress already live in the session because other select branches
-    /// may cancel reception. Poll those same fields without retaining a second async cursor.
+    /// Reads up to a data frame's header or a whole control frame, with what follows it.
+    /// Progress lives in the session because other select branches may cancel reception.
     fn probe(
         &mut self,
         stream: &tokio::net::TcpStream,
@@ -705,64 +713,63 @@ impl Session {
     ) -> Poll<Result<Received, End>> {
         // Bound: read one header and any control payload, yielding on stalled reads.
         loop {
-            let probed = self
-                .input
-                .bytes
-                .get(..self.probed)
-                .expect("the probed bytes lie in the control input");
-            let (end, control) = match Header::parse(probed) {
-                Some(header) => {
-                    header.validate()?;
-                    if header.opcode & 0x8 == 0 {
-                        return Poll::Ready(Ok(Received::Bytes));
-                    }
-                    let length = header.payload();
-                    if self.received == length {
-                        return Poll::Ready(Ok(self.finish(&header, length)));
-                    }
-                    (HEADER_BYTES + length, true)
+            let begun = self.probed().first().is_some_and(|first| first & 0x8 == 0);
+            let unobserved = begun && data.get().is_none();
+            if unobserved {
+                observed(data);
+            }
+            if let Some(header) = Header::parse(self.probed()) {
+                header.validate()?;
+                if header.opcode & 0x8 == 0 {
+                    return Poll::Ready(Ok(Received::Bytes));
                 }
-                None => (Header::needed(probed), false),
-            };
+                let (start, end) = (header.size, header.size + header.payload());
+                if self.probed >= end {
+                    return Poll::Ready(Ok(self.control(&header, start, end)));
+                }
+            }
+            if unobserved {
+                // Register the absolute incomplete-input deadline even when the next header
+                // byte is not ready and reception returns Pending below.
+                context.waker().wake_by_ref();
+            }
             std::task::ready!(stream.poll_read_ready(context)).map_err(|_| End::Gone)?;
-            let start = if control { HEADER_BYTES + self.received } else { self.probed };
-            let unread = self
-                .input
-                .bytes
-                .get_mut(start..end)
-                .expect("the unread bytes of a header lie in the control input");
-            match stream.try_read(unread) {
+            let unread =
+                self.input.bytes.get_mut(self.probed..).expect("the probed bytes lie in the input");
+            match input::read_arrived(stream, &mut [std::io::IoSliceMut::new(unread)]) {
                 Ok(0) => return Poll::Ready(Err(End::Gone)),
-                Ok(bytes) if control => self.received += bytes,
-                Ok(bytes) => {
-                    self.probed += bytes;
-                    let [first, ..] = *self.input.bytes;
-                    if first & 0x8 == 0 && data.get().is_none() {
-                        observed(data);
-                        // Register the absolute incomplete-input deadline even when the next
-                        // header byte is not ready and reception returns Pending below.
-                        context.waker().wake_by_ref();
-                    }
-                }
+                Ok(bytes) => self.probed += bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => return Poll::Ready(Err(End::Gone)),
             }
         }
     }
 
+    fn probed(&self) -> &[u8] {
+        self.input.bytes.get(..self.probed).expect("the probed bytes lie in the control input")
+    }
+
+    /// Drops the first `length` probed bytes.
+    fn consume(&mut self, length: usize) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the probed bytes lie in the control input, and `length` of them are used"
+        )]
+        self.input.bytes.copy_within(length..self.probed, 0);
+        self.probed -= length;
+    }
+
     /// The control frame whose payload has all arrived, unmasked in place.
-    fn finish(&mut self, header: &Header, length: usize) -> Received {
+    fn control(&mut self, header: &Header, start: usize, end: usize) -> Received {
         if let Some(mask) = header.mask {
             let payload = self
                 .input
                 .bytes
-                .get_mut(HEADER_BYTES..HEADER_BYTES + length)
+                .get_mut(start..end)
                 .expect("a received control frame lies in its input");
             unmask(payload, mask);
         }
-        self.probed = 0;
-        self.received = 0;
-        Received::Control { opcode: header.opcode, length }
+        Received::Control { opcode: header.opcode, start, end }
     }
 }
 
@@ -803,7 +810,9 @@ fn frames<'calls>(
             remove(read.bytes_mut(), 0..consumed);
             session.message = 0;
             session.fragmented = false;
-            session.discard = length;
+            let arrived = session.probed.min(length);
+            session.consume(arrived);
+            session.discard = length - arrived;
             let max = u32::try_from(max_message).expect("the request bound is a u32");
             let error = MethodResponse::error(
                 Id::Null,

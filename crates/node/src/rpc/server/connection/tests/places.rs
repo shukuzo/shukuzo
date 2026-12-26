@@ -401,11 +401,9 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
     );
 
     client.write_all(&tests::request(2)).await.unwrap();
-    wait::completed("the request is readable", connection.stream.readable()).await.unwrap();
-    assert!(matches!(
-        input::poll_peek(&connection.stream, &mut Context::from_waker(Waker::noop())),
-        Poll::Ready(Ok(1))
-    ));
+    let mut byte = [0];
+    let arrived = wait::completed("the request arrives", connection.stream.peek(&mut byte)).await;
+    assert_eq!(arrived.unwrap(), 1);
     let serving = connection.serve();
 
     let mut stop = listener.stop.subscribe();
