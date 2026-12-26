@@ -708,6 +708,7 @@ mod tests {
     use super::*;
     use crate::boundary::wire::{self, BlockChangesReply, Request, StateCodeReply, WireError};
     use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
+    use crate::rpc::remote;
     use crate::rpc::remote::backend::RemoteBackend;
     use crate::rpc::remote::client::{HeadRole, ImportSync};
     use crate::rpc::remote::executor::RemoteCallExecutor;
@@ -748,7 +749,7 @@ mod tests {
             match request {
                 Request::Header(op) => {
                     let _ = self.counters.header.fetch_add(1, Ordering::Relaxed);
-                    Ok(state.headers.get(&op.block).cloned().encode())
+                    Ok(remote::tests::unfinalized(state.headers.get(&op.block).cloned()))
                 }
                 Request::StateCode(op) => {
                     let _ = self.counters.state_code.fetch_add(1, Ordering::Relaxed);
@@ -757,16 +758,15 @@ mod tests {
                             hash: op.block,
                         }));
                     };
-                    Ok(StateCodeReply {
+                    Ok(remote::tests::unfinalized(StateCodeReply {
                         root: H256::zero(),
                         code_hash: *code_hash,
                         version: RecordedVersion(version.clone()),
-                    }
-                    .encode())
+                    }))
                 }
                 Request::StateGet(op) => {
                     let _ = self.counters.state_get.fetch_add(1, Ordering::Relaxed);
-                    Ok(state.storage.get(&(op.block, op.key)).cloned().encode())
+                    Ok(remote::tests::unfinalized(state.storage.get(&(op.block, op.key)).cloned()))
                 }
                 Request::StateGetBatch(op) => {
                     let _ = self.counters.state_get_batch.fetch_add(1, Ordering::Relaxed);
@@ -782,7 +782,7 @@ mod tests {
                         .into_iter()
                         .map(|key| state.storage.get(&(op.block, key)).cloned())
                         .collect();
-                    Ok(values.encode())
+                    Ok(remote::tests::unfinalized(values))
                 }
                 Request::BlockChanges(op) => {
                     let _ = self.counters.block_changes.fetch_add(1, Ordering::Relaxed);

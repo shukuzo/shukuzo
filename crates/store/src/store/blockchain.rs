@@ -51,6 +51,10 @@ pub(crate) struct Decoded {
 }
 
 impl Decoded {
+    pub(crate) fn number(&self) -> u32 {
+        self.header.number
+    }
+
     /// The proofs a read at appended count `appended` holds.
     fn justifications(&self, appended: u64) -> Result<Option<Justifications>, StoreError> {
         crate::block::justifications(self.proofs.as_deref(), appended)

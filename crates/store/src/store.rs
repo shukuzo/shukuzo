@@ -3931,11 +3931,13 @@ impl Store {
         if self.tree.read().unfinalized(hash).is_some() {
             return Ok(None);
         }
+        if let Some(block) = self.headers.lock().get(hash) {
+            return Ok(Some(block.number()));
+        }
         self.core.published.load().finalized_number(hash)
     }
 
-    /// The identity of the code that runs at the unfinalized block `hash`, if the node has its state
-    /// and has loaded the code it holds.
+    /// The identity of the code the unfinalized block `hash` holds, if the tree has its state.
     pub fn unfinalized_code(&self, hash: &H256) -> Option<H256> {
         let (number, held) = {
             let tree = self.tree.read();

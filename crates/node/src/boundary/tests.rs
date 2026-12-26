@@ -20,7 +20,7 @@ use crate::boundary::flight::{FlightLanes, FlightLease};
 use crate::boundary::wire::{
     AuxGetRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit,
     MetricsGatherRequest, Operation as _, PoolRemoveRequest, PoolSnapshotRequest,
-    PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, Request, ServiceCallReply,
+    PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, ReadAt, Request, ServiceCallReply,
     ServiceCallRequest, StateCodeRequest, StateFormRequest, StateGetBatchRequest, StateGetRequest,
     StorageChangesRequest, WireError, WirePoolError, WireRefusal, WireTransactionSource,
 };
@@ -131,7 +131,10 @@ fn lane_routing_unsafe_gate_and_source_invariants() {
     let (client, fast_servers, control_servers) =
         make_pool_pairs(LaneCounts::from_cpus(NonZero::new(1).unwrap(), 0));
     let fast_threads = serve_lane(fast_servers, move |request, frames| match &request {
-        Request::StateGet(_) => frames.reply::<_, WireError>(Ok(&Some(vec![1_u8, 2]))).unwrap(),
+        Request::StateGet(_) => {
+            let read = ReadAt { finalized: Some(7), value: Some(vec![1_u8, 2]) };
+            frames.reply::<_, WireError>(Ok(&read)).unwrap();
+        }
         other => panic!("unexpected op on fast lane: {other:?}"),
     });
     let control_threads = serve_lane(control_servers, move |request, frames| match &request {
@@ -147,7 +150,7 @@ fn lane_routing_unsafe_gate_and_source_invariants() {
 
     assert_eq!(
         client.call(StateGetRequest { block: hash, child: None, key: vec![1] }).unwrap(),
-        Some(vec![1, 2])
+        ReadAt { finalized: Some(7), value: Some(vec![1, 2]) }
     );
     assert_eq!(
         client
@@ -606,7 +609,7 @@ fn corrupt_reply_decode_invokes_on_fatal_and_closes_lanes() {
         let request = boundary::read_request(&fast_s, &mut charge).unwrap();
         assert!(matches!(request, Some(Request::StateGet(_))));
         let mut frames = Frames::new(Arc::clone(&fast_s), |sock| sock);
-        // Write valid framing carrying corrupt SCALE bytes for `Option<Vec<u8>>` (tag `0xFF`).
+        // Write valid framing carrying corrupt SCALE bytes for `Option<u32>` (tag `0xFF`).
         frames.write(&[0xFF_u8]);
         frames.finish_streamed::<WireError>(Ok(())).unwrap();
     });

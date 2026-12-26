@@ -122,6 +122,7 @@ async fn raw_receipts_require_kept_state_even_with_a_complete_block_digest() {
     let head = number::append(&node, Vec::new());
     node.client.finalize_block(head.hash(), None, true).unwrap();
     node.store.record_first_kept_test(head.number).unwrap();
+    node.remote.sync_chain();
     let _ = node.client.state_at(selected.hash()).unwrap_err();
     let answer = tests::response(&node.module, METHOD, json!([selected.number])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");

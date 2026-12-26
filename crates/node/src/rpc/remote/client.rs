@@ -37,7 +37,7 @@ use tokio::sync::broadcast;
 
 use crate::boundary::wire::{
     self, BlockChangesRequest, BlockImportRecord, ChainEventKind, ChainEventsRequest,
-    HeaderRequest, StateAvailability, StateHashRequest, WireBlockchainError, WireError,
+    StateAvailability, StateHashRequest, WireBlockchainError, WireError,
 };
 use crate::boundary::{BoundaryError, OnFatal};
 use crate::rpc::answer::ResponseLimit;
@@ -1095,8 +1095,8 @@ impl RemoteClient {
         tracker: &mut ChainTracker,
         import: &BlockImportRecord,
     ) -> Result<ChainOutcome, BoundaryError> {
-        let header = match self.backend.boundary().call(HeaderRequest { block: import.hash }) {
-            Ok(Some(header)) => header,
+        let header = match self.backend.announced_header(&import.hash) {
+            Ok(Some(header)) => Arc::unwrap_or_clone(header),
             Ok(None) => return Ok(ChainOutcome::Lagged),
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
             Err(error) => return Err(error),
@@ -1165,7 +1165,7 @@ impl RemoteClient {
                 return Ok(ChainOutcome::Delivered);
             }
         }
-        let header = match self.backend.boundary().call(HeaderRequest { block: *hash }) {
+        let header = match self.backend.announced_header(hash) {
             Ok(Some(header)) => header,
             Ok(None) => return Ok(ChainOutcome::Lagged),
             Err(error) if is_block_gone(&error) => return Ok(ChainOutcome::Lagged),
@@ -1177,7 +1177,8 @@ impl RemoteClient {
             else {
                 return Ok(ChainOutcome::Lagged);
             };
-            let summary = FinalizeSummary { header, finalized, stale_heads };
+            let summary =
+                FinalizeSummary { header: Arc::unwrap_or_clone(header), finalized, stale_heads };
             let notification = FinalityNotification::from_summary(summary, self.unpin_tx.clone());
             self.notify_finality(&notification);
         } else {
@@ -1816,7 +1817,6 @@ impl BlockchainEvents<Block> for RemoteClient {
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use parity_scale_codec::Encode as _;
     use shukuzo_store::runtime::RecordedVersion;
     use sp_core::storage::StorageChangeSet;
     use sp_runtime::Digest;
@@ -1935,12 +1935,11 @@ mod tests {
                 let _ = counted.fetch_add(1, Ordering::SeqCst);
                 let (spec_version, code_hash) =
                     if params.block == first_hash { (1, [1; 32]) } else { (2, [2; 32]) };
-                Ok(StateCodeReply {
+                Ok(tests::unfinalized(StateCodeReply {
                     root: H256::zero(),
                     code_hash,
                     version: RecordedVersion(RuntimeVersion { spec_version, ..Default::default() }),
-                }
-                .encode())
+                }))
             }
             other => panic!("unexpected request: {other:?}"),
         });

@@ -146,6 +146,7 @@ async fn reads_use_post_block_digests_below_the_state_window_without_runtime_cal
     let head = number::append(&node, Vec::new());
     node.client.finalize_block(head.hash(), None, true).unwrap();
     node.store.record_first_kept_test(head.number).unwrap();
+    node.remote.sync_chain();
     let _ = node.client.state_at(selected.hash()).unwrap_err();
     for (method, expected) in [
         (HEADER, json!(Bytes(rlp::encode(&committed.header).to_vec()))),
@@ -187,6 +188,7 @@ async fn reads_take_pre_block_headers_from_finalized_runtime_output() {
         let head = number::append(&node, Vec::new());
         node.client.finalize_block(head.hash(), None, true).unwrap();
         node.store.record_first_kept_test(head.number).unwrap();
+        node.remote.sync_chain();
         for method in [HEADER, BLOCK] {
             let answer = tests::response(&node.module, method, json!([selected.number])).await;
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
@@ -218,6 +220,7 @@ async fn reads_require_kept_state_for_digest_hashes() {
         let head = number::append(&node, Vec::new());
         node.client.finalize_block(head.hash(), None, true).unwrap();
         node.store.record_first_kept_test(head.number).unwrap();
+        node.remote.sync_chain();
         for method in [HEADER, BLOCK] {
             let answer = tests::response(&node.module, method, json!([selected.number])).await;
             assert_eq!(answer["error"]["code"], -32603, "{answer}");

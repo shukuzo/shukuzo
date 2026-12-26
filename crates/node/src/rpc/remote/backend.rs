@@ -35,15 +35,13 @@ use sp_trie::{DBValue, MerkleValue};
 
 use crate::boundary::wire::{
     AuxGetRequest, BlockHashRequest, BlockNumberRequest, BodyRawRequest, HaveStateRequest,
-    HeaderRequest, JustificationsRequest, StateAvailability, StateCodeReply, StateCodeRequest,
-    StateGetBatchRequest, StateGetRequest, StateHashRequest, StateNodeRequest, StatePageRequest,
-    TreeLinksRequest, WireBlockchainError, WireError,
+    HeaderRequest, JustificationsRequest, ReadAt, StateAvailability, StateCodeReply,
+    StateCodeRequest, StateGetBatchRequest, StateGetRequest, StateHashRequest, StateNodeRequest,
+    StatePageRequest, TreeLinksRequest, WireBlockchainError, WireError,
 };
 use crate::boundary::{self, BoundaryClient, BoundaryError};
 use crate::rpc::concurrency::Permits;
-use crate::rpc::remote::cache::{
-    FlightError, ReadCache, Reads, StateProvenance, StorageBytes, StorageRead,
-};
+use crate::rpc::remote::cache::{FlightError, ReadCache, Reads, StorageBytes, StorageRead};
 
 /// The values that all requests together keep of the state they read hold at most this part of the
 /// process's budget.
@@ -103,6 +101,17 @@ fn copy_error(error: &BoundaryError) -> BoundaryError {
                 None => FrameError::Closed,
             },
         }),
+    }
+}
+
+/// The failure of one shared read, as its own reader has it.
+fn boundary_error(error: FlightError) -> BoundaryError {
+    match error {
+        FlightError::Boundary(inner) => match Arc::try_unwrap(inner) {
+            Ok(original) => original,
+            Err(shared) => copy_error(&shared),
+        },
+        FlightError::Aborted => BoundaryError::Frame(FrameError::Closed),
     }
 }
 
@@ -172,7 +181,7 @@ impl TrieBackendStorage<BlakeTwo256> for RemoteTrieDb {
 }
 
 struct RemoteFetch<'trie> {
-    client: &'trie BoundaryClient,
+    source: &'trie ReadSource,
     block: H256,
 }
 
@@ -180,11 +189,10 @@ impl StateFetch for RemoteFetch<'_> {
     type Error = BoundaryError;
 
     fn get(&self, child: Option<&ChildInfo>, key: &[u8]) -> Result<Option<Vec<u8>>, Self::Error> {
-        self.client.call(StateGetRequest {
-            block: self.block,
-            child: child.map(|info| Vec::from(info.storage_key())),
-            key: Vec::from(key),
-        })
+        self.source
+            .storage(&self.block, child.map(ChildInfo::storage_key), key)
+            .map(|value| value.map(Vec::from))
+            .map_err(boundary_error)
     }
 
     fn page(
@@ -194,7 +202,7 @@ impl StateFetch for RemoteFetch<'_> {
         start: &[u8],
         bytes: u32,
     ) -> Result<ladder::Page, Self::Error> {
-        let reply = self.client.call(StatePageRequest {
+        let reply = self.source.client.call(StatePageRequest {
             block: self.block,
             child: child.map(|info| Vec::from(info.storage_key())),
             prefix: Vec::from(prefix),
@@ -267,7 +275,7 @@ impl RemoteStorageIter {
             values: matches!(mode, PageMode::Pairs),
             max_bytes,
         };
-        let page = backend.client.call(request)?;
+        let page = backend.source.client.call(request)?;
         if let Some((last_key, _)) = page.entries.last() {
             self.cursor = Some(last_key.clone());
             self.start_exclusive = true;
@@ -340,7 +348,7 @@ impl StorageIterator<BlakeTwo256> for RemoteStorageIter {
 
 /// Read-only state backend for one block backed by `StateGet`, `StateHash`, `StatePage`, and `StateNode`.
 pub struct RemoteTrie {
-    client: BoundaryClient,
+    source: ReadSource,
     block: H256,
     trie: TrieBackend<RemoteTrieDb, BlakeTwo256>,
     #[expect(
@@ -361,17 +369,12 @@ impl RemoteTrie {
         self.take_blockchain_error().unwrap_or(sp_blockchain::Error::Backend(error))
     }
 
-    fn sharing(
-        client: BoundaryClient,
-        block: &H256,
-        state_root: &H256,
-        caches: StateCaches,
-    ) -> Self {
+    fn sharing(source: ReadSource, block: &H256, state_root: &H256, caches: StateCaches) -> Self {
         let StateCaches { nodes, values } = caches;
-        let db = RemoteTrieDb::new(client.clone(), block, nodes);
+        let db = RemoteTrieDb::new(source.client.clone(), block, nodes);
         let trie = TrieBackendBuilder::new(db, *state_root).build();
         Self {
-            client,
+            source,
             block: *block,
             trie,
             #[expect(
@@ -389,7 +392,7 @@ impl RemoteTrie {
     }
 
     const fn fetch(&self) -> RemoteFetch<'_> {
-        RemoteFetch { client: &self.client, block: self.block }
+        RemoteFetch { source: &self.source, block: self.block }
     }
 
     fn fail(&self, error: BoundaryError) -> sp_blockchain::Error {
@@ -407,7 +410,7 @@ impl RemoteTrie {
         {
             return Ok(hit);
         }
-        self.client.call(StateHashRequest {
+        self.source.client.call(StateHashRequest {
             block: self.block,
             child: child.map(|info| Vec::from(info.storage_key())),
             key: Vec::from(key),
@@ -695,86 +698,56 @@ impl ReadSource {
         Ok(hash)
     }
 
-    fn resolve_provenance(
-        &self,
-        hash: &H256,
-        known_number: Option<u32>,
-        snap: &Snapshot,
-    ) -> StateProvenance {
-        if let Some(number) = self.cache.known_finalized_canonical(hash, snap) {
-            return StateProvenance::FinalizedCanonical(number);
+    /// Whether the cache can answer a later read of the state at `block`, whose number `finalized`
+    /// is where it is finalized.
+    fn keeps(&self, block: &H256, finalized: Option<u32>) -> bool {
+        if let Some(number) = finalized {
+            self.cache.put_finalized_block_hash(number, block);
         }
-        if !hash.is_zero() && *hash == H256(snap.best_hash) {
-            return StateProvenance::Unfinalized;
-        }
-        let has_finalized_floor =
-            snap.has_finalized_state() && snap.has_state_floor() && snap.finalized_number > 0;
-        if hash.is_zero() || !has_finalized_floor {
-            return StateProvenance::Unfinalized;
-        }
-        let number = match known_number {
-            Some(number) => number,
-            None => match self.cache.header(hash) {
-                Some(header) => header.number,
-                None => return StateProvenance::Unfinalized,
-            },
-        };
-        if number > snap.finalized_number {
-            return StateProvenance::Unfinalized;
-        }
-        let canonical = match self.cache.block_hash(number, snap) {
-            Some(found) => {
-                if found == *hash {
-                    self.cache.put_finalized_block_hash(number, hash);
-                }
-                Some(found)
-            }
-            None => match self.fetch_hash(number) {
-                Ok(found) => found,
-                Err(_) => None,
-            },
-        };
-        if canonical == Some(*hash) {
-            StateProvenance::FinalizedCanonical(number)
-        } else {
-            StateProvenance::Unfinalized
-        }
+        self.cache.is_state_live(block, &self.shared_page.snapshot())
     }
 
-    fn live_provenance(&self, block: &H256) -> Option<StateProvenance> {
-        let snap = self.shared_page.snapshot();
-        let provenance = self.resolve_provenance(block, None, &snap);
-        if provenance.is_state_live(block, &snap) { Some(provenance) } else { None }
+    fn storage(
+        &self,
+        block: &H256,
+        child: Option<&[u8]>,
+        key: &[u8],
+    ) -> Result<StorageBytes, FlightError> {
+        self.resolve_sync(
+            self.cache.storage(block, child, key, &self.shared_page.snapshot()),
+            &self.cache.pending().values,
+            || StorageRead::new(block, child, key),
+            Self::fetch_storage,
+        )
     }
 
     fn fetch_header(&self, hash: &H256) -> Result<Option<Arc<Header>>, BoundaryError> {
-        let Some(header) = self.client.call(HeaderRequest { block: *hash })? else {
-            return Ok(None);
-        };
-        let provenance =
-            self.resolve_provenance(hash, Some(header.number), &self.shared_page.snapshot());
-        let header = Arc::new(header);
-        self.cache.put_header(hash, Arc::clone(&header), provenance);
-        Ok(Some(header))
+        let ReadAt { finalized, value } = self.client.call(HeaderRequest { block: *hash })?;
+        let header = value.map(Arc::new);
+        if let Some(header) = &header {
+            self.cache.put_header(hash, Arc::clone(header), finalized);
+        }
+        Ok(header)
     }
 
     fn fetch_storage(&self, read: &Arc<StorageRead>) -> Result<StorageBytes, BoundaryError> {
-        let raw = self.client.call(StateGetRequest {
+        let ReadAt { finalized, value } = self.client.call(StateGetRequest {
             block: read.block,
             child: read.child.clone(),
             key: read.key.clone(),
         })?;
-        let value = raw.map(bytes::Bytes::from);
-        if let Some(provenance) = self.live_provenance(&read.block) {
-            return Ok(self.cache.put_storage(Arc::clone(read), value, provenance));
+        let value = value.map(bytes::Bytes::from);
+        if self.keeps(&read.block, finalized) {
+            return Ok(self.cache.put_storage(Arc::clone(read), value));
         }
         Ok(value)
     }
 
     fn fetch_code(&self, block: &H256) -> Result<Arc<StateCodeReply>, BoundaryError> {
-        let reply = Arc::new(self.client.call(StateCodeRequest { block: *block })?);
-        if let Some(provenance) = self.live_provenance(block) {
-            self.cache.put_state_code(block, Arc::clone(&reply), provenance);
+        let ReadAt { finalized, value } = self.client.call(StateCodeRequest { block: *block })?;
+        let reply = Arc::new(value);
+        if self.keeps(block, finalized) {
+            self.cache.put_state_code(block, Arc::clone(&reply));
         }
         Ok(reply)
     }
@@ -1020,7 +993,7 @@ impl RemoteBackend {
 
     /// The state at `block` with committed `state_root`, read through the shared caches.
     pub fn trie(&self, block: &H256, state_root: &H256) -> RemoteTrie {
-        RemoteTrie::sharing(self.boundary().clone(), block, state_root, self.caches.clone())
+        RemoteTrie::sharing(self.blockchain.source.clone(), block, state_root, self.caches.clone())
     }
 
     /// The read cache, whose occupancy the metrics endpoint reports.
@@ -1038,7 +1011,7 @@ impl RemoteBackend {
         self.boundary().call(HaveStateRequest { block: *hash })
     }
 
-    /// Returns `true` iff `SharedPage` + cached provenance synchronously prove state at `block` is
+    /// Returns `true` iff `SharedPage` and the cached finalized numbers prove state at `block` is
     /// live and unpruned (used by `Memo` to skip per-hit `verify` IPCs).
     pub(crate) fn is_state_live(&self, block: &H256) -> bool {
         let snap = self.blockchain.snapshot();
@@ -1155,13 +1128,19 @@ impl RemoteBackend {
         child: Option<&[u8]>,
         key: &[u8],
     ) -> Result<StorageBytes, FlightError> {
-        let source = &self.blockchain.source;
-        source.resolve_sync(
-            self.try_cached_storage(block, child, key),
-            &source.cache.pending().values,
-            || StorageRead::new(block, child, key),
-            ReadSource::fetch_storage,
-        )
+        self.blockchain.source.storage(block, child, key)
+    }
+
+    /// The header of a block the node announced. A read another caller has under way may have
+    /// left before the block was committed, so its answer is not waited for.
+    pub(crate) fn announced_header(
+        &self,
+        hash: &H256,
+    ) -> Result<Option<Arc<Header>>, BoundaryError> {
+        match self.try_cached_header(hash) {
+            Some(header) => Ok(Some(header)),
+            None => self.blockchain.source.fetch_header(hash),
+        }
     }
 
     pub(crate) fn state_code_boundary(
@@ -1176,13 +1155,7 @@ impl RemoteBackend {
                 || *block,
                 ReadSource::fetch_code,
             )
-            .map_err(|error| match error {
-                FlightError::Boundary(inner) => match Arc::try_unwrap(inner) {
-                    Ok(original) => original,
-                    Err(shared) => copy_error(&shared),
-                },
-                FlightError::Aborted => BoundaryError::Frame(FrameError::Closed),
-            })
+            .map_err(boundary_error)
     }
 
     pub(crate) fn state_code_sync(
@@ -1212,6 +1185,7 @@ impl RemoteBackend {
                 }
             }
         }
+        let mut finalized = None;
         let mut queue = build_batch_chunks(keys, &misses);
         // Bound: each iteration completes a chunk or halves a chunk of length > 1.
         while let Some(mut chunk) = queue.pop_front() {
@@ -1228,12 +1202,13 @@ impl RemoteBackend {
                 keys: request_keys,
             });
             match reply {
-                Ok(values) if values.len() != chunk.len() => {
+                Ok(read) if read.value.len() != chunk.len() => {
                     return Err(BoundaryError::Frame(FrameError::Malformed));
                 }
-                Ok(values) => {
+                Ok(read) => {
+                    finalized = read.finalized;
                     // reason: the reply length matches the chunk.
-                    for (index, raw) in chunk.into_iter().zip(values) {
+                    for (index, raw) in chunk.into_iter().zip(read.value) {
                         *results.get_mut(index).expect("one result per key") =
                             raw.map(bytes::Bytes::from);
                     }
@@ -1248,14 +1223,12 @@ impl RemoteBackend {
                 Err(error) => return Err(error),
             }
         }
-        if !misses.is_empty()
-            && let Some(provenance) = source.live_provenance(block)
-        {
+        if !misses.is_empty() && source.keeps(block, finalized) {
             for index in misses {
                 let key = keys.get(index).expect("miss index lies within keys");
                 let value = results.get_mut(index).expect("one result per key");
                 let read = StorageRead::new(block, child, &key.0);
-                *value = source.cache.put_storage(read, value.take(), provenance);
+                *value = source.cache.put_storage(read, value.take());
             }
         }
         Ok(Some(results))
@@ -1417,12 +1390,8 @@ mod tests {
 
     impl RemoteTrie {
         pub(crate) fn new(client: BoundaryClient, block: &H256, state_root: &H256) -> Self {
-            Self::sharing(
-                client,
-                block,
-                state_root,
-                StateCaches::new(&standalone(), STANDALONE_BYTES / 32),
-            )
+            let reader = tests::make_reader(&Snapshot::initial(&[0; 32], 0));
+            RemoteBackend::new(client, reader).trie(block, state_root)
         }
     }
 
@@ -1450,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn have_state_at_uses_live_provenance_and_returns_false_on_boundary_error() {
+    fn have_state_at_uses_live_state_and_returns_false_on_boundary_error() {
         let best = H256::repeat_byte(1);
         let other = H256::repeat_byte(2);
         let calls = Arc::new(AtomicUsize::new(0));

@@ -55,7 +55,7 @@ use crate::boundary::wire::{
     self, AuxGetRequest, BlockChangesReply, BlockChangesRequest, BodyRawRequest, ChainEventKind,
     ChainEventRecord, ChainEventsReply, FlightEnding, FlightExecReply, FlightExecRequest,
     FlightExit, HaveStateRequest, PoolRemoveRequest, PoolStatusesReply, PoolStatusesRequest,
-    PoolSubmitReply, PoolSubmitRequest, PooledTransaction, Request, ServiceCallReply,
+    PoolSubmitReply, PoolSubmitRequest, PooledTransaction, ReadAt, Request, ServiceCallReply,
     ServiceCallRequest, StateAvailability, StateCodeReply, StateCodeRequest, StateHashRequest,
     StateNodeRequest, StatePageReply, StatePageRequest, StorageChangesReply, StorageChangesRequest,
     TransitionKeysReply, TransitionKeysRequest, WireBlockchainError, WireError, WirePoolError,
@@ -1080,9 +1080,8 @@ fn dispatch(
         Request::StateForm(op) => reply.form(&op),
         Request::StateGet(op) => reply.gated(op, |op, store, budget| {
             let keys = core::slice::from_ref(&op.key);
-            Ok(state_values(store, &op.block, op.child.as_deref(), keys, budget)?
-                .pop()
-                .unwrap_or(None))
+            let value = state_values(store, &op.block, op.child.as_deref(), keys, budget)?.pop();
+            read_at(store, &op.block, value.unwrap_or(None))
         }),
         Request::StateGetBatch(op) => reply.gated(op, handle_state_get_batch),
         Request::StateHash(op) => reply.gated(op, |op, store, _| handle_state_hash(op, store)),
@@ -1092,8 +1091,10 @@ fn dispatch(
         Request::BlockChanges(op) => reply.gated(op, handle_block_changes),
         Request::StorageChanges(op) => reply.gated(op, handle_storage_changes),
         Request::TransitionKeys(op) => reply.gated(op, handle_transition_keys),
-        Request::Header(op) => reply
-            .gated(op, |op, store, _| store.header(op.block).map_err(map_blockchain_wire_error)),
+        Request::Header(op) => reply.gated(op, |op, store, _| {
+            let header = store.header(op.block).map_err(map_blockchain_wire_error)?;
+            read_at(store, &op.block, header)
+        }),
         Request::BlockNumber(op) => {
             reply.gated(op, |op, store, _| store.number(op.hash).map_err(map_blockchain_wire_error))
         }
@@ -1245,11 +1246,17 @@ fn map_code_error(fault: StoreError) -> WireError {
     map_store_error(fault)
 }
 
+/// `value`, read at `block`, with the block's number where the block is finalized.
+fn read_at<T>(store: &Store, block: &H256, value: T) -> Result<ReadAt<T>, WireError> {
+    let finalized = store.finalized_number(block).map_err(map_store_error)?;
+    Ok(ReadAt { finalized, value })
+}
+
 fn handle_state_code(
     op: &StateCodeRequest,
     store: &Store,
     charge: &mut Charge,
-) -> Result<StateCodeReply, WireError> {
+) -> Result<ReadAt<StateCodeReply>, WireError> {
     let trie = open_state(store, &op.block)?;
     let root = *trie.root();
     let selected = trie.callable_code().map_err(map_code_error)?;
@@ -1259,7 +1266,7 @@ fn handle_state_code(
     let version = RecordedVersion(code.version().clone());
     drop(selected);
     drop(trie);
-    Ok(StateCodeReply { root, code_hash, version })
+    read_at(store, &op.block, StateCodeReply { root, code_hash, version })
 }
 
 fn map_value_error(store: &Store, block: &H256, error: StoreError) -> WireError {
@@ -1280,7 +1287,7 @@ fn handle_state_get_batch(
     op: &wire::StateGetBatchRequest,
     store: &Store,
     charge: &mut Charge,
-) -> Result<Vec<Option<Vec<u8>>>, WireError> {
+) -> Result<ReadAt<Vec<Option<Vec<u8>>>>, WireError> {
     if op.keys.len() > boundary::PAGE {
         return Err(WireError::InvalidRequest(format!(
             "state batch {} exceeds limit {}",
@@ -1288,7 +1295,8 @@ fn handle_state_get_batch(
             boundary::PAGE
         )));
     }
-    state_values(store, &op.block, op.child.as_deref(), &op.keys, charge)
+    let values = state_values(store, &op.block, op.child.as_deref(), &op.keys, charge)?;
+    read_at(store, &op.block, values)
 }
 
 fn state_values(
@@ -2159,7 +2167,7 @@ mod tests {
             );
 
             // Safe store reads remain permitted under UnsafeGate::Deny.
-            assert!(client.call(HeaderRequest { block: genesis }).unwrap().is_some());
+            assert!(client.call(HeaderRequest { block: genesis }).unwrap().value.is_some());
             assert!(matches!(
                 client.call(HaveStateRequest { block: genesis }).unwrap(),
                 StateAvailability::Available(_)
@@ -2322,7 +2330,9 @@ mod tests {
         let pool_for_broadcast = Arc::clone(&pool);
         let store_for_check = Arc::clone(&store);
         tokio::task::spawn_blocking(move || {
-            let header = client.call(HeaderRequest { block: block_hash }).unwrap().unwrap();
+            let read = client.call(HeaderRequest { block: block_hash }).unwrap();
+            assert_eq!(read.finalized, None);
+            let header = read.value.unwrap();
             assert_eq!(header.number, 2);
             assert_eq!(client.call(BlockNumberRequest { hash: block_hash }).unwrap(), Some(2));
             assert_eq!(client.call(BlockHashRequest { number: 2 }).unwrap(), Some(block_hash));
@@ -2406,7 +2416,7 @@ mod tests {
             );
 
             // StateCode (no FD) + non-waiting StateForm (FormPending -> Ok + FD, refused code).
-            let code_reply = client.call(StateCodeRequest { block: block_hash }).unwrap();
+            let code_reply = client.call(StateCodeRequest { block: block_hash }).unwrap().value;
             assert_eq!(code_reply.root, header.state_root);
 
             let form_fd = match client.state_form(&code_reply.code_hash) {
@@ -3254,7 +3264,7 @@ mod tests {
                 keys: vec![b"k1".to_vec(), b"absent".to_vec(), b"k2".to_vec()],
             })
             .unwrap();
-        assert_eq!(got_top, vec![Some(b"v1".to_vec()), None, Some(b"v2".to_vec())]);
+        assert_eq!(got_top.value, vec![Some(b"v1".to_vec()), None, Some(b"v2".to_vec())]);
 
         let got_child = client
             .call(StateGetBatchRequest {
@@ -3263,7 +3273,7 @@ mod tests {
                 keys: vec![b"ck1".to_vec(), b"ck2".to_vec()],
             })
             .unwrap();
-        assert_eq!(got_child, vec![Some(b"cv1".to_vec()), None]);
+        assert_eq!(got_child.value, vec![Some(b"cv1".to_vec()), None]);
 
         let unknown = client
             .call(StateGetBatchRequest {
@@ -3382,7 +3392,7 @@ mod tests {
         let worker_client = lanes.client.clone();
         let caller = std::thread::spawn(move || {
             let reply = worker_client.call(HeaderRequest { block: genesis }).unwrap();
-            done_tx.send(reply.is_some()).unwrap();
+            done_tx.send(reply.value.is_some()).unwrap();
         });
         let _ = done_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
         drop(held);
@@ -3454,7 +3464,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        assert!(fast_done.is_some());
+        assert_eq!(fast_done.finalized, Some(0));
 
         let _ = release_tx.send(true);
         for handle in slow_threads {
@@ -3590,7 +3600,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(limited, BoundaryError::Remote(WireError::Limit)));
         let header = lanes.client.call(HeaderRequest { block: genesis }).unwrap();
-        assert!(header.is_some());
+        assert!(header.value.is_some());
         assert_eq!(lanes.fatal_count(), 0);
 
         lanes.finish();
@@ -3826,7 +3836,7 @@ mod tests {
         let _ = batch_rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
         drop(held);
         let values = batch_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
-        assert_eq!(values.len(), boundary::PAGE);
+        assert_eq!(values.value.len(), boundary::PAGE);
         batch_caller.join().unwrap();
 
         assert_eq!(lanes.fatal_count(), 0);

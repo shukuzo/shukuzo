@@ -131,6 +131,15 @@ impl Request {
     }
 }
 
+/// What was read at one block, with the block's number where the block is finalized.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct ReadAt<T> {
+    /// The number of the finalized block, or none for a block above the finalized head.
+    pub finalized: Option<u32>,
+    /// The value read.
+    pub value: T,
+}
+
 /// Request for `StateCode` (non-descriptor read on `CallLane::Fast`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
 pub struct StateCodeRequest {
@@ -150,7 +159,7 @@ pub struct StateCodeReply {
 }
 
 impl Operation for StateCodeRequest {
-    type Reply = StateCodeReply;
+    type Reply = ReadAt<StateCodeReply>;
     const REQUEST: fn(Self) -> Request = Request::StateCode;
 }
 
@@ -180,7 +189,7 @@ pub struct StateGetRequest {
 }
 
 impl Operation for StateGetRequest {
-    type Reply = Option<Vec<u8>>;
+    type Reply = ReadAt<Option<Vec<u8>>>;
     const REQUEST: fn(Self) -> Request = Request::StateGet;
 }
 
@@ -196,7 +205,7 @@ pub struct StateGetBatchRequest {
 }
 
 impl Operation for StateGetBatchRequest {
-    type Reply = Vec<Option<Vec<u8>>>;
+    type Reply = ReadAt<Vec<Option<Vec<u8>>>>;
     const REQUEST: fn(Self) -> Request = Request::StateGetBatch;
 }
 
@@ -501,7 +510,7 @@ pub struct HeaderRequest {
 }
 
 impl Operation for HeaderRequest {
-    type Reply = Option<Header>;
+    type Reply = ReadAt<Option<Header>>;
     const REQUEST: fn(Self) -> Request = Request::Header;
 }
 

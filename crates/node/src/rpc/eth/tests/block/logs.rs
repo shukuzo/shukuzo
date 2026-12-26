@@ -42,7 +42,7 @@ use crate::rpc::remote::client::{HeadRole, ImportSync, RemoteClient};
 use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{RemotePool, RemoteSystem};
 use crate::rpc::server::tests::{SubscriptionAccounting, SubscriptionProbe};
-use crate::rpc::{RuntimeCalls, memo};
+use crate::rpc::{RuntimeCalls, memo, remote};
 
 const METHOD: &str = "eth_getLogs";
 
@@ -1015,7 +1015,7 @@ impl BoundaryTransport for CountingEthTransport {
         match request {
             Request::Header(op) => {
                 let _ = self.counters.header.fetch_add(1, Ordering::Relaxed);
-                Ok(state.headers.get(&op.block).cloned().encode())
+                Ok(remote::tests::unfinalized(state.headers.get(&op.block).cloned()))
             }
             Request::StateGet(op) => {
                 let _ = self.counters.state_get.fetch_add(1, Ordering::Relaxed);
@@ -1023,7 +1023,7 @@ impl BoundaryTransport for CountingEthTransport {
                     let _ = self.counters.receipt_reads.fetch_add(1, Ordering::Relaxed);
                 }
                 let value = state.storage.get(&(op.block, op.key)).cloned();
-                Ok(value.encode())
+                Ok(remote::tests::unfinalized(value))
             }
             Request::ServiceCall(op) if op.method == "system_syncState" => {
                 let _ = self.counters.sync_state.fetch_add(1, Ordering::Relaxed);

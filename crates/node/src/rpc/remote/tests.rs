@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 
 use futures::StreamExt as _;
-use parity_scale_codec::{Decode as _, Encode as _};
+use parity_scale_codec::{Decode as _, Encode};
 use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, StorageProvider as _, TrieCacheContext};
 use sc_client_api::{
@@ -38,7 +38,7 @@ use sp_trie::{KeySpacedDBMut, LayoutV1, PrefixedMemoryDB, TrieDBMutBuilder, Trie
 use crate::boundary::wire::{
     BlockChangesReply, BlockImportRecord, ChainEventKind, ChainEventRecord, ChainEventsReply,
     PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply, PooledTransaction,
-    ReadyPromotion, Request, StateAvailability, StateCodeReply, StatePageReply, TxStatus,
+    ReadAt, ReadyPromotion, Request, StateAvailability, StateCodeReply, StatePageReply, TxStatus,
     TxStatusOutcome, TxStatusRecord, WireBlockOrigin, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
@@ -48,6 +48,15 @@ use crate::rpc::remote::client::{ChainTracker, HeadRole, ImportSync, RemoteClien
 use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
 use crate::rpc::{Changes, RpcError};
+
+fn read_at<T: Encode>(finalized: Option<u32>, value: T) -> Vec<u8> {
+    ReadAt { finalized, value }.encode()
+}
+
+/// The node's reply to a read at a block above the finalized head.
+pub(crate) fn unfinalized<T: Encode>(value: T) -> Vec<u8> {
+    read_at(None, value)
+}
 
 struct FnTransport<F>(F);
 
@@ -120,14 +129,13 @@ fn remote_backend_pin_block_state_at_and_header_metadata_lru() {
         Request::HaveState(_) => Ok(StateAvailability::Missing.encode()),
         Request::Header(_) => {
             *header_counter.lock() += 1;
-            Ok(Some(Header {
+            Ok(unfinalized(Some(Header {
                 parent_hash: H256::zero(),
                 number: 5,
                 state_root: root,
                 extrinsics_root: H256::zero(),
                 digest: Digest::default(),
-            })
-            .encode())
+            })))
         }
         other => panic!("unexpected request: {other:?}"),
     });
@@ -540,7 +548,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
         }
         Request::StateGet(_) => {
             assert_eq!(lane, CallLane::Fast);
-            Ok((Some(b"val".to_vec()).encode(), None))
+            Ok((unfinalized(Some(b"val".to_vec())), None))
         }
         Request::StateHash(_) => {
             assert_eq!(lane, CallLane::Fast);
@@ -581,7 +589,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
                 head_hash
             };
             Ok((
-                StateCodeReply {
+                unfinalized(StateCodeReply {
                     root: H256::zero(),
                     code_hash,
                     version: shukuzo_store::runtime::RecordedVersion(sp_version::RuntimeVersion {
@@ -594,8 +602,7 @@ fn point_reads_paged_block_changes_and_single_flight_state_form() {
                         transaction_version: 1,
                         system_version: 1,
                     }),
-                }
-                .encode(),
+                }),
                 None,
             ))
         }
@@ -917,7 +924,7 @@ fn remote_trie_adaptive_ladder_merkle_proofs_and_discarded_state() {
             } else {
                 None
             };
-            Ok(value.encode())
+            Ok(unfinalized(value))
         }
         Request::StatePage(page) => {
             // reason: test counter incremented by scripted transport.
@@ -1050,7 +1057,7 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
             Request::StateCode(code) => {
                 let hash = if code.block == upgraded_block { v2_hash } else { v1_hash };
                 Ok((
-                    StateCodeReply { code_hash: hash, version: version.clone(), root }.encode(),
+                    unfinalized(StateCodeReply { code_hash: hash, version: version.clone(), root }),
                     None,
                 ))
             }
@@ -1079,7 +1086,7 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
                 // reason: releasing active count on StateGet completion.
                 let _ = active_seen.fetch_sub(1, Ordering::SeqCst);
                 let value = (get.key.as_slice() == b"k").then(|| b"hello".to_vec());
-                Ok((value.encode(), None))
+                Ok((unfinalized(value), None))
             }
             Request::StateNode(node) => {
                 let prefix = (node.prefix.0.as_slice(), node.prefix.1);
@@ -1145,11 +1152,13 @@ fn remote_call_executor_runs_wasm_proofs_upgrades_and_parallel_calls() {
     parallel_mode.store(true, Ordering::Release);
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(PARALLEL_CALLERS);
-        for _ in 0..PARALLEL_CALLERS {
+        // Readers of one block's value share its request, so each caller reads its own block.
+        for block in 1..=PARALLEL_CALLERS {
             let shared_client = Arc::clone(&client);
+            let block = H256::from_low_u64_be(block.try_into().unwrap());
             handles.push(scope.spawn(move || {
                 sc_client_api::ExecutorProvider::executor(&*shared_client)
-                    .call(head_block, "read_k", &[], CallContext::Offchain)
+                    .call(block, "read_k", &[], CallContext::Offchain)
                     .unwrap()
             }));
         }
@@ -1273,7 +1282,7 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
             Ok(reply.encode())
         }
         Request::Header(header_request) => {
-            Ok(headers_for_server.get(&header_request.block).cloned().encode())
+            Ok(unfinalized(headers_for_server.get(&header_request.block).cloned()))
         }
         Request::BlockChanges(_) => {
             // reason: counting BlockChanges pulls in test transport.
@@ -1334,9 +1343,18 @@ fn remote_client_wakeup_dispatches_chain_events_pool_forms_and_lag() {
     snap_active.pool_seq = 1;
     snap_active.status_seq = 1;
     snap_active.forms_seq = 2;
-    client
-        .dispatch_snapshot(&mut tracker, &snap_active, &pool, &system, WatcherPoll::OnChange)
-        .unwrap();
+    // A read of the first header that left before its block was committed answers nothing.
+    let early = backend.read_cache().pending().headers.coalesce_sync(hash_one, |_| {
+        client.dispatch_snapshot(
+            &mut tracker,
+            &snap_active,
+            &pool,
+            &system,
+            WatcherPoll::OnChange,
+        )?;
+        Ok(None)
+    });
+    assert!(early.unwrap().is_none());
     // reason: verifying PoolReady ran once.
     assert_eq!(pool_ready_calls.load(Ordering::Relaxed), 1);
     // reason: verifying BlockChanges pulled for both live imported blocks.
@@ -1424,8 +1442,11 @@ fn remote_client_dedicated_wakeup_thread_handles_wakeups_watcher_and_fatal() {
 
     let transport = scripted_with_fd(move |request, _lane| match request {
         Request::StateCode(_) => Ok((
-            StateCodeReply { code_hash: v2_hash, version: version.clone(), root: H256::zero() }
-                .encode(),
+            unfinalized(StateCodeReply {
+                code_hash: v2_hash,
+                version: version.clone(),
+                root: H256::zero(),
+            }),
             None,
         )),
         Request::StateForm(_) => {
@@ -1646,27 +1667,31 @@ fn serving_read_cache_enforces_pruning_and_reorg_safety() {
         Request::Header(params) => {
             let _ = header_seen.fetch_add(1, Ordering::SeqCst);
             let number = if params.block == finalized_5 || params.block == fork_5 { 5 } else { 6 };
-            Ok(Some(Header {
-                parent_hash: genesis,
-                number,
-                state_root: H256::zero(),
-                extrinsics_root: H256::zero(),
-                digest: Digest::default(),
-            })
-            .encode())
+            Ok(read_at(
+                (params.block == finalized_5).then_some(5),
+                Some(Header {
+                    parent_hash: genesis,
+                    number,
+                    state_root: H256::zero(),
+                    extrinsics_root: H256::zero(),
+                    digest: Digest::default(),
+                }),
+            ))
         }
-        Request::StateGet(_) => {
+        Request::StateGet(params) => {
             let _ = storage_seen.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(b"value".to_vec()).encode())
+            Ok(read_at((params.block == finalized_5).then_some(5), Some(b"value".to_vec())))
         }
-        Request::StateCode(_) => {
+        Request::StateCode(params) => {
             let _ = code_seen.fetch_add(1, Ordering::SeqCst);
-            Ok(StateCodeReply {
-                root: H256::zero(),
-                code_hash: [0x33; 32],
-                version: version_reply.clone(),
-            }
-            .encode())
+            Ok(read_at(
+                (params.block == finalized_5).then_some(5),
+                StateCodeReply {
+                    root: H256::zero(),
+                    code_hash: [0x33; 32],
+                    version: version_reply.clone(),
+                },
+            ))
         }
         other => panic!("unexpected request: {other:?}"),
     });
@@ -1760,6 +1785,32 @@ fn serving_read_cache_enforces_pruning_and_reorg_safety() {
     assert_eq!(hash_calls.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn state_at_an_old_finalized_block_is_read_once() {
+    let old = H256::repeat_byte(3);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let transport = scripted(move |request, _| {
+        let _ = seen.fetch_add(1, Ordering::SeqCst);
+        match request {
+            Request::StateGet(_) => Ok(read_at(Some(3), Some(b"value".to_vec()))),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    });
+    let kept = shared_page::HAS_FINALIZED_STATE | shared_page::HAS_STATE_FLOOR;
+    let mut snap = Snapshot::initial(&[1; 32], kept);
+    snap.finalized_number = 5;
+    snap.finalized_hash = [5; 32];
+    let backend = RemoteBackend::new(BoundaryClient::new(transport), make_reader(&snap));
+
+    let trie = backend.trie(&old, &H256::zero());
+    for _ in 0..2 {
+        assert_eq!(backend.storage_sync(&old, None, b"k").unwrap().unwrap().as_ref(), b"value");
+        assert_eq!(trie.storage(b"k").unwrap().unwrap(), b"value");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 type Signal = Arc<(Mutex<bool>, parking_lot::Condvar)>;
 
 struct Reads {
@@ -1791,7 +1842,7 @@ fn reads() -> Reads {
                     while !*go {
                         release_rx.1.wait(&mut go);
                     }
-                    Ok((Some(b"coalesced".to_vec()).encode(), None))
+                    Ok((unfinalized(Some(b"coalesced".to_vec())), None))
                 } else if params.block == err_block {
                     Err(BoundaryError::Remote(WireError::StateDiscarded { hash: err_block }))
                 } else {
@@ -1917,7 +1968,7 @@ async fn deferred_storage_reuses_absence_cached_during_admission() {
     let transport = scripted(move |request, _| {
         assert!(matches!(request, Request::StateGet(_)));
         let _ = seen.fetch_add(1, Ordering::SeqCst);
-        Ok(None::<Vec<u8>>.encode())
+        Ok(unfinalized(None::<Vec<u8>>))
     });
     let snap = Snapshot::initial(&[0xAA; 32], 0);
     let block = H256(snap.best_hash);
@@ -1974,7 +2025,7 @@ fn storage_batch_uses_one_ipc_populates_cache_and_splits_on_limit() {
                     Some(key)
                 })
                 .collect();
-            Ok(output.encode())
+            Ok(unfinalized(output))
         }
         other => panic!("unexpected request: {other:?}"),
     });
@@ -2033,7 +2084,9 @@ impl RemoteClient {
     /// A client whose process budget is `memory`.
     pub(crate) fn point_client_within(memory: &Arc<Budget>) -> (Arc<Self>, Arc<RemotePool>) {
         let transport = scripted(|request, _| match request {
-            Request::Header(_) => Ok(Some(build_header(H256::zero(), 0, H256::zero())).encode()),
+            Request::Header(_) => {
+                Ok(unfinalized(Some(build_header(H256::zero(), 0, H256::zero()))))
+            }
             other => panic!("unexpected point request: {other:?}"),
         });
         let reader = make_reader(&Snapshot::initial(&[1; 32], 0));
@@ -2062,7 +2115,7 @@ fn block_reads_short_circuits_on_missing_header() {
     let transport = scripted(move |request, _lane| match request {
         Request::Header(params) if params.block == missing => {
             let _ = header_seen.fetch_add(1, Ordering::SeqCst);
-            Ok(None::<Header>.encode())
+            Ok(unfinalized(None::<Header>))
         }
         other => panic!("unexpected follow-up IPC after missing header: {other:?}"),
     });

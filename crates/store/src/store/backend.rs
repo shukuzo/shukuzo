@@ -2403,6 +2403,9 @@ pub(crate) mod tests {
         }
         store.headers.lock().clear();
         assert_eq!(answers(&store), expected);
+        for header in &headers {
+            assert_eq!(store.finalized_number(&header.hash()).unwrap(), Some(header.number));
+        }
     }
 
     /// Header metadata the client inserts for a block the store does not hold makes it no member:

@@ -260,6 +260,7 @@ async fn transaction_by_number_cannot_reuse_statuses_below_the_state_window() {
     let head = number::append(&node, Vec::new());
     node.client.finalize_block(head.hash(), None, true).unwrap();
     node.store.record_first_kept_test(head.number).unwrap();
+    node.remote.sync_chain();
     let answer = tests::response(&node.module, METHOD, json!([selected.number, 0])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
     assert!(answer.get("result").is_none());

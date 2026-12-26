@@ -8,9 +8,9 @@ use parity_scale_codec::{Decode as _, DecodeAll};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
 use sp_core::H256;
 
-use crate::boundary::wire::StateGetRequest;
 use crate::rpc::eth::EthError;
 use crate::rpc::eth::transaction::Status;
+use crate::rpc::remote::cache::StorageBytes;
 use crate::rpc::{RpcError, RuntimeCalls};
 
 const BLOCK_FAILED: &str = "Fetch Ethereum block failed";
@@ -32,7 +32,7 @@ pub(crate) fn header(
         absent(calls, native)?;
         return Ok(None);
     };
-    let header = ethereum::Header::decode(&mut bytes.as_slice())
+    let header = ethereum::Header::decode(&mut bytes.as_ref())
         .map_err(|source| EthError::Stored { message: BLOCK_FAILED, source })?;
     Ok(Some(header))
 }
@@ -69,24 +69,19 @@ fn stored<T: DecodeAll>(
         absent(calls, native)?;
         return Ok(None);
     };
-    let decoded = T::decode_all(&mut bytes.as_slice())
+    let decoded = T::decode_all(&mut bytes.as_ref())
         .map_err(|source| EthError::Stored { message, source })?;
     Ok(Some(decoded))
 }
 
 /// The stored value, as `state_getStorage` reads it at the block.
-fn value(calls: &RuntimeCalls, native: &H256, key: &[u8]) -> Result<Option<Vec<u8>>, RpcError> {
-    calls
-        .client
-        .backend()
-        .boundary()
-        .call(StateGetRequest { block: *native, child: None, key: Vec::from(key) })
-        .map_err(|source| {
-            RpcError::from(EthError::Call {
-                message: VERSION_FAILED,
-                source: Arc::new(source.into_blockchain_error()),
-            })
+fn value(calls: &RuntimeCalls, native: &H256, key: &[u8]) -> Result<StorageBytes, RpcError> {
+    calls.client.backend().storage_sync(native, None, key).map_err(|error| {
+        RpcError::from(EthError::Call {
+            message: VERSION_FAILED,
+            source: Arc::new(error.into_blockchain_error()),
         })
+    })
 }
 
 /// A block without a stored Ethereum value answers none only where its runtime has the
