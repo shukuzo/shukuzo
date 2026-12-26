@@ -28,7 +28,7 @@ Call any storage entry as `Pallet.Entry(key_0, ...)`. Absent keys return the dec
 SELECT SubtensorModule.SubnetTAO(5, block => 8870703) AS subnet_tao
 ```
 
-Index nested struct fields with brackets:
+Read nested struct fields with brackets, or with a dot as in `.data.free`:
 
 ```sql
 SELECT System.Account(

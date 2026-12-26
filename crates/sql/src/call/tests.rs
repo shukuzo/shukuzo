@@ -422,12 +422,14 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
         &store,
         Some(at_one),
         "SELECT Example.read(true, 8, block => 0)['shared'] AS earlier, \
-                    Example.read(true, 9)['shared'] AS current",
+                    Example.read(true, 9)['shared'] AS current, \
+                    Example.read(true, 9).shared AS dotted",
     )
     .await
     .unwrap();
     assert_eq!(text(&row, 0), "10");
     assert_eq!(text(&row, 1), "70000");
+    assert_eq!(text(&row, 2), "70000");
 
     let error = call_error(
         &store,

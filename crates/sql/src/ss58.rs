@@ -275,6 +275,23 @@ fn coordinate(udf: &ScalarUDF, args: &mut Vec<ast::FunctionArg>) -> Result<()> {
 }
 
 fn plannable(expr: &mut ast::Expr) {
+    // DataFusion's expr/mod.rs:1473 plans a field after a dot only as text. The names that follow
+    // the root before anything else are the column's.
+    if let ast::Expr::CompoundFieldAccess { root, access_chain } = expr {
+        let column = matches!(root.as_ref(), ast::Expr::Identifier(_));
+        let fields = access_chain.iter_mut().skip_while(|access| {
+            column && matches!(access, ast::AccessExpr::Dot(ast::Expr::Identifier(_)))
+        });
+        for access in fields {
+            if let ast::AccessExpr::Dot(field) = access
+                && let ast::Expr::Identifier(name) = field
+            {
+                let name = core::mem::take(&mut name.value);
+                *field = ast::Expr::Value(ast::Value::SingleQuotedString(name).with_empty_span());
+            }
+        }
+        return;
+    }
     // DataFusion's expr/value.rs:176 drops the parameter context inside array literals.
     if let ast::Expr::Array(array) = expr {
         let args = core::mem::take(&mut array.elem)

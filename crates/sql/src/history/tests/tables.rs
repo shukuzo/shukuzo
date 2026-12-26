@@ -1772,7 +1772,24 @@ async fn schema_bindings_use_parameters() {
             .unwrap();
         assert_eq!(bound, literal, "{wrapper}");
     }
-    for (literal, function) in [("[]", "make_array()"), ("ARRAY[1, 2]", "make_array(1, 2)")] {
+    let nested = "FROM (SELECT named_struct('items', [named_struct('n', 1)]) AS v) AS t";
+    for (literal, function) in [
+        ("[]", "make_array()"),
+        ("ARRAY[1, 2]", "make_array(1, 2)"),
+        ("(named_struct('n', 1)).n", "named_struct('n', 1)['n']"),
+        (
+            "named_struct('v', named_struct('n', 1)).v.n",
+            "named_struct('v', named_struct('n', 1))['v']['n']",
+        ),
+        (
+            &format!("(SELECT v.items[1].n {nested})"),
+            &format!("(SELECT v['items'][1]['n'] {nested})"),
+        ),
+        (
+            &format!("(SELECT t.v.items[1].n {nested})"),
+            &format!("(SELECT v['items'][1]['n'] {nested})"),
+        ),
+    ] {
         let explain = async |expr: &str| {
             session.prepare(&format!("EXPLAIN SELECT {expr} AS x"), Vec::new()).await.unwrap().0
         };
