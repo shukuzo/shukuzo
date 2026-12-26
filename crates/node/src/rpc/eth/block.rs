@@ -9,6 +9,8 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H256, U256};
 
 use crate::boundary::wire::EthLookupRequest;
+use crate::rpc::eth::block::format::Transactions;
+use crate::rpc::eth::transaction::{Status, Transacted};
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, stored};
 use crate::rpc::{RpcError, RuntimeCalls};
@@ -109,6 +111,18 @@ pub(crate) fn included(calls: &RuntimeCalls, at: &H256) -> Result<Option<BlockV3
     }
 }
 
+/// The included block with the statuses of its transactions.
+pub(crate) fn transacted(calls: &RuntimeCalls, at: &H256) -> Result<Option<Transacted>, RpcError> {
+    match source(&native_header(calls, at)?)? {
+        Some(Log::Block(block)) => {
+            let statuses = stored::statuses(calls, at, &block);
+            Ok(Some(Transacted { block: *block, statuses }))
+        }
+        Some(Log::PreBlock(_) | Log::Hashes { block: _, transactions: _ } | Log::Hash(_))
+        | None => stored::block_and_statuses(calls, at),
+    }
+}
+
 fn header_at(calls: &RuntimeCalls, at: &H256) -> Result<Option<ethereum::Header>, RpcError> {
     match source(&native_header(calls, at)?)? {
         Some(Log::Block(block)) => Ok(Some(block.header)),
@@ -162,12 +176,28 @@ pub(crate) fn occurrence(
     }
 }
 
+/// The block a request names, with its transactions' statuses where the answer carries whole
+/// transactions.
+pub(crate) struct Selected {
+    pub native: H256,
+    pub block: BlockV3,
+    pub statuses: Option<Result<Vec<Status>, RpcError>>,
+}
+
 pub(crate) fn selected(
     calls: &RuntimeCalls,
     selector: &BlockNumberOrHash,
-) -> Result<Option<(H256, BlockV3)>, RpcError> {
+    detail: Transactions,
+) -> Result<Option<Selected>, RpcError> {
     let Some(native) = known(optional(calls, selector))? else { return Ok(None) };
-    Ok(included(calls, &native)?.map(|block| (native, block)))
+    Ok(match detail {
+        Transactions::Hashes => {
+            included(calls, &native)?.map(|block| Selected { native, block, statuses: None })
+        }
+        Transactions::Full => transacted(calls, &native)?.map(|Transacted { block, statuses }| {
+            Selected { native, block, statuses: Some(statuses) }
+        }),
+    })
 }
 
 /// The canonical native block carrying the given Ethereum header hash.

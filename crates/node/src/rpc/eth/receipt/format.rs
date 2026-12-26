@@ -5,28 +5,9 @@ use serde_json::{Map, Value, json};
 use sp_core::{H256, U256};
 
 use crate::rpc::eth::receipt::{self, Log, LogInclusion};
-use crate::rpc::eth::{EthError, fee, stored, transaction};
+use crate::rpc::eth::transaction::Status;
+use crate::rpc::eth::{EthError, fee, stored};
 use crate::rpc::{RpcError, RuntimeCalls};
-
-struct LoadedReceipts {
-    block: ethereum::BlockV3,
-    receipts: Vec<ethereum::ReceiptV4>,
-    statuses: Vec<transaction::Status>,
-}
-
-fn load_receipts(
-    calls: &RuntimeCalls,
-    native_hash: &H256,
-) -> Result<Option<LoadedReceipts>, RpcError> {
-    let Some(block) = stored::block(calls, native_hash)? else { return Ok(None) };
-    let receipts = stored::receipts(calls, native_hash)?;
-    let statuses = if block.transactions.is_empty() {
-        Vec::new()
-    } else {
-        stored::statuses(calls, native_hash)?
-    };
-    Ok(Some(LoadedReceipts { block, receipts, statuses }))
-}
 
 /// Formats either every included receipt or the single requested occurrence. Prefixes
 /// still include all receipts before the selected one, even where their logs are omitted.
@@ -37,8 +18,10 @@ pub(crate) async fn at(
     only: Option<(usize, &H256)>,
 ) -> Result<Option<Vec<Value>>, RpcError> {
     let native_hash = *native;
-    let loaded = calls.read(extensions, move |calls| load_receipts(&calls, &native_hash)).await?;
-    let Some(LoadedReceipts { block, receipts, statuses }) = loaded else { return Ok(None) };
+    let stored = calls
+        .read(extensions, move |calls| stored::block_and_receipts(&calls, &native_hash))
+        .await?;
+    let Some(stored::Receipted { block, receipts, statuses }) = stored else { return Ok(None) };
     if let Some((index, hash)) = only
         && statuses.get(index).is_none_or(|status| status.hash != *hash)
     {
@@ -49,7 +32,7 @@ pub(crate) async fn at(
     if block.transactions.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let prices = fee::at(calls, extensions, native).await?;
+    let (_, prices) = fee::at(calls, extensions, native).await?;
     let block_hash = block.header.hash();
     let mut total = U256::zero();
     let mut offset: u64 = 0;
@@ -92,7 +75,7 @@ pub(crate) async fn at(
 
 fn formatted_logs(
     rows: &[ethereum::Log],
-    status: &transaction::Status,
+    status: &Status,
     block_hash: &H256,
     block_number: &U256,
     first: u64,

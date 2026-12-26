@@ -9,10 +9,11 @@ use serde_json::{Map, Value, json};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
 
+use crate::rpc::eth::block::Selected;
 use crate::rpc::eth::runtime::Execution;
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::transaction::Status;
-use crate::rpc::eth::{EthError, fee, stored};
+use crate::rpc::eth::{EthError, fee};
 use crate::rpc::remote::services::PoolInventory;
 use crate::rpc::{RpcError, RuntimeCalls, concurrency};
 
@@ -33,19 +34,13 @@ impl From<bool> for Transactions {
 pub(crate) async fn included(
     calls: &RuntimeCalls,
     extensions: &Extensions,
-    native: &H256,
-    block: BlockV3,
-    detail: Transactions,
+    selected: Selected,
 ) -> Result<Option<Value>, RpcError> {
-    let native_hash = *native;
+    let Selected { native, block, statuses } = selected;
     let block_hash = block.header.hash();
     let mut answer = fields(&block, &block_hash);
-    let prices = fee::at(calls, extensions, native).await?;
-    let statuses = if matches!(detail, Transactions::Full) && !block.transactions.is_empty() {
-        Some(calls.read(extensions, move |calls| stored::statuses(&calls, &native_hash)).await?)
-    } else {
-        None
-    };
+    let (_, prices) = fee::at(calls, extensions, &native).await?;
+    let statuses = statuses.transpose()?;
     let transactions =
         transactions(&block, &block_hash, statuses, |transaction| match fee::fixed(transaction) {
             Some(bid) => bid,

@@ -60,27 +60,18 @@ impl Prices {
     }
 }
 
+/// The block's native header and prices. Both the quote and runtime version come from the state
+/// that produced the block.
 pub(crate) async fn at(
     calls: &RuntimeCalls,
     ext: &Extensions,
     native: &H256,
-) -> Result<Prices, RpcError> {
+) -> Result<(Header, Prices), RpcError> {
     let target = *native;
-    let header = calls
-        .read(ext, move |calls| crate::rpc::eth::block::runtime_header(&calls, &target))
-        .await?;
-    producing(calls, ext, &header).await
-}
-
-/// Both the quote and runtime version come from the state that produced the block.
-pub(crate) async fn producing(
-    calls: &RuntimeCalls,
-    ext: &Extensions,
-    header: &Header,
-) -> Result<Prices, RpcError> {
-    let parent = if header.number == 0 { header.hash() } else { header.parent_hash };
-    let spec_version = calls
+    let (header, parent, spec_version) = calls
         .read(ext, move |calls| {
+            let header = crate::rpc::eth::block::runtime_header(&calls, &target)?;
+            let parent = if header.number == 0 { target } else { header.parent_hash };
             let version = calls
                 .client
                 .executor()
@@ -92,10 +83,10 @@ pub(crate) async fn producing(
                     "Ethereum runtime API is unavailable",
                 ))));
             }
-            Ok(version.spec_version)
+            Ok((header, parent, version.spec_version))
         })
         .await?;
-    Ok(Prices::new(&quote(calls, ext, &parent).await?, spec_version))
+    Ok((header, Prices::new(&quote(calls, ext, &parent).await?, spec_version)))
 }
 
 pub(crate) async fn quote(

@@ -185,10 +185,7 @@ async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Resu
     let mut minimum = U256::MAX;
     for _ in 0..count {
         let block_hash = at;
-        let header = calls
-            .read(ext, move |calls| crate::rpc::eth::block::runtime_header(&calls, &block_hash))
-            .await?;
-        let prices = fee::producing(calls, ext, &header).await?;
+        let (header, prices) = fee::at(calls, ext, &block_hash).await?;
         if !prices.charges_tip {
             return Ok(U256::zero());
         }
@@ -247,10 +244,7 @@ async fn history(
     let mut at = *native;
     for index in (0..count).rev() {
         let block_hash = at;
-        let header = calls
-            .read(ext, move |calls| crate::rpc::eth::block::runtime_header(&calls, &block_hash))
-            .await?;
-        let prices = fee::producing(calls, ext, &header).await?;
+        let (header, prices) = fee::at(calls, ext, &block_hash).await?;
         let want_weights = reward.is_some() && prices.charges_tip;
         let base_fee = prices.base;
         let (used, limit, block_weights) = calls

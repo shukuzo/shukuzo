@@ -30,9 +30,10 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
             })
         })?;
         let selector = BlockNumberOrHash::Hash { hash: request.hash, canonical: true };
-        let found = calls.read(&ext, move |calls| block::selected(&calls, &selector)).await?;
-        let Some((native, included)) = found else { return Ok(None) };
-        format::included(&calls, &ext, &native, included, request.full).await
+        let found =
+            calls.read(&ext, move |calls| block::selected(&calls, &selector, request.full)).await?;
+        let Some(selected) = found else { return Ok(None) };
+        format::included(&calls, &ext, selected).await
     })?;
     let _ = module.register_async_method("eth_getBlockReceipts", async |params, calls, ext| {
         let request = crate::rpc::parameters(&params, |sequence| {
@@ -85,10 +86,12 @@ pub(crate) fn by_number(
                 return format::speculative(&context, &ext, request.full).await;
             }
             let selector = request.number_or_hash;
-            let found =
-                context.calls.read(&ext, move |calls| block::selected(&calls, &selector)).await?;
-            let Some((native, included)) = found else { return Ok(None) };
-            format::included(&context.calls, &ext, &native, included, request.full).await
+            let found = context
+                .calls
+                .read(&ext, move |calls| block::selected(&calls, &selector, request.full))
+                .await?;
+            let Some(selected) = found else { return Ok(None) };
+            format::included(&context.calls, &ext, selected).await
         })?;
     Ok(())
 }

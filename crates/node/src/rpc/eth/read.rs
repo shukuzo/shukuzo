@@ -127,7 +127,7 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
                     let Some(native) = block::by_hash(&calls, &named.hash)? else {
                         return Ok(None);
                     };
-                    let included = block::included(&calls, &native)?;
+                    let included = block::transacted(&calls, &native)?;
                     Ok(Some((native, included)))
                 })
                 .await?;
