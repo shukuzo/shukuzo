@@ -8,7 +8,7 @@ use arrow::datatypes::SchemaRef;
 use datafusion::catalog::CatalogProviderList;
 use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::tree_node::TreeNode as _;
-use datafusion::common::{DataFusionError, ParamValues, TableReference};
+use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -27,7 +27,6 @@ use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use futures::future::Either;
 use futures::{StreamExt as _, TryFutureExt as _};
 use shukuzo_executor::Worker;
-use shukuzo_store::code::declared::{Held, Kind};
 
 use crate::boundary::Client;
 use crate::call::Functions;
@@ -362,10 +361,7 @@ impl Session {
         } else {
             None
         };
-        let missing = ss58::expressions(ast, &mut bindings)?;
-        if let Some((owner, member)) = missing {
-            return Err(missing_call(prepared, &owner, &member)?);
-        }
+        ss58::expressions(ast, &mut bindings)?;
         Ok(listing)
     }
 
@@ -420,31 +416,6 @@ impl Session {
         let plan = tables::materialize(&self.state, &prepared, plan)?;
         Ok(Some((plan, prepared)))
     }
-}
-
-fn missing_call(
-    prepared: &tables::Statement,
-    owner: &str,
-    member: &str,
-) -> Result<DataFusionError, DataFusionError> {
-    let head = prepared.client.open().head.number;
-    let name = TableReference::partial(owner, member);
-    let mut spans = Vec::new();
-    for kind in [Kind::Storage, Kind::Api, Kind::View] {
-        let rows = crate::storage::Rows::declarations(&prepared.client, kind, owner, member, head)?;
-        if kind == Kind::Storage
-            && matches!(rows.typed(&(head..=head)).next(), None | Some((_, _, Held::Untyped(None))))
-        {
-            return Ok(crate::storage::unknown(&name, head));
-        }
-        for (_, span, held) in rows.typed(&(0..=head)) {
-            if matches!(held, Held::Typed { declared: Some(_), retained: _ }) {
-                spans.push(span);
-            }
-        }
-    }
-    spans.sort_unstable_by_key(|span| *span.start());
-    Ok(crate::error::declared::absent(&name, head, None, spans.into_iter()))
 }
 
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.

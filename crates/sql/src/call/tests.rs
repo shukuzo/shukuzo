@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
-use arrow::datatypes::UInt32Type;
+use arrow::datatypes::{DataType, UInt32Type};
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
-use frame_metadata::v15;
+use datafusion::common::ScalarValue;
+use frame_metadata::{v14, v15};
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -440,6 +441,98 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
 }
 
 #[tokio::test]
+async fn a_function_the_head_lacks_is_typed_where_a_runtime_declared_it() {
+    // Blocks 0 and 1 execute the first code, whose entry the API of blocks 1 and 2 shares its
+    // name with. No runtime from block 3 on declares either name.
+    let pallet = |pallet, entry| {
+        let ty = v14::StorageEntryType::Plain(scale_info::meta_type::<u32>());
+        crate::history::tests::pallet(
+            (pallet, 8),
+            pallet,
+            vec![crate::history::tests::entry(entry, ty, Some(42_u32.encode()))],
+        )
+    };
+    let code = crate::history::tests::code;
+    let entries = code(vec![pallet("Example", "read"), pallet("Old", "Value")]);
+    let api = |spec| {
+        let answer = (Vec::new(), 7_u64.encode());
+        series_code(spec, Vec::new(), Vec::new(), scale_info::meta_type::<u64>(), answer)
+    };
+    let without = |name| code(vec![pallet(name, "Value")]);
+    let codes = [entries, api(2), api(3), without("New"), without("Newer")];
+    let (_directory, store, _) = series_store(codes);
+    for (sql, ty, values) in [
+        ("SELECT Old.Value(block => 0)", DataType::UInt32, vec!["42"]),
+        ("SELECT Old.Value(timestamp => '1970-01-01T00:00:01Z')", DataType::UInt32, vec!["42"]),
+        (
+            "SELECT Old.Value(block => b) FROM (VALUES (0), (NULL), (1)) AS t(b)",
+            DataType::UInt32,
+            vec!["42", "", "42"],
+        ),
+        ("SELECT Example.read(block => 0)", DataType::UInt32, vec!["42"]),
+        ("SELECT Example.read(block => 2)", DataType::UInt64, vec!["7"]),
+        ("SELECT Example.read(block => b) FROM (VALUES (2)) AS t(b)", DataType::UInt64, vec!["7"]),
+    ] {
+        let rows = query(&store, None, sql).await.unwrap();
+        assert_eq!(rows.schema().field(0).data_type(), &ty, "{sql}");
+        let shown: Vec<_> = (0..rows.num_rows())
+            .map(|row| arrow::util::display::array_value_to_string(rows.column(0), row).unwrap())
+            .collect();
+        assert_eq!(shown, values, "{sql}");
+    }
+    for (point, block) in [("", 4), ("block => 4", 4), ("block => 2", 2)] {
+        for statement in ["", "EXPLAIN ", "DESCRIBE "] {
+            let sql = format!("{statement}SELECT Old.Value({point})");
+            assert_eq!(
+                call_error(&store, &sql).await,
+                format!(
+                    "Old.Value is not declared at block {block}. It is declared over blocks 0 to 1."
+                ),
+                "{sql}"
+            );
+        }
+    }
+    assert_eq!(
+        call_error(&store, "SELECT Old.Value(block => b) FROM (VALUES (0), (2)) AS t(b)").await,
+        "Old.Value is not declared at block 2. It is declared over blocks 0 to 1."
+    );
+    assert_eq!(
+        call_error(&store, "SELECT Old.Value(block => 5)").await,
+        "Old.Value VERSION AS OF 5: this session reads up to block 4."
+    );
+    assert_eq!(
+        call_error(&store, "SELECT Example.read(block => 1)").await,
+        "Example.read names both a entry and a runtime API at block 1"
+    );
+
+    let unread = crate::history::tests::runtimes::legacy_code;
+    let codes = [without("New"), code(vec![pallet("Old", "Value")]), unread(3), unread(4)];
+    let (_unread_directory, unread_store, _) = series_store(codes);
+    assert_eq!(
+        call_error(&unread_store, "SELECT Old.Value(block => b) FROM (VALUES (2), (0)) AS t(b)")
+            .await,
+        "Old.Value is not declared at block 0. It is declared over blocks 2 to 3."
+    );
+
+    let head = crate::session::tests::Head::new(store);
+    let session = || head.session(None).unwrap().unwrap();
+    assert_eq!(
+        crate::error::wording(
+            &session().schema("SELECT Example.read()", vec![]).await.unwrap_err()
+        )
+        .to_string(),
+        "Example.read is not declared at block 4. It is declared over blocks 0 to 2."
+    );
+    let sql = "SELECT Example.read(block => $1)";
+    assert!(session().schemas(sql, None).await.unwrap().is_none());
+    for (block, ty) in [(0, DataType::UInt32), (2, DataType::UInt64)] {
+        let bound = vec![ScalarValue::Int64(Some(block)).into()];
+        let schema = session().schema(sql, bound).await.unwrap();
+        assert_eq!(schema.field(0).data_type(), &ty);
+    }
+}
+
+#[tokio::test]
 async fn call_series_names_a_changed_result_declaration() {
     let code = |spec, ty, value| series_code(spec, Vec::new(), Vec::new(), ty, (Vec::new(), value));
     let (_directory, store, _) = series_store([
@@ -565,7 +658,7 @@ async fn a_call_series_starts_at_the_first_held_state() {
     )
     .await
     .unwrap();
-    assert_eq!(rows.schema().field(1).data_type(), &arrow::datatypes::DataType::UInt32);
+    assert_eq!(rows.schema().field(1).data_type(), &DataType::UInt32);
     assert_eq!(rows.num_rows(), 0);
     let target = &headers[2];
     let third = history::child(target, target.state_root);

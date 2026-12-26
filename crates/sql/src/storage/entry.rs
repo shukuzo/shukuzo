@@ -22,6 +22,8 @@ pub(crate) struct Reader<'query> {
     pub control: &'query StatementControl,
     pub history: &'query Declared,
     pub columns: &'query Aligned,
+    /// Whether the head lacks the name, so that a block without it is refused, not `NULL`.
+    pub removed: bool,
 }
 
 struct Request {
@@ -128,7 +130,11 @@ impl Reader<'_> {
                     },
                 )));
             }
-            let Some(declared) = self.history.at(self.name, block)? else { continue };
+            let declared = match self.history.at(self.name, block)? {
+                Some(declared) => declared,
+                None if self.removed => return Err(self.history.absent(self.name, block)?),
+                None => continue,
+            };
             self.columns.require(self.history.client(), block, None)?;
             requests.push(Request { index, block, declared });
         }

@@ -222,19 +222,22 @@ impl Declared {
         name: &TableReference,
         block: u32,
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
-        let Some(own) = self.at(name, block)? else {
-            let Some(pallet) = name.schema() else {
-                return Err(error::declared::absent(name, block, None, core::iter::empty()));
-            };
-            let through = 0..=self.session_head;
-            let held = Rows::changes(&self.client, Kind::Storage, pallet, name.table(), &through)?;
-            let spans = held
-                .typed(&through)
-                .filter(|(_, _, row)| matches!(row.definition(), Ok(Some(_))))
-                .map(|(_, span, _)| span);
-            return Err(error::declared::absent(name, block, None, spans));
-        };
+        let Some(own) = self.at(name, block)? else { return Err(self.absent(name, block)?) };
         Ok((self.declarations().cloned().collect(), own))
+    }
+
+    /// The refusal of a block whose runtime does not declare `name`.
+    pub(crate) fn absent(&self, name: &TableReference, block: u32) -> Result<DataFusionError> {
+        let Some(pallet) = name.schema() else {
+            return Ok(error::declared::absent(name, block, None, core::iter::empty()));
+        };
+        let through = 0..=self.session_head;
+        let held = Rows::changes(&self.client, Kind::Storage, pallet, name.table(), &through)?;
+        let spans = held
+            .typed(&through)
+            .filter(|(_, _, row)| matches!(row.definition(), Ok(Some(_))))
+            .map(|(_, span, _)| span);
+        Ok(error::declared::absent(name, block, None, spans))
     }
 
     pub(crate) fn declarations(&self) -> impl Iterator<Item = &Arc<Declaration>> {

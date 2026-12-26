@@ -256,7 +256,7 @@ async fn keep_the_captured_metadata() {
     }
     let sql = r#"SELECT value FROM "Before"."Value""#;
     let rows = after.prepare(sql, Vec::new()).await.err();
-    let call = after.prepare("SELECT Before.Value(block => 0)", Vec::new()).await.err();
+    let call = after.prepare("SELECT Before.Value()", Vec::new()).await.err();
     let missing = after
         .prepare("SELECT Never.Value()", Vec::new())
         .await

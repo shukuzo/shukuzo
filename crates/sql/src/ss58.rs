@@ -5,7 +5,7 @@ use arrow::compute;
 use arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::expr::{BinaryExpr, InList, ScalarFunction};
 use datafusion::logical_expr::expr_fn::SimpleScalarUDF;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
@@ -177,7 +177,7 @@ const NOT_DISTINCT: &str = "IS NOT DISTINCT FROM";
 pub(crate) fn expressions(
     statement: &mut ast::Statement,
     bindings: &mut crate::call::Bindings<'_>,
-) -> Result<Option<(String, String)>> {
+) -> Result<()> {
     let visited = ast::visit_expressions_mut(statement, |expr| {
         plannable(expr);
         let call = if let ast::Expr::CompoundFieldAccess { root, access_chain } = expr
@@ -208,37 +208,31 @@ pub(crate) fn expressions(
             [owner, member]
                 if let (Some(owner), Some(member)) = (owner.as_ident(), member.as_ident()) =>
             {
-                let name = format!("{}.{}", owner.value, member.value);
-                (name, Some((owner.value.clone(), member.value.clone())))
+                let entry = TableReference::partial(owner.value.as_str(), member.value.as_str());
+                (format!("{entry}"), Some(entry))
             }
             _ => return core::ops::ControlFlow::Continue(()),
         };
         if !name.contains('.') {
             return core::ops::ControlFlow::Continue(());
         }
-        let udf = match bindings.get(&name) {
-            Ok(udf) => udf,
-            Err(error) => return core::ops::ControlFlow::Break(Err(error)),
-        };
-        let Some(udf) = udf else {
-            return if owned.is_some() {
-                core::ops::ControlFlow::Break(Ok(owned))
-            } else {
-                core::ops::ControlFlow::Continue(())
-            };
+        let udf = match bindings.get(&name, owned.as_ref()) {
+            Ok(Some(udf)) => udf,
+            Ok(None) => return core::ops::ControlFlow::Continue(()),
+            Err(error) => return core::ops::ControlFlow::Break(error),
         };
         if let ast::FunctionArguments::List(list) = &mut function.args
             && let Err(error) = coordinate(&udf, &mut list.args)
             // reason: a quoted name is the function's own, and the engine checks its arguments.
             && owned.is_some()
         {
-            return core::ops::ControlFlow::Break(Err(error));
+            return core::ops::ControlFlow::Break(error);
         }
         core::ops::ControlFlow::Continue(())
     });
     match visited {
-        core::ops::ControlFlow::Continue(()) => Ok(None),
-        core::ops::ControlFlow::Break(result) => result,
+        core::ops::ControlFlow::Continue(()) => Ok(()),
+        core::ops::ControlFlow::Break(error) => Err(error),
     }
 }
 
