@@ -8,8 +8,9 @@ use arrow_flight::error::FlightError;
 use arrow_flight::flight_descriptor::DescriptorType;
 use arrow_flight::flight_service_server::FlightService;
 use arrow_flight::sql::{
-    ActionCreatePreparedStatementResult, Any, Command, CommandStatementQuery,
-    DoPutPreparedStatementResult, ProstMessageExt as _, TicketStatementQuery,
+    ActionCancelQueryResult, ActionCreatePreparedStatementResult, Any, Command,
+    CommandStatementQuery, DoPutPreparedStatementResult, ProstMessageExt as _,
+    TicketStatementQuery,
 };
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoResult, CancelStatus, Criteria, Empty, FlightData,
@@ -767,6 +768,11 @@ impl FlightService for Server {
             "CancelFlightInfo" => {
                 Some(CancelFlightInfoResult::new(CancelStatus::NotCancellable).encode_to_vec())
             }
+            "CancelQuery" => {
+                // The older action's results have the numbers of these.
+                let result = i32::from(CancelStatus::NotCancellable);
+                Some(ActionCancelQueryResult { result }.as_any().encode_to_vec())
+            }
             _ => return Err(Status::unimplemented("unsupported Flight action")),
         };
         Ok(Response::new(Box::pin(stream::iter(
@@ -784,6 +790,7 @@ impl FlightService for Server {
                 ("CreatePreparedStatement", "Prepare one read-only SQL statement"),
                 ("ClosePreparedStatement", "Drop a prepared statement"),
                 ("CancelFlightInfo", "Tickets keep no result. Cancel DoGet by dropping its stream"),
+                ("CancelQuery", "The older name of CancelFlightInfo"),
             ]
             .into_iter()
             .map(|(name, description)| {

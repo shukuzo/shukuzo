@@ -381,8 +381,7 @@ impl Session {
             Relations::Named
         };
         let references = self.state.resolve_table_references(&statement)?;
-        let catalog = &self.state.config_options().catalog;
-        let information_schema = discovery::requested(&references, &catalog.default_catalog);
+        let information_schema = discovery::requested(&references, self.state.catalog_list());
         let started = self.state.execution_props().query_execution_start_time;
         let client = Arc::clone(&self.client);
         let prepared = Arc::new(tables::Statement::new(client, parameters, started, mode));
@@ -436,10 +435,23 @@ fn statement(sql: &str, head: u32) -> Result<Statement, DataFusionError> {
     let dialect = &SqlDialect;
     let mut tokens =
         Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
+    let (mut marks, mut numbered) = (0_usize, false);
     for token in &mut tokens {
         if let Token::Number(text, _) = &mut token.token {
             positional(text)?;
+        } else if let Token::Placeholder(id) = &mut token.token {
+            if id == "?" {
+                marks += 1;
+                *id = format!("${marks}");
+            } else {
+                numbered = true;
+            }
         }
+    }
+    if marks > 0 && numbered {
+        return Err(DataFusionError::Plan(String::from(
+            "a statement writes its parameters as ? or as $1, $2, not as both",
+        )));
     }
     let mut parser = DFParserBuilder::new(tokens)
         .with_dialect(dialect)

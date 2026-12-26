@@ -15,9 +15,10 @@ use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use arrow_flight::sql::{
-    ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult, Any,
-    CommandGetDbSchemas, CommandGetTables, CommandPreparedStatementQuery, CommandStatementQuery,
-    ProstMessageExt as _, SqlInfo, TicketStatementQuery,
+    ActionCancelQueryRequest, ActionCancelQueryResult, ActionCreatePreparedStatementRequest,
+    ActionCreatePreparedStatementResult, Any, CommandGetDbSchemas, CommandGetTables,
+    CommandPreparedStatementQuery, CommandStatementQuery, ProstMessageExt as _, SqlInfo,
+    TicketStatementQuery,
 };
 use arrow_flight::{
     Action, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData,
@@ -624,6 +625,15 @@ async fn flight_sql() {
     );
     assert!(task.wait("the Flight response message", response.message()).await.unwrap().is_none());
     drop(response);
+    let query = ActionCancelQueryRequest { info: info.encode_to_vec().into() };
+    let action = Action::new("CancelQuery", query.as_any().encode_to_vec());
+    let mut answer =
+        task.wait("the older cancellation starts", client.do_action(action)).await.unwrap();
+    let result = task.wait("the older cancellation", answer.message()).await.unwrap().unwrap();
+    let result = Any::decode(result.body).unwrap();
+    let result = result.unpack::<ActionCancelQueryResult>().unwrap().unwrap();
+    assert_eq!(result.result, CancelStatus::NotCancellable as i32);
+    drop(answer);
     assert_eq!(rows(&mut client, info.clone(), &task).await[0].num_rows(), 1);
     let mut stream = task
         .wait("the Flight result stream opens", client.inner_mut().do_get(ticket(&info)))

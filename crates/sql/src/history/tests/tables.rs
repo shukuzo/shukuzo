@@ -1746,6 +1746,16 @@ async fn schema_bindings_use_parameters() {
         let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
         assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), count);
     }
+    for catalog in ["chain", "changes"] {
+        let sql = format!(
+            "SELECT count(*) FROM {catalog}.information_schema.tables WHERE table_name = 'Value'"
+        );
+        let count = tests::rows(&mut session, &sql).await;
+        assert_eq!(count.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 2);
+    }
+    let unknown = session.prepare("SELECT * FROM other.information_schema.tables", Vec::new());
+    let unknown = unknown.await.unwrap_err().to_string();
+    assert!(unknown.contains("table 'other.information_schema.tables' not found"), "{unknown}");
     let series = tests::rows(&mut session, "SELECT * FROM range(1, 2)").await;
     assert_eq!(series.num_rows(), 1);
     for value in [Some(2), None] {
@@ -1795,7 +1805,17 @@ async fn schema_bindings_use_parameters() {
         };
         assert_eq!(explain(literal).await, explain(function).await, "{literal}");
     }
-    for id in ["?", "$", "$expected"] {
+    let values = [40, 2].map(|value| ScalarValue::Int64(Some(value)).into());
+    let marked = session.prepare("SELECT ? - ? AS x, '?' AS y", values.to_vec()).await.unwrap().0;
+    let numbered =
+        session.prepare("SELECT $1 - $2 AS x, '?' AS y", values.to_vec()).await.unwrap().0;
+    assert_eq!(marked, numbered);
+    let mixed = session.prepare("SELECT ? - $2", values.to_vec()).await.unwrap_err();
+    assert_eq!(
+        crate::error::wording(&mixed).to_string(),
+        "a statement writes its parameters as ? or as $1, $2, not as both"
+    );
+    for id in ["$", "$expected"] {
         let error = session
             .prepare(&format!("SELECT {id}"), vec![ScalarValue::Int64(Some(1)).into()])
             .await

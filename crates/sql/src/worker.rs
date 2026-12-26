@@ -617,6 +617,8 @@ async fn discovery(
                     i32::from(SqlSupportedTransaction::None),
                 );
                 builder.append(SqlInfo::FlightSqlServerBulkIngestion, false);
+                builder.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
+                builder.append(SqlInfo::SqlSearchStringEscape, "\\");
                 let data = builder.build().map_err(|error| Status::internal(format!("{error}")))?;
                 command.into_builder(&data).build()
             }
