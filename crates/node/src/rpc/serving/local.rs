@@ -190,10 +190,11 @@ pub fn start(
     )
     .map_err(|failure| failure.error)?;
 
-    let memory =
-        rpc::server::root_budget(Serving::of(width, serving_config.query_memory).budget_bytes())?;
+    let plan = Serving::of(width, serving_config.query_memory);
+    let memory = rpc::server::root_budget(plan.budget_bytes())?;
+    let inputs = rpc::server::input_budget(&serving_config.rpc, plan.input_bytes())?;
     let bound = rpc::server::try_from_listeners(&serving_config.rpc, rpc_listeners, width)?
-        .with_budget(Arc::clone(&memory));
+        .with_budget(Arc::clone(&memory), inputs);
     let count = width.get();
     let Connected { services, client_boundary, wakeup, boundary_pool, boundary_server } =
         connect(&memory, &boundary, store, count, &serving_config)?;

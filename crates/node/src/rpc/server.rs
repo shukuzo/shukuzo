@@ -38,8 +38,8 @@ pub(crate) const PER_CONN_NOTIFICATION_BYTES: usize = 256 << 10;
 mod connection;
 mod envelope;
 mod framing;
-mod input;
-mod metrics;
+pub(crate) mod input;
+pub(crate) mod metrics;
 pub mod prometheus;
 mod websocket;
 
@@ -78,6 +78,21 @@ pub fn root_budget(limit: usize) -> Result<Arc<Budget>, StoreError> {
         budget
     };
     Ok(Arc::new(budget))
+}
+
+/// The part of a root that requests may hold: `limit` bytes, or the largest request that `config`
+/// allows beside the small ones' reserve.
+pub fn input_budget(config: &RpcConfiguration, limit: usize) -> Result<Arc<Budget>, StoreError> {
+    let largest = largest_input(config);
+    root_budget(limit.max(largest.saturating_add(budget::SMALL_RESERVE_BYTES)))
+}
+
+/// The root and the part of it requests may hold, so that a client that sends one slowly leaves
+/// the others room for an answer.
+#[derive(Debug)]
+pub(crate) struct Budgets {
+    pub root: Arc<Budget>,
+    pub inputs: Arc<Budget>,
 }
 
 /// Builds a bounded Ethereum filter budget backed by `root` through non-blocking growth so
@@ -147,7 +162,7 @@ enum ProxyHeader {
 pub(crate) struct Shared {
     pool: Arc<Semaphore>,
     /// Single root budget shared by request input, responses, and notification queues.
-    budget: Arc<Budget>,
+    budget: Budgets,
     /// Dedicated bounded budget for Ethereum filters and `eth_subscribe("logs")`, backed by `budget`.
     eth_filters: Arc<Budget>,
     /// Shared socket permit pool and idle-eviction table across JSON-RPC IPv4/IPv6 and Flight SQL.
@@ -385,6 +400,8 @@ pub struct Bound {
     listeners: Vec<std::net::TcpListener>,
     config: RpcConfiguration,
     budget: Arc<Budget>,
+    /// The part of `budget` requests may hold.
+    inputs: Arc<Budget>,
     sockets: Option<Arc<crate::sockets::Sockets>>,
 }
 
@@ -401,10 +418,12 @@ impl Bound {
         &self.budget
     }
 
-    /// Injects the serving process's pool-backed root `Budget` shared across JSON-RPC and Flight SQL.
+    /// Injects the serving process's pool-backed root `Budget` shared across JSON-RPC and Flight
+    /// SQL, and the part of it that the requests of both may hold.
     #[must_use]
-    pub fn with_budget(mut self, budget: Arc<Budget>) -> Self {
+    pub fn with_budget(mut self, budget: Arc<Budget>, inputs: Arc<Budget>) -> Self {
         self.budget = budget;
+        self.inputs = inputs;
         self
     }
 
@@ -618,13 +637,15 @@ pub fn try_from_listeners(
     let width = crate::rpc::serving_width(cpus);
     let addresses: Result<Vec<_>, _> =
         listeners.iter().map(std::net::TcpListener::local_addr).collect();
-    let budget = root_budget(Serving::of(cpus, DEFAULT_QUERY_MEMORY).budget_bytes())?;
+    let serving = Serving::of(cpus, DEFAULT_QUERY_MEMORY);
+    let budget = root_budget(serving.budget_bytes())?;
     Ok(Bound {
         width,
         addresses: addresses?,
         listeners,
         config: policy(config),
         budget,
+        inputs: input_budget(config, serving.input_bytes())?,
         sockets: None,
     })
 }
@@ -681,14 +702,20 @@ fn max_body_bytes(megabytes: u32) -> usize {
     cast::widen_u32_to_usize(megabytes.saturating_mul(MEGABYTE))
 }
 
-fn check_websocket_completion(config: &RpcConfiguration, budget: &Budget) -> Result<(), BoxError> {
+/// The credit of the largest request.
+fn largest_input(config: &RpcConfiguration) -> usize {
     let maximum = max_body_bytes(config.max_request_size).saturating_add(framing::HEAD_BYTES);
+    input::websocket_completion(maximum)
+}
+
+/// Checks that `budget` can hold the largest request.
+fn check_input(config: &RpcConfiguration, budget: &Budget) -> Result<(), BoxError> {
     let large_limit = if budget.limit() > budget::SMALL_RESERVE_BYTES {
         budget.limit() - budget::SMALL_RESERVE_BYTES
     } else {
         budget.limit()
     };
-    if input::websocket_completion(maximum) > large_limit {
+    if largest_input(config) > large_limit {
         return Err(BoxError::from(InputBudgetError { large_limit }));
     }
     Ok(())
@@ -705,9 +732,9 @@ pub fn prepare_serving(
     serving: Arc<Semaphore>,
     first_request: Duration,
 ) -> Result<PreparedServer, BoxError> {
-    let Bound { width, addresses, listeners, config, budget, sockets } = bound;
+    let Bound { width, addresses, listeners, config, budget, inputs, sockets } = bound;
     let (mut module, entries, hasher) = rpc.into_parts();
-    check_websocket_completion(&config, &budget)?;
+    check_input(&config, &budget)?;
     let pool_exempt = crate::rpc::take_pool_exempt(&mut module);
     for (name, _) in &entries {
         let _ = module.remove_method(name);
@@ -730,12 +757,11 @@ pub fn prepare_serving(
         None => crate::sockets::Sockets::shared_seeded(maximum_connections, first_request, hasher),
     };
     let eth_filters = filter_budget(&budget)?;
-    let global_subs = global_subscriptions(budget.limit());
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
     let connections = AtomicUsize::new(0);
     let shared = Arc::new(Shared {
         pool: serving,
-        budget,
+        budget: Budgets { root: budget, inputs },
         eth_filters,
         sockets,
         subscriptions: Arc::new(Semaphore::new(global_subs)),
@@ -975,7 +1001,7 @@ fn serve(
                     stop: stopping.clone(),
                     parking: crate::sockets::idle::Parking::default(),
                     socket: accepted.socket,
-                    stream: accepted.stream,
+                    stream,
                     open: accepted.open,
                 }
                 .serve(),

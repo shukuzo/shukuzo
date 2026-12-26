@@ -167,26 +167,6 @@ impl Memory {
         Self::charge_async(budget, 0, bytes).await.map(|charge| Self(Mutex::new(charge)))
     }
 
-    /// Charges `bytes` more from `budget` for an owner of `own` bytes, awaiting the background
-    /// grower if installed.
-    pub async fn charge_async(
-        budget: &Arc<Budget>,
-        own: usize,
-        bytes: usize,
-    ) -> Result<Charge, Status> {
-        budget.charge_async_for(own, bytes).await.map_err(|error| used(&error))
-    }
-
-    /// The budget backing this memory charge, if any.
-    pub fn budget(&self) -> Option<Arc<Budget>> {
-        self.0.lock().budget().cloned()
-    }
-
-    /// Transfers an already-admitted charge on the same budget into this memory handle.
-    pub fn absorb(&self, charge: Charge) {
-        self.0.lock().absorb(charge);
-    }
-
     /// Changes what is charged to `bytes`, awaiting the background grower if installed instead of
     /// blocking the current thread on an external preempting grant.
     pub async fn resize_async(&self, bytes: usize) -> Result<(), Status> {
@@ -213,6 +193,16 @@ impl Memory {
         }
         Ok(())
     }
+
+    /// Charges `bytes` more from `budget` for an owner of `own` bytes, awaiting the background
+    /// grower if installed.
+    async fn charge_async(
+        budget: &Arc<Budget>,
+        own: usize,
+        bytes: usize,
+    ) -> Result<Charge, Status> {
+        budget.charge_async_for(own, bytes).await.map_err(|error| used(&error))
+    }
 }
 
 fn used(error: &MemoryError) -> Status {
@@ -222,12 +212,25 @@ fn used(error: &MemoryError) -> Status {
 /// What a connection attaches to one of its calls.
 #[derive(Debug, Default)]
 pub struct Call {
-    /// The bytes of the request, and what the call holds beside its messages.
-    pub request: Memory,
+    /// The bytes of the request, and what the call holds beside its messages, in the account of
+    /// all requests and in the process's.
+    pub request: [Memory; 2],
     /// The bytes of the reply.
     pub reply: Memory,
     /// Held by the one call of the connection that is in line for a worker.
     pub turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Call {
+    /// Charges `bytes` more of the request for an owner of `own` bytes.
+    pub async fn receive(&self, own: usize, bytes: usize) -> Result<(), Status> {
+        for account in &self.request {
+            let Some(budget) = account.0.lock().budget().cloned() else { continue };
+            let added = Memory::charge_async(&budget, own, bytes).await?;
+            account.0.lock().absorb(added);
+        }
+        Ok(())
+    }
 }
 
 fn call(extensions: &tonic::Extensions) -> Arc<Call> {

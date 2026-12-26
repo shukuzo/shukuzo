@@ -14,6 +14,7 @@ use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::StoreError;
 
 use crate::rpc::concurrency::{self, Connection, Permits};
+use crate::rpc::server::input::Receipt;
 use crate::rpc::{RpcError, memo};
 
 pub(crate) fn call_error<F: FnOnce(Arc<sp_blockchain::Error>) -> RpcError>(
@@ -65,7 +66,7 @@ struct NativeId {
         dead_code,
         reason = "the drop releases the decoded id's input receipt after its bytes"
     )]
-    input: Option<Arc<Charge>>,
+    input: Option<Arc<Receipt>>,
 }
 
 impl NativeId {
@@ -102,7 +103,7 @@ pub(crate) fn native(
     response: Response,
     extensions: Extensions,
 ) -> BoxFuture<'static, Result<Answer, RpcError>> {
-    let id = NativeId { value: id, input: extensions.get::<Arc<Charge>>().cloned() };
+    let id = NativeId { value: id, input: extensions.get::<Arc<Receipt>>().cloned() };
     // reason: the future is built in its allocation, not copied into it.
     Box::into_pin(Box::write(
         Box::new_uninit(),
@@ -268,7 +269,7 @@ pub(crate) const PREFIX: &str = r#"{"jsonrpc":"2.0","id":"#;
 /// A success answer's bytes besides its id and result.
 const ENVELOPE: usize = r#"{"jsonrpc":"2.0","result":,"id":}"#.len();
 
-/// Includes construction bookkeeping and at least 512 bytes of native answer storage.
+/// What an answer holds before it grows: its bookkeeping and at least 512 bytes of storage.
 pub(crate) const SMALL_BYTES: usize = 1024;
 const _: () = assert!(
     Account::metadata() + Writer::metadata() + NativeId::metadata() <= SMALL_BYTES / 2,

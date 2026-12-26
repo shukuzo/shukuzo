@@ -184,7 +184,7 @@ async fn observed_http_input_keeps_its_place_while_waiting_for_credit() {
     let mut serving_idle = core::pin::pin!(listener.next().await.serve());
     echo(&mut idle, serving_idle.as_mut(), 2).await;
 
-    let input = Arc::clone(&listener.shared.budget);
+    let input = Arc::clone(&listener.shared.budget.root);
     let mut held = Vec::new();
     let large = input.limit().saturating_sub(shukuzo_workers::budget::SMALL_RESERVE_BYTES);
     if large > 0 {

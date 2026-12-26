@@ -61,9 +61,12 @@ const SERVING_HEAP_BYTES: usize = 32 << 20;
 /// bounds how many run at once.
 const STATEMENT_BYTES: usize = 96 << 20;
 
-/// The largest WebSocket request while it is decoded, the largest answer while a native method
-/// completes it, and the small requests' own part.
-const LEAST_REQUEST_BYTES: usize = 65_454_080 + (112 << 20) + SMALL_RESERVE_BYTES;
+/// The largest answer while a native method completes it.
+const ANSWER_BYTES: usize = 112 << 20;
+
+/// The largest WebSocket request while it is decoded, the largest answer, the small requests' own
+/// parts in both budgets, and what calls and subscriptions hold beside it.
+const LEAST_REQUEST_BYTES: usize = 65_454_080 + ANSWER_BYTES + 3 * SMALL_RESERVE_BYTES;
 
 /// Threads for the metrics listeners, one per address family.
 const METRICS_THREADS: usize = 2;
@@ -405,6 +408,14 @@ impl Serving {
         self.working + self.call_memo + self.read_cache
     }
 
+    /// The part of the budget that requests may hold: a client that sends one slowly leaves the
+    /// others room for the largest answer, the small requests' own part and as much for what calls
+    /// and subscriptions hold beside it.
+    #[must_use]
+    pub const fn input_bytes(&self) -> usize {
+        self.working - (ANSWER_BYTES + 2 * SMALL_RESERVE_BYTES)
+    }
+
     /// Bytes reserved for all serving process thread stacks.
     #[must_use]
     pub const fn stack_bytes(&self) -> usize {
@@ -620,6 +631,7 @@ mod tests {
                     + shukuzo_allocator::mapped_bytes(serving.budget_bytes());
                 assert!(used <= query, "{cpus} CPUs, {query} bytes: {used}");
                 assert!(serving.working >= budget::LEAST_REQUEST_BYTES);
+                assert!(serving.input_bytes() >= 65_454_080 + budget::SMALL_RESERVE_BYTES);
             }
         }
     }

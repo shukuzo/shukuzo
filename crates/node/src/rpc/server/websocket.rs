@@ -5,9 +5,10 @@
 //! jsonrpsee's control rules (`soketto` 0.8.1 `connection.rs:212-430`, jsonrpsee-server 0.24.11
 //! `transport/ws.rs`).
 
+use crate::rpc::server::Budgets;
 use crate::rpc::server::call::{self, Calls, Inline, MessageError, Reply, Shape};
 use crate::rpc::server::connection::{Chunk, Connection};
-use crate::rpc::server::input::{self, Buffer};
+use crate::rpc::server::input::{self, Buffer, Receipt};
 use crate::rpc::server::metrics::Limiter;
 #[expect(
     clippy::disallowed_types,
@@ -62,7 +63,7 @@ const PONG: u8 = 0xA;
 /// Input and its retained decoding workspace move together into a deferred call.
 struct Message {
     body: Buffer,
-    work: Arc<Charge>,
+    work: Arc<Receipt>,
 }
 
 #[expect(
@@ -150,6 +151,7 @@ async fn drive(
         let full = pending >= crate::rpc::server::connection::WRITE_BYTES;
         let _ = output_full.send_if_modified(|was| core::mem::replace(was, full) != full);
         let holding = session.holding(endpoint.max_body);
+        let buffered = connection.read.bytes().len();
         // reason: a pong held behind full output is queued once the socket takes more, even
         // where the write above took all of it.
         let writing = pending != 0 || session.pong.is_some();
@@ -164,7 +166,9 @@ async fn drive(
                     pacing.was_paused = true;
                 }
                 poll_input_deadline(
-                    pacing.data.get(),
+                    &pacing.data,
+                    &pacing.paused,
+                    buffered,
                     &mut pacing.last_data,
                     &mut connection.socket,
                     context,
@@ -199,13 +203,26 @@ async fn drive(
     end
 }
 
+/// Whether incomplete input has expired. A connection that waits for credit and holds none keeps no
+/// other waiting, so its deadline starts with the grant.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the loop and the receive branch of one task share the pause flag"
+)]
 fn poll_input_deadline(
-    started: Option<tokio::time::Instant>,
+    data: &Observed,
+    paused: &Cell<bool>,
+    buffered: usize,
     last_data: &mut Option<tokio::time::Instant>,
     socket: &mut crate::sockets::Socket,
     context: &mut core::task::Context<'_>,
 ) -> Poll<()> {
-    if let Some(started) = started {
+    if paused.get() && buffered == 0 {
+        data.set(Some(tokio::time::Instant::now()));
+        socket.requested();
+        return Poll::Pending;
+    }
+    if let Some(started) = data.get() {
         if *last_data != Some(started) {
             *last_data = Some(started);
             socket.requested();
@@ -231,7 +248,7 @@ fn calls(
             Arc::clone(&connection.shared.ids),
             endpoint.message_buffer,
             endpoint.max_response,
-            Arc::clone(&connection.shared.budget),
+            Arc::clone(&connection.shared.budget.root),
         )),
         Some(paused),
     );
@@ -545,14 +562,14 @@ struct Session {
     upload_bytes: usize,
 }
 
-/// Free the control allocation before returning its root credit.
+/// Free the control allocation before returning its credit.
 struct Control {
     bytes: Box<[u8; CONTROL_INPUT_BYTES]>,
     #[expect(
         dead_code,
-        reason = "the drop returns the control buffer's root credit after its allocation"
+        reason = "the drop returns the control buffer's credit after its allocation"
     )]
-    credit: Charge,
+    credit: Receipt,
 }
 
 enum Received {
@@ -566,7 +583,7 @@ impl Session {
         self.waiting >= max_message
     }
 
-    fn new(credit: Charge) -> Self {
+    fn new(credit: Receipt) -> Self {
         Self {
             fragmented: false,
             message: 0,
@@ -610,7 +627,7 @@ impl Session {
         &mut self,
         read: &mut Buffer,
         stream: &tokio::net::TcpStream,
-        root: &Arc<Budget>,
+        budgets: &Budgets,
         maximum: usize,
         paused: &Cell<bool>,
         data: &Observed,
@@ -629,10 +646,16 @@ impl Session {
             let header = Header::parse(probed).expect("probe completed the data header");
             let total_payload = self.message.saturating_add(header.payload());
             let (limit, allowance) = self.frame_credit(&header, maximum, read);
-            let Ok(()) = read.admit(root, allowance, paused).await else { return Err(End::Gone) };
+            let Ok(()) = read.admit(budgets, allowance, paused).await else {
+                return Err(End::Gone);
+            };
             let Ok(()) = read.append(probed, limit) else { return Err(End::Gone) };
             if total_payload > crate::listener::SOCKET_BUFFER_BYTES && total_payload <= maximum {
-                crate::rpc::server::connection::unlock_recv(stream, root, &mut self.recv_unlocked);
+                crate::rpc::server::connection::unlock_recv(
+                    stream,
+                    &budgets.root,
+                    &mut self.recv_unlocked,
+                );
                 if self.upload_started.is_none() {
                     self.upload_started = Some(tokio::time::Instant::now());
                     self.upload_bytes = 0;
@@ -656,7 +679,7 @@ impl Session {
             (limit, limit + input::websocket_workspace(self.message))
         };
         match read
-            .receive(stream, limit, root, allowance, paused, |cx| input::poll_peek(stream, cx))
+            .receive(stream, limit, budgets, allowance, paused, |cx| input::poll_peek(stream, cx))
             .await
         {
             Ok(0) | Err(_) => Err(End::Gone),
@@ -1176,6 +1199,46 @@ mod tests {
         assert_eq!(received, expected);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_message_outwaits_a_full_account() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        let (mut connection, _stop) =
+            connection::tests::connection(socket, peer, crate::sockets::FIRST_REQUEST);
+        let mut module = RpcModule::new(());
+        let _ = module.register_method("system_name", |_, _, _| "Shukuzo").unwrap();
+        connection.methods = Arc::new(module.into());
+        let root = Arc::new(shukuzo_core::memory::Budget::try_new(4 << 20).unwrap());
+        Arc::get_mut(&mut connection.shared).unwrap().budget =
+            crate::rpc::server::tests::budgets(Arc::clone(&root));
+        let control = crate::rpc::server::websocket::CONTROL_INPUT_BYTES;
+        connection
+            .read
+            .admit(&connection.shared.budget, control, &Default::default())
+            .await
+            .unwrap();
+        let occupied = root.charge(root.remaining()).unwrap();
+        let request = text_frame(br#"{"jsonrpc":"2.0","id":1,"method":"system_name"}"#);
+        client.write_all(&request).await.unwrap();
+        let answer = br#"{"jsonrpc":"2.0","id":1,"result":"Shukuzo"}"#;
+        // The first ping, and the answer's frame.
+        let mut received = vec![0; 2 + 2 + answer.len()];
+        let exchanged = async {
+            tokio::time::sleep(2 * crate::sockets::FIRST_REQUEST).await;
+            assert_eq!(root.waiting(), 1);
+            drop(occupied);
+            let _ = client.read_exact(&mut received).await.unwrap();
+        };
+        tokio::select! {
+            () = crate::rpc::server::websocket::serve(connection, ConnectionId(0), None) => {
+                panic!("the WebSocket closed")
+            }
+            () = exchanged => {}
+        }
+        assert!(received.ends_with(answer));
+    }
+
     /// Pending output's deadline holds while the socket takes nothing and restarts at any byte
     /// it takes, however much is still pending.
     #[tokio::test(start_paused = true)]
@@ -1513,7 +1576,7 @@ mod tests {
         endpoint.max_subscriptions = 4;
         let shared = Arc::get_mut(&mut connection.shared).unwrap();
         shared.pool = Arc::new(tokio::sync::Semaphore::new(1));
-        shared.budget = answers;
+        shared.budget = crate::rpc::server::tests::budgets(answers);
         shared.entries = Arc::new(entries);
         shared.pool_exempt =
             Arc::new(crate::rpc::answer::PoolExempt(pool_exempt.iter().copied().collect()));
@@ -1798,7 +1861,7 @@ mod tests {
                 )
                 .await;
                 let pool = Arc::clone(&connection.shared.pool);
-                let input = Arc::clone(&connection.shared.budget);
+                let input = Arc::clone(&connection.shared.budget.root);
                 let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
                     connection,
                     ConnectionId(0),
@@ -1976,7 +2039,7 @@ mod tests {
                 let (mut client, owner, connection, filled, junk) =
                     stalled_connection(module, Vec::new(), Arc::clone(&answers), &[]).await;
                 let pool = Arc::clone(&connection.shared.pool);
-                let input = Arc::clone(&connection.shared.budget);
+                let input = Arc::clone(&connection.shared.budget.root);
                 let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
                     connection,
                     ConnectionId(0),

@@ -56,7 +56,7 @@ const CALL_BYTES: usize = 16 << 10;
 /// What a call counts as holding when it asks for its request's memory. Many may wait for a slot,
 /// and together they leave the reserve of small requests free.
 const WAITING: usize = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
-/// Request and reply bytes a server without a shared budget may hold.
+/// Request and reply bytes a server without a shared budget may hold, half of them requests.
 const MEMORY: usize = 512 << 20;
 const FLIGHT_INFO: &str = "/arrow.flight.protocol.FlightService/GetFlightInfo";
 const DO_GET: &str = "/arrow.flight.protocol.FlightService/DoGet";
@@ -476,6 +476,8 @@ struct Requests {
     server: Server,
     first_request: Duration,
     budget: Arc<Budget>,
+    /// The account of all requests, which leaves the answers their part of `budget`.
+    inputs: Arc<Budget>,
 }
 
 /// Follows a request's length-prefixed messages through data frames cut anywhere.
@@ -604,8 +606,8 @@ impl Input {
         let Some(data) = self.body.data().await else { return Ok(None) };
         let data = data.map_err(|error| Status::from_error(Box::new(error)))?;
         let (next, needed) = self.messages.measure(&data)?;
-        if let Some(budget) = self.call.request.budget().filter(|_| needed > 0) {
-            self.call.request.absorb(Memory::charge_async(&budget, WAITING, needed).await?);
+        if needed > 0 {
+            self.call.receive(WAITING, needed).await?;
         }
         self.messages = next;
         // reason: the credit is refused only once the connection has ended.
@@ -842,7 +844,12 @@ fn exact<Reply: prost::Message + 'static, Message: prost::Message + Default + 's
 }
 
 impl Requests {
-    fn new(server: Server, first_request: Duration, budget: Arc<Budget>) -> Self {
+    fn new(
+        server: Server,
+        first_request: Duration,
+        budget: Arc<Budget>,
+        inputs: Arc<Budget>,
+    ) -> Self {
         Self {
             service: FlightServiceServer::new(server.clone())
                 .max_decoding_message_size(flight::MAX_MESSAGE_BYTES)
@@ -850,6 +857,7 @@ impl Requests {
             server,
             first_request,
             budget,
+            inputs,
         }
     }
 
@@ -876,9 +884,9 @@ impl Requests {
             [GRPC_WEB.as_bytes(), b"application/grpc-web"].contains(&content.as_bytes())
         });
         let budget = Arc::clone(&self.budget);
-        let [received, reply] =
-            [(); 2].map(|()| Memory::try_new(&budget, 0).expect("a budget always holds no bytes"));
-        let call = Arc::new(Call { request: received, reply, turn });
+        let [received, held, reply] = [&self.inputs, &budget, &budget]
+            .map(|budget| Memory::try_new(budget, 0).expect("a budget always holds no bytes"));
+        let call = Arc::new(Call { request: [received, held], reply, turn });
         let mut request = request.map(|body| {
             Input {
                 body,
@@ -892,9 +900,8 @@ impl Requests {
         let _ = request.extensions_mut().insert(Arc::clone(&call));
         let answer = self.answer(request);
         let admitted = async {
-            match Memory::charge_async(&budget, WAITING, CALL_BYTES).await {
-                Ok(charge) => {
-                    call.request.absorb(charge);
+            match call.receive(WAITING, CALL_BYTES).await {
+                Ok(()) => {
                     let Ok(response) = answer.await;
                     response
                 }
@@ -960,15 +967,17 @@ pub async fn serve_serving(listeners: Vec<TcpListener>, server: Server, first_re
     let connections = usize::try_from(shukuzo_workers::budget::MOST_CONNECTIONS)
         .expect("the connection limit fits usize");
     let sockets = Arc::new(Sockets::new(connections, first_request));
-    let budget = Arc::new(Budget::try_new(MEMORY).expect("the default memory is positive"));
-    serve_shared(listeners, server, first_request, sockets, budget).await;
+    let [budget, inputs] = [MEMORY, MEMORY / 2]
+        .map(|bytes| Arc::new(Budget::try_new(bytes).expect("the default memory is positive")));
+    serve_shared(listeners, server, first_request, sockets, budget, inputs).await;
 }
 
 /// Serves Flight SQL on `listeners` inside the serving process.
 ///
 /// Each connection takes a place in `sockets` until it is closed, and starts a request within that
 /// pool's timeout. Each stream has `first_request` to finish sending its request body. Request and
-/// reply bytes are charged to `budget`, and a call it refuses ends with `RESOURCE_EXHAUSTED`.
+/// reply bytes are charged to `budget`, of which requests hold as much as `inputs` has, and a call
+/// that either refuses ends with `RESOURCE_EXHAUSTED`.
 /// Dropping `DoGet` drops its query, as does waiting for stream credit for
 /// [`sockets::KEEPALIVE_TIMEOUT`].
 pub async fn serve_shared(
@@ -977,8 +986,9 @@ pub async fn serve_shared(
     first_request: Duration,
     sockets: Arc<Sockets>,
     budget: Arc<Budget>,
+    inputs: Arc<Budget>,
 ) {
-    let requests = Requests::new(server, first_request, budget);
+    let requests = Requests::new(server, first_request, budget, inputs);
     let mut listeners = accepting(listeners);
     // Bound: each pass serves one accepted connection.
     while let Some((io, place)) = accept(&mut listeners, &sockets).await {
@@ -1114,6 +1124,12 @@ mod tests {
         Arc::new(Budget::try_new(bytes).unwrap())
     }
 
+    /// Serves requests that may hold all of `budget`.
+    fn requests(server: Server, budget: &Arc<Budget>) -> Requests {
+        let inputs = self::budget(budget.limit());
+        Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(budget), inputs)
+    }
+
     fn answer(data: Bytes, web: bool, budget: &Arc<Budget>) -> Answer {
         let body = Body::new(Full::new(data).map_err(|never| match never {}));
         let (remaining, call) = (Bytes::new(), Arc::default());
@@ -1213,7 +1229,7 @@ mod tests {
         listeners: Vec<tokio::net::TcpListener>,
         server: Server,
         connections: usize,
-        budget: &Arc<Budget>,
+        [budget, inputs]: [&Arc<Budget>; 2],
     ) -> (Arc<Sockets>, tokio::task::JoinHandle<()>) {
         let places = Arc::new(Sockets::new(connections, sockets::FIRST_REQUEST));
         let serving = crate::flight::serve_shared(
@@ -1222,6 +1238,7 @@ mod tests {
             sockets::FIRST_REQUEST,
             Arc::clone(&places),
             Arc::clone(budget),
+            Arc::clone(inputs),
         );
         (places, tokio::spawn(serving))
     }
@@ -1284,7 +1301,7 @@ mod tests {
         let (plain_server, _plain_server_nodes) = idle_server();
         let (served, _served_nodes) = idle_server();
         let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(plain_server);
-        let service = Requests::new(served, sockets::FIRST_REQUEST, budget(1 << 20));
+        let service = requests(served, &budget(1 << 20));
         let client = client(&service).await;
         let methods =
             &["GetFlightInfo", "DoGet", "GetSchema", "DoPut", "Handshake", "DoExchange"][..];
@@ -1318,7 +1335,7 @@ mod tests {
     async fn partial_bodies_time_out_without_refusing_other_clients() {
         let (server, _nodes) = idle_server();
         let budget = budget(9 << 20);
-        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let service = requests(server, &budget);
         let stalled = client(&service).await;
         let partial = async |method| {
             let data = [&prefix(4 << 20)[..], &[0; 8192]].concat();
@@ -1347,7 +1364,7 @@ mod tests {
     async fn prefixes_cut_anywhere_are_charged_before_tonic_reads_them() {
         let (server, _nodes) = idle_server();
         let budget = budget(16 << 20);
-        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let service = requests(server, &budget);
         let client = client(&service).await;
         let first =
             message(&FlightData { app_metadata: vec![7; 100].into(), ..Default::default() });
@@ -1440,7 +1457,9 @@ mod tests {
             let budget = budget(limit);
             // The server runs on this test's thread, whose large allocations are tonic's messages.
             let peak_guard = allocations::peak(1 << 20);
-            let (_places, serving) = listening(vec![listener], server, connections, &budget);
+            let inputs = self::budget(limit);
+            let (_places, serving) =
+                listening(vec![listener], server, connections, [&budget, &inputs]);
             let mut clients = Vec::new();
             for _ in 0..connections {
                 let mut socket = open(address).await;
@@ -1492,7 +1511,7 @@ mod tests {
         let (lanes, flight_servers) = flight_lanes(1);
         let server = remote_server(lanes, flight::STACK_BYTES, None);
         let budget = budget(1 << 20);
-        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let service = requests(server, &budget);
         let client = client(&service).await;
         let message = message(sql_descriptor("SELECT 1").get_ref());
         let call = crate::flight::CALL_BYTES + 2 * message.len() - 5;
@@ -1597,13 +1616,19 @@ mod tests {
             methods.each_ref().map(|(_, sent)| crate::flight::CALL_BYTES + 2 * sent.len() - 5);
         let limit = connections / 2 * crate::flight::STREAMS * calls.iter().sum::<usize>();
         let reserve = shukuzo_workers::budget::SMALL_RESERVE_BYTES;
-        let budget = shukuzo_node::rpc::server::root_budget(limit + reserve).unwrap();
-        let service = Requests::new(server.clone(), sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let [budget, inputs] = [2 * reserve, reserve]
+            .map(|beside| shukuzo_node::rpc::server::root_budget(limit + beside).unwrap());
+        let service = Requests::new(
+            server.clone(),
+            sockets::FIRST_REQUEST,
+            Arc::clone(&budget),
+            Arc::clone(&inputs),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         // The server runs on this test's thread.
         let held = allocations::peak(1);
-        let (_places, serving) = listening(vec![listener], server, connections, &budget);
+        let (_places, serving) = listening(vec![listener], server, connections, [&budget, &inputs]);
         let mut clients = Vec::new();
         for (method, message) in methods.iter().cycle().take(connections) {
             let mut socket = open(address).await;
@@ -1614,8 +1639,9 @@ mod tests {
             }
             clients.push(socket);
         }
-        let full = || budget.remaining() <= reserve;
+        let full = || inputs.remaining() <= reserve;
         until("every statement within the memory waits", full).await;
+        let _piece = Memory::new_async(&budget, crate::flight::PIECE).await.unwrap();
         assert!(held.live() <= isize::try_from(limit).unwrap(), "{} bytes are live", held.live());
 
         let (refused, _stream) = send(&client(&service).await, "DoGet", Bytes::new(), true).await;
@@ -1742,7 +1768,7 @@ mod tests {
         let accepting = {
             let _guard = serving.enter();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            listening(vec![listener], server, calls, &budget).1
+            listening(vec![listener], server, calls, [&budget, &self::budget(limit)]).1
         };
         let sql = "a".repeat(2 << 20);
         let info = message(sql_descriptor(&sql).get_ref());
@@ -1813,7 +1839,7 @@ mod tests {
             addresses.push(listener.local_addr().unwrap());
             listeners.push(listener);
         }
-        let (places, serving) = listening(listeners, server, 1, &budget(1 << 20));
+        let (places, serving) = listening(listeners, server, 1, [&budget(1 << 20); 2]);
         let free = || places.available() == 1;
         let mut first = open(addresses[0]).await;
         let _ = read_http2_frame(&mut first).await.unwrap();
@@ -2430,7 +2456,7 @@ mod tests {
         assert_eq!(next.await.0.len(), 4096);
 
         let (server, _nodes) = idle_server();
-        let service = Requests::new(server, sockets::FIRST_REQUEST, Arc::clone(&budget));
+        let service = requests(server, &budget);
         let client = client(&service).await;
         let (answer, _stream) = send(&client, "ListActions", message(&Empty {}), true).await;
         until("the call triggers the background grower", grown).await;

@@ -30,6 +30,7 @@ use crate::rpc::answer::{Answer, PoolExempt, Producer, Request, Response, Serial
 use crate::rpc::point::{PointStart, Prepared};
 use crate::rpc::server::connection::Chunk;
 use crate::rpc::server::envelope::{self, CallKind, Envelope};
+use crate::rpc::server::input::Receipt;
 use crate::rpc::server::metrics::{self, Limit, Limiter, Metrics, Outcome};
 use crate::rpc::server::{CachedPoint, Entry};
 use crate::rpc::{RpcError, concurrency};
@@ -872,7 +873,7 @@ impl Drop for Subscriptions {
 /// Field order frees a decoded ID before returning its temporary allocation receipt.
 struct InputId<'input> {
     value: Id<'input>,
-    decoded: Option<Charge>,
+    decoded: Option<Receipt>,
 }
 
 /// A method that [`Calls::inline`] can answer without yielding.
@@ -916,7 +917,7 @@ impl Calls {
         shape: Shape,
         body: &[u8],
         limiter: Option<&Limiter>,
-        input: Option<&mut Arc<Charge>>,
+        input: Option<&mut Arc<Receipt>>,
     ) -> Option<Reply> {
         self.connection.ready().await;
         let (request, answer) = match shape {
@@ -1080,7 +1081,7 @@ impl Calls {
         request: &Request,
         envelope: Envelope<'_>,
         limiter: Option<&Limiter>,
-        mut input: Option<&mut Arc<Charge>>,
+        mut input: Option<&mut Arc<Receipt>>,
     ) -> Result<Reply, RpcError> {
         let found = self.method(&envelope.method);
         let subscription = self.subscriptions.is_some()
@@ -1140,7 +1141,7 @@ impl Calls {
         request: &Request,
         body: &[u8],
         limiter: Option<&Limiter>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Option<Reply> {
         let limit = match self.batch {
             RpcBatchRequestConfig::Disabled => {
@@ -1167,7 +1168,28 @@ impl Calls {
         if count == 0 {
             return refused_batch(request, ErrorObjectOwned::from(ErrorCode::InvalidRequest)).await;
         }
-        let mut answers: Option<Writer<[Extensions; 0]>> = None;
+        match self.entries(request, batch, limiter, input).await {
+            Ok(answers) => {
+                let mut joined = answers?;
+                joined.replace_last(b']');
+                Some(Reply::Batch(joined.into_bytes()))
+            }
+            Err(error) => refused_batch(request, ErrorObjectOwned::from(error)).await,
+        }
+    }
+
+    /// The answers of a batch's entries in their order. The reads its point entries wait for run
+    /// at the same time and are written in their turn; any other entry begins after the answers
+    /// before it, as it may need all the memory of the account they share.
+    async fn entries<'body, Entries: Iterator<Item = &'body [u8]>>(
+        &self,
+        request: &Request,
+        batch: Entries,
+        limiter: Option<&Limiter>,
+        input: Option<&Arc<Receipt>>,
+    ) -> Result<Option<Writer<[Extensions; 0]>>, RpcError> {
+        let mut answers = None;
+        let mut points = FuturesOrdered::new();
         for (index, entry) in batch.enumerate() {
             if index > 0 {
                 // reason: consume cooperative task budget between batch elements so a large batch
@@ -1205,7 +1227,7 @@ impl Calls {
         request: &Request,
         entry: &[u8],
         limiter: Option<&Limiter>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<Option<bytes::Bytes>, RpcError> {
         match Envelope::parse(entry) {
             Some(envelope) => self.element(request, envelope, limiter, input).await.map(Some),
@@ -1248,7 +1270,7 @@ impl Calls {
         request: &Request,
         envelope: Envelope<'_>,
         limiter: Option<&Limiter>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<bytes::Bytes, RpcError> {
         let found = self.method(&envelope.method);
         let Envelope { id, method, params } = envelope;
@@ -1372,7 +1394,7 @@ impl Calls {
         permits: Option<concurrency::Permits>,
         id: &Id<'_>,
         called: Called<'_>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<Extensions, RpcError> {
         if matches!(called, Called::Sdk(MethodCallback::Unsubscription(_)))
             && self.subscriptions.is_none()
@@ -1467,7 +1489,7 @@ impl Calls {
         params: Params<'_>,
         method: Option<Method<'_>>,
         limiter: Option<&Limiter>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<Reply, RpcError> {
         let started = self.started(method.as_ref().map(Method::name).unwrap_or(metrics::UNKNOWN));
         let limited = match limiter {
@@ -1499,7 +1521,7 @@ impl Calls {
         id: InputId<'_>,
         params: Params<'_>,
         method: Method<'_>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<Reply, RpcError> {
         let (callback, admission) = match method {
             Method::Sdk {
@@ -1568,7 +1590,7 @@ impl Calls {
         id: InputId<'_>,
         params: Params<'_>,
         producer: &Arc<Producer>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<Reply, RpcError> {
         let permits = Some(self.connection.acquire().await);
         let extensions = match self.extensions(request, permits, &id.value, Called::Native, input) {
@@ -1602,7 +1624,7 @@ impl Calls {
         params: Params<'_>,
         name: &'static str,
         subscribe: &SubscriptionMethod<'static>,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<Reply, RpcError> {
         let Some(subscriptions) = &self.subscriptions else {
             return refuse(request, &id.value, ErrorObjectOwned::from(ErrorCode::InternalError))
@@ -1668,7 +1690,7 @@ impl Calls {
         subscriptions: &Subscriptions,
         id: &Id<'_>,
         delivery: Delivery,
-        input: Option<&Arc<Charge>>,
+        input: Option<&Arc<Receipt>>,
     ) -> Result<(Serialization, Extensions), RpcError> {
         let borrowed = crate::rpc::answer::borrowed_id(id);
         let response = request.response(&borrowed)?;
@@ -2997,7 +3019,7 @@ pub(crate) mod tests {
             .to_string();
             let workspace = body.len() + crate::rpc::server::input::OWNED_BYTES;
             let root = Arc::new(Budget::try_new(workspace).unwrap());
-            let mut input = Arc::new(root.charge(workspace).unwrap());
+            let mut input = crate::rpc::server::tests::receipt(&root, workspace).await;
             let answer = shukuzo_test_utils::wait::completed(
                 "the native request fits HTTP's prepaid input workspace",
                 calls.answer(Shape::Single, body.as_bytes(), None, Some(&mut input)),

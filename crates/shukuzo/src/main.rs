@@ -541,11 +541,13 @@ struct PreparedServing {
     budget: ServingRuntimeBudget,
     runtime: tokio::runtime::Runtime,
     child: ServingChild,
+    /// The part of the child's memory that requests may hold.
+    inputs: Arc<shukuzo_core::memory::Budget>,
 }
 
 impl PreparedServing {
     fn teardown(self) {
-        let Self { budget: _, runtime, child } = self;
+        let Self { budget: _, runtime, child, inputs: _ } = self;
         runtime.block_on(async move {
             drop(child);
         });
@@ -593,6 +595,7 @@ impl PreparedServing {
         if let Some((listeners, server)) = self.child.flight.take() {
             let sockets = Arc::clone(&self.child.sockets);
             let budget = Arc::clone(&self.child.memory);
+            let inputs = Arc::clone(&self.inputs);
             let _ = servers.spawn_on(
                 async move {
                     shukuzo_flight::flight::serve_shared(
@@ -601,6 +604,7 @@ impl PreparedServing {
                         shukuzo_node::sockets::FIRST_REQUEST,
                         sockets,
                         budget,
+                        inputs,
                     )
                     .await;
                     ServingError::ServerEnded("Flight SQL")
@@ -645,7 +649,7 @@ impl PreparedServing {
             None => (None, None),
         };
         let mut servers = self.spawn_servers();
-        let Self { budget: _, runtime, mut child } = self;
+        let Self { budget: _, runtime, mut child, inputs: _ } = self;
         let outcome = runtime.block_on(async move {
             let result = tokio::select! {
                 _ = fatal_rx.wait_for(|failed| *failed) => Err(ServingError::BoundaryFatal),
@@ -890,6 +894,9 @@ fn prepare_granted_serving(
     );
     shukuzo_allocator::account(serving.fixed_bytes());
     let memory = serving_root_budget(serving.budget_bytes())?;
+    let inputs =
+        shukuzo_node::rpc::server::input_budget(&serving_config.rpc, serving.input_bytes())
+            .map_err(|error| ServingError::Server(Box::new(error)))?;
     let sockets = shukuzo_node::sockets::Sockets::shared_seeded(
         usize::try_from(serving_config.rpc.max_connections).unwrap_or(usize::MAX),
         shukuzo_node::sockets::FIRST_REQUEST,
@@ -911,7 +918,7 @@ fn prepare_granted_serving(
                 budget.lanes.fast,
             )
             .map_err(ServingError::Server)?
-            .with_budget(Arc::clone(&memory))
+            .with_budget(Arc::clone(&memory), Arc::clone(&inputs))
             .with_sockets(Arc::clone(&sockets)),
         )
     };
@@ -937,7 +944,7 @@ fn prepare_granted_serving(
             return Err(error);
         }
     };
-    let mut prepared = PreparedServing { budget, runtime, child };
+    let mut prepared = PreparedServing { budget, runtime, child, inputs };
     if let Some(bound) = rpc_bound
         && let Err(error) = prepared.prepare_rpc(bound, serving_config, chain_spec)
     {

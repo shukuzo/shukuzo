@@ -11,7 +11,7 @@ use crate::rpc::server::framing::{
 };
 use crate::rpc::server::input::{self, Buffer};
 use crate::rpc::server::metrics::Limiter;
-use crate::rpc::server::{CorsHeaders, Endpoint, Shared};
+use crate::rpc::server::{Budgets, CorsHeaders, Endpoint, Shared};
 use crate::sockets::idle::Parking;
 #[expect(
     clippy::disallowed_types,
@@ -423,7 +423,7 @@ impl Connection {
             entries: Arc::clone(&self.shared.entries),
             extensions: RefCell::new(extensions),
             connection,
-            answers: Arc::clone(&self.shared.budget),
+            answers: Arc::clone(&self.shared.budget.root),
             pool_exempt: Arc::clone(&self.shared.pool_exempt),
             id,
             max_response: self.endpoint.max_response,
@@ -1019,7 +1019,7 @@ impl Connection {
                 if !self.admitted(allowance).await {
                     return Ok(None);
                 }
-                unlock_recv(&self.stream, &self.shared.budget, unlocked);
+                unlock_recv(&self.stream, &self.shared.budget.root, unlocked);
             }
             let before = self.read.bytes().len();
             match self.fill(limit, allowance).await {
@@ -1108,7 +1108,7 @@ async fn in_flight<F: Future>(
     stream: &TcpStream,
     stop: &mut watch::Receiver<bool>,
     maximum: usize,
-    root: &Arc<Budget>,
+    budgets: &Budgets,
     call: F,
     queued: &mut Buffer,
     output: &mut Output,
@@ -1139,7 +1139,7 @@ async fn in_flight<F: Future>(
                 writing = false;
             }
             _ = &mut disconnected => return InFlight::PeerClosed,
-            received = queued.receive(stream, limit, root, queued.http_credit(limit), &paused,
+            received = queued.receive(stream, limit, budgets, queued.http_credit(limit), &paused,
                 |cx| input::poll_peek(stream, cx)), if !complete =>
                 match received {
                     Ok(0) => return InFlight::PeerClosed,

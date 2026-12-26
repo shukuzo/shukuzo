@@ -13,7 +13,7 @@ use jsonrpsee::{Extensions, RpcModule};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::Budget;
 use shukuzo_store::cache::{PoolKey, Resident, SharedPool};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, H256};
@@ -26,6 +26,7 @@ use crate::rpc::eth::logs::{self, Filter, RawFilter};
 use crate::rpc::eth::receipt::{self, BlockMeta, LogInclusion};
 use crate::rpc::eth::{EthError, block, submit};
 use crate::rpc::remote::services::{ReadyEvent, RemotePool, RemoteSystem};
+use crate::rpc::server::input::Receipt;
 use crate::rpc::server::{NotificationGate, call};
 use crate::rpc::subscriptions::{self, SendOutcome};
 use crate::rpc::{RpcError, RuntimeCalls};
@@ -548,7 +549,7 @@ async fn handle_subscribe(
     reservation.shrink(decode - retained);
     let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
     drop(params);
-    drop(ext.remove::<Arc<Charge>>());
+    drop(ext.remove::<Arc<Receipt>>());
     if let Some(response) = ext.remove::<Response>() {
         let _ = ext.insert(response.limit());
     }

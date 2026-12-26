@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
 use crate::rpc::server::connection::{Connection, Open, Output};
+use crate::rpc::server::input::{Buffer, Receipt};
 use crate::sockets;
 
 const WS_BUFFER_SLOTS: usize = 3;
@@ -91,6 +92,17 @@ impl Server {
 /// The root budget of a one-CPU serving process.
 pub(crate) fn input() -> Result<Arc<Budget>, StoreError> {
     root_budget(Serving::of(NonZero::<usize>::MIN, DEFAULT_QUERY_MEMORY).budget_bytes())
+}
+
+/// A root that requests may fill.
+pub(crate) fn budgets(root: Arc<Budget>) -> Budgets {
+    Budgets { root, inputs: Arc::new(Budget::try_new(usize::MAX).unwrap()) }
+}
+
+pub(crate) async fn receipt(root: &Arc<Budget>, bytes: usize) -> Arc<Receipt> {
+    let mut read = Buffer::default();
+    read.admit(&budgets(Arc::clone(root)), bytes, &Default::default()).await.unwrap();
+    read.workspace(bytes)
 }
 
 fn start(
@@ -1678,7 +1690,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
     let root = input().unwrap();
     let shared = Arc::new(Shared {
         pool: Arc::new(Semaphore::new(4)),
-        budget: root,
+        budget: budgets(root),
         eth_filters: Arc::new(
             Budget::try_new(crate::rpc::eth::filters::FILTER_BUDGET_BYTES).unwrap(),
         ),
@@ -1713,7 +1725,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         let (stream, peer) = listener.accept().await.unwrap();
         // This test starts below HTTP's upgrade, which normally supplies the input
         // completion credit from which the session transfers its control storage.
-        let mut read = input::Buffer::default();
+        let mut read = Buffer::default();
         read.admit(
             &shared.budget,
             input::completion(endpoint.input_limit()),
@@ -1896,7 +1908,7 @@ async fn root_budget_scales_with_query_memory_and_admits_stock_response_limit() 
         listener.set_nonblocking(true).unwrap();
         let bound = try_from_listeners(&stock_limit, vec![listener], NonZero::<usize>::MIN)
             .unwrap()
-            .with_budget(budget);
+            .with_budget(budget, input_budget(&stock_limit, plan.input_bytes()).unwrap());
         let (server, _failed) = prepare_serving(
             bound,
             None,
@@ -1910,6 +1922,24 @@ async fn root_budget_scales_with_query_memory_and_admits_stock_response_limit() 
         .start();
         drop(server);
     }
+}
+
+#[test]
+fn slow_requests_leave_room_for_the_largest_answer() {
+    let plan = Serving::of(NonZero::new(4).unwrap(), 1 << 30);
+    let root = root_budget(plan.budget_bytes() - plan.call_memo - plan.read_cache).unwrap();
+    let inputs = root_budget(plan.input_bytes()).unwrap();
+    let large = inputs.limit() - budget::SMALL_RESERVE_BYTES;
+    let small = core::iter::repeat_n(SMALL_CREDIT_BYTES, inputs.limit() / SMALL_CREDIT_BYTES);
+    let held: Vec<_> = core::iter::once(large)
+        .chain(small)
+        .map_while(|bytes| Some((inputs.charge(bytes).ok()?, root.charge(bytes).unwrap())))
+        .collect();
+    assert!(inputs.remaining() < SMALL_CREDIT_BYTES);
+    let beside = crate::rpc::answer::SMALL_BYTES + call::SUBSCRIPTION_BYTES;
+    let _beside = root.charge(beside).unwrap();
+    let _answer = root.charge(112 << 20).unwrap();
+    drop(held);
 }
 
 #[tokio::test]
@@ -1934,7 +1964,7 @@ async fn large_answers_do_not_starve_system_health_and_health_endpoint() {
     listener.set_nonblocking(true).unwrap();
     let bound = try_from_listeners(&config, vec![listener], NonZero::<usize>::MIN)
         .unwrap()
-        .with_budget(Arc::clone(&root));
+        .with_budget(Arc::clone(&root), input_budget(&config, root.limit()).unwrap());
     let (server, _failed) = prepare_serving(
         bound,
         None,
@@ -2033,7 +2063,7 @@ async fn exhausted_eth_filter_budget_does_not_starve_rpc_input_or_health() {
     listener.set_nonblocking(true).unwrap();
     let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
         .unwrap()
-        .with_budget(Arc::clone(&root));
+        .with_budget(Arc::clone(&root), input_budget(&configuration(), root.limit()).unwrap());
     let (server, _failed) = prepare_serving(
         bound,
         None,
@@ -2093,7 +2123,7 @@ async fn shared_sockets_and_idle_enforce_connection_limit_across_listeners() {
     let bound =
         try_from_listeners(&config, vec![first_listener, second_listener], NonZero::<usize>::MIN)
             .unwrap()
-            .with_budget(Arc::clone(&root))
+            .with_budget(Arc::clone(&root), input_budget(&config, root.limit()).unwrap())
             .with_sockets(Arc::clone(&sockets));
     let (server, _failed) = prepare_serving(
         bound,
@@ -2190,7 +2220,7 @@ async fn stalled_notification_admission_closes_websocket_connection() {
     let root = root_budget(256 << 20).unwrap();
     let bound = try_from_listeners(&configuration(), vec![listener], NonZero::<usize>::MIN)
         .unwrap()
-        .with_budget(Arc::clone(&root));
+        .with_budget(Arc::clone(&root), input_budget(&configuration(), root.limit()).unwrap());
     let (server, _failed) = prepare_serving(
         bound,
         None,

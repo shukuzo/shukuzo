@@ -8,11 +8,11 @@ use core::cell::Cell;
 use core::task::{Context, Poll};
 use std::sync::Arc;
 
-use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_store::StoreError;
 use tokio::net::TcpStream;
 
-use crate::rpc::server::framing;
+use crate::rpc::server::{Budgets, framing};
 
 pub(crate) const READ_BYTES: usize = 8192;
 pub(crate) const OWNED_BYTES: usize = 64;
@@ -43,11 +43,45 @@ pub(crate) fn poll_peek(stream: &TcpStream, cx: &mut Context<'_>) -> Poll<std::i
     stream.poll_peek(cx, &mut tokio::io::ReadBuf::new(&mut byte))
 }
 
+/// An input's bytes in the account of all inputs and in the root, which change together.
+#[derive(Debug)]
+pub(crate) struct Receipt {
+    inputs: Charge,
+    root: Charge,
+}
+
+impl Receipt {
+    pub(crate) const fn bytes(&self) -> usize {
+        self.root.bytes()
+    }
+
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        Self { inputs: self.inputs.split(bytes), root: self.root.split(bytes) }
+    }
+
+    pub(crate) fn shrink(&mut self, bytes: usize) {
+        self.inputs.shrink(bytes);
+        self.root.shrink(bytes);
+    }
+
+    /// Waits for `bytes` beside the `own` that their owner holds.
+    async fn wait(budgets: &Budgets, own: usize, bytes: usize) -> Result<Self, MemoryError> {
+        let inputs = budgets.inputs.charge_wait_for(own, bytes).await?;
+        let root = budgets.root.charge_wait_for(own, bytes).await?;
+        Ok(Self { inputs, root })
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.inputs.absorb(other.inputs);
+        self.root.absorb(other.root);
+    }
+}
+
 #[derive(Debug)]
 enum Credit {
-    Complete(Arc<Charge>),
+    Complete(Receipt),
     /// Retained input whose next receive needs its protocol's completion credit.
-    Tail(Arc<Charge>),
+    Tail(Receipt),
 }
 
 /// Field order frees the allocation before releasing the charge that admitted it.
@@ -95,7 +129,7 @@ impl Buffer {
     /// The upgrade has one allocation owner before any WebSocket calls exist. Transfer its
     /// fixed control storage out of the prepaid headroom, keeping idle controls independent
     /// of body admission without a second reservation or a wait on this same credit.
-    pub(crate) fn control(&mut self, bytes: usize) -> Charge {
+    pub(crate) fn control(&mut self, bytes: usize) -> Receipt {
         let control = self.take(bytes);
         let owner = match self.credit.take().expect("the upgrade's input credit") {
             Credit::Complete(owner) | Credit::Tail(owner) => owner,
@@ -106,7 +140,7 @@ impl Buffer {
         control
     }
 
-    pub(crate) fn workspace(&mut self, bytes: usize) -> Arc<Charge> {
+    pub(crate) fn workspace(&mut self, bytes: usize) -> Arc<Receipt> {
         Arc::new(self.take(bytes))
     }
 
@@ -118,9 +152,8 @@ impl Buffer {
         let mut owner = match credit {
             Credit::Complete(owner) | Credit::Tail(owner) => owner,
         };
-        let charge = Arc::get_mut(&mut owner).expect("one completed receive allocation owner");
-        charge.shrink(
-            charge.bytes().checked_sub(retained).expect("prepaid allocation and compaction"),
+        owner.shrink(
+            owner.bytes().checked_sub(retained).expect("prepaid allocation and compaction"),
         );
         self.credit = Some(Credit::Tail(owner));
     }
@@ -136,7 +169,7 @@ impl Buffer {
         let bytes = Vec::from(tail);
         let credit = self.take(bytes.capacity());
         self.bytes.truncate(length);
-        Self { bytes, credit: Some(Credit::Tail(Arc::new(credit))) }
+        Self { bytes, credit: Some(Credit::Tail(credit)) }
     }
 
     /// Moves a completed message without copying its body. Only bytes read beside an HTTP
@@ -155,7 +188,8 @@ impl Buffer {
             });
             // The read-ahead allocation dies here. Retained tiny messages each own only
             // their exact body, while the tail retains the remaining completion allowance.
-            return Self { bytes: body, credit: Some(Credit::Tail(Arc::new(body_charge))) };
+            let credit = Some(Credit::Tail(body_charge));
+            return Self { bytes: body, credit };
         }
         message
     }
@@ -193,7 +227,7 @@ impl Buffer {
         &mut self,
         stream: &TcpStream,
         maximum: usize,
-        root: &Arc<Budget>,
+        budgets: &Budgets,
         allowance: usize,
         paused: &Cell<bool>,
         peek: Peek,
@@ -201,11 +235,37 @@ impl Buffer {
         if core::future::poll_fn(peek).await? == 0 {
             return Ok(0);
         }
-        self.admit(root, allowance, paused).await?;
+        self.admit(budgets, allowance, paused).await?;
         paused.set(false);
         // Bound: wait for readiness after each WouldBlock until data, EOF, error or cancellation.
         loop {
-            match self.try_receive(stream, maximum) {
+            if !core::future::poll_fn(&mut ready).await? {
+                return Ok(0);
+            }
+            let empty = self.bytes.is_empty();
+            let admitted = {
+                let mut admission = self.admit(budgets, room.credit, paused);
+                match futures::poll!(&mut admission) {
+                    Poll::Ready(admitted) => Some(admitted),
+                    // Readiness outlasts the read that emptied the socket, and `peek` clears it.
+                    // A connection that sent nothing must not wait before one that did.
+                    Poll::Pending if empty => {
+                        match futures::poll!(core::pin::pin!(stream.peek(&mut [0]))) {
+                            Poll::Pending => None,
+                            Poll::Ready(ended @ (Ok(0) | Err(_))) => return ended,
+                            Poll::Ready(Ok(_)) => Some(admission.await),
+                        }
+                    }
+                    Poll::Pending => Some(admission.await),
+                }
+            };
+            let Some(admitted) = admitted else {
+                *self = Self::default();
+                paused.set(false);
+                continue;
+            };
+            admitted?;
+            match self.try_receive(stream, room.maximum, beyond) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     core::future::poll_fn(|context| stream.poll_read_ready(context)).await?;
                 }
@@ -222,7 +282,7 @@ impl Buffer {
     )]
     pub(crate) fn admit(
         &mut self,
-        root: &Arc<Budget>,
+        budgets: &Budgets,
         allowance: usize,
         paused: &Cell<bool>,
     ) -> impl Future<Output = std::io::Result<()>> {
@@ -231,40 +291,31 @@ impl Buffer {
             return futures::future::Either::Left(core::future::ready(Ok(())));
         }
         let admission = Box::write(Box::new_uninit(), async move {
-            match &mut self.credit {
-                Some(Credit::Complete(owner)) => {
-                    let charge = Arc::get_mut(owner).expect("one growing receive allocation");
-                    wait_admitted(paused, charge.grow_wait(allowance - charge.bytes())).await?;
-                }
+            let own = match &mut self.credit {
+                Some(Credit::Complete(owner)) => owner.bytes(),
                 Some(Credit::Tail(owner)) => {
                     // Compaction is prepaid before the old allocation dies. Keep the compact
                     // allocation charged while cancellably growing its credit for a new body.
-                    let charge = Arc::get_mut(owner).expect("the next input owns its allocation");
                     let length = self.bytes.len();
                     if self.bytes.capacity() != length {
-                        assert!(self.bytes.capacity() + length <= charge.bytes());
+                        assert!(self.bytes.capacity() + length <= owner.bytes());
                         let replacement = self.bytes.clone();
                         self.bytes = replacement;
                     }
-                    charge.shrink(charge.bytes() - self.bytes.capacity());
-                    let extra = allowance
-                        .checked_sub(charge.bytes())
-                        .expect("a completion covers its input");
-                    wait_admitted(paused, charge.grow_wait(extra)).await?;
-                    let Credit::Tail(grown) =
-                        self.credit.take().expect("a tail credit holds its allocation")
-                    else {
-                        unreachable!("the credit was a tail before its growth")
-                    };
-                    self.credit = Some(Credit::Complete(grown));
+                    owner.shrink(owner.bytes() - self.bytes.capacity());
+                    owner.bytes()
                 }
                 None => {
                     assert_eq!(self.bytes, b"");
-                    let charge = wait_admitted(paused, root.charge_wait(allowance)).await?;
-                    self.credit = Some(Credit::Complete(Arc::new(charge)));
+                    0
                 }
+            };
+            let extra = allowance.checked_sub(own).expect("a completion covers its input");
+            let mut owner = wait_admitted(paused, Receipt::wait(budgets, own, extra)).await?;
+            if let Some(Credit::Complete(held) | Credit::Tail(held)) = self.credit.take() {
+                owner.absorb(held);
             }
-            paused.set(false);
+            self.credit = Some(Credit::Complete(owner));
             Ok(())
         });
         futures::future::Either::Right(Box::into_pin(admission))
@@ -293,11 +344,11 @@ impl Buffer {
         current.saturating_mul(2).max(length).min(maximum)
     }
 
-    fn take(&mut self, bytes: usize) -> Charge {
+    fn take(&mut self, bytes: usize) -> Receipt {
         let Some(Credit::Complete(owner) | Credit::Tail(owner)) = &mut self.credit else {
             unreachable!("an admitted input allocation")
         };
-        Arc::get_mut(owner).expect("one receive allocation owner before its handoff").split(bytes)
+        owner.split(bytes)
     }
 }
 
@@ -361,6 +412,8 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+    use crate::rpc::server::tests::budgets;
+    use shukuzo_core::memory::Budget;
 
     #[tokio::test]
     async fn upgrade_read_ahead_obtains_websocket_credit_before_continuing() {
@@ -371,18 +424,17 @@ mod tests {
         let allowance = websocket_completion(maximum);
         assert_eq!(allowance, 65_454_080);
         let root = Arc::new(Budget::try_new(allowance + control_bytes).unwrap());
-        let mut input = Buffer {
-            bytes: Vec::new(),
-            credit: Some(Credit::Complete(Arc::new(root.charge(completion(maximum)).unwrap()))),
-        };
+        let budgets = budgets(Arc::clone(&root));
+        let paused = Cell::new(false);
+        let mut input = Buffer::default();
+        input.admit(&budgets, completion(maximum), &paused).await.unwrap();
         input.append(&[0; READ_BYTES], maximum).unwrap();
         let control = input.control(control_bytes);
         assert!(
             !input.admitted(allowance),
             "HTTP credit cannot authorize a continued WebSocket body"
         );
-        let paused = Cell::new(false);
-        input.admit(&root, allowance, &paused).await.unwrap();
+        input.admit(&budgets, allowance, &paused).await.unwrap();
         assert_eq!(root.remaining(), 0);
         let work = input.workspace(websocket_workspace(READ_BYTES));
         input.seal(0);
@@ -405,9 +457,10 @@ mod tests {
         let root = Arc::new(Budget::try_new(1024).unwrap());
         let mut input = Buffer::default();
         let paused = Cell::new(false);
+        let budgets = budgets(Arc::clone(&root));
         {
             let receiving =
-                input.receive(&stream, 32, &root, 1024, &paused, |cx| poll_peek(&stream, cx));
+                input.receive(&stream, 32, &budgets, 1024, &paused, |cx| poll_peek(&stream, cx));
             let mut receiving = core::pin::pin!(receiving);
             assert!(futures::poll!(receiving.as_mut()).is_pending());
             assert_eq!(root.remaining(), 1024);
@@ -416,15 +469,39 @@ mod tests {
         assert_eq!(input.bytes().capacity(), 0);
     }
 
-    #[test]
-    fn completion_credit_covers_replacement_and_the_sdks_owned_parameters() {
+    #[tokio::test]
+    async fn requests_leave_an_answer_its_room() {
+        let root = Arc::new(Budget::try_new(100).unwrap());
+        let inputs = Arc::new(Budget::try_new(60).unwrap());
+        let budgets = Budgets { root: Arc::clone(&root), inputs };
+        let (mut slow, mut next) = (Buffer::default(), Buffer::default());
+        let (paused, waits) = (Cell::new(false), Cell::new(false));
+        slow.admit(&budgets, 50, &paused).await.unwrap();
+        let mut waiting = next.admit(&budgets, 20, &waits);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert!(waits.get());
+        drop(root.charge(50).unwrap());
+        slow.admit(&budgets, 60, &paused).await.unwrap();
+        // The body goes with its message, and its room with it.
+        slow.append(&[0; 10], 10).unwrap();
+        let work = slow.workspace(35);
+        let mut message = slow.message(10);
+        message.seal(0);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(work);
+        waiting.await.unwrap();
+        assert_eq!((root.remaining(), budgets.inputs.remaining()), (70, 30));
+        drop((message, next));
+        assert_eq!((root.remaining(), budgets.inputs.remaining()), (100, 60));
+    }
+
+    #[tokio::test]
+    async fn completion_credit_covers_replacement_and_the_sdks_owned_parameters() {
         let maximum = (15 << 20) + framing::HEAD_BYTES;
         let allowance = completion(maximum);
         let root = Arc::new(Budget::try_new(allowance).unwrap());
-        let mut input = Buffer {
-            bytes: Vec::new(),
-            credit: Some(Credit::Complete(Arc::new(root.charge(allowance).unwrap()))),
-        };
+        let mut input = Buffer::default();
+        input.admit(&budgets(Arc::clone(&root)), allowance, &Cell::new(false)).await.unwrap();
         // The sender's bytes predate the measurement and stay live throughout it.
         let source = vec![b'x'; maximum];
         let before = shukuzo_test_utils::allocations::thread().unwrap();
