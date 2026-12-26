@@ -792,6 +792,8 @@ impl RemoteClient {
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
         let wakeup = WakeupLoop { client: Arc::clone(self), pool, system, on_fatal, tracker };
+        let nice = shukuzo_platform::process::thread_nice()
+            .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         #[expect(
             clippy::disallowed_methods,
             reason = "WakeupThread owns and joins its dedicated OS thread on drop"
@@ -799,7 +801,12 @@ impl RemoteClient {
         let handle = std::thread::Builder::new()
             .name(String::from("remote-wakeup"))
             .stack_size(shukuzo_workers::budget::THREAD_STACK_BYTES)
-            .spawn(move || runtime.block_on(run_wakeup_loop(wakeup, shutdown_receiver)))
+            .spawn(move || {
+                // reason: only on Linux does a thread start with the nice value of its starter.
+                shukuzo_platform::process::renice_thread(nice)
+                    .expect("a thread can keep its priority");
+                runtime.block_on(run_wakeup_loop(wakeup, shutdown_receiver))
+            })
             .map_err(|error| BoundaryError::Frame(FrameError::Io(error)))?;
         Ok(WakeupThread { shutdown: Some(shutdown_sender), handle: Some(handle) })
     }

@@ -480,7 +480,12 @@ struct ServingRuntimeBudget {
 
 fn serving_runtime(budget: &ServingRuntimeBudget) -> Result<tokio::runtime::Runtime, ServingError> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let nice = shukuzo_platform::process::thread_nice()?;
     let _ = builder
+        // reason: only on Linux does a thread start with the nice value of the one that starts it.
+        .on_thread_start(move || {
+            shukuzo_platform::process::renice_thread(nice).expect("a thread can keep its priority");
+        })
         .worker_threads(budget.lanes.fast.get())
         .max_blocking_threads(budget.blocking_threads)
         .thread_keep_alive(SERVING_THREAD_KEEP_ALIVE);

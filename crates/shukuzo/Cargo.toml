@@ -23,6 +23,7 @@ shukuzo-allocator.workspace = true
 shukuzo-workers.workspace = true
 shukuzo-wasm-form.workspace = true
 shukuzo-flight.workspace = true
+shukuzo-platform.workspace = true
 shukuzo-node.workspace = true
 shukuzo-core.workspace = true
 sp-runtime = { workspace = true, features = ["std"] }

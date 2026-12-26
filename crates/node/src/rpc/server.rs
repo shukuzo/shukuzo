@@ -786,6 +786,7 @@ fn spawn_threads(
     stopping: &watch::Receiver<bool>,
 ) -> Result<Arc<[Thread]>, BoxError> {
     let mut threads = Vec::with_capacity(width.get());
+    let nice = shukuzo_platform::process::thread_nice()?;
     for index in 0..width.get() {
         let (sender, receiver) = mpsc::channel(ACCEPT_BACKLOG);
         #[expect(clippy::disallowed_types, reason = "the count that `Thread::open` declares")]
@@ -801,7 +802,12 @@ fn spawn_threads(
         let _ = std::thread::Builder::new()
             .name(format!("shukuzo-rpc-{index}"))
             .stack_size(budget::THREAD_STACK_BYTES)
-            .spawn(move || serve(&worker, receiver, &shared, &stopping))?;
+            .spawn(move || {
+                // reason: only on Linux does a thread start with the nice value of its starter.
+                shukuzo_platform::process::renice_thread(nice)
+                    .expect("a thread can keep its priority");
+                serve(&worker, receiver, &shared, &stopping);
+            })?;
     }
     Ok(Arc::<[Thread]>::from(threads))
 }
