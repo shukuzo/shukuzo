@@ -15,7 +15,7 @@ shukuzo-allocator.workspace = true
 wasmtime = { workspace = true, features = ["runtime"] }
 
 [dev-dependencies]
-wasmtime = { workspace = true, features = ["cranelift", "runtime"] }
+wasmtime = { workspace = true, features = ["cranelift", "pooling-allocator", "runtime"] }
 wat.workspace = true
 
 [lints]

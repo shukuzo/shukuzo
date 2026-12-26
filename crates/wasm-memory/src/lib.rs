@@ -2,20 +2,22 @@
 //!
 //! # Soundness invariant
 //!
-//! Only `FixedView` caches a raw view. A growing store keeps a Wasmtime memory handle and
-//! borrows its current slice anew after growth.
+//! Both views cache the base and the length of the bound memory. A fixed memory never changes
+//! either. A growing one changes them only inside `Growing::grow`, which reads them again before
+//! it returns: its limiter refuses every other growth.
 //!
-//! With a fixed view, `Bound` is `!Send + !Sync` (from `NonNull<u8>`). Its fields are private
-//! and it has no public constructor, `Default`, or `Clone`. `BoundStore` owns the Wasmtime
-//! store privately, performs one top-level instantiation, and never exposes the store, its
-//! payload by mutable reference, `AsContextMut`, or `into_data`.
+//! `Bound` is `!Send + !Sync` (from `NonNull<u8>`). Its fields are private and it has no public
+//! constructor, `Default`, or `Clone`. `BoundStore` owns the Wasmtime store privately, performs
+//! one top-level instantiation, and never exposes the store, its payload by mutable reference,
+//! `AsContextMut`, or `into_data`.
 //!
 //! Host closures receive `Caller` by value and are `'static` (wasmtime-50.0.3, linker.rs:413,540,
 //! func.rs:377,1887). Although `Caller` exposes `&mut Bound` and `AsContextMut`, safe code cannot
 //! hold two mutable payloads simultaneously to swap views across stores, construct a payload,
 //! or move one out past store drop. A host function can still try to grow memory (it fails at
-//! the declared maximum) or instantiate again (the view stays on the first instance's memory,
-//! which lives until store drop, store.rs:141-143). Neither invalidates the view.
+//! the declared maximum or the limiter) or instantiate again (the view stays on the first
+//! instance's memory, which lives until store drop, store.rs:141-143). Neither invalidates the
+//! view.
 //!
 //! # Measured basis
 //!
@@ -59,6 +61,39 @@ pub enum InstantiateError {
 struct RawView {
     base: NonNull<u8>,
     len: usize,
+}
+
+impl RawView {
+    fn new<C: wasmtime::AsContext>(memory: &Memory, store: &C) -> Self {
+        let base = NonNull::new(memory.data_ptr(store))
+            .expect("VMMemoryDefinition::base is a NonZeroUsize VmPtr");
+        Self { base, len: memory.data_size(store) }
+    }
+
+    /// # Safety
+    ///
+    /// `self` is the current view of the memory bound in a store that `'store` borrows shared.
+    #[inline]
+    unsafe fn read<'store>(self) -> &'store [u8] {
+        // SAFETY: the same allocation as in `write`, shared for the duration of the borrow.
+        unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
+    }
+
+    /// # Safety
+    ///
+    /// `self` is the current view of the memory bound in a store that `'store` borrows mutably.
+    #[inline]
+    unsafe fn write<'store>(self) -> &'store mut [u8] {
+        // SAFETY: the bound memory lives as long as its store
+        // (`wasmtime-50.0.3/src/runtime/store.rs:141-143,2496-2541`,
+        // `vm/instance/allocator/pooling.rs:674-700`). `into_memory()` rejects shared
+        // memories (`externals.rs:134-137`). `base` came from `Memory::data_ptr`
+        // (`memory.rs:479-484`), returning `VmPtr`'s non-null exposed-provenance pointer
+        // (`vm/provenance.rs:91-93,111-119`), linear memory is disjoint from
+        // `StoreInner` (`memory.rs:449-468`, `store.rs:238-271,472,1404-1416`), and
+        // `&mut Caller` prevents concurrent guest execution or overlapping host borrows.
+        unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr(), self.len) }
+    }
 }
 
 /// The cached view of an immovable memory.
@@ -239,19 +274,15 @@ impl View for FixedView {
         if memory_type.maximum() != Some(memory_type.minimum()) {
             return Err(InstantiateError::MemoryNotFixed);
         }
-        let len = memory.data_size(&*store);
-        let base = NonNull::new(memory.data_ptr(&*store))
-            .expect("VMMemoryDefinition::base is a NonZeroUsize VmPtr");
-        store.data_mut().view.0 = Some(RawView { base, len });
-
+        store.data_mut().view.0 = Some(RawView::new(memory, &*store));
         Ok(())
     }
 
     #[inline]
     fn read<'borrow, T>(access: &'borrow Access<'_, T, Self>) -> Option<&'borrow [u8]> {
         let view = access.0.data().view.0?;
-        // SAFETY: the same fixed allocation as in parts, shared for the duration of this borrow.
-        Some(unsafe { core::slice::from_raw_parts(view.base.as_ptr(), view.len) })
+        // SAFETY: bound in this store, and `maximum == Some(minimum)` keeps it as it was bound.
+        Some(unsafe { view.read() })
     }
 
     #[inline]
@@ -259,24 +290,10 @@ impl View for FixedView {
         access: &'borrow mut Access<'_, T, Self>,
     ) -> (Option<&'borrow mut [u8]>, &'borrow mut T) {
         let bound = access.0.data_mut();
-        let bytes = match bound.view.0 {
-            Some(view) => {
-                // SAFETY: by the crate invariant, `view` was bound in this store and
-                // cannot outlive it (`wasmtime-50.0.3/src/runtime/store.rs:141-143,2496-2541`,
-                // `vm/instance/allocator/pooling.rs:674-700`). `into_memory()` rejects shared
-                // memories (`externals.rs:134-137`), `Memory::limit_new` allocates `minimum` bytes
-                // (`vm/memory.rs:299-373`), and `BoundStore::instantiate` checked
-                // `maximum == Some(minimum)`, so `LocalMemory::grow` is a no-op at zero
-                // (`vm/memory.rs:615-617`) and rejects every `delta_pages > 0` before touching the
-                // allocation (`vm/memory.rs:668-672`). `view.base` came from `Memory::data_ptr`
-                // (`memory.rs:479-484`), returning `VmPtr`'s non-null exposed-provenance pointer
-                // (`vm/provenance.rs:91-93,111-119`), linear memory is disjoint from
-                // `StoreInner` (`memory.rs:449-468`, `store.rs:238-271,472,1404-1416`), and
-                // `&mut Caller` prevents concurrent guest execution or overlapping host borrows.
-                Some(unsafe { core::slice::from_raw_parts_mut(view.base.as_ptr(), view.len) })
-            }
-            None => None,
-        };
+        // SAFETY: bound in this store. `bind` checked `maximum == Some(minimum)`, so
+        // `LocalMemory::grow` is a no-op at zero (`wasmtime-50.0.3/src/runtime/vm/memory.rs:615-617`)
+        // and rejects every `delta_pages > 0` before touching the allocation (`:668-672`).
+        let bytes = bound.view.0.map(|view| unsafe { view.write() });
         (bytes, &mut bound.data)
     }
 
@@ -284,12 +301,15 @@ impl View for FixedView {
     fn grow<T, F: FnOnce(&T) -> u64>(_: &mut Access<'_, T, Self>, _: F) {}
 }
 
+/// The bytes that a growing memory may take.
+#[derive(Default)]
+struct HeapEnd(usize);
+
 /// Only an allocation by the host can raise the limit after creation.
 #[derive(Default)]
 pub struct Growing {
-    memory: Option<Memory>,
-    /// The bytes that the memory may take.
-    heap_end: usize,
+    memory: Option<(Memory, RawView)>,
+    heap_end: HeapEnd,
     apart: Arc<Apart>,
     admit: Option<Box<dyn FnMut(usize) -> bool + Send>>,
 }
@@ -306,14 +326,14 @@ impl Growing {
     }
 }
 
-impl wasmtime::ResourceLimiter for Growing {
+impl wasmtime::ResourceLimiter for HeapEnd {
     fn memory_growing(
         &mut self,
         _: usize,
         desired: usize,
         _: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= self.heap_end)
+        Ok(desired <= self.0)
     }
 
     fn table_growing(&mut self, _: usize, _: usize, _: Option<usize>) -> wasmtime::Result<bool> {
@@ -335,7 +355,7 @@ impl View for Growing {
         memory_export: &str,
         store: &mut Store<Bound<T, Self>>,
     ) -> Result<Instance, InstantiateError> {
-        store.limiter(|bound| &mut bound.view);
+        store.limiter(|bound| &mut bound.view.heap_end);
         let initial = match pre.module().get_export(memory_export) {
             Some(ExternType::Memory(ty)) => {
                 let Some(bytes) = ty
@@ -357,7 +377,7 @@ impl View for Growing {
             .expect("a reservation fits the address space");
         let view = &mut store.data_mut().view;
         let granted = if view.admits(initial) {
-            view.heap_end = initial;
+            view.heap_end = HeapEnd(initial);
             let apart = Arc::clone(&view.apart);
             let mapping = Mapping::Reserved {
                 bytes: initial,
@@ -380,26 +400,35 @@ impl View for Growing {
         store: &mut Store<Bound<T, Self>>,
         memory: &Memory,
     ) -> Result<(), InstantiateError> {
-        store.data_mut().view.memory = Some(*memory);
+        let raw = RawView::new(memory, &*store);
+        let view = &mut store.data_mut().view;
+        assert_eq!(raw.len, view.heap_end.0, "a start function cannot grow the memory");
+        view.memory = Some((*memory, raw));
         Ok(())
     }
 
+    #[inline]
     fn read<'borrow, T>(access: &'borrow Access<'_, T, Self>) -> Option<&'borrow [u8]> {
-        Some(access.0.data().view.memory?.data(&access.0))
+        let (_, view) = access.0.data().view.memory?;
+        // SAFETY: bound in this store, and `grow` replaces the view whenever the memory changes.
+        Some(unsafe { view.read() })
     }
 
+    #[inline]
     fn parts<'borrow, T>(
         access: &'borrow mut Access<'_, T, Self>,
     ) -> (Option<&'borrow mut [u8]>, &'borrow mut T) {
-        let Some(memory) = access.0.data().view.memory else { return (None, access.data_mut()) };
-        let (bytes, bound) = memory.data_and_store_mut(&mut access.0);
-        (Some(bytes), &mut bound.data)
+        let bound = access.0.data_mut();
+        // SAFETY: bound in this store, and `grow` replaces the view whenever the memory changes.
+        let bytes = bound.view.memory.map(|(_, view)| unsafe { view.write() });
+        (bytes, &mut bound.data)
     }
 
     fn grow<T, F: FnOnce(&T) -> u64>(access: &mut Access<'_, T, Self>, end: F) {
-        let Some(memory) = access.0.data().view.memory else { return };
+        let Some((memory, RawView { base: _, len: current })) = access.0.data().view.memory else {
+            return;
+        };
         let end = end(&access.0.data().data);
-        let current = access.0.data().view.heap_end;
         let bytes = u64::try_from(current).expect("a slice length fits in u64");
         if end <= bytes {
             return;
@@ -415,17 +444,19 @@ impl View for Growing {
         if !view.admits(limit) {
             return;
         }
-        view.heap_end = limit;
-        let grown = shukuzo_allocator::try_granted(&Mapping::Memory(limit - current), || {
+        view.heap_end = HeapEnd(limit);
+        let _ = shukuzo_allocator::try_granted(&Mapping::Memory(limit - current), || {
             let grown = memory.grow(&mut access.0, pages - bytes / page)?;
             access.0.data().view.apart.commit(limit - current);
             Ok::<u64, wasmtime::Error>(grown)
         });
-        if !matches!(grown, Some(Ok(_))) {
+        let raw = RawView::new(&memory, &access.0);
+        let bound = &mut access.0.data_mut().view;
+        bound.memory = Some((memory, raw));
+        bound.heap_end = HeapEnd(raw.len);
+        if raw.len < limit {
             // The allocator reports out of space from the unchanged slice.
-            let refused = &mut access.0.data_mut().view;
-            let _ = refused.admits(current);
-            refused.heap_end = current;
+            let _ = bound.admits(raw.len);
         }
     }
 }
@@ -434,7 +465,7 @@ impl View for Growing {
 mod tests {
     use core::assert_matches;
 
-    use wasmtime::{Caller, Engine, Linker, Module};
+    use wasmtime::{Caller, Config, Engine, Linker, Module, PoolingAllocationConfig};
 
     use crate::{Access, Bound, BoundStore, FixedView, InstantiateError, View as _};
 
@@ -488,6 +519,39 @@ mod tests {
             crate::Growing::grow(&mut store.context(), |()| u64::try_from(end).unwrap());
             assert_eq!(store.memory().len(), pages * PAGE);
         }
+    }
+
+    #[test]
+    fn a_refused_growth_leaves_the_guest_no_room() {
+        let mut slots = PoolingAllocationConfig::new();
+        let _ = slots.max_memory_size(2 * PAGE);
+        let mut config = Config::new();
+        let _ = config.allocation_strategy(slots);
+        let engine = Engine::new(&config).unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+            (memory (export "memory") 1 3)
+            (func (export "grow") (result i32) (memory.grow (i32.const 1))))"#,
+        )
+        .unwrap();
+        let module = Module::new(&engine, wasm).unwrap();
+        let pre =
+            Linker::<Bound<(), crate::Growing>>::new(&engine).instantiate_pre(&module).unwrap();
+        let mut sizes = vec![PAGE, 3 * PAGE, PAGE].into_iter();
+        let admit = crate::Growing::admitted(move |bytes| {
+            assert_eq!(Some(bytes), sizes.next());
+            assert_ne!(sizes.len(), 0, "the size is given back");
+            true
+        });
+        let mut store = BoundStore::instantiate(&pre, "memory", admit, ()).unwrap();
+        let grow = store.export("grow").unwrap().into_func().unwrap();
+        let grow = store.func_typed::<(), i32>(grow).unwrap();
+        let _ = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            crate::Growing::grow(&mut store.context(), |()| 3 * PAGE as u64);
+        }))
+        .unwrap_err();
+        assert_eq!(store.call(&grow, ()).unwrap(), -1);
+        assert_eq!(store.memory().len(), PAGE);
     }
 
     #[test]
