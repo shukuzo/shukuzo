@@ -345,12 +345,16 @@ async fn ready_events_retain_the_promoted_extrinsic_until_it_is_confirmed() {
     let budget = Arc::new(Budget::try_new(crate::boundary::CALL_BYTES).unwrap());
     assert_eq!(submit(&pool, base, 38).await.unwrap(), hash(38));
     let mut charge = budget.charge(0).unwrap();
-    let snapshot = pool.snapshot_reply(&mut charge).unwrap();
+    let snapshot = pool.snapshot_reply(|bytes| charge.grow(bytes)).unwrap();
     assert_eq!(snapshot.at, Some(base));
     assert_eq!(snapshot.ready.len(), 0);
     assert_eq!(snapshot.future.len(), 1);
     let queued = OpaqueExtrinsic::decode(&mut snapshot.future[0].extrinsic.as_slice()).unwrap();
     assert_eq!(queued, development::extrinsic(38));
+    let entry = &snapshot.future[0];
+    let tags = entry.requires.iter().chain(&entry.provides);
+    let tags: usize = tags.map(|tag| size_of_val(tag) + tag.len()).sum();
+    assert_eq!(charge.bytes(), size_of_val(entry) + entry.extrinsic.len() + tags);
     let before = pool.poll_ready(0, &mut charge).unwrap();
     assert_eq!(before.entries.len(), 0);
     let block = node.block(base, vec![development::extrinsic(37)]);

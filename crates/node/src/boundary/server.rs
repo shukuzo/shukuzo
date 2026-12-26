@@ -1129,8 +1129,12 @@ fn dispatch(
         Request::PoolReady(op) => reply.direct_read(op, |op, svc, budget| {
             svc.pool.poll_ready(op.since_seq, budget).map_err(map_memory_error)
         }),
-        Request::PoolSnapshot(op) => reply.direct_read(op, |_, svc, budget| {
-            svc.pool.snapshot_reply(budget).map_err(map_memory_error)
+        Request::PoolSnapshot(op) => reply.direct(op, |_, svc, budget| {
+            svc.pool.snapshot_reply(|bytes| {
+                reserve_for_call(budget, bytes)?;
+                budget.shrink(budget.bytes().saturating_sub(bytes));
+                Ok(())
+            })
         }),
         Request::PoolRemove(op) => reply.direct(op, handle_pool_remove),
         Request::ServiceCall(op) => reply.direct(op, handle_service_call),

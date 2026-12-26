@@ -479,7 +479,7 @@ pub(crate) fn pooled_transaction_bytes(transaction: &Valid) -> usize {
         .saturating_add(provides_bytes)
 }
 
-/// Converts one pool-validated transaction into its wire `PooledTransaction` without charging.
+/// Converts one pool-validated transaction into its wire `PooledTransaction`.
 pub(crate) fn encode_pooled_transaction(transaction: &Valid) -> PooledTransaction {
     PooledTransaction {
         hash: *transaction.hash(),
@@ -490,16 +490,6 @@ pub(crate) fn encode_pooled_transaction(transaction: &Valid) -> PooledTransactio
         provides: Vec::from(transaction.provides()),
         propagate: transaction.is_propagable(),
     }
-}
-
-/// Converts one pool-validated transaction into its wire `PooledTransaction`, charging its owned
-/// byte buffers against `charge`.
-pub(crate) fn pooled_transaction(
-    transaction: &Valid,
-    charge: &mut Charge,
-) -> Result<PooledTransaction, MemoryError> {
-    charge.grow(pooled_transaction_bytes(transaction))?;
-    Ok(encode_pooled_transaction(transaction))
 }
 
 /// What bounds the pool: the limits of its ready and future queues, and how long a refused
@@ -622,27 +612,27 @@ impl TransactionPool {
     }
 
     /// Captures the current published pool snapshot immediately without waiting for any block.
-    pub(crate) fn snapshot_reply(
+    /// `reserve` takes the bytes of the whole reply before any of it is encoded.
+    pub(crate) fn snapshot_reply<E, F: FnOnce(usize) -> Result<(), E>>(
         &self,
-        charge: &mut Charge,
-    ) -> Result<PoolSnapshotReply, MemoryError> {
+        reserve: F,
+    ) -> Result<PoolSnapshotReply, E> {
         let (snapshot, ready_revision) = {
             let published = self.shared.published.lock();
             (Arc::clone(&published.snapshot), published.ready_revision)
         };
+        let transactions = snapshot.ready().into_iter().flat_map(Ready::transactions);
+        reserve(
+            transactions.chain(&snapshot.future).map(|valid| pooled_transaction_bytes(valid)).sum(),
+        )?;
         let at = snapshot.ready().map(Ready::at);
-        let mut ready = Vec::new();
-        if let Some(view) = snapshot.ready() {
-            charge.reserve(&mut ready, view.transactions().len())?;
-            for transaction in view.transactions() {
-                ready.push(pooled_transaction(transaction, charge)?);
+        let ready = match snapshot.ready() {
+            Some(view) => {
+                view.transactions().map(|valid| encode_pooled_transaction(valid)).collect()
             }
-        }
-        let mut future = Vec::new();
-        charge.reserve(&mut future, snapshot.future.len())?;
-        for transaction in &snapshot.future {
-            future.push(pooled_transaction(transaction, charge)?);
-        }
+            None => Vec::new(),
+        };
+        let future = snapshot.future.iter().map(|valid| encode_pooled_transaction(valid)).collect();
         Ok(PoolSnapshotReply { ready_revision, at, ready, future })
     }
 
