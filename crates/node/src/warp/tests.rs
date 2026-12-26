@@ -2052,11 +2052,11 @@ fn best_blocks_below_the_warp_target_keep_every_peer_held() {
 }
 
 /// A connected peer whose identical-request counts are spent leaves the reception in typed
-/// Waiting with nothing in flight; a newly eligible peer resumes the same target to its root, and
-/// the spent peer is never sent its spent cursor.
+/// Waiting with nothing in flight; a newly eligible peer, of sync or a provider found, resumes the
+/// same target to its root, and the spent peer is never sent its spent cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warp_target_exhausted_waits_for_peers() {
-    for spent_first in [false, true] {
+    for (spent_first, provider) in [(false, false), (true, false), (false, true)] {
         tokio::time::timeout(core::time::Duration::from_secs(60), async {
             let (_directory, store, source) = crate::execution::state::tests::starting();
             let target = store.chain().genesis().clone();
@@ -2118,7 +2118,8 @@ async fn warp_target_exhausted_waits_for_peers() {
                 fetch: (64, core::time::Duration::from_secs(10)),
             };
             let (status, mut shown) = tokio::sync::watch::channel(None);
-            let receiving = crate::warp::receive(&store, target.clone(), &network, &status);
+            let (find, found) = futures::channel::mpsc::unbounded();
+            let receiving = crate::warp::receive(&store, target.clone(), &network, found, &status);
             tokio::pin!(receiving);
             let waiting = Warping::Waiting { number: 0, hash: genesis };
             tokio::select! {
@@ -2138,7 +2139,13 @@ async fn warp_target_exhausted_waits_for_peers() {
                     seen = shown.wait_for(|status| status.as_ref() == Some(&waiting)) => { let _ = seen.unwrap(); }
                 }
             }
-            peers.lock().push((fresh.network().local_peer_id(), info));
+            let joining = fresh.network().local_peer_id();
+            if provider {
+                // One provider that cannot be dialled holds up nobody.
+                find.unbounded_send(std::collections::BTreeSet::from([PeerId::random(), joining])).unwrap();
+            } else {
+                peers.lock().push((joining, info));
+            }
             let mut served = 0;
             let completed = loop {
                 tokio::select! {
@@ -2148,7 +2155,7 @@ async fn warp_target_exhausted_waits_for_peers() {
                         let start = sc_network_sync::StateRequest::decode(request.payload.as_slice())
                             .unwrap()
                             .start;
-                        if served == 0 {
+                        if served == 0 && !provider {
                             assert!(start.is_empty(), "the new peer resumes the spent cursor");
                         }
                         served += 1;
@@ -3067,7 +3074,15 @@ async fn warp_follow_wakes_on_peer_connected_without_waiting_for_poll_interval()
     let (wake, mut woken) = tokio::sync::watch::channel(false);
     let (_progress_tx, shown) = tokio::sync::watch::channel(0);
     let (status, _status_rx) = tokio::sync::watch::channel(None);
-    let following = crate::warp::follow(&network, 100, &connected, &wake, &shown, &status);
+    let following = crate::warp::follow(
+        &network,
+        100,
+        futures::stream::pending(),
+        &connected,
+        &wake,
+        &shown,
+        &status,
+    );
     tokio::pin!(following);
     assert!(futures::poll!(&mut following).is_pending());
     let ToServiceCommand::EventStream(events) =

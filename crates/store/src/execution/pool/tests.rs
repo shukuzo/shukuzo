@@ -1,7 +1,7 @@
 use core::iter;
 use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
@@ -462,6 +462,28 @@ fn checked(root: H256, proof: &[u8], cursor: &[Vec<u8>]) -> Checked {
             .unwrap();
     let rows = Response::proved(backend.backend_storage(), &root, &values.0, cursor).unwrap();
     (rows, values)
+}
+
+/// The subtrees a proof names past its last main row hold every key still to come, and each holds
+/// one.
+#[test]
+fn a_proof_names_the_subtrees_still_to_come() {
+    let source = sized(300);
+    let main: Vec<_> = whole(&source).main.into_iter().map(|row| row.key).collect();
+    let mut named = 0;
+    for (cursor, proof) in proofs(&source, 1024) {
+        let mut rows = checked(*source.root(), &proof, &cursor).0;
+        let Some(last) = rows.main.last().map(|row| row.key.clone()) else { continue };
+        let starts: BTreeSet<_> = rows.beyond().into_iter().collect();
+        let held: BTreeSet<_> = main
+            .iter()
+            .filter(|key| **key > last)
+            .map(|key| starts.range(..=key.clone()).next_back().expect("a key in no subtree"))
+            .collect();
+        assert!(held.into_iter().eq(&starts), "after {last:?}");
+        named = named.max(starts.len());
+    }
+    assert!(named > 15);
 }
 
 #[test]

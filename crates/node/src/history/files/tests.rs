@@ -2,10 +2,12 @@
 //! fetches as a provider's would arrive.
 
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use sc_network::{DhtEvent, Event, PeerId, ProtocolName, RequestFailure};
 use shukuzo_test_support::network::Peer;
 use sp_core::H256;
@@ -279,5 +281,32 @@ async fn a_range_without_a_provider_is_looked_up() {
     assert_eq!(files.looked_up, opened);
     files.looked_up = opened - files::LOOKUP;
     files.follow(0, 2).unwrap();
+    assert!(files.looked_up > opened);
+}
+
+/// The state is asked of the providers known, then of all of them each time a lookup names a new
+/// one, and a lookup is due while none does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn found_providers_are_given_once_each() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (mut files, _peer) = files(directory.path()).await;
+    let [first, second] = [PeerId::random(), PeerId::random()];
+    let named = |providers: &[PeerId]| {
+        Event::Dht(DhtEvent::ProvidersFound(history::key(&protocol()), providers.to_vec()))
+    };
+    files.find(&[first]);
+    files.events = Box::pin(
+        futures::stream::iter([named(&[first]), named(&[second, first])])
+            .chain(futures::stream::pending()),
+    );
+    let opened = files.looked_up;
+    files.looked_up = opened - files::LOOKUP;
+    {
+        let mut found = core::pin::pin!(files.found());
+        assert_eq!(found.next().await, Some(BTreeSet::from([first])));
+        assert_eq!(found.next().await, Some(BTreeSet::from([first, second])));
+        let waited = tokio::time::timeout(Duration::from_millis(10), found.next()).await;
+        let _ = waited.unwrap_err();
+    }
     assert!(files.looked_up > opened);
 }

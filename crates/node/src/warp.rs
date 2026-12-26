@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use futures::channel::oneshot;
-use futures::stream::FusedStream as _;
+use futures::stream::{FusedStream as _, Stream};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_consensus::{BlockImportError, BlockImportStatus, ImportedState, IncomingBlock};
@@ -587,8 +587,6 @@ pub async fn warp(
             let fetching = Warping::Proving(WarpSyncPhase::DownloadingTargetBlock);
             let _ = status.send_replace(Some(fetching));
             let block = cursor::fetch_block(&mut peers, number, &hash).await?;
-            // reason: nothing reads its events from here on.
-            drop(peers);
             let completed =
                 receive(&store, target, &network, futures::stream::pending(), &status).await?;
             (None, Target::Received(Arc::new(completed)), block)
@@ -857,12 +855,13 @@ pub(crate) fn commits(header: &Header, encoded: &[Vec<u8>]) -> bool {
         || LayoutV1::<BlakeTwo256>::ordered_trie_root(encoded) == header.extrinsics_root
 }
 
-/// Receives the state of `target`, waiting with the same target and verified nodes while no
-/// connected peer serves it.
-pub(crate) async fn receive(
+/// Receives the state of `target` from sync's peers and the peers `found` last gave, waiting with
+/// the same target and verified nodes while none serves it.
+pub(crate) async fn receive<F: Stream<Item = BTreeSet<PeerId>>>(
     store: &Arc<Store>,
     target: Header,
     network: &Network,
+    found: F,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Completed, WarpError> {
     let (number, hash) = (target.number, target.hash());
@@ -874,15 +873,13 @@ pub(crate) async fn receive(
     .map_err(Box::new)?;
     let mut reception = Reception::new(pool);
     let shown = reception.progress();
-    let connected = Mutex::new(crate::fetch::Connected::new());
-    let mut served = BTreeSet::new();
+    let known = Mutex::new(crate::fetch::Connected::new());
     let (wake, mut woken) = tokio::sync::watch::channel(false);
     let receiving = async {
-        let mut peers = Peers {
+        let peers = Peers {
             network: &network.service,
             protocol: network.state.clone(),
-            connected: &connected,
-            served: &mut served,
+            known: &known,
             parallel: network.parallel,
         };
         // Bound: each pass runs state reception until complete, failed or `woken` closes.
@@ -892,7 +889,7 @@ pub(crate) async fn receive(
                 hash,
                 bytes: *shown.borrow(),
             }));
-            if reception.run(&network.requests, &mut peers, &mut woken).await? {
+            if reception.run(&network.requests, &peers, &mut woken).await? {
                 return Ok::<_, WarpError>(());
             }
             let _ = status.send_replace(Some(Warping::Waiting { number, hash }));
@@ -901,27 +898,30 @@ pub(crate) async fn receive(
     };
     tokio::select! {
         received = receiving => received?,
-        stopped = follow(network, number, &connected, &wake, &shown, status) => match stopped? {},
+        stopped = follow(network, number, found, &known, &wake, &shown, status) => match stopped? {},
     }
     drop(shown);
     Ok(crate::blocking::run(move || reception.complete()).await?.map_err(Box::new)?)
 }
 
-/// Keeps `connected` to the peers whose best block reaches the target `number`, waking the
-/// reception through `wake` when they change, and shows the `shown` progress on `status` while
-/// it receives.
-async fn follow(
+/// Keeps `known` to sync's peers whose best block reaches the target `number` and the peers `found`
+/// last gave, waking the reception through `wake` when they change, and shows the `shown` progress
+/// on `status` while it receives.
+async fn follow<F: Stream<Item = BTreeSet<PeerId>>>(
     network: &Network,
     number: u32,
-    connected: &Mutex<crate::fetch::Connected>,
+    found: F,
+    known: &Mutex<crate::fetch::Connected>,
     wake: &tokio::sync::watch::Sender<bool>,
     shown: &tokio::sync::watch::Receiver<u64>,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Infallible, WarpError> {
     let mut events = network.sync.event_stream("warp-follow").fuse();
     let mut clock = tokio::time::interval(PEERS);
-    // Bound: each pass refreshes serving peers on one sync event or tick, stopping when refresh
-    // fails or the caller's `select!` drops this future.
+    let mut found = core::pin::pin!(found.fuse());
+    let mut providers = BTreeSet::new();
+    // Bound: each pass refreshes serving peers on one sync event, tick or lookup's result, stopping
+    // when refresh fails or the caller's `select!` drops this future.
     loop {
         tokio::select! {
             event = events.next(), if !events.is_terminated() => {
@@ -929,11 +929,15 @@ async fn follow(
                     event,
                     Some(SyncEvent::PeerConnected(_) | SyncEvent::PeerDisconnected(_))
                 ) {
-                    refresh_serving(network, number, connected, wake).await?;
+                    refresh_serving(network, number, &providers, known, wake).await?;
                 }
             }
+            Some(named) = found.next() => {
+                providers = named;
+                refresh_serving(network, number, &providers, known, wake).await?;
+            }
             _ = clock.tick() => {
-                refresh_serving(network, number, connected, wake).await?;
+                refresh_serving(network, number, &providers, known, wake).await?;
                 let _ = status.send_if_modified(|current| match current {
                     Some(Warping::Receiving { bytes, number: _, hash: _ }) => {
                         let now = *shown.borrow();
@@ -959,7 +963,8 @@ async fn follow(
 async fn refresh_serving(
     network: &Network,
     number: u32,
-    connected: &Mutex<crate::fetch::Connected>,
+    providers: &BTreeSet<PeerId>,
+    known: &Mutex<crate::fetch::Connected>,
     wake: &tokio::sync::watch::Sender<bool>,
 ) -> Result<(), WarpError> {
     let Ok(peers) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
@@ -967,17 +972,18 @@ async fn refresh_serving(
         .iter()
         .filter(|(_, info)| info.best_number >= number)
         .map(|(peer, _)| *peer)
+        .chain(providers.iter().copied())
         .collect();
     let changed = {
-        let mut connected = connected.lock();
-        let before = connected.len();
-        connected.retain(|peer, _| serving.contains(peer));
-        let removed = connected.len() != before;
-        let kept = connected.len();
+        let mut known = known.lock();
+        let before = known.len();
+        known.retain(|peer, _| serving.contains(peer));
+        let removed = known.len() != before;
+        let kept = known.len();
         for peer in serving {
-            let _ = connected.entry(peer).or_insert(crate::request::Peer::Unasked);
+            let _ = known.entry(peer).or_insert(crate::request::Peer::Unasked);
         }
-        removed || connected.len() != kept
+        removed || known.len() != kept
     };
     if changed {
         let _ = wake.send_replace(true);

@@ -665,11 +665,10 @@ fn restart_never_sends_a_third_identical_state_request() {
             ),
         )
         .await;
-        let connected = parking_lot::Mutex::new(BTreeMap::from([(
+        let known = parking_lot::Mutex::new(BTreeMap::from([(
             server.network().local_peer_id(),
             Default::default(),
         )]));
-        let mut served = BTreeSet::new();
         for attempt in 0..3 {
             let (_stop, mut stopped) = tokio::sync::watch::channel(false);
             let pool = Pool::try_new(&store, store.chain().genesis().clone(), 1 << 20).unwrap();
@@ -677,19 +676,18 @@ fn restart_never_sends_a_third_identical_state_request() {
             let requests = Arc::new(
                 Requests::open(Arc::clone(&store), service::STATE_REQUEST_CACHE_BYTES).unwrap(),
             );
-            let mut peers = Peers {
+            let peers = Peers {
                 network: receiver.network(),
                 protocol: (protocol.clone(), timeout),
-                connected: &connected,
-                served: &mut served,
+                known: &known,
                 parallel: 1,
             };
             let result = wait::value(
                 "the SDK peer answers or the cursor exhausts its request budget",
                 shukuzo_test_utils::process::PROGRESS,
-                || format!("attempt {attempt}; {} connected state peers", connected.lock().len()),
+                || format!("attempt {attempt}; {} known state peers", known.lock().len()),
                 failed.clone(),
-                reception.run(&requests, &mut peers, &mut stopped),
+                reception.run(&requests, &peers, &mut stopped),
             )
             .await
             .unwrap();

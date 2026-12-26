@@ -216,7 +216,7 @@ pub(crate) async fn receive(
         store.recovery_history(hashes.take_forced());
     }
     if complete.is_none() {
-        bootstrap(store, &mut peers, &hashes, from, network, &mut files).await?;
+        bootstrap(store, peers, &hashes, from, network, &mut files).await?;
     }
     let cursor::Top { block, body, justification } =
         cursor::climb(store, calls, from, &hashes, &mut peers, &mut files, top).await?;
@@ -241,19 +241,21 @@ fn window(blocks: NonZeroU32, top: u32, chain: &Chain) -> Result<u32, Refusal> {
 }
 
 /// Bootstraps `store` at a window's first block `number`: the block the hash file records, fetched
-/// from `peers` with its body, and its state received. The record authenticates the block, and
-/// the warp's fragments keep the justification of a set change at it.
+/// from `peers` with its body, and its state received, from the providers of `files` too. The record
+/// authenticates the block, and the warp's fragments keep the justification of a set change at it.
 async fn bootstrap(
     store: &Arc<Store>,
     peers: &mut Peers<'_>,
     hashes: &hashes::Hashes,
     number: u32,
     network: &Network,
+    files: &mut files::Files,
 ) -> Result<(), WarpError> {
     let hash = hashes.record(number)?;
     let Fetched { header, body, justification: _ } =
         cursor::fetch_block(peers, number, &hash).await?;
-    let completed = crate::warp::receive(store, header, network, peers.status).await?;
+    let completed =
+        crate::warp::receive(store, header, network, files.found(), peers.status).await?;
     let store = Arc::clone(store);
     let _ = crate::blocking::run(move || {
         let _import_guard = store.import_lock().write();

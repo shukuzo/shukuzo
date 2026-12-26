@@ -3,15 +3,15 @@
 //! is whole; the start keeps the whole files and removes everything else.
 //!
 //! The providers are the reserved nodes and the peers the DHT names under history's key, looked up
-//! at start and again while a range waits for one. A range has one provider at a time and a
-//! provider one range, whose first part tells the file's length and whose other parts it sends in
-//! any order, as many at once as its answers have allowed. The reserved nodes are asked first. A
-//! provider that refuses a part beside others is asked for fewer at once. One whose requests all
-//! failed waits [`RETRY`] and is asked after those that did not fail, the one that failed first
-//! before the others; asked for the same range again, it sends the parts still missing. A provider
-//! without the whole file of a range is not asked for that range again. An answer of the wrong size
-//! and a file the cursor refuses refuse their provider for the run. Nothing about a provider
-//! outlives the run or reaches the network's reputation.
+//! at start and again while a range, or the state a window starts from, waits for one. A range has
+//! one provider at a time and a provider one range, whose first part tells the file's length and
+//! whose other parts it sends in any order, as many at once as its answers have allowed. The
+//! reserved nodes are asked first. A provider that refuses a part beside others is asked for fewer
+//! at once. One whose requests all failed waits [`RETRY`] and is asked after those that did not
+//! fail, the one that failed first before the others; asked for the same range again, it sends the
+//! parts still missing. A provider without the whole file of a range is not asked for that range
+//! again. An answer of the wrong size and a file the cursor refuses refuse their provider for the
+//! run. Nothing about a provider outlives the run or reaches the network's reputation.
 
 use core::error;
 use core::time::Duration;
@@ -24,7 +24,7 @@ use std::{fs, io};
 
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
-use futures::stream::{BoxStream, FuturesUnordered};
+use futures::stream::{BoxStream, FuturesUnordered, Stream};
 use parity_scale_codec::Encode as _;
 use sc_network::service::traits::NetworkService;
 use sc_network::{
@@ -257,6 +257,23 @@ impl Files {
     /// The providers sending a part of a file.
     pub(crate) fn sending(&self) -> usize {
         self.providers.values().filter(|provider| !provider.sending.is_empty()).count()
+    }
+
+    /// The providers known, then all of them each time the DHT names a new one, looked up again
+    /// while the stream is polled.
+    pub(crate) fn found(&mut self) -> impl Stream<Item = BTreeSet<PeerId>> {
+        futures::stream::unfold((self, 0), async |(files, known)| {
+            // Bound: each pass applies one network event or lookup, until a provider is new.
+            while files.providers.len() == known {
+                tokio::select! {
+                    Some(event) = files.events.next() => files.discovered(event),
+                    () = tokio::time::sleep_until(files.looked_up + LOOKUP) => files.look_up(),
+                }
+            }
+            let found: BTreeSet<PeerId> = files.providers.keys().copied().collect();
+            let count = found.len();
+            Some((found, (files, count)))
+        })
     }
 
     /// Follows the cursor into range `cursor`, the target in range `last`: drops the ranges below

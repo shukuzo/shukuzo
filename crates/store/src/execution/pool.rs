@@ -47,6 +47,8 @@ pub struct Response {
     main: Vec<StoredRow>,
     /// Each child trie's root with its rows in key order.
     children: Vec<(H256, Vec<StoredRow>)>,
+    /// Where the main trie holds keys past the last row, as its proof's branches name them.
+    beyond: Vec<Vec<u8>>,
 }
 
 impl Response {
@@ -79,6 +81,9 @@ impl Response {
                 _ => response.children.push((root, rows)),
             }
         }
+        if let Some(last) = response.main.last() {
+            response.beyond = crate::execution::trie::beyond(nodes, root, &last.key)?;
+        }
         Ok(response)
     }
 
@@ -100,12 +105,18 @@ impl Response {
                 children.push((child_trie_root, rows));
             }
         }
-        Ok(Self { main, children })
+        Ok(Self { main, children, beyond: Vec::new() })
     }
 
     /// Keeps the main keys the receiving intervals have not written yet.
     pub fn retain_main<F: Fn(&[u8]) -> bool>(&mut self, keep: F) {
         self.main.retain(|row| keep(&row.key));
+    }
+
+    /// The first key of each subtree past the last main row that a branch on that row's path
+    /// names, in no order: every main key still to come is in one of them.
+    pub fn beyond(&mut self) -> Vec<Vec<u8>> {
+        core::mem::take(&mut self.beyond)
     }
 }
 

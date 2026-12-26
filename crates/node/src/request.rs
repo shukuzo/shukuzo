@@ -78,10 +78,11 @@ pub enum Peer {
     #[default]
     Unasked,
     /// Its last answer was accepted after `latency`; `allowed` requests may be in flight to it at
-    /// once.
+    /// once, a number that no longer grows once it was `full`.
     Served {
         latency: Duration,
         allowed: usize,
+        full: bool,
     },
     Failed,
 }
@@ -89,14 +90,18 @@ pub enum Peer {
 impl Peer {
     /// Its answer after `elapsed` was accepted.
     pub(crate) fn accepted(&mut self, elapsed: Duration, timeout: Duration) {
-        let allowed = allowed(self.allowed(), elapsed, timeout);
-        *self = Self::Served { latency: elapsed, allowed };
+        let full = matches!(self, Self::Served { latency: _, allowed: _, full: true });
+        let held = self.allowed();
+        let allowed = if full { held } else { allowed(held, elapsed, timeout) };
+        *self = Self::Served { latency: elapsed, allowed, full };
     }
 
-    /// It refused a request while `flying` others are in flight: they fill its queue.
+    /// It refused a request while `flying` others are in flight: they fill its queue. One more
+    /// would be refused again, and each refusal spends one of the few sends a request has.
     pub(crate) fn full(&mut self, flying: usize) {
-        if let Self::Served { latency: _, allowed } = self {
+        if let Self::Served { latency: _, allowed, full } = self {
             *allowed = (*allowed).min(flying);
+            *full = true;
         }
     }
 
@@ -104,7 +109,7 @@ impl Peer {
     pub(crate) fn allowed(self) -> usize {
         match self {
             Self::Unasked | Self::Failed => 1,
-            Self::Served { latency: _, allowed } => allowed,
+            Self::Served { latency: _, allowed, full: _ } => allowed,
         }
     }
 
@@ -112,9 +117,9 @@ impl Peer {
     /// counts as its queue would answer the last of them.
     fn beside(self, flying: usize) -> Self {
         match self {
-            Self::Served { latency, allowed } => {
+            Self::Served { latency, allowed, full } => {
                 let due = u32::try_from(flying + 1).unwrap_or(u32::MAX);
-                Self::Served { latency: latency.saturating_mul(due), allowed }
+                Self::Served { latency: latency.saturating_mul(due), allowed, full }
             }
             Self::Unasked | Self::Failed => self,
         }

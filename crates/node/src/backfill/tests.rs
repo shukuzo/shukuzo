@@ -2639,6 +2639,7 @@ async fn backfill_selects_peers_by_their_response_time() {
             let served = |latency, allowed| Peer::Served {
                 latency: Duration::from_millis(latency),
                 allowed,
+                full: false,
             };
             let previous =
                 if measured { served(if invalid { 10 } else { 1 }, 1) } else { Peer::Unasked };
