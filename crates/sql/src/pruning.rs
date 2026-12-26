@@ -62,12 +62,12 @@ impl Pruning {
     }
 
     /// Shows `each` the filters, and then the scan's `own`.
-    pub(crate) fn visit(
-        &self,
-        own: Option<&Predicate>,
+    pub(crate) fn visit<'scan, I: IntoIterator<Item = &'scan Predicate>>(
+        &'scan self,
+        own: I,
         each: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        for filter in self.0.iter().chain(own.map(|own| &own.expression)) {
+        for filter in self.0.iter().chain(own.into_iter().map(|own| &own.expression)) {
             match each(filter)? {
                 TreeNodeRecursion::Continue => {}
                 recursion @ (TreeNodeRecursion::Jump | TreeNodeRecursion::Stop) => {

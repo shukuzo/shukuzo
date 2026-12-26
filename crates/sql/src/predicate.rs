@@ -72,11 +72,11 @@ pub(crate) fn retain<T>(
     Ok(())
 }
 
-pub(crate) fn describe(
+pub(crate) fn describe<'filter, I: IntoIterator<Item = &'filter Predicate>>(
     detail: &mut String,
     direction: shukuzo_store::import::Direction,
     fetch: Option<usize>,
-    predicate: Option<&Predicate>,
+    predicates: I,
 ) -> Result<()> {
     if direction == shukuzo_store::import::Direction::Reverse {
         detail.push_str(", newest first");
@@ -84,8 +84,9 @@ pub(crate) fn describe(
     if let Some(rows) = fetch {
         write!(detail, ", until {rows} rows").expect("writing to a string succeeds");
     }
-    if let Some(predicate) = predicate {
-        let written = ValuePaths::describe(predicate.written.clone())?;
+    let written = predicates.into_iter().map(|predicate| predicate.written.clone());
+    if let Some(written) = utils::conjunction(written) {
+        let written = ValuePaths::describe(written)?;
         write!(detail, ", where {written}").expect("writing to a string succeeds");
     }
     Ok(())

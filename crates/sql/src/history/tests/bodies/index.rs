@@ -1238,9 +1238,12 @@ async fn hash_reads_only_named_bodies() {
 
 #[tokio::test]
 async fn rare_event_seeks_in_both_directions() {
-    let (_directory, store, _, _) = equal_events_fixture(6);
+    let (_directory, store, _, account) = equal_events_fixture(6);
+    let account = format!("events(X'{}')", hex::encode(<[u8; 32]>::from(account)));
     for (table, filter) in [
         ("events", "AND pallet = 'Balances' AND name = 'Endowed'"),
+        (&account, "AND pallet = 'Balances' AND name = 'Endowed'"),
+        (&account, "AND (name LIKE 'Endow%' OR event > 7)"),
         ("events.Balances.Endowed", ""),
     ] {
         for (order, block) in [("DESC", 4096), ("ASC", 4094)] {

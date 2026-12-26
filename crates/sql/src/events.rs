@@ -496,6 +496,7 @@ struct Compiled {
 struct Decoding {
     outer: Stored,
     output: Programs,
+    posted: Option<(Arc<Predicate>, Programs)>,
     predicate: Option<(Arc<Predicate>, Programs)>,
     errors: crate::errors::Errors,
 }
@@ -808,24 +809,25 @@ impl TableProvider for EventsTable {
             ScanMode::Ordinary => calls::Name::parse(filters.iter()),
             ScanMode::Indexed(_) => None,
         };
+        let residual = filters.iter().filter(|filter| {
+            !predicate::ranged(filter) && !name.as_ref().is_some_and(|arm| arm.answers(filter))
+        });
         let mode = if self.input.typed.is_some() || name.is_some() {
             let reader = &self.input.reader;
             ScanMode::Indexed(Request::member(&reader.client, Occurrence::EventNames))
         } else {
             self.mode.clone()
         };
+        let (of_postings, of_events): (Vec<_>, Vec<_>) = residual.partition(|filter| {
+            matches!(mode, ScanMode::Indexed(_))
+                && filter.column_refs().iter().all(|column| posted(&column.name))
+        });
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
             mode,
             output: Arc::new(Projection { schema: projected_schema, value: self.output.clone() }),
-            predicate: Predicate::compile(
-                state,
-                &self.schema,
-                filters.iter().filter(|filter| {
-                    !predicate::ranged(filter)
-                        && !name.as_ref().is_some_and(|arm| arm.answers(filter))
-                }),
-            )?,
+            posted: Predicate::compile(state, &self.schema, of_postings.into_iter())?,
+            predicate: Predicate::compile(state, &self.schema, of_events.into_iter())?,
             name,
             blocks: selected,
             pruning: Pruning::default(),
@@ -841,6 +843,8 @@ pub(crate) struct EventsScan {
     input: Arc<Input>,
     mode: ScanMode,
     output: Arc<Projection>,
+    /// The filters that an event's posting answers, for a scan that reads postings.
+    posted: Option<Arc<Predicate>>,
     predicate: Option<Arc<Predicate>>,
     name: Option<calls::Name>,
     blocks: BlockSet,
@@ -884,7 +888,7 @@ impl ExecutionPlan for EventsScan {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        self.pruning.visit(self.predicate.as_deref(), f)
+        self.pruning.visit(self.filters(), f)
     }
 
     fn handle_child_pushdown_result(
@@ -973,14 +977,16 @@ impl ExecutionPlan for EventsScan {
     }
 }
 
-/// Whether an event's posting holds every column of `schema`.
-fn posted(schema: &SchemaRef) -> bool {
-    schema.fields().iter().all(|field| {
-        matches!(field.name().as_str(), "block" | "timestamp" | "event" | "pallet" | "name")
-    })
+/// Whether an event's posting holds the column `name`.
+fn posted(name: &str) -> bool {
+    matches!(name, "block" | "timestamp" | "event" | "pallet" | "name")
 }
 
 impl EventsScan {
+    fn filters(&self) -> impl Iterator<Item = &Predicate> {
+        self.posted.iter().chain(&self.predicate).map(Arc::as_ref)
+    }
+
     pub(crate) fn unfiltered_blocks(&self) -> Option<&BlockSet> {
         if self.predicate.is_some()
             || !self.pruning.is_empty()
@@ -1002,10 +1008,10 @@ impl EventsScan {
         if matches!(self.mode, ScanMode::Indexed(_)) {
             detail.push_str(", index key given");
         }
-        predicate::describe(&mut detail, self.direction, self.limit, self.predicate.as_deref())?;
+        predicate::describe(&mut detail, self.direction, self.limit, self.filters())?;
         if self.index_only() {
             detail.push_str(", index only");
-        } else if self.predicate.is_none() && self.output.schema.fields().is_empty() {
+        } else if self.filters().next().is_none() && self.output.schema.fields().is_empty() {
             detail.push_str(", no column decoded");
         }
         Ok(Some(detail))
@@ -1021,8 +1027,8 @@ impl EventsScan {
     /// Whether every column read is one the index postings hold.
     fn index_only(&self) -> bool {
         matches!(self.mode, ScanMode::Indexed(_))
-            && posted(&self.output.schema)
-            && self.predicate.as_ref().is_none_or(|predicate| posted(&predicate.schema))
+            && self.output.schema.fields().iter().all(|field| posted(field.name()))
+            && self.predicate.is_none()
     }
 
     fn execute_ordinary(
@@ -1157,7 +1163,7 @@ impl EventsScan {
             records.selected = name.select(&records.outer);
         }
         let output = self.output.compile(&self.input, &run, &records)?;
-        let predicate = if let Some(predicate) = &self.predicate {
+        let filter = |predicate: &Arc<Predicate>| {
             let value = if let (Some(paths), Some(runs)) = (&predicate.paths, &self.input.typed) {
                 let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
                 Some(Arc::new(
@@ -1168,14 +1174,14 @@ impl EventsScan {
             };
             let columns = Projection { schema: Arc::clone(&predicate.schema), value };
             let programs = columns.compile(&self.input, &run, &records)?;
-            Some((Arc::clone(predicate), programs))
-        } else {
-            None
+            Ok::<_, DataFusionError>((Arc::clone(predicate), programs))
         };
+        let posted = self.posted.as_ref().map(filter).transpose()?;
+        let predicate = self.predicate.as_ref().map(filter).transpose()?;
         let reader = &self.input.reader;
         let errors =
             crate::errors::Errors::new(&reader.client, crate::errors::ResolutionPoint::Execution);
-        let decoding = Decoding { outer: records.outer.clone(), output, predicate, errors };
+        let decoding = Decoding { outer: records.outer.clone(), output, posted, predicate, errors };
         Ok(Compiled { run, records, decoding })
     }
 }
@@ -1632,6 +1638,21 @@ impl<'input> Candidates<'input> {
 }
 
 impl Decoding {
+    /// Keeps the postings that the filter over their own columns holds on.
+    fn retain(&mut self, client: &Client, postings: &mut Vec<Posting>) -> Result<()> {
+        let Some((predicate, programs)) = &self.posted else { return Ok(()) };
+        let mut events = Candidates::default();
+        events.append_posted(&self.outer, postings.iter())?;
+        let batch = programs.decode(
+            client,
+            &self.outer,
+            &predicate.schema,
+            &events.rows,
+            &mut self.errors,
+        )?;
+        predicate::retain(&predicate.expression, &batch, postings)
+    }
+
     fn batch(
         &mut self,
         scan: &EventsScan,
@@ -1780,8 +1801,10 @@ fn next_indexed_batch(
                 let run = scan.input.enter(first, scan.indexed_rule())?;
                 state.compiled = Some(scan.compile(run)?);
             }
-            let compiled = state.compiled.as_ref().expect("compiled for matched block");
-            state.postings = cursor.page(&compiled.run.blocks)?.into_iter();
+            let compiled = state.compiled.as_mut().expect("compiled for matched block");
+            let mut postings = cursor.page(&compiled.run.blocks)?;
+            compiled.decoding.retain(&scan.input.reader.client, &mut postings)?;
+            state.postings = postings.into_iter();
             continue;
         }
         let compiled = state.compiled.as_mut().expect("compiled for the postings read");
