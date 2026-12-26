@@ -307,9 +307,9 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
                 let mut answers = Vec::new();
                 for ((server, _), (sender, receiver)) in servers.iter().zip(&mut sockets) {
                     let address = server.listen_addrs()[0];
-                    let http = tokio::time::timeout(Duration::from_secs(3), http(
+                    let http = http(
                         address, http::Method::POST, "/", &address.to_string(), Bytes::from(request.clone()),
-                    )).await.unwrap();
+                    ).await;
                     sender.send(request.clone()).await.unwrap();
                     let expected = if http.body().is_empty() {
                         assert_eq!(
@@ -322,7 +322,7 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
                     } else {
                         http.body().as_ref()
                     };
-                    let received = tokio::time::timeout(Duration::from_secs(3), receiver.receive()).await.unwrap().unwrap();
+                    let received = wait::completed("the WebSocket answers", receiver.receive()).await.unwrap();
                     let ReceivedMessage::Text(websocket) = received else { panic!("one text response") };
                     assert_eq!(expected, websocket.as_bytes());
                     answers.push(http.into_body());
@@ -335,7 +335,7 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
     for (server, methods) in servers {
         let stopped = server.handle().clone();
         drop((server, methods));
-        tokio::time::timeout(Duration::from_secs(3), stopped.stopped()).await.unwrap();
+        wait::completed("the server stops", stopped.stopped()).await;
     }
 }
 
@@ -1164,7 +1164,7 @@ async fn blocking_permit_survives_http_disconnect() {
 /// call ends, the pool holds every permit again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executions_holding_every_permit_delay_no_point_read() {
-    let config = RpcConfiguration { max_connections: 64, ..configuration() };
+    let config = configuration();
     let (started, mut ready) = mpsc::channel(POINT_PARALLELISM);
     let (release, held) = std::sync::mpsc::sync_channel(POINT_PARALLELISM);
     let held = Arc::new(Mutex::new(held));
@@ -1282,7 +1282,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
 
 #[tokio::test]
 async fn executions_holding_every_permit_delay_no_sync_or_status_call() {
-    let config = RpcConfiguration { max_connections: 64, ..configuration() };
+    let config = configuration();
     let (started, mut ready) = mpsc::channel(POINT_PARALLELISM);
     let (release, held) = std::sync::mpsc::sync_channel(POINT_PARALLELISM);
     let held = Arc::new(Mutex::new(held));
@@ -1483,7 +1483,8 @@ pub(crate) fn endpoint(config: &RpcConfiguration, listen_addr: SocketAddr) -> Rp
 pub(crate) fn configuration() -> RpcConfiguration {
     RpcConfiguration {
         addr: None,
-        max_connections: 4,
+        // A closed connection keeps its place until the server has seen its client's end.
+        max_connections: 64,
         cors: None,
         methods: sc_rpc_server::RpcMethods::Safe,
         max_request_size: 1,
