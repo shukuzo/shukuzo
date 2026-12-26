@@ -54,6 +54,8 @@ pub(crate) const FUNCTIONS: [&str; 2] = ["events", crate::index::NAME];
 /// A statement and the publication that supplies its relations.
 pub(crate) struct Statement {
     pub parameters: ParamValues,
+    /// The instant that `now()` names.
+    pub started: Option<chrono::DateTime<chrono::Utc>>,
     pub inputs: parking_lot::Mutex<Vec<status::Input>>,
     /// Statement boundary client serving node-owned reads for this statement.
     pub client: Arc<Client>,
@@ -487,9 +489,15 @@ impl SchemaProvider for PalletSchema {
 }
 
 impl Statement {
-    pub(crate) fn new(client: Arc<Client>, parameters: ParamValues, relations: Relations) -> Self {
+    pub(crate) fn new(
+        client: Arc<Client>,
+        parameters: ParamValues,
+        started: Option<chrono::DateTime<chrono::Utc>>,
+        relations: Relations,
+    ) -> Self {
         Self {
             parameters,
+            started,
             inputs: parking_lot::Mutex::new(Vec::new()),
             client,
             declarations_only: relations == Relations::Declared,
@@ -1808,6 +1816,7 @@ pub(crate) mod tests {
         pub(crate) fn capture(client: Arc<Client>) -> Self {
             Self {
                 parameters: ParamValues::List(Vec::new()),
+                started: None,
                 inputs: parking_lot::Mutex::new(Vec::new()),
                 client,
                 declarations_only: false,

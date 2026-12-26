@@ -88,7 +88,7 @@ SELECT block, timestamp FROM blocks TIMESTAMP AS OF '2026-08-18T09:06:01Z' ORDER
 
 - On `Pallet.Entry`, they read state at block `N`. On history tables (`blocks`, `extrinsics`, `calls`, `events`, `changes.*`, `events.*`, `calls.*`), they cap rows at `block <= N` and pin the schema to block `N`, which lets you read items dropped or changed by a later runtime upgrade.
 - `VERSION AS OF` accepts only an integer literal or `$N` parameter (no block hash or expression).
-- `TIMESTAMP AS OF` accepts only an RFC 3339 timestamp with offset, `YYYY-MM-DD`, `TIMESTAMP '...'` or `$N` (no `now()` or expressions), resolving to the last block at or before that instant.
+- `TIMESTAMP AS OF` accepts an RFC 3339 timestamp with offset, `YYYY-MM-DD` (its first instant in UTC), `$N` or a constant expression such as `now() - INTERVAL '1 hour'`, resolving to the last block at or before that instant.
 - Neither may exceed the session's pinned block (`\at`, `shukuzo-at` or the finalized head).
 
 ## Check the cost and plan

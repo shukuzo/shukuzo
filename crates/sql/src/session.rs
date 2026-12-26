@@ -86,6 +86,7 @@ impl Declared {
         self.versions.bind(Arc::new(tables::Statement::new(
             Arc::clone(client),
             ParamValues::List(Vec::new()),
+            None,
             Relations::Declared,
         )));
     }
@@ -382,7 +383,9 @@ impl Session {
         let references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
         let information_schema = discovery::requested(&references, &catalog.default_catalog);
-        let prepared = Arc::new(tables::Statement::new(Arc::clone(&self.client), parameters, mode));
+        let started = self.state.execution_props().query_execution_start_time;
+        let client = Arc::clone(&self.client);
+        let prepared = Arc::new(tables::Statement::new(client, parameters, started, mode));
         let bound = if fields.is_some() { None } else { Some(&prepared.parameters) };
         if information_schema {
             self.state.config_mut().options_mut().catalog.information_schema = true;

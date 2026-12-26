@@ -1921,7 +1921,7 @@ async fn unsupported_versions_fail_before_table_resolution() {
         "FOR SYSTEM_TIME AS OF 4093",
         "AT (TIMESTAMP => '2026-01-01')",
         "BEFORE (OFFSET => 3)",
-        "TIMESTAMP AS OF now()",
+        "TIMESTAMP AS OF (SELECT now())",
         "CHANGES (INFORMATION => DEFAULT) AT (TIMESTAMP => '2026-01-01')",
     ] {
         let sql = format!("SELECT * FROM Measure.Map {version}");

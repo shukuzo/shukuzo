@@ -1155,7 +1155,9 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
             "'1970-01-01T00:00:00.020'",
             "TIMESTAMP AS OF '1970-01-01T00:00:00.020': not a timestamp, date, or time with its offset.",
         ),
-        ("now()", "TIMESTAMP AS OF now(): not a timestamp, date, or time with its offset."),
+        ("now()", "1970-01-01T00:00:00.040Z (block 2)"),
+        ("random()", "TIMESTAMP AS OF random(): not a timestamp, date, or time with its offset."),
+        ("value", "TIMESTAMP AS OF value: not a timestamp, date, or time with its offset."),
     ] {
         let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
         let error = session.prepare(&query, Vec::new()).await.err().unwrap();
@@ -1204,15 +1206,23 @@ async fn a_date_is_its_first_instant_in_utc() {
         ("'1970-01-01T23:59:59.999Z'", DAY - 1),
         ("'1970-01-02'", DAY),
         ("'1970-01-02T00:00:00Z'", DAY),
+        ("DATE '1970-01-02'", DAY),
+        ("DATE '1970-01-03' - INTERVAL '1 day'", DAY),
+        ("TIMESTAMP '1970-01-02T00:00:00Z' - INTERVAL '1 millisecond'", DAY - 1),
+        ("now() - (now() - TIMESTAMP '1970-01-01T23:59:59.999Z')", DAY - 1),
     ] {
-        let mut session = head.session(None).unwrap().unwrap();
-        let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
-        let rows = tests::rows(&mut session, &query).await;
-        assert_eq!(
-            rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(),
-            &[expected],
-            "{time}"
-        );
+        for query in [
+            format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}"),
+            format!("SELECT Timestamp.Now(timestamp => {time})"),
+        ] {
+            let session = head.session(None).unwrap().unwrap();
+            let rows = session.execute(&query, Vec::new()).await.unwrap();
+            assert_eq!(
+                rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(),
+                &[expected],
+                "{query}"
+            );
+        }
     }
 }
 

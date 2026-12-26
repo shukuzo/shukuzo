@@ -90,12 +90,15 @@ pub(crate) fn value_nanos(value: &ScalarValue) -> Option<i128> {
 }
 
 pub(crate) fn instant(value: &ScalarValue) -> Option<i128> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "only timestamp scalars name instants")]
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only timestamps and dates name instants")]
     match value {
         ScalarValue::TimestampSecond(Some(value), _) => Some(i128::from(*value) * 1_000_000_000),
-        ScalarValue::TimestampMillisecond(Some(value), _) => Some(i128::from(*value) * MILLIS),
+        ScalarValue::TimestampMillisecond(Some(value), _) | ScalarValue::Date64(Some(value)) => {
+            Some(i128::from(*value) * MILLIS)
+        }
         ScalarValue::TimestampMicrosecond(Some(value), _) => Some(i128::from(*value) * 1000),
         ScalarValue::TimestampNanosecond(Some(value), _) => Some(i128::from(*value)),
+        ScalarValue::Date32(Some(day)) => Some(i128::from(*day) * DAY),
         _ => None,
     }
 }

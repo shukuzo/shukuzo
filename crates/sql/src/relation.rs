@@ -530,19 +530,21 @@ pub(crate) fn resolve_placeholders(expression: Expr, parameters: &ParamValues) -
         .data)
 }
 
-/// Evaluates a constant expression under checked arithmetic.
+/// The value of a constant expression under checked arithmetic, with the statement's start as
+/// `now()`.
 pub(crate) fn simplified(
     options: &Arc<datafusion::common::config::ConfigOptions>,
+    started: Option<chrono::DateTime<chrono::Utc>>,
     expression: Expr,
-) -> Result<ScalarValue> {
+) -> Result<Option<ScalarValue>> {
     let simplify = ExprSimplifier::new(
-        SimplifyContext::builder().with_config_options(Arc::clone(options)).build(),
+        SimplifyContext::builder()
+            .with_config_options(Arc::clone(options))
+            .with_query_execution_start_time(started)
+            .build(),
     );
-    if let Expr::Literal(value, _) = fold_constant(&simplify, expression)? {
-        Ok(value)
-    } else {
-        Err(DataFusionError::Plan(String::from("table-function arguments must be bound constants")))
-    }
+    let folded = fold_constant(&simplify, expression)?;
+    Ok(if let Expr::Literal(value, _) = folded { Some(value) } else { None })
 }
 
 pub(crate) fn fold_constant(simplify: &ExprSimplifier, expression: Expr) -> Result<Expr> {

@@ -680,7 +680,12 @@ impl ScalarUDFImpl for Callable {
                 if !matches!(time, DataType::Timestamp(_, _)) {
                     if matches!(
                         time,
-                        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Null
+                        DataType::Utf8
+                            | DataType::Utf8View
+                            | DataType::LargeUtf8
+                            | DataType::Date32
+                            | DataType::Date64
+                            | DataType::Null
                     ) {
                         *time = DataType::Timestamp(TimeUnit::Nanosecond, None);
                     } else {
