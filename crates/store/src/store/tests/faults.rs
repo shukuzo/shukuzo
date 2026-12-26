@@ -27,6 +27,8 @@ use crate::{ErrorKind, File, Store, StoreError};
 
 /// redb's page size, the unit in which unsynchronized writes land or are lost.
 const PAGE: usize = 4096;
+/// The bytes of a kept file's footer, which end it.
+const FOOTER: u64 = file::packed::directory::PACKED_FOOTER as u64;
 
 /// Each name in a directory, with its inode and whether it is a directory.
 type Names = BTreeMap<OsString, (u64, bool)>;
@@ -567,13 +569,12 @@ fn intact(store: &Store, seed: u64) {
     }
 }
 
-/// Flips one bit in the native footer, which every kept reader consumes.
-fn damage_footer(path: &Path, length: u64, random: &mut SplitMix64) {
-    let mut bytes = fs::read(path).unwrap();
-    let bit = random
-        .within((length - file::packed::directory::PACKED_FOOTER as u64) * 8..=length * 8 - 1);
-    bytes[usize::try_from(bit / 8).unwrap()] ^= 1 << (bit % 8);
-    fs::write(path, &bytes).unwrap();
+/// Flips one bit of `bytes` of the file at `path`.
+fn damage(path: &Path, bytes: core::ops::Range<u64>, random: &mut SplitMix64) {
+    let bit = random.within(bytes.start * 8..=bytes.end * 8 - 1);
+    let mut held = fs::read(path).unwrap();
+    held[usize::try_from(bit / 8).unwrap()] ^= 1 << (bit % 8);
+    fs::write(path, &held).unwrap();
 }
 
 /// What the fault-free import and range publication of `store_images_survive_power_loss`
@@ -644,7 +645,8 @@ impl Reference {
         let damaged = store.core.shared.directory.join(file.name());
         let length = fs::metadata(&damaged).unwrap().len();
         drop(store);
-        damage_footer(&damaged, length, &mut random);
+        // An open reads every kept file's footer.
+        damage(&damaged, length - FOOTER..length, &mut random);
         let refused = open(recovery, path).and_then(|store| {
             let pin = store.pin(kind, *from)?;
             let mut rows = pin.scan_blocks(
@@ -706,7 +708,9 @@ impl Reference {
         let damaged = receiver.core.shared.directory.join(file.name());
         drop(receiver);
         let receiver = open(recovery, path).unwrap();
-        damage_footer(&damaged, bytes.len() as u64, &mut random);
+        // The first reader of a kept file reads the root of its directory, which ends at the footer.
+        let end = bytes.len() as u64 - FOOTER;
+        damage(&damaged, end - 1..end, &mut random);
         let read = || -> Result<(), StoreError> {
             let pin = receiver.pin(kind, *from)?;
             let mut rows = pin.scan_blocks(
@@ -723,7 +727,7 @@ impl Reference {
             Ok(())
         };
         let Err(error) = read() else {
-            panic!("seed {seed}: kept reader accepted a damaged footer")
+            panic!("seed {seed}: kept reader accepted a damaged directory")
         };
         assert!(
             error.kind() == ErrorKind::Damaged

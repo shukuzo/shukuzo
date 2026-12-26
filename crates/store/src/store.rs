@@ -4249,9 +4249,10 @@ impl Store {
             .map(|metrics| crate::metrics::PhaseTimer::start(metrics.load.clone()));
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
-        let CoreHandles { core, progress } = Self::open_core(&read, &chain, parts)?;
+        let admission::Files { kept, replays, checked } = files;
+        let CoreHandles { core, progress } = Self::open_core(&read, &chain, parts, checked)?;
         let store = Self::assemble(core, progress, chain, histograms);
-        let published = store.catalogued(&read, files)?;
+        let published = store.catalogued(&read, kept, replays)?;
         descriptor_limit(store.core.shared.pins.lock().len())?;
         store.recover(published, read, dense)?;
         drop(load);
@@ -4266,6 +4267,7 @@ impl Store {
         read: &ReadTransaction,
         chain: &Arc<Chain>,
         parts: CoreParts,
+        checked: pin::Checked,
     ) -> Result<CoreHandles, StoreError> {
         let CoreParts { hasher, directory, lock, db, state, writes, pruning, cache } = parts;
         let progress = progress::Progress::start();
@@ -4286,7 +4288,7 @@ impl Store {
         let shared = Arc::new(pin::Shared {
             blocks_per_file: chain.blocks_per_file(),
             cache: Arc::new(crate::cache::Cache::new(cache.native)),
-            checked: Arc::new(Mutex::new(pin::Checked::default())),
+            checked: Arc::new(Mutex::new(checked)),
             open_files: crate::metrics::open_files()?,
             directory,
             pins: Mutex::new(BTreeMap::new()),
@@ -4361,13 +4363,13 @@ impl Store {
         })
     }
 
-    /// The publication of the catalogue admission read in `files`, with the facts `read` holds.
+    /// The publication of the catalogue admission read, with the facts `read` holds.
     fn catalogued(
         self: &Arc<Self>,
         read: &ReadTransaction,
-        files: admission::Files,
+        filed: Vec<admission::Filed>,
+        mut replays: BTreeMap<(Kind, u32), [u8; size_of::<H256>()]>,
     ) -> Result<Published, StoreError> {
-        let admission::Files { kept: filed, mut replays } = files;
         if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? == 0 {
             replays.clear();
         }

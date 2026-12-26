@@ -35,6 +35,10 @@ impl Directory {
         footer_crc: u32,
         budget: usize,
     ) -> Result<(Self, Vec<u8>), StoreError> {
+        // The length every opener of a file compares before it reads the footer.
+        if file.metadata().map_err(StoreError::Read)?.len() != identity.bytes() {
+            return Err(StoreError::InvalidExtent);
+        }
         let (mut directory, binding) =
             Self::read_declaration(file, identity.bytes(), footer_crc, budget)?;
         directory.visit(file, |_| Ok(()))?;

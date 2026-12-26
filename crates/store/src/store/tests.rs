@@ -3749,6 +3749,48 @@ fn admission_refuses_a_packed_file_by_its_format_alone() {
     }
 }
 
+/// An open reads the footer and binding of a kept file once, which every row naming the file and
+/// its first reader use, and refuses by name a file that is longer or shorter than its rows say or
+/// has another footer.
+#[test]
+fn an_open_reads_each_files_declaration_once() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), Some(100));
+    store.close_all().unwrap();
+    drop(store);
+    let store = chain.reopen(directory.path());
+    let published = store.core.published.load_full();
+    let mut named = BTreeMap::<_, Vec<_>>::new();
+    for ((kind, from), kept) in published.published.catalogue.iter() {
+        named.entry(kept.record().file.hash()).or_default().push((kind.clone(), *from));
+    }
+    drop(published);
+    let (hash, rows) = named.into_iter().max_by_key(|(_, rows)| rows.len()).unwrap();
+    assert!(rows.len() > 1);
+    let file = store.pin(&rows[0].0, rows[0].1).unwrap().file();
+    assert_eq!(file.hash(), hash);
+    let path = directory.path().join(file.name());
+    let bytes = fs::read(&path).unwrap();
+    let mut foreign = bytes.clone();
+    *foreign.last_mut().unwrap() ^= 1;
+    fs::write(&path, &foreign).unwrap();
+    for (kind, from) in &rows {
+        let _ = store.pin(kind, *from).unwrap().into_raw(64 << 20).unwrap();
+    }
+    drop(store);
+    let shorter = &bytes[..bytes.len() - 1];
+    for changed in [foreign.as_slice(), shorter, &[bytes.as_slice(), &[0]].concat()] {
+        fs::write(&path, changed).unwrap();
+        assert!(matches!(
+            Store::admit_directory(directory.path(), 64 << 20),
+            Err(StoreError::MalformedFile { file: refused }) if refused == file
+        ));
+    }
+    fs::write(&path, &bytes).unwrap();
+    drop(chain.reopen(directory.path()));
+}
+
 /// A store that lacks the replay markers' table is refused by that table's name before recovery.
 #[test]
 fn admission_refuses_a_store_without_replay_markers() {

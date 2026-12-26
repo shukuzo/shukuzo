@@ -519,27 +519,28 @@ pub(crate) struct Directory {
 }
 
 impl Directory {
+    /// The footer, the encoded binding and the binding of `file`, which is `bytes` long.
     pub(crate) fn admit(
         file: &File,
-        identity: &crate::File,
+        bytes: u64,
         footer_crc: u32,
         chain: &sp_core::H256,
         blocks_per_file: u32,
-    ) -> Result<crate::file::packed::Binding, StoreError> {
-        let (_, bytes) =
-            Self::read_declaration(file, identity.bytes(), footer_crc, crate::file::READ_BYTES)?;
-        crate::file::packed::Binding::read(&bytes, chain, blocks_per_file)
+    ) -> Result<(Footer, Arc<[u8]>, crate::file::packed::Binding), StoreError> {
+        let (directory, encoded) =
+            Self::read_declaration(file, bytes, footer_crc, crate::file::READ_BYTES)?;
+        let binding = crate::file::packed::Binding::read(&encoded, chain, blocks_per_file)?;
+        Ok((directory.footer, Arc::from(encoded), binding))
     }
 
+    /// The directory of `file`, which is `bytes` long, and the encoded binding it declares.
     pub(crate) fn read_declaration(
         file: &File,
         bytes: u64,
         footer_crc: u32,
         budget: usize,
     ) -> Result<(Self, Vec<u8>), StoreError> {
-        if bytes < cast::widen_usize_to_u64(PACKED_FOOTER)
-            || file.metadata().map_err(StoreError::Read)?.len() != bytes
-        {
+        if bytes < cast::widen_usize_to_u64(PACKED_FOOTER) {
             return Err(StoreError::InvalidExtent);
         }
         Workspace::bounded(budget).hold(PACKED_FOOTER)?;

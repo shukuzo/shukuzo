@@ -63,6 +63,7 @@ frame-decode = { workspace = true }
 scale-info = { workspace = true, features = ["serde"] }
 arrow = { workspace = true }
 hex = { workspace = true, features = ["std"] }
+rayon = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
@@ -85,7 +86,6 @@ frame-metadata = { workspace = true, features = ["legacy", "std"] }
 scale-info = { workspace = true, features = ["derive"] }
 sp-runtime = { workspace = true, features = ["serde"] }
 smallvec.workspace = true
-rayon = { workspace = true }
 
 [lints]
 workspace = true
