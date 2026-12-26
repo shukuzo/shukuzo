@@ -31,7 +31,7 @@ use sp_storage::StateVersion;
 
 use crate::backfill::{Backfill, Counts, Fetching, Proof, Required};
 use crate::fetch::{Delivery, Target, Window};
-use crate::request::rep;
+use crate::request::{Peer, rep};
 
 /// The limits a test backfill runs with besides the protocol's request timeout.
 struct Bounds {
@@ -1740,7 +1740,8 @@ async fn expired_window_holds_do_not_lose_a_peer_while_another_downloads() {
         let timeout = block_timeout(&store);
         let mut backfill =
             test_backfill(&store, Arc::<PausedPeers>::clone(&peers), Arc::clone(&sends));
-        backfill.fetch.connected = connected.into_iter().map(|peer| (peer, None)).collect();
+        backfill.fetch.connected =
+            connected.into_iter().map(|peer| (peer, Peer::default())).collect();
         if proof {
             backfill.required =
                 Some(Required { number: top, state: Proof::Wanted, asked: Default::default() });
@@ -1951,11 +1952,12 @@ async fn an_empty_response_above_a_peers_head_does_not_exclude_its_history() {
     let [older, newer] = [PeerId::random(), PeerId::random()];
     let top = headers.last().unwrap().number - 1;
     let mut window = Window::wanted(BLOCKS_PER_REQUEST);
-    window.state = Delivery::Requested(Box::new(older));
+    window.state = Delivery::Requested(BTreeSet::from([older]));
     let _ = window.asked.insert(older);
     let mut backfill =
         test_backfill(&store, Arc::<PausedPeers>::clone(&peers), request_counts(&store));
-    backfill.fetch.connected = std::collections::BTreeMap::from([(older, None), (newer, None)]);
+    backfill.fetch.connected =
+        std::collections::BTreeMap::from([(older, Peer::Unasked), (newer, Peer::Unasked)]);
     backfill.fetch.windows = std::collections::BTreeMap::from([(top, window)]);
     backfill.fetching = Some(Fetching { ancestry: store.ancestry(0).unwrap(), start: 0 });
     let counts = tokio::sync::watch::channel(Counts::default()).0;
@@ -2264,7 +2266,7 @@ fn response_limits_justifications_to_the_remaining_count() {
                 crate::backfill::Occupancy { holding: bytes, limit: 12 },
             )
             .unwrap();
-            assert_eq!(received.blocks.into_blocks().1.len(), 2);
+            assert_eq!(received.blocks.into_blocks().2.len(), 2);
             assert_eq!(received.justifications.len(), kept);
             assert_eq!(
                 received.justifications.values().map(|(_, proof, _)| proof.len()).sum::<usize>(),
@@ -2315,7 +2317,7 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
         crate::backfill::Occupancy { holding: bytes, limit: 12 },
     )
     .unwrap();
-    assert_eq!(incoming.blocks.into_blocks().1.len(), 1);
+    assert_eq!(incoming.blocks.into_blocks().2.len(), 1);
     assert!(incoming.justifications.is_empty());
     assert_eq!(
         crate::backfill::justification_bytes(&held) + crate::backfill::waiting_proofs(&windows).1,
@@ -2358,7 +2360,7 @@ fn speculative_proof_bytes_do_not_block_the_frontier() {
         crate::backfill::Occupancy { holding: 18, limit: 19 },
     )
     .expect("local speculative occupancy must not refuse an honest frontier response");
-    let blocks = response.blocks.into_blocks().1;
+    let blocks = response.blocks.into_blocks().2;
     assert_eq!(blocks.len(), 1);
     assert!(response.justifications.is_empty());
     let mut ancestry = store.ancestry(top).unwrap();
@@ -2633,11 +2635,14 @@ async fn backfill_selects_peers_by_their_response_time() {
             let mut known = [PeerId::random(), PeerId::random()];
             known.sort();
             let [slow, fast] = known;
-            let previous = measured.then_some(Duration::from_millis(if invalid { 10 } else { 1 }));
-            let connected = std::collections::BTreeMap::from([
-                (slow, Some(Duration::from_millis(100))),
-                (fast, previous),
-            ]);
+            let served = |latency, allowed| Peer::Served {
+                latency: Duration::from_millis(latency),
+                allowed,
+            };
+            let previous =
+                if measured { served(if invalid { 10 } else { 1 }, 1) } else { Peer::Unasked };
+            let connected =
+                std::collections::BTreeMap::from([(slow, served(100, 1)), (fast, previous)]);
             let counts = tokio::sync::watch::channel(Counts::default()).0;
             let reports = Mutex::new(Vec::new());
             let report = |peer, change| reports.lock().push((peer, change));
@@ -2686,29 +2691,30 @@ async fn backfill_selects_peers_by_their_response_time() {
                 &crate::backfill::Handlers { report: &report, disconnect: &disconnect },
             );
             assert!(matches!(backfill.fetch.windows[&(target - 1)].state, Delivery::Held(..)));
+            let previous = if empty { Peer::Failed } else { previous };
             assert_eq!(backfill.fetch.connected[&fast], previous);
-            assert_eq!(backfill.fetch.connected[&slow], Some(Duration::from_millis(100)));
+            assert_eq!(backfill.fetch.connected[&slow], served(100, 1));
             backfill.authenticate(&report).await.unwrap();
             if invalid {
-                assert_eq!(backfill.fetch.connected[&fast], previous);
-                assert!(matches!(backfill.fetch.windows[&(target - 1)].state, Delivery::Wanted));
+                assert_eq!(backfill.fetch.connected[&fast], Peer::Failed);
+                assert!(backfill.fetch.windows[&(target - 1)].is_wanted());
                 assert_eq!(*reports.lock(), [(fast, rep::VERIFICATION_FAIL)]);
                 continue;
             }
             assert!(reports.lock().is_empty());
             let mut connected = backfill.fetch.connected;
-            let elapsed = connected[&fast];
-            assert_eq!(elapsed, if empty { previous } else { Some(Duration::from_millis(7)) });
-            assert_eq!(connected[&slow], Some(Duration::from_millis(if empty { 3 } else { 100 })));
+            let kept = connected[&fast];
+            assert_eq!(kept, if empty { previous } else { served(7, 2) });
+            assert_eq!(connected[&slow], if empty { served(3, 2) } else { served(100, 1) });
             let _ =
                 crate::fetch::track(Some(SyncEvent::PeerConnected(fast)), &mut connected).unwrap();
-            assert_eq!(connected[&fast], elapsed, "duplicate connection preserves the sample");
+            assert_eq!(connected[&fast], kept, "a duplicate connection preserves what is known");
             let _ = crate::fetch::track(Some(SyncEvent::PeerDisconnected(fast)), &mut connected)
                 .unwrap();
             assert!(!connected.contains_key(&fast));
             let _ =
                 crate::fetch::track(Some(SyncEvent::PeerConnected(fast)), &mut connected).unwrap();
-            assert_eq!(connected[&fast], None, "a new connection is unmeasured");
+            assert_eq!(connected[&fast], Peer::Unasked, "nothing is known of a new connection");
         }
     }
 }
@@ -3311,7 +3317,7 @@ fn publish_waiting_clears_when_required_proof_settles() {
     for with_fetching in [false, true] {
         let mut backfill =
             test_backfill(&store, Arc::<PausedPeers>::clone(&peers), request_counts(&store));
-        backfill.fetch.connected = std::collections::BTreeMap::from([(peer, None)]);
+        backfill.fetch.connected = std::collections::BTreeMap::from([(peer, Peer::Unasked)]);
         backfill.required = Some(Required {
             number: proof_block,
             state: Proof::Wanted,

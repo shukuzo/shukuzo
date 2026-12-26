@@ -1142,7 +1142,7 @@ pub(crate) async fn receive(
     .map_err(Box::new)?;
     let mut reception = Reception::new(pool);
     let shown = reception.progress();
-    let connected = Mutex::new(crate::fetch::Latencies::new());
+    let connected = Mutex::new(crate::fetch::Connected::new());
     let mut served = BTreeSet::new();
     let (wake, mut woken) = tokio::sync::watch::channel(false);
     let receiving = async {
@@ -1181,7 +1181,7 @@ pub(crate) async fn receive(
 async fn follow(
     network: &Network,
     number: u32,
-    connected: &Mutex<crate::fetch::Latencies>,
+    connected: &Mutex<crate::fetch::Connected>,
     wake: &tokio::sync::watch::Sender<bool>,
     shown: &tokio::sync::watch::Receiver<u64>,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
@@ -1227,7 +1227,7 @@ async fn follow(
 async fn refresh_serving(
     network: &Network,
     number: u32,
-    connected: &Mutex<crate::fetch::Latencies>,
+    connected: &Mutex<crate::fetch::Connected>,
     wake: &tokio::sync::watch::Sender<bool>,
 ) -> Result<(), WarpError> {
     let Ok(peers) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
@@ -1243,7 +1243,7 @@ async fn refresh_serving(
         let removed = connected.len() != before;
         let kept = connected.len();
         for peer in serving {
-            let _ = connected.entry(peer).or_insert(None);
+            let _ = connected.entry(peer).or_insert(crate::request::Peer::Unasked);
         }
         removed || connected.len() != kept
     };

@@ -22,7 +22,7 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::TrieBackendBuilder;
 use sp_trie::{LayoutV0, MemoryDB};
 
-use crate::fetch::Latencies;
+use crate::fetch::Connected;
 use crate::warp::WarpError;
 
 // reason: the pinned SDK owns this state-response reputation change.
@@ -310,7 +310,7 @@ pub struct Peers<'peers> {
     pub network: &'peers Arc<dyn NetworkService>,
     /// The protocol name and its configured request timeout.
     pub protocol: (ProtocolName, Duration),
-    pub connected: &'peers Mutex<Latencies>,
+    pub connected: &'peers Mutex<Connected>,
     pub served: &'peers mut BTreeSet<PeerId>,
     /// `NetworkConfiguration::max_parallel_downloads`: requests in flight or being written.
     pub parallel: usize,
@@ -415,7 +415,7 @@ impl Reception {
 
     /// An idle interval and its fastest free peer, else a free peer and the upper part of the
     /// widest running main interval: shortest common prefix, then largest gap, then lowest.
-    fn assign(&mut self, connected: &Latencies) -> Option<(u64, PeerId, Vec<Vec<u8>>)> {
+    fn assign(&mut self, connected: &Connected) -> Option<(u64, PeerId, Vec<Vec<u8>>)> {
         // Bad responses stay excluded for this reception. Transport failures expire separately;
         // their durable send counts remain even after a disconnect or restart.
         self.excluded.retain(|peer| connected.contains_key(peer));
@@ -427,14 +427,18 @@ impl Reception {
         busy.extend(self.holds.held());
         for (&id, interval) in &mut self.intervals {
             if interval.peer.is_none()
-                && let Some(peer) =
-                    crate::request::select_peer(connected, &busy, &interval.exhausted)
+                && let Some(peer) = crate::request::select_peer(connected, |peer, _| {
+                    let refused = busy.contains(peer) || interval.exhausted.contains(peer);
+                    if refused { None } else { Some(0) }
+                })
             {
                 interval.settle();
                 return Some((id, peer, Vec::from(interval.cursor.as_slice())));
             }
         }
-        let peer = crate::request::select_peer(connected, &busy, &BTreeSet::new())?;
+        let peer = crate::request::select_peer(connected, |peer, _| {
+            if busy.contains(peer) { None } else { Some(0) }
+        })?;
         let mut widest = None;
         for interval in self.intervals.values_mut() {
             if interval.peer.is_none() {
@@ -559,8 +563,8 @@ impl Reception {
             }
             Reply::Verified(verified) => {
                 let (verified, rows, size) = *verified;
-                if let Some(time) = peers.connected.lock().get_mut(&peer) {
-                    *time = Some(elapsed);
+                if let Some(known) = peers.connected.lock().get_mut(&peer) {
+                    known.accepted(elapsed, peers.protocol.1);
                 }
                 let _ = peers.served.insert(peer);
                 self.verified(start, verified, rows).await?;

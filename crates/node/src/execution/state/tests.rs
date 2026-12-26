@@ -69,7 +69,7 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     for _ in 0..2 {
         assert!(counts.reserve(&peer.to_bytes(), header.number, &block, &[]).unwrap());
     }
-    let connected = Mutex::new(BTreeMap::from([(peer, None)]));
+    let connected = Mutex::new(BTreeMap::from([(peer, crate::request::Peer::Unasked)]));
     let mut served = BTreeSet::new();
     let mut peers = Peers {
         network: receiver.network(),
@@ -142,7 +142,7 @@ async fn receive<const N: usize>(
     receiver: &Peer,
     serving: [&Peer; N],
     protocol: ProtocolName,
-    connected: &Mutex<BTreeMap<PeerId, Option<Duration>>>,
+    connected: &Mutex<BTreeMap<PeerId, crate::request::Peer>>,
     served: &mut BTreeSet<PeerId>,
 ) -> shukuzo_store::execution::Completed {
     let header = store.chain().genesis().clone();
@@ -636,7 +636,7 @@ async fn two_peers(
     Peer,
     async_channel::Receiver<IncomingRequest>,
     Peer,
-    Mutex<BTreeMap<PeerId, Option<Duration>>>,
+    Mutex<BTreeMap<PeerId, crate::request::Peer>>,
 ) {
     let first_config = config(genesis);
     let protocol = first_config.0.protocol_name().clone();
@@ -653,8 +653,8 @@ async fn two_peers(
     connect(&receiver, &first, &protocol, &first_requests).await;
     connect(&receiver, &second, &protocol, &second_requests).await;
     let connected = Mutex::new(BTreeMap::from([
-        (first.network().local_peer_id(), None),
-        (second.network().local_peer_id(), Some(Duration::from_secs(3600))),
+        (first.network().local_peer_id(), crate::request::Peer::Unasked),
+        (second.network().local_peer_id(), crate::request::Peer::Failed),
     ]));
     (protocol, first, first_requests, second, second_requests, receiver, connected)
 }
@@ -826,7 +826,7 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
         let peer = shukuzo_test_support::network::request_peer(&genesis, &[], peer_config.0);
         let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&peer], config(genesis).0);
         connect(&receiver, &peer, &protocol.0, &requests).await;
-        let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
+        let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), crate::request::Peer::Unasked)]));
         let mut served = BTreeSet::from([peer.network().local_peer_id()]);
         let mut reception =
             Reception::new(Pool::try_new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
@@ -966,6 +966,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
     let peer = PeerId::random();
     let honest = PeerId::random();
     let measured = Duration::from_millis(9);
+    let known = |allowed| crate::request::Peer::Served { latency: measured, allowed };
     let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
     source.insert(
         [(
@@ -986,7 +987,8 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
         (Reply::Fault(ResponseFault::Empty), state::BAD_STATE),
         (Reply::Fault(ResponseFault::Stalled), state::BAD_STATE),
     ] {
-        let connected = Mutex::new(BTreeMap::from([(peer, Some(measured)), (honest, None)]));
+        let connected =
+            Mutex::new(BTreeMap::from([(peer, known(1)), (honest, crate::request::Peer::Unasked)]));
         let before = receiver.network().peer_reputation(&peer);
         let mut served = BTreeSet::new();
         let mut peers = Peers {
@@ -1045,13 +1047,13 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
         assert!(interval.proven.is_none());
         assert!(interval.peer.is_none());
         assert_eq!(*reception.progress().borrow(), progress);
-        assert_eq!(connected.lock()[&peer], Some(measured));
-        assert_eq!(connected.lock()[&honest], Some(measured));
+        assert_eq!(connected.lock()[&peer], known(1));
+        assert_eq!(connected.lock()[&honest], known(2));
         assert_eq!(served, BTreeSet::from([honest]));
         assert_eq!(
             reception.assign(&connected.lock()),
             Some((0, honest, Vec::from(cursor.as_slice())))
         );
-        assert!(reception.assign(&BTreeMap::from([(peer, Some(measured))])).is_none());
+        assert!(reception.assign(&BTreeMap::from([(peer, known(1))])).is_none());
     }
 }

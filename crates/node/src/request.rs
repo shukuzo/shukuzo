@@ -70,18 +70,77 @@ pub(crate) fn punish<R: FnOnce(PeerId, ReputationChange), D: FnOnce(PeerId)>(
     }
 }
 
-/// The fastest of the `candidates`, peers with their response times, that is idle and has not
-/// failed this request; unmeasured peers go first.
-pub(crate) fn select_peer(
-    candidates: &crate::fetch::Latencies,
-    busy: &BTreeSet<PeerId>,
-    excluded: &BTreeSet<PeerId>,
+/// What a connected peer's last answer says of it, the least asked first: a new peer is tried
+/// once before those that served, and one whose last answer was empty or failed waits until no
+/// other has room.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Peer {
+    #[default]
+    Unasked,
+    /// Its last answer was accepted after `latency`; `allowed` requests may be in flight to it at
+    /// once.
+    Served {
+        latency: Duration,
+        allowed: usize,
+    },
+    Failed,
+}
+
+impl Peer {
+    /// Its answer after `elapsed` was accepted: one well within the protocol's `timeout` allows
+    /// one request more.
+    pub(crate) fn accepted(&mut self, elapsed: Duration, timeout: Duration) {
+        let allowed = self.allowed() + usize::from(elapsed < timeout / 2);
+        *self = Self::Served { latency: elapsed, allowed };
+    }
+
+    /// It refused a request while `flying` others are in flight: they fill its queue.
+    pub(crate) fn full(&mut self, flying: usize) {
+        if let Self::Served { latency: _, allowed } = self {
+            *allowed = (*allowed).min(flying);
+        }
+    }
+
+    /// The requests that may be in flight to it at once.
+    pub(crate) fn allowed(self) -> usize {
+        match self {
+            Self::Unasked | Self::Failed => 1,
+            Self::Served { latency: _, allowed } => allowed,
+        }
+    }
+
+    /// Its place in the order with one more request beside the `flying` ones: a peer that served
+    /// counts as its queue would answer the last of them.
+    fn beside(self, flying: usize) -> Self {
+        match self {
+            Self::Served { latency, allowed } => {
+                let due = u32::try_from(flying + 1).unwrap_or(u32::MAX);
+                Self::Served { latency: latency.saturating_mul(due), allowed }
+            }
+            Self::Unasked | Self::Failed => self,
+        }
+    }
+}
+
+/// The requests that may be in flight at once to a peer `allowed` so many, once its answer after
+/// `elapsed` was accepted: one more where that took less than an eighth of the protocol's
+/// `timeout`. The answers under way at that point raise it too, so its queue takes up to a
+/// quarter of the timeout, and a connection that becomes slower still answers in time.
+pub(crate) fn allowed(allowed: usize, elapsed: Duration, timeout: Duration) -> usize {
+    allowed + usize::from(elapsed < timeout / 8)
+}
+
+/// The peer of `connected` to ask first, of those `flying` gives the number of requests in flight
+/// for: among the peers that served, the one whose queue would answer soonest.
+pub(crate) fn select_peer<F: Fn(&PeerId, Peer) -> Option<usize>>(
+    connected: &crate::fetch::Connected,
+    flying: F,
 ) -> Option<PeerId> {
-    candidates
+    connected
         .iter()
-        .filter(|(peer, _)| !busy.contains(*peer) && !excluded.contains(*peer))
-        .min_by_key(|(peer, elapsed)| (*elapsed, *peer))
-        .map(|(peer, _)| *peer)
+        .filter_map(|(id, &peer)| flying(id, peer).map(|flying| (peer.beside(flying), *id)))
+        .min()
+        .map(|(_, id)| id)
 }
 
 // The received bytes, protobuf fields and extracted blocks each have the SDK response budget:
@@ -152,17 +211,23 @@ pub(crate) struct Decoded {
     pub justifications: Option<sp_runtime::Justifications>,
 }
 
-/// Descending headers linked to each other, with their sender. Their connection to a trusted
-/// child and their bodies' commitments remain the consuming `Ancestry::push` transition's work.
+/// Descending headers linked to each other, with their sender and its response time. Their
+/// connection to a trusted child and their bodies' commitments remain the consuming
+/// `Ancestry::push` transition's work.
 pub(crate) struct Linked {
     peer: PeerId,
+    elapsed: Duration,
     blocks: BlockBodies,
 }
 
 type BlockBodies = Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)>;
 
 impl Linked {
-    pub(crate) fn try_new(peer: &PeerId, blocks: Vec<Decoded>) -> Result<Self, ReputationChange> {
+    pub(crate) fn try_new(
+        peer: &PeerId,
+        elapsed: Duration,
+        blocks: Vec<Decoded>,
+    ) -> Result<Self, ReputationChange> {
         let mut linked: Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)> =
             Vec::with_capacity(blocks.len());
         for block in blocks {
@@ -175,11 +240,11 @@ impl Linked {
             }
             linked.push((header, block.body));
         }
-        Ok(Self { peer: *peer, blocks: linked })
+        Ok(Self { peer: *peer, elapsed, blocks: linked })
     }
 
-    pub(crate) fn into_blocks(self) -> (PeerId, BlockBodies) {
-        (self.peer, self.blocks)
+    pub(crate) fn into_blocks(self) -> (PeerId, Duration, BlockBodies) {
+        (self.peer, self.elapsed, self.blocks)
     }
 }
 

@@ -670,8 +670,10 @@ fn restart_never_sends_a_third_identical_state_request() {
             ),
         )
         .await;
-        let connected =
-            parking_lot::Mutex::new(BTreeMap::from([(server.network().local_peer_id(), None)]));
+        let connected = parking_lot::Mutex::new(BTreeMap::from([(
+            server.network().local_peer_id(),
+            Default::default(),
+        )]));
         let mut served = BTreeSet::new();
         for attempt in 0..3 {
             let (_stop, mut stopped) = tokio::sync::watch::channel(false);

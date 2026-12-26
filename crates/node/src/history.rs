@@ -38,7 +38,7 @@ use tokio::sync::watch;
 
 use crate::backfill::{Handlers, Reporting};
 use crate::cli::logging::event::Receiving;
-use crate::fetch::Latencies;
+use crate::fetch::Connected;
 use crate::prepared::RuntimeCalls;
 use crate::request::Downloader;
 use crate::warp::{Network, WarpError, Warping};
@@ -146,7 +146,7 @@ const RECEIVED: &str = "received";
 struct Peers<'run> {
     downloader: &'run Downloader,
     events: BoxStream<'static, SyncEvent>,
-    connected: Latencies,
+    connected: Connected,
     blocks_per_request: u32,
     timeout: Duration,
     /// How far past its next block a fetch plans: two file ranges.
@@ -200,7 +200,7 @@ pub(crate) async fn receive(
     let mut peers = Peers {
         downloader: &network.blocks,
         events: network.sync.event_stream("history"),
-        connected: Latencies::new(),
+        connected: Connected::new(),
         blocks_per_request,
         timeout,
         ahead: 2 * store.chain().blocks_per_file(),

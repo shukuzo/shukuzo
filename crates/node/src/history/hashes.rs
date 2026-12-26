@@ -21,7 +21,7 @@ use shukuzo_core::block::Header;
 use shukuzo_store::sync;
 use sp_core::H256;
 
-use crate::fetch::{Answer, Delivery, Fetch, Target, Window};
+use crate::fetch::{Answer, Fetch, Target, Window};
 use crate::history::Peers;
 use crate::request::{Linked, rep};
 use crate::warp::{WarpError, Warping};
@@ -207,15 +207,14 @@ async fn fetch(
     loop {
         // Bound: each pass removes the held window at `next` and moves `next` below it.
         while let Some((window_blocks, asked, linked)) = fetch.take_held(next) {
-            let (peer, blocks) = linked.into_blocks();
+            let (peer, elapsed, blocks) = linked.into_blocks();
             let (top, _) = blocks.first().expect("a served response holds a block");
             if top.number != next || top.hash() != expected {
-                let _ = fetch
-                    .windows
-                    .insert(next, Window { blocks: window_blocks, state: Delivery::Wanted, asked });
+                fetch.refused(next, window_blocks, asked, &peer);
                 (peers.handlers.report)(peer, rep::VERIFICATION_FAIL);
                 break;
             }
+            fetch.accepted(&peer, elapsed);
             let mut hashes = Vec::with_capacity(blocks.len());
             for (header, _) in &blocks {
                 records.forced.extend(shukuzo_store::finality::forced_interval(header));
@@ -262,9 +261,8 @@ fn answered(fetch: &mut Fetch<Linked>, answer: Answer, peers: &Peers<'_>) {
         key,
         answer,
         BlockAttributes::HEADER,
-        crate::fetch::Timing::Record,
         &peers.handlers,
-        |peer, blocks, _| Ok(Linked::try_new(peer, blocks)),
+        |peer, blocks, elapsed| Ok(Linked::try_new(peer, elapsed, blocks)),
     );
 }
 

@@ -20,7 +20,7 @@ use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 
-use crate::fetch::{Fetch, Latencies};
+use crate::fetch::{Connected, Fetch};
 use crate::history::cursor::{Blocks, Committing, Done, End, Fetched, Job};
 use crate::history::files::Files;
 
@@ -187,7 +187,7 @@ fn window(headers: &[Header], numbers: core::ops::RangeInclusive<u32>) -> Vec<Fe
 /// The job the climb hands `blocks` to over `work`, with the `file` handed over for their range.
 fn job(work: Committing, file: Option<(PeerId, fs::File)>, blocks: Vec<Fetched>) -> Job {
     let mut next = work.head + 1;
-    let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Latencies::new());
+    let mut fetch = Fetch::new(Direction::Ascending, 64, Duration::from_secs(60), Connected::new());
     let count = u32::try_from(blocks.len()).unwrap();
     crate::history::cursor::hand(
         &mut fetch,

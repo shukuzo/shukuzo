@@ -313,20 +313,15 @@ fn answered(
     hashes: &Hashes,
 ) -> Result<(), WarpError> {
     let Target::Window(key) = answer.target else { return Ok(()) };
-    let _ = fetch.accept(
-        key,
-        answer,
-        fields,
-        crate::fetch::Timing::Record,
-        &peers.handlers,
-        |peer, blocks, _| {
-            let records: Result<Vec<H256>, WarpError> =
-                (key..).take(blocks.len()).map(|number| hashes.record(number)).collect();
-            Ok::<_, WarpError>(
-                checked(blocks, &records?).map(|blocks| Blocks { peer: *peer, blocks }),
-            )
-        },
-    )?;
+    let (peer, elapsed) = (answer.peer, answer.elapsed);
+    let held = fetch.accept(key, answer, fields, &peers.handlers, |_, blocks, _| {
+        let records: Result<Vec<H256>, WarpError> =
+            (key..).take(blocks.len()).map(|number| hashes.record(number)).collect();
+        Ok::<_, WarpError>(checked(blocks, &records?).map(|blocks| Blocks { peer, blocks }))
+    })?;
+    if held {
+        fetch.accepted(&peer, elapsed);
+    }
     Ok(())
 }
 
