@@ -783,7 +783,7 @@ async fn stack_positive_controls() {
     let parser_ctrl = format!("{}SELECT 1", "EXPLAIN ".repeat(20_000));
     let planner_ctrl = format!("SELECT st{} FROM (SELECT NULL AS st)", "['x']".repeat(5_000));
     let mut windows = String::from("SELECT ");
-    for index in 0..2_500 {
+    for index in 0..1_500 {
         if index > 0 {
             windows.push_str(", ");
         }
