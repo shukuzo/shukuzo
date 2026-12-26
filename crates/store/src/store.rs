@@ -2165,16 +2165,16 @@ fn drop_concluded_rounds(
     writes: &crate::metrics::Writes,
 ) -> Result<(), StoreError> {
     let concluded = finality::record::GRANDPA_CONCLUDED_ROUNDS;
+    let end = crate::state::prefix_end(concluded, Vec::from);
+    let rounds = (
+        Bound::Included(concluded),
+        end.as_deref().map(Bound::Excluded).unwrap_or(Bound::Unbounded),
+    );
     let write = db.begin_write()?;
     let mut aux = write.open_table(blockchain::AUX)?;
-    let first = aux
-        .range(concluded..)?
-        .next()
-        .transpose()?
-        .map(|(key, _)| Vec::from(key.value()))
-        .filter(|key| key.starts_with(concluded));
-    let Some(first) = first else { return Ok(()) };
-    aux.retain(|key, _| key == first.as_slice() || !key.starts_with(concluded))?;
+    let first = aux.range::<&[u8]>(rounds)?.next().transpose()?;
+    let Some(first) = first.map(|(key, _)| Vec::from(key.value())) else { return Ok(()) };
+    aux.retain_in::<&[u8], _>(rounds, |key, _| key == first.as_slice())?;
     drop(aux);
     crate::sync::commit(write, writes)?;
     let _ = db.compact().map_err(redb::Error::from)?;
