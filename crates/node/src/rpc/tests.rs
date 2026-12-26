@@ -939,7 +939,8 @@ async fn memo_cross_rpc_single_flight() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        query_storage(&remote.client),
+        shukuzo_store::SeedableRandomState::fixed(),
+        false,
     )
     .unwrap();
     let hash = store.chain().genesis_hash();
@@ -1609,7 +1610,8 @@ async fn runtime_version_answers_the_declared_version() {
         tasks.spawn_handle(),
         memo(1 << 20),
         Arc::from("test"),
-        query_storage(&remote.client),
+        shukuzo_store::SeedableRandomState::fixed(),
+        false,
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();
@@ -1718,7 +1720,8 @@ async fn replaced_methods_take_their_sdk_aliases() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        query_storage(&remote.client),
+        shukuzo_store::SeedableRandomState::fixed(),
+        false,
     )
     .unwrap();
     let mut names: BTreeMap<*const (), Vec<&str>> = BTreeMap::new();
@@ -1817,7 +1820,8 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        query_storage(&remote.client),
+        shukuzo_store::SeedableRandomState::fixed(),
+        false,
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();
@@ -1898,7 +1902,8 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         tasks.spawn_handle(),
         Arc::clone(&memo),
         Arc::from("test"),
-        query_storage(&remote.client),
+        shukuzo_store::SeedableRandomState::fixed(),
+        false,
     )
     .unwrap();
     let config = crate::rpc::server::tests::configuration();
@@ -3029,8 +3034,7 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
     let (_directory, store, client, below) = runtime_client_at_fork();
     shukuzo_store::testing::commit_empty(&store, &below).unwrap();
     while store.close().unwrap().is_some() {}
-    let genesis_header = below.header().clone();
-    let child_header = finalized_child(&store, &genesis_header);
+    let _ = finalized_child(&store, below.header());
     let (system_rpc_tx, _system_rpc_rx) =
         sc_utils::mpsc::tracing_unbounded("test-remote-rpc-system", 8);
     let (manual_seal_tx, _manual_seal_rx) = futures::channel::mpsc::channel(8);
@@ -3067,6 +3071,7 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
         impl_version: String::from("0.1.0"),
         pruning: shukuzo_store::pruning::Pruning::default(),
         warp_sync_checkpoint_rpc: true,
+        query_storage_rpc: false,
         max_subs_per_conn: 16,
         clock,
         filter_seed: [7, 19],
@@ -3153,20 +3158,8 @@ async fn remote_rpc_builds_complete_surface_with_bittensor_payment_eth_and_safet
     assert!(advertised.contains("babe_epochAuthorship"), "missing babe_epochAuthorship");
 
     // Verify N-side UnsafeGate::Deny is propagated as UnsafeRpcError across boundary-backed methods.
-    let genesis = genesis_header.hash();
-    let child = child_header.hash();
-    let state_unsafe =
-        ErrorObjectOwned::from(sc_rpc_api::state::Error::from(sc_rpc_api::UnsafeRpcError)).code();
     let rpc_unsafe = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError).code();
     for (request, expected_code) in [
-        (
-            serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "method": "state_queryStorage",
-                "params": [["0x01"], genesis, child]
-            })
-            .to_string(),
-            state_unsafe,
-        ),
         (
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "system_addReservedPeer",

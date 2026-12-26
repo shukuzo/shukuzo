@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread;
 
 use futures::StreamExt as _;
+use jsonrpsee::types::ErrorObjectOwned;
 use parity_scale_codec::{Decode as _, Encode};
 use parking_lot::Mutex;
 use sc_client_api::backend::{Backend as _, StorageProvider as _, TrieCacheContext};
@@ -15,9 +16,11 @@ use sc_client_api::{
     BlockBackend as _, BlockchainEvents as _, CallExecutor as _, HeaderBackend as _,
     ProofProvider as _,
 };
+use sc_rpc_api::DenyUnsafe;
 use sc_transaction_pool_api::{InPoolTransaction as _, TransactionPool as _, TransactionStatus};
+use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::SeedableRandomState;
 use shukuzo_store::frame::FrameError;
 use shukuzo_workers::shared_page::{self, SharedPageReader, Snapshot};
@@ -39,7 +42,7 @@ use crate::boundary::wire::{
     BlockChangesReply, BlockImportRecord, BranchReply, ChainEventKind, ChainEventRecord,
     ChainEventsReply, PoolReadyReply, PoolSnapshotReply, PoolStatusesReply, PoolSubmitReply,
     PooledTransaction, ReadAt, ReadyPromotion, Request, StateAvailability, StateCodeReply,
-    StatePageReply, StorageChangesReply, StorageWrite, TxStatus, TxStatusOutcome, TxStatusRecord,
+    StatePageReply, StorageChangesReply, TxStatus, TxStatusOutcome, TxStatusRecord,
     WireBlockOrigin, WireError,
 };
 use crate::boundary::{BoundaryClient, BoundaryError, BoundaryTransport, CallLane};
@@ -48,7 +51,7 @@ use crate::rpc::remote::backend::{RemoteBackend, RemoteTrie, RemoteTrieDb};
 use crate::rpc::remote::client::{ChainTracker, HeadRole, ImportSync, RemoteClient, WatcherPoll};
 use crate::rpc::remote::executor::RemoteCallExecutor;
 use crate::rpc::remote::services::{self, RemotePool, RemoteSystem};
-use crate::rpc::{Changes, RpcError};
+use crate::rpc::{Changes, QueryStorage, Recorded, RpcError};
 
 fn read_at<T: Encode>(finalized: Option<u32>, value: T) -> Vec<u8> {
     ReadAt { finalized, value }.encode()
@@ -2114,16 +2117,18 @@ fn block_reads_short_circuits_on_missing_header() {
 }
 
 /// A caller refused unsafe methods gets what the change rows answer, and the SDK's refusal where
-/// only a read of every block is left.
+/// only a read of every block is left. No request reads two files' blocks.
 #[tokio::test]
 async fn an_open_storage_query_still_refuses_the_walk() {
-    let root = build_header(H256::zero(), 0, H256::zero());
-    let first = build_header(root.hash(), 1, H256::zero());
-    let last = build_header(first.hash(), 2, H256::zero());
+    let files = shukuzo_store::chain::DEFAULT_BLOCKS_PER_FILE.get();
+    let root = build_header(H256::zero(), files - 3, H256::zero());
+    let first = build_header(root.hash(), files - 2, H256::zero());
+    let middle = build_header(first.hash(), files - 1, H256::zero());
+    let last = build_header(middle.hash(), files, H256::zero());
     let covered = StorageKey(vec![1]);
-    let branch = vec![last.hash(), first.hash()];
-    let headers = [root, first.clone(), last.clone()];
-    let change = StorageWrite { number: 2, block: last.hash(), value: Some(vec![0xCD]) };
+    let branch = vec![last.hash(), middle.hash(), first.hash()];
+    let headers = [root, first.clone(), middle, last.clone()];
+    let change = StorageWrite { number: files, block: last.hash(), value: Some(vec![0xCD]) };
     let transport = scripted(move |request, _| match request {
         Request::Header(params) => {
             Ok(unfinalized(headers.iter().find(|header| header.hash() == params.block).cloned()))
@@ -2134,7 +2139,9 @@ async fn an_open_storage_query_still_refuses_the_walk() {
             Ok(unfinalized(params.keys.into_iter().map(Some).collect::<Vec<_>>()))
         }
         Request::StorageChanges(params) if params.key == covered.0 => {
-            let entries = vec![change.clone()];
+            assert_eq!(params.first / files, params.last / files);
+            let read = params.first..=params.last;
+            let entries = if read.contains(&files) { vec![change.clone()] } else { Vec::new() };
             Ok(Some(StorageChangesReply { entries, has_more: false }).encode())
         }
         Request::StorageChanges(_) => Ok(None::<StorageChangesReply>.encode()),
@@ -2178,79 +2185,6 @@ async fn an_open_storage_query_still_refuses_the_walk() {
     );
 }
 
-/// A batch asks the node for its entries at the same time and answers them in their order.
-#[tokio::test]
-async fn a_batch_reads_its_entries_together() {
-    const LIMIT: usize = 4096;
-    let arrived = Arc::new((Mutex::new(0_usize), parking_lot::Condvar::new()));
-    let reads = Arc::clone(&arrived);
-    let transport = Arc::new(FnTransport(move |request, _| {
-        let Request::StateGet(params) = request else { panic!("unexpected request: {request:?}") };
-        let mut count = reads.0.lock();
-        *count += 1;
-        let _ = reads.1.notify_all();
-        let waited = reads.1.wait_while_for(&mut count, |count| *count < 3, wait::ANSWER);
-        assert!(!waited.timed_out(), "a read waits for the answers before it");
-        Ok((unfinalized(Some(params.key)), None))
-    }));
-    let reader = make_reader(&Snapshot::initial(&[0xAA; 32], 0));
-    let backend = Arc::new(RemoteBackend::new(BoundaryClient::new(transport), Arc::clone(&reader)));
-    let executor =
-        RemoteCallExecutor::try_new(Arc::clone(&backend), Arc::new(|_, _| panic!("unused")))
-            .unwrap();
-    let client = Arc::new(RemoteClient::new(backend, executor, reader));
-    let mut calls = crate::rpc::server::call::tests::calls(
-        jsonrpsee::RpcModule::new(()),
-        crate::rpc::point::entries(client),
-        LIMIT,
-    );
-    calls.width = 3;
-    calls.connection =
-        crate::rpc::concurrency::Connection::new(Arc::new(tokio::sync::Semaphore::new(3)), 3);
-    let body = br#"[{"jsonrpc":"2.0","id":1,"method":"state_getStorage","params":["0x01"]},
-        {"jsonrpc":"2.0","id":2,"method":"state_getStorage","params":["0x02"]},
-        {"jsonrpc":"2.0","id":3,"method":"state_getStorage","params":["0x03"]},1]"#;
-    let answer = calls.answer(Shape::Batch, body, None, None).await.unwrap().into_bytes();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&answer).unwrap(),
-        json!([
-            {"jsonrpc": "2.0", "id": 1, "result": "0x01"},
-            {"jsonrpc": "2.0", "id": 2, "result": "0x02"},
-            {"jsonrpc": "2.0", "id": 3, "result": "0x03"},
-            {"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Invalid request"}},
-        ])
-    );
-    drop(answer);
-    assert_eq!(calls.answers.remaining(), calls.answers.limit());
-
-    // Behind a read that is not back, cached values take no room before their turn.
-    let get = |key: &str| json!({"jsonrpc": "2.0", "id": 1, "method": "state_getStorage", "params": [key]});
-    let large = get(&format!("0x{}", "ab".repeat(LIMIT / 4)));
-    let warm = calls.answer(Shape::Single, large.to_string().as_bytes(), None, None).await;
-    assert!(warm.unwrap().into_bytes().len() > LIMIT / 2);
-    let registry = Registry::new();
-    let metrics = Metrics::try_new(&registry, ["state_getStorage"].into_iter()).unwrap();
-    calls.metrics = Some(Arc::new(metrics));
-    let body = json!([get("0x04"), large, large, large]).to_string();
-    let mut answer = Box::pin(calls.answer(Shape::Batch, body.as_bytes(), None, None));
-    let held = arrived.0.lock();
-    assert!(answer.as_mut().now_or_never().is_none());
-    drop(held);
-    let used = calls.answers.limit() - calls.answers.remaining();
-    assert_eq!(used, crate::rpc::answer::SMALL_BYTES);
-    // An answer too long ends the batch, and what it never reached was never a call.
-    let answer = answer.await.unwrap().into_bytes();
-    let answer: Value = serde_json::from_slice(&answer).unwrap();
-    assert_eq!(answer["error"]["code"], RpcError::ExceededBatch { maximum: LIMIT }.code());
-    let counted = |name| {
-        let families = registry.gather();
-        let family = families.iter().find(|family| family.get_name() == name).unwrap();
-        family.get_metric().iter().map(|metric| metric.get_counter().get_value()).sum::<f64>()
-    };
-    assert_eq!(counted("substrate_rpc_calls_started"), 3.0);
-    assert_eq!(counted("substrate_rpc_calls_finished"), 3.0);
-}
-
 #[test]
 fn storage_query_counts_the_json_it_answers() {
     let changes = [
@@ -2258,15 +2192,19 @@ fn storage_query_counts_the_json_it_answers() {
         (0, StorageKey(Vec::new()), None),
         (1, StorageKey(vec![0xAB; 3]), Some(bytes::Bytes::new())),
     ];
-    let record = |maximum| {
-        let mut recorded = Changes::new(ResponseLimit::new(maximum, 0));
+    let record = |maximum, charge| {
+        let mut recorded = Changes::new(ResponseLimit::new(maximum, 0), charge);
         for (number, key, value) in &changes {
             recorded.record(*number, &H256::from_low_u64_be(1), key, value.clone())?;
         }
-        Ok::<_, RpcError>(serde_json::to_string(&recorded.into_sets()).unwrap())
+        recorded.settle()?;
+        Ok::<_, RpcError>(serde_json::to_string(&Recorded(Arc::new(recorded))).unwrap())
     };
-    let answer = record(usize::MAX).unwrap();
-    assert_eq!(record(answer.len()).unwrap(), answer);
-    let refused = record(answer.len() - 1).unwrap_err();
+    let answer = record(usize::MAX, Charge::default()).unwrap();
+    assert_eq!(record(answer.len(), Charge::default()).unwrap(), answer);
+    let refused = record(answer.len() - 1, Charge::default()).unwrap_err();
     assert!(matches!(refused, RpcError::Exceeded { maximum } if maximum == answer.len() - 1));
+    let room = Arc::new(Budget::try_new(answer.len()).unwrap());
+    assert!(matches!(record(usize::MAX, room.charge(0).unwrap()), Err(RpcError::Busy)));
+    assert_eq!(room.remaining(), room.limit());
 }

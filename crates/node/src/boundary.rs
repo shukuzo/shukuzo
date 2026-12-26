@@ -11,6 +11,7 @@ use std::sync::Arc;
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::{Condvar, Mutex};
 use shukuzo_core::memory::Charge;
+use shukuzo_store::chain;
 use shukuzo_store::frame::{self, FrameError, Frames, Wire};
 use sp_core::crypto::Zeroize as _;
 
@@ -45,6 +46,12 @@ pub const MAX_REQUEST_BYTES: usize =
 /// header-metadata LRU.
 pub const PAGE: usize = crate::cast::widen_u32_to_usize(crate::rpc::keys::PAGE);
 
+/// Where the first request of a scan over the blocks `first..=last` ends. The node reads every file
+/// of a request's range before it answers, so each request stays inside one.
+pub(crate) fn step_end(first: u32, last: u32) -> u32 {
+    last.min(first | (chain::DEFAULT_BLOCKS_PER_FILE.get() - 1))
+}
+
 /// Zero-length prefix written on a leased Flight socket to cancel a queued or running statement.
 ///
 /// Every SCALE-encoded `wire::Request` has length `>= 1`, so `0_u32` is disjoint from requests.
@@ -59,16 +66,6 @@ pub enum UnsafeGate {
     Allow,
     /// Operator configuration rejects unsafe RPC methods.
     Deny,
-}
-
-impl UnsafeGate {
-    /// Rejects operations requiring unsafe RPC privileges when the operator ceiling is `Deny`.
-    pub const fn check(self, request: &wire::Request) -> Result<(), wire::WireError> {
-        if request.requires_unsafe() && matches!(self, Self::Deny) {
-            return Err(wire::WireError::UnsafeDenied);
-        }
-        Ok(())
-    }
 }
 
 /// Request/reply concurrency lane for non-leased boundary operations (`Operation` and `StateForm`).

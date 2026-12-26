@@ -21,11 +21,11 @@ use crate::boundary::wire::{
     AuxGetRequest, FlightEnding, FlightExecReply, FlightExecRequest, FlightExit,
     MetricsGatherRequest, Operation as _, PoolRemoveRequest, PoolSnapshotRequest,
     PoolStatusesRequest, PoolSubmitReply, PoolSubmitRequest, ReadAt, Request, ServiceCallReply,
-    ServiceCallRequest, StateCodeRequest, StateFormRequest, StateGetBatchRequest, StateGetRequest,
-    StorageChangesRequest, WireError, WirePoolError, WireRefusal, WireTransactionSource,
+    ServiceCallRequest, StateCodeRequest, StateGetBatchRequest, StateGetRequest, WireError,
+    WirePoolError, WireRefusal, WireTransactionSource,
 };
 use crate::boundary::{
-    self, BoundaryClient, BoundaryError, BoundaryPool, CallLane, LaneCounts, OnFatal, UnsafeGate,
+    self, BoundaryClient, BoundaryError, BoundaryPool, CallLane, LaneCounts, OnFatal,
 };
 
 fn call_charge() -> Charge {
@@ -116,7 +116,7 @@ fn lane_counts_scale_with_cpus_and_worker_limits() {
 }
 
 #[test]
-fn lane_routing_unsafe_gate_and_source_invariants() {
+fn lane_routing_and_source_invariants() {
     const {
         assert!(matches!(StateCodeRequest::LANE, CallLane::Fast));
         assert!(matches!(StateGetBatchRequest::LANE, CallLane::Fast));
@@ -178,39 +178,6 @@ fn lane_routing_unsafe_gate_and_source_invariants() {
     drop(client);
     for handle in fast_threads.into_iter().chain(control_threads) {
         handle.join().unwrap();
-    }
-
-    let unsafe_op = Request::StorageChanges(StorageChangesRequest {
-        child: None,
-        key: vec![1],
-        after_number: 0,
-        to: sp_core::H256::zero(),
-        cursor: None,
-    });
-    assert_eq!(UnsafeGate::Deny.check(&unsafe_op), Err(WireError::UnsafeDenied));
-    assert_eq!(UnsafeGate::Allow.check(&unsafe_op), Ok(()));
-    for safe in [
-        Request::StateCode(StateCodeRequest { block: sp_core::H256::zero() }),
-        Request::StateGetBatch(StateGetBatchRequest {
-            block: sp_core::H256::zero(),
-            child: None,
-            keys: vec![vec![1], vec![2]],
-        }),
-        Request::StateForm(StateFormRequest { code_hash: [0; 32] }),
-        Request::PoolRemove(PoolRemoveRequest {
-            at: None,
-            momentary: Vec::new(),
-            invalid: vec![sp_core::H256::zero()],
-        }),
-        Request::ServiceCall(ServiceCallRequest {
-            method: String::from("system_localPeerId"),
-            params: None,
-            deny_unsafe: true,
-            max_response: 4096,
-        }),
-        Request::MetricsGather(MetricsGatherRequest),
-    ] {
-        assert_eq!(UnsafeGate::Deny.check(&safe), Ok(()));
     }
 
     assert_eq!(

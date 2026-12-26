@@ -188,6 +188,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
             crate::rpc::query_storage_module(QueryStorage {
                 client: Arc::clone(&remote.client),
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
+                open: false,
             })
             .unwrap(),
         )

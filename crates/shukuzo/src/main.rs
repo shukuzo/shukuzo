@@ -2730,6 +2730,7 @@ mod tests {
             chain_properties: Vec::from(b"{}"),
             pruning: shukuzo_store::pruning::Pruning::default(),
             warp_sync_checkpoint_rpc: false,
+            query_storage_rpc: false,
             service_methods: Vec::new(),
             offchain_runtime_slots: core::num::NonZeroU32::new(8).unwrap(),
             query_memory: 1 << 30,

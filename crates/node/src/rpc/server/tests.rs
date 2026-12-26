@@ -1839,6 +1839,7 @@ fn bootstrap_configuration_round_trips_operator_flags() {
         chain_properties: br#"{"tokenDecimals":9,"tokenSymbol":"TAO"}"#.to_vec(),
         pruning: shukuzo_store::pruning::Pruning::default(),
         warp_sync_checkpoint_rpc: true,
+        query_storage_rpc: true,
         service_methods: vec![String::from("shukuzo_status"), String::from("system_syncState")],
         offchain_runtime_slots: NonZeroU32::new(8).unwrap(),
         query_memory: 1 << 30,

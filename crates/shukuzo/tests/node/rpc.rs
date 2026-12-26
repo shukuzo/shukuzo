@@ -861,7 +861,8 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
 /// first hard fork or a later one, nor under `--state-pruning N`, as an SDK node without archive
 /// state pruning leaves it out. Both payment queries and the Subtensor queries
 /// are served. Unsafe methods follow sc-cli's
-/// `--rpc-methods`, the replaced `state_queryStorage` refusing as the SDK's refuses and the
+/// `--rpc-methods`, the replaced `state_queryStorage` refusing as the SDK's refuses unless
+/// `--enable-query-storage-rpc` opens it, and the
 /// replaced `state_queryStorageAt` answering as the SDK's safe method answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
@@ -885,6 +886,7 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         (genesis(), &["--sync=full"][..], false),
         (later, &["--sync=warp"][..], false),
         (genesis(), &["--sync=full", "--enable-warp-sync-checkpoint-rpc"][..], false),
+        (genesis(), &["--sync=full", "--enable-query-storage-rpc"][..], false),
         (genesis(), &["--sync=full", "--state-pruning=16"][..], false),
     ] {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -987,16 +989,18 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         let params = json!([[], node.client.info().genesis_hash]);
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorage", "params": params});
-        let (refused_by_sdk, _) = node
+        let open = archive || flags.contains(&"--enable-query-storage-rpc");
+        let sdk_queries = node.sdk(flags, if open { DenyUnsafe::No } else { DenyUnsafe::Yes });
+        let (answered_by_sdk, _) = node
             .wait(
                 "the SDK JSON-RPC response",
-                sdk_methods.raw_json_request(&request.to_string(), 1),
+                sdk_queries.raw_json_request(&request.to_string(), 1),
             )
             .await
             .unwrap();
         assert_eq!(
             node.call("state_queryStorage", params.clone()).await,
-            serde_json::from_str::<Value>(&refused_by_sdk).unwrap(),
+            serde_json::from_str::<Value>(&answered_by_sdk).unwrap(),
         );
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": "state_queryStorageAt", "params": params});
@@ -1010,7 +1014,7 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         let answered = node.call("state_queryStorageAt", params).await;
         assert!(answered.get("result").is_some(), "{answered}");
         assert_eq!(answered, serde_json::from_str::<Value>(&answered_by_sdk).unwrap());
-        drop(sdk_methods);
+        drop((sdk_methods, sdk_queries));
         node.shutdown().await;
         if archive {
             let reopened = start(directory.path(), &genesis_document(), &["--sync=full"], None);

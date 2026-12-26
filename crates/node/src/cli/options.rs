@@ -194,6 +194,8 @@ Options:
                                   Maximum subscriptions per JSON-RPC connection [default: 10000]
       --enable-warp-sync-checkpoint-rpc
                                   Export GRANDPA recovery checkpoints over JSON-RPC
+      --enable-query-storage-rpc  Answer state_queryStorage for every caller where the node has the
+                                  range's storage changes
       --rpc-cors <ORIGINS>        Allowed browser origins, comma-separated, or all [default:
                                   localhost origins locally, any with --dev or --rpc-external]
       --rpc-rate-limit <COUNT>    JSON-RPC calls per minute per connection
@@ -774,6 +776,7 @@ struct Root {
     rpc_max_connections: Option<NonZeroU32>,
     rpc_max_subscriptions_per_connection: Option<NonZeroU32>,
     warp_sync_checkpoint_rpc: Option<()>,
+    query_storage_rpc: Option<()>,
     cors: Option<Cors>,
     rate_limit: Option<NonZeroU32>,
     rate_limit_whitelisted_ips: Vec<IpNetwork>,
@@ -818,6 +821,7 @@ impl Root {
             "tmp" => &mut self.tmp,
             "rpc-external" | "unsafe-rpc-external" => &mut self.rpc_external,
             "enable-warp-sync-checkpoint-rpc" => &mut self.warp_sync_checkpoint_rpc,
+            "enable-query-storage-rpc" => &mut self.query_storage_rpc,
             "rpc-rate-limit-trust-proxy-headers" => &mut self.rate_limit_trust_proxy_headers,
             "prometheus-external" => &mut self.prometheus_external,
             "no-prometheus" => &mut self.no_prometheus,
@@ -1069,6 +1073,7 @@ impl Root {
                 .map(NonZeroU32::get)
                 .unwrap_or(Run::DEFAULT.rpc_max_subscriptions_per_connection),
             warp_sync_checkpoint_rpc: self.warp_sync_checkpoint_rpc,
+            query_storage_rpc: self.query_storage_rpc,
             cors: if dev && self.cors.is_none() { Some(Cors::All) } else { self.cors },
             rate_limit: RateLimit {
                 calls_per_minute: self.rate_limit,

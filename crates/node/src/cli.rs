@@ -330,6 +330,7 @@ pub struct Run {
     pub rpc_max_connections: Option<NonZeroU32>,
     pub rpc_max_subscriptions_per_connection: u32,
     pub warp_sync_checkpoint_rpc: Option<()>,
+    pub query_storage_rpc: Option<()>,
     pub cors: Option<Cors>,
     pub rate_limit: RateLimit,
     /// Who may read the node's metrics.
@@ -368,6 +369,7 @@ impl Run {
         rpc_max_connections: None,
         rpc_max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
         warp_sync_checkpoint_rpc: None,
+        query_storage_rpc: None,
         cors: None,
         rate_limit: RateLimit {
             calls_per_minute: None,

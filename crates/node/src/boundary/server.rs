@@ -431,7 +431,7 @@ pub(crate) struct Services {
     pub chain_events: Arc<ChainEventLog>,
     /// Non-waiting runtime form tracker backing `StateForm`.
     pub forms: Arc<FormTracker>,
-    /// Operator-derived ceiling allowing or denying unsafe boundary operations.
+    /// Operator-derived ceiling allowing or denying unsafe service methods.
     pub unsafe_gate: UnsafeGate,
     /// Fair store read-pass gate shared across boundary connections.
     pub reads: ReadGate,
@@ -1077,9 +1077,6 @@ fn dispatch(
     decoded_bytes: usize,
     generation: u64,
 ) -> Result<(), FrameError> {
-    if let Err(denied) = services.unsafe_gate.check(&request) {
-        return frames.reply(Err::<&(), _>(&denied));
-    }
     let mut reply = CallReply { socket, frames, services, charge, decoded_bytes };
     match request {
         Request::StateCode(op) => reply.gated(op, handle_state_code),
@@ -1566,10 +1563,6 @@ fn handle_block_changes(
     }
 }
 
-fn empty_storage_changes() -> StorageChangesReply {
-    StorageChangesReply { entries: Vec::new(), has_more: false }
-}
-
 /// The blocks of `to`'s lineage that `Store::hash` does not name: those from `to`, the last of
 /// `blocks`, down to the finalized chain, newest first.
 fn branch(store: &Store, to: &H256, blocks: RangeInclusive<u32>) -> Result<Vec<H256>, WireError> {
@@ -1603,20 +1596,15 @@ fn handle_storage_changes(
     let Some(to_num) = store.number(op.to).map_err(map_blockchain_wire_error)? else {
         return Err(unknown_block(&op.to));
     };
-    let Some(start) = op.cursor.unwrap_or(op.after_number).checked_add(1) else {
-        return Ok(Some(empty_storage_changes()));
-    };
-    if start > to_num {
-        return Ok(Some(empty_storage_changes()));
-    }
     let child = op.child.as_deref().map(ChildInfo::new_default);
     let state = open_state(store, &op.to, charge)?;
+    let blocks = op.first..=op.last;
     let Some(versions) =
-        state.storage_changes(child.as_ref(), &op.key, start..=to_num).map_err(map_store_error)?
+        state.storage_changes(child.as_ref(), &op.key, blocks).map_err(map_store_error)?
     else {
         return Ok(None);
     };
-    let branch = branch(store, &op.to, start..=to_num)?;
+    let branch = branch(store, &op.to, op.first..=to_num)?;
     let mut entries = Vec::new();
     let mut used: usize = 0;
     let mut has_more = false;
@@ -1952,7 +1940,7 @@ mod tests {
     use crate::boundary::flight::{FlightLanes, FlightLease};
     use crate::boundary::server::{
         AdmittedFlight, ChainEventLog, FlightAdmitter, FormTracker, Server, ServiceMethods,
-        Services, build_service_methods, spawn_flight_lane, unsafe_ceiling,
+        Services, StorageWrite, build_service_methods, spawn_flight_lane, unsafe_ceiling,
     };
     use crate::boundary::wire::{
         self, AuxGetRequest, BlockChangesRequest, BlockHashRequest, BlockImportRecord,
@@ -2123,13 +2111,6 @@ mod tests {
         })
     }
 
-    fn assert_denied<T: core::fmt::Debug>(result: Result<T, BoundaryError>) {
-        assert!(
-            matches!(result, Err(BoundaryError::Remote(WireError::UnsafeDenied))),
-            "expected WireError::UnsafeDenied, got {result:?}"
-        );
-    }
-
     fn noop_fatal() -> OnFatal {
         Arc::new(|_error| {})
     }
@@ -2240,7 +2221,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn safe_gate_denies_unsafe_ops_and_permits_safe_pool_remove_and_manual_seal() {
+    async fn safe_gate_denies_unsafe_methods_and_permits_pool_remove_and_manual_seal() {
         let node = TestNode::new();
         let (system_tx, _system_rx) =
             sc_utils::mpsc::tracing_unbounded::<system::Request<Block>>("test-safe-gate", 16);
@@ -2273,13 +2254,7 @@ mod tests {
 
         let unsafe_err = ErrorObjectOwned::from(sc_rpc_api::UnsafeRpcError);
         let denied = tokio::task::spawn_blocking(move || {
-            assert_denied(client.call(StorageChangesRequest {
-                child: None,
-                key: Vec::from(b"k"),
-                after_number: 0,
-                to: genesis,
-                cursor: None,
-            }));
+
             for (method, params) in [
                 ("system_peers", None),
                 ("system_unstable_networkState", None),
@@ -2550,9 +2525,9 @@ mod tests {
                 .call(StorageChangesRequest {
                     child: None,
                     key: Vec::from(b"k_alpha"),
-                    after_number: 1,
+                    first: 2,
+                    last: 2,
                     to: block_hash,
-                    cursor: None,
                 })
                 .unwrap()
                 .unwrap();
@@ -2565,9 +2540,9 @@ mod tests {
                 .call(StorageChangesRequest {
                     child: None,
                     key: Vec::from(b"k_alpha"),
-                    after_number: 2,
+                    first: 1,
+                    last: 1,
                     to: block_hash,
-                    cursor: None,
                 })
                 .unwrap()
                 .unwrap();

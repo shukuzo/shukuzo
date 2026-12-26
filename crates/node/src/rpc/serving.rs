@@ -128,6 +128,7 @@ impl Services {
             impl_version: config.impl_version,
             pruning: config.pruning,
             warp_sync_checkpoint_rpc: config.warp_sync_checkpoint_rpc,
+            query_storage_rpc: config.query_storage_rpc,
             max_subs_per_conn: config.rpc.max_subs_per_conn,
             clock,
             filter_seed: config.filter_seed,

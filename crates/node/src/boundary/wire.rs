@@ -55,7 +55,7 @@ pub enum Request {
     BlockChanges(BlockChangesRequest),
     /// Poll sequenced import and finality events (with `stale_heads`) since a `chain_seq` cursor.
     ChainEvents(ChainEventsRequest),
-    /// Bounded page of historical changes for one storage key over a block range (unsafe-gated).
+    /// Bounded page of historical changes for one storage key over a block range.
     StorageChanges(StorageChangesRequest),
     /// Bounded page of keys differing between two blocks sharing a common ancestor.
     TransitionKeys(TransitionKeysRequest),
@@ -99,45 +99,6 @@ pub enum Request {
     StateProof(StateProofRequest),
     /// One step over the values under a prefix, answering their total length.
     StateSize(StateSizeRequest),
-}
-
-impl Request {
-    /// Returns `true` if the node must reject this request unless the operator ceiling is `UnsafeGate::Allow`.
-    pub const fn requires_unsafe(&self) -> bool {
-        match self {
-            Self::StorageChanges(_) => true,
-            Self::StateCode(_)
-            | Self::StateForm(_)
-            | Self::StateGet(_)
-            | Self::StateGetBatch(_)
-            | Self::StateHash(_)
-            | Self::StatePage(_)
-            | Self::StateNode(_)
-            | Self::StateProof(_)
-            | Self::StateSize(_)
-            | Self::HaveState(_)
-            | Self::BlockChanges(_)
-            | Self::ChainEvents(_)
-            | Self::TransitionKeys(_)
-            | Self::Header(_)
-            | Self::BlockNumber(_)
-            | Self::BlockHash(_)
-            | Self::Branch(_)
-            | Self::BodyRaw(_)
-            | Self::Justifications(_)
-            | Self::TreeLinks(_)
-            | Self::AuxGet(_)
-            | Self::EthLookup(_)
-            | Self::PoolSubmit(_)
-            | Self::PoolStatuses(_)
-            | Self::PoolReady(_)
-            | Self::PoolSnapshot(_)
-            | Self::PoolRemove(_)
-            | Self::ServiceCall(_)
-            | Self::MetricsGather(_)
-            | Self::FlightExec(_) => false,
-        }
-    }
 }
 
 /// What was read at one block, with the block's number where the block is finalized.
@@ -492,19 +453,19 @@ impl Operation for ChainEventsRequest {
     const REQUEST: fn(Self) -> Request = Request::ChainEvents;
 }
 
-/// Request for `StorageChanges` (unsafe-gated; scans `(after_number + 1)..=to_number` on `to`'s lineage).
+/// Request for `StorageChanges`: the writes in the blocks `first..=last` on the lineage of `to`.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
 pub struct StorageChangesRequest {
     /// Optional default child storage key.
     pub child: Option<Vec<u8>>,
     /// Storage key to trace.
     pub key: Vec<u8>,
-    /// Exclusive starting block number (`from_meta.number` in `state_queryStorage`).
-    pub after_number: u32,
-    /// Inclusive ending block hash identifying the queried fork lineage.
+    /// The first block of the scan.
+    pub first: u32,
+    /// The last block of the scan, at or below `to`.
+    pub last: u32,
+    /// The block whose lineage is scanned.
     pub to: H256,
-    /// Exclusive starting block number for resuming a paged scan.
-    pub cursor: Option<u32>,
 }
 
 /// A write of a storage key, and the value it left.
@@ -517,6 +478,11 @@ pub struct StorageWrite {
     /// The value after the block, or `None` where it deleted the key.
     pub value: Option<Vec<u8>>,
 }
+
+const _: () = assert!(
+    size_of::<StorageWrite>() <= 64,
+    "StorageWrite stays compact inside storage changes vectors"
+);
 
 /// Reply for `StorageChanges`. `None` signals incomplete transition coverage (`ControlFlow::Break`).
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
@@ -1339,8 +1305,6 @@ pub enum WireError {
         /// Hash of the block whose state is unavailable.
         hash: H256,
     },
-    /// Request required unsafe privileges while the listener gate disallowed them.
-    UnsafeDenied,
 }
 
 impl fmt::Display for WireError {
@@ -1356,7 +1320,6 @@ impl fmt::Display for WireError {
             Self::Limit => f.write_str("node call memory limit exceeded"),
             Self::Pool(error) => write!(f, "{error}"),
             Self::StateDiscarded { hash } => write!(f, "State already discarded for {hash:#x}"),
-            Self::UnsafeDenied => f.write_str("RPC call is unsafe to be called externally"),
         }
     }
 }
@@ -1373,8 +1336,7 @@ impl core::error::Error for WireError {
             | Self::InvalidForm(_)
             | Self::InvalidRequest(_)
             | Self::Limit
-            | Self::StateDiscarded { hash: _ }
-            | Self::UnsafeDenied => None,
+            | Self::StateDiscarded { hash: _ } => None,
         }
     }
 }

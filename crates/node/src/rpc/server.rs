@@ -448,6 +448,8 @@ pub struct ServingConfiguration {
     pub pruning: shukuzo_store::pruning::Pruning,
     /// Whether `grandpa_genRecoveryWarpSyncCheckpoint` is mounted.
     pub warp_sync_checkpoint_rpc: bool,
+    /// Whether a caller refused unsafe methods may ask `state_queryStorage`.
+    pub query_storage_rpc: bool,
     /// Method names answered directly by N's service table and forwarded by S.
     pub service_methods: Vec<String>,
     /// Maximum concurrent off-chain runtime calls allowed in the serving child, bounded by the
@@ -495,6 +497,7 @@ impl ServingConfiguration {
             chain_properties,
             pruning,
             warp_sync_checkpoint_rpc: run.warp_sync_checkpoint_rpc.is_some(),
+            query_storage_rpc: run.query_storage_rpc.is_some(),
             service_methods: Vec::new(),
             offchain_runtime_slots,
             query_memory,

@@ -48,6 +48,7 @@ Follow or author blocks and serve JSON-RPC and Flight SQL from one store.
 | `--rpc-max-connections` | `COUNT` | up to `10000` | Shared connection limit for JSON-RPC and Flight SQL, sized to memory and open-file limit when omitted |
 | `--rpc-max-subscriptions-per-connection` | `COUNT` | `10000` | Maximum subscriptions per JSON-RPC connection |
 | `--enable-warp-sync-checkpoint-rpc` | | off | Export [GRANDPA recovery checkpoints](/docs/json-rpc#warp-sync-after-a-forced-grandpa-change) |
+| `--enable-query-storage-rpc` | | off | Answer [`state_queryStorage`](/docs/json-rpc#storage-changes-over-a-range) for every caller where the node has the range's storage changes |
 | `--rpc-cors` | `ORIGINS` | any with `--dev` or external RPC, local otherwise | Allowed browser origins, comma-separated, or `all` |
 | `--rpc-rate-limit` | `COUNT` | off | JSON-RPC calls per minute per connection |
 | `--rpc-rate-limit-whitelisted-ips` | `CIDR...` | none | CIDR ranges exempt from the JSON-RPC rate limit |
